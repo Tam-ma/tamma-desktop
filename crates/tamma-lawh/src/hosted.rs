@@ -3,7 +3,7 @@
 //!
 //! * **Offline queue.** Every local publish, answer and comment in a linked workspace writes a
 //!   `hosted_outbox` row in the **same transaction** as the change itself, under a
-//!   deterministic key (`pub-<remote>-<page>-v<n>`, `ans-<answer>`, `cmt-<comment>`). The host
+//!   deterministic key (`pub-<remote>-<page>-v<n>`, `ans-<remote>-<answer>`, `cmt-<remote>-<comment>`). The host
 //!   drains it in order whenever it is online (on change, on reconnect, periodically and after a
 //!   restart); the key is sent as the hosted idempotency key, so a retry after a lost reply is
 //!   a replay, never a duplicate. Nothing is dropped: a row leaves `pending` only as `done`,
@@ -20,6 +20,14 @@
 //!   sequence it lost to. A web answer that is older than a local answer still queued or
 //!   already pushed is kept as history only.
 //!
+//! * **Opt-in and minimisation.** Nothing is mirrored unless the signed-in account turned
+//!   hosted Lawh on ([`Lawh::set_hosted_consent`], default off; the host checks it before every
+//!   pass). What goes up is minimised first ([`crate::minimize::Minimizer`]: home folders,
+//!   environment values, context-store content and long logs), then scanned.
+//! * **Data rights.** [`Lawh::hosted_forget`] clears the local mirror after a hosted erasure;
+//!   consent changes, exports and erasures are recorded as content-free `WORKSPACE.HOSTED.*`
+//!   events.
+//!
 //! Hosted ids never leave the link row; events carry only opaque ids and counts.
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -29,6 +37,7 @@ use serde_json::{json, Value};
 use crate::authz::{load_project, tenant_role};
 use crate::blobs::object_key;
 use crate::error::{ErrorKind, LawhError, Result};
+use crate::events::ev;
 use crate::scanner::scan_all;
 use crate::service::Lawh;
 
@@ -157,14 +166,15 @@ pub(crate) fn enqueue_answer(
     idempotency_key: Option<&str>,
     now: i64,
 ) -> Result<()> {
-    if idempotency_key.is_some_and(|k| k.starts_with(REMOTE_PREFIX))
-        || link_for(conn, tenant_id)?.is_none()
-    {
+    if idempotency_key.is_some_and(|k| k.starts_with(REMOTE_PREFIX)) {
         return Ok(());
     }
+    let Some(link) = link_for(conn, tenant_id)? else {
+        return Ok(());
+    };
     insert_op(
         conn,
-        &format!("ans-{answer_id}"),
+        &format!("ans-{}-{answer_id}", link.remote_tenant),
         tenant_id,
         "answer",
         page_id,
@@ -183,12 +193,15 @@ pub(crate) fn enqueue_comment(
     client_id: &str,
     now: i64,
 ) -> Result<()> {
-    if client_id.starts_with(REMOTE_PREFIX) || link_for(conn, tenant_id)?.is_none() {
+    if client_id.starts_with(REMOTE_PREFIX) {
         return Ok(());
     }
+    let Some(link) = link_for(conn, tenant_id)? else {
+        return Ok(());
+    };
     insert_op(
         conn,
-        &format!("cmt-{comment_id}"),
+        &format!("cmt-{}-{comment_id}", link.remote_tenant),
         tenant_id,
         "comment",
         page_id,
@@ -216,6 +229,22 @@ fn page_path(link: &HostedLink, project: &str, page: &str, action: &str) -> Stri
 }
 
 /// Hosted slugs are `[a-z0-9_-]{1,64}`; local slugs already are (see `ids::check_slug`).
+/// A minimised JSON string (other values pass through: absent wording stays absent).
+fn min_str(min: &crate::minimize::Minimizer, v: &Value) -> Value {
+    match v.as_str() {
+        Some(t) => json!(min.text(t)),
+        None => v.clone(),
+    }
+}
+
+/// Valid account keys are hex digests (never the account subject itself).
+fn check_account_key(key: &str) -> Result<()> {
+    if key.len() < 16 || key.len() > 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LawhError::invalid("invalid account key"));
+    }
+    Ok(())
+}
+
 fn hosted_slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -232,11 +261,121 @@ enum Built {
 }
 
 impl Lawh {
+    // ---------------------------------------------------------------- consent and data rights
+
+    /// Whether the Tamma account `account_key` turned hosted Lawh on (default: off).
+    pub fn hosted_consent(&self, account_key: &str) -> Result<bool> {
+        check_account_key(account_key)?;
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT enabled FROM hosted_consent WHERE account_key = ?1",
+                [account_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+                == Some(1))
+        })
+    }
+
+    /// Records the account's choice (`WORKSPACE.HOSTED.CONSENT_CHANGED` in `principal`'s
+    /// personal workspace). Returns `{optedIn, changed}`.
+    pub fn set_hosted_consent(
+        &self,
+        principal: &str,
+        account_key: &str,
+        enabled: bool,
+    ) -> Result<Value> {
+        check_account_key(account_key)?;
+        let tenant = self.personal_tenant(principal)?;
+        let now = self.now();
+        let changed = self.tx(|tx| {
+            let prior: Option<i64> = tx
+                .query_row("SELECT enabled FROM hosted_consent WHERE account_key = ?1", [account_key], |r| r.get(0))
+                .optional()?;
+            if prior == Some(i64::from(enabled)) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO hosted_consent (account_key, enabled, changed_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(account_key) DO UPDATE SET enabled = excluded.enabled, changed_at = excluded.changed_at",
+                params![account_key, i64::from(enabled), now],
+            )?;
+            ev("WORKSPACE.HOSTED.CONSENT_CHANGED", &tenant.tenant_id, json!({"enabled": enabled})).emit(tx, now)?;
+            Ok(true)
+        })?;
+        self.flush();
+        Ok(json!({"optedIn": enabled, "changed": changed}))
+    }
+
+    /// Records a hosted export (`WORKSPACE.HOSTED.EXPORTED`: counts only, never the content or
+    /// where it was saved).
+    pub fn hosted_record_export(&self, principal: &str, pages: u64, bytes: u64) -> Result<()> {
+        let tenant = self.personal_tenant(principal)?;
+        let now = self.now();
+        self.tx(|tx| {
+            ev(
+                "WORKSPACE.HOSTED.EXPORTED",
+                &tenant.tenant_id,
+                json!({"pages": pages, "bytes": bytes}),
+            )
+            .emit(tx, now)?;
+            Ok(())
+        })?;
+        self.flush();
+        Ok(())
+    }
+
+    /// After a hosted erasure (`scope`: `workspace` or `account`): drops the link, the whole
+    /// offline queue, the hosted page / decision state and the applied-event log of
+    /// `principal`'s personal workspace, turns the account's consent off, and records
+    /// `WORKSPACE.HOSTED.ERASED` with counts. Local pages, answers and comments stay.
+    pub fn hosted_forget(
+        &self,
+        principal: &str,
+        account_key: &str,
+        scope: &str,
+        remote_counts: &Value,
+    ) -> Result<Value> {
+        check_account_key(account_key)?;
+        if !matches!(scope, "workspace" | "account") {
+            return Err(LawhError::invalid("invalid erasure scope"));
+        }
+        let tenant = self.personal_tenant(principal)?;
+        let now = self.now();
+        let count = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+        let out = self.tx(|tx| {
+            let t = &tenant.tenant_id;
+            let queued: i64 = tx.query_row("SELECT COUNT(*) FROM hosted_outbox WHERE tenant_id = ?1", [t], |r| r.get(0))?;
+            for table in ["hosted_outbox", "hosted_pages", "hosted_decisions", "hosted_inbound", "hosted_links"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1"), [t])?;
+            }
+            tx.execute(
+                "INSERT INTO hosted_consent (account_key, enabled, changed_at) VALUES (?1, 0, ?2)
+                 ON CONFLICT(account_key) DO UPDATE SET enabled = 0, changed_at = excluded.changed_at",
+                params![account_key, now],
+            )?;
+            ev("WORKSPACE.HOSTED.ERASED", t, json!({
+                "scope": scope,
+                "localQueued": queued,
+                "pages": count(remote_counts, "pages"),
+                "answers": count(remote_counts, "answers"),
+                "comments": count(remote_counts, "comments"),
+            }))
+            .emit(tx, now)?;
+            Ok(json!({"localQueued": queued, "optedIn": false}))
+        })?;
+        self.flush();
+        Ok(out)
+    }
+}
+
+impl Lawh {
     // ---------------------------------------------------------------- linking
 
     /// Links `principal`'s personal workspace to its hosted workspace (idempotent). A first
-    /// link, or a link to a different hosted workspace, queues every current page so the
-    /// hosted copy is complete; the queue drains in order.
+    /// link, or a link to a different hosted workspace, queues every current page, then the
+    /// person's own current answers and comments made before the link, so the hosted copy is
+    /// complete; the queue drains in order.
     pub fn hosted_link(
         &self,
         principal: &str,
@@ -277,6 +416,37 @@ impl Lawh {
             };
             for (page_id, version) in pages {
                 enqueue_publish(tx, &tenant.tenant_id, &page_id, version, now)?;
+            }
+            // Answers and comments made here before this link (offline, or before signing in)
+            // follow their pages, oldest first. Only the person's own current answer to each
+            // open decision goes up: older answers are already history locally.
+            let answers: Vec<(String, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT d.page_id, d.decision_id, a.answer_id FROM decisions d
+                     JOIN decision_answers a ON a.tenant_id = d.tenant_id AND a.decision_id = d.decision_id
+                     JOIN pages p ON p.tenant_id = d.tenant_id AND p.page_id = d.page_id AND p.deleted = 0
+                     WHERE d.tenant_id = ?1 AND d.status != 'withdrawn' AND a.account_id = ?2 AND a.option_id IS NOT NULL
+                       AND a.seq = (SELECT MAX(x.seq) FROM decision_answers x WHERE x.tenant_id = d.tenant_id AND x.decision_id = d.decision_id)
+                     ORDER BY a.created_at, a.answer_id",
+                )?;
+                let rows = stmt.query_map(params![tenant.tenant_id, principal], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (page_id, decision_id, answer_id) in answers {
+                enqueue_answer(tx, &tenant.tenant_id, &page_id, &decision_id, &answer_id, None, now)?;
+            }
+            let comments: Vec<(String, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT c.page_id, c.comment_id, c.client_id FROM comments c
+                     JOIN pages p ON p.tenant_id = c.tenant_id AND p.page_id = c.page_id AND p.deleted = 0
+                     WHERE c.tenant_id = ?1 AND c.author_id = ?2 AND c.state != 'deleted'
+                     ORDER BY c.created_at, c.comment_id",
+                )?;
+                let rows = stmt.query_map(params![tenant.tenant_id, principal], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (page_id, comment_id, client_id) in comments {
+                enqueue_comment(tx, &tenant.tenant_id, &page_id, &comment_id, &client_id, now)?;
             }
             link_for(tx, &tenant.tenant_id)?.ok_or_else(|| LawhError::internal("hosted link vanished"))
         })
@@ -421,9 +591,18 @@ impl Lawh {
         if state.as_deref() != Some("live") {
             return Ok(Built::Skip("LAWH.HOSTED.VERSION_GONE"));
         }
+        let min = &self.cfg.hosted_minimizer;
         let mut out_files = Vec::with_capacity(files.len());
         for (path, sha, oid) in &files {
             let plain = self.read(|c| self.plain_object(c, &tenant, sha, oid))?;
+            // A secret blocks the change as written (the person sees why), before minimising.
+            if let Some(rule) = scan_all(&plain) {
+                return Ok(Built::Block(rule.to_owned()));
+            }
+            // Context-store data never goes up; text is minimised, then scanned again.
+            let Some(plain) = min.file(path, &plain) else {
+                continue;
+            };
             if let Some(rule) = scan_all(&plain) {
                 return Ok(Built::Block(rule.to_owned()));
             }
@@ -431,15 +610,21 @@ impl Lawh {
         }
         let mut out_decisions = Vec::with_capacity(decisions.len());
         for (key, wording) in decisions {
+            if let Some(rule) = scan_all(wording.as_bytes()) {
+                return Ok(Built::Block(rule.to_owned()));
+            }
             let w: Value = serde_json::from_str(&wording)?;
             let options: Vec<Value> = w["options"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default()
                 .into_iter()
-                .map(|o| json!({"id": o["id"], "label": o["label"], "detail": o["detail"]}))
+                .enumerate()
+                // Locally the first option is the recommended one (`decisions.rs`); hosted Lawh
+                // reads an explicit flag.
+                .map(|(i, o)| json!({"id": o["id"], "label": min_str(min, &o["label"]), "detail": min_str(min, &o["detail"]), "recommended": i == 0}))
                 .collect();
-            out_decisions.push(json!({"key": key, "question": w["question"], "context": w["context"], "options": options}));
+            out_decisions.push(json!({"key": key, "question": min_str(min, &w["question"]), "context": min_str(min, &w["context"]), "options": options}));
         }
         let decisions = Value::Array(out_decisions);
         if let Some(rule) = scan_all(decisions.to_string().as_bytes()) {
@@ -481,6 +666,10 @@ impl Lawh {
         let Some(option) = option else {
             return Ok(Built::Skip("LAWH.HOSTED.NOTES_ONLY"));
         };
+        if let Some(rule) = scan_all(notes.as_bytes()) {
+            return Ok(Built::Block(rule.to_owned()));
+        }
+        let notes = self.cfg.hosted_minimizer.text(&notes);
         if let Some(rule) = scan_all(notes.as_bytes()) {
             return Ok(Built::Block(rule.to_owned()));
         }
@@ -528,6 +717,13 @@ impl Lawh {
         };
         if author != link.principal || state == "deleted" {
             return Ok(Built::Skip("LAWH.HOSTED.OTHER_ACCOUNT"));
+        }
+        if let Some(rule) = scan_all(body.as_bytes()) {
+            return Ok(Built::Block(rule.to_owned()));
+        }
+        let body = self.cfg.hosted_minimizer.text(&body);
+        if body.trim().is_empty() {
+            return Ok(Built::Skip("LAWH.HOSTED.EMPTY"));
         }
         if let Some(rule) = scan_all(body.as_bytes()) {
             return Ok(Built::Block(rule.to_owned()));
@@ -602,20 +798,22 @@ impl Lawh {
                     if let (Some(seq), Some(key)) =
                         (body["answerSeq"].as_i64(), op.body["decisionKey"].as_str())
                     {
-                        let attempts = self.tx(|tx| {
+                        let conflicts = self.tx(|tx| {
                             let page_id: String = tx.query_row("SELECT page_id FROM hosted_outbox WHERE op_key = ?1", [&op.op_key], |r| r.get(0))?;
                             tx.execute(
                                 "INSERT INTO hosted_decisions (tenant_id, page_id, decision_key, remote_seq) VALUES (?1, ?2, ?3, ?4)
                                  ON CONFLICT(tenant_id, page_id, decision_key) DO UPDATE SET remote_seq = MAX(hosted_decisions.remote_seq, excluded.remote_seq)",
                                 params![tenant_id, page_id, key, seq],
                             )?;
+                            // Counted apart from `attempts`: an answer that waited offline for
+                            // many ticks still gets its full conflict budget on reconnect.
                             tx.execute(
-                                "UPDATE hosted_outbox SET attempts = attempts + 1, last_error = 'LAWH.HOSTED.CONFLICT', updated_at = ?2 WHERE op_key = ?1",
+                                "UPDATE hosted_outbox SET conflicts = conflicts + 1, last_error = 'LAWH.HOSTED.CONFLICT', updated_at = ?2 WHERE op_key = ?1",
                                 params![op.op_key, now],
                             )?;
-                            Ok(tx.query_row("SELECT attempts FROM hosted_outbox WHERE op_key = ?1", [&op.op_key], |r| r.get::<_, i64>(0))?)
+                            Ok(tx.query_row("SELECT conflicts FROM hosted_outbox WHERE op_key = ?1", [&op.op_key], |r| r.get::<_, i64>(0))?)
                         })?;
-                        if attempts < MAX_CONFLICT_RETRIES {
+                        if conflicts < MAX_CONFLICT_RETRIES {
                             return Ok(true);
                         }
                     }

@@ -19,6 +19,7 @@
   import ConnectorsView from "../connectors/ConnectorsView.svelte";
   import PreferencesView from "../prefs/PreferencesView.svelte";
   import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
+  import WebDecisionsPanel from "../prefs/WebDecisionsPanel.svelte";
   import GithubAppPanel from "./GithubAppPanel.svelte";
   import LegalLinks from "../legal/LegalLinks.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -296,6 +297,7 @@
             <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => go({ section: "providers", page: "accounts" })} data-testid="tamma-ai-providers-link">Providers</button>.
           </div>
           <TammaAiPanel />
+          <WebDecisionsPanel />
           <GithubAppPanel />
         </div>
       {:else}

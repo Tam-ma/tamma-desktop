@@ -157,22 +157,38 @@ jobs:
           cache: pnpm
       - if: steps.cfg.outputs.ready == 'true'
         run: pnpm install --frozen-lockfile
-      - name: Ensure R2 bucket
+      - name: Require HTTPS origins
+        if: steps.cfg.outputs.ready == 'true'
+        # Hosted Lawh is served over HTTPS only (Cloudflare TLS in transit).
+        run: |
+          case "$APP_ORIGIN" in https://*) ;; *) echo "::error::APP_ORIGIN must be https"; exit 1;; esac
+          case "$CONTENT_ORIGIN" in https://*) ;; *) echo "::error::CONTENT_ORIGIN must be https"; exit 1;; esac
+      - name: Ensure R2 bucket (EU jurisdiction)
         if: steps.cfg.outputs.ready == 'true'
         working-directory: packages/lawh-server
+        # Blobs are stored only in the EU: the bucket is created in the EU jurisdiction and both
+        # wrangler configs bind it with jurisdiction = "eu".
         run: |
           bucket=$(sed -n 's/^bucket_name = "\(.*\)"/\1/p' wrangler.toml | head -1)
-          if ! $WRANGLER r2 bucket info "$bucket" >/dev/null 2>&1; then
-            $WRANGLER r2 bucket create "$bucket"
+          grep -q '^jurisdiction = "eu"' wrangler.toml && grep -q '^jurisdiction = "eu"' wrangler.content.toml || { echo "::error::R2 bindings must set jurisdiction = \"eu\""; exit 1; }
+          if ! $WRANGLER r2 bucket info "$bucket" --jurisdiction eu >/dev/null 2>&1; then
+            $WRANGLER r2 bucket create "$bucket" --jurisdiction eu
           fi
       - name: Deploy app Worker
         if: steps.cfg.outputs.ready == 'true'
         working-directory: packages/lawh-server
-        run: $WRANGLER deploy --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN" --var "TAMMA_SEAT_KEYS_URL:$SEAT_KEYS_URL"
+        # TAMMA_SEAT_KEYS_URL is passed only when set (unset keeps wrangler.toml's empty default).
+        run: |
+          seat=()
+          if [ -n "$SEAT_KEYS_URL" ]; then seat=(--var "TAMMA_SEAT_KEYS_URL:$SEAT_KEYS_URL"); fi
+          $WRANGLER deploy --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN" "${seat[@]}"
       - name: Deploy content Worker
         if: steps.cfg.outputs.ready == 'true'
         working-directory: packages/lawh-server
-        run: $WRANGLER deploy --config wrangler.content.toml --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN" --var "TAMMA_SEAT_KEYS_URL:$SEAT_KEYS_URL"
+        run: |
+          seat=()
+          if [ -n "$SEAT_KEYS_URL" ]; then seat=(--var "TAMMA_SEAT_KEYS_URL:$SEAT_KEYS_URL"); fi
+          $WRANGLER deploy --config wrangler.content.toml --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN" "${seat[@]}"
       - name: Ensure shared LAWH_SEED_HEX
         if: steps.cfg.outputs.ready == 'true'
         working-directory: packages/lawh-server

@@ -120,7 +120,7 @@ export interface WebDecision {
   readonly key: string;
   readonly question: string;
   readonly context: string;
-  readonly optionLabels: readonly { id: string; label: string; detail: string }[];
+  readonly optionLabels: readonly { id: string; label: string; detail: string; recommended?: boolean }[];
   readonly answerSeq: number;
   readonly settledOption: string | null;
   readonly myVote: string | null;
@@ -163,6 +163,7 @@ const NOTICES: Record<string, string> = {
   conflict: "Someone answered first. Review the current answer below and answer again if needed.",
   commented: "Comment posted.",
   invalid: "That didn't go through. Check the form and try again.",
+  secret: "That looks like it contains a secret (a key or token), so it was not saved. Remove it and try again.",
 };
 
 export function noticeText(code: string | null): string | undefined {
@@ -180,8 +181,8 @@ export function pageView(v: PageView): string {
           const status = d.settledOption ? `<span class="chip ok">Answered: ${esc(label(d.settledOption))}</span>` : `<span class="chip open">Open</span>`;
           const options = d.optionLabels
             .map(
-              (o, i) =>
-                `<label class="option${i === 0 ? " recommended" : ""}"><input type="radio" name="optionId" value="${esc(o.id)}" required${d.myVote === o.id ? " checked" : ""}${canDecide ? "" : " disabled"}><span><span class="label">${esc(o.label)}</span>${o.detail ? `<div class="small muted">${esc(o.detail)}</div>` : ""}</span></label>`,
+              (o) =>
+                `<label class="option${o.recommended === true ? " recommended" : ""}"><input type="radio" name="optionId" value="${esc(o.id)}" required${d.myVote === o.id ? " checked" : ""}${canDecide ? "" : " disabled"}><span><span class="label">${esc(o.label)}</span>${o.detail ? `<div class="small muted">${esc(o.detail)}</div>` : ""}</span></label>`,
             )
             .join("");
           const history = d.history.length

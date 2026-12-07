@@ -5,9 +5,9 @@
  */
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { handleApp } from "../src/app-worker.js";
+import { handleApp, safeNext } from "../src/app-worker.js";
 import { handleContent } from "../src/content-worker.js";
-import { accountForSeat, resetSeatKeyCache, tenantForWorkspace, verifySeat } from "../src/seat-auth.js";
+import { accountForSeat, KEYS_STALE_MAX_MS, MAX_KEYS_BYTES, resetSeatKeyCache, seatKeys, tenantForWorkspace, verifySeat } from "../src/seat-auth.js";
 import { SESSION_COOKIE } from "../src/session.js";
 import { APP, CONTENT, harness, type Harness } from "./harness/runtime.js";
 import { device, issuer, KEYS_URL, type Device, type Issuer } from "./harness/seat.js";
@@ -223,8 +223,8 @@ describe("Desktop sync API", () => {
 
   it("refuses a credential-shaped page before it is stored", async () => {
     const s = await seat("seat_a", "tid_a");
-    const secret = ["sk", "ant", ""].join("-") + "A".repeat(24);
-    const r = await s.call(`/api/t/${s.tenant}/p/site/pages/leak/versions`, { body: { files: [{ path: "index.html", content: secret }] } });
+    const syntheticKey = ["sk", "ant", ""].join("-") + "A".repeat(24);
+    const r = await s.call(`/api/t/${s.tenant}/p/site/pages/leak/versions`, { body: { files: [{ path: "index.html", content: syntheticKey }] } });
     expect(r.status).toBe(422);
     expect(await r.json()).toEqual({ error: "UNPROCESSABLE", reason: "LAWH.SECRET.ANTHROPIC" });
     expect(h.r2.objects.size).toBe(0);
@@ -299,5 +299,139 @@ describe("web UI", () => {
     const res = await web(new URL(url).pathname + new URL(url).search, null);
     expect(res.headers.get("location")).toBe(`/t/${s.tenant}/inbox`);
     expect((await web("/auth/handoff?code=bogus", null)).status).toBe(401);
+  });
+});
+
+/** A credential-shaped string assembled at run time (never a literal token in the source). */
+const syntheticKey = (): string => ["gh", "p_"].join("") + "Z9".repeat(14);
+
+describe("secret scanner on every person-written field", () => {
+  it("refuses decision wording, answer notes and comment bodies that carry a credential (API)", async () => {
+    const s = await seat("seat_a", "tid_a");
+    const base = `/api/t/${s.tenant}/p/site/pages/plan`;
+    const leaky = [
+      { ...PAGE.decisions[0], question: `Rotate ${syntheticKey()}?` },
+      { ...PAGE.decisions[0], context: `token ${syntheticKey()}` },
+      { ...PAGE.decisions[0], options: [{ id: "accept", label: "Accept", detail: syntheticKey() }, { id: "reject", label: "Reject" }] },
+    ];
+    for (const d of leaky) {
+      const r = await s.call(`${base}/versions`, { body: { ...PAGE, decisions: [d] } });
+      expect(r.status).toBe(422);
+      expect(await r.json()).toEqual({ error: "UNPROCESSABLE", reason: "LAWH.SECRET.GITHUB" });
+    }
+    expect(h.r2.objects.size).toBe(0);
+
+    expect((await s.call(`${base}/versions`, { body: PAGE })).status).toBe(200);
+    const notes = await s.call(`${base}/answers`, { body: { decisionKey: "acceptance", optionId: "accept", expectedSeq: 0, notes: `use ${syntheticKey()}` } });
+    expect(notes.status).toBe(422);
+    expect(await notes.json()).toEqual({ error: "UNPROCESSABLE", reason: "LAWH.SECRET.GITHUB" });
+    const comment = await s.call(`${base}/comments`, { body: { body: `here: ${syntheticKey()}` } });
+    expect(comment.status).toBe(422);
+    expect(await comment.json()).toEqual({ error: "UNPROCESSABLE", reason: "LAWH.SECRET.GITHUB" });
+    // Nothing of it reached the feed.
+    const feed = (await (await s.call(`/api/t/${s.tenant}/events?after=0`)).json()) as { events: { kind: string }[] };
+    expect(feed.events.map((e) => e.kind)).toEqual(["version"]);
+    expect(JSON.stringify(feed)).not.toContain(["gh", "p_"].join(""));
+  });
+
+  it("refuses them from the web forms too, with a plain notice", async () => {
+    const s = await seat("seat_a", "tid_a");
+    await s.call(`/api/t/${s.tenant}/p/site/pages/plan/versions`, { body: PAGE });
+    const pagePath = `/t/${s.tenant}/p/site/pages/plan`;
+    const cookie = await signInBrowser(s, pagePath);
+    const html = await (await web(pagePath, cookie)).text();
+    const csrf = /name="csrf" value="([0-9a-f]+)"/.exec(html)?.[1] ?? "";
+    const decisionId = /name="decisionId" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    const a = await web(`${pagePath}/answer`, cookie, { form: { csrf, decisionId, optionId: "accept", expectedSeq: "0", notes: syntheticKey() } });
+    expect(a.headers.get("location")).toBe(`${pagePath}?m=secret`);
+    const c = await web(`${pagePath}/comment`, cookie, { form: { csrf, body: syntheticKey() } });
+    expect(c.headers.get("location")).toBe(`${pagePath}?m=secret`);
+    const shown = await (await web(`${pagePath}?m=secret`, cookie)).text();
+    expect(shown).toContain("looks like it contains a secret");
+    expect(shown).not.toContain(["gh", "p_"].join(""));
+  });
+});
+
+describe("seat key set fetch", () => {
+  const T0 = 1_800_000_000_000;
+
+  it("follows no redirect, sets a deadline and fails closed on redirects", async () => {
+    expect(await seatKeys(KEYS_URL, T0, iss.fetchKeys)).not.toBeNull();
+    expect(iss.lastInit?.redirect).toBe("manual");
+    expect(iss.lastInit?.signal).toBeInstanceOf(AbortSignal);
+    resetSeatKeyCache();
+    iss.mode = "redirect";
+    expect(await seatKeys(KEYS_URL, T0, iss.fetchKeys)).toBeNull();
+  });
+
+  it("refuses a key set over the byte cap, declared or streamed, and one without an issuer", async () => {
+    for (const mode of ["huge", "huge-streamed", "no-issuer"] as const) {
+      resetSeatKeyCache();
+      iss.mode = mode;
+      expect(await seatKeys(KEYS_URL, T0, iss.fetchKeys), mode).toBeNull();
+    }
+    expect(MAX_KEYS_BYTES).toBeLessThanOrEqual(64 * 1024);
+  });
+
+  it("uses earlier keys while the issuer is down for a bounded time, then fails closed", async () => {
+    const fresh = await seatKeys(KEYS_URL, T0, iss.fetchKeys);
+    expect(fresh).not.toBeNull();
+    for (const mode of ["down", "throws", "redirect", "huge"] as const) {
+      iss.mode = mode;
+      expect(await seatKeys(KEYS_URL, T0 + 10 * 60 * 1000, iss.fetchKeys), mode).toEqual(fresh);
+    }
+    iss.mode = "down";
+    expect(await seatKeys(KEYS_URL, T0 + KEYS_STALE_MAX_MS + 1, iss.fetchKeys)).toBeNull();
+    // Back up: keys are fetched again and seats work.
+    iss.mode = "ok";
+    expect(await seatKeys(KEYS_URL, T0 + KEYS_STALE_MAX_MS + 2, iss.fetchKeys)).not.toBeNull();
+  });
+});
+
+describe("app worker hardening", () => {
+  it("accepts page actions only as POST", async () => {
+    const s = await seat("seat_a", "tid_a");
+    const base = `/api/t/${s.tenant}/p/site/pages/plan`;
+    expect((await s.call(`${base}/versions`, { body: PAGE })).status).toBe(200);
+    for (const action of ["versions", "answers", "comments", "content-url"]) {
+      for (const method of ["GET", "PUT", "DELETE"]) {
+        expect((await s.call(`${base}/${action}`, { method })).status, `${method} ${action}`).toBe(405);
+      }
+    }
+    const content = await s.call(`${base}/content-url`, { body: {} });
+    expect(content.status).toBe(200);
+    expect(((await content.json()) as { url: string }).url.startsWith(`${CONTENT}/s/`)).toBe(true);
+  });
+
+  it("never hands a browser off to a form-action path", () => {
+    const t = "w-0123456789abcdef0123456789abcdef01234567";
+    expect(safeNext(t, `/t/${t}/inbox`)).toBe(`/t/${t}/inbox`);
+    expect(safeNext(t, `/t/${t}/p/site/pages/plan`)).toBe(`/t/${t}/p/site/pages/plan`);
+    expect(safeNext(t, `/t/${t}/p/site/pages/plan/answer`)).toBeNull();
+    expect(safeNext(t, `/t/${t}/p/site/pages/plan/comment`)).toBeNull();
+    expect(safeNext(t, `/t/other/p/site/pages/plan`)).toBeNull();
+    expect(safeNext(t, "https://evil.example/")).toBeNull();
+  });
+
+  it("refuses a CSRF token that differs only slightly, and marks only flagged options as recommended", async () => {
+    const s = await seat("seat_a", "tid_a");
+    const decisions = [
+      { key: "acceptance", question: "Ship?", options: [{ id: "accept", label: "Accept" }, { id: "reject", label: "Reject", recommended: true }] },
+      { key: "plain", question: "Colour?", options: [{ id: "red", label: "Red" }, { id: "blue", label: "Blue" }] },
+    ];
+    await s.call(`/api/t/${s.tenant}/p/site/pages/plan/versions`, { body: { ...PAGE, decisions } });
+    const pagePath = `/t/${s.tenant}/p/site/pages/plan`;
+    const cookie = await signInBrowser(s, pagePath);
+    const html = await (await web(pagePath, cookie)).text();
+    const labels = [...html.matchAll(/<label class="option( recommended)?"><input type="radio" name="optionId" value="([a-z]+)"/g)].map((m) => [m[2], m[1] !== undefined]);
+    expect(labels).toEqual([["accept", false], ["reject", true], ["red", false], ["blue", false]]);
+
+    const csrf = /name="csrf" value="([0-9a-f]+)"/.exec(html)?.[1] ?? "";
+    const decisionId = /name="decisionId" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    const flipped = csrf.slice(0, -1) + (csrf.endsWith("0") ? "1" : "0");
+    for (const bad of [flipped, csrf.slice(0, -1), `${csrf}0`, ""]) {
+      expect((await web(`${pagePath}/answer`, cookie, { form: { csrf: bad, decisionId, optionId: "accept", expectedSeq: "0" } })).status).toBe(403);
+    }
+    expect((await web(`${pagePath}/answer`, cookie, { form: { csrf, decisionId, optionId: "accept", expectedSeq: "0" } })).status).toBe(303);
   });
 });

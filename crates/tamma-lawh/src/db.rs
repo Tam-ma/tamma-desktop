@@ -442,7 +442,10 @@ CREATE TABLE IF NOT EXISTS hosted_outbox (
     page_id TEXT NOT NULL,
     target TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('pending', 'done', 'blocked', 'failed')),
+    -- Sends that got no usable answer (offline, timeout, 5xx, 401): informational only.
     attempts INTEGER NOT NULL DEFAULT 0,
+    -- Hosted CAS conflicts on a queued answer: its own budget, so time offline never uses it up.
+    conflicts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -464,6 +467,14 @@ CREATE TABLE IF NOT EXISTS hosted_decisions (
     remote_seq INTEGER NOT NULL DEFAULT 0,
     pushed_seq INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tenant_id, page_id, decision_key)
+);
+
+-- Hosted Lawh opt-in per Tamma account (`account_key` is a SHA-256 of the account subject).
+-- No row, or enabled = 0: nothing is uploaded for that account.
+CREATE TABLE IF NOT EXISTS hosted_consent (
+    account_key TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    changed_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS hosted_inbound (

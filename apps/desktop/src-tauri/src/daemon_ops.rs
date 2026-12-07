@@ -1190,6 +1190,21 @@ pub enum DaemonOp {
         project: Option<String>,
     },
     LawhHostedSync {},
+    /// The account's hosted Lawh opt-in (default off).
+    LawhHostedConsent {
+        enabled: bool,
+    },
+    /// Saves everything the hosted workspace holds to the Downloads folder.
+    LawhHostedExport {},
+    /// Hard-deletes the hosted workspace (or the person's data in it): the UI confirms first.
+    LawhHostedDeleteWorkspace {
+        #[serde(default)]
+        confirmed: bool,
+    },
+    LawhHostedDeleteAccount {
+        #[serde(default)]
+        confirmed: bool,
+    },
     LawhCommentPost {
         page: String,
         body: String,
@@ -3923,6 +3938,23 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         }
         DaemonOp::LawhHostedStatus {} => "lawh.hosted_status",
         DaemonOp::LawhHostedSync {} => "lawh.hosted_sync",
+        DaemonOp::LawhHostedConsent { enabled } => {
+            m.insert("enabled".into(), json!(enabled));
+            "lawh.hosted_consent"
+        }
+        DaemonOp::LawhHostedExport {} => "lawh.hosted_export",
+        DaemonOp::LawhHostedDeleteWorkspace { confirmed } => {
+            if !confirmed {
+                return Err(bad("deleting hosted Lawh data needs confirmation"));
+            }
+            "lawh.hosted_delete_workspace"
+        }
+        DaemonOp::LawhHostedDeleteAccount { confirmed } => {
+            if !confirmed {
+                return Err(bad("deleting hosted Lawh data needs confirmation"));
+            }
+            "lawh.hosted_delete_account"
+        }
         DaemonOp::LawhHostedView {
             page,
             project,

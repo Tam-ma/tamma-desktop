@@ -15,7 +15,7 @@ import { contentHeaders, DESKTOP_FRAME_ANCESTORS, fetchDestAllowed, parseVersion
 import { contentNotFound } from "./http.js";
 import { contentKey } from "./keys.js";
 import { R2PathError, ScopedBucket } from "./r2-paths.js";
-import type { LawhEnv } from "./runtime.js";
+import { euStub, type LawhEnv } from "./runtime.js";
 import { INTERNAL_TENANT } from "./tenant-do.js";
 
 const PREFIX = /^\/s\/(v1\.[0-9]{1,10}\.[0-9]{1,16}\.[0-9]{1,16}\.[0-9a-f]{64})(\/v\/.+)$/;
@@ -26,7 +26,7 @@ export interface ContentOptions {
 
 export async function handleContent(request: Request, env: LawhEnv, options: ContentOptions): Promise<Response> {
   const url = new URL(request.url);
-  if (url.origin !== env.CONTENT_ORIGIN || env.CONTENT_ORIGIN === env.APP_ORIGIN) return contentNotFound();
+  if (url.origin !== env.CONTENT_ORIGIN || env.CONTENT_ORIGIN === env.APP_ORIGIN || url.protocol !== "https:") return contentNotFound();
   if (request.method !== "GET" && request.method !== "HEAD") return contentNotFound();
   if (url.search !== "" || request.headers.has("authorization") || request.headers.has("cookie")) return contentNotFound();
   const m = PREFIX.exec(url.pathname);
@@ -37,7 +37,7 @@ export async function handleContent(request: Request, env: LawhEnv, options: Con
   const isHtml = /\.html?$/i.test(coords.file);
   if (!fetchDestAllowed(request.headers.get("sec-fetch-dest"), isHtml)) return contentNotFound();
 
-  const stub = env.TENANT_DO.get(env.TENANT_DO.idFromName(coords.tenantId));
+  const stub = euStub(env.TENANT_DO, coords.tenantId);
   const r = await stub.fetch(
     new Request("https://tenant.internal/op", {
       method: "POST",

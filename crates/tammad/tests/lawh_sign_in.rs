@@ -3,8 +3,10 @@
 //! * Signed out: every `lawh.*` call is refused with `LAWH.SIGNED_OUT` (Desktop hides the
 //!   Decisions tab and answers decisions inline through `task.respond`); `lawh.hosted_status`
 //!   still answers so Desktop can tell.
-//! * Signed in: local Lawh works, and hosted requests carry the stored seat plus a DPoP proof
-//!   from this device's key, bound to the request path and the seat.
+//! * Signed in but not opted in (the default): still no Lawh (`LAWH.NOT_ENABLED`) and nothing
+//!   is sent; the status says `optedIn: false`.
+//! * Opted in: local Lawh works, and hosted requests carry the stored seat plus a DPoP proof
+//!   from this device's key, bound to the request path and the seat. Opting out stops it again.
 #![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -94,6 +96,27 @@ async fn lawh_is_only_for_people_signed_in_with_a_tamma_account() {
     )
     .await
     .unwrap();
+    // Signed in, hosted Lawh is still off until the person turns it on.
+    for (method, params) in [
+        ("lawh.workspaces", json!({})),
+        ("lawh.hosted_view", json!({"page": "p"})),
+        ("lawh.hosted_sync", json!({})),
+    ] {
+        let e = c.call(method, params).await.unwrap_err();
+        assert_eq!(code(&e), "LAWH.NOT_ENABLED", "{method}");
+    }
+    let status = c.call("lawh.hosted_status", json!({})).await.unwrap();
+    assert_eq!(status["signedIn"], true);
+    assert_eq!(status["optedIn"], false);
+    assert!(
+        heads.lock().unwrap().is_empty(),
+        "nothing is sent before opt-in"
+    );
+    let on = c
+        .call("lawh.hosted_consent", json!({"enabled": true}))
+        .await
+        .unwrap();
+    assert_eq!(on["optedIn"], true);
     let ws = c.call("lawh.workspaces", json!({})).await.unwrap();
     assert_eq!(ws["workspaces"][0]["kind"], "personal");
     let status = c.call("lawh.hosted_sync", json!({})).await.unwrap();
@@ -126,5 +149,18 @@ async fn lawh_is_only_for_people_signed_in_with_a_tamma_account() {
     assert_eq!(claims["htm"], "GET");
     assert_eq!(claims["htu"], "/api/me");
     assert!(claims["ath"] == tamma_brain_client::device::access_hash(&seat));
+
+    // Turned off again: Lawh is refused at once and nothing more is sent.
+    let sent = heads.lock().unwrap().len();
+    let off = c
+        .call("lawh.hosted_consent", json!({"enabled": false}))
+        .await
+        .unwrap();
+    assert_eq!(off["optedIn"], false);
+    let e = c.call("lawh.inbox", json!({})).await.unwrap_err();
+    assert_eq!(code(&e), "LAWH.NOT_ENABLED");
+    let status = c.call("lawh.hosted_status", json!({})).await.unwrap();
+    assert_eq!(status["optedIn"], false);
+    assert_eq!(heads.lock().unwrap().len(), sent);
     d.shutdown().await;
 }

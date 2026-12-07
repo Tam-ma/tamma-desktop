@@ -26,11 +26,17 @@ async function sha(text: Uint8Array): Promise<string> {
   return b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(text))));
 }
 
+/** How the test issuer's key endpoint behaves. */
+export type IssuerMode = "ok" | "down" | "redirect" | "huge" | "huge-streamed" | "no-issuer" | "throws";
+
 export interface Issuer {
   readonly keySet: SeatKeySet;
   readonly fetchKeys: FetchLike;
   /** Count of key-set fetches (cache behaviour). */
   fetches: number;
+  /** The request options of the last fetch. */
+  lastInit: RequestInit | null;
+  mode: IssuerMode;
   mint(o: { sub: string; tid: string; jkt: string; nowMs: number; ttlS?: number; iss?: string; aud?: string; kid?: string }): Promise<string>;
 }
 
@@ -38,13 +44,42 @@ export async function issuer(): Promise<Issuer> {
   const pair = await keyPair();
   const pub = b64url(await rawPublic(pair.publicKey));
   const keySet: SeatKeySet = { issuer: ISSUER, audience: "tamma-brain", keys: [{ kid: "seat-1", public_key_b64url: pub }] };
+  const document = () => ({ ...keySet, active_kid: "seat-1", keys: keySet.keys.map((k) => ({ ...k, alg: "EdDSA" })) });
   const out: Issuer = {
     keySet,
     fetches: 0,
-    fetchKeys: async (url: string) => {
+    lastInit: null,
+    mode: "ok",
+    fetchKeys: async (url: string, init: RequestInit) => {
       out.fetches += 1;
-      if (url !== KEYS_URL) return { ok: false, json: async () => ({}) };
-      return { ok: true, json: async () => ({ ...keySet, active_kid: "seat-1", keys: keySet.keys.map((k) => ({ ...k, alg: "EdDSA" })) }) };
+      out.lastInit = init;
+      const headers = { "content-type": "application/json" };
+      if (url !== KEYS_URL) return new Response("{}", { status: 404, headers });
+      switch (out.mode) {
+        case "down":
+          return new Response("{}", { status: 503, headers });
+        case "throws":
+          throw new TypeError("network down");
+        case "redirect":
+          return new Response(null, { status: 302, headers: { location: "https://elsewhere.example/keys.json" } });
+        case "huge":
+          return new Response(JSON.stringify({ ...document(), pad: "x".repeat(70 * 1024) }), { status: 200, headers });
+        case "huge-streamed": {
+          const chunk = new TextEncoder().encode(" ".repeat(16 * 1024));
+          let left = 8;
+          const body = new ReadableStream<Uint8Array>({
+            pull(c) {
+              if (left-- > 0) c.enqueue(chunk);
+              else c.close();
+            },
+          });
+          return new Response(body, { status: 200, headers });
+        }
+        case "no-issuer":
+          return new Response(JSON.stringify({ ...document(), issuer: "" }), { status: 200, headers });
+        default:
+          return new Response(JSON.stringify(document()), { status: 200, headers });
+      }
     },
     async mint(o) {
       const iat = Math.floor(o.nowMs / 1000);

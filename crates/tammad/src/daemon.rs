@@ -310,7 +310,13 @@ impl DaemonConfig {
             decision_vault,
             saqr_vault,
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
-            lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
+            lawh: {
+                let mut lawh = tamma_lawh::LawhConfig::new(state_root.path().join("lawh"));
+                // Hosted uploads never carry context-store content (Store B).
+                lawh.hosted_minimizer =
+                    tamma_lawh::Minimizer::local(Some(state_root.context_dir()));
+                lawh
+            },
             lawh_sign_in_required: !test_harness,
             lawh_hosted_origin: crate::ipc::lawh_hosted::configured_origin(),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),

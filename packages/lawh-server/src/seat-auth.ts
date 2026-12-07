@@ -24,6 +24,11 @@ import { b64url, fromB64url, toHex, utf8 } from "@tamma/lawh-viewer";
 export const SEAT_AUDIENCE = "tamma-brain";
 export const DPOP_WINDOW_MS = 2 * 60 * 1000;
 const KEYS_TTL_MS = 5 * 60 * 1000;
+/** Keys fetched earlier stay usable this long while the issuer is unreachable, then fail closed. */
+export const KEYS_STALE_MAX_MS = 30 * 60 * 1000;
+/** The key-set document is tiny; anything larger is refused before it is parsed. */
+export const MAX_KEYS_BYTES = 64 * 1024;
+const KEYS_FETCH_TIMEOUT_MS = 5000;
 const MAX_JWT = 4096;
 const SEAT_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -48,7 +53,40 @@ export interface SeatIdentity {
   readonly jti: string;
 }
 
-export type FetchLike = (url: string) => Promise<{ ok: boolean; json(): Promise<unknown> }>;
+/** `fetch` (or a test stand-in): called with the hardened request options below. */
+export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
+
+/** Request options for the key-set fetch: no redirects followed, a short deadline. */
+export function keysRequestInit(): RequestInit {
+  return { headers: { accept: "application/json" }, redirect: "manual", signal: AbortSignal.timeout(KEYS_FETCH_TIMEOUT_MS) };
+}
+
+/** Reads at most `cap` bytes of a body (`null` when it is larger), never buffering more. */
+async function readCapped(res: Response, cap: number): Promise<Uint8Array | null> {
+  const declared = Number(res.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > cap) return null;
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > cap) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.byteLength;
+  }
+  return out;
+}
 
 let cached: { url: string; at: number; set: SeatKeySet } | null = null;
 
@@ -60,7 +98,7 @@ export function resetSeatKeyCache(): void {
 function parseKeySet(v: unknown): SeatKeySet | null {
   if (typeof v !== "object" || v === null) return null;
   const o = v as Record<string, unknown>;
-  if (typeof o["issuer"] !== "string" || !Array.isArray(o["keys"])) return null;
+  if (typeof o["issuer"] !== "string" || o["issuer"].trim().length === 0 || !Array.isArray(o["keys"])) return null;
   const keys: SeatKey[] = [];
   for (const k of o["keys"] as unknown[]) {
     const r = (k ?? {}) as Record<string, unknown>;
@@ -72,20 +110,35 @@ function parseKeySet(v: unknown): SeatKeySet | null {
   return { issuer: o["issuer"], audience: typeof o["audience"] === "string" ? o["audience"] : SEAT_AUDIENCE, keys };
 }
 
-/** The issuer's current seat keys, cached for five minutes per isolate. */
+/**
+ * The issuer's current seat keys, cached for five minutes per isolate. The fetch follows no
+ * redirect, has a short deadline and reads at most {@link MAX_KEYS_BYTES}. While the issuer is
+ * unreachable (or answers with something unusable) keys fetched earlier stay in use for up to
+ * {@link KEYS_STALE_MAX_MS} after that fetch; after that every seat is refused (fail closed).
+ */
 export async function seatKeys(url: string | undefined, now: number, fetchKeys: FetchLike): Promise<SeatKeySet | null> {
   if (!url || !url.startsWith("https://")) return null;
   if (cached && cached.url === url && now - cached.at < KEYS_TTL_MS) return cached.set;
+  const stale = (): SeatKeySet | null => (cached && cached.url === url && now - cached.at < KEYS_STALE_MAX_MS ? cached.set : null);
   try {
-    const res = await fetchKeys(url);
-    if (!res.ok) return cached?.url === url ? cached.set : null;
-    const set = parseKeySet(await res.json());
-    if (!set) return null;
+    const res = await fetchKeys(url, keysRequestInit());
+    // A redirect (3xx, or an opaque redirect from `redirect: "manual"`) is never followed.
+    if (String(res.type) === "opaqueredirect" || res.status === 0 || (res.status >= 300 && res.status < 400) || !res.ok) return stale();
+    const bytes = await readCapped(res, MAX_KEYS_BYTES);
+    if (!bytes) return stale();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      return stale();
+    }
+    const set = parseKeySet(parsed);
+    if (!set) return stale();
     cached = { url, at: now, set };
     return set;
   } catch {
-    // Issuer briefly unreachable: keep using keys fetched earlier (they only ever rotate in).
-    return cached?.url === url ? cached.set : null;
+    // Issuer briefly unreachable or too slow: keys fetched earlier, for a bounded time.
+    return stale();
   }
 }
 

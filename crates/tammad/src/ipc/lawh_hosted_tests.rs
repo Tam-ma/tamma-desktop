@@ -16,6 +16,7 @@ const REMOTE: &str = "w-0123456789abcdef0123456789abcdef01234567";
 const ACCOUNT: &str = "u-me";
 const WHO: &str = "local-uid:test";
 const CONTENT: &str = "http://localhost:9";
+const HUGE: &str = "__huge__";
 
 #[derive(Default)]
 struct Mock {
@@ -27,6 +28,14 @@ struct Mock {
     /// (method, path, body) of every authenticated request.
     log: Vec<(String, String, Value)>,
     unauthenticated: usize,
+    /// 503 for every POST only (the feed still answers).
+    fail_posts: bool,
+    /// `/api/me` answers with a body larger than the transport reads.
+    huge: bool,
+    /// `content-url` reports the app origin as the content origin.
+    content_on_app_origin: bool,
+    /// Hosted erasures served.
+    erased: usize,
 }
 
 impl Mock {
@@ -55,7 +64,7 @@ impl Mock {
         headers: &BTreeMap<String, String>,
         body: &Value,
     ) -> (u16, Value) {
-        if self.offline {
+        if self.offline || (self.fail_posts && method == "POST") {
             return (503, json!({"error": "UNAVAILABLE"}));
         }
         let authed = headers
@@ -70,10 +79,32 @@ impl Mock {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         self.log
             .push((method.to_owned(), path.to_owned(), body.clone()));
+        if path == "/api/me" && self.huge {
+            // `serve` answers this with an over-cap content length and no body.
+            return (200, json!(HUGE));
+        }
         if path == "/api/me" {
             return (
                 200,
                 json!({"tenantId": REMOTE, "account": ACCOUNT, "role": "owner", "appOrigin": origin, "contentOrigin": CONTENT}),
+            );
+        }
+        if method == "DELETE"
+            && (path == format!("/api/t/{REMOTE}") || path == format!("/api/t/{REMOTE}/account"))
+        {
+            self.erased += 1;
+            self.events.clear();
+            self.versions.clear();
+            return (
+                200,
+                json!({"erased": true, "counts": {"pages": 1, "answers": 0, "comments": 0}, "blobsDeleted": 1, "blobsPending": 0}),
+            );
+        }
+        if path == format!("/api/t/{REMOTE}/export") {
+            return (
+                200,
+                json!({"format": "tamma-lawh-export/v1", "tenantId": REMOTE, "retentionDays": 365, "members": [{"account": ACCOUNT, "role": "owner"}],
+                       "pages": self.versions.keys().map(|k| json!({"page": k, "versions": []})).collect::<Vec<_>>(), "events": self.events, "audit": []}),
             );
         }
         let base = format!("/api/t/{REMOTE}/");
@@ -151,6 +182,12 @@ impl Mock {
                 );
                 json!({"commentId": format!("cm{seq}"), "seq": seq})
             }
+            "content-url" if self.content_on_app_origin => {
+                return (
+                    200,
+                    json!({"url": format!("{origin}/s/abc"), "expiresAt": 2, "contentOrigin": origin, "webUrl": format!("{origin}/t/{REMOTE}/p/{project}/pages/{page}"), "version": 1}),
+                );
+            }
             "content-url" => {
                 return (
                     200,
@@ -221,6 +258,12 @@ async fn serve(mock: Arc<Mutex<Mock>>) -> String {
                     .lock()
                     .unwrap()
                     .handle(&origin, &method, &target, &headers, &body);
+                if out == json!(HUGE) {
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", MAX_RESPONSE_BYTES + 1);
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                    return;
+                }
                 let text = out.to_string();
                 let resp = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}", text.len());
                 let _ = sock.write_all(resp.as_bytes()).await;
@@ -233,9 +276,18 @@ async fn serve(mock: Arc<Mutex<Mock>>) -> String {
 
 struct TestAuth(AtomicBool);
 
+/// The consent key of the test account.
+fn test_key() -> String {
+    account_key_for("test-subject")
+}
+
 impl HostedAuth for TestAuth {
     fn signed_in(&self) -> bool {
         self.0.load(Ordering::SeqCst)
+    }
+
+    fn account_key(&self) -> Option<String> {
+        self.signed_in().then(test_key)
     }
 
     fn headers<'a>(
@@ -260,6 +312,8 @@ struct Fx {
     mock: Arc<Mutex<Mock>>,
     origin: String,
     auth: Arc<TestAuth>,
+    /// Lawh events (`WORKSPACE.HOSTED.*` audit records among them).
+    events: Arc<Mutex<Vec<tamma_lawh::LawhEvent>>>,
 }
 
 impl Fx {
@@ -271,15 +325,38 @@ impl Fx {
             mock,
             origin,
             auth: Arc::new(TestAuth(AtomicBool::new(true))),
+            events: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Opens Lawh and a transport over the same directory (a fresh process after a restart).
+    /// Opens with hosted Lawh turned on for the test account (what every sync test assumes).
     fn open(&self) -> (Arc<Lawh>, Arc<HostedSync>) {
+        let (lawh, sync) = self.open_off();
+        lawh.set_hosted_consent(WHO, &test_key(), true).unwrap();
+        (lawh, sync)
+    }
+
+    fn event_types(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.event_type.clone())
+            .collect()
+    }
+
+    /// Opens Lawh and a transport over the same directory (a fresh process after a restart),
+    /// without touching the account's hosted Lawh choice.
+    fn open_off(&self) -> (Arc<Lawh>, Arc<HostedSync>) {
+        let events = self.events.clone();
+        let sink: tamma_lawh::EventSink = Arc::new(move |e: &tamma_lawh::LawhEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        });
         let lawh = Arc::new(
             Lawh::open(
                 tamma_lawh::LawhConfig::new(self.dir.path().join("lawh")),
-                tamma_lawh::null_sink(),
+                sink,
             )
             .unwrap(),
         );
@@ -314,6 +391,24 @@ fn publish(lawh: &Lawh) {
         "lawh.publish",
         json!({"page": "plan", "title": "Plan", "files": [{"path": "index.html", "content": "<h1 id='top'>Plan</h1>"}], "decisions": [{"key": "go", "question": "Go?", "options": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}]}]}),
     );
+}
+
+#[test]
+fn plain_http_to_loopback_needs_the_development_allowance() {
+    assert_eq!(validate_origin_with("http://127.0.0.1:8787", false), None);
+    assert_eq!(validate_origin_with("http://localhost:8787", false), None);
+    assert_eq!(
+        validate_origin_with("https://lawh.example.com", false).as_deref(),
+        Some("https://lawh.example.com")
+    );
+    assert_eq!(
+        validate_origin_with("http://127.0.0.1:8787", true).as_deref(),
+        Some("http://127.0.0.1:8787")
+    );
+    // Release builds without the explicit flag never allow it.
+    if !cfg!(debug_assertions) && std::env::var("TAMMA_LAWH_DEV_LOOPBACK").is_err() {
+        assert!(!loopback_http_allowed());
+    }
 }
 
 #[test]
@@ -403,7 +498,7 @@ async fn the_scanner_keeps_a_secret_on_this_computer() {
     let (lawh, sync) = fx.open();
     publish(&lawh);
     sync.run_once().await.unwrap();
-    let secret = format!(
+    let synthetic_key = format!(
         "{}{}",
         concat!("gh", "p_"),
         "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -411,7 +506,7 @@ async fn the_scanner_keeps_a_secret_on_this_computer() {
     call(
         &lawh,
         "lawh.comment_post",
-        json!({"page": "plan", "body": format!("token {secret}"), "client_id": "c2"}),
+        json!({"page": "plan", "body": format!("token {synthetic_key}"), "client_id": "c2"}),
     );
     sync.run_once().await.unwrap();
     assert!(fx.posts("/comments").is_empty());
@@ -518,4 +613,390 @@ async fn signed_out_nothing_leaves_this_computer() {
     let status = sync.status(WHO).await;
     assert_eq!(status["signedIn"], false);
     assert_eq!(status["linked"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_response_is_refused_before_it_is_parsed() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open();
+    publish(&lawh);
+    fx.mock.lock().unwrap().huge = true;
+    assert_eq!(
+        sync.run_once().await,
+        Err("LAWH.HOSTED.RESPONSE_TOO_LARGE".into())
+    );
+    assert!(fx.posts("/versions").is_empty());
+}
+
+/// A body with no content length (chunked) is capped while it streams in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_body_is_capped_while_it_is_read() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n")
+                    .await;
+                let chunk = vec![b' '; 4 * 1024];
+                for _ in 0..40 {
+                    let head = format!("{:x}\r\n", chunk.len());
+                    if sock.write_all(head.as_bytes()).await.is_err()
+                        || sock.write_all(&chunk).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+    let res = reqwest::get(format!("http://{addr}/")).await.unwrap();
+    assert!(res.content_length().is_none());
+    assert_eq!(read_capped(res, 64 * 1024).await, Err(Fail::TooLarge));
+    let res = reqwest::get(format!("http://{addr}/")).await.unwrap();
+    assert_eq!(
+        read_capped(res, 256 * 1024).await.map(|b| b.len()),
+        Ok(40 * 4 * 1024)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_push_fails_the_pass_even_when_the_pull_works() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open();
+    publish(&lawh);
+    fx.mock.lock().unwrap().fail_posts = true;
+    // The feed answers, but the queued publish could not go: the pass fails (the loop backs
+    // off) and the change stays queued.
+    assert_eq!(sync.run_once().await, Err("LAWH.HOSTED.HTTP_503".into()));
+    assert!(fx
+        .mock
+        .lock()
+        .unwrap()
+        .log
+        .iter()
+        .any(|(m, p, _)| m == "GET" && p.ends_with("/events")));
+    let status = sync.status(WHO).await;
+    assert_eq!(status["pending"], 1);
+    assert_eq!(status["online"], true);
+    assert_eq!(status["syncError"], "LAWH.HOSTED.HTTP_503");
+    fx.mock.lock().unwrap().fail_posts = false;
+    sync.run_once().await.unwrap();
+    assert_eq!(sync.status(WHO).await["pending"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sign_out_and_account_switch_forget_the_hosted_workspace() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open();
+    publish(&lawh);
+    sync.run_once().await.unwrap();
+    assert_eq!(sync.snapshot().remote_tenant.as_deref(), Some(REMOTE));
+    assert_eq!(sync.status(WHO).await["contentOrigin"], CONTENT);
+
+    // Signed out: the next pass (or the sign-out hook) forgets the workspace and content origin.
+    fx.auth.0.store(false, Ordering::SeqCst);
+    assert_eq!(sync.run_once().await, Err("LAWH.SIGNED_OUT".into()));
+    let s = sync.snapshot();
+    assert_eq!(
+        (s.remote_tenant, s.content_origin, s.live),
+        (None, None, false)
+    );
+    assert!(sync.status(WHO).await.get("contentOrigin").is_none());
+
+    // Signed in again, then another account: forgotten at once, relinked on the next pass.
+    fx.auth.0.store(true, Ordering::SeqCst);
+    sync.run_once().await.unwrap();
+    assert!(sync.snapshot().remote_tenant.is_some());
+    sync.account_changed();
+    assert_eq!(sync.snapshot().remote_tenant, None);
+    assert!(sync.status(WHO).await.get("contentOrigin").is_none());
+    sync.run_once().await.unwrap();
+    assert_eq!(sync.snapshot().remote_tenant.as_deref(), Some(REMOTE));
+
+    // A sign-in poll only resets when the signed-in state flipped.
+    sync.check_account();
+    assert_eq!(sync.snapshot().remote_tenant.as_deref(), Some(REMOTE));
+    fx.auth.0.store(false, Ordering::SeqCst);
+    sync.check_account();
+    assert_eq!(sync.snapshot().remote_tenant, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_socket_closes_on_sign_out() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open();
+    publish(&lawh);
+    sync.run_once().await.unwrap();
+    // A websocket server that never sends anything: only a stop can end the session.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await {
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            });
+        }
+    });
+    let live = HostedSync::new(ws_origin, lawh.clone(), fx.auth.clone(), None).unwrap();
+    live.set_state(|s| s.remote_tenant = Some(REMOTE.to_owned()));
+    let stop = CancellationToken::new();
+    let task = {
+        let live = live.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move { live.live_once(REMOTE, &stop).await })
+    };
+    for _ in 0..100 {
+        if live.snapshot().live {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(live.snapshot().live, "the live socket connected");
+    fx.auth.0.store(false, Ordering::SeqCst);
+    live.account_changed();
+    let connected = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the socket closed on sign-out")
+        .unwrap();
+    assert!(connected);
+    assert!(!live.snapshot().live);
+    drop(sync);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_frame_url_never_sits_on_the_app_origin() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open();
+    publish(&lawh);
+    sync.run_once().await.unwrap();
+    fx.mock.lock().unwrap().content_on_app_origin = true;
+    let view = sync.view(WHO, &json!({"page": "plan"})).await.unwrap();
+    assert_eq!(view["state"], "hosted");
+    assert!(view.get("contentUrl").is_none());
+    assert!(view.get("contentOrigin").is_none());
+    // A URL on another origin than the reported one is dropped too.
+    let c =
+        json!({"url": "https://evil.example/s/abc", "contentOrigin": "https://content.example"});
+    assert_eq!(sync.content_url(&c), None);
+    let c =
+        json!({"url": "https://content.example/s/abc", "contentOrigin": "https://content.example"});
+    assert_eq!(
+        sync.content_url(&c),
+        Some((
+            "https://content.example".to_owned(),
+            "https://content.example/s/abc".to_owned()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_linked_or_sent_until_the_account_opts_in_and_opting_out_stops_it() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open_off();
+    let ws = lawh.personal_tenant(WHO).unwrap().tenant_id;
+    call(
+        &lawh,
+        "lawh.publish",
+        json!({"workspace": ws, "page": "plan", "title": "Plan", "files": [{"path": "index.html", "content": "<h1 id='top'>Plan</h1>"}]}),
+    );
+    assert_eq!(sync.run_once().await.unwrap_err(), "LAWH.NOT_ENABLED");
+    assert!(
+        fx.mock.lock().unwrap().log.is_empty(),
+        "no request before opt-in"
+    );
+    let s = sync.status(WHO).await;
+    assert_eq!(s["optedIn"], false);
+    assert_eq!(s["linked"], false);
+
+    let on = sync
+        .set_consent(WHO, &json!({"enabled": true}))
+        .await
+        .unwrap();
+    assert_eq!(on["optedIn"], true);
+    sync.run_once().await.unwrap();
+    assert_eq!(fx.posts("/versions").len(), 1);
+
+    let off = sync
+        .set_consent(WHO, &json!({"enabled": false}))
+        .await
+        .unwrap();
+    assert_eq!(off["optedIn"], false);
+    call(
+        &lawh,
+        "lawh.publish",
+        json!({"workspace": ws, "page": "plan", "title": "Plan 2", "files": [{"path": "index.html", "content": "<h1 id='top'>Plan 2</h1>"}]}),
+    );
+    let before = fx.mock.lock().unwrap().log.len();
+    assert_eq!(sync.run_once().await.unwrap_err(), "LAWH.NOT_ENABLED");
+    assert_eq!(
+        fx.mock.lock().unwrap().log.len(),
+        before,
+        "nothing more is sent after opting out"
+    );
+    let types = fx.event_types();
+    assert_eq!(
+        types
+            .iter()
+            .filter(|t| *t == "WORKSPACE.HOSTED.CONSENT_CHANGED")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn export_saves_the_whole_hosted_workspace_privately_and_is_recorded() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open();
+    let ws = lawh.personal_tenant(WHO).unwrap().tenant_id;
+    call(
+        &lawh,
+        "lawh.publish",
+        json!({"workspace": ws, "page": "plan", "title": "Plan", "files": [{"path": "index.html", "content": "<h1 id='top'>Plan</h1>"}]}),
+    );
+    sync.run_once().await.unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+    let dir = out_dir.path().to_str().unwrap().to_owned();
+    let out = sync
+        .export(WHO, &json!({"dir": dir}), fx.dir.path())
+        .await
+        .unwrap();
+    assert_eq!(out["pages"], 1);
+    let path = std::path::PathBuf::from(out["path"].as_str().unwrap());
+    assert!(path.starts_with(out_dir.path()));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["format"], "tamma-lawh-export/v1");
+    assert_eq!(saved["events"].as_array().unwrap().len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(sync
+        .export(WHO, &json!({"dir": "relative/dir"}), fx.dir.path())
+        .await
+        .is_err());
+    let audit: Vec<_> = fx
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "WORKSPACE.HOSTED.EXPORTED")
+        .cloned()
+        .collect();
+    assert_eq!(audit.len(), 1);
+    let payload = audit[0].payload.to_string();
+    assert!(
+        !payload.contains(&dir) && !payload.contains("Plan"),
+        "the audit record carries counts only"
+    );
+}
+
+#[tokio::test]
+async fn erasing_deletes_on_the_server_clears_the_local_mirror_and_turns_hosted_off() {
+    for (scope, method_path) in [
+        ("workspace", format!("/api/t/{REMOTE}")),
+        ("account", format!("/api/t/{REMOTE}/account")),
+    ] {
+        let fx = Fx::new().await;
+        let (lawh, sync) = fx.open();
+        let ws = lawh.personal_tenant(WHO).unwrap().tenant_id;
+        call(
+            &lawh,
+            "lawh.publish",
+            json!({"workspace": ws, "page": "plan", "title": "Plan", "files": [{"path": "index.html", "content": "<h1 id='top'>Plan</h1>"}]}),
+        );
+        sync.run_once().await.unwrap();
+        // Something still queued offline is dropped with the mirror.
+        fx.mock.lock().unwrap().fail_posts = true;
+        call(
+            &lawh,
+            "lawh.comment_post",
+            json!({"workspace": ws, "page": "plan", "body": "queued", "client_id": "c1"}),
+        );
+        let _ = sync.run_once().await;
+        assert_eq!(lawh.hosted_status(WHO).unwrap()["pending"], 1);
+        fx.mock.lock().unwrap().fail_posts = false;
+
+        let out = sync.erase(WHO, scope).await.unwrap();
+        assert_eq!(out["erased"], true);
+        assert_eq!(out["optedIn"], false);
+        assert_eq!(out["localQueued"], 2);
+        assert!(fx
+            .mock
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|(m, p, _)| m == "DELETE" && *p == method_path));
+        let st = lawh.hosted_status(WHO).unwrap();
+        assert_eq!(st["linked"], false);
+        assert_eq!(st["pending"], 0);
+        assert!(!sync.opted_in().await);
+        assert_eq!(sync.run_once().await.unwrap_err(), "LAWH.NOT_ENABLED");
+        // Local pages stay on this computer.
+        assert_eq!(
+            lawh.hosted_page(WHO, None, None, "plan").unwrap()["state"],
+            "local"
+        );
+        let erased: Vec<_> = fx
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == "WORKSPACE.HOSTED.ERASED")
+            .cloned()
+            .collect();
+        assert_eq!(erased.len(), 1);
+        assert_eq!(erased[0].payload["scope"], scope);
+    }
+}
+
+#[tokio::test]
+async fn the_background_sync_stays_dormant_until_the_account_opts_in() {
+    let fx = Fx::new().await;
+    let (lawh, sync) = fx.open_off();
+    let ws = lawh.personal_tenant(WHO).unwrap().tenant_id;
+    call(
+        &lawh,
+        "lawh.publish",
+        json!({"workspace": ws, "page": "plan", "title": "Plan", "files": [{"path": "index.html", "content": "<h1 id='top'>Plan</h1>"}]}),
+    );
+    let stop = CancellationToken::new();
+    sync.start(stop.clone());
+    sync.kick();
+    tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
+    assert!(
+        fx.mock.lock().unwrap().log.is_empty(),
+        "no pass, link or socket before opt-in"
+    );
+    assert_eq!(
+        lawh.hosted_status(WHO).unwrap()["linked"],
+        false,
+        "nothing is backfilled"
+    );
+
+    sync.set_consent(WHO, &json!({"enabled": true}))
+        .await
+        .unwrap();
+    let mut sent = false;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if !fx.posts("/versions").is_empty() {
+            sent = true;
+            break;
+        }
+    }
+    assert!(sent, "the opt-in starts the mirror");
+    stop.cancel();
 }

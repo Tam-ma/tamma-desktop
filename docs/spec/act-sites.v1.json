@@ -2943,6 +2943,26 @@
     {
       "count": 1,
       "events": [
+        "WORKSPACE.HOSTED.ERASED"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_forget",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKSPACE.HOSTED.ERASED"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_forget",
+      "kind": "durable_state",
+      "site": "tx.execute(&format!(\"DELETE FROM {table} WHERE tenant_id = ?1\"), [t])?;"
+    },
+    {
+      "count": 1,
+      "events": [
         "(event via helper)"
       ],
       "file": "crates/tamma-lawh/src/hosted.rs",
@@ -3031,6 +3051,16 @@
       "function": "insert_op",
       "kind": "durable_state",
       "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKSPACE.HOSTED.CONSENT_CHANGED"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "set_hosted_consent",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -8152,6 +8182,22 @@
       "function": "new",
       "kind": "network",
       "site": "let http = reqwest::Client::builder()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/ipc/lawh_hosted.rs",
+      "function": "read_capped",
+      "kind": "network",
+      "site": "async fn read_capped(mut res: reqwest::Response, cap: usize) -> Result<Vec<u8>, Fail> {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/ipc/lawh_hosted.rs",
+      "function": "write_private",
+      "kind": "fs_write",
+      "site": "let mut opts = std::fs::OpenOptions::new();"
     },
     {
       "count": 1,

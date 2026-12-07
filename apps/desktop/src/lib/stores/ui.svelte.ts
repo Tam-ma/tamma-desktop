@@ -76,8 +76,8 @@ const DOCK_MODES: readonly DockMode[] = ["open", "collapsed", "maximized"];
 
 /** Returns true when `tab` is visible for the active host experimental flags. */
 export function isRightTabEnabled(tab: RightTab, experimental: readonly string[] = i18n.experimental): boolean {
-  // Lawh is only for people signed in with a Tamma account: signed out, no Decisions tab.
-  if (tab === "lawh" && !lawhAccess.signedIn) return false;
+  // Lawh is only for signed-in people who turned it on: otherwise, no Decisions tab.
+  if (tab === "lawh" && !lawhAccess.on) return false;
   const flag = EXPERIMENTAL_RIGHT_TABS[tab];
   if (!flag) return true;
   return experimental.some((f) => f.trim().toLowerCase() === flag);
@@ -369,8 +369,8 @@ export class UiStore {
 
   /** Open the Decisions pane on this decision's card. */
   openDecision(decisionId: string): void {
-    // Signed out the decision is answered inline in the chat; there is no pane to open.
-    if (!lawhAccess.signedIn) return;
+    // Signed out (or turned off) the decision is answered inline in the chat; no pane to open.
+    if (!lawhAccess.on) return;
     this.focusDecision = decisionId;
     this.focusDecisionRequest += 1;
     this.openRight("lawh");

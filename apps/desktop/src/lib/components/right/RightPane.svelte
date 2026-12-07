@@ -57,7 +57,7 @@
     return d && d.pageId && d.source !== "task" && !d.id.startsWith("task-") ? { pageId: d.pageId, workspace: d.workspace } : null;
   });
   $effect(() => {
-    if (daemon.connection.phase !== "connected" || ui.rightTab !== "lawh" || !lawhAccess.signedIn) return;
+    if (daemon.connection.phase !== "connected" || ui.rightTab !== "lawh" || !lawhAccess.on) return;
     void hostedLawh.refreshStatus();
     const page = topPage;
     if (page) void hostedLawh.view(page.pageId, page.workspace);
@@ -210,12 +210,10 @@
     }
   });
 
+  /** The hosted bar has its own "Open in browser": the toolbar button steps aside for it. */
+  const hostedBar = $derived(ui.rightTab === "lawh" && lawhAccess.on && hostedLawh.status?.configured === true);
+
   async function openExternally(): Promise<void> {
-    // Signed in, a Lawh page opens on hosted Lawh in the browser (signed in there too).
-    if (ui.rightTab === "lawh" && hostedLawh.status?.configured) {
-      await hostedLawh.openInBrowser(topPage?.pageId);
-      return;
-    }
     const target = externalTarget;
     if (!target) return;
     externalError = null;
@@ -281,14 +279,16 @@
         </button>
         Auto-open
       </label>
-      <button type="button" class="btn btn-sm ml-auto" disabled={!externalTarget} onclick={() => void openExternally()} title={externalTarget ? (externalTarget.kind === "simulator" ? "Open in Simulator.app" : "Open in the system browser") : "Nothing to open for this tab yet"}>
-        Open Externally ↗
-      </button>
+      {#if !hostedBar}
+        <button type="button" class="btn btn-sm ml-auto" disabled={!externalTarget} onclick={() => void openExternally()} title={externalTarget ? (externalTarget.kind === "simulator" ? "Open in Simulator.app" : "Open in the system browser") : "Nothing to open for this tab yet"} data-testid="right-open-externally">
+          Open Externally ↗
+        </button>
+      {/if}
     </div>
     {#if externalError}<p class="border-b border-line bg-danger/10 px-3 py-1.5 text-xs text-danger" role="alert">{externalError}</p>{/if}
 
     <!-- Lawh (signed in with a Tamma account only) -------------------------->
-    {#if lawhAccess.signedIn}
+    {#if lawhAccess.on}
     <Tabs.Content value="lawh" class="min-h-0 flex-1 overflow-y-auto p-3">
       <div class="flex flex-col gap-3">
         <div class="flex flex-wrap items-center gap-2" data-testid="lawh-hosted-bar">
@@ -332,20 +332,10 @@
         {#if projectDecisions[0]}
           {@const top = projectDecisions[0]}
           {#if hostedView?.contentUrl}
-            <LawhFrame contentUrl={hostedView.contentUrl} origin={hostedView.contentOrigin} title={top.title} height="14rem" />
+            <LawhFrame contentUrl={hostedView.contentUrl} origin={hostedView.contentOrigin} title={top.title} height="12rem" />
           {:else if top.contentUrl || (top.source !== "task" && !top.id.startsWith("task-") && !top.documentBody && !top.documentId)}
             <LawhFrame contentUrl={top.contentUrl} title={top.title} height="14rem" />
           {/if}
-        {/if}
-        {#if topPage}
-          <form class="flex flex-col gap-1.5" onsubmit={(e) => void postComment(e)} data-testid="lawh-comment-form">
-            <label class="text-2xs font-medium text-muted" for="lawh-comment">{i18n.t("lawh.commentLabel")}</label>
-            <textarea {...plainText} id="lawh-comment" rows="2" maxlength="4000" class="min-h-14 w-full resize-y rounded-control border border-border bg-bg px-2.5 py-1.5 text-xs outline-none placeholder:text-faint focus:border-accent" placeholder={i18n.t("lawh.commentPlaceholder")} bind:value={commentDraft}></textarea>
-            <div class="flex items-center gap-2">
-              {#if commentNote}<span class="text-2xs text-ok" role="status">{commentNote}</span>{/if}
-              <button type="submit" class="btn btn-sm ml-auto" disabled={!commentDraft.trim() || commentBusy} data-testid="lawh-comment-send"><Icon name="message" size={12} />{i18n.t("lawh.commentSend")}</button>
-            </div>
-          </form>
         {/if}
         {#if projectDecisions.length}
           {#each projectDecisions as d (d.id)}
@@ -356,6 +346,17 @@
             <Icon name="vote" size={26} class="text-faint" />
             {i18n.t("right.lawhEmpty")}
           </div>
+        {/if}
+        <!-- Comments sit below the cards, so a card and its sticky footer never start below the fold. -->
+        {#if topPage}
+          <form class="flex flex-col gap-1.5 border-t border-line pt-3" onsubmit={(e) => void postComment(e)} data-testid="lawh-comment-form">
+            <label class="text-2xs font-medium text-muted" for="lawh-comment">{i18n.t("lawh.commentLabel")}</label>
+            <textarea {...plainText} id="lawh-comment" rows="2" maxlength="4000" class="min-h-14 w-full resize-y rounded-control border border-border bg-bg px-2.5 py-1.5 text-xs outline-none placeholder:text-faint focus:border-accent" placeholder={i18n.t("lawh.commentPlaceholder")} bind:value={commentDraft}></textarea>
+            <div class="flex items-center gap-2">
+              {#if commentNote}<span class="text-2xs text-ok" role="status">{commentNote}</span>{/if}
+              <button type="submit" class="btn btn-sm ml-auto" disabled={!commentDraft.trim() || commentBusy} data-testid="lawh-comment-send"><Icon name="message" size={12} />{i18n.t("lawh.commentSend")}</button>
+            </div>
+          </form>
         {/if}
         {#if daemon.state.decisions.length || daemon.approvals.length}
           <button type="button" class="btn btn-sm btn-ghost self-center" onclick={() => ui.openView("inbox")}><Icon name="inbox" size={13} />All decisions in Reading Room</button>

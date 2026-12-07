@@ -135,8 +135,8 @@
 <section class="flex flex-col gap-2" aria-label={i18n.t("lawh.frameRegion", { title })} data-testid="lawh-frame-host">
   {#if plan.ok}
     <iframe bind:this={frame} id="lawh-frame-{uid}" class="w-full rounded-lg border border-line bg-bg" style:height title={title} data-testid="lawh-frame"></iframe>
-    <div class="flex flex-wrap items-center gap-2 text-2xs text-muted">
-      <Icon name="shield" size={12} /><span>{i18n.t("lawh.sandboxNote")}</span>
+    <div class="flex items-start gap-1.5 text-2xs text-muted">
+      <Icon name="shield" size={12} class="mt-0.5 shrink-0" /><span class="min-w-0 flex-1">{i18n.t("lawh.sandboxNote")}</span>
       {#if dropped > 0}<span class="text-warn" data-testid="lawh-dropped">{i18n.t("lawh.dropped", { count: dropped })}</span>{/if}
     </div>
     {#if outline.length}

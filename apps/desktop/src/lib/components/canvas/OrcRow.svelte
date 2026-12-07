@@ -143,9 +143,22 @@
 {:else if item.kind === "decision"}
   {@const decision = daemon.state.decisions.find(d => item.kind === "decision" && d.id === item.decisionId)}
   {@const decided = decision ? decidedRowLabel(decision) : null}
-  {#if !lawhAccess.signedIn && decision}
+  {#if !lawhAccess.on}
     <!-- Signed out there is no Lawh: the decision is answered right here (task.respond resumes the gate). -->
-    <div class="thread-col py-1.5" data-testid="orc-row-inline-decision"><DecisionCard {decision} compact /></div>
+    {#if decision}
+      <div class="thread-col py-1.5" data-testid="orc-row-inline-decision"><DecisionCard {decision} compact /></div>
+    {:else}
+      <!-- Not loaded yet: no button (there is no Decisions pane to open while signed out). -->
+      <div class="thread-col py-1.5" data-testid="orc-row-inline-loading">
+        <div class="flex items-center gap-3 rounded-card border border-line bg-surface px-3.5 py-2.5 text-[13px]">
+          <Icon name={item.severity === "always_escalate" ? "alert" : "flag"} size={15} class="shrink-0 {item.severity === 'always_escalate' ? 'text-danger' : 'text-warn'}" />
+          <div class="min-w-0 flex-1">
+            {plainDecisionTitle(item.title, undefined)}
+            <p class="mt-1 text-xs text-muted" role="status">{i18n.t("decision.planLoading")}</p>
+          </div>
+        </div>
+      </div>
+    {/if}
   {:else}
   <div class="thread-col py-1.5">
     <div class="flex items-center gap-3 rounded-card border border-line bg-surface px-3.5 py-2.5 text-[13px]">

@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 400 | 386 |
-| network | 101 | 101 |
-| durable_state | 643 | 257 |
-| **all** | **1147** | **744** |
+| fs_write | 401 | 387 |
+| network | 102 | 102 |
+| durable_state | 646 | 257 |
+| **all** | **1152** | **746** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -293,7 +293,7 @@ acts **Tamma itself** performs outside a turn.
 | `events.rs` | `emit`: 2 durable_state | (event via helper) [READING_ROOM.AGENT.PAIRED, READING_ROOM.AGENT.REVOKED, READING_ROOM.ANSWER.RECORDED, READING_ROOM.BLOB.REAPED, READING_ROOM.DECISION.REVISED, READING_ROOM.DECISION.SETTLED, …] |
 | `external.rs` | `external_enqueue`: 1 durable_state; `external_ingest`: 3 durable_state; `external_link`: 1 durable_state; `external_unlink`: 4 durable_state | LAWH.EXTERNAL.ALREADY_LINKED, READING_ROOM.EXTERNAL.LINKED, READING_ROOM.EXTERNAL.UNLINKED [LAWH.EXTERNAL.ORIGIN_INVALID, LAWH.EXTERNAL.PRIVATE_DESTINATION, LAWH.EXTERNAL.RESOLVE_FAILED] |
 | `gates.rs` | `finish_resume`: 2 durable_state; `gate_bind`: 1 durable_state; `on_settled`: 2 durable_state | LAWH.DECISION.WITHDRAWN, LAWH.GATE.UNTYPED_PUBLICATION, READING_ROOM.GATE.BOUND, READING_ROOM.GATE.RESUMED |
-| `hosted.rs` | `apply_answer`: 1 durable_state; `hosted_apply`: 2 durable_state; `hosted_finish`: 1 durable_state; `hosted_link`: 6 durable_state; `hosted_sent`: 6 durable_state; `insert_op`: 1 durable_state | (event via helper) [LAWH.HOSTED.GONE, LAWH.HOSTED.KIND, LAWH.HOSTED.NOTES_ONLY, LAWH.HOSTED.OTHER_ACCOUNT, LAWH.HOSTED.SLUG, LAWH.HOSTED.UNAUTHENTICATED, …] |
+| `hosted.rs` | `apply_answer`: 1 durable_state; `hosted_apply`: 2 durable_state; `hosted_finish`: 1 durable_state; `hosted_forget`: 2 durable_state; `hosted_link`: 6 durable_state; `hosted_sent`: 6 durable_state; `insert_op`: 1 durable_state; `set_hosted_consent`: 1 durable_state | (event via helper), WORKSPACE.HOSTED.CONSENT_CHANGED, WORKSPACE.HOSTED.ERASED [LAWH.HOSTED.EMPTY, LAWH.HOSTED.GONE, LAWH.HOSTED.KIND, LAWH.HOSTED.NOTES_ONLY, LAWH.HOSTED.OTHER_ACCOUNT, LAWH.HOSTED.SLUG, …] |
 | `live.rs` | `live_attach`: 2 durable_state | none [LAWH.LIVE.TICKET_INVALID] |
 | `publish.rs` | `gc`: 2 durable_state; `index_page`: 3 durable_state; `publish_commit`: 7 durable_state; `publish_start`: 2 durable_state; `publish_upload`: 1 durable_state; `reap_staging`: 1 durable_state; `reject_upload`: 1 durable_state; `revoke_version`: 1 durable_state; `upsert_page`: 1 durable_state | LAWH.CONTENT.SECRET_DETECTED, LAWH.UPLOAD.ALREADY_STAGED, LAWH.UPLOAD.DIGEST_MISMATCH, LAWH.UPLOAD.INCOMPLETE, LAWH.UPLOAD.NOT_STAGING, LAWH.UPLOAD.REUSE_LOST, READING_ROOM.BLOB.REAPED, READING_ROOM.LOCAL.PUBLISHED, READING_ROOM.UPLOAD.REJECTED, READING_ROOM.VERSION.COMMITTED, WORKSPACE.GRANT.CHANGED [LAWH.VERSION.CONFLICT] |
 | `service.rs` | `flush`: 1 durable_state; `insert_tenant`: 3 durable_state; `load_root_key`: 2 fs_write; `open`: 1 fs_write; `receipt_store`: 1 durable_state; `restrict`: 1 fs_write; `restrict_file`: 1 fs_write; `rpc_member_set`: 4 durable_state; `rpc_project_create`: 2 durable_state; `rpc_project_grant`: 3 durable_state | LAWH.PROJECT.EXISTS, READING_ROOM.PROJECT.CREATED, WORKSPACE.GRANT.CHANGED, WORKSPACE.TENANT.PROVISIONED [LAWH.AUTH.INVALID, LAWH.FAULT.INJECTED, LAWH.RECEIPT.REUSED] |
@@ -356,7 +356,7 @@ acts **Tamma itself** performs outside a turn.
 | `ipc/gateway/mod.rs` | `<module>`: 1 network; `gateway_rpc_ws`: 1 network; `listen`: 1 network | none |
 | `ipc/gateway/peer_relay.rs` | `<module>`: 1 network; `send_peer_via_relay`: 1 network | none |
 | `ipc/gateway/relay.rs` | `<module>`: 1 network; `connect`: 1 network | none |
-| `ipc/lawh_hosted.rs` | `<module>`: 1 network; `live_once`: 1 network; `new`: 2 network | none [LAWH.HOSTED.BAD_RESPONSE, LAWH.HOSTED.NOT_LINKED, LAWH.HOSTED.OFFLINE, LAWH.HOSTED.TASK] |
+| `ipc/lawh_hosted.rs` | `<module>`: 1 network; `live_once`: 1 network; `new`: 2 network; `read_capped`: 1 network; `write_private`: 1 fs_write | none [LAWH.EXPORT.WRITE_FAILED, LAWH.HOSTED.BAD_RESPONSE, LAWH.HOSTED.NOT_LINKED, LAWH.HOSTED.OFFLINE, LAWH.HOSTED.RESPONSE_TOO_LARGE, LAWH.HOSTED.TASK] |
 | `ipc/native.rs` | `mint`: 3 fs_write | none [COMPUTER_USE.EFFECT.UNCERTAIN] |
 | `ipc/transport.rs` | `accept`: 1 network; `bind`: 2 fs_write, 2 network; `cleanup`: 1 fs_write; `connect`: 2 network | none |
 | `lock.rs` | `open_private`: 1 fs_write; `publish`: 2 fs_write; `release`: 1 fs_write | none |

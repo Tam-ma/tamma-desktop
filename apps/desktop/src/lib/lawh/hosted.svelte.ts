@@ -30,6 +30,8 @@ export interface HostedView {
 export interface HostedStatus {
   configured: boolean;
   signedIn: boolean;
+  /** The account turned "Decisions on the web" on. */
+  optedIn: boolean;
   linked: boolean;
   online: boolean;
   pending: number;
@@ -76,6 +78,7 @@ export function normalizeHostedStatus(raw: unknown): HostedStatus {
   return {
     configured: o["configured"] === true,
     signedIn: o["signedIn"] === true,
+    optedIn: o["optedIn"] === true,
     linked: o["linked"] === true,
     online: o["online"] === true,
     pending: num(o["pending"]),
@@ -104,6 +107,16 @@ class HostedLawh {
   status = $state<HostedStatus | null>(null);
   views = $state<Record<string, HostedView>>({});
   error = $state<string | null>(null);
+  /** The workspace each loaded view was read in (so "Sync now" can reload it). */
+  private viewWorkspace: Record<string, string | undefined> = {};
+
+  /** Sign-out or another account: nothing read for the previous account stays on screen. */
+  forget(): void {
+    this.status = null;
+    this.views = {};
+    this.viewWorkspace = {};
+    this.error = null;
+  }
 
   private call(op: DaemonOp): Promise<unknown> {
     return daemon.request("daemon_call", { op });
@@ -115,17 +128,94 @@ class HostedLawh {
       return;
     }
     try {
-      this.status = normalizeHostedStatus(await this.call({ op: "lawh_hosted_status" }));
+      const raw = await this.call({ op: "lawh_hosted_status" });
+      const status = normalizeHostedStatus(raw);
+      if (!lawhAccess.signedIn) return;
+      this.status = status;
+      // Only a status that states the choice changes it; it starts off (nothing is sent) and
+      // tammad refuses every hosted call until the account turned it on.
+      if (typeof rec(raw)["optedIn"] === "boolean") lawhAccess.enabled = status.optedIn;
     } catch {
       this.status = null;
     }
   }
 
+  /** Reads the signed-in account's choice (the status carries it). */
+  async loadChoice(): Promise<void> {
+    await this.refreshStatus();
+  }
+
+  /** Busy while the choice, an export or an erasure is in flight. */
+  busy = $state(false);
+  /** Where the last export was saved (shown, never opened by itself). */
+  exportedTo = $state<string | null>(null);
+  /** The last data-rights outcome: `erased-workspace`, `erased-account`, or null. */
+  erased = $state<"workspace" | "account" | null>(null);
+  rightsError = $state<string | null>(null);
+
+  /** Turns "Decisions on the web" on or off for this account. Off stops uploads at once. */
+  async setChoice(enabled: boolean): Promise<void> {
+    if (!lawhAccess.signedIn || this.busy) return;
+    this.busy = true;
+    this.rightsError = null;
+    try {
+      const status = normalizeHostedStatus(await this.call({ op: "lawh_hosted_consent", enabled }));
+      lawhAccess.enabled = status.optedIn;
+      if (!status.optedIn) this.forget();
+      this.status = status;
+    } catch (e) {
+      this.rightsError = toTransportError(e).message;
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /** Saves everything the web copy holds (pages, files, decisions, answers, comments, activity,
+   * receipts) to the Downloads folder. */
+  async exportData(): Promise<void> {
+    if (!lawhAccess.signedIn || this.busy) return;
+    this.busy = true;
+    this.rightsError = null;
+    this.exportedTo = null;
+    try {
+      const out = rec(await this.call({ op: "lawh_hosted_export" }));
+      this.exportedTo = typeof out["path"] === "string" ? out["path"] : null;
+    } catch (e) {
+      this.rightsError = toTransportError(e).message;
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /** Deletes the web copy (`workspace`) or this person's data in it (`account`) for good, clears
+   * the local queue and turns web decisions off. The caller has already confirmed. */
+  async erase(scope: "workspace" | "account"): Promise<boolean> {
+    if (!lawhAccess.signedIn || this.busy) return false;
+    this.busy = true;
+    this.rightsError = null;
+    this.erased = null;
+    try {
+      await this.call({ op: scope === "workspace" ? "lawh_hosted_delete_workspace" : "lawh_hosted_delete_account", confirmed: true });
+      lawhAccess.enabled = false;
+      this.forget();
+      this.erased = scope;
+      return true;
+    } catch (e) {
+      this.rightsError = toTransportError(e).message;
+      return false;
+    } finally {
+      this.busy = false;
+    }
+  }
+
   /** Loads the hosted view of a page (keyed by page id). */
   async view(pageId: string, workspace?: string): Promise<HostedView | null> {
-    if (!lawhAccess.signedIn) return null;
+    if (!lawhAccess.on) return null;
+    this.viewWorkspace[pageId] = workspace;
     try {
       const v = normalizeHostedView(await this.call({ op: "lawh_hosted_view", page: pageId, ...(workspace ? { workspace } : {}) }));
+      // Signed out (or switched account) while this was in flight: drop it.
+      if (!lawhAccess.on || !(pageId in this.viewWorkspace)) return null;
       this.views[pageId] = v;
       return v;
     } catch {
@@ -160,12 +250,15 @@ class HostedLawh {
     }
   }
 
+  /** Runs a sync pass now, then reloads every page view on screen (chip and frame update). */
   async syncNow(): Promise<void> {
+    if (!lawhAccess.on) return;
     try {
       this.status = normalizeHostedStatus(await this.call({ op: "lawh_hosted_sync" }));
     } catch {
       /* the chip keeps its last state */
     }
+    await Promise.all(Object.entries(this.viewWorkspace).map(([pageId, workspace]) => this.view(pageId, workspace)));
   }
 }
 

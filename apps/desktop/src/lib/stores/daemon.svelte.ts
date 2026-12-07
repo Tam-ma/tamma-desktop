@@ -1199,7 +1199,7 @@ export class DaemonStore {
   /** Loads confirmed Lawh decisions from `tammad` (`lawh.decisions`). */
   async refreshDecisions(opts: { workspace?: string; project?: string; page?: string; status?: "open" | "answered" | "stale" | "withdrawn" } = {}): Promise<LawhDecision[]> {
     // Signed out there is no Lawh: workflow decisions still arrive as tasks and are answered inline.
-    if (!lawhAccess.signedIn) return [];
+    if (!lawhAccess.on) return [];
     const raw = await this.request("daemon_call", {
       op: {
         op: "lawh_decisions",

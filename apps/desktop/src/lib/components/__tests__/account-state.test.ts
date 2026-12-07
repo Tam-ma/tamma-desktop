@@ -267,7 +267,7 @@ describe("the account page tells one story", () => {
     expect(screen.getByTestId("github-app-notice")).toBeInTheDocument();
     await fireEvent.click(screen.getByTestId("github-app-fix"));
     await screen.findByTestId("github-app-connecting");
-    const names = ops.map((o) => o.op).filter((o) => o !== "brain_status" && o !== "brain_github_status");
+    const names = ops.map((o) => o.op).filter((o) => o !== "brain_status" && o !== "brain_github_status" && o !== "lawh_hosted_status");
     expect(names).toEqual(["brain_configure", "brain_workflow_consent", "brain_device_register", "brain_github_connect_start"]);
     expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Connected to Tamma AI");
   });

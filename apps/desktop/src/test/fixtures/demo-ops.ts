@@ -540,6 +540,15 @@ export class DemoOps {
       case "lawh_hosted_status":
       case "lawh_hosted_sync":
         return this.lawhHostedStatus();
+      case "lawh_hosted_consent":
+        this.lawhOptedIn = op.enabled;
+        return this.lawhHostedStatus();
+      case "lawh_hosted_export":
+        return { path: "/Users/demo/Downloads/tamma-lawh-export-1765000000.json", pages: 3, bytes: 48_211 };
+      case "lawh_hosted_delete_workspace":
+      case "lawh_hosted_delete_account":
+        this.lawhOptedIn = false;
+        return { erased: true, scope: op.op === "lawh_hosted_delete_workspace" ? "workspace" : "account", counts: { pages: 3, answers: 2, comments: 1 }, blobsDeleted: 4, blobsPending: 0, localQueued: 0, optedIn: false };
       case "lawh_hosted_view":
         return this.lawhHostedView(op);
       case "lawh_hosted_open":
@@ -747,9 +756,12 @@ export class DemoOps {
 
   private lawhComments = 0;
 
+  /** The demo account turned web decisions on (the demo shows the Decisions tab). */
+  private lawhOptedIn = true;
+
   /** Hosted Lawh (signed in): the demo workspace is linked, online and fully synced. */
   private lawhHostedStatus(): unknown {
-    return { configured: true, signedIn: true, linked: true, online: true, live: true, pending: 0, blocked: 0, failed: 0, appOrigin: DEMO_LAWH_APP, contentOrigin: DEMO_LAWH_CONTENT };
+    return { configured: true, signedIn: true, optedIn: this.lawhOptedIn, linked: this.lawhOptedIn, online: true, live: true, pending: 0, blocked: 0, failed: 0, appOrigin: DEMO_LAWH_APP, contentOrigin: DEMO_LAWH_CONTENT };
   }
 
   private lawhHostedView(op: Extract<DaemonOp, { op: "lawh_hosted_view" }>): unknown {

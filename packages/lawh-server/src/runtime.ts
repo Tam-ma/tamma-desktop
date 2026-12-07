@@ -20,6 +20,9 @@ export interface SqlStorageLike {
 export interface DurableObjectStorageLike {
   readonly sql: SqlStorageLike;
   transactionSync<T>(closure: () => T): T;
+  /** The scheduled alarm time (ms since epoch), or null. */
+  getAlarm(): Promise<number | null>;
+  setAlarm(scheduledTime: number): Promise<void>;
 }
 
 export interface WebSocketLike {
@@ -44,9 +47,23 @@ export interface DurableObjectStubLike {
   fetch(request: Request): Promise<Response>;
 }
 
+/** Cloudflare data-location jurisdiction. Hosted Lawh only ever uses `"eu"`. */
+export type JurisdictionLike = "eu";
+
 export interface DurableObjectNamespaceLike {
   idFromName(name: string): DurableObjectIdLike;
   get(id: DurableObjectIdLike): DurableObjectStubLike;
+  /** The same namespace restricted to one jurisdiction (objects created and stored only there). */
+  jurisdiction(jurisdiction: JurisdictionLike): DurableObjectNamespaceLike;
+}
+
+/** Every Durable Object of hosted Lawh lives and stores its data in the EU. */
+export const DATA_JURISDICTION: JurisdictionLike = "eu";
+
+/** The stub for `name` in the EU jurisdiction (the only way the Workers address an object). */
+export function euStub(namespace: DurableObjectNamespaceLike, name: string): DurableObjectStubLike {
+  const eu = namespace.jurisdiction(DATA_JURISDICTION);
+  return eu.get(eu.idFromName(name));
 }
 
 export interface R2ObjectBodyLike {
@@ -57,7 +74,7 @@ export interface R2BucketLike {
   get(key: string): Promise<R2ObjectBodyLike | null>;
   put(key: string, value: ArrayBuffer): Promise<unknown>;
   delete(keys: string): Promise<void>;
-  list(options: { prefix: string }): Promise<{ objects: { key: string }[] }>;
+  list(options: { prefix: string; cursor?: string; limit?: number }): Promise<{ objects: { key: string }[]; truncated: boolean; cursor?: string }>;
 }
 
 /** Bindings, vars and secrets shared by the app and content Workers. */
@@ -77,6 +94,11 @@ export interface LawhEnv {
    * Unset: Tamma Desktop sign-in is off (fails closed with 401).
    */
   readonly TAMMA_SEAT_KEYS_URL?: string;
+  /**
+   * Secret (`wrangler secret put LAWH_ERASURE_TOKEN`) for the account-erasure hook
+   * (`POST /internal/erase`). Unset: the hook is off (404).
+   */
+  readonly LAWH_ERASURE_TOKEN?: string;
 }
 
 export const WS_OPEN = 1;

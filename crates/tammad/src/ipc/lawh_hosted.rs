@@ -13,6 +13,13 @@
 //! * passes run on every local change, on every live hint from the tenant feed socket, on
 //!   (re)connect, periodically, and once right after start (so a queue left by a restart drains).
 //!
+//! Hosted Lawh is **opt-in** (default off): nothing is uploaded, linked or opened until the
+//! signed-in account turns it on (`lawh.hosted_consent`); turning it off stops the mirror at
+//! once. The person can export everything the hosted workspace holds
+//! (`lawh.hosted_export`) and erase it (`lawh.hosted_delete_workspace`,
+//! `lawh.hosted_delete_account`); both clear the local mirror and are recorded as
+//! content-free `WORKSPACE.HOSTED.*` events.
+//!
 //! Nothing here logs a seat value, a proof, a handoff URL or page content.
 
 use std::sync::{Arc, Mutex};
@@ -30,17 +37,49 @@ pub(crate) const HOSTED_METHODS: &[&str] = &[
     "lawh.hosted_view",
     "lawh.hosted_open",
     "lawh.hosted_sync",
+    "lawh.hosted_consent",
+    "lawh.hosted_export",
+    "lawh.hosted_delete_workspace",
+    "lawh.hosted_delete_account",
 ];
+
+/// Methods allowed while hosted Lawh is off for a signed-in account: the status, the opt-in
+/// itself, and the data rights (export and erasure work whatever the current choice).
+pub(crate) const CONSENT_EXEMPT: &[&str] = &[
+    "lawh.hosted_status",
+    "lawh.hosted_consent",
+    "lawh.hosted_export",
+    "lawh.hosted_delete_workspace",
+    "lawh.hosted_delete_account",
+];
+
+/// Largest export read (96 MiB of files, base64-encoded, plus the JSON around them).
+pub(crate) const MAX_EXPORT_BYTES: usize = 160 * 1024 * 1024;
+
+/// The key consent is stored under: a SHA-256 of the account's stable subject (the subject
+/// itself is never stored).
+pub(crate) fn account_key_for(subject: &str) -> String {
+    use sha2::Digest;
+    hex::encode(&sha2::Sha256::digest(format!("tamma-lawh-consent\0{subject}").as_bytes())[..20])
+}
 
 /// How often a quiet, healthy mirror re-checks the feed.
 const PERIOD: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const FEED_PAGE: usize = 200;
 const PUSH_BATCH: usize = 16;
+/// Largest hosted response body read (a feed page of 200 events with 4000-character comments
+/// is well under 1 MiB). Anything larger is refused before it is parsed.
+pub(crate) const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// How often an open live socket re-checks that the account and workspace still match.
+const LIVE_CHECK: Duration = Duration::from_secs(10);
 
 /// Request headers that prove the Tamma account (seat + DPoP), or `None` when signed out.
 pub(crate) trait HostedAuth: Send + Sync {
     fn signed_in(&self) -> bool;
+    /// [`account_key_for`] of the signed-in account, or `None` (signed out, or a session
+    /// without a stable subject: hosted Lawh stays off).
+    fn account_key(&self) -> Option<String>;
     fn headers<'a>(
         &'a self,
         method: &'a str,
@@ -60,6 +99,10 @@ impl std::fmt::Debug for BrainAuth {
 impl HostedAuth for BrainAuth {
     fn signed_in(&self) -> bool {
         self.0.is_signed_in()
+    }
+
+    fn account_key(&self) -> Option<String> {
+        self.0.signed_in_identity().map(|s| account_key_for(&s))
     }
 
     fn headers<'a>(
@@ -90,13 +133,25 @@ fn now_ms() -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// Validates a hosted origin: `https://host[:port]`, or plain http to loopback (tests, local
-/// development). No path, query, fragment or userinfo.
+/// Plain http (to loopback only) is a development and test convenience: debug builds, or a
+/// release build started with `TAMMA_LAWH_DEV_LOOPBACK=1`. Release builds are https-only.
+pub(crate) fn loopback_http_allowed() -> bool {
+    cfg!(debug_assertions) || std::env::var("TAMMA_LAWH_DEV_LOOPBACK").is_ok_and(|v| v == "1")
+}
+
+/// Validates a hosted origin: `https://host[:port]`, or plain http to loopback when
+/// [`loopback_http_allowed`]. No path, query, fragment or userinfo.
 pub(crate) fn validate_origin(raw: &str) -> Option<String> {
+    validate_origin_with(raw, loopback_http_allowed())
+}
+
+/// [`validate_origin`] with the loopback-http allowance given explicitly.
+pub(crate) fn validate_origin_with(raw: &str, allow_loopback_http: bool) -> Option<String> {
     let u = url::Url::parse(raw.trim()).ok()?;
     let host = u.host_str()?;
     let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
-    let scheme_ok = u.scheme() == "https" || (u.scheme() == "http" && loopback);
+    let scheme_ok =
+        u.scheme() == "https" || (u.scheme() == "http" && loopback && allow_loopback_http);
     if !scheme_ok
         || !u.username().is_empty()
         || u.password().is_some()
@@ -123,6 +178,8 @@ pub(crate) fn configured_origin() -> Option<String> {
 struct SyncState {
     online: bool,
     live: bool,
+    /// Whether the account was signed in when last checked (sign-in / sign-out edges).
+    signed_in: bool,
     last_sync_at: Option<i64>,
     last_error: Option<String>,
     content_origin: Option<String>,
@@ -137,6 +194,8 @@ pub struct HostedSync {
     auth: Arc<dyn HostedAuth>,
     workflows: Option<Arc<tamma_workflows::Workflows>>,
     kick: tokio::sync::Notify,
+    /// Closes the open live socket (sign-out, account or workspace switch).
+    live_stop: tokio::sync::Notify,
     run: tokio::sync::Mutex<()>,
     state: Mutex<SyncState>,
     principal: Mutex<Option<String>>,
@@ -156,6 +215,13 @@ enum Fail {
     SignedOut,
     Offline,
     Http(u16, String),
+    /// The response body was larger than [`MAX_RESPONSE_BYTES`].
+    TooLarge,
+    /// The pull worked but the queue could not be pushed (code of the transient failure): the
+    /// pass still counts as failed so the loop backs off and retries.
+    PushStalled(String),
+    /// The account has not turned hosted Lawh on: nothing is sent.
+    NotEnabled,
 }
 
 impl Fail {
@@ -164,6 +230,33 @@ impl Fail {
             Fail::SignedOut => "LAWH.SIGNED_OUT".into(),
             Fail::Offline => "LAWH.HOSTED.OFFLINE".into(),
             Fail::Http(s, _) => format!("LAWH.HOSTED.HTTP_{s}"),
+            Fail::TooLarge => "LAWH.HOSTED.RESPONSE_TOO_LARGE".into(),
+            Fail::PushStalled(code) => code.clone(),
+            Fail::NotEnabled => "LAWH.NOT_ENABLED".into(),
+        }
+    }
+}
+
+/// Reads a response body up to `cap` bytes (`None` when it is larger), never buffering more
+/// than `cap` plus one chunk.
+async fn read_capped(mut res: reqwest::Response, cap: usize) -> Result<Vec<u8>, Fail> {
+    if res
+        .content_length()
+        .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > cap))
+    {
+        return Err(Fail::TooLarge);
+    }
+    let mut out = Vec::new();
+    loop {
+        match res.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len() + chunk.len() > cap {
+                    return Err(Fail::TooLarge);
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(out),
+            Err(_) => return Err(Fail::Offline),
         }
     }
 }
@@ -175,6 +268,7 @@ impl HostedSync {
         auth: Arc<dyn HostedAuth>,
         workflows: Option<Arc<tamma_workflows::Workflows>>,
     ) -> Option<Arc<HostedSync>> {
+        let origin = validate_origin(&origin)?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
@@ -189,6 +283,7 @@ impl HostedSync {
             auth,
             workflows,
             kick: tokio::sync::Notify::new(),
+            live_stop: tokio::sync::Notify::new(),
             run: tokio::sync::Mutex::new(()),
             state: Mutex::new(SyncState::default()),
             principal: Mutex::new(None),
@@ -204,11 +299,43 @@ impl HostedSync {
     pub(crate) fn note_principal(&self, principal: &str) {
         if let Ok(mut p) = self.principal.lock() {
             if p.as_deref() != Some(principal) {
+                let switched = p.is_some();
                 *p = Some(principal.to_owned());
                 drop(p);
+                if switched {
+                    self.forget_workspace();
+                }
                 self.kick();
             }
         }
+    }
+
+    /// The Tamma account changed (sign-in, sign-out or another account): close the live socket
+    /// and forget the hosted workspace right away; the next pass links again if signed in.
+    pub(crate) fn account_changed(&self) {
+        let now = self.auth.signed_in();
+        self.forget_workspace();
+        self.set_state(|s| s.signed_in = now);
+        self.kick();
+    }
+
+    /// Like [`Self::account_changed`], but only when signed-in state flipped (cheap to call on
+    /// every sign-in poll).
+    pub(crate) fn check_account(&self) {
+        let now = self.auth.signed_in();
+        if self.snapshot().signed_in != now {
+            self.account_changed();
+        }
+    }
+
+    fn forget_workspace(&self) {
+        self.set_state(|s| {
+            s.remote_tenant = None;
+            s.content_origin = None;
+            s.live = false;
+            s.online = false;
+        });
+        self.live_stop.notify_waiters();
     }
 
     fn set_state(&self, f: impl FnOnce(&mut SyncState)) {
@@ -241,6 +368,130 @@ impl HostedSync {
         links.into_iter().next().map(|l| l.principal)
     }
 
+    /// Whether the signed-in account turned hosted Lawh on.
+    pub(crate) async fn opted_in(&self) -> bool {
+        let Some(key) = self.auth.account_key() else {
+            return false;
+        };
+        self.blocking(move |l| l.hosted_consent(&key))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// `lawh.hosted_consent {enabled}`: records the account's choice. On starts the mirror;
+    /// off stops it at once (the live socket closes, nothing more is sent).
+    pub(crate) async fn set_consent(&self, principal: &str, p: &Value) -> Result<Value, String> {
+        let enabled = p["enabled"].as_bool().ok_or("LAWH.INVALID")?;
+        let key = self.auth.account_key().ok_or("LAWH.SIGNED_OUT")?;
+        let who = principal.to_owned();
+        self.blocking(move |l| l.set_hosted_consent(&who, &key, enabled))
+            .await?;
+        if enabled {
+            self.kick();
+        } else {
+            self.forget_workspace();
+            self.set_state(|s| s.last_error = Some(Fail::NotEnabled.code()));
+        }
+        Ok(self.status(principal).await)
+    }
+
+    /// The hosted workspace export and erasure act on: the linked one, else the account's
+    /// own (`/api/me`).
+    async fn data_rights_tenant(&self, principal: &str) -> Result<String, String> {
+        let who = principal.to_owned();
+        if let Some(link) = self.blocking(move |l| l.hosted_link_for(&who)).await? {
+            return Ok(link.remote_tenant);
+        }
+        let me = self
+            .request("GET", "/api/me", "", None)
+            .await
+            .map_err(|f| f.code())?;
+        me["tenantId"]
+            .as_str()
+            .filter(|t| !t.is_empty() && t.len() <= 64)
+            .map(str::to_owned)
+            .ok_or_else(|| "LAWH.HOSTED.BAD_RESPONSE".to_owned())
+    }
+
+    /// `lawh.hosted_export {dir?}`: everything the hosted workspace holds (pages, every version's
+    /// files, decisions, answers, comments, members, the feed and the audit trail) saved as one
+    /// JSON file (owner-only permissions) in `dir` or the Downloads folder. Returns its path.
+    pub(crate) async fn export(
+        &self,
+        principal: &str,
+        p: &Value,
+        fallback_dir: &std::path::Path,
+    ) -> Result<Value, String> {
+        let remote = self.data_rights_tenant(principal).await?;
+        let data = self
+            .request_capped(
+                "GET",
+                &format!("/api/t/{remote}/export"),
+                "",
+                None,
+                MAX_EXPORT_BYTES,
+            )
+            .await
+            .map_err(|f| f.code())?;
+        if data["format"] != "tamma-lawh-export/v1" {
+            return Err("LAWH.HOSTED.BAD_RESPONSE".into());
+        }
+        let pages = data["pages"].as_array().map_or(0, Vec::len);
+        let dir = match p["dir"].as_str() {
+            Some(d) if std::path::Path::new(d).is_absolute() => std::path::PathBuf::from(d),
+            Some(_) => return Err("LAWH.INVALID".into()),
+            None => export_dir(fallback_dir),
+        };
+        let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
+        let path = dir.join(format!("tamma-lawh-export-{stamp}.json"));
+        let bytes = serde_json::to_vec_pretty(&data).map_err(|_| "LAWH.HOSTED.BAD_RESPONSE")?;
+        let size = bytes.len();
+        let target = path.clone();
+        tokio::task::spawn_blocking(move || write_private(&target, &bytes))
+            .await
+            .map_err(|_| "LAWH.HOSTED.TASK")?
+            .map_err(|_| "LAWH.EXPORT.WRITE_FAILED")?;
+        let who = principal.to_owned();
+        let (n, b) = (
+            u64::try_from(pages).unwrap_or(0),
+            u64::try_from(size).unwrap_or(0),
+        );
+        self.blocking(move |l| l.hosted_record_export(&who, n, b))
+            .await?;
+        Ok(json!({"path": path.display().to_string(), "pages": pages, "bytes": size}))
+    }
+
+    /// `lawh.hosted_delete_workspace` / `lawh.hosted_delete_account`: hard-deletes the hosted
+    /// workspace (or the person's data in it) on the server, then clears the local mirror
+    /// (link, offline queue, hosted state) and turns hosted Lawh off.
+    pub(crate) async fn erase(&self, principal: &str, scope: &str) -> Result<Value, String> {
+        let key = self.auth.account_key().ok_or("LAWH.SIGNED_OUT")?;
+        let remote = self.data_rights_tenant(principal).await?;
+        let path = match scope {
+            "workspace" => format!("/api/t/{remote}"),
+            _ => format!("/api/t/{remote}/account"),
+        };
+        let out = self
+            .request("DELETE", &path, "", None)
+            .await
+            .map_err(|f| f.code())?;
+        if out["erased"] != true {
+            return Err("LAWH.HOSTED.BAD_RESPONSE".into());
+        }
+        let who = principal.to_owned();
+        let scope_owned = scope.to_owned();
+        let counts = out["counts"].clone();
+        let local = self
+            .blocking(move |l| l.hosted_forget(&who, &key, &scope_owned, &counts))
+            .await?;
+        self.forget_workspace();
+        self.set_state(|s| s.last_error = Some(Fail::NotEnabled.code()));
+        Ok(json!({
+            "erased": true, "scope": scope, "counts": out["counts"], "blobsDeleted": out["blobsDeleted"],
+            "blobsPending": out["blobsPending"], "localQueued": local["localQueued"], "optedIn": false,
+        }))
+    }
+
     /// One hosted request. `path` has no query (it is what the DPoP proof binds).
     async fn request(
         &self,
@@ -248,6 +499,18 @@ impl HostedSync {
         path: &str,
         query: &str,
         body: Option<&Value>,
+    ) -> Result<Value, Fail> {
+        self.request_capped(method, path, query, body, MAX_RESPONSE_BYTES)
+            .await
+    }
+
+    async fn request_capped(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: Option<&Value>,
+        cap: usize,
     ) -> Result<Value, Fail> {
         let headers = self
             .auth
@@ -257,6 +520,7 @@ impl HostedSync {
         let url = format!("{}{path}{query}", self.origin);
         let mut req = match method {
             "GET" => self.http.get(&url),
+            "DELETE" => self.http.delete(&url),
             _ => self.http.post(&url),
         };
         for (k, v) in headers {
@@ -267,12 +531,13 @@ impl HostedSync {
         }
         let res = req.send().await.map_err(|_| Fail::Offline)?;
         let status = res.status().as_u16();
-        let value: Value = res.json().await.unwrap_or(Value::Null);
-        if (200..300).contains(&status) {
-            return Ok(value);
-        }
         if status >= 500 || status == 429 {
             return Err(Fail::Offline);
+        }
+        let bytes = read_capped(res, cap).await?;
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if (200..300).contains(&status) {
+            return Ok(value);
         }
         Err(Fail::Http(status, value.to_string()))
     }
@@ -294,7 +559,14 @@ impl HostedSync {
             Err(_) => return SendOutcome::Transient("LAWH.HOSTED.OFFLINE".into()),
         };
         let status = res.status().as_u16();
-        let body: Value = res.json().await.unwrap_or(Value::Null);
+        if matches!(status, 429 | 500..=599) {
+            return SendOutcome::Transient(format!("LAWH.HOSTED.HTTP_{status}"));
+        }
+        let body: Value = match read_capped(res, MAX_RESPONSE_BYTES).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            // Kept queued: the idempotency key makes the retry a replay.
+            Err(f) => return SendOutcome::Transient(f.code()),
+        };
         match status {
             200..=299 => SendOutcome::Done(body),
             429 | 500..=599 => SendOutcome::Transient(format!("LAWH.HOSTED.HTTP_{status}")),
@@ -306,11 +578,27 @@ impl HostedSync {
     pub(crate) async fn run_once(&self) -> Result<(), String> {
         let _guard = self.run.lock().await;
         if !self.auth.signed_in() {
+            if self.snapshot().remote_tenant.is_some() {
+                self.forget_workspace();
+            }
             self.set_state(|s| {
                 s.online = false;
+                s.signed_in = false;
                 s.last_error = Some("LAWH.SIGNED_OUT".into());
             });
             return Err("LAWH.SIGNED_OUT".into());
+        }
+        self.set_state(|s| s.signed_in = true);
+        if !self.opted_in().await {
+            // Off (the default): no link, no upload, no feed, no socket.
+            if self.snapshot().remote_tenant.is_some() {
+                self.forget_workspace();
+            }
+            self.set_state(|s| {
+                s.online = false;
+                s.last_error = Some(Fail::NotEnabled.code());
+            });
+            return Err(Fail::NotEnabled.code());
         }
         let Some(principal) = self.principal().await else {
             // Nothing to mirror until Desktop has used Lawh once.
@@ -325,8 +613,12 @@ impl HostedSync {
             }),
             Err(f) => {
                 let code = f.code();
+                if matches!(f, Fail::SignedOut) {
+                    self.forget_workspace();
+                }
                 self.set_state(|s| {
-                    s.online = !matches!(f, Fail::Offline | Fail::SignedOut);
+                    s.online = !matches!(f, Fail::Offline | Fail::SignedOut)
+                        && !matches!(f, Fail::PushStalled(c) if c == "LAWH.HOSTED.OFFLINE" || c == "LAWH.SIGNED_OUT");
                     s.last_error = Some(code);
                 });
             }
@@ -338,20 +630,31 @@ impl HostedSync {
         let me = self.request("GET", "/api/me", "", None).await?;
         let remote = me["tenantId"].as_str().unwrap_or_default().to_owned();
         let account = me["account"].as_str().unwrap_or_default().to_owned();
-        let content = me["contentOrigin"].as_str().and_then(validate_origin);
+        // The content origin is a different origin from the app (the page runs there, sandboxed).
+        let content = me["contentOrigin"]
+            .as_str()
+            .and_then(validate_origin)
+            .filter(|c| *c != self.origin);
         let p = principal.to_owned();
         let (r, a) = (remote.clone(), account.clone());
         let link = self
             .blocking(move |l| l.hosted_link(&p, &r, &a))
             .await
             .map_err(|c| Fail::Http(0, c))?;
+        let previous = self.snapshot().remote_tenant;
+        if previous.is_some_and(|p| p != remote) {
+            // Another hosted workspace (account switch): drop the old live socket.
+            self.live_stop.notify_waiters();
+        }
         self.set_state(|s| {
             s.content_origin = content;
             s.remote_tenant = Some(remote.clone());
         });
         let tenant = link.tenant_id.clone();
 
-        // Push first, in order; stop at the first transient failure.
+        // Push first, in order; stop at the first transient failure (remembered: the pull still
+        // runs, but the pass fails so the loop backs off).
+        let mut stalled: Option<String> = None;
         'push: loop {
             let t = tenant.clone();
             let ops = self
@@ -363,6 +666,9 @@ impl HostedSync {
             }
             for op in ops {
                 let outcome = self.send_op(&op).await;
+                if let SendOutcome::Transient(code) = &outcome {
+                    stalled = Some(code.clone());
+                }
                 let t = tenant.clone();
                 let o = op.clone();
                 let go_on = self
@@ -416,7 +722,10 @@ impl HostedSync {
             super::lawh::drain_gates(&lawh, workflows.as_ref())
         })
         .await;
-        Ok(())
+        match stalled {
+            Some(code) => Err(Fail::PushStalled(code)),
+            None => Ok(()),
+        }
     }
 
     /// `lawh.hosted_status`.
@@ -429,6 +738,7 @@ impl HostedSync {
         let s = self.snapshot();
         v["configured"] = json!(true);
         v["signedIn"] = json!(self.auth.signed_in());
+        v["optedIn"] = json!(self.opted_in().await);
         v["online"] = json!(s.online);
         v["live"] = json!(s.live);
         v["appOrigin"] = json!(self.origin);
@@ -470,18 +780,17 @@ impl HostedSync {
         );
         match self.request("POST", &path, "", Some(&json!({}))).await {
             Ok(c) => {
-                let origin = c["contentOrigin"].as_str().and_then(validate_origin);
-                let url = c["url"].as_str().unwrap_or_default();
-                if let Some(o) = origin.filter(|o| url.starts_with(&format!("{o}/"))) {
+                if let Some((o, url)) = self.content_url(&c) {
                     v["contentOrigin"] = json!(o);
                     v["contentUrl"] = json!(url);
                     v["expiresAt"] = c["expiresAt"].clone();
                 }
                 if let Some(w) = c["webUrl"]
                     .as_str()
-                    .filter(|w| w.starts_with(&format!("{}/", self.origin)))
+                    .and_then(|w| url::Url::parse(w).ok())
+                    .filter(|w| w.origin().ascii_serialization() == self.origin)
                 {
-                    v["webUrl"] = json!(w);
+                    v["webUrl"] = json!(w.as_str());
                 }
             }
             Err(f) => {
@@ -489,6 +798,23 @@ impl HostedSync {
             }
         }
         Ok(v)
+    }
+
+    /// The signed frame URL of a `content-url` answer, only when it parses, sits exactly on the
+    /// reported content origin, and that origin is not the app origin.
+    fn content_url(&self, c: &Value) -> Option<(String, String)> {
+        let o = c["contentOrigin"].as_str().and_then(validate_origin)?;
+        if o == self.origin {
+            return None;
+        }
+        let url = url::Url::parse(c["url"].as_str()?).ok()?;
+        if url.origin().ascii_serialization() != o
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        Some((o, url.into()))
     }
 
     /// `lawh.hosted_open`: a one-time browser sign-in link (Tamma account → hosted Lawh
@@ -550,10 +876,26 @@ impl HostedSync {
         let mut wait = Duration::from_secs(2);
         let mut backoff = Duration::from_secs(5);
         loop {
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                () = self.kick.notified() => {}
-                () = tokio::time::sleep(wait) => {}
+            // Off (signed out, or hosted Lawh not turned on): no timer at all. The loop sleeps
+            // until a kick (sign-in, the opt-in, a local change) and then re-checks.
+            let active = self.auth.signed_in() && self.opted_in().await;
+            if active {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = self.kick.notified() => {}
+                    () = tokio::time::sleep(wait) => {}
+                }
+            } else {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = self.kick.notified() => {}
+                }
+                if !(self.auth.signed_in() && self.opted_in().await) {
+                    // Still off: record it without any network call, and keep waiting.
+                    let _ = self.run_once().await;
+                    wait = Duration::from_secs(2);
+                    continue;
+                }
             }
             match self.run_once().await {
                 Ok(()) => {
@@ -592,6 +934,10 @@ impl HostedSync {
 
     /// One socket session; `true` when it connected.
     async fn live_once(&self, remote: &str, shutdown: &CancellationToken) -> bool {
+        // Registered before connecting, so a sign-out at any point of the session closes it.
+        let stopped = self.live_stop.notified();
+        tokio::pin!(stopped);
+        stopped.as_mut().enable();
         let path = format!("/api/t/{remote}/live");
         let Some(headers) = self.auth.headers("GET", &path).await else {
             return false;
@@ -616,11 +962,24 @@ impl HostedSync {
         let Ok(Ok((mut socket, _))) = connected else {
             return false;
         };
+        if !self.auth.signed_in() || self.snapshot().remote_tenant.as_deref() != Some(remote) {
+            let _ = socket.close(None).await;
+            return true;
+        }
         self.set_state(|s| s.live = true);
         self.kick();
+        let mut check = tokio::time::interval(LIVE_CHECK);
+        check.tick().await;
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
+                // Sign-out, account or workspace switch: close now.
+                () = &mut stopped => break,
+                _ = check.tick() => {
+                    if !self.auth.signed_in() || self.snapshot().remote_tenant.as_deref() != Some(remote) {
+                        break;
+                    }
+                }
                 msg = socket.next() => match msg {
                     Some(Ok(m)) if m.is_text() || m.is_binary() => self.kick(),
                     Some(Ok(_)) => {}
@@ -628,11 +987,35 @@ impl HostedSync {
                 },
             }
         }
+        let _ = socket.close(None).await;
         self.set_state(|s| s.live = false);
         // Reconnect sync: catch up on anything missed while the socket was down.
         self.kick();
         true
     }
+}
+
+/// The Downloads folder when there is one, else `fallback` (the daemon's state folder).
+fn export_dir(fallback: &std::path::Path) -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
+/// Writes a new file readable by its owner only (never replaces an existing one).
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 #[cfg(test)]

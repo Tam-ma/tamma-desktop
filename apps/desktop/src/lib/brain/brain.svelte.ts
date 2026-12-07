@@ -15,6 +15,7 @@ import { daemon } from "../stores/daemon.svelte";
 import { rolesPrompt } from "../stores/rolesPrompt.svelte";
 import { ui } from "../stores/ui.svelte";
 import { lawhAccess } from "../lawh/access.svelte";
+import { hostedLawh } from "../lawh/hosted.svelte";
 import { deriveAccount, linkFailureFor, signInToast, type AccountState, type LinkFailure } from "./account-state";
 import { guidanceFor, normalizeBrainLogin, normalizeBrainStatus, normalizeBrainWaits, type BrainEngine, type BrainGuidance, type BrainLogin, type BrainStatus, type BrainWait } from "./tamma-ai";
 
@@ -83,7 +84,7 @@ class TammaAiStore {
     try {
       const st = normalizeBrainStatus(await this.call({ op: "brain_status" }));
       this.status = st;
-      lawhAccess.signedIn = st.signedIn;
+      setLawhAccess(st.signedIn, st.email ?? null);
       this.watchExpiry();
       // Re-attach to a sign-in started earlier (e.g. the panel was closed meanwhile).
       if (st.activeLogin?.status === "pending" && this.timer === null) {
@@ -93,7 +94,7 @@ class TammaAiStore {
     } catch (e) {
       // A daemon without `brain.*` simply hides the Tamma AI surfaces.
       this.status = null;
-      lawhAccess.signedIn = false;
+      setLawhAccess(false, null);
       const t = toTransportError(e);
       if (guidanceFor(t.code)) this.fail(e);
     }
@@ -311,7 +312,27 @@ class TammaAiStore {
     if (!opts.keepLinkFailure) this.linkFailure = null;
     this.waits = [];
     this.pollMs = 1500;
+    // A full reset forgets the account, so Lawh is off until the next status read. A reconnect
+    // (`keepLinkFailure`) keeps it: the account lives in tammad and is read again on reconnect,
+    // where a different account forgets every hosted view (`setLawhAccess`); hiding the
+    // Decisions tab on every reconnect blip would lose the person's place.
+    if (!opts.keepLinkFailure) setLawhAccess(false, null);
   }
+}
+
+/**
+ * Lawh follows the Tamma account: signing out, or signing in as someone else, forgets every
+ * hosted view and status read for the previous account, and turns web decisions off until the
+ * new account's own choice is read back.
+ */
+function setLawhAccess(signedIn: boolean, account: string | null): void {
+  const changed = lawhAccess.signedIn !== signedIn || lawhAccess.account !== account;
+  lawhAccess.signedIn = signedIn;
+  lawhAccess.account = account;
+  if (!changed) return;
+  lawhAccess.enabled = false;
+  hostedLawh.forget();
+  if (signedIn) void hostedLawh.loadChoice();
 }
 
 export const tammaAi = new TammaAiStore();

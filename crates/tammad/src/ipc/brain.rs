@@ -173,6 +173,17 @@ pub(crate) async fn dispatch(
             ))
         }
     };
+    // Hosted Lawh follows the Tamma account: a sign-out or account switch closes the live feed
+    // and forgets the hosted workspace at once; a finished sign-in is picked up on the next poll.
+    if let Some(h) = &state.lawh_hosted {
+        match method {
+            "brain.auth.set_session" | "brain.auth.clear_session" | "brain.logout" => {
+                h.account_changed()
+            }
+            "brain.login.status" => h.check_account(),
+            _ => {}
+        }
+    }
     let mut value = r.map_err(rpc_error)?;
     if matches!(
         method,

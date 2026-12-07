@@ -100,7 +100,16 @@ export class FakeSocket implements WebSocketLike {
 export class FakeState implements DurableObjectStateLike {
   readonly sql = new FakeSql();
   readonly sockets: { ws: FakeSocket; tags: string[] }[] = [];
-  readonly storage = { sql: this.sql, transactionSync: <T>(c: () => T) => this.sql.transactionSync(c) };
+  /** The scheduled alarm (tests fire it by calling the object's `alarm()`). */
+  alarm: number | null = null;
+  readonly storage = {
+    sql: this.sql,
+    transactionSync: <T>(c: () => T) => this.sql.transactionSync(c),
+    getAlarm: async () => this.alarm,
+    setAlarm: async (t: number) => {
+      this.alarm = t;
+    },
+  };
 
   acceptWebSocket(ws: WebSocketLike, tags: string[] = []): void {
     this.sockets.push({ ws: ws as FakeSocket, tags });
@@ -113,17 +122,46 @@ export class FakeState implements DurableObjectStateLike {
 
 type Instance = { fetch(r: Request): Promise<Response> };
 
+/**
+ * A namespace whose objects are reachable only through `jurisdiction("eu")`: a plain `get` on
+ * the root namespace throws, so every Worker path is proven to address the EU jurisdiction.
+ */
 export class FakeNamespace<T extends Instance> implements DurableObjectNamespaceLike {
   readonly states = new Map<string, FakeState>();
   private readonly instances = new Map<string, T>();
+  /** Jurisdictions requested by the Workers, in order. */
+  readonly jurisdictions: string[] = [];
 
-  constructor(private readonly make: (state: FakeState) => T) {}
+  constructor(
+    private readonly make: (state: FakeState) => T,
+    private readonly scope: string | null = null,
+    private readonly root: FakeNamespace<T> | null = null,
+  ) {}
+
+  /** Depth of `get` calls made through an EU view (tests may wrap the root `get`). */
+  private euDepth = 0;
+
+  jurisdiction(j: "eu"): DurableObjectNamespaceLike {
+    const root = this.root ?? this;
+    root.jurisdictions.push(j);
+    const view = new FakeNamespace<T>(this.make, j, root);
+    view.get = (id) => {
+      root.euDepth += 1;
+      try {
+        return root.get(id);
+      } finally {
+        root.euDepth -= 1;
+      }
+    };
+    return view;
+  }
 
   idFromName(name: string): DurableObjectIdLike {
     return { toString: () => name };
   }
 
   instance(name: string): T {
+    if (this.root) return this.root.instance(name);
     let state = this.states.get(name);
     if (!state) {
       state = new FakeState();
@@ -138,13 +176,14 @@ export class FakeNamespace<T extends Instance> implements DurableObjectNamespace
   }
 
   get(id: DurableObjectIdLike): DurableObjectStubLike {
+    if (this.scope !== "eu" && this.euDepth === 0) throw new Error("Durable Object addressed outside the EU jurisdiction");
     const name = id.toString();
     return { fetch: (r: Request) => this.instance(name).fetch(r) };
   }
 
   /** Drops every in-memory instance (storage and accepted sockets survive). */
   hibernate(): void {
-    this.instances.clear();
+    (this.root ?? this).instances.clear();
   }
 }
 
@@ -162,11 +201,22 @@ export class FakeR2 implements R2BucketLike {
   }
 
   async delete(key: string): Promise<void> {
+    if (this.failDeletes.delete(key)) throw new Error("R2 delete failed");
     this.objects.delete(key);
   }
 
-  async list(options: { prefix: string }) {
-    return { objects: [...this.objects.keys()].filter((k) => k.startsWith(options.prefix)).map((key) => ({ key })) };
+  /** Pages like R2 (default 1000 keys, `cursor` / `truncated`); `pageSize` forces small pages. */
+  pageSize = 1000;
+  /** Keys whose delete fails once (then succeeds), to exercise the retry queue. */
+  readonly failDeletes = new Set<string>();
+
+  async list(options: { prefix: string; cursor?: string; limit?: number }) {
+    const all = [...this.objects.keys()].filter((k) => k.startsWith(options.prefix)).sort();
+    const start = options.cursor ? Number(options.cursor) : 0;
+    const size = Math.min(options.limit ?? this.pageSize, this.pageSize);
+    const page = all.slice(start, start + size).map((key) => ({ key }));
+    const next = start + size;
+    return next < all.length ? { objects: page, truncated: true, cursor: String(next) } : { objects: page, truncated: false };
   }
 }
 

@@ -302,6 +302,10 @@ cases! {
     LawhHostedView "lawh_hosted_view" => "lawh.hosted_view", r#"{"page":"design","project":"default"}"#;
     LawhHostedOpen "lawh_hosted_open" => "lawh.hosted_open", r#"{"page":"design"}"#;
     LawhHostedSync "lawh_hosted_sync" => "lawh.hosted_sync", "{}";
+    LawhHostedConsent "lawh_hosted_consent" => "lawh.hosted_consent", r#"{"enabled":true}"#;
+    LawhHostedExport "lawh_hosted_export" => "lawh.hosted_export", "{}";
+    LawhHostedDeleteWorkspace "lawh_hosted_delete_workspace" => "lawh.hosted_delete_workspace", r#"{"confirmed":true}"# => "{}";
+    LawhHostedDeleteAccount "lawh_hosted_delete_account" => "lawh.hosted_delete_account", r#"{"confirmed":true}"# => "{}";
     LawhCommentPost "lawh_comment_post" => "lawh.comment_post", r#"{"page":"design","body":"Looks right","client_id":"c-1"}"#;
     ComputerUseLeaseAcquire "computer_use_lease_acquire" => "computer_use.lease.acquire", r#"{"thread_id":"t","window_id":1,"ttl_ms":42000,"allowed_actions":["inspect","press"],"human_confirmed":true}"#
         => r#"{"thread_id":"t","window_id":1,"ttl_ms":42000,"allowed_actions":["inspect","press"],"approved_by_human":true,"entry_point":"desktop","consent_attestation":"testattestation"}"#;

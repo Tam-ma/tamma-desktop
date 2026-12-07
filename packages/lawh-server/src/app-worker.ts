@@ -14,6 +14,10 @@
  *   GET  /api/t/:tenant/events?after=N                               monotonic change feed (viewer+)
  *   GET  /api/t/:tenant/live                                         tenant feed socket: `{type:"hint",seq}`
  *   POST /api/t/:tenant/handoff                                      one-time browser sign-in link (Seat only)
+ *   GET  /api/t/:tenant/export                                       everything the workspace holds, files inlined (viewer+)
+ *   DELETE /api/t/:tenant                                            hard-delete the workspace: rows + R2 blobs (admin+)
+ *   DELETE /api/t/:tenant/account                                    hard-delete the caller's own data in the workspace
+ *   POST /internal/erase  {tenantId, account?}                       account-erasure hook (Bearer LAWH_ERASURE_TOKEN)
  *
  * Web UI (server-rendered, no script; HttpOnly `__Host-` session cookie):
  *   GET  /  ·  /auth/handoff?code=  ·  POST /auth/sign-out
@@ -28,7 +32,7 @@
  * plus same-origin fetch metadata.
  */
 
-import { b64url, MAX_TTL_MS, signVersionUrl } from "@tamma/lawh-viewer";
+import { b64url, ctEqual, MAX_TTL_MS, signVersionUrl, utf8 } from "@tamma/lawh-viewer";
 
 import { contentNotFound, fail, json, readJson } from "./http.js";
 import { ID, newId, ulid } from "./ids.js";
@@ -37,11 +41,11 @@ import { INTERNAL, LiveDO, liveObjectName } from "./live-do.js";
 import { checkManifest, type IncomingFile } from "./manifest.js";
 import { humanWriteAllowed, isWrite } from "./origin.js";
 import { blobKey, ScopedBucket } from "./r2-paths.js";
-import type { LawhEnv } from "./runtime.js";
+import { euStub, type LawhEnv } from "./runtime.js";
 import { DPOP_WINDOW_MS, looksLikeJwt, seatKeys, verifySeat, type FetchLike } from "./seat-auth.js";
 import { bearer, clearSessionCookie, csrfToken, issueSession, readCookie, SESSION_COOKIE, sessionCookie, verifySession, WEB_SESSION_TTL_MS } from "./session.js";
 import { CSS, CSS_PATH, htmlResponse, inboxPage, noticeText, pageHref, pageView, readForm, signInPage, type InboxPage, type WebComment, type WebDecision } from "./web.js";
-import { INTERNAL_TENANT, TenantDO } from "./tenant-do.js";
+import { decisionTexts, INTERNAL_TENANT, secretReason, TenantDO } from "./tenant-do.js";
 
 export { LiveDO, TenantDO };
 
@@ -55,7 +59,7 @@ export interface AppOptions {
 }
 
 async function tenantCall(env: LawhEnv, tenantId: string, body: Record<string, unknown>): Promise<Response> {
-  const stub = env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId));
+  const stub = euStub(env.TENANT_DO, tenantId);
   return stub.fetch(
     new Request("https://tenant.internal/op", {
       method: "POST",
@@ -66,7 +70,7 @@ async function tenantCall(env: LawhEnv, tenantId: string, body: Record<string, u
 }
 
 async function liveCall(env: LawhEnv, tenantId: string, projectId: string, path: string, init: RequestInit & { headers?: Record<string, string> }): Promise<Response> {
-  const stub = env.LIVE_DO.get(env.LIVE_DO.idFromName(liveObjectName(tenantId, projectId)));
+  const stub = euStub(env.LIVE_DO, liveObjectName(tenantId, projectId));
   return stub.fetch(
     new Request(`https://live.internal${path}`, {
       ...init,
@@ -261,7 +265,15 @@ async function authenticate(request: Request, env: LawhEnv, url: URL, options: A
   return s && cookie ? { account: s.account, tenantId: s.tenantId, via: "cookie", token: cookie } : { error: "UNAUTHENTICATED" };
 }
 
-const defaultFetch: FetchLike = (u) => fetch(u, { headers: { accept: "application/json" } });
+const defaultFetch: FetchLike = (u, init) => fetch(u, init);
+
+/** Constant-time comparison of a submitted CSRF token with the expected one. */
+function csrfMatches(given: string | null, expected: string): boolean {
+  if (given === null) return false;
+  const a = utf8(given);
+  const b = utf8(expected);
+  return a.byteLength === b.byteLength && ctEqual(a, b);
+}
 
 /** Writes from Tamma Desktop are sender-constrained (DPoP); a browser write needs the exact app origin. */
 function writeAllowed(request: Request, p: Principal, appOrigin: string): boolean {
@@ -298,13 +310,17 @@ function sha256Hex(text: string): Promise<string> {
 const HANDOFF_CODE = /^([a-z0-9_-]{1,64})\.([A-Za-z0-9_-]{43})$/;
 const WEB_PAGE = /^\/t\/([a-z0-9_-]{1,64})\/p\/([a-z0-9_-]{1,64})\/pages\/([a-z0-9_-]{1,64})(?:\/(answer|comment))?$/;
 const WEB_INBOX = /^\/t\/([a-z0-9_-]{1,64})(?:\/inbox)?\/?$/;
-const TENANT_API = /^\/api\/t\/([a-z0-9_-]{1,64})\/(events|handoff|live)$/;
+const TENANT_API = /^\/api\/t\/([a-z0-9_-]{1,64})\/(events|handoff|live|export|account)$/;
+/** Raw bytes inlined into one export; files past it are listed with `contentOmitted: true`. */
+export const EXPORT_MAX_FILE_BYTES = 96 * 1024 * 1024;
 
-/** A same-origin path inside the tenant (never another origin, scheme or tenant). */
-function safeNext(tenantId: string, next: unknown): string | null {
+/** A same-origin page or inbox path inside the tenant (never another origin, scheme or tenant,
+ * and never a form-action path such as `/answer` or `/comment`). */
+export function safeNext(tenantId: string, next: unknown): string | null {
   if (typeof next !== "string" || next.length > 512) return null;
-  if (next === `/t/${tenantId}/inbox` || WEB_PAGE.exec(next)?.[1] === tenantId) return next;
-  return null;
+  if (next === `/t/${tenantId}/inbox`) return next;
+  const m = WEB_PAGE.exec(next);
+  return m && m[1] === tenantId && m[4] === undefined ? next : null;
 }
 
 function redirect(location: string, extra: Record<string, string> = {}): Response {
@@ -363,7 +379,8 @@ async function handleWeb(request: Request, env: LawhEnv, url: URL, options: AppO
     if (request.method !== "POST") return fail("METHOD_NOT_ALLOWED");
     if (!humanWriteAllowed(request, env.APP_ORIGIN)) return fail("FORBIDDEN_ORIGIN");
     const form = await readForm(request, 16_384);
-    if (!form || form.get("csrf") !== (await csrfToken(cookie))) return fail("FORBIDDEN_ORIGIN");
+    if (!form || !csrfMatches(form.get("csrf"), await csrfToken(cookie))) return fail("FORBIDDEN_ORIGIN");
+    const outcome = (r: Response, ok: string) => (r.ok ? ok : r.status === 409 ? "conflict" : r.status === 422 ? "secret" : "invalid");
     if (action === "answer") {
       const expectedSeq = Number(form.get("expectedSeq"));
       const notes = (form.get("notes") ?? "").trim();
@@ -374,19 +391,19 @@ async function handleWeb(request: Request, env: LawhEnv, url: URL, options: AppO
         ...(notes ? { notes } : {}),
       });
       if (r.ok) await feedHint(env, tenantId, ((await r.json()) as { seq?: unknown }).seq);
-      return redirect(`${base}?m=${r.ok ? "answered" : r.status === 409 ? "conflict" : "invalid"}`);
+      return redirect(`${base}?m=${outcome(r, "answered")}`);
     }
     const body = (form.get("body") ?? "").trim();
     const r = await tenantCall(env, tenantId, { op: "comment", account, project, page: pageSlug, body });
     if (r.ok) await feedHint(env, tenantId, ((await r.json()) as { seq?: unknown }).seq);
-    return redirect(`${base}?m=${r.ok ? "commented" : "invalid"}`);
+    return redirect(`${base}?m=${outcome(r, "commented")}`);
   }
   if (request.method !== "GET") return fail("METHOD_NOT_ALLOWED");
   const r = await tenantCall(env, tenantId, { op: "web_page", account, project, page: pageSlug });
   if (!r.ok) return html(signInPage("Page not found."), 404);
-  const view = (await r.json()) as { pageId: string; projectId: string; version: number; role: string; decisions: WebDecision[]; comments: WebComment[] };
-  const meta = (await (await tenantCall(env, tenantId, { op: "page", account, project, page: pageSlug })).json()) as { grantGeneration: number; keyEpoch: number };
-  const signed = await signedContentUrl(env, tenantId, { ...view, ...meta }, options.now);
+  const view = (await r.json()) as { pageId: string; projectId: string; version: number; grantGeneration: number; keyEpoch: number; role: string; decisions: WebDecision[]; comments: WebComment[] };
+  if (!Number.isSafeInteger(view.grantGeneration) || !Number.isSafeInteger(view.keyEpoch)) return html(signInPage("Page not found."), 404);
+  const signed = await signedContentUrl(env, tenantId, view, options.now);
   const notice = noticeText(url.searchParams.get("m"));
   return html(
     pageView({
@@ -397,10 +414,96 @@ async function handleWeb(request: Request, env: LawhEnv, url: URL, options: AppO
   );
 }
 
+
+interface ExportFile { path: string; r2Key?: string; mime: string; size: number; sha256: string; contentBase64?: string; contentOmitted?: boolean }
+
+function base64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+/** The tenant export with every file's bytes inlined (up to `EXPORT_MAX_FILE_BYTES`); blob keys never leave. */
+async function exportWorkspace(env: LawhEnv, tenantId: string, account: string): Promise<Response> {
+  const r = await tenantCall(env, tenantId, { op: "export", account });
+  if (!r.ok) return fail("NOT_FOUND");
+  const data = (await r.json()) as { pages: { versions: { files: ExportFile[] }[] }[] } & Record<string, unknown>;
+  const bucket = new ScopedBucket(env.BLOBS, tenantId);
+  let budget = EXPORT_MAX_FILE_BYTES;
+  for (const page of data.pages) {
+    for (const version of page.versions) {
+      for (const f of version.files) {
+        const key = f.r2Key;
+        delete f.r2Key;
+        if (key === undefined || f.size > budget) {
+          f.contentOmitted = true;
+          continue;
+        }
+        const object = await bucket.get(key).catch(() => null);
+        if (!object) {
+          f.contentOmitted = true;
+          continue;
+        }
+        const bytes = new Uint8Array(await object.arrayBuffer());
+        budget -= bytes.byteLength;
+        f.contentBase64 = base64(bytes);
+      }
+    }
+  }
+  return new Response(JSON.stringify(data), {
+    status: 200,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "content-disposition": `attachment; filename="lawh-export-${tenantId}.json"`,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+    },
+  });
+}
+
+/** Closes every live socket of an erased workspace or account (grant generation fence). */
+async function fenceAll(env: LawhEnv, tenantId: string, out: { grantGeneration?: unknown; projectIds?: unknown }): Promise<void> {
+  const ids = Array.isArray(out.projectIds) ? out.projectIds.filter((x): x is string => typeof x === "string") : [];
+  for (const pid of [...ids, FEED_PROJECT]) {
+    try {
+      await liveCall(env, tenantId, pid, "/fence", { method: "POST", body: JSON.stringify({ grantGeneration: out.grantGeneration }), headers: { "content-type": "application/json" } });
+    } catch {
+      // The tenant already refuses every read; a socket that missed the fence finds nothing.
+    }
+  }
+}
+
+/** Runs an erasure op and fences the live sockets it affected. */
+async function erasure(env: LawhEnv, tenantId: string, body: Record<string, unknown>): Promise<Response> {
+  const r = await tenantCall(env, tenantId, body);
+  if (!r.ok) return r;
+  const out = (await r.json()) as Record<string, unknown>;
+  await fenceAll(env, tenantId, out);
+  return json({ erased: true, counts: out["counts"] ?? {}, blobsDeleted: out["blobsDeleted"] ?? 0, blobsPending: out["blobsPending"] ?? 0 });
+}
+
+/** Account-erasure hook (Tamma account deletion): `{tenantId}` erases the workspace,
+ * `{tenantId, account}` the person's data in it. Off (404) unless LAWH_ERASURE_TOKEN is set. */
+async function internalErase(request: Request, env: LawhEnv): Promise<Response> {
+  const expected = env.LAWH_ERASURE_TOKEN ?? "";
+  const given = bearer(request) ?? "";
+  if (expected.length < 32 || !csrfMatches(given, expected)) return fail("NOT_FOUND");
+  if (request.method !== "POST") return fail("METHOD_NOT_ALLOWED");
+  const body = await readJson(request, 2048);
+  const tenantId = body?.["tenantId"];
+  const account = body?.["account"];
+  if (typeof tenantId !== "string" || !ID.test(tenantId)) return fail("BAD_REQUEST");
+  if (account !== undefined && (typeof account !== "string" || !/^[a-z0-9_.-]{1,64}$/.test(account))) return fail("BAD_REQUEST");
+  return erasure(env, tenantId, account === undefined ? { op: "erase_system" } : { op: "erase_account_system", target: account });
+}
+
 export async function handleApp(request: Request, env: LawhEnv, options: AppOptions): Promise<Response> {
   const url = new URL(request.url);
-  if (url.origin !== env.APP_ORIGIN) return fail("NOT_FOUND");
+  // HTTPS only: a deployment configured with a plain-http origin serves nothing.
+  if (url.origin !== env.APP_ORIGIN || url.protocol !== "https:") return fail("NOT_FOUND");
   if (url.pathname === "/healthz") return json({ ok: true });
+  if (url.pathname === "/internal/erase") return internalErase(request, env);
   if (!url.pathname.startsWith("/api/")) return handleWeb(request, env, url, options);
 
   const isSeat = (bearer(request) ?? "").split(".").length === 3;
@@ -432,6 +535,14 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
       const after = Number(url.searchParams.get("after") ?? "0");
       const limit = Number(url.searchParams.get("limit") ?? "100");
       return tenantCall(env, tenantId, { op: "events", account, after, limit });
+    }
+    if (what === "export") {
+      if (request.method !== "GET") return fail("METHOD_NOT_ALLOWED");
+      return exportWorkspace(env, tenantId, account);
+    }
+    if (what === "account") {
+      if (request.method !== "DELETE") return fail("METHOD_NOT_ALLOWED");
+      return erasure(env, tenantId, { op: "erase_account", account });
     }
     if (what === "handoff") {
       if (request.method !== "POST" || auth.via !== "seat") return fail("METHOD_NOT_ALLOWED");
@@ -470,6 +581,10 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
     }
     return json({ grantGeneration: out.grantGeneration });
   }
+  if (!project && !members) {
+    if (request.method !== "DELETE") return fail("NOT_FOUND");
+    return erasure(env, tenantId, { op: "erase", account });
+  }
   if (!project) return fail("NOT_FOUND");
 
   if (live) {
@@ -484,6 +599,8 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
   }
   if (!page) return fail("NOT_FOUND");
 
+  // Every page action is a POST (reads are the bare page path).
+  if (action !== undefined && request.method !== "POST") return fail("METHOD_NOT_ALLOWED");
   switch (action) {
     case undefined: {
       if (request.method !== "GET") return fail("METHOD_NOT_ALLOWED");
@@ -492,6 +609,9 @@ export async function handleApp(request: Request, env: LawhEnv, options: AppOpti
     case "versions": {
       const body = await readJson(request, MAX_PUBLISH_BODY);
       if (!body || !Array.isArray(body["files"])) return fail("BAD_REQUEST");
+      // Decision wording is scanned before anything is staged (the tenant checks again).
+      const wordingSecret = secretReason(...decisionTexts(Array.isArray(body["decisions"]) ? (body["decisions"] as unknown[]) : []));
+      if (wordingSecret) return fail("UNPROCESSABLE", { reason: wordingSecret });
       const incoming: IncomingFile[] = [];
       for (const f of body["files"] as unknown[]) {
         const rec = (f ?? {}) as Record<string, unknown>;

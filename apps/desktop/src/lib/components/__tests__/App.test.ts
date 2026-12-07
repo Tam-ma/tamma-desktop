@@ -96,7 +96,10 @@ describe("Locked 4-zone shell", () => {
     }
     expect(within(pane).queryByRole("tab", { name: "Browser" })).toBeNull();
     expect(within(pane).queryByRole("tab", { name: "Simulator" })).toBeNull();
-    expect(within(pane).getByRole("button", { name: /Open Externally ↗/ })).toBeInTheDocument();
+    // Web decisions are on in the demo: the hosted Decisions view has its own "Open in browser",
+    // so the toolbar's "Open Externally ↗" steps aside on this tab.
+    expect(within(pane).queryByRole("button", { name: /Open Externally ↗/ })).toBeNull();
+    expect(await within(pane).findByTestId("lawh-open-browser")).toBeInTheDocument();
     expect(within(pane).getByRole("switch", { name: "Auto-open" })).toBeInTheDocument();
   });
 
