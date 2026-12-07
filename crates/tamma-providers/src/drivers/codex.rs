@@ -1494,6 +1494,7 @@ impl CodexDriver {
         model: &str,
         servers: &[McpServerSpec],
         options: Option<&TurnOptions>,
+        no_native_agents: bool,
     ) -> Value {
         let mut p = json!({ "model": (!model.is_empty()).then_some(model), "approvalPolicy": Self::approval_policy(&ctx.instance) });
         // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
@@ -1507,6 +1508,12 @@ impl CodexDriver {
         let mut config = codex_mcp_config(servers);
         if let Some(level) = options.and_then(|o| o.reasoning_effort.as_deref()) {
             config.insert("model_reasoning_effort".into(), json!(level));
+        }
+        // An Orchestrator turn's sub-agents run on threads of their own: Codex starts none.
+        if no_native_agents {
+            for feature in ["features.multi_agent", "features.multi_agent_v2"] {
+                config.insert(feature.into(), json!(false));
+            }
         }
         if !config.is_empty() {
             p["config"] = Value::Object(config);
@@ -1535,7 +1542,13 @@ impl CodexDriver {
         servers: &[McpServerSpec],
         exec: &TurnExecutionContext,
     ) -> Result<(String, Option<String>), ProviderError> {
-        let mut params = Self::thread_params(ctx, model, servers, req.options.as_ref());
+        let mut params = Self::thread_params(
+            ctx,
+            model,
+            servers,
+            req.options.as_ref(),
+            req.no_native_agents,
+        );
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
                 params["threadId"] = json!(safe_token("native thread id", id)?);
@@ -2345,15 +2358,25 @@ mod shared_folder_tests {
             AccountHome::Custom("/home/dev/.codex-work".into()),
         ] {
             let (_tmp, ctx) = ctx(home.clone());
-            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None);
+            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
             assert_eq!(p["sandbox"], SHARED_FOLDER_SANDBOX, "{home:?}");
             assert_eq!(p["approvalPolicy"], "on-request");
         }
         // A separate sign-in keeps the settings Tamma gave it.
         let (_tmp, ctx) = ctx(AccountHome::Isolated);
-        assert!(CodexDriver::thread_params(&ctx, "gpt-5", &[], None)
+        assert!(CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false)
             .get("sandbox")
             .is_none());
+    }
+
+    #[test]
+    fn an_orchestrator_turn_turns_codex_sub_agents_off() {
+        let (_tmp, ctx) = ctx(AccountHome::Isolated);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true);
+        assert_eq!(p["config"]["features.multi_agent"], false, "{p}");
+        assert_eq!(p["config"]["features.multi_agent_v2"], false, "{p}");
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        assert!(p.get("config").is_none(), "{p}");
     }
 }
 
