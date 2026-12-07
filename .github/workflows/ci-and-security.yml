@@ -300,6 +300,44 @@ jobs:
           # servers and local connections across a turn's commands.
           TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
 
+  # tamma-shell-reader/1 ships as one static musl binary (release.yml): build it the same way and
+  # run the contract tests against that binary, not the debug build.
+  shell-reader-musl:
+    name: Shell Reader (static musl)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: shell-reader-musl
+      - name: Build the static reader and test it
+        env:
+          TAMMA_SHELL_READER_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/tamma-shell-reader
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p tamma-shell-reader
+          file "$TAMMA_SHELL_READER_BIN"
+          file "$TAMMA_SHELL_READER_BIN" | grep -Eq 'static(ally|-pie) linked'
+          if ldd "$TAMMA_SHELL_READER_BIN" 2>&1 | grep -q '=>'; then
+            echo "::error::tamma-shell-reader links shared libraries"
+            exit 1
+          fi
+          # Nothing that reaches the network or a database is in the reader.
+          if cargo tree --locked -p tamma-shell-reader -e normal --target x86_64-unknown-linux-musl --prefix none \
+              | grep -E '^(tokio|reqwest|hyper|rusqlite|libsqlite3-sys|rustls|ring|openssl|tamma-connectors|tamma-providers|tamma-store) '; then
+            echo "::error::tamma-shell-reader pulls in a network, provider or DB crate"
+            exit 1
+          fi
+          cargo test --locked -p tamma-shell-reader
+
   connectors-windows:
     name: Connector HTTPS (Windows)
     needs: changes

@@ -627,7 +627,7 @@ pub fn assignment_is_local(name: &str) -> bool {
     !EXACT_CI.contains(&upper.as_str())
         && !PREFIX_CI.iter().any(|p| upper.starts_with(p))
         && !PREFIX.iter().any(|p| name.starts_with(p))
-        && std::env::var_os(name).is_none()
+        && super::host_disk::var_os(name).is_none()
 }
 
 fn is_op_byte(b: u8) -> bool {
@@ -2314,7 +2314,7 @@ fn may_change_fs(text: &str) -> bool {
 /// make a program name find something else: a function bash imports (`BASH_FUNC_NAME%%`) or
 /// a file it runs first (`BASH_ENV`, `ENV`).
 fn inherited_programs_changed() -> bool {
-    std::env::vars_os().any(|(k, _)| {
+    super::host_disk::vars_os().into_iter().any(|(k, _)| {
         k.to_str()
             .is_none_or(|k| k.starts_with("BASH_FUNC_") || matches!(k, "BASH_ENV" | "ENV"))
     })
@@ -2756,8 +2756,8 @@ impl State {
                 && !self.negated
                 && parts.is_empty()
                 && self.cwd.as_deref().is_some_and(|d| {
-                    std::fs::read_dir(d).is_ok()
-                        && std::fs::symlink_metadata(Path::new(d).join(".")).is_ok()
+                    super::host_disk::read_dir(d).is_ok()
+                        && super::host_disk::symlink_metadata(Path::new(d).join(".")).is_ok()
                 });
         } else if text
             .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
@@ -2804,7 +2804,7 @@ impl State {
         numeric_shell_var(name)
             || (pipe_status(name)
                 && !self.status_assigned
-                && (name.starts_with('P') || std::env::var_os("pipestatus").is_none()))
+                && (name.starts_with('P') || super::host_disk::var_os("pipestatus").is_none()))
     }
 
     /// Reads a loop's condition and body (`toks`) once, keeping no part, before its real
@@ -2935,7 +2935,7 @@ impl State {
                 && !dotted(Path::new(w))
                 && w.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._/+@,%:=-".contains(&b));
-            let file = std::fs::symlink_metadata(cwd.join(w)).is_ok_and(|m| m.is_file());
+            let file = super::host_disk::symlink_metadata(cwd.join(w)).is_ok_and(|m| m.is_file());
             if !(plain && file) {
                 return None;
             }

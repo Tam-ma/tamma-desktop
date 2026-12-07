@@ -19,6 +19,7 @@ members = [
     "crates/tamma-saqr-ffi",
     "crates/tamma-sandbox",
     "crates/tamma-sensitive-paths",
+    "crates/tamma-shell-reader",
     "crates/tamma-store",
     "crates/tamma-threads",
     "crates/tamma-workflows",
