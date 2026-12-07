@@ -11,7 +11,7 @@ import { i18n } from "../../i18n/i18n.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
 import { normalizeLogin, normalizeSetup, normalizeTurnPage, oneLine, safeUserCode, safeVerificationUri, summarizeInput } from "../../usage/provider-setup";
-import Approvals from "../canvas/Approvals.svelte";
+import Approvals from "../../../test/components/ProjectApprovals.svelte";
 import ApprovalCard from "../canvas/ApprovalCard.svelte";
 import ProviderSetup from "../usage/ProviderSetup.svelte";
 
