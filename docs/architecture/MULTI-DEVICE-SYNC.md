@@ -1013,7 +1013,7 @@ These exist today, independent of this design. Each can be filed and fixed on it
 | Respond paths record `answered_by: "person"` with no computer, and thread approvals record no `answered_by` at all | `tamma-workflows` requirements and devruns drivers, `tamma-threads` approvals | §5.2 |
 | `devruns_resume` never calls `/workflows/active`, so server-side dev runs aren't reconciled after a restart | `crates/tamma-workflows/src/devruns/driver.rs` | Call it, as `requirements_resume` does |
 | Log redaction doesn't remove emails or home-folder paths | `crates/tamma-core/src/redact.rs` | P-b |
-| The seat, `device.key` and `saqr.key` are 0600 files, not keychain items | `crates/tamma-brain-client/src/device.rs`, `crates/tamma-saqr` | P-a, P-c |
+| The seat and `device.key` are 0600 files, not keychain items (`saqr.key` has moved into the keychain: `crates/tamma-saqr/src/root_key.rs`, `crates/tammad/src/saqr_key.rs`) | `crates/tamma-brain-client/src/device.rs` | P-c |
 
 ## 15. Rules check
 

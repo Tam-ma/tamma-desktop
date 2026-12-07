@@ -762,7 +762,11 @@ async fn a_benchmark_kit_approves_a_start_but_never_presets_a_test_command() {
         &tamma_core::unattended::init(Some(&dir.path().join("h"))).unwrap(),
     )
     .unwrap();
-    let home = Home { dir, root };
+    let home = Home {
+        dir,
+        root,
+        saqr_vault: Default::default(),
+    };
     home.seed_finished_tutorial();
     let fx = Fx::with_home(home);
     let repo = fx.home.dir.path().join("shop");

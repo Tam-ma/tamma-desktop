@@ -4430,17 +4430,9 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-saqr/src/store.rs",
-      "function": "load_or_create",
+      "function": "load",
       "kind": "fs_write",
-      "site": "std::fs::rename(&tmp, &path)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-saqr/src/store.rs",
-      "function": "load_or_create",
-      "kind": "fs_write",
-      "site": "std::fs::write(&tmp, fresh.as_slice())?;"
+      "site": "let _ = std::fs::remove_file(dir.join(\"saqr.key.tmp\"));"
     },
     {
       "count": 1,
@@ -4470,9 +4462,9 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-saqr/src/store.rs",
-      "function": "restrict_file",
+      "function": "remove_legacy",
       "kind": "fs_write",
-      "site": "let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));"
+      "site": "if std::fs::remove_file(path).is_err() {"
     },
     {
       "count": 1,

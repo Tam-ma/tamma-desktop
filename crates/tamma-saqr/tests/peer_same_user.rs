@@ -29,9 +29,24 @@ impl CommandExecutor for Capture {
     }
 }
 
+type Keychains = std::collections::HashMap<std::path::PathBuf, Arc<tamma_saqr::MemoryRootKeyStore>>;
+
+/// One in-memory keychain per state directory, so a reopened host finds its root key.
+fn keychain_for(dir: &std::path::Path) -> Arc<tamma_saqr::MemoryRootKeyStore> {
+    static KEYCHAINS: std::sync::OnceLock<Mutex<Keychains>> = std::sync::OnceLock::new();
+    KEYCHAINS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(dir.to_owned())
+        .or_default()
+        .clone()
+}
+
 fn open_host(dir: &std::path::Path, owner: Option<&str>) -> (Saqr, Arc<Capture>) {
     let clock = Arc::new(AtomicU64::new(T0));
     let mut cfg = SaqrConfig::new(dir);
+    cfg.root_key = Some(keychain_for(dir));
     cfg.clock = Arc::new(move || clock.load(Ordering::SeqCst));
     cfg.backup_params = KdfParams::MIN;
     let saqr = Saqr::open(cfg, null_sink()).unwrap();

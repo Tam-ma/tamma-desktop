@@ -4,16 +4,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 #[test]
 fn damaged_or_unavailable_store_errors_reach_the_caller() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("saqr.key"), b"truncated").unwrap();
-    let error = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap_err();
-    assert_eq!(error.message, "saqr.key has the wrong length");
-    assert_eq!(
-        std::fs::read(dir.path().join("saqr.key")).unwrap(),
-        b"truncated"
-    );
     let file = dir.path().join("not-a-directory");
     std::fs::write(&file, "").unwrap();
-    let error = Saqr::open(SaqrConfig::new(file), null_sink()).unwrap_err();
+    let error = Saqr::open(test_config(file), null_sink()).unwrap_err();
     assert_eq!(error.code, codes::STORE);
     assert!(error.to_string().starts_with(codes::STORE));
     let err = SaqrError::from(rusqlite::Error::QueryReturnedNoRows);
@@ -22,9 +15,59 @@ fn damaged_or_unavailable_store_errors_reach_the_caller() {
 }
 
 #[test]
+fn a_damaged_or_unreadable_root_key_fails_the_open_and_mints_no_key() {
+    use crate::root_key::{MemoryRootKeyStore, RootKeyStore};
+
+    // A truncated key file left by an older build is refused, not replaced, and kept.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("saqr.key"), b"truncated").unwrap();
+    let keys = Arc::new(MemoryRootKeyStore::default());
+    let mut cfg = SaqrConfig::new(dir.path());
+    cfg.root_key = Some(keys.clone());
+    let error = Saqr::open(cfg.clone(), null_sink()).unwrap_err();
+    assert_eq!(error.message, "the Saqr root key has the wrong length");
+    assert_eq!(
+        std::fs::read(dir.path().join("saqr.key")).unwrap(),
+        b"truncated"
+    );
+    assert!(keys.load().unwrap().is_none());
+
+    // A truncated key in the keychain is refused too.
+    std::fs::remove_file(dir.path().join("saqr.key")).unwrap();
+    keys.save(b"truncated").unwrap();
+    let error = Saqr::open(cfg.clone(), null_sink()).unwrap_err();
+    assert_eq!(error.message, "the Saqr root key has the wrong length");
+    assert_eq!(keys.load().unwrap().unwrap().as_slice(), b"truncated");
+
+    // A locked keychain fails the open; no key is minted and nothing is written in its place.
+    let dir = tempfile::tempdir().unwrap();
+    let keys = Arc::new(MemoryRootKeyStore::default());
+    keys.set_locked(true);
+    let mut cfg = SaqrConfig::new(dir.path());
+    cfg.root_key = Some(keys.clone());
+    assert_eq!(
+        Saqr::open(cfg, null_sink()).unwrap_err().message,
+        "the keychain is locked"
+    );
+    keys.set_locked(false);
+    assert!(keys.load().unwrap().is_none());
+    assert!(!dir.path().join("saqr.key").exists());
+
+    // No root-key store at all: the open is refused rather than falling back to a file.
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        Saqr::open(SaqrConfig::new(dir.path()), null_sink())
+            .unwrap_err()
+            .message,
+        "no keychain for the Saqr root key"
+    );
+    assert!(!dir.path().join("saqr.key").exists());
+}
+
+#[test]
 fn poisoned_runtime_stores_surface_as_internal_errors() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = SaqrConfig::new(dir.path());
+    let cfg = test_config(dir.path());
     assert!(format!("{cfg:?}").contains("pairing_ttl_ms"));
     let h = Saqr::open(cfg, null_sink()).unwrap();
     assert_eq!(
@@ -62,7 +105,7 @@ fn poisoned_runtime_stores_surface_as_internal_errors() {
 #[test]
 fn malformed_rpc_arguments_have_field_specific_errors() {
     let dir = tempfile::tempdir().unwrap();
-    let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let host = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
     for (method, args, code, message) in [
         (
             "remote.route.select",
@@ -92,7 +135,7 @@ fn malformed_rpc_arguments_have_field_specific_errors() {
 #[test]
 fn missing_devices_and_damaged_envelope_storage_are_distinct() {
     let dir = tempfile::tempdir().unwrap();
-    let h = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let h = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
     for err in [
         h.revoke("absent").unwrap_err(),
         h.wake_hint("absent").unwrap_err(),
@@ -121,7 +164,7 @@ fn missing_devices_and_damaged_envelope_storage_are_distinct() {
 #[test]
 fn a_stored_envelope_with_an_invalid_key_length_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let h = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let h = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
     let db = h.db().unwrap();
     let wrapped = h.root.wrap(&ctx_envelope("fixture", 1), b"short").unwrap();
     db.execute("INSERT INTO envelope_keys(device_id,epoch,wrapped_secret,created_at) VALUES ('fixture',1,?1,0)",[wrapped]).unwrap();
@@ -132,7 +175,7 @@ fn a_stored_envelope_with_an_invalid_key_length_is_refused() {
 #[test]
 fn status_returns_the_persisted_receipt_and_execution_failures_release_claims() {
     let dir = tempfile::tempdir().unwrap();
-    let h = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let h = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
     let db = h.db().unwrap();
     db.execute("INSERT INTO devices(device_id,label,platform,jkt,signing_public,noise_public,generation,status,approved_at,envelope_epoch) VALUES ('fixture','phone','ios','fixture','fixture','fixture',1,'active',0,1)",[]).unwrap();
     let wrapped = h.root.wrap(&ctx_peer_relay("fixture"), b"short").unwrap();
@@ -200,7 +243,7 @@ fn status_returns_the_persisted_receipt_and_execution_failures_release_claims() 
 #[test]
 fn empty_session_and_pairing_messages_are_rejected_before_device_registration() {
     let dir = tempfile::tempdir().unwrap();
-    let h = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let h = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
     let device = crate::keys::DeviceKeys::generate();
     let host_id = h.host_id().unwrap();
     let host_key = h.with_identity(HostIdentity::noise_public).unwrap();
@@ -244,7 +287,7 @@ fn register_fixture(h: &Saqr, device: &crate::keys::DeviceKeys) {
 fn ingest_reports_which_required_envelope_field_is_missing() {
     use crate::envelope::{FrameHeader, FrameType};
     let dir = tempfile::tempdir().unwrap();
-    let h = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let h = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
     let device = crate::keys::DeviceKeys::generate();
     let host_id = h.host_id().unwrap();
     let expires = h.now() + 10000;
@@ -311,7 +354,7 @@ fn a_session_can_only_open_while_its_device_and_executor_are_available() {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    let h = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let h = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
     let dev = DeviceKeys::generate();
     let request = || {
         open_session(
@@ -366,17 +409,18 @@ fn restore_with_unavailable_identity(h: &Saqr) -> SaqrError {
 #[test]
 fn an_unavailable_identity_lock_reports_an_error_to_the_restore_caller() {
     let dir = tempfile::tempdir().unwrap();
-    let h = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let h = Saqr::open(test_config(dir.path()), null_sink()).unwrap();
     assert_eq!(restore_with_unavailable_identity(&h), poisoned());
 }
 
 #[test]
 fn a_failed_identity_restore_preserves_the_identity_read_on_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let h = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let cfg = test_config(dir.path());
+    let h = Saqr::open(cfg.clone(), null_sink()).unwrap();
     let original = h.host_id().unwrap();
     assert_eq!(restore_with_unavailable_identity(&h), poisoned());
     drop(h);
-    let reopened = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
+    let reopened = Saqr::open(cfg, null_sink()).unwrap();
     assert_eq!(reopened.host_id().unwrap(), original);
 }

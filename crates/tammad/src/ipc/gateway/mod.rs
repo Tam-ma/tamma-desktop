@@ -830,7 +830,7 @@ mod tests {
         let root = tamma_core::StateRoot::open(temp.path()).unwrap();
         let store = tamma_store::Store::open(&root, Default::default()).unwrap();
         let host = Arc::new(super::SaqrHost::new(
-            crate::DaemonConfig::new(root).saqr,
+            crate::DaemonConfig::new(root).saqr_config(),
             store,
         ));
         let service = host.runtime().unwrap();
@@ -1075,7 +1075,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = tamma_core::StateRoot::open(temp.path()).unwrap();
         let store = tamma_store::Store::open(&root, Default::default()).unwrap();
-        let mut cfg = crate::DaemonConfig::new(root).saqr;
+        let mut cfg = crate::DaemonConfig::new(root).saqr_config();
         cfg.backup_params = tamma_saqr::backup::KdfParams::MIN;
         let host = Arc::new(super::SaqrHost::new(cfg, store));
         let svc = host.runtime().unwrap();

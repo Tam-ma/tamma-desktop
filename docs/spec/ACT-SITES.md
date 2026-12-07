@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 401 | 387 |
+| fs_write | 400 | 386 |
 | network | 97 | 97 |
 | durable_state | 621 | 244 |
-| **all** | **1122** | **728** |
+| **all** | **1121** | **727** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -305,7 +305,7 @@ acts **Tamma itself** performs outside a turn.
 |---|---|---|
 | `bin/uniffi-bindgen.rs` | `rewrite_kotlin_file`: 1 fs_write | none |
 | `service.rs` | `backup_restore`: 7 durable_state; `commit`: 3 durable_state; `emit`: 1 durable_state; `expire_pending`: 1 durable_state; `flush`: 1 durable_state; `open`: 1 fs_write; `pair_approve`: 6 durable_state; `pair_handshake`: 2 durable_state; `pair_reject`: 1 durable_state; `pair_start`: 1 durable_state; `provision_envelope`: 2 durable_state; `register_outbound_desktop_peer`: 4 durable_state; `restrict_dir`: 1 fs_write; `revoke`: 4 durable_state; `session_open`: 1 durable_state; `store_identity`: 1 durable_state; `write_peer_envelope_secret`: 3 durable_state; `write_peer_route`: 1 durable_state | (event via helper), DEVICE.ACCESS.RESTORED, DEVICE.ACCESS.REVOKED, DEVICE.PAIRING.APPROVED, DEVICE.PAIRING.EXPIRED, DEVICE.PAIRING.REJECTED, DEVICE.PAIRING.REQUESTED, DEVICE.SESSION.STARTED, REMOTE.IDENTITY.CREATED, REMOTE.IDENTITY.RESTORED, REMOTE.INVITATION.CREATED [REMOTE.BACKUP.EXPORTED, REMOTE.ROUTE.SELECTED] |
-| `store.rs` | `ensure_column`: 1 durable_state; `load_or_create`: 2 fs_write; `meta_set`: 1 durable_state; `open`: 2 durable_state; `restrict_file`: 1 fs_write | none |
+| `store.rs` | `ensure_column`: 1 durable_state; `load`: 1 fs_write; `meta_set`: 1 durable_state; `open`: 2 durable_state; `remove_legacy`: 1 fs_write | none |
 
 ## Computer use: headless browser
 

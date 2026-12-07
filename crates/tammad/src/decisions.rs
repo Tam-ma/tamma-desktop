@@ -9,7 +9,6 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tamma_connectors::{
@@ -128,14 +127,13 @@ pub(crate) struct DecisionService {
 }
 impl DecisionService {
     pub fn new(config: &DaemonConfig, store: Store) -> Self {
-        let root = config.state_root.path();
-        let scope = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
+        let scope = keychain::scope(config.state_root.path());
         let vault: Arc<dyn SecretVault> = config
             .connectors
             .vault
             .clone()
             .or_else(|| config.decision_vault.clone())
-            .unwrap_or_else(|| Arc::new(keychain::Keychain(scope)));
+            .unwrap_or_else(|| Arc::new(keychain::Keychain::jev(scope)));
         Self {
             vault,
             transport: config.connectors.transport.clone(),

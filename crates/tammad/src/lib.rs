@@ -75,6 +75,7 @@ mod keychain_acl;
 mod net_digests;
 mod os_store;
 mod provider_keychain;
+mod saqr_key;
 mod sign_in_keychain;
 
 #[cfg(test)]
