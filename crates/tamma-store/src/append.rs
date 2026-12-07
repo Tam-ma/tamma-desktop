@@ -191,14 +191,18 @@ fn store_receipt(conn: &Connection, ident: &CommandIdentity, receipt: &Receipt) 
     Ok(())
 }
 
-fn pin_blobs(conn: &Connection, digests: &[String]) -> Result<()> {
+/// Adds `per_digest` references to each blob. An append takes one reference per owner it links
+/// the blob to (see [`link_blobs`]), so `blobs.ref_count` always equals the references from
+/// before `0006` plus the sum of the blob's `blob_scopes.ref_count`.
+fn pin_blobs(conn: &Connection, digests: &[String], per_digest: usize) -> Result<()> {
+    let delta = i64::try_from(per_digest).unwrap_or(i64::MAX);
     for digest in digests {
         let changed = conn
             .prepare_cached(
-                "UPDATE blobs SET ref_count = ref_count + 1
+                "UPDATE blobs SET ref_count = ref_count + ?2
                  WHERE digest = ?1 AND evicted_at IS NULL",
             )?
-            .execute([digest])?;
+            .execute(params![digest, delta])?;
         if changed == 0 {
             return Err(StoreError::BlobUnavailable {
                 digest: digest.clone(),
@@ -350,8 +354,6 @@ pub(crate) fn commit(
         }
     }
 
-    pin_blobs(&tx, &req.blob_refs)?;
-
     let correlation = req
         .command
         .as_ref()
@@ -378,6 +380,8 @@ pub(crate) fn commit(
         }
         stored.push(inserted.event);
     }
+    // Every event either has a scope or adds the unscoped owner, so `scopes` is never empty.
+    pin_blobs(&tx, &req.blob_refs, scopes.len())?;
     link_blobs(&tx, &req.blob_refs, &scopes)?;
 
     let (first_seq, last_seq) = match (stored.first(), stored.last()) {

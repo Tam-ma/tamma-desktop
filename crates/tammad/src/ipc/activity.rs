@@ -2056,6 +2056,11 @@ fn refresh(store: &Store, state: &mut ProjectionState) -> Result<(), RpcError> {
         }
     }
     state.last = head;
+    // An erase ran while reading: some pages were read before it, so read again from the
+    // start (the epoch check at the top resets the projection).
+    if store.shred_epoch() != shred_epoch {
+        return refresh(store, state);
+    }
     Ok(())
 }
 

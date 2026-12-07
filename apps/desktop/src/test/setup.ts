@@ -76,3 +76,16 @@ if (typeof window !== "undefined") {
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: memory });
   }
 }
+
+// Most suites exercise a signed-in Desktop with web decisions turned on; signed-out and
+// opted-out suites turn it off.
+// Reset before every test: a Tamma AI status read in one test (which signs out when no
+// session is stored) must not carry into the next.
+import { beforeEach } from "vitest";
+import { lawhAccess } from "../lib/lawh/access.svelte";
+lawhAccess.signedIn = true;
+lawhAccess.enabled = true;
+beforeEach(() => {
+  lawhAccess.signedIn = true;
+  lawhAccess.enabled = true;
+});

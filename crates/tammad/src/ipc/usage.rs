@@ -92,6 +92,10 @@ pub(crate) fn turn_records(store: &Store) -> Result<Arc<Vec<TurnUsageRecord>>, R
         }
         after = page.next_after_seq;
     }
+    // An erase ran while reading: some pages were read before it, so read again.
+    if store.shred_epoch() != epoch {
+        return turn_records(store);
+    }
     let records = Arc::new(records);
     record_cache().insert(key, (after.max(head), epoch, records.clone()));
     Ok(records)

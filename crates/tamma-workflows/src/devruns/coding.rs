@@ -504,6 +504,18 @@ pub(crate) fn red_revise_note(verdict: &RedVerdict, c: &CodingReceipt) -> Option
     })
 }
 
+/// Whether a revision run moves on from red with `refusal`, which a first run is sent back
+/// for: no new tests (with a hash of the test files to keep), or new tests that already pass.
+/// The driver reads it so the card, the event and the run's refusals say what the policy did.
+pub fn revision_accepts(refusal: &super::trusted::RedRefusal, hashed: bool) -> bool {
+    use super::trusted::RedRefusal;
+    match refusal {
+        RedRefusal::NoNewTests => hashed,
+        RedRefusal::TestsAlreadyPass { .. } => true,
+        _ => false,
+    }
+}
+
 /// [`red_verdict`] on a red receipt.
 pub fn judge_red(receipt: &StepReceipt) -> RedVerdict {
     let c = receipt.coding.clone().unwrap_or_default();
@@ -834,7 +846,12 @@ impl State {
             }
             DESIGN => next.go(RED),
             RED => {
-                if self.is_revision_run && c.tests_written == Some(0) {
+                // Judged first: a revision is never let past an old test that broke or went
+                // missing, or a run Tamma could not read, because it added no tests.
+                let verdict = judge_red(receipt);
+                if let (true, RedVerdict::Counted(CountedVerdict::NoNewTests)) =
+                    (self.is_revision_run, verdict)
+                {
                     // Never accepted unchecked: with no hash, red writes a test to keep.
                     if c.red_tests_sha256.is_none() {
                         return next.revise(
@@ -848,7 +865,19 @@ impl State {
                     next.red_tests_sha256 = c.red_tests_sha256;
                     return next.go(GREEN);
                 }
-                let verdict = judge_red(receipt);
+                // A revision's new tests may pin what the change already does (a done check
+                // that asks for a test of a string the code already shows): they pass from
+                // the start, and that shows no less than the no tests a revision may add.
+                if let (
+                    true,
+                    RedVerdict::Counted(CountedVerdict::AlreadyPassing { written, failed }),
+                ) = (self.is_revision_run, verdict)
+                {
+                    next.red_tests_sha256 = c.red_tests_sha256;
+                    next.tests_written = written;
+                    next.red_tests_failed = failed;
+                    return next.go(GREEN);
+                }
                 let note = red_revise_note(&verdict, &c);
                 match verdict {
                     RedVerdict::Counted(CountedVerdict::Accepted { written, failed }) => {
@@ -2017,14 +2046,11 @@ mod tests {
         let s = State::initial(&[REVISION_LABEL.into()], 0)
             .advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
         let none = |sha: Option<&str>| {
-            ok(
-                RED,
-                CodingReceipt {
-                    tests_written: Some(0),
-                    red_tests_sha256: sha.map(str::to_owned),
-                    ..CodingReceipt::default()
-                },
-            )
+            let mut r = red(0, 0, "assertion");
+            if let Some(c) = r.coding.as_mut() {
+                c.red_tests_sha256 = sha.map(str::to_owned);
+            }
+            r
         };
         let back = s.clone().advance(Some(&none(None)), 0);
         assert_eq!(back.stage, RED);
@@ -2035,6 +2061,69 @@ mod tests {
             (kept.stage.as_str(), kept.red_tests_sha256.as_deref()),
             (GREEN, Some(SHA))
         );
+    }
+
+    /// gridcalc-sort, v0.1.54: the done check sent the work back for a test of a string the
+    /// code already showed. The repair's new tests passed from the start, as they must, and
+    /// red refused them four times as "already pass" until the run stopped. A revision run
+    /// moves on with them; a first run is still sent back, and the driver records no refusal
+    /// for what a revision accepts.
+    #[test]
+    fn a_revision_s_new_tests_may_already_pass() {
+        let design = |labels: &[String]| {
+            State::initial(labels, 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0)
+        };
+        let revision = design(&[REVISION_LABEL.into()]).advance(Some(&red(6, 0, "assertion")), 0);
+        assert_eq!(
+            (
+                revision.stage.as_str(),
+                revision.tests_written,
+                revision.red_tests_failed
+            ),
+            (GREEN, 6, 0)
+        );
+        assert_eq!(revision.red_tests_sha256.as_deref(), Some(SHA));
+        let first = design(&[]).advance(Some(&red(6, 0, "assertion")), 0);
+        assert_eq!(
+            (first.stage.as_str(), first.failures[RED].as_slice()),
+            (RED, ["tests_already_pass".to_owned()].as_slice())
+        );
+        use super::super::trusted::RedRefusal;
+        let passing = RedRefusal::TestsAlreadyPass {
+            passing: 6,
+            written: 6,
+        };
+        assert!(revision_accepts(&passing, true));
+        assert!(revision_accepts(&RedRefusal::NoNewTests, true));
+        assert!(!revision_accepts(&RedRefusal::NoNewTests, false));
+        assert!(!revision_accepts(&RedRefusal::OldTestMissing, true));
+    }
+
+    /// Review of PR #627, finding 6: a revision that adds no tests moves on only when red's
+    /// run is otherwise accepted: an old test that broke or went missing (Tamma's run refused,
+    /// `test_error`), or a reply with no run, is sent back as on a first run.
+    #[test]
+    fn a_revision_without_tests_is_not_let_past_a_refused_run() {
+        let s = State::initial(&[REVISION_LABEL.into()], 0)
+            .advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        let broke = s.clone().advance(Some(&red(0, 0, "test_error")), 0);
+        assert_eq!(broke.stage, RED);
+        assert_eq!(broke.failures[RED], ["wrong_fail_reason"]);
+        let unread = s.clone().advance(
+            Some(&ok(
+                RED,
+                CodingReceipt {
+                    tests_written: Some(0),
+                    red_tests_sha256: Some(SHA.into()),
+                    ..CodingReceipt::default()
+                },
+            )),
+            0,
+        );
+        assert_eq!(unread.stage, RED);
+        assert_eq!(unread.failures[RED], ["no_run_evidence"]);
+        let kept = s.advance(Some(&red(0, 0, "assertion")), 0);
+        assert_eq!(kept.stage, GREEN);
     }
 
     #[test]

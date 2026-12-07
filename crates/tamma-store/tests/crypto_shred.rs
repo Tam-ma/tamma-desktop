@@ -718,3 +718,69 @@ fn readers_racing_an_erase_never_see_its_plaintext_afterwards() {
     }
     assert_eq!(all_events(&store)[0].payload["name"], BRAVO_MARKER);
 }
+
+#[test]
+fn a_blob_from_before_sealing_survives_erasing_every_scope_of_a_shared_append() {
+    let fx = Fixture::new();
+    let before_sealing = migrations::MIGRATIONS
+        .iter()
+        .position(|(name, _)| *name == "0006_shred_keys")
+        .unwrap();
+    let digest = tamma_store::blob::BlobFiles::new(fx.blobs())
+        .unwrap()
+        .write(BLOB_MARKER)
+        .unwrap()
+        .0;
+    {
+        let mut conn = Connection::open(fx.db()).unwrap();
+        migrations::migrate_to(&mut conn, before_sealing).unwrap();
+        conn.execute(
+            "INSERT INTO blobs (digest, size, retention_class, ref_count, created_at, last_access)
+             VALUES (?1, ?2, 'required', 1, '2026-01-01T00:00:00.000Z', 1)",
+            rusqlite::params![digest, BLOB_MARKER.len() as i64],
+        )
+        .unwrap();
+    }
+    let store = fx.open();
+    // One append, two projects: each owns a reference, so the blob holds three.
+    store
+        .append(AppendRequest {
+            command: None,
+            boundary: None,
+            events: vec![project_event("A", "x"), project_event("B", "y")],
+            blob_refs: vec![digest.clone()],
+        })
+        .unwrap();
+    assert_eq!(blob_ref_count(&fx, &digest), Some(3));
+
+    assert_eq!(store.shred_project("A").unwrap().blobs_deleted, 0);
+    assert_eq!(blob_ref_count(&fx, &digest), Some(2));
+    assert_eq!(store.shred_project("B").unwrap().blobs_deleted, 0);
+    // Only the reference from before sealing is left, and the file with it.
+    assert_eq!(blob_ref_count(&fx, &digest), Some(1));
+    assert!(matches!(
+        store.get_blob(&digest).unwrap(),
+        BlobLookup::Present(_)
+    ));
+}
+
+#[test]
+fn a_shared_append_keeps_the_count_exact_until_its_last_scope_is_erased() {
+    let fx = Fixture::new();
+    let store = fx.open();
+    let blob = store.put_blob(BLOB_MARKER, Retention::Required).unwrap();
+    store
+        .append(AppendRequest {
+            command: None,
+            boundary: None,
+            events: vec![project_event("A", "x"), project_event("B", "y")],
+            blob_refs: vec![blob.digest.clone()],
+        })
+        .unwrap();
+    assert_eq!(blob_ref_count(&fx, &blob.digest), Some(2));
+    store.shred_project("A").unwrap();
+    // B still owns its reference.
+    assert_eq!(blob_ref_count(&fx, &blob.digest), Some(1));
+    assert_eq!(store.shred_project("B").unwrap().blobs_deleted, 1);
+    assert_eq!(store.get_blob(&blob.digest).unwrap(), BlobLookup::Missing);
+}
