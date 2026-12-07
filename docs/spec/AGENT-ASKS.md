@@ -239,10 +239,10 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
 - **The list's verb never lowers a target.** Every path the list names is also classed as a
   write to it (a file in it, for a folder) in an editing step, so a protected path
   (`.claude/settings.json`, `.git/hooks`) asks whatever verb the model named. So is a dotted
-  name the list gives only as a host (`opencode.json`), every file and folder under a glob's fixed
-  folder at any depth (a glob whose folder does not exist yet asks, as the rules cannot resolve it),
-  since a folder the glob matches can be written into (`.git/*` matches `hooks`); a glob
-  reaching more than 1,000 is refused. A host is classed
+  name the list gives only as a host (`opencode.json`), and every file and folder under a
+  glob's fixed folder at any depth, since a folder the glob matches can be written into (`*`
+  matches `sub`, which holds `sub/opencode.json`). A glob reaching more than 1,000 is refused,
+  and one whose folder does not exist yet asks, as the rules cannot resolve it. A host is classed
   as a command reaching it (`curl -q`, so the person's `.curlrc` plays no part), as a send when
   the action writes or deletes remotely, so a metadata, local or LAN address asks. A port the
   call names is the host's, with a path, query or fragment after it or not
