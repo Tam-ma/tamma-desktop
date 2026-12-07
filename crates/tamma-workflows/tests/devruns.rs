@@ -4234,6 +4234,14 @@ fn an_old_test_failing_at_baseline_too_is_the_environment_s_not_red_s() {
             .is_some_and(|n| n.to_string_lossy().starts_with("baseline-")),
         "{cwds:?}"
     );
+    // In Tamma's own folder for it, not the agent's scratch folder (`runs/<id>/tmp`).
+    assert!(
+        baseline
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "baseline"),
+        "{cwds:?}"
+    );
     // The scratch clone is gone.
     let leftover = walk_names(&f.h.config().dir)
         .into_iter()
