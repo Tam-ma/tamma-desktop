@@ -5450,6 +5450,8 @@ version = "0.1.48"
 dependencies = [
  "hex",
  "nix 0.28.0",
+ "proc-macro2",
+ "quote",
  "regex",
  "rusqlite",
  "rustix",
@@ -5458,6 +5460,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2 0.10.9",
  "shlex",
+ "syn 2.0.119",
  "tamma-computer-use",
  "tamma-connectors",
  "tamma-core",
