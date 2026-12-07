@@ -1527,7 +1527,9 @@ impl Workflows {
             options: None,
             strict_pin: false,
         };
-        let chat_reply = self.cfg.ports.chat.reply(&req).map_err(|e| {
+        let chat_reply = self.cfg.ports.chat.reply(&req);
+        self.cfg.ports.chat.forget_turn(&req);
+        let chat_reply = chat_reply.map_err(|e| {
             WorkflowError::internal(format!("receiving Tamma could not reply: {}", e.message))
         })?;
         // Ensure a model can never exfiltrate a secret over the peer channel.
