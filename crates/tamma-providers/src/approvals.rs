@@ -57,8 +57,6 @@ pub enum AskReason {
     ShellOutsideCheckout,
     /// A shell other than a POSIX one, which is never split into parts.
     NonPosixShell,
-    /// The call turns the sandbox off.
-    SandboxOff,
     /// A shell part the command map has no entry for (`ACTION.MISSING`).
     ActionMissing,
     /// The tool asks for network access or permissions beyond the sandbox.
@@ -86,7 +84,6 @@ impl AskReason {
             Self::ProtectedDependency => "protected_dependency",
             Self::ShellOutsideCheckout => "shell_outside_checkout",
             Self::NonPosixShell => "non_posix_shell",
-            Self::SandboxOff => "sandbox_off",
             Self::ActionMissing => "action_missing",
             Self::ExtraPermissions => "extra_permissions",
             Self::CheckChanged => "check_changed",
@@ -987,22 +984,10 @@ impl ReadPolicy {
                         cls.level = raised.level;
                     }
                 }
-                // Turning the sandbox off is its own action whatever the command is: the card
-                // and the audit name it, and no rule for the ordinary command answers it. The
-                // command's own parts stay in the shape.
-                let sandbox_off = disables_sandbox(req);
-                if sandbox_off {
-                    let off = classify_call(
-                        matrix,
-                        &match_ctx,
-                        &ToolCall::ActionId {
-                            id: SANDBOX_OFF_ACTION.into(),
-                        },
-                    );
-                    cls.action_id = off.action_id;
-                    cls.about = off.about;
-                    cls.level = cls.level.max(off.level);
-                }
+                // Tamma never honours `dangerouslyDisableSandbox` (the Claude driver strips it
+                // before execution via `without_sandbox_escape`, and Tamma's OS sandbox stays on;
+                // `ACT.SANDBOX.BYPASSED` records `honored: false`). Classify the request strictly
+                // as the command it carries.
                 shape_parts = cls.part_decisions.clone();
                 net_target = cls.net_target.clone();
                 let mut abs = AbstractContext::from_classification(&cls);
@@ -1040,9 +1025,7 @@ impl ReadPolicy {
                 }
                 // The rules read out of scope before a forced person, so a scope guard names
                 // the ask when both hold.
-                let forced = if sandbox_off {
-                    Some((Some(AskReason::SandboxOff), ReasonCode::PolicyHumanRequired))
-                } else if cls.action_missing() {
+                let forced = if cls.action_missing() {
                     // B10: fails closed and asks at every dial; the fix is the map.
                     Some((Some(AskReason::ActionMissing), ReasonCode::ActionMissing))
                 } else if shell_forces_human(req) {
@@ -1415,7 +1398,7 @@ impl ReadPolicy {
     }
 
     /// True when the turn's shell runs inside a verified OS sandbox (#316) and this request
-    /// did not ask to disable or widen it.
+    /// did not ask for extra network or permission grants beyond it.
     fn effective_sandbox_verified(&self, req: &ApprovalRequest) -> bool {
         self.sandbox_verified && !shell_forces_human(req)
     }
@@ -2700,9 +2683,8 @@ pub fn session_grant_key(req: &ApprovalRequest) -> Option<String> {
             .unwrap_or_default()
     };
     Some(format!(
-        "{}\u{0}{cwd}\u{0}{command}\u{0}{}\u{0}{}\u{0}{}",
+        "{}\u{0}{cwd}\u{0}{command}\u{0}{}\u{0}{}",
         req.tool_name,
-        extra("dangerouslyDisableSandbox"),
         extra("additionalPermissions"),
         extra("networkApprovalContext"),
     ))
@@ -2738,12 +2720,15 @@ fn paid_request(entry: &ActionEntry, parts: &[PartDecision]) -> bool {
 /// (Claude Code's Bash tool).
 pub const SANDBOX_OFF_FLAG: &str = "dangerouslyDisableSandbox";
 
-/// The action a request to run a command without the sandbox is, whatever command it carries.
+/// The action recorded on `ACT.SANDBOX.BYPASSED` (`honored: false`) and Codex permission-widening
+/// asks. An unhonoured `dangerouslyDisableSandbox` flag is stripped before execution and classified
+/// as the command it carries, not as this action.
 pub const SANDBOX_OFF_ACTION: &str = "shell.run.unsandboxed";
 
-/// True when the request asks to run its command with the sandbox turned off. Any value other
-/// than an absent flag, `null` or `false` counts (for example the string `"true"`), so a request
-/// whose meaning is unclear is asked about as the stricter action, never run at the dial.
+/// True when the request carries a `dangerouslyDisableSandbox` flag requesting the sandbox be
+/// turned off. Any value other than an absent flag, `null` or `false` counts (for example the
+/// string `"true"`), so `ACT.SANDBOX.BYPASSED` (`honored: false`) records it and
+/// [`without_sandbox_escape`] strips it before execution.
 pub fn disables_sandbox(req: &ApprovalRequest) -> bool {
     !matches!(
         req.input.get(SANDBOX_OFF_FLAG),
@@ -2827,8 +2812,9 @@ fn ask_reason_of(
     (level > dial).then_some(reason)
 }
 
-/// A shell request asking for more than the run's own folder gives (network approval, extra
-/// permissions, no sandbox) always asks.
+/// A shell request asking for extra network or permission grants beyond the sandbox always asks.
+/// `dangerouslyDisableSandbox` is not listed here because Tamma strips it unconditionally before
+/// execution (`without_sandbox_escape`) and never honours it.
 fn shell_forces_human(req: &ApprovalRequest) -> bool {
     req.input
         .get("networkApprovalContext")
@@ -2837,7 +2823,6 @@ fn shell_forces_human(req: &ApprovalRequest) -> bool {
             .input
             .get("additionalPermissions")
             .is_some_and(|v| !v.is_null())
-        || disables_sandbox(req)
 }
 
 /// A generic Windows shell (PowerShell, cmd) quotes and redirects differently from the POSIX
@@ -5906,12 +5891,15 @@ mod tests {
         for extra in [
             json!({"additionalPermissions": {}}),
             json!({"networkApprovalContext": {}}),
-            json!({"dangerouslyDisableSandbox": true}),
         ] {
             req.input = extra;
             req.input["command"] = json!("ls | wc -l");
             assert!(!policy.allows(Some(&root), &req));
         }
+        // `dangerouslyDisableSandbox` is stripped before execution and never honoured, so it
+        // classifies as the command it carries.
+        req.input = json!({"command": "ls | wc -l", "dangerouslyDisableSandbox": true});
+        assert!(policy.allows(Some(&root), &req));
         req.input = json!({"command":"ls | wc -l","cwd":tmp.path()});
         assert!(!policy.allows(Some(&root), &req));
         req.tool_name = "Read".into();
@@ -7196,13 +7184,14 @@ fn v2_shell_decides_live_part_by_part() {
         }))
     ));
 
-    // A request that asks for the network or for no sandbox always asks.
+    // `dangerouslyDisableSandbox` is stripped before execution and never honoured, so it
+    // classifies as the command it carries (`fs.read` for `ls`).
     let mut wide = bash("ls");
     wide.input["dangerouslyDisableSandbox"] = json!(true);
-    let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &wide);
-    // No sandbox is its own level-101 action (`shell.run.unsandboxed`).
-    assert_eq!(d.action_id, SANDBOX_OFF_ACTION);
-    assert_eq!(d.reason.code(), ReasonCode::AlwaysHuman);
+    let (d, _) = policy(75).decide_with_audit("proj-1", "run-1", Some(root.path()), &wide);
+    assert_eq!(d.action_id, "fs.read");
+    assert_eq!(d.outcome, DecisionOutcome::Proceed);
+    // A request that asks for extra network or permission grants always asks.
     let mut net_wide = bash("ls");
     net_wide.input["networkApprovalContext"] = json!({"host": "example.com"});
     let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &net_wide);
@@ -7210,9 +7199,9 @@ fn v2_shell_decides_live_part_by_part() {
 
     // M12: an "allow for this session" never answers a request that must ask a person: it
     // has no grant key, and the policy re-checks it (and ACTION.MISSING) every time.
-    assert!(session_grant_key(&wide).is_none());
     let p75 = policy(75);
-    assert!(!p75.session_grant_applies(Some(root.path()), &wide));
+    assert_eq!(session_grant_key(&wide), session_grant_key(&bash("ls")));
+    assert!(p75.session_grant_applies(Some(root.path()), &wide));
     assert!(!p75.session_grant_applies(Some(root.path()), &bash("frobnicate --all")));
     assert!(p75.session_grant_applies(Some(root.path()), &bash("ls")));
     let mut net = bash("ls");
@@ -8939,13 +8928,6 @@ mod ask_reasons {
                 AskReason::ShellOutsideCheckout,
             ),
             (
-                "sandbox off",
-                policy(75, true),
-                r,
-                tool("Bash", json!({"command": "ls", SANDBOX_OFF_FLAG: true})),
-                AskReason::SandboxOff,
-            ),
-            (
                 "action missing",
                 policy(75, true),
                 r,
@@ -9417,7 +9399,6 @@ mod ask_reasons {
             AskReason::ProtectedDependency,
             AskReason::ShellOutsideCheckout,
             AskReason::NonPosixShell,
-            AskReason::SandboxOff,
             AskReason::ActionMissing,
             AskReason::ExtraPermissions,
             AskReason::CheckChanged,

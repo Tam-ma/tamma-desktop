@@ -316,7 +316,6 @@ mod tests {
                 "net.request.tamma_token",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
-                "shell.run.unsandboxed",
                 "governance.change"
             ]
         );
