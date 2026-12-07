@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tamma_providers::clock::ManualClock;
 use tamma_providers::driver::{
-    CollectingSink, ErrorKind, ProviderError, TurnEvent, TurnExecutionContext,
+    ApprovalDecision, ApprovalHandler, ApprovalRequest, CollectingSink, ErrorKind, FnApprovals,
+    ProviderError, TurnEvent, TurnExecutionContext,
 };
-use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::drivers::{InteractiveTurn, ScriptedFactory};
 use tamma_providers::usage::WindowKind;
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
 
@@ -1077,12 +1078,7 @@ fn a_read_only_review_moves_on_after_reading_files() {
 /// Chains `a` then `b` for reviews too, and makes `a`'s next turn end without a result
 /// (`outcome_uncertain`), after reading a file when `read_first`.
 fn first_turn_ends_without_a_result(rig: &Rig, exec: &TurnExecutionContext, read_first: bool) {
-    let entries = json!([{"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}]);
-    rig.hub
-        .set_chain(spec(json!({"chain": {
-            "id": "review", "scope": {"role": "reviewer"}, "entries": entries,
-        }})))
-        .unwrap();
+    review_chain(rig);
     if read_first {
         let sink = exec.sink.clone();
         rig.factory.account("a").during_next_turn(move || {
@@ -1101,6 +1097,16 @@ fn first_turn_ends_without_a_result(rig: &Rig, exec: &TurnExecutionContext, read
         )
         .uncertain(),
     );
+}
+
+/// Chains `a` then `b` for reviews.
+fn review_chain(rig: &Rig) {
+    let entries = json!([{"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}]);
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "review", "scope": {"role": "reviewer"}, "entries": entries,
+        }})))
+        .unwrap();
 }
 
 fn review_spec(wf: &str, worktree_edits: bool) -> tamma_providers::hub::TurnSpec {
@@ -1178,6 +1184,174 @@ fn a_turn_that_may_edit_never_moves_on_when_it_ended_without_a_result() {
         assert_eq!(r["reconcile_required"], true, "{r}");
         assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0));
     }
+}
+
+/// Allows every call, as the rules do a read they run by themselves: nothing it allows changes
+/// anything (the hub's own handler judges this from the call's classification).
+struct RulesRanARead;
+
+impl ApprovalHandler for RulesRanARead {
+    fn decide(&self, _req: &ApprovalRequest) -> ApprovalDecision {
+        ApprovalDecision::AllowOnce
+    }
+    fn decide_judged(&self, req: &ApprovalRequest) -> (ApprovalDecision, bool) {
+        (self.decide(req), false)
+    }
+}
+
+/// Allows every call, as a person's "Allow once" does (a handler that cannot tell how a call
+/// was allowed: anything but a file read may change something).
+fn person_allows() -> Arc<dyn ApprovalHandler> {
+    Arc::new(FnApprovals(|_: &ApprovalRequest| {
+        ApprovalDecision::AllowOnce
+    }))
+}
+
+/// A read-only review on `a` (then `b`) whose attempt asks to run `tool` (with `input`),
+/// `approvals` allows it, and the attempt then fails (`uncertain`: its outcome is unknown).
+fn review_allowed_then_failed(
+    rig: &Rig,
+    tool: &str,
+    input: Value,
+    approvals: Arc<dyn ApprovalHandler>,
+    uncertain: bool,
+) -> Value {
+    review_chain(rig);
+    rig.factory
+        .account("a")
+        .next_interactive_turn(InteractiveTurn {
+            approval_tool: Some(tool.into()),
+            approval_input: Some(input),
+            fail: Some(ErrorKind::Unknown),
+            fail_uncertain: uncertain,
+            ..Default::default()
+        });
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(approvals);
+    rig.hub
+        .run_turn_streaming(review_spec("wf-review-allowed", false), &exec)
+        .unwrap()
+}
+
+fn finish_failed(rig: &Rig) -> Vec<Value> {
+    rig.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == "PROVIDER_RUN.FINISH.FAILED")
+        .map(|e| e.payload.clone())
+        .collect()
+}
+
+/// Tabby v0.1.48 round 2: a review that may not edit the worktree can still run a call a
+/// person allows (a command, an edit). Once one was allowed, the attempt may have changed
+/// something: whether or not its outcome is known, it never goes to another reviewer, and it
+/// asks to be reconciled.
+#[test]
+fn a_review_allowed_a_change_never_moves_on_when_it_fails() {
+    for (tool, input) in [
+        ("Bash", json!({"command": "touch built.txt"})),
+        (
+            "Edit",
+            json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+        ),
+    ] {
+        for uncertain in [true, false] {
+            let rig = Rig::with("openaiApi");
+            let r =
+                review_allowed_then_failed(&rig, tool, input.clone(), person_allows(), uncertain);
+            let case = format!("{tool} uncertain={uncertain}");
+            assert_eq!(rig.factory.account("a").decisions().len(), 1, "{case}");
+            assert_eq!(r["status"], "failed", "{case}: {r}");
+            assert_eq!(r["reconcile_required"], true, "{case}: {r}");
+            assert_eq!(r["error"]["outcome_uncertain"], true, "{case}: {r}");
+            assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0), "{case}");
+            let failed = finish_failed(&rig);
+            assert_eq!(failed.len(), 1, "{case}: {failed:?}");
+            assert_eq!(failed[0]["failover"], false, "{case}: {failed:?}");
+        }
+    }
+}
+
+/// Reading is all a read-only review does, by a file tool or by a command the rules ran as a
+/// read (`git status`, `ls`): it still moves on when it ends without a result.
+#[test]
+fn a_review_that_only_read_still_moves_on_when_it_ended_without_a_result() {
+    let read: Arc<dyn ApprovalHandler> = Arc::new(RulesRanARead);
+    for (tool, input, approvals) in [
+        ("Read", json!({"file_path": "src/lib.rs"}), person_allows()),
+        ("Bash", json!({"command": "git status"}), read.clone()),
+        ("Bash", json!({"command": "ls src"}), read),
+    ] {
+        let rig = Rig::with("openaiApi");
+        let r = review_allowed_then_failed(&rig, tool, input.clone(), approvals, true);
+        assert_eq!(rig.factory.account("a").decisions().len(), 1, "{input}");
+        assert_eq!(r["status"], "completed", "{input}: {r}");
+        assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+        assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1), "{input}");
+    }
+}
+
+/// A call allowed before any tool event streamed (a driver may ask first) counts too: the
+/// attempt is not read-only, so its unknown outcome is never handed to another reviewer.
+#[test]
+fn a_review_allowed_a_command_before_any_tool_ran_never_moves_on() {
+    let rig = Rig::with("openaiApi");
+    let exec = Arc::new(
+        TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+            FnApprovals(|_: &ApprovalRequest| ApprovalDecision::AllowOnce),
+        )),
+    );
+    first_turn_ends_without_a_result(&rig, &exec, false);
+    let asks = exec.clone();
+    rig.factory.account("a").during_next_turn(move || {
+        let req = ApprovalRequest {
+            request_id: "1".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": "touch built.txt"}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        assert!(asks.decide(&req).is_allow());
+    });
+    let r = rig
+        .hub
+        .run_turn_streaming(review_spec("wf-review-asked", false), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(r["reconcile_required"], true, "{r}");
+    assert_eq!((rig.turns("a"), rig.turns("b")), (1, 0));
+    assert_eq!(finish_failed(&rig)[0]["failover"], false);
+}
+
+/// When every reviewer ends without a result, the review fails once, saying no reviewer is
+/// left: each was tried once, and the turn returns.
+#[test]
+fn when_every_reviewer_ends_without_a_result_the_review_fails_once() {
+    let rig = Rig::with("openaiApi");
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    first_turn_ends_without_a_result(&rig, &exec, false);
+    rig.factory.account("b").fail_next_turn(
+        ProviderError::new(
+            ErrorKind::Unknown,
+            "the harness session ended without a result",
+        )
+        .uncertain(),
+    );
+    let r = rig
+        .hub
+        .run_turn_streaming(review_spec("wf-review-none-left", false), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(r["attempts"].as_array().map(Vec::len), Some(2), "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("No reviewer is left"),
+        "{r}"
+    );
+    assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1));
 }
 
 #[test]

@@ -41,6 +41,8 @@ pub struct InteractiveTurn {
     pub usage_so_far: Vec<TokenUsage>,
     /// Fail with this error after the approval (and any steer) instead of finishing.
     pub fail: Option<ErrorKind>,
+    /// Make `fail`'s error one whose outcome is unknown (the session ended without a result).
+    pub fail_uncertain: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -729,7 +731,12 @@ impl ScriptedDriver {
             sink.on_event(TurnEvent::TextDelta { text });
         }
         if let Some(kind) = script.fail {
-            return Err(ProviderError::new(kind, "scripted: the turn failed"));
+            let err = ProviderError::new(kind, "scripted: the turn failed");
+            return Err(if script.fail_uncertain {
+                err.uncertain()
+            } else {
+                err
+            });
         }
         if !script.text_after.is_empty() {
             output.push_str(&script.text_after);

@@ -903,10 +903,13 @@ fn is_review(spec: &TurnSpec) -> bool {
         || crate::roles::work_role_id(spec.role.as_deref()) == "reviewer"
 }
 
-/// A review turn that may not edit the worktree: whatever it did, it changed nothing, so its
-/// work can always be given to the next reviewer, even when its own outcome is unknown.
-fn is_read_only_review(spec: &TurnSpec) -> bool {
-    is_review(spec) && !spec.approval_policy.worktree_edits
+/// A review attempt that changed nothing, so its work can always be given to the next reviewer,
+/// even when its own outcome is unknown: the turn may not edit the worktree, and the attempt
+/// was allowed no call but reading files (nothing a person or a session grant let through).
+fn is_read_only_review(spec: &TurnSpec, exec: Option<&TurnExecutionContext>) -> bool {
+    is_review(spec)
+        && !spec.approval_policy.worktree_edits
+        && !exec.is_some_and(TurnExecutionContext::allowed_side_effects)
 }
 
 /// How many failed reviewers the "no reviewer is left" message names, and how long each one's
@@ -8179,8 +8182,9 @@ impl ProviderHub {
                     // the same folder, told what was done. Anything else waits for a person.
                     // A read-only review hands over even when its outcome is unknown (the
                     // session ended without a result): it had nothing to apply.
+                    let read_only_review = is_read_only_review(&spec, exec);
                     let hands_over = tool_activity
-                        && (is_read_only_review(&spec)
+                        && (read_only_review
                             || (!err.outcome_uncertain
                                 && interruption.is_some()
                                 && err.kind.hands_over_mid_work()
@@ -8200,6 +8204,7 @@ impl ProviderHub {
                         &mut budget_excluded,
                         empty_no_work,
                         tool_activity && !hands_over,
+                        read_only_review,
                         spent,
                     )?;
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
@@ -8773,6 +8778,7 @@ impl ProviderHub {
         budget_excluded: &mut BTreeSet<String>,
         force_rotate: bool,
         tool_activity: bool,
+        read_only_review: bool,
         spent: Option<TokenUsage>,
     ) -> Result<bool, HubError> {
         let inst = inner
@@ -8813,7 +8819,7 @@ impl ProviderHub {
             )
             .map(|c| c.policy.clone())
             .unwrap_or_default();
-        let rotate = if err.outcome_uncertain && !is_read_only_review(spec) {
+        let rotate = if err.outcome_uncertain && !read_only_review {
             // Never resubmit a possibly-applied effect elsewhere before reconciliation; the
             // account that said it is out is still marked out. A read-only review has no
             // effect to apply, so it goes on to the next reviewer below.
