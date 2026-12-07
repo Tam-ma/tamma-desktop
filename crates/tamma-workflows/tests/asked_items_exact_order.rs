@@ -165,3 +165,82 @@ fn a_given_string_written_as_given_is_never_another_given_one_written_wrong() {
     let t = "The hint reads \"Type Sort A -> Z or press Sort A→Z\".";
     assert!(asked::exact_changes(&g, t, true).is_empty(), "{t}");
 }
+
+/// A sign moves only from behind its own number, never across a list number, a comma or the
+/// number after it (review of #605).
+#[test]
+fn a_sign_does_not_jump_to_a_number_that_is_not_its_own() {
+    let g = |s: &str| vec![(s.to_owned(), "AC-1".to_owned())];
+    for (exact, t) in [
+        ("€1.50", "1. €50.00 is the price."),
+        ("€1.50", "1. €50 is the price."),
+        ("€1.50", "1. 50 € is the price."),
+        ("$1,200", "Row 1, $200 is the price."),
+        ("$250", "Buy 2 $50 cards."),
+    ] {
+        assert!(
+            asked::exact_changes(&g(exact), t, true).is_empty(),
+            "{exact} / {t}"
+        );
+    }
+    for (exact, t) in [
+        ("50.00 € → 54.25 $", "1. €50.00 → $54.25"),
+        ("50.00 € → 54.25 $", "In 2026 €50.00 → $54.25"),
+        ("€50.00 → $54.25", "1. 50.00 € → 54.25 $"),
+        ("€1,234.50", "The total is 1,234.50 €."),
+    ] {
+        assert!(
+            !asked::exact_changes(&g(exact), t, true).is_empty(),
+            "{exact} / {t}"
+        );
+    }
+}
+
+/// A given string inside another given one does not hide the longer one written wrong; only a
+/// given string that itself holds a changed form of the one checked is masked for it.
+#[test]
+fn a_shorter_given_string_does_not_hide_a_longer_one_written_wrong() {
+    let pair = |a: &str, b: &str| {
+        vec![
+            (a.to_owned(), "AC-1".to_owned()),
+            (b.to_owned(), "AC-2".to_owned()),
+        ]
+    };
+    for (g, t, wrong) in [
+        (
+            pair("€50.00 → $54.25", "€50.00"),
+            "The row reads €50.00 -> $54.25.",
+            "€50.00 → $54.25",
+        ),
+        (
+            pair("Total: €50.00", "€50.00"),
+            "The row reads Total:€50.00.",
+            "Total: €50.00",
+        ),
+        (pair("A→B", "B→C"), "A -> B→C", "A→B"),
+    ] {
+        let c = asked::exact_changes(&g, t, true);
+        let flagged: Vec<&str> = c.iter().map(|(s, _, _)| s.as_str()).collect();
+        assert_eq!(flagged, [wrong], "{t}");
+    }
+}
+
+/// Of the given strings masked for one, the longest goes first: a shorter one masked inside a
+/// longer one would leave the rest of the longer one to be read as a changed form.
+#[test]
+fn the_longest_given_string_is_masked_first() {
+    let g: Vec<(String, String)> = [
+        ("A→B", "AC-1"),
+        ("A -> B", "AC-2"),
+        ("A -> B or A=>B", "AC-3"),
+    ]
+    .iter()
+    .map(|(s, o)| ((*s).to_owned(), (*o).to_owned()))
+    .collect();
+    let t = "The hint reads \"A -> B or A=>B\".";
+    assert!(
+        asked::exact_changes(&g, t, true).is_empty(),
+        "{:?}",
+        asked::exact_changes(&g, t, true)
+    );
+}
