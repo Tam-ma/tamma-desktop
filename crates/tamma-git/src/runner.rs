@@ -597,11 +597,12 @@ impl<'a> GitCmd<'a> {
         let flag = |f: &str| self.args.iter().any(|a| a == f);
         match self.subcommand().as_deref() {
             Some("commit") if !flag("--dry-run") => {
-                let all = self.args.iter().any(|a| {
-                    let a = a.to_string_lossy();
-                    a == "--all" || (a.starts_with('-') && !a.starts_with("--") && a.contains('a'))
-                });
-                crate::secret_guard::guard_staged(self.git, &self.cwd, all)
+                let args: Vec<String> = self
+                    .args
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                crate::secret_guard::guard_staged(self.git, &self.cwd, commits_all(&args))
             }
             Some("push") if !flag("--dry-run") => {
                 crate::secret_guard::guard_range(self.git, &self.cwd, None, "HEAD")
@@ -898,6 +899,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_real_all_flag_commits_tracked_changes() {
+        let v =
+            |args: &[&str]| commits_all(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>());
+        for yes in [
+            &["commit", "-a", "-m", "x"][..],
+            &["commit", "--all", "-m", "x"],
+            &["commit", "-am", "x"],
+            &["commit", "-qam", "x"],
+            &["-c", "user.name=a", "commit", "-a"],
+            &["commit", "-m", "x", "-a"],
+        ] {
+            assert!(v(yes), "{yes:?}");
+        }
+        for no in [
+            &["commit", "-m", "-a"][..],
+            &["commit", "-m", "add a thing"],
+            &["commit", "-mamend"],
+            &["commit", "-F", "-a"],
+            &["commit", "-C", "-a"],
+            &["commit", "-c", "abc"],
+            &["commit", "--author", "Ana <a@example.invalid>", "-m", "x"],
+            &["commit", "--message", "-a"],
+            &["-c", "alias.x=-a", "commit", "-m", "x"],
+            &["-C", "-a", "commit", "-m", "x"],
+            &["commit", "-m", "x", "--", "-a"],
+            &["commit", "--amend", "--no-edit"],
+        ] {
+            assert!(!v(no), "{no:?}");
+        }
+    }
+
+    #[test]
     fn rejects_expressions_and_options() {
         for bad in [
             "",
@@ -1051,6 +1084,67 @@ mod tests {
         assert!(out.stderr.contains("Timed out."), "{}", out.stderr);
         assert!(!truncated);
     }
+}
+
+/// Whether `git … commit <args>` also commits tracked changes (`-a`, `--all`, `-am msg`). An
+/// option's value is never read as flags: `-m "a b"`, `-C abc`, `--author "Ana <a@x>"`.
+fn commits_all(args: &[String]) -> bool {
+    /// Short options whose value follows (attached or as the next word).
+    const SHORT_VALUE: &[char] = &['m', 'F', 'C', 'c', 't'];
+    /// Long options whose value may be the next word.
+    const LONG_VALUE: &[&str] = &[
+        "--message",
+        "--file",
+        "--reuse-message",
+        "--reedit-message",
+        "--author",
+        "--date",
+        "--template",
+        "--cleanup",
+        "--fixup",
+        "--squash",
+        "--trailer",
+        "--pathspec-from-file",
+    ];
+    let mut it = args.iter();
+    // Global options before the subcommand.
+    while let Some(a) = it.next() {
+        if a == "-c" || a == "-C" {
+            it.next();
+        } else if a == "commit" {
+            break;
+        }
+    }
+    while let Some(a) = it.next() {
+        if a == "--" {
+            return false;
+        }
+        if a == "--all" {
+            return true;
+        }
+        if a.starts_with("--") {
+            if LONG_VALUE.contains(&a.as_str()) {
+                it.next();
+            }
+            continue;
+        }
+        let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        for (i, c) in cluster.char_indices() {
+            if c == 'a' {
+                return true;
+            }
+            if SHORT_VALUE.contains(&c) {
+                // The rest of the word is the value; with nothing left, the next word is.
+                if i + c.len_utf8() == cluster.len() {
+                    it.next();
+                }
+                break;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

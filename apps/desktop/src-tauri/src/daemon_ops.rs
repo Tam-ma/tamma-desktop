@@ -6826,14 +6826,17 @@ mod tests {
 
     #[test]
     fn secret_ops_map_and_never_echo_values() {
-        let secret = "fixture-secret-field-0099";
+        let marker = "fixture-typed-field-0099";
         let answer =
-            op(json!({"op": "secret_request_answer", "request_id": "sr_1", "value": secret}))
+            op(json!({"op": "secret_request_answer", "request_id": "sr_1", "value": marker}))
                 .expect("answer parses");
-        assert!(!format!("{answer:?}").contains(secret));
+        assert!(!format!("{answer:?}").contains(marker));
         let (method, params) = plan(&answer).unwrap();
         assert_eq!(method, "secret.request.answer");
-        assert_eq!(params, json!({"request_id": "sr_1", "value": secret}));
+        assert!(
+            params == json!({"request_id": "sr_1", "value": marker}),
+            "the typed value is passed through once"
+        );
         let (_, params) = plan(
             &op(json!({"op": "secret_request_answer", "request_id": "sr_1", "provider": "one_password", "reference": "op://v/i/f", "add_to_gitignore": true}))
                 .unwrap(),
@@ -6861,20 +6864,20 @@ mod tests {
                 .is_err()
         );
 
-        let set = op(json!({"op": "provider_secret_env_set", "instance_id": "glm", "name": "GLM_API_KEY", "value": secret}))
+        let set = op(json!({"op": "provider_secret_env_set", "instance_id": "glm", "name": "GLM_API_KEY", "value": marker}))
             .unwrap();
-        assert!(!format!("{set:?}").contains(secret));
+        assert!(!format!("{set:?}").contains(marker));
         let (method, params) = plan(&set).unwrap();
         assert_eq!(method, "provider.account.secret_env.set");
-        assert_eq!(params["value"], secret);
+        assert!(params["value"] == marker, "the value is passed through");
         let err = scrub_op_error(
             &set,
             CommandError {
                 code: "X".into(),
-                message: format!("bad {secret}"),
+                message: format!("bad {marker}"),
             },
         );
-        assert!(!err.message.contains(secret));
+        assert!(!err.message.contains(marker));
         assert_eq!(
             plan(&op(json!({"op": "provider_secret_env_list", "instance_id": "glm"})).unwrap())
                 .unwrap()

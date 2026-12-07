@@ -56,7 +56,7 @@ impl Finding {
 }
 
 fn findings(names: &[u8], added: &[u8]) -> Option<Finding> {
-    let files: Vec<String> = names
+    let mut files: Vec<String> = names
         .split(|b| *b == 0 || *b == b'\n')
         .filter(|n| !n.is_empty())
         .map(|n| String::from_utf8_lossy(n).into_owned())
@@ -67,6 +67,9 @@ fn findings(names: &[u8], added: &[u8]) -> Option<Finding> {
                 || tamma_sensitive_paths::is_secret_path(Path::new(n))
         })
         .collect();
+    // A file can appear once per commit (and per merge parent): name it once.
+    files.sort();
+    files.dedup();
     let value = tamma_secrets::guard::content_has_secret(added);
     (!files.is_empty() || value).then_some(Finding { files, value })
 }
@@ -136,15 +139,24 @@ fn range(git: &Git, repo: &Path, base: Option<&str>, head: &str) -> Result<Optio
         Some(b) => vec![format!("{b}..{head}")],
         None => vec![head.to_owned(), "--not".into(), "--remotes".into()],
     };
+    // `-m`: a merge commit is diffed against each parent, so a file or value added only in the
+    // merge (an "evil merge") is seen. `-z`: names arrive raw, never quoted (`"clé.pem"`).
     let names = git
         .cmd(repo)
-        .args(["log", "--format=", "--name-only", "--diff-filter=ACMRT"])
+        .args([
+            "log",
+            "--format=",
+            "-m",
+            "-z",
+            "--name-only",
+            "--diff-filter=ACMRT",
+        ])
         .args(&range)
         .arg("--")
         .run_allow_fail()?;
     let patch = git
         .cmd(repo)
-        .args(["log", "--format=", "-p"])
+        .args(["log", "--format=", "-m", "-p"])
         .args(DIFF)
         .args(&range)
         .arg("--")

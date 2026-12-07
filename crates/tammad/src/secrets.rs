@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tamma_core::{ErrorCode, EventType, NewEvent};
+use tamma_secrets::guard::Fingerprints;
 use tamma_secrets::{SecretInput, SecretRegistry, SecretValue};
 use tamma_store::{AppendRequest, Store};
 
@@ -41,8 +42,13 @@ pub const REF_PREFIX: &str = "secret-ref:";
 /// Safety net: an unused ref or delivery file is gone after an hour.
 pub const MAX_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const DEFAULT_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long a timed-out wait still waits for an answer that is already being saved.
+const ANSWER_GRACE: Duration = Duration::from_secs(120);
 const MAX_WAIT: Duration = Duration::from_secs(60 * 60);
+/// Keychain key of the fingerprint key (HMAC key and rolling base only).
 const FINGERPRINTS_KEY: &str = "guard.fingerprints";
+/// File under `<state>/secrets/` with the keyed fingerprint entries.
+const FINGERPRINTS_FILE: &str = "fingerprints.json";
 
 /// A plain, value-free failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +116,9 @@ enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
     Pending,
+    /// Desktop's answer is being used (a save may be running). Another answer is refused, and
+    /// a cancel or timeout that arrives meanwhile is applied once the answer settles.
+    Answering,
     Saved,
     Declined,
     Cancelled,
@@ -121,6 +130,7 @@ impl Status {
     fn as_str(self) -> &'static str {
         match self {
             Status::Pending => "pending",
+            Status::Answering => "answering",
             Status::Saved => "saved",
             Status::Declined => "declined",
             Status::Cancelled => "cancelled",
@@ -148,6 +158,8 @@ struct Request {
     outcome: Option<Value>,
     /// The single delivery has been handed out.
     delivered: bool,
+    /// A cancel or timeout that came while the answer was being used.
+    closed_while_answering: Option<Status>,
 }
 
 struct HeldRef {
@@ -191,6 +203,8 @@ pub(crate) struct SecretRequests {
     store: Store,
     registry: Arc<SecretRegistry>,
     runner: Arc<dyn targets::Runner>,
+    /// The fingerprint key is in the keychain (the entries file is useless without it).
+    fingerprint_key_saved: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for SecretRequests {
@@ -339,6 +353,7 @@ impl SecretRequests {
             store,
             registry,
             runner,
+            fingerprint_key_saved: Default::default(),
         };
         svc.startup_sweep();
         svc.load_fingerprints();
@@ -377,22 +392,63 @@ impl SecretRequests {
         }
     }
 
+    /// `<state>/secrets/fingerprints.json`: the keyed entries (never a value), owner-only.
+    fn fingerprints_file(&self) -> Option<PathBuf> {
+        self.files_dir.parent().map(|d| d.join(FINGERPRINTS_FILE))
+    }
+
+    /// The key from this computer's keychain, the entries from the owner-only file. Without a
+    /// readable key the process starts a fresh one (old entries cannot be matched anyway).
     fn load_fingerprints(&self) {
-        let loaded = self
+        let key = self
             .registry
             .stored_reference(FINGERPRINTS_KEY)
             .and_then(|r| self.registry.resolve(&r))
-            .ok()
-            .and_then(|v| serde_json::from_str(v.expose()).ok());
+            .ok();
+        let entries = self
+            .fingerprints_file()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        let loaded = key
+            .as_ref()
+            .and_then(|k| Fingerprints::from_parts(k.expose(), entries.as_deref()));
+        let legacy = key.as_ref().is_some_and(|k| k.expose().contains("entries"));
+        let have_key = loaded.is_some();
         tamma_secrets::guard::install_fingerprints(loaded.unwrap_or_default());
+        self.fingerprint_key_saved
+            .store(have_key && !legacy, std::sync::atomic::Ordering::SeqCst);
+        if legacy && have_key {
+            // An older build kept the list in the keychain: move it to the file, keep the key.
+            self.persist_fingerprints(&tamma_secrets::guard::fingerprint_entries_json());
+        }
     }
 
-    /// Fingerprints live only in memory and this computer's keychain.
+    /// Fingerprints live in memory; on disk only as keyed entries next to a keychain-held key.
     fn save_fingerprint(&self, value: &SecretValue) {
-        let json = tamma_secrets::guard::add_fingerprint(value.expose());
-        if let Some(json) = json.and_then(|j| SecretValue::new(j).ok()) {
-            if let Err(e) = self.registry.store(FINGERPRINTS_KEY, &json) {
-                tracing::debug!(kind = ?e.kind, "secret fingerprints kept in memory only");
+        let entries = tamma_secrets::guard::add_fingerprint(value.expose());
+        self.persist_fingerprints(&entries);
+    }
+
+    fn persist_fingerprints(&self, entries: &str) {
+        use std::sync::atomic::Ordering;
+        if !self.fingerprint_key_saved.load(Ordering::SeqCst) {
+            // The fixed key (about 100 bytes) is the only keychain entry; it is a real secret,
+            // so the guard knowing it is right. The list never goes there.
+            let stored = SecretValue::new(tamma_secrets::guard::fingerprint_key_json())
+                .map_err(|e| e.kind)
+                .and_then(|k| {
+                    self.registry
+                        .store(FINGERPRINTS_KEY, &k)
+                        .map_err(|e| e.kind)
+                });
+            if let Err(kind) = stored {
+                tracing::debug!(?kind, "secret fingerprints kept in memory only");
+                return;
+            }
+            self.fingerprint_key_saved.store(true, Ordering::SeqCst);
+        }
+        if let Some(path) = self.fingerprints_file() {
+            if let Err(e) = write_owner_only(&path, entries.as_bytes()) {
+                tracing::debug!(kind = ?e.kind(), "secret fingerprints kept in memory only");
             }
         }
     }
@@ -458,6 +514,11 @@ impl SecretRequests {
             let Some(r) = inner.requests.get_mut(id) else {
                 return;
             };
+            if r.status == Status::Answering {
+                // Never under a running save: applied when the answer settles.
+                r.closed_while_answering.get_or_insert(status);
+                return;
+            }
             if r.status != Status::Pending {
                 return;
             }
@@ -471,6 +532,26 @@ impl SecretRequests {
             json!({"request_id": id, "project_id": project, "status": status.as_str()}),
         );
         self.bump();
+    }
+
+    /// Puts a card back to pending after an answer that could not be used (nothing typed, no
+    /// approval), or closes it if a cancel or timeout came in meanwhile.
+    fn reopen(&self, id: &str) {
+        let closed = {
+            let mut inner = self.lock();
+            let Some(r) = inner.requests.get_mut(id) else {
+                return;
+            };
+            if r.status != Status::Answering {
+                return;
+            }
+            r.status = Status::Pending;
+            r.closed_while_answering.take()
+        };
+        match closed {
+            Some(status) => self.close(id, status),
+            None => self.bump(),
+        }
     }
 
     fn file_ignored(caller: &Caller, d: &Destination) -> Result<Option<bool>> {
@@ -548,6 +629,7 @@ impl SecretRequests {
                     held: None,
                     outcome: None,
                     delivered: false,
+                    closed_while_answering: None,
                 })
             }
         };
@@ -589,6 +671,7 @@ impl SecretRequests {
             held: Some(value),
             outcome: None,
             delivered: false,
+            closed_while_answering: None,
         });
         self.wait(&id, &caller.owner, p.timeout_ms).await
     }
@@ -609,9 +692,21 @@ impl SecretRequests {
                 Ok(Ok(())) => continue,
                 _ => {
                     self.close(id, Status::TimedOut);
-                    return self
-                        .result(id, owner)?
-                        .ok_or_else(|| SecretsError::not_found("that request is gone"));
+                    // An answer already being saved settles first: a running save is never
+                    // abandoned half-way, and its real outcome is what the agent hears.
+                    let grace = tokio::time::Instant::now() + ANSWER_GRACE;
+                    loop {
+                        rx.borrow_and_update();
+                        if let Some(result) = self.result(id, owner)? {
+                            return Ok(result);
+                        }
+                        if !matches!(
+                            tokio::time::timeout_at(grace, rx.changed()).await,
+                            Ok(Ok(()))
+                        ) {
+                            return Err(SecretsError::not_found("that request is gone"));
+                        }
+                    }
                 }
             }
         }
@@ -634,7 +729,7 @@ impl SecretRequests {
             _ => "",
         };
         match r.status {
-            Status::Pending => Ok(None),
+            Status::Pending | Status::Answering => Ok(None),
             Status::Saved => match &r.kind {
                 Kind::Deliver(delivery) => {
                     if r.delivered {
@@ -781,6 +876,9 @@ impl SecretRequests {
     }
 
     /// Tamma Desktop answers a card. Blocking: saves may run `gh` / `wrangler`.
+    ///
+    /// The card moves to `Answering` under the lock before anything is used, so a second answer
+    /// is refused (never a second save) and a cancel or timeout waits for the save to settle.
     pub fn answer(&self, p: AnswerParams) -> Result<Value> {
         let (kind, caller, held, file_ignored) = {
             let mut inner = self.lock();
@@ -792,6 +890,9 @@ impl SecretRequests {
                 return Err(SecretsError::conflict(
                     "this request was already answered or closed",
                 ));
+            }
+            if !p.decline {
+                r.status = Status::Answering;
             }
             (
                 r.kind.clone(),
@@ -812,42 +913,74 @@ impl SecretRequests {
                 .resolve_input(input)
                 .map_err(|e| SecretsError::invalid(e.message))
         };
-        let (value, destination) = match kind {
-            Kind::Deliver(_) => {
-                let value = typed()?;
-                let mut inner = self.lock();
-                if let Some(r) = inner.requests.get_mut(&p.request_id) {
-                    if r.status == Status::Pending {
-                        r.held = Some(value);
-                        r.status = Status::Saved;
-                    }
-                }
-                drop(inner);
-                self.emit(
-                    "SECRET.REQUEST.CLOSED",
-                    caller.project_id.as_deref(),
-                    json!({"request_id": p.request_id, "project_id": caller.project_id, "status": "saved", "approved_by": "you"}),
-                );
-                self.bump();
-                return Ok(json!({"request_id": p.request_id, "status": "saved"}));
-            }
-            Kind::Save(d) => (typed()?, d),
-            Kind::Approve(d) => {
+        let usable = |approve_held: bool| -> Result<SecretValue> {
+            let value = if approve_held {
                 if !p.approve {
                     return Err(SecretsError::invalid(
                         "approve or decline saving this secret",
                     ));
                 }
-                let v = held
-                    .ok_or_else(|| SecretsError::conflict("the secret is no longer available"))?;
-                (v, d)
+                held.clone()
+                    .ok_or_else(|| SecretsError::conflict("the secret is no longer available"))?
+            } else {
+                typed()?
+            };
+            if file_ignored == Some(false) && !p.add_to_gitignore {
+                return Err(SecretsError::invalid(
+                    "that file is not ignored by git; allow adding it to .gitignore, or decline",
+                ));
             }
+            Ok(value)
         };
-        if file_ignored == Some(false) && !p.add_to_gitignore {
-            return Err(SecretsError::invalid(
-                "that file is not ignored by git; allow adding it to .gitignore, or decline",
-            ));
-        }
+        let kind_is_approve = matches!(kind, Kind::Approve(_));
+        let (value, destination) = match kind {
+            Kind::Deliver(_) => {
+                let value = match typed() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.reopen(&p.request_id);
+                        return Err(e);
+                    }
+                };
+                let status = {
+                    let mut inner = self.lock();
+                    let Some(r) = inner.requests.get_mut(&p.request_id) else {
+                        return Err(SecretsError::not_found("no such secret request"));
+                    };
+                    match r.closed_while_answering.take() {
+                        // The turn ended or the wait ran out while the answer came in: the
+                        // value is dropped, never handed to a call that is no longer there.
+                        Some(closed) => {
+                            r.status = closed;
+                            r.held = None;
+                        }
+                        None => {
+                            r.held = Some(value);
+                            r.status = Status::Saved;
+                        }
+                    }
+                    r.status
+                };
+                let mut payload = json!({"request_id": p.request_id, "project_id": caller.project_id, "status": status.as_str()});
+                if status == Status::Saved {
+                    payload["approved_by"] = json!("you");
+                }
+                self.emit(
+                    "SECRET.REQUEST.CLOSED",
+                    caller.project_id.as_deref(),
+                    payload,
+                );
+                self.bump();
+                return Ok(json!({"request_id": p.request_id, "status": status.as_str()}));
+            }
+            Kind::Save(d) | Kind::Approve(d) => match usable(kind_is_approve) {
+                Ok(value) => (value, d),
+                Err(e) => {
+                    self.reopen(&p.request_id);
+                    return Err(e);
+                }
+            },
+        };
         let ctx = targets::Context {
             registry: &self.registry,
             runner: self.runner.as_ref(),
@@ -866,9 +999,12 @@ impl SecretRequests {
         {
             let mut inner = self.lock();
             if let Some(r) = inner.requests.get_mut(&p.request_id) {
+                // A save that ran is reported as it ended, even if the turn ended meanwhile:
+                // the cancel was held back while it ran, so no "cancelled" was ever sent.
                 r.status = status;
                 r.held = None;
                 r.outcome = Some(details);
+                r.closed_while_answering = None;
             }
         }
         let event = if status == Status::Saved {
@@ -925,28 +1061,37 @@ impl SecretRequests {
         Ok(held.value)
     }
 
-    /// Replaces every `{"secret_ref": "secret-ref:…"}` object in `params` with the value, consuming
-    /// each ref once. Used only for connector setup and account credential fields.
+    /// Replaces the one `{"secret_ref": "secret-ref:…"}` a credential method accepts, at
+    /// `credential.secret`, with the value (consuming the ref). A ref anywhere else (a label,
+    /// a username, a nested field) is refused, so a value can never land in a field that is
+    /// shown back or stored in plain text.
     pub fn rewrite_refs(&self, params: &mut Value, agent_root: u32) -> Result<()> {
-        match params {
-            Value::Object(m) => {
-                if m.len() == 1 {
-                    if let Some(r) = m.get("secret_ref").and_then(Value::as_str) {
-                        let value = self.consume_ref(r, Spender::Agent(agent_root))?;
-                        *params = Value::String(value.expose().to_owned());
-                        return Ok(());
-                    }
-                }
-                for v in m.values_mut() {
-                    self.rewrite_refs(v, agent_root)?;
-                }
-                Ok(())
-            }
-            Value::Array(a) => a
-                .iter_mut()
-                .try_for_each(|v| self.rewrite_refs(v, agent_root)),
-            _ => Ok(()),
+        let slot = params
+            .get_mut("credential")
+            .and_then(|c| c.get_mut("secret"));
+        let reference = slot
+            .as_ref()
+            .and_then(|s| s.as_object())
+            .filter(|m| m.len() == 1)
+            .and_then(|m| m.get("secret_ref"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let Some(reference) = reference else {
+            return Err(SecretsError::invalid(
+                "a secret_ref is only accepted as the credential's secret",
+            ));
+        };
+        // Nothing else may carry one: checked before the ref is spent.
+        let mut rest = params.clone();
+        rest["credential"]["secret"] = Value::Null;
+        if rest.to_string().contains(REF_PREFIX) {
+            return Err(SecretsError::invalid(
+                "a secret_ref is only accepted as the credential's secret",
+            ));
         }
+        let value = self.consume_ref(&reference, Spender::Agent(agent_root))?;
+        params["credential"]["secret"] = Value::String(value.expose().to_owned());
+        Ok(())
     }
 
     /// The agent is done with a request early: its file or ref is deleted now.
@@ -1001,7 +1146,9 @@ impl SecretRequests {
             inner
                 .requests
                 .values()
-                .filter(|r| ours(&r.caller.owner) && r.status == Status::Pending)
+                .filter(|r| {
+                    ours(&r.caller.owner) && matches!(r.status, Status::Pending | Status::Answering)
+                })
                 .map(|r| r.id.clone())
                 .collect()
         };
@@ -1240,6 +1387,37 @@ fn secure_dir(path: &Path) -> std::io::Result<()> {
 #[cfg(not(any(unix, windows)))]
 fn secure_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
+}
+
+/// Writes `bytes` to `path` owner-only (`0600`; owner-only ACL on Windows), replacing it
+/// atomically through a temporary file in the same folder.
+fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no parent folder"))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{}.tmp", random_hex()));
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let written = (|| {
+        let mut f = open.open(&tmp)?;
+        #[cfg(windows)]
+        tamma_connectors::vault::restrict_owner_only(&tmp, false)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// One delivery's own folder (`0700`, owner-only).

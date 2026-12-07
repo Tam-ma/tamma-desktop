@@ -81,7 +81,9 @@ impl Write for RedactingLine {
 /// Secrets and personal details removed from free text this process prints outside the log
 /// file: errors on stderr and panic reports.
 pub fn scrub_text(text: &str) -> String {
-    let redacted = redact::redact(&tamma_secrets::guard::scrub(text));
+    let scrubbed = tamma_secrets::guard::scrub(text);
+    // A single-use handle (`secret-ref:<32 hex>`) spends a secret: never in a log either.
+    let redacted = redact::redact(&tamma_secrets::guard::hide_secret_refs(&scrubbed));
     redact::redact_personal(&redacted).into_owned()
 }
 
@@ -120,11 +122,12 @@ pub fn sanitize_line(raw: &str, budget: usize) -> String {
         .ok()
         .map(|mut v| {
             tamma_secrets::guard::scrub_json(&mut v);
+            tamma_secrets::guard::hide_secret_refs_json(&mut v);
             v.to_string()
         });
-    let redacted = redact::redact(&tamma_secrets::guard::scrub(
-        decoded.as_deref().unwrap_or(raw),
-    ));
+    let scrubbed = tamma_secrets::guard::scrub(decoded.as_deref().unwrap_or(raw));
+    // A single-use handle (`secret-ref:<32 hex>`) spends a secret: never in a log either.
+    let redacted = redact::redact(&tamma_secrets::guard::hide_secret_refs(&scrubbed));
     let line = redact::redact_personal(&redacted).into_owned();
     if line.len() < budget {
         return line;
@@ -366,6 +369,20 @@ mod tests {
         assert!(!lines[0].contains("multi-line-held"), "{}", lines[0]);
         assert!(!lines[0].contains("log-fingerprint-only"), "{}", lines[0]);
         serde_json::from_str::<serde_json::Value>(&lines[0]).expect("still valid JSON");
+    }
+
+    #[test]
+    fn single_use_secret_handles_never_reach_the_log() {
+        let handle = format!("secret-ref:{}", "c0ffee42".repeat(4));
+        let lines = capture_logs(DEFAULT_LOG_BUDGET, || {
+            tracing::warn!(detail = %format!("spent {handle}"), "oops");
+            tracing::warn!("message carries {handle} too");
+        });
+        for line in &lines {
+            assert!(!line.contains("c0ffee42"), "a handle reached the log");
+            assert!(line.contains("secret-ref:[hidden]"));
+        }
+        assert!(!scrub_text(&format!("panicked: {handle}")).contains("c0ffee42"));
     }
 
     #[test]

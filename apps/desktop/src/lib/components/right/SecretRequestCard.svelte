@@ -18,6 +18,7 @@
   let addToGitignore = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
+  const failure = $derived(request.failure ?? null);
 
   const who = $derived(request.role ? `The ${request.role} agent` : "An agent");
   const where = $derived(request.destination ? describeDestination(request.destination) : null);
@@ -45,8 +46,8 @@
           ? { provider: "one_password", reference: reference.trim(), addToGitignore }
           : { value, addToGitignore };
       clear();
-      const result = await daemon.answerSecretRequest(request.id, answer);
-      if (result.status === "failed") error = result.message ?? "The secret could not be saved.";
+      // A failed save keeps this card on screen (with its message) until it is dismissed.
+      await daemon.answerSecretRequest(request.id, answer);
     } catch (e) {
       error = e instanceof Error ? e.message : "The secret could not be sent.";
     } finally {
@@ -72,8 +73,13 @@
   <header class="flex items-center gap-2">
     <Icon name="lock" size={14} class="text-warning" />
     <p class="font-medium text-fg">{request.label}</p>
-    <span class="ml-auto rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-warning">Needs you</span>
+    <span class="ml-auto rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-warning">{failure ? "Not saved" : "Needs you"}</span>
   </header>
+  {#if failure}
+    <p class="text-danger" role="alert">{failure}</p>
+    <p class="text-muted">The agent was told it wasn't saved and can ask again.</p>
+    <button type="button" data-testid="secret-request-dismiss-{request.id}" class="btn btn-sm self-start" onclick={() => daemon.dismissSecretRequest(request.id)}>Dismiss</button>
+  {:else}
   <p class="text-muted">{who} asked for this. {request.reason}</p>
   {#if where}
     <p class="text-fg">{approving ? "Save it as" : "It will be saved as"} {where}. The agent won't see it.</p>
@@ -128,4 +134,5 @@
     </button>
     <button type="button" data-testid="secret-request-decline-{request.id}" class="btn btn-sm" disabled={busy} onclick={() => void decline()}>Not now</button>
   </div>
+  {/if}
 </section>

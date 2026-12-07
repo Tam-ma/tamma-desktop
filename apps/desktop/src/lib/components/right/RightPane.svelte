@@ -48,7 +48,9 @@
   });
   /** Secret cards for this project (or not tied to one). */
   const projectSecrets = $derived(
-    daemon.secretRequests.filter((r) => !r.projectId || r.projectId === daemon.state.activeProjectId),
+    [...daemon.secretRequests, ...daemon.failedSecretRequests].filter(
+      (r) => !r.projectId || r.projectId === daemon.state.activeProjectId,
+    ),
   );
   const projectDecisions = $derived(paneDecisions(daemon.state.decisions, daemon.state.activeProjectId, ui.focusDecision));
   const projectApprovals = $derived(

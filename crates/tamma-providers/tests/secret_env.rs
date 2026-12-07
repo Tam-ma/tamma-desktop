@@ -115,6 +115,17 @@ fn credential_variables_live_in_the_keychain_and_reach_only_the_launch() {
         .unwrap();
     assert_eq!(status["vars"][0]["last4"], "0008");
     assert_eq!(envs.entry_names().len(), 1);
+    assert_eq!(status["vars"][0]["readable"], true);
+    // A short key reads fine; it only has no last 4 to show.
+    let status = hub
+        .set_secret_env("glm", "GLM_API_KEY", &plain("gq7-k2zv"))
+        .unwrap();
+    assert_eq!(
+        status["vars"][0]["readable"], true,
+        "a short key is readable"
+    );
+    assert!(status["vars"][0]["last4"].is_null());
+    assert!(!status.to_string().contains("gq7-k2zv"));
     let status = hub.remove_secret_env("glm", "GLM_API_KEY").unwrap();
     assert_eq!(status["vars"], json!([]));
     assert!(envs.entry_names().is_empty());

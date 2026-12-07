@@ -1600,6 +1600,42 @@ fn names(named: &[(String, String)], entry: &ChainEntry) -> bool {
         .any(|(id, model)| entry.instance_id.eq_ignore_ascii_case(id) && *model == entry.model)
 }
 
+/// The handoff as it may be kept on disk or shown in an event. A Tamma AI step (`ephemeral`)
+/// keeps nothing of what it was handed: no summary, no supplied context, and only runs the
+/// lineage itself keeps (`head`), never the attempts carried to it from memory.
+fn kept_handoff(h: &ContextHandoff, ephemeral: bool, head: u64) -> ContextHandoff {
+    let mut kept = h.clone();
+    if ephemeral {
+        kept.summary.clear();
+        kept.supplied_context = None;
+        kept.covered_runs.retain(|o| *o <= head);
+        kept.through_ordinal = kept.through_ordinal.min(head);
+    }
+    kept
+}
+
+/// An attempt that stopped partway, as a run of the request's lineage: what it did, for the
+/// account that takes the request next.
+fn interruption_run(
+    spec: &TurnSpec,
+    d: &Dispatch,
+    interruption: Interruption,
+    now: i64,
+) -> CanonicalRun {
+    CanonicalRun {
+        ordinal: 0,
+        instance_id: d.selection.instance_id.clone(),
+        model: d.selection.model.clone(),
+        native_thread_id: None,
+        input: String::new(),
+        output: interruption.describe(&d.selection.instance_id, &d.selection.model),
+        checkpoint_id: spec.checkpoint_id.clone(),
+        at_ms: now,
+        handoff_id: None,
+        interrupted: Some(interruption),
+    }
+}
+
 /// What a handoff tells the account that continues an interrupted attempt (for the event).
 fn continued_run(lineage: &Lineage, covered: &[u64]) -> Value {
     lineage
@@ -5146,13 +5182,15 @@ impl ProviderHub {
             .iter()
             .map(|(name, r)| {
                 let read = self.account_secret(&inst, name, r).ok();
+                // Readable is whether it resolved: a short key has no last 4 to show.
+                let readable = read.is_some();
                 let last4 = read
                     .and_then(|v| tamma_secrets::SecretValue::new(v).ok())
                     .and_then(|v| v.last4());
                 json!({
                     "name": name,
                     "set": true,
-                    "readable": last4.is_some(),
+                    "readable": readable,
                     "last4": last4,
                     "provider": r
                         .reference
@@ -7681,7 +7719,7 @@ impl ProviderHub {
         // that continues is told what changed since (commits made partway included).
         let step_base = cwd
             .as_deref()
-            .filter(|_| exec.is_some() && !is_review(&spec) && !spec.ephemeral)
+            .filter(|_| exec.is_some() && !is_review(&spec))
             .and_then(crate::continuation::base_commit);
         let req = turn_request(&spec);
         // Never route on a stale "out" or "nearly used up" reading: re-check it first.
@@ -7778,6 +7816,9 @@ impl ProviderHub {
         };
         let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
         let mut attempts: Vec<Value> = Vec::new();
+        // A Tamma AI step's attempts that stopped partway: its brief and work are never kept
+        // on disk (`ephemeral`), so the next account is handed them from memory only.
+        let mut carried: Vec<CanonicalRun> = Vec::new();
         // Set when the pinned account could not run and the turn fell back to the order.
         let mut pin_fallback: Option<Value> = None;
         let pinned = pin.clone();
@@ -8125,6 +8166,13 @@ impl ProviderHub {
                 } else {
                     Lineage::new(&spec.workflow_id)
                 };
+                let mut lineage = lineage;
+                // What the lineage keeps on disk ends here: anything after it was carried from
+                // memory for a Tamma AI step and never appears in a record or an event.
+                let kept_head = lineage.head();
+                for run in &carried {
+                    lineage.record_run(run.clone(), inst.credential_generation, None);
+                }
                 let mut handoff = lineage.plan(
                     uuid::Uuid::now_v7().to_string(),
                     inst.instance_id.as_str(),
@@ -8158,16 +8206,23 @@ impl ProviderHub {
                         .with_data(json!({"reason":"report_session_unavailable"})));
                 }
                 if handoff.has_prompt() {
+                    // A Tamma AI step's event names no step detail and no carried run.
+                    let shown = kept_handoff(&handoff, spec.ephemeral, kept_head);
+                    let continues = if spec.ephemeral {
+                        Value::Null
+                    } else {
+                        continued_run(&lineage, &handoff.covered_runs)
+                    };
                     events.push(
                         ProviderEvent::new(
                             ev::HANDOFF_PREPARED,
                             json!({
-                                "workflowId": spec.workflow_id, "handoffId": handoff.handoff_id,
-                                "targetInstanceId": handoff.target_instance_id, "strategy": handoff.strategy,
-                                "coveredRuns": handoff.covered_runs, "throughOrdinal": handoff.through_ordinal,
-                                "checkpointId": handoff.checkpoint_id, "resumesNativeThread": handoff.target_native_thread_id.is_some(),
-                                "summaryBytes": handoff.summary.len(), "generator": handoff.generator,
-                                "continues": continued_run(&lineage, &handoff.covered_runs),
+                                "workflowId": spec.workflow_id, "handoffId": shown.handoff_id,
+                                "targetInstanceId": shown.target_instance_id, "strategy": shown.strategy,
+                                "coveredRuns": shown.covered_runs, "throughOrdinal": shown.through_ordinal,
+                                "checkpointId": shown.checkpoint_id, "resumesNativeThread": shown.target_native_thread_id.is_some(),
+                                "summaryBytes": handoff.summary.len(), "generator": shown.generator,
+                                "continues": continues,
                             }),
                         )
                         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
@@ -8347,6 +8402,9 @@ impl ProviderHub {
             // even when no tool event streamed before the turn ended.
             let tool_activity =
                 tool_events || exec.is_some_and(TurnExecutionContext::allowed_side_effects);
+            // A call that may have changed something outside the worktree (a push, a post, a
+            // publish): the next account could not see it there and might do it again.
+            let reached_outside = exec.is_some_and(TurnExecutionContext::reached_outside);
             let safe_to_replay =
                 spec.allowed_tools.as_deref() == Some(&[]) || is_read_only_review(&spec, exec);
             // A reply with nothing in it is a failed turn, never a finished one: the step must
@@ -8377,7 +8435,6 @@ impl ProviderHub {
                 Err(err)
                     if tool_activity
                         && !is_review(&spec)
-                        && !spec.ephemeral
                         && !matches!(err.kind, ErrorKind::Cancelled | ErrorKind::Unknown) =>
                 {
                     let tools = exec
@@ -8477,9 +8534,11 @@ impl ProviderHub {
                     // use its model stopped cleanly — the next one continues the same task in
                     // the same folder, told what was done. Anything else waits for a person.
                     // A read-only review hands over even when its outcome is unknown (the
-                    // session ended without a result): it had nothing to apply.
+                    // session ended without a result): it had nothing to apply. Never an
+                    // attempt that may have changed something outside the worktree.
                     let read_only_review = is_read_only_review(&spec, exec);
                     let hands_over = tool_activity
+                        && !reached_outside
                         && (read_only_review
                             || (!err.outcome_uncertain
                                 && interruption.is_some()
@@ -8489,7 +8548,12 @@ impl ProviderHub {
                         err.outcome_uncertain |= tool_activity;
                     }
                     if let Some(i) = interruption.take() {
-                        self.record_interruption(inner, &spec, &dispatch, i, now)?;
+                        let run = interruption_run(&spec, &dispatch, i, now);
+                        if spec.ephemeral {
+                            carried.push(run);
+                        } else {
+                            self.record_interruption(inner, &spec, &dispatch, run)?;
+                        }
                     }
                     let rotate = self.settle_failure(
                         inner,
@@ -8515,7 +8579,7 @@ impl ProviderHub {
                                 now,
                             )
                         });
-                        return Ok(json!({
+                        let mut failed = json!({
                             "workflow_id": spec.workflow_id,
                             "status": "failed",
                             "error": err,
@@ -8523,7 +8587,11 @@ impl ProviderHub {
                             "attempts": attempts,
                             "reconcile_required": err.outcome_uncertain || tool_activity,
                             "quota": quota,
-                        }));
+                        });
+                        if reached_outside {
+                            failed["reached_outside"] = json!(true);
+                        }
+                        return Ok(failed);
                     }
                     if spec.strict_pin {
                         return Ok(json!({
@@ -8707,10 +8775,17 @@ impl ProviderHub {
         } else {
             spec.workflow_id.clone()
         };
-        let ordinal = inner
+        let lineage = inner
             .state
-            .lineage_mut_for_project(&lineage_key, spec.project_id.as_deref())?
-            .record_run(run, d.credential_generation, d.request.handoff.as_ref());
+            .lineage_mut_for_project(&lineage_key, spec.project_id.as_deref())?;
+        // A Tamma AI step keeps nothing of what it was handed (see [`kept_handoff`]).
+        let head = lineage.head();
+        let applied = d
+            .request
+            .handoff
+            .as_ref()
+            .map(|h| kept_handoff(h, spec.ephemeral, head));
+        let ordinal = lineage.record_run(run, d.credential_generation, applied.as_ref());
         if inst.driver == DriverKind::ClaudeAgent {
             outcome.reported_cost_micros =
                 inner
@@ -8938,7 +9013,7 @@ impl ProviderHub {
             "native_thread_id": outcome.native_thread_id,
             "ordinal": ordinal,
             "usage": outcome.usage,
-            "handoff": d.request.handoff,
+            "handoff": applied,
             "model_requested": models.requested,
             "model_resolved": models.resolved,
             "model_reported": models.reported,
@@ -9040,21 +9115,8 @@ impl ProviderHub {
         inner: &mut Inner,
         spec: &TurnSpec,
         d: &Dispatch,
-        interruption: Interruption,
-        now: i64,
+        run: CanonicalRun,
     ) -> Result<(), HubError> {
-        let run = CanonicalRun {
-            ordinal: 0,
-            instance_id: d.selection.instance_id.clone(),
-            model: d.selection.model.clone(),
-            native_thread_id: None,
-            input: String::new(),
-            output: interruption.describe(&d.selection.instance_id, &d.selection.model),
-            checkpoint_id: spec.checkpoint_id.clone(),
-            at_ms: now,
-            handoff_id: None,
-            interrupted: Some(interruption),
-        };
         inner
             .state
             .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())?
@@ -9098,7 +9160,8 @@ impl ProviderHub {
                 .state
                 .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
             {
-                lineage.record_unconsumed(h, status);
+                let head = lineage.head();
+                lineage.record_unconsumed(&kept_handoff(h, spec.ephemeral, head), status);
             }
         }
         let policy = inner

@@ -444,8 +444,15 @@ pub struct ContextHandoff {
 }
 
 impl ContextHandoff {
+    /// Whether the handoff has anything to tell the target. A switch scheduled with no
+    /// context and no earlier run to carry has nothing: no empty block is injected.
     pub fn has_prompt(&self) -> bool {
-        !self.summary.is_empty() || self.generator == "orchestrator_handoff"
+        !self.summary.is_empty()
+            || (self.generator == "orchestrator_handoff"
+                && self
+                    .supplied_context
+                    .as_ref()
+                    .is_some_and(|c| !c.render().trim().is_empty()))
     }
 
     /// The text injected into the target harness (separate from the user's input).
@@ -514,6 +521,30 @@ pub struct Lineage {
 
 fn clip(s: &str, budget: usize) -> String {
     tamma_core::redact::sanitize(s, budget)
+}
+
+/// What [`clip_ends`] puts where it cut the middle out.
+const MIDDLE_CUT: &str = "\n…[the middle is cut]…\n";
+
+/// Redacts `s` and bounds it to `budget` bytes, keeping its start and, mostly, its end: a
+/// prompt opens with its instructions and ends with the person's words (the Orchestrator's
+/// turn ends with them), and a result ends with its conclusion. Keeping only the start
+/// dropped both (#525).
+fn clip_ends(s: &str, budget: usize) -> String {
+    let text = tamma_core::redact::sanitize(s, usize::MAX);
+    if text.len() <= budget {
+        return text;
+    }
+    let room = budget.saturating_sub(MIDDLE_CUT.len());
+    let mut head = room / 4;
+    while head > 0 && !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - (room - room / 4);
+    while tail < text.len() && !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}{MIDDLE_CUT}{}", &text[..head], &text[tail..])
 }
 
 impl Lineage {
@@ -662,6 +693,9 @@ impl Lineage {
             .runs
             .iter()
             .filter(|r| wanted.contains(&r.ordinal))
+            // A run that kept no text (a Tamma AI step keeps its brief and output off disk)
+            // has nothing to tell: no empty block for it.
+            .filter(|r| r.interrupted.is_some() || !r.input.is_empty() || !r.output.is_empty())
             .map(|r| match r.interrupted {
                 Some(_) => format!(
                     "Run {} ({} / {}), stopped before it finished:\n{}\n",
@@ -697,13 +731,12 @@ impl Lineage {
         applied: Option<&ContextHandoff>,
     ) -> u64 {
         run.ordinal = self.head() + 1;
-        run.input = clip(&run.input, RUN_TEXT_BUDGET);
-        let output_budget = if run.interrupted.is_some() {
-            INTERRUPTION_TEXT_BUDGET
+        run.input = clip_ends(&run.input, RUN_TEXT_BUDGET);
+        run.output = if run.interrupted.is_some() {
+            clip(&run.output, INTERRUPTION_TEXT_BUDGET)
         } else {
-            RUN_TEXT_BUDGET
+            clip_ends(&run.output, RUN_TEXT_BUDGET)
         };
-        run.output = clip(&run.output, output_budget);
         let ordinal = run.ordinal;
         if let Some(native) = run.native_thread_id.clone() {
             let idx = self.threads.iter().position(|t| {

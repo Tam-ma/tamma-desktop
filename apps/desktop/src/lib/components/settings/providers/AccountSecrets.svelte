@@ -9,7 +9,17 @@
   import { daemon } from "../../../stores/daemon.svelte";
   import { plainText } from "../../../text-entry";
 
-  let { instanceId }: { instanceId: string } = $props();
+  let {
+    instanceId,
+    revision = "",
+    onchange,
+  }: {
+    instanceId: string;
+    /** Changes when the account's secret variables change elsewhere (the Environment list). */
+    revision?: string;
+    /** Called after a key is added, replaced or removed here. */
+    onchange?: () => void;
+  } = $props();
 
   let vars = $state<SecretEnvVar[]>([]);
   let loaded = $state(false);
@@ -24,6 +34,7 @@
 
   $effect(() => {
     const id = instanceId;
+    void revision;
     void daemon
       .accountSecrets(id)
       .then((v) => {
@@ -51,6 +62,7 @@
     try {
       vars = await daemon.setAccountSecret(instanceId, name, { value: typed });
       reset();
+      onchange?.();
     } catch (e) {
       error = e instanceof Error ? e.message : "Could not save it.";
     } finally {
@@ -63,6 +75,7 @@
     error = null;
     try {
       vars = await daemon.removeAccountSecret(instanceId, name);
+      onchange?.();
     } catch (e) {
       error = e instanceof Error ? e.message : "Could not remove it.";
     } finally {

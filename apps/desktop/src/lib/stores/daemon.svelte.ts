@@ -135,6 +135,8 @@ export class DaemonStore {
   policyReadError = $state<string | null>(null);
   /** Private "Needs you" secret cards (metadata only; values never come back). */
   secretRequests = $state<SecretRequestItem[]>([]);
+  /** Cards whose save failed, kept with the message until the person dismisses them. */
+  failedSecretRequests = $state<SecretRequestItem[]>([]);
   chatProvider = $state<string | null>(null);
   /** The account and model the project's chat resolves to when no turn picks one. */
   chatModel = $state<ChatModelPick | null>(null);
@@ -723,9 +725,22 @@ export class DaemonStore {
       if (answer.addToGitignore) op["add_to_gitignore"] = true;
     }
     const raw = obj(await this.request("daemon_call", { op: op as never }));
+    const status = s(raw["status"]) || "saved";
+    const message = sOrNull(raw["message"]);
+    const card = this.secretRequests.find((r) => r.id === id);
     this.secretRequests = this.secretRequests.filter((r) => r.id !== id);
+    if (status === "failed" && card) {
+      // The daemon closed the card; keep it here so the person can read why.
+      const failure = message ?? "The secret could not be saved.";
+      this.failedSecretRequests = [...this.failedSecretRequests.filter((r) => r.id !== id), { ...card, failure }];
+    }
     void this.refreshSecretRequests().catch(() => {});
-    return { status: s(raw["status"]) || "saved", message: sOrNull(raw["message"]) };
+    return { status, message };
+  }
+
+  /** Dismisses a card whose save failed. */
+  dismissSecretRequest(id: string): void {
+    this.failedSecretRequests = this.failedSecretRequests.filter((r) => r.id !== id);
   }
 
   /** Whether this computer's secure key store is ready (null when unknown). */

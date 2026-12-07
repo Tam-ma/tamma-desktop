@@ -1035,8 +1035,8 @@ async fn secret_requests_are_answered_only_by_desktop() {
             json!({"kind": "github", "credential": {"kind": "pat", "secret": {"secret_ref": format!("secret-ref:{}", "0".repeat(32))}}}),
         )
         .await
-        .expect_err("a ref outside its agent");
-    assert!(format!("{err:?}").contains("only be used by the agent that asked"));
+        .expect_err("a ref from a non-Desktop caller");
+    assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED));
     let providers = raw.call("secret.providers.list", json!({})).await.unwrap();
     assert!(providers["providers"].as_array().is_some());
 
@@ -1046,6 +1046,15 @@ async fn secret_requests_are_answered_only_by_desktop() {
         .await
         .unwrap();
     assert_eq!(listed, json!({"requests": []}));
+    // Desktop cannot spend an agent's ref either: only the agent that asked can.
+    let err = desktop
+        .call(
+            "connector.account.bind",
+            json!({"kind": "github", "credential": {"kind": "pat", "secret": {"secret_ref": format!("secret-ref:{}", "0".repeat(32))}}}),
+        )
+        .await
+        .expect_err("a ref outside its agent");
+    assert!(format!("{err:?}").contains("only be used by the agent that asked"));
     let err = desktop
         .call(
             "secret.request.answer",

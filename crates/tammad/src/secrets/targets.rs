@@ -107,17 +107,17 @@ impl Destination {
                     if safe_word(o, 100, b".") && safe_word(n, 100, b"."))
             })
         };
+        let github = matches!(self.target, Target::GithubSecret | Target::GithubEnvSecret);
+        if github && self.name.to_ascii_uppercase().starts_with("GITHUB_") {
+            // GitHub refuses these for repository, organization and environment secrets alike.
+            return Err("GitHub secret names cannot start with GITHUB_".into());
+        }
         match self.target {
-            Target::GithubSecret => {
-                if self.name.to_ascii_uppercase().starts_with("GITHUB_") {
-                    return Err("GitHub secret names cannot start with GITHUB_".into());
-                }
-                match (&self.repo, &self.org) {
-                    (Some(_), None) if repo_ok(&self.repo) => {}
-                    (None, Some(o)) if safe_word(o, 100, b".") => {}
-                    _ => return Err("give either repo (owner/name) or org".into()),
-                }
-            }
+            Target::GithubSecret => match (&self.repo, &self.org) {
+                (Some(_), None) if repo_ok(&self.repo) => {}
+                (None, Some(o)) if safe_word(o, 100, b".") => {}
+                _ => return Err("give either repo (owner/name) or org".into()),
+            },
             Target::GithubEnvSecret => {
                 if !repo_ok(&self.repo)
                     || !self
@@ -154,6 +154,17 @@ impl Destination {
                     || !rel.components().all(|c| matches!(c, Component::Normal(_)))
                 {
                     return Err("give a path inside the project, like .env.local".into());
+                }
+                // Never into git's own folder (hooks, config) or a .gitignore, which Tamma
+                // edits itself to keep the file out of commits. Case-insensitive file systems
+                // (macOS, Windows) treat `.GIT` as `.git`.
+                let gitty = |c: Component<'_>| {
+                    let n = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+                    let n = n.trim_end_matches(['.', ' ']);
+                    n == ".git" || n == ".gitignore"
+                };
+                if rel.components().any(gitty) {
+                    return Err("a secret can't be written into .git or a .gitignore".into());
                 }
             }
         }
@@ -1019,5 +1030,31 @@ mod tests {
         let mut f = d(Target::File);
         f.path = Some("../up".into());
         assert!(f.validate().is_err());
+        for p in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "sub/.git/config",
+            ".GIT/config",
+            ".git./config",
+            ".gitignore",
+            "sub/.GitIgnore",
+        ] {
+            f.path = Some(p.into());
+            assert!(f.validate().is_err(), "{p}");
+        }
+        for p in [
+            ".env.local",
+            ".github/env",
+            "config/.gitkeep.env",
+            ".gitignored/x",
+        ] {
+            f.path = Some(p.into());
+            assert!(f.validate().is_ok(), "{p}");
+        }
+        let mut e = d(Target::GithubEnvSecret);
+        e.repo = Some("acme/app".into());
+        e.environment = Some("production".into());
+        e.name = "github_token".into();
+        assert!(e.validate().is_err(), "GITHUB_ names are GitHub's own");
     }
 }

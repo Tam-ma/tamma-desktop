@@ -8322,6 +8322,38 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "write_owner_only",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&tmp);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "write_owner_only",
+      "kind": "fs_write",
+      "site": "let mut open = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "write_owner_only",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "write_owner_only",
+      "kind": "fs_write",
+      "site": "std::fs::rename(&tmp, path)"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tammad/src/secrets/targets.rs",
       "function": "restore",
       "kind": "fs_write",

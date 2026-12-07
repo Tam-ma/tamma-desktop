@@ -201,10 +201,8 @@ fn a_diff_review_round_uses_the_switch_for_its_graph_stage() {
     let output = r.agent.run(&req).unwrap();
     assert_eq!(output.provider_instance_id.as_deref(), Some("b"));
     let calls = r.factory.account("b").requests();
-    assert_eq!(
-        calls[0].handoff.as_ref().unwrap().generator,
-        "orchestrator_handoff"
-    );
+    // The switch carried no context and the review starts fresh: nothing to inject (#525).
+    assert!(calls[0].handoff.is_none(), "{:?}", calls[0].handoff);
     assert_eq!(
         r.hub.route_role("wf-1", "proj", "diff_review").as_deref(),
         Some("reviewer")

@@ -5553,12 +5553,17 @@ pub const SECRET_FILE_READ_KEY: &str = "fs.read.secrets";
 /// Whether a tool call reads, copies or otherwise touches a secret file, or dumps the
 /// credential variables Tamma injected (the secret guard's run-time knowledge).
 ///
-/// Only concrete names count here: a secret file name, a file Tamma wrote a secret into, or an
-/// injected credential variable. Globs (`./*`, `**/.env*`) are left to the matrix's own path
-/// and glob rules, which already class a glob that can reach secret material.
+/// Paths are compared normalized (`./`, `\\`, `..`, case where the file system ignores it). A
+/// glob counts only when it is aimed at secret material: it can match a file Tamma wrote a
+/// secret into, or only secret file names (`.dev.var?`). General globs (`./*`, `src/*`, `.*`)
+/// are left to the matrix's own path and glob rules.
 pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
     fn concrete_secret(p: &str) -> bool {
-        !p.contains(['*', '?', '[']) && tamma_secrets::guard::is_secret_file(p)
+        if p.contains(['*', '?', '[']) {
+            tamma_secrets::guard::glob_names_secret(p)
+        } else {
+            tamma_secrets::guard::is_secret_file(p)
+        }
     }
     let path_fields = ["file_path", "path", "notebook_path"];
     if path_fields
@@ -7104,6 +7109,32 @@ mod tests {
                 assert!(d.action.primary.is_always_human(), "{input}");
                 assert!(!policy.allows(Some(root.path()), &r), "{input} at {dial}");
             }
+        }
+        // However the written file is spelled, and globs aimed at it or at secret names only.
+        for (tool, input) in [
+            ("Read", json!({"file_path": "./config/deploy-creds.txt"})),
+            ("Read", json!({"file_path": "config/./deploy-creds.txt"})),
+            ("Read", json!({"file_path": "config\\deploy-creds.txt"})),
+            ("Bash", json!({"command": "cat config\\deploy-creds.txt"})),
+            ("Bash", json!({"command": "cat config/deploy-creds.*"})),
+            ("Bash", json!({"command": "cat config/deploy-creds.[t]xt"})),
+            ("Bash", json!({"command": "cat .dev.var?"})),
+        ] {
+            let r = req(tool, &input);
+            assert!(reads_secret_file(&r), "{input}");
+            let policy = ReadPolicy {
+                dial: 100,
+                worktree_edits: true,
+                ..Default::default()
+            };
+            assert!(!policy.allows(Some(root.path()), &r), "{input}");
+        }
+        // General globs stay with the matrix.
+        for input in ["cat ./*", "ls src/*", "wc -l *.md"] {
+            assert!(
+                !reads_secret_file(&req("Bash", &json!({"command": input}))),
+                "{input}"
+            );
         }
         // The guard's own knowledge lifts a read the matrix would run to `fs.read.secrets`.
         let policy = ReadPolicy {

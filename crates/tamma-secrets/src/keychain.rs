@@ -29,6 +29,14 @@ pub trait KeychainBackend: Send + Sync + fmt::Debug {
     fn delete(&self, service: &str, account: &str) -> Result<()>;
 }
 
+/// Whether `service` is one of Tamma's own (`app.tamma.desktop` or below it). Compared without
+/// case: Windows Credential Manager matches target names case-insensitively, so
+/// `APP.TAMMA.DESKTOP.SECRETS` names the same entry there.
+pub fn is_tamma_service(service: &str) -> bool {
+    let s = service.to_ascii_lowercase();
+    s == TAMMA_SERVICE_PREFIX || s.starts_with(&format!("{TAMMA_SERVICE_PREFIX}."))
+}
+
 /// Splits `<service>/<account>`; `None` when the syntax is wrong.
 pub fn parse_reference(reference: &str) -> Option<(&str, &str)> {
     let (service, account) = reference.split_once('/')?;
@@ -121,10 +129,7 @@ impl SecretProvider for KeychainProvider {
     /// starts with this folder's scope (entries of another `TAMMA_HOME` are not ours to delete).
     fn owns(&self, reference: &str) -> bool {
         parse_reference(reference).is_some_and(|(service, account)| {
-            (service == TAMMA_SERVICE_PREFIX
-                || service.starts_with(&format!("{TAMMA_SERVICE_PREFIX}.")))
-                && !self.scope.is_empty()
-                && account.starts_with(&self.scope)
+            is_tamma_service(service) && !self.scope.is_empty() && account.starts_with(&self.scope)
         })
     }
     fn delete(&self, reference: &str) -> Result<()> {
@@ -258,6 +263,9 @@ mod tests {
         );
         assert!(!a.owns(&rb), "scope-b entries are not scope-a's");
         assert!(!a.owns("app.tamma.desktopper/x"));
+        // Owned whatever the case of the service (Windows matches names without case).
+        assert!(a.owns("APP.TAMMA.DESKTOP.JEV/scope-a-legacy"));
+        assert!(!a.owns("APP.TAMMA.DESKTOP.JEV/x"));
         assert!(!a.owns("com.example/x"));
         assert!(a.delete("com.example/x").is_err());
         assert!(a.store("bad key", &v).is_err());

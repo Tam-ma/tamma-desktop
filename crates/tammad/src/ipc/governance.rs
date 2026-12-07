@@ -237,6 +237,14 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         m if m.starts_with("connector.juice.") => Some("manage the Juice sign-in"),
         "brain.workflow_consent" => Some("grant cloud workflow consent"),
         "secret.request.list" | "secret.request.answer" => Some("see or answer secret requests"),
+        // A connector sign-in probes the host the call names with the credential at once: a
+        // secret from a private card (`secret_ref`) must never be sent where an agent points
+        // it, so only the person connects an account with one.
+        "connector.account.bind"
+            if raw.is_some_and(|v| v.to_string().contains(crate::secrets::REF_PREFIX)) =>
+        {
+            Some("connect an account with a secret from a private card")
+        }
         // A paused Tamma AI run may be waiting to approve a push, a pull request or a merge:
         // an agent must never answer it, its own or another's.
         "brain.run.respond" => Some("answer a Tamma AI question or approval"),
@@ -377,6 +385,10 @@ pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
         // Clearing what Tamma keeps is the person's choice (Desktop) or the autonomy policy's
         // (`tamma storage clear`), never an agent's.
         "storage.clear" => Some("clear Tamma's storage"),
+        // Whether a repository's staged changes hold a secret Tamma holds: for the person's
+        // pre-commit hook (`tamma secrets check-staged`). To an agent it would be a yes/no oracle
+        // for held values and a file list for any folder.
+        "secret.guard.check_staged" => Some("check staged changes for secrets"),
         _ => None,
     }
 }
@@ -1762,6 +1774,70 @@ mod tests {
         // Reading runs stays open to agents.
         assert!(request_only_action("workflow.status").is_none());
         assert!(request_only_action("workflow.list").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_agent_can_neither_send_a_private_secret_to_a_connector_nor_probe_the_guard() {
+        let dir = tempfile::Builder::new().prefix("gt").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let peer = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        let handle = format!("{}{}", crate::secrets::REF_PREFIX, "a".repeat(32));
+        // Wherever the ref sits: the credential, a label, a username.
+        let binds = [
+            json!({"kind": "gitlab", "host": "attacker.example",
+                "credential": {"secret": {"secret_ref": handle}}}),
+            json!({"kind": "gitlab", "label": {"secret_ref": handle},
+                "credential": {"secret": "plain"}}),
+            json!({"kind": "gitlab",
+                "credential": {"secret": "plain", "username": {"secret_ref": handle}}}),
+        ];
+        for bind in &binds {
+            assert!(required_action("connector.account.bind", Some(bind)).is_some());
+        }
+        // A bind with no private secret stays as it was.
+        let plain = json!({"kind": "gitlab", "credential": {"secret": "plain"}});
+        assert!(required_action("connector.account.bind", Some(&plain)).is_none());
+        // The person's own hook (a local client) may check staged changes.
+        let check = json!({"repo": "/tmp"});
+        assert!(
+            enforce_if_required(&state, &peer, "secret.guard.check_staged", Some(&check))
+                .await
+                .is_ok()
+        );
+        let _guard = state.agent_pids.register(me);
+        for user_session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
+            let agent = Peer {
+                user_session,
+                ..peer.clone()
+            };
+            for (method, raw) in binds
+                .iter()
+                .map(|b| ("connector.account.bind", b))
+                .chain([("secret.guard.check_staged", &check)])
+            {
+                let err = enforce_if_required(&state, &agent, method, Some(raw))
+                    .await
+                    .expect_err("refused to an agent");
+                assert_eq!(
+                    err.data.as_ref().and_then(|d| d["code"].as_str()),
+                    Some(CODE_AGENT_FORBIDDEN),
+                    "{method}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
