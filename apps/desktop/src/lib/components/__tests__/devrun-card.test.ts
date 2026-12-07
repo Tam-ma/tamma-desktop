@@ -139,6 +139,52 @@ describe("DevRunCard", () => {
     expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.coding.escalated"]);
   });
 
+  it("tells a repair kept by the existing tests from a test-first run, and says why it was handed to debugging (gridcalc-sort v0.1.54)", async () => {
+    // The last card of that run: a done check's repair that wrote no new tests, its tests and
+    // lint passing, handed to debugging because verify reported a failed step. The card said
+    // "Tests written 0, Failing before the change 0" and "why the tests keep failing".
+    const run = {
+      run_id: "cod-g",
+      kind: "coding",
+      project_id: "gridcalc",
+      thread_id: "orc:gridcalc",
+      status: "active",
+      stage: "verify",
+      waiting_for: "step",
+      waiting_for_you: false,
+      wait: null,
+      summary: { tests_written: 0, tests_failed: 0, tests_passed: true, tests_ran: true, lint_passed: true, lint_ran: true, revision: true, handoff_failure: "step_failed", debug_runs: [{ run_id: "dbg-g", status: "completed", stage: "review" }] },
+    };
+    const child = { ...debugRun("dbg-g", "w-x"), status: "completed", stage: "review", wait: null, waiting_for_you: false, parent_run_id: "cod-g" };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [child] }));
+    const { rerender } = render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-tests-written")).toHaveTextContent(en["devruns.coding.keptExistingTests"]);
+    expect(screen.queryByTestId("devrun-tests-failed")).toBeNull();
+    expect(screen.getByTestId("devrun-tests-passed")).toHaveTextContent(en["devruns.yes"]);
+    await waitFor(() => expect(screen.getByTestId("devrun-handoff-run")).toBeInTheDocument());
+    const hint = screen.getByTestId("devrun-handoff-hint");
+    expect(hint).toHaveTextContent(en["devruns.handoff.hintDone"].replace("{reason}", en["devruns.handoff.reason.step_failed"]));
+    expect(hint).not.toHaveTextContent(/tests (keep|kept) failing/);
+
+    // While it debugs a failing-tests hand-off, it says so; an unknown code never claims it.
+    const debugging = { ...run, stage: "green", waiting_for: "debug", summary: { ...run.summary, handoff_failure: "tests_not_passing" } };
+    await rerender({ run: normalizeRun(debugging)! });
+    expect(screen.getByTestId("devrun-handoff-hint")).toHaveTextContent(en["devruns.handoff.hint"].replace("{reason}", en["devruns.handoff.reason.tests_not_passing"]));
+    await rerender({ run: normalizeRun({ ...debugging, summary: { ...run.summary, handoff_failure: "something_new" } })! });
+    expect(screen.getByTestId("devrun-handoff-hint")).toHaveTextContent(en["devruns.handoff.reason.other"]);
+
+    // A repair whose new tests already pass shows its counts and says why that is fine; a
+    // first run's counts stand alone.
+    await rerender({ run: normalizeRun({ ...run, summary: { ...run.summary, tests_written: 6, tests_failed: 0 } })! });
+    expect(screen.getByTestId("devrun-tests-written")).toHaveTextContent("6");
+    expect(screen.getByTestId("devrun-tests-failed")).toHaveTextContent("0");
+    expect(screen.getByTestId("devrun-revision-hint")).toHaveTextContent(en["devruns.coding.revisionTestsPass"]);
+    await rerender({ run: normalizeRun({ ...run, summary: { ...run.summary, revision: false } })! });
+    expect(screen.getByTestId("devrun-tests-written")).toHaveTextContent("0");
+    expect(screen.getByTestId("devrun-tests-failed")).toHaveTextContent("0");
+    expect(screen.queryByTestId("devrun-revision-hint")).toBeNull();
+  });
+
   it("says why Tamma did not accept the failing tests while red runs again", async () => {
     const run = {
       run_id: "cod-r",

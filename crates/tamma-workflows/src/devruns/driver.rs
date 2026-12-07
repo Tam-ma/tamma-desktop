@@ -529,6 +529,14 @@ fn wire_context(conn: &Connection, row: &DevRunRow) -> Result<RunContext> {
     })
 }
 
+/// The local coding policy's state of a run (`None` for a debug run or a Tamma AI run).
+fn local_coding_state(row: &DevRunRow) -> Option<coding::State> {
+    if row.engine != "local" || kind_of(row) != Kind::Coding {
+        return None;
+    }
+    serde_json::from_str(row.bookmark_token.as_deref()?).ok()
+}
+
 /// The closed-value summary of a run the list and the thread card show.
 fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
     match kind_of(row) {
@@ -569,6 +577,13 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
             "checks": facts.coding_checks.iter().map(|(s, id, st)| json!({"stage": s, "id": id, "status": st})).collect::<Vec<_>>(),
             "debug_runs": children.iter().map(|c| json!({"run_id": c.run_id, "status": c.status, "stage": c.stage})).collect::<Vec<_>>(),
             "debug_rounds": children.iter().filter(|c| c.status == status::COMPLETED).count(),
+            // A revision (a review's or a done check's repair): its red may add no new tests,
+            // or tests that already pass, so the card does not read its counts as test-first.
+            "revision": local_coding_state(row).is_some_and(|s| s.is_revision_run),
+            // Why the run last handed the change to debugging (the policy's closed code, its
+            // stage dropped: `tests_not_passing`, `step_failed`, …), so the card says that and
+            // not that the tests kept failing.
+            "handoff_failure": local_coding_state(row).and_then(|s| s.last_debug_failure),
         }),
     }
 }
@@ -2211,6 +2226,7 @@ impl Workflows {
             _ if stopped => {}
             Kind::Coding => self.measure_coding(
                 work.as_ref(),
+                local_coding_state(row).is_some_and(|s| s.is_revision_run),
                 &row.run_id,
                 row.step_seq,
                 &stage,
@@ -2389,6 +2405,8 @@ impl Workflows {
     fn measure_coding(
         &self,
         work: Option<&crate::engine::WorkflowRow>,
+        // A revision run (see [`coding::revision_accepts`]).
+        revision: bool,
         run_id: &str,
         step_seq: u32,
         stage: &str,
@@ -2627,7 +2645,12 @@ impl Workflows {
                     c.red_tests_sha256.is_some(),
                     docs.iter()
                         .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty()),
-                );
+                )
+                // A revision run moves on with no new tests, or new tests that already pass:
+                // nothing is refused, and the card and the event do not say it was.
+                .filter(|r| {
+                    !(revision && coding::revision_accepts(r, c.red_tests_sha256.is_some()))
+                });
                 if let Some(refused) = &facts.red_refused {
                     // The note the next attempt gets: the state machine's, on this receipt,
                     // and Tamma's note on the run (shown to it as the last attempt's notes).

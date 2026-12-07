@@ -103,6 +103,11 @@ export interface DebugSummary {
 export const RED_REFUSALS = ["no_new_tests", "tests_already_pass", "old_test_broke", "old_test_missing", "unnamed", "test_error", "no_evidence"] as const;
 export type RedRefusal = (typeof RED_REFUSALS)[number];
 
+/** Why a coding run handed its change to debugging (the local policy's closed codes); any
+ * other code reads as `other`, never as failing tests. */
+export const HANDOFF_FAILURES = ["tests_not_passing", "tests_not_run", "step_failed", "evidence_missing", "red_tests_edited", "red_change_rejected", "review_not_approved", "blocked", "turn_stopped"] as const;
+export type HandoffFailure = (typeof HANDOFF_FAILURES)[number] | "other";
+
 export interface CodingSummary {
   testsWritten: number | null;
   testsFailed: number | null;
@@ -119,6 +124,11 @@ export interface CodingSummary {
   checks: DevCheck[];
   debugRuns: { runId: string; status: string; stage: string }[];
   debugRounds: number;
+  /** A revision (a review's or a done check's repair): its red may add no new tests, or tests
+   * that already pass, so its counts are not a test-first result. */
+  revision: boolean;
+  /** Why the run last handed the change to debugging; `null`: it has not, or did not say. */
+  handoffFailure: HandoffFailure | null;
 }
 
 export interface DevRun {
@@ -283,7 +293,15 @@ function normalizeCodingSummary(v: unknown): CodingSummary {
       .filter((r) => ID_RE.test(r.runId))
       .slice(0, 8),
     debugRounds: n(o["debug_rounds"]),
+    revision: b(o["revision"]),
+    handoffFailure: handoffFailure(o["handoff_failure"]),
   };
+}
+
+function handoffFailure(v: unknown): HandoffFailure | null {
+  const code = sOrNull(v);
+  if (code === null) return null;
+  return HANDOFF_FAILURES.find((c) => c === code) ?? "other";
 }
 
 export function normalizeRun(v: unknown): DevRun | null {

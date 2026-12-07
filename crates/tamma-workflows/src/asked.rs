@@ -1968,12 +1968,71 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
             before = lower_words(&text[prev..at]);
         }
         // A word that may be output ("put", "write", "log") governs only as a verb before
-        // the string: after it, "log" in "their `deploy:local` log" names a thing.
-        if asks_output(&before, true) || asks_output(&lower_words(&text[end..to]), false) {
+        // the string: after it, "log" in "their `deploy:local` log" names a thing. An output
+        // word after the string that the string does ("`npm run calc` must keep showing the
+        // same value") shows something else: the string is what shows it, not what is shown.
+        let after = lower_words(&text[end..to]);
+        if asks_output(&before, true) || (asks_output(&after, false) && !shows_another(&after)) {
             return true;
         }
     }
     !found
+}
+
+/// Whether the words `after` a quoted string (in its clause) make the string the one that
+/// shows something else: their first output word is active (not "shown", "displayed", nor
+/// after "is", "be" or "gets") and has an object of its own right after it. "`npm run calc`
+/// must keep showing the same value" and "`npm run calc` can show yet another number" name a
+/// command that shows a value; "`Saved` is shown", "`Saved` shows when it ends" and
+/// "`Saved` should show under the button" still ask for `Saved`.
+fn shows_another(after: &[String]) -> bool {
+    const BE: &[&str] = &[
+        "is", "are", "be", "been", "being", "was", "were", "get", "gets", "got", "gotten",
+    ];
+    const OBJECT: &[&str] = &[
+        "the",
+        "a",
+        "an",
+        "another",
+        "yet",
+        "same",
+        "its",
+        "their",
+        "his",
+        "her",
+        "our",
+        "your",
+        "this",
+        "that",
+        "these",
+        "those",
+        "every",
+        "each",
+        "all",
+        "some",
+        "any",
+        "no",
+        "both",
+        "different",
+        "other",
+        "one",
+        "two",
+        "what",
+        "whatever",
+    ];
+    let Some(at) = after.iter().position(|w| output_word(w)) else {
+        return false;
+    };
+    let verb = after[at].as_str();
+    let participle = verb.ends_with("ed") || verb.ends_with("wn") || verb == "read";
+    let passive = participle
+        || after[at.saturating_sub(2)..at]
+            .iter()
+            .any(|w| BE.contains(&w.as_str()));
+    !passive
+        && after.get(at + 1).is_some_and(|w| {
+            OBJECT.contains(&w.as_str()) || w.starts_with(|c: char| c.is_ascii_digit())
+        })
 }
 
 /// Whether `head` (a sentence up to a quoted string) states a failure before a colon and then
@@ -3262,5 +3321,56 @@ mod tests {
             "Show the total; run `npm test`.",
             "npm test"
         ));
+    }
+
+    /// gridcalc-sort, v0.1.54: the ticket names `npm run calc` as the command that shows a
+    /// value ("The page and `npm run calc` must keep showing the same value"), not as text the
+    /// program shows. The done gate asked for it written literally in the change's code, which
+    /// no correct change does, and the run looped on `exact_strings` for over two hours. The
+    /// formula text a criterion says a cell reads ("=SUM(A1:A4)") is still asked; the error it
+    /// says is not shown ("#CYCLE!") is not.
+    #[test]
+    fn a_command_that_shows_a_value_is_not_a_string_to_show() {
+        const TICKET: &str = "# GRID-112: Sort for lists, plus two bugs users reported\n\n## Bugs reported (symptoms from support)\n1. \"My totals sometimes show an old number, or 0, right after I change a value. Clicking around or reloading sometimes fixes it and sometimes doesn't, and `npm run calc` on the exported file can show yet another number.\" Seen most on sheets where people built the list bottom-up or put the total above the list.\n2. \"When I delete the last item of a list, the total under it turns into #CYCLE!. Deleting an item in the middle is fine.\" Same with deleting the last column of a range.\n\n## Constraints\n- Follow CONTRIBUTING.md and SPEC.md. No third-party packages, no build step, npm scripts unchanged.\n- The page and `npm run calc` must keep showing the same value for the same sheet.\n- One Undo puts the sheet back exactly as it was (formulas included); Redo sorts again; the sorted sheet survives a reload and `npm run calc` agrees with the page.\n";
+        let asked = exact_to_show(&build(&[message("m1", TICKET)]), None);
+        assert!(!asked.iter().any(|(s, _)| s == "npm run calc"), "{asked:?}");
+        for text in [
+            "The page and `npm run calc` must keep showing the same value for the same sheet.",
+            "Reloading sometimes fixes it, and `npm run calc` on the exported file can show yet another number.",
+            "`npm run calc` prints the sorted values.",
+            "`gridcalc` displays 3 sheets.",
+        ] {
+            assert!(
+                exact_to_show(&build(&[message("m1", text)]), None).is_empty(),
+                "{text}"
+            );
+        }
+        // The string itself is what is shown: passive, intransitive, or modal without an
+        // object of its own.
+        for (text, exact) in [
+            ("`Saved` is shown under the button.", "Saved"),
+            ("`Saved` shows when the sheet is stored.", "Saved"),
+            (
+                "`Saved: 3 rows` should display under the grid.",
+                "Saved: 3 rows",
+            ),
+            (
+                "The label `Sort A→Z` gets displayed in the toolbar.",
+                "Sort A→Z",
+            ),
+        ] {
+            let got: Vec<String> = exact_to_show(&build(&[message("m1", text)]), None)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+            assert_eq!(got, [exact], "{text}");
+        }
+        // The accepted criteria of that run: the formula text a cell reads is asked, the
+        // error it does not show is not.
+        let doc = "## Acceptance criteria\n- AC-28: Given A1:A5 hold numbers and A7 holds \"=SUM(A1:A5)\", when the user deletes row 5, then the total formula (now in A6) reads \"=SUM(A1:A4)\", shows the sum of the remaining cells and does not show #CYCLE!.\n- AC-23: After a sort, `npm run calc` on the exported file prints the same values the page shows.\n";
+        assert_eq!(
+            exact_to_show(&Ledger::default(), Some(doc)),
+            [("=SUM(A1:A4)".to_owned(), "AC-28".to_owned())]
+        );
     }
 }
