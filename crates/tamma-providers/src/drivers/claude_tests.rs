@@ -1234,12 +1234,12 @@ fn claude_settings_gate_projects_reads_deny_writes_and_merge_with_turn_options()
     // `claude_abs_projects_prefix` accepts Unix and Windows absolute paths and rejects relative,
     // drive-relative, UNC, or rule-breaking paths.
     assert_eq!(
-        super::claude_abs_projects_prefix("/Users/dev/.claude-work").as_deref(),
-        Some("//Users/dev/.claude-work/projects")
+        super::claude_abs_projects_prefix("/home/dev/.claude-work").as_deref(),
+        Some("//home/dev/.claude-work/projects")
     );
     assert_eq!(
-        super::claude_abs_projects_prefix(r"C:\Users\dev\.claude-work\").as_deref(),
-        Some("//c/Users/dev/.claude-work/projects")
+        super::claude_abs_projects_prefix(r"C:\work\dev\.claude-work\").as_deref(),
+        Some("//c/work/dev/.claude-work/projects")
     );
     assert_eq!(super::claude_abs_projects_prefix("relative/claude"), None);
     assert_eq!(super::claude_abs_projects_prefix("C:relative"), None);
