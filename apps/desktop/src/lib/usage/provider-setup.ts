@@ -196,8 +196,6 @@ export interface PendingApproval {
   netGrant?: NetGrantHost[];
   /** What the project check in this request runs that changed since it was pinned. */
   checkChanges?: CheckChange[];
-  /** The request asks to run its command without the sandbox (`shell.run.unsandboxed`). */
-  sandboxOff?: true;
   turnId: string;
   requestId: string;
   toolName: string;
@@ -357,11 +355,8 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const hint = approvalHint(p["hint"]);
       const changes = checkChanges(p["check_changes"]);
       const grant = netGrant(p["net_grant"]);
-      // The daemon marks it; the request's own flag counts too, so the card never shows
-      // turning the sandbox off as an ordinary command.
-      const sandboxOff = p["sandbox_off"] === true || ![undefined, null, false].includes(obj(req["input"])["dangerouslyDisableSandbox"] as never);
       const routing = approvalRouting(p["routing"]);
-      return [{ ...(routing ? { routing } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(sandboxOff ? { sandboxOff: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      return [{ ...(routing ? { routing } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }

@@ -348,6 +348,7 @@ impl DecisionModule {
             count: 1,
             shape: ActionShape::for_action(&action_id, &req.action.parts),
             net_target: req.action.net_target.clone(),
+            secret_token: req.action.secret_token.clone(),
             routing: None,
         };
         self.audit_sink.emit(&audit);
