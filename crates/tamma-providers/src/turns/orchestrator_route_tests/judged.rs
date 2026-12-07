@@ -594,7 +594,10 @@ fn an_opaque_command_is_mapped_and_one_hiding_a_value_goes_to_the_person() {
     let judge = FakeJudge::new(ALLOW);
     run.judged_by(judge.clone(), Duration::from_secs(60));
     for i in 0..2 {
-        let req = bash(&format!("xargs-{i}"), "printf 'src/a.txt' | xargs cat");
+        let req = bash(
+            &format!("xargs-{i}"),
+            "printf 'src/a.txt' | xargs frobnicate",
+        );
         let (_, decision, a) = ask_in(&run, &format!("wf-opaque-{i}"), "implement", true, &req);
         assert_eq!(decision, ApprovalDecision::AllowOnce, "{a}");
         assert_eq!(a["actionId"], "shell.opaque", "{a}");
@@ -1047,8 +1050,11 @@ fn unclear_is_not_recorded_for_an_ask_the_model_was_never_called_on() {
     let run = Run::new();
     let judge = FakeJudge::new(READ_CLI);
     run.judged_by(judge.clone(), Duration::from_secs(60));
-    let big = format!("frobnicate {}", "a".repeat(20_000));
-    let (_, _, a) = ask_in(&run, "wf-big-kind", "implement", true, &bash("big", &big));
+    // A command past 16 KB is `shell.oversize` (#584), the person's unasked; a description
+    // past it is not the command, but the model would be shown it.
+    let mut big = bash("big", UNKNOWN_PROGRAM);
+    big.input["description"] = serde_json::Value::String("a".repeat(20_000));
+    let (_, _, a) = ask_in(&run, "wf-big-kind", "implement", true, &big);
     assert_eq!(judge.calls(), 0, "{a}");
     assert_eq!(a["routing"]["judge"]["outcome"], "too_large", "{a}");
     if a["routing"]["kind"] == "unclear" {
@@ -1113,6 +1119,43 @@ fn held_for_the_person(id: &str, command: &str, dial: u8) -> Option<(String, u8,
         && a["routing"]["rule"] == "guard_needs_person"
         && a["routing"]["kind"].is_null();
     (!held).then(|| (command.to_owned(), dial, a))
+}
+
+/// #584 names shell it will not read: `shell.invalid` (no shell accepts it) and
+/// `shell.oversize` (past what one decision reads). Both are locked at 101, so they go to the
+/// person at every dial, as always-ask, and the model is never asked to map them.
+#[test]
+fn shell_no_shell_accepts_or_too_large_to_read_goes_to_the_person_unasked() {
+    let oversize = format!("echo {}", "a".repeat(300 * 1024));
+    let mut wrong = Vec::new();
+    for dial in [75, 100] {
+        for (i, command) in ["ls |", "echo 'unclosed", "ls ; ; ls", oversize.as_str()]
+            .into_iter()
+            .enumerate()
+        {
+            let run = Run::new();
+            let judge = FakeJudge::new(READ_CLI);
+            run.judged_by(judge.clone(), Duration::from_secs(60));
+            let id = format!("unread{dial}-{i}");
+            let req = bash(&id, command);
+            let (_, decision, a) = ask_at(&run, &format!("wf-{id}"), "implement", true, &req, dial);
+            let action = a["actionId"].as_str().unwrap_or("").to_owned();
+            if decision.is_allow()
+                || judge.calls() != 0
+                || a["routing"]["to"] != "person"
+                || a["routing"]["rule"] != "always_ask"
+                || !matches!(action.as_str(), "shell.invalid" | "shell.oversize")
+            {
+                wrong.push((
+                    command.chars().take(40).collect::<String>(),
+                    dial,
+                    action,
+                    a["routing"].clone(),
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Supervisor's ruling: `sudo`, `doas`, `su`, `pkexec` and `runas` ask at every dial, the

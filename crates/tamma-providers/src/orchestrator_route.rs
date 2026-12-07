@@ -255,6 +255,11 @@ fn known_escalation(ask: &Ask<'_>) -> bool {
                 tool_set: Some(crate::tool_actions::ToolSet::Claude),
             };
             let (_, audit) = ask.policy.decide_with_audit("", "", ask.root, &call);
+            // A piece the split cut out of a call the shell accepts whole (`fi`, `;; esac`) is
+            // not shell on its own: the engine's reading of the whole call holds its commands.
+            if audit.action_id == "shell.invalid" {
+                return false;
+            }
             let parts = audit
                 .shape
                 .iter()

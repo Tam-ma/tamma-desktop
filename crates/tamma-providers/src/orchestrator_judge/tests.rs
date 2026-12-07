@@ -844,7 +844,7 @@ fn a_call_with_a_value_the_model_cannot_see_is_not_sent_to_it() {
 #[test]
 fn an_opaque_command_is_mapped_from_its_text() {
     let f = Fixture::new();
-    let req = bash("printf 'src/a.txt' | xargs cat");
+    let req = bash("printf 'src/a.txt' | xargs frobnicate");
     let audit = rules(&f.policy, f.root.path(), &req);
     assert_eq!(audit.action_id, "shell.opaque", "{audit:?}");
     let ask = Ask::from_rules(
@@ -1432,13 +1432,21 @@ fn a_known_escalating_program_anywhere_goes_to_the_person_unasked() {
         assert_eq!(routing.rule, RouteRule::AlwaysAsk, "{command}: {routing:?}");
         assert_eq!(routing.kind, Some(RouteKind::AlwaysAsk), "{command}");
     }
-    let mapped = f.map(&bash("printf 'src/a.txt' | xargs cat"), &list(&[&[READ_A]]));
+    let mapped = f.map(
+        &bash("printf 'src/a.txt' | xargs frobnicate"),
+        &list(&[&[READ_A]]),
+    );
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
     // A command the engine cannot read on its own (`unknown`, `shell.opaque` at 101) is not a
     // known escalation: the model maps it.
     for command in [
-        "printf 'src/a.txt' | xargs cat",
+        "printf 'src/a.txt' | xargs frobnicate",
         "case x in x) frobnicate src/a.txt;; esac",
+        // A piece the split cuts (`fi`, `done`) is `shell.invalid` alone (#584), never an
+        // escalation of its own.
+        "if true; then frobnicate src/a.txt; fi",
+        "for f in a; do frobnicate src/a.txt; done",
+        "while false; do frobnicate src/a.txt; done",
         "frobnicate src/a.txt | sh",
     ] {
         let req = bash(command);
@@ -1869,10 +1877,10 @@ fn a_substitution_is_bounded_only_by_a_command_that_lists_names() {
             "{command}: {mapped:?}"
         );
     }
-    // The shell grammar leaves the arithmetic a part of its own.
+    // The reader evaluates arithmetic over numbers into the word (#584): one part.
     let mapped = f.map(
         &bash("frobnicate $((1 + 2)) src/a.txt"),
-        &list(&[&[READ_A], &[READ_A]]),
+        &list(&[&[READ_A]]),
     );
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
 }
@@ -2035,8 +2043,11 @@ fn the_environment_floor_keeps_an_unclear_call_from_the_judge() {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join(".claude/projects")).unwrap();
     let transcript = home.path().join(".claude/projects/a.jsonl");
-    let req = bash(&format!("printf x | xargs cat {}", transcript.display()));
-    let plain = bash("printf x | xargs cat src/a.txt");
+    let req = bash(&format!(
+        "printf x | xargs frobnicate {}",
+        transcript.display()
+    ));
+    let plain = bash("printf x | xargs frobnicate src/a.txt");
     crate::env_access::with_transcripts_home_for_test(Some(home.path()), || {
         assert_eq!(routed_in(&f, &req, Some(f.root.path())), RouteTo::Person);
         assert_eq!(routed_in(&f, &plain, Some(f.root.path())), RouteTo::Judge);
@@ -2262,6 +2273,10 @@ fn a_command_floor_or_a_guarded_reach_behind_an_unresolved_path_goes_to_the_pers
         "mywrapper kubectl $(ls src)",
         "kubectl patch $(ls src)",
         "printf x | xargs ls /proc/1/cwd",
+        // #584 reads `xargs cat` as `cat` of paths it cannot resolve (90), so the floor's
+        // entry for those paths (101) is the rules' action, not the unread part: outside a
+        // sandbox the person answers. In a sandboxed turn it is judged (`judged.rs`).
+        "printf 'src/a.txt' | xargs cat",
     ] {
         assert_eq!(
             routed_in(&f, &bash(command), root),
@@ -2269,7 +2284,10 @@ fn a_command_floor_or_a_guarded_reach_behind_an_unresolved_path_goes_to_the_pers
             "{command}"
         );
     }
-    for command in ["printf 'src/a.txt' | xargs cat", "frobnicate $(ls src)"] {
+    for command in [
+        "printf 'src/a.txt' | xargs frobnicate",
+        "frobnicate $(ls src)",
+    ] {
         assert_eq!(
             routed_in(&f, &bash(command), root),
             RouteTo::Judge,
