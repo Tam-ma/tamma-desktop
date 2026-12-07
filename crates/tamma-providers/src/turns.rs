@@ -711,7 +711,12 @@ impl LiveTurn {
         answered_in: Option<u64>,
     ) -> ProviderEvent {
         let mut payload = audit.to_payload();
-        if let Some(delay_ms) = answered_in.filter(|_| audit.decider != DeciderKind::LlmJudged) {
+        // An answer that waited on the Orchestrator's model (an unclear ask it mapped, a soft
+        // guard it triaged) counts its delay in `routing.judge.delayMs` only: it is the model
+        // path's, not a slow automatic approval.
+        let judged = audit.decider == DeciderKind::LlmJudged
+            || audit.routing.as_ref().is_some_and(|r| r.judge.is_some());
+        if let Some(delay_ms) = answered_in.filter(|_| !judged) {
             payload["delayMs"] = json!(delay_ms);
             if delay_ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS {
                 payload["delayReason"] = json!(tamma_decide::decision::SLOW_AUTO_APPROVAL);

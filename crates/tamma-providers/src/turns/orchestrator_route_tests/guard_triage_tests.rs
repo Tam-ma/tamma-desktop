@@ -375,6 +375,12 @@ fn guidance_is_checked_whole_never_cut() {
         Some("Use git show HEAD:SPEC.md instead.".into())
     );
     let long = "a".repeat(triage::MAX_GUIDANCE_CHARS + 1);
+    // Fake credentials, built at run time so no secret scanner reads one in the source.
+    let aws = format!("use the key {}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let github = format!(
+        "export GITHUB_TOKEN={}_{}",
+        "ghp", "0123456789abcdefghijklmnopqrstuvwxyzAB"
+    );
     for bad in [
         "",
         "   ",
@@ -383,8 +389,8 @@ fn guidance_is_checked_whole_never_cut() {
         "a\ttab",
         "bell\u{7}",
         "use \u{202e}this",
-        "use the key AKIAIOSFODNN7EXAMPLE",
-        "export GITHUB_TOKEN=ghp_0123456789abcdefghijklmnopqrstuvwxyzAB",
+        aws.as_str(),
+        github.as_str(),
     ] {
         assert_eq!(triage::checked_guidance(bad), None, "{bad:?}");
     }
@@ -403,12 +409,12 @@ fn only_scope_guards_are_soft() {
         R::GitOutsideRun,
         R::ShellOutsideCheckout,
         R::NonPosixShell,
-        R::ToolInputUnseen,
         R::ReadOnlyStep,
     ] {
         assert!(soft.is_soft_scope_guard(), "{soft:?}");
     }
     for hard in [
+        R::ToolInputUnseen,
         R::AccessFloor,
         R::SpendOverLimit,
         R::ExtraPermissions,
@@ -600,4 +606,37 @@ fn the_new_answers_refuse() {
             .message()
             .contains(PS_GUIDANCE)
     );
+}
+
+/// A triage that waits on the model counts its delay on `routing.judge` only: never a top-level
+/// `delayMs` or a slow automatic approval.
+#[test]
+fn a_triaged_refusal_counts_its_delay_on_the_judge_only() {
+    let run = Run::new();
+    let (judge, release) = FakeJudge::held(DENY);
+    run.judged_by(judge.clone(), Duration::from_secs(5));
+    // The model answers 250 ms after it is asked: past the automatic budget.
+    let asked = judge.clone();
+    let releaser = std::thread::spawn(move || {
+        while asked.calls() == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        let _ = release.send(());
+    });
+    let req = bash("slow-triage", OTHER_COMMIT);
+    let (turn, decision, a) = ask_in(&run, "wf-slow-triage", "implement", true, &req);
+    releaser.join().unwrap();
+    assert!(!carded(&turn, "slow-triage"), "{a}");
+    assert!(!decision.is_allow());
+    assert_eq!(a["routing"]["answer"], "guard_triaged", "{a}");
+    assert!(
+        a["routing"]["judge"]["delayMs"]
+            .as_u64()
+            .is_some_and(|ms| ms >= 200),
+        "{a}"
+    );
+    assert_eq!(a.get("delayMs"), None, "{a}");
+    assert_eq!(a.get("delayReason"), None, "{a}");
+    assert_eq!(judge.calls(), 1);
 }

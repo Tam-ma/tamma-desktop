@@ -24,7 +24,7 @@ Code: `crates/tamma-providers/src/orchestrator_route.rs` (`route`), called from
 | 3a | `host_process_list` | above the dial with the guard `exceeds_dial`, and every part above the dial is `ps` reading outside the run (`fs.read.outside`, 90), with no extra grant or changed check | the Orchestrator refuses it by rule, with no model call; never the person |
 | 4 | `above_dial` | any other ask above the dial | the person |
 | 5 | `read_only_step` | at or below the dial, the guard is `out_of_scope` only because the step is read-only (`ReadPolicy::read_only_step_answer`) | the Orchestrator |
-| 5a | `guard_triage` | at or below the dial, the guard is `out_of_scope` and only a soft scope guard holds the call (`ReadPolicy::soft_scope_guard`): a path or folder outside the checkout, no checkout, git reaching past the run, an ambiguous backslash path, a non-POSIX shell, a tool that hides its input, or a read-only step's guard rule 5 could not answer | the Orchestrator's model refuses it with guidance, or passes it to the person (`guard_needs_person`); it is never offered an allow |
+| 5a | `guard_triage` | at or below the dial, the guard is `out_of_scope` and only a soft scope guard holds the call (`ReadPolicy::soft_scope_guard`): a path or folder outside the checkout, no checkout, git reaching past the run, an ambiguous backslash path, a non-POSIX shell, or a read-only step's guard rule 5 could not answer | the Orchestrator's model refuses it with guidance, or passes it to the person (`guard_needs_person`); it is never offered an allow |
 | 6 | `guard_needs_person` | any other guard at or below the dial (a changed project check, a policy that names the person, extra grants, a protected dependency, the access floor, the spend limit): policy and hard guards | the person |
 
 Rule 3a is the supervisor's ruling on host-wide `ps`: it stays at `fs.read.outside` (90), but it
@@ -40,8 +40,8 @@ above the dial (`ps aux && cat /etc/hosts`: `above_dial`).
 Rule 5a is the owner's rule that agents ask the Orchestrator, and only the Orchestrator decides a
 person is needed (supervisor's ruling on Addition 1). The guard partition is
 `AskReason::is_soft_scope_guard`, an exhaustive match: `outside_checkout`, `no_checkout`,
-`git_outside_run`, `shell_outside_checkout`, `non_posix_shell`, `tool_input_unseen` and
-`read_only_step` are soft; `access_floor`, `spend_over_limit`, `extra_permissions`,
+`git_outside_run`, `shell_outside_checkout`, `non_posix_shell` and `read_only_step` are soft;
+`tool_input_unseen` (a tool that hides its input forces a person), `access_floor`, `spend_over_limit`, `extra_permissions`,
 `check_changed`, `protected_dependency`, `dial`, `always_asks`, `write_then_read`,
 `unknown_tool` and `action_missing` are not. The engine names a scope guard before a forced
 person, so a soft guard is triaged only when nothing else holds the call too: no extra grant, no
@@ -60,7 +60,8 @@ characters, nothing redaction would change. It goes to the agent only; the audit
 engine's words. Anything else (escalate, another decision such as an injected `allow`, an extra
 field, a guidance that fails the check, no judge, a timeout, a failed turn, a busy judge, an
 input too large or withheld) goes to the person as `guard_needs_person`, with `routing.judge`
-saying how the triage went. The worst a misled model can do is refuse a call the person might
+saying how the triage went. Its delay is the model path's: it is in `routing.judge.delayMs`
+only, never a top-level `delayMs` or `slow_auto_approval`. The worst a misled model can do is refuse a call the person might
 have allowed.
 
 Rule 0 is the agent's own question (tabby 104). It is level 101 so that no dial answers it for

@@ -3,8 +3,8 @@
 //!
 //! The owner's rule: agents ask the Orchestrator, and only the Orchestrator decides a person
 //! is needed. A soft scope guard (a folder outside the checkout, a revision the run does not
-//! own, no checkout, a shell Tamma cannot split, a tool that hides its path, a read-only step's
-//! guard the rules could not answer) is put to the Orchestrator's model on the same channel as
+//! own, no checkout, a shell Tamma cannot split, a read-only step's guard the rules could not
+//! answer) is put to the Orchestrator's model on the same channel as
 //! an unclear ask ([`super::model_turn`]: its own `orc-judge-<uuid>` key, the deadline, the cap
 //! on running judges, the call fenced as untrusted data, a secret or hidden characters
 //! withheld).
@@ -37,12 +37,12 @@ fn guard_words(reason: AskReason) -> &'static str {
             "a backslash in it names a path the shell and Windows read differently"
         }
         AskReason::NonPosixShell => "it runs in a shell other than a POSIX one",
-        AskReason::ToolInputUnseen => "the tool does not show the path or command it acts on",
         AskReason::ReadOnlyStep => {
             "this step is read-only: it may not change project files, only the run's temporary \
              folder"
         }
-        AskReason::AboveDial
+        AskReason::ToolInputUnseen
+        | AskReason::AboveDial
         | AskReason::WriteThenRead
         | AskReason::UnknownTool
         | AskReason::AlwaysAsks

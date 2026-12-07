@@ -46,7 +46,7 @@
 //! - **Above the dial**, the person answers ([`RouteRule::AboveDial`]).
 //! - **A soft scope guard below the dial**, and nothing else holding the call (a folder outside
 //!   the checkout, a revision the run does not own, no checkout, a shell Tamma cannot split, a
-//!   tool that hides its path, a read-only step's guard the rules could not answer:
+//!   read-only step's guard the rules could not answer:
 //!   [`ReadPolicy::soft_scope_guard`]): the Orchestrator's model triages it
 //!   ([`RouteRule::GuardTriage`], [`RouteTo::Judge`]; owner's rule: agents ask the
 //!   Orchestrator, and only the Orchestrator decides a person is needed). It may refuse it with

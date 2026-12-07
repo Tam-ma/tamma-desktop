@@ -75,7 +75,8 @@ impl AskReason {
     /// Whether this guard is a soft scope guard: one the Orchestrator's model may triage below
     /// the dial, refusing with guidance or passing it to the person, never allowing
     /// ([`ReadPolicy::soft_scope_guard`]). Every other guard is policy, a hard floor, the dial,
-    /// or the rules not reading the call, which the model never triages.
+    /// the rules not reading the call, or a tool that hides its input, which the model never
+    /// triages.
     pub const fn is_soft_scope_guard(self) -> bool {
         match self {
             Self::OutsideCheckout
@@ -83,9 +84,11 @@ impl AskReason {
             | Self::GitOutsideRun
             | Self::ShellOutsideCheckout
             | Self::NonPosixShell
-            | Self::ToolInputUnseen
             | Self::ReadOnlyStep => true,
-            Self::AboveDial
+            // A tool that does not show what it acts on forces a person: the model could not
+            // see it either.
+            Self::ToolInputUnseen
+            | Self::AboveDial
             | Self::WriteThenRead
             | Self::UnknownTool
             | Self::AlwaysAsks

@@ -1403,7 +1403,7 @@ pub enum RouteRule {
     HostProcessList,
     /// At or below the dial, only a soft scope guard held the call (a folder outside the
     /// checkout, a revision the run does not own, no checkout, a shell Tamma cannot split, a
-    /// tool that hides its path, a read-only step's guard the rules could not answer). The
+    /// read-only step's guard the rules could not answer). The
     /// Orchestrator's model either refuses it with guidance for the agent or passes it to the
     /// person ([`RouteRule::GuardNeedsPerson`]); it can never allow it. Policy and hard guards
     /// (a managed rule, the access floor, the spend limit, extra grants, a changed check, a
