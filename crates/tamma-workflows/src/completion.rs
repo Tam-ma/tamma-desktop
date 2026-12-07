@@ -366,6 +366,20 @@ struct BaseEvidence {
     tests_counted: Option<u32>,
 }
 
+/// What one run of the verification commands checks: the run, its checkout of `revision`
+/// (named `base_label` in messages), the checks pinned at the base commit, the gates' context
+/// and plan.
+#[derive(Clone, Copy)]
+struct Verify<'a> {
+    wf: &'a WorkflowRow,
+    dir: &'a Path,
+    revision: &'a str,
+    base_label: &'a str,
+    pin: Option<&'a tamma_providers::project_checks::ProjectChecks>,
+    ctx: &'a GateContext,
+    plan: &'a GatePlan,
+}
+
 /// What the done gates bring to the landed checkout: the texts that name run commands, and
 /// the commands a person confirmed (by landed commit).
 #[derive(Default)]
@@ -1417,13 +1431,15 @@ impl Workflows {
                 }
             };
             self.run_verified_commands(
-                wf,
-                &tmp.path,
-                head,
-                "the change before merge",
-                pin.as_ref(),
-                &ctx,
-                &plan,
+                &Verify {
+                    wf,
+                    dir: &tmp.path,
+                    revision: head,
+                    base_label: "the change before merge",
+                    pin: pin.as_ref(),
+                    ctx: &ctx,
+                    plan: &plan,
+                },
                 &mut evidence,
                 clean,
             )
@@ -1728,33 +1744,22 @@ impl Workflows {
         })
     }
 
-    /// Re-runs confirmed test & lint commands in `dir`, checking cleanliness before and after
-    /// each command via `clean`. Reuses a cached passing result only when the revision,
-    /// commands, and environment fingerprint (lockfiles, toolchain env, binary metadata) all
-    /// match and the cache entry is within [`TEST_CACHE_TTL_SECS`].
-    ///
-    /// A declared project check whose script the change edited (compared with the checks
-    /// pinned at the base commit, `pin`) does not run until a person confirms it for this
-    /// commit. Each command's exit code, counts and a redacted excerpt are kept in `evidence`.
-    /// Once the checks pass, the run or deploy commands the requirements name (`runs`) run too.
-    #[allow(clippy::too_many_arguments)]
     /// The runtime evidence for each asked exact string of `ctx` on the checkout `dir`
     /// ([`crate::exact_proof::prove`]): the confirmed test command runs once per changed point
     /// of each literal the change added. Each run is recorded as a
     /// `WORKFLOW.EXACT_STRING.MUTATED` event, with the failing tests' names (bounded) and how
     /// long it took; a verdict reused from an earlier check makes no run. `None` without a
     /// readable diff.
-    #[allow(clippy::too_many_arguments)]
     fn prove_exact(
         &self,
-        wf: &WorkflowRow,
-        dir: &Path,
+        v: &Verify<'_>,
         cmds: &[Vec<String>],
-        ctx: &GateContext,
-        plan: &GatePlan,
         baseline_passed: bool,
         clean: &dyn Fn() -> std::result::Result<(), String>,
     ) -> std::result::Result<Option<Vec<crate::exact_proof::Proof>>, String> {
+        let Verify {
+            wf, dir, ctx, plan, ..
+        } = *v;
         let (Some(diff), Some(test)) = (plan.diff.as_deref(), cmds.first()) else {
             return Ok(None);
         };
@@ -1815,18 +1820,30 @@ impl Workflows {
         Ok(Some(proofs))
     }
 
+    /// Re-runs confirmed test & lint commands in `dir`, checking cleanliness before and after
+    /// each command via `clean`. Reuses a cached passing result only when the revision,
+    /// commands, and environment fingerprint (lockfiles, toolchain env, binary metadata) all
+    /// match and the cache entry is within [`TEST_CACHE_TTL_SECS`].
+    ///
+    /// A declared project check whose script the change edited (compared with the checks
+    /// pinned at the base commit, `pin`) does not run until a person confirms it for this
+    /// commit. Each command's exit code, counts and a redacted excerpt are kept in `evidence`.
+    /// Once the checks pass, the run or deploy commands the requirements name (`runs`) run too.
     fn run_verified_commands(
         &self,
-        wf: &WorkflowRow,
-        dir: &Path,
-        revision: &str,
-        base_label: &str,
-        pin: Option<&tamma_providers::project_checks::ProjectChecks>,
-        ctx: &GateContext,
-        plan: &GatePlan,
+        v: &Verify<'_>,
         evidence: &mut BaseEvidence,
         clean: impl Fn() -> std::result::Result<(), String>,
     ) -> std::result::Result<(), String> {
+        let Verify {
+            wf,
+            dir,
+            revision,
+            base_label,
+            pin,
+            ctx,
+            plan,
+        } = *v;
         let cmds = planned_verification_commands(wf)?;
         let runs = &plan.runs;
         // A check counts only when what it runs is as it was at the base commit (by the pinned
@@ -1899,7 +1916,7 @@ impl Workflows {
                         .flatten();
                     evidence.exact_proofs = match proofs {
                         Some(proofs) => Some(proofs),
-                        None => self.prove_exact(wf, dir, &cmds, ctx, plan, true, &clean)?,
+                        None => self.prove_exact(v, &cmds, true, &clean)?,
                     };
                     if let Some(cache) = evidence.test_cache.as_mut() {
                         cache["exact"] = json!(ctx.exact);
@@ -1974,8 +1991,7 @@ impl Workflows {
         // The asked exact strings: runtime evidence on this commit, from the test command's
         // runs with each literal changed. The unchanged commit's own run is the baseline.
         let baseline_passed = evidence.tests.first().is_some_and(|r| r["passed"] == true);
-        evidence.exact_proofs =
-            self.prove_exact(wf, dir, &cmds, ctx, plan, baseline_passed, &clean)?;
+        evidence.exact_proofs = self.prove_exact(v, &cmds, baseline_passed, &clean)?;
         let runs_passed = evidence
             .run_commands
             .iter()
@@ -2331,13 +2347,15 @@ impl Workflows {
                     }
                 };
                 return self.run_verified_commands(
-                    wf,
-                    &tmp.path,
-                    &landed_oid,
-                    base_label,
-                    pin.as_ref(),
-                    ctx,
-                    &plan,
+                    &Verify {
+                        wf,
+                        dir: &tmp.path,
+                        revision: &landed_oid,
+                        base_label: base_label,
+                        pin: pin.as_ref(),
+                        ctx: ctx,
+                        plan: &plan,
+                    },
                     &mut evidence,
                     clean,
                 );
@@ -2426,13 +2444,15 @@ impl Workflows {
                 }
             };
             self.run_verified_commands(
-                wf,
-                &tmp.path,
-                &revision,
-                base,
-                pin.as_ref(),
-                ctx,
-                &plan,
+                &Verify {
+                    wf,
+                    dir: &tmp.path,
+                    revision: &revision,
+                    base_label: base,
+                    pin: pin.as_ref(),
+                    ctx: ctx,
+                    plan: &plan,
+                },
                 &mut evidence,
                 clean,
             )
