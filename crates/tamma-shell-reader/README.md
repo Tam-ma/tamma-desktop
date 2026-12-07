@@ -26,7 +26,9 @@ reader takes the classifier offline (`tamma_decide::matrix::host_disk::go_offlin
 Paths resolve as written against the request's `context`. A rule that needs a fact only the
 runner's disk could give takes its fail-closed branch. This is the matrix's `when_unknown`: an
 unknown remote or repository, a possibly-present hook or a staged secret all read as the
-strictest case. The reader also reads every call as a step that may edit, and with no `run_root`
+strictest case. The same goes for a curl or wget config file or a `.netrc` in the runner's home
+(credentials that cannot be ruled out), and for a `.git` that may already exist before
+`git init`. The reader also reads every call as a step that may edit, and with no `run_root`
 every call is out of scope and goes to the person.
 
 ## Protocol

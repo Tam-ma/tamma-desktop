@@ -215,20 +215,20 @@ pub fn strings(value: &Value) -> Vec<String> {
 }
 
 /// Asserts no string in `answer` (its echoed `id` aside) holds a path, URL or host shape, or
-/// any of `secrets`.
-pub fn assert_names_only(answer: &Value, secrets: &[&str]) {
+/// any of the `withheld` words from the request. A failure names the word by its position in
+/// `withheld` only, never by its text.
+pub fn assert_names_only(answer: &Value, withheld: &[&str]) {
     let mut answer = answer.clone();
     if let Some(map) = answer.as_object_mut() {
         map.remove("id");
     }
-    let answer = &answer;
-    for s in strings(answer) {
+    for s in strings(&answer) {
         assert!(
             !s.contains('/') && !s.contains("://") && !s.contains('@'),
-            "{s:?} in {answer} looks like a path or host"
+            "an answer string looks like a path or host"
         );
-        for secret in secrets {
-            assert!(!s.contains(secret), "{secret:?} leaked in {answer}");
+        if let Some(n) = withheld.iter().position(|w| s.contains(w)) {
+            panic!("withheld word #{n} is repeated in the answer");
         }
     }
 }

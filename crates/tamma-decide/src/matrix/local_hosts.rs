@@ -1056,6 +1056,11 @@ pub(crate) fn rc_paths_have_dangerous_directives(
     paths: &[PathBuf],
     is_dangerous: fn(&str) -> bool,
 ) -> bool {
+    // Offline (the SaaS's reader), the config files are on a computer the reader never sees:
+    // they may hold anything.
+    if super::host_disk::offline() {
+        return true;
+    }
     for path in paths {
         match super::host_disk::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,

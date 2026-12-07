@@ -330,12 +330,13 @@ impl Reading {
     }
 
     /// Why the model is not shown an unclear ask, as the desktop's judge checks before its
-    /// turn: too large, withheld, or a value nobody can see.
+    /// turn: too large (the input, or the prompt over [`MAX_PROMPT_BYTES`]), withheld, or a
+    /// value nobody can see. `read`, `judge_prompt` and `judge_reply` all ask this one question.
     fn kept_from_model(&self) -> Result<String, &'static str> {
         let ask = self.ask();
         let prompt = match judge::prompt(&ask) {
-            Ok(prompt) => prompt,
-            Err(JudgeOutcome::TooLarge) => return Err("too_large"),
+            Ok(prompt) if prompt.len() <= MAX_PROMPT_BYTES => prompt,
+            Ok(_) | Err(JudgeOutcome::TooLarge) => return Err("too_large"),
             Err(_) => return Err("withheld"),
         };
         if judge::cannot_place(&ask) {
@@ -407,6 +408,7 @@ fn name(word: &str) -> String {
 fn code(text: &str) -> Option<String> {
     let plain = !text.is_empty()
         && text.len() <= MAX_NAME_CHARS
+        && text.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c));
@@ -496,11 +498,7 @@ fn judge_prompt(id: &str, request: JudgePromptRequest) -> String {
         });
     }
     match reading.kept_from_model() {
-        Ok(prompt) if prompt.len() <= MAX_PROMPT_BYTES => to_line(&PromptAnswer { id, prompt }),
-        Ok(_) => to_line(&ToPerson {
-            id,
-            to_person: "too_large",
-        }),
+        Ok(prompt) => to_line(&PromptAnswer { id, prompt }),
         Err(why) => to_line(&ToPerson { id, to_person: why }),
     }
 }
@@ -541,21 +539,26 @@ fn judge_reply(id: &str, request: JudgeReplyRequest) -> String {
     }
     let mapped = judge::map_reply(&reading.ask(), &request.reply);
     let matrix = shipped_matrix();
-    // Only ids the action map has: a name the model made up is never repeated.
+    // Only ids the action map has: a name the model made up is never repeated, and stands as
+    // `unknown`, always-ask.
+    let known = |action: &str, level: u8| match matrix.action_by_id(action) {
+        Some(_) => (action.to_owned(), level.min(ALWAYS_HUMAN)),
+        None => ("unknown".to_owned(), ALWAYS_HUMAN),
+    };
+    // A part the model numbered 0 is not a part of the call: it is never repeated, and an
+    // allow that names one goes to the person.
+    let unnumbered = mapped.actions.iter().any(|a| a.part == 0);
     let actions = mapped
         .actions
         .iter()
-        .map(|a| match matrix.action_by_id(&a.action) {
-            Some(_) => NamedAction {
+        .filter(|a| a.part >= 1)
+        .map(|a| {
+            let (action_id, level) = known(&a.action, a.level);
+            NamedAction {
                 part: a.part,
-                action_id: a.action.clone(),
-                level: a.level.min(ALWAYS_HUMAN),
-            },
-            None => NamedAction {
-                part: a.part,
-                action_id: "unknown".to_owned(),
-                level: ALWAYS_HUMAN,
-            },
+                action_id,
+                level,
+            }
         })
         .collect::<Vec<_>>();
     // The highest level the list reaches, over its actions and the engine's classing of their
@@ -564,10 +567,9 @@ fn judge_reply(id: &str, request: JudgeReplyRequest) -> String {
         .actions
         .iter()
         .flat_map(|a| {
-            std::iter::once((a.action.as_str(), a.level))
-                .chain(a.targets.iter().map(|t| (t.action.as_str(), t.level)))
+            std::iter::once(known(&a.action, a.level))
+                .chain(a.targets.iter().map(|t| known(&t.action, t.level)))
         })
-        .filter(|(action, _)| matrix.action_by_id(action).is_some())
         .max_by_key(|(_, level)| *level);
     let outcome = match mapped.outcome {
         JudgeOutcome::Allowed => "allowed",
@@ -582,16 +584,17 @@ fn judge_reply(id: &str, request: JudgeReplyRequest) -> String {
             let answer = ReplyAnswer {
                 id,
                 outcome,
-                action_id: action.to_owned(),
+                action_id: action,
                 level: level.min(ALWAYS_HUMAN),
                 actions,
             };
             // An allow names at least one action, each in a numbered part and within the
             // answer's level, which is within the dial. Anything else goes to the person.
-            let holds = answer
-                .actions
-                .iter()
-                .all(|a| a.part >= 1 && a.level <= answer.level)
+            let holds = !unnumbered
+                && answer
+                    .actions
+                    .iter()
+                    .all(|a| a.part >= 1 && a.level <= answer.level)
                 && answer.level <= request.dial;
             if outcome == "allowed" && (answer.actions.is_empty() || !holds) {
                 return to_line(&ReplyAnswer {
@@ -641,5 +644,8 @@ mod tests {
             Some("map.unlisted_option")
         );
         assert_eq!(code("/etc/passwd"), None);
+        assert_eq!(code(".hidden"), None);
+        assert_eq!(code(":x"), None);
+        assert_eq!(code("-x"), None);
     }
 }

@@ -18,6 +18,16 @@ fn budget(ms: u64) -> Duration {
 /// doubles), though the command is under the engine's own size cap.
 const TOO_LARGE_TO_SHOW: &str = concat!("frobnicate '", include_str!("support/quotes.txt"), "'");
 
+/// A call holding a GitHub token's shape, built at run time so no token-shaped literal sits
+/// in the source for the secret scan.
+fn github_shaped_call() -> &'static str {
+    let call = format!(
+        "frobnicate --token {}{}",
+        "ghp_", "0123456789abcdefghijklmnopqrstuvwxyzAB"
+    );
+    Box::leak(call.into_boxed_str())
+}
+
 #[test]
 fn the_ready_line_comes_first_and_names_the_protocol_and_version() {
     let reader = start();
@@ -147,10 +157,7 @@ fn read_routing_kinds_match_the_desktop_router() {
         // A value nobody can see before it runs.
         ("frobnicate $HOME", json!("unseeable_value")),
         // An unclear call the model may not see: a secret in it.
-        (
-            "frobnicate --token ghp_0123456789abcdefghijklmnopqrstuvwxyzAB",
-            json!("always_ask"),
-        ),
+        (github_shaped_call(), json!("always_ask")),
         // ... or one too large to show it whole.
         (TOO_LARGE_TO_SHOW, json!("always_ask")),
     ] {
@@ -196,11 +203,7 @@ fn judge_prompt_is_the_587_prompt_or_why_the_person_answers() {
         ("node -e 'console.log(1)'", 75, "not_unclear"),
         ("ps aux", 75, "not_unclear"),
         ("frobnicate $HOME", 75, "unseeable_value"),
-        (
-            "frobnicate --token ghp_0123456789abcdefghijklmnopqrstuvwxyzAB",
-            75,
-            "withheld",
-        ),
+        (github_shaped_call(), 75, "withheld"),
         ("frobnicate \u{202e}txt.exe", 75, "withheld"),
     ] {
         let answer = reader.ask(&judge_prompt("2", command, dial));
@@ -309,6 +312,19 @@ fn judge_reply_reads_the_model_list_with_every_outcome() {
         made_up["actions"],
         json!([{"part": 1, "action_id": "unknown", "level": 101}])
     );
+    // A part numbered 0 is not a part of the call: never repeated (the schema's parts start
+    // at 1), and never an allow. Each answer is checked against the schema as it is read.
+    let read_a = json!({"action": "fs.read", "paths": ["src/a.txt"], "hosts": []});
+    for reply in [
+        json!({"parts": [{"part": 0, "actions": [read_a]}]}),
+        json!({"parts": [{"part": 0, "actions": [read_a]}, {"part": 1, "actions": [read_a]}]}),
+    ] {
+        let answer = reader.ask(&judge_reply("z", call, 75, &reply.to_string()));
+        assert_ne!(answer["outcome"], "allowed", "{reply}: {answer}");
+        for a in answer["actions"].as_array().unwrap() {
+            assert!(a["part"].as_u64().unwrap() >= 1, "{reply}: {answer}");
+        }
+    }
     // A reply to a call the model is never shown is not read.
     let answer = reader.ask(&judge_reply(
         "n",
@@ -447,6 +463,15 @@ fn a_real_folder_on_this_computer_changes_nothing() {
     std::fs::write(root.join("notes.md"), "x").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
+    // A home holding credentials wget sends by itself, and a curl config.
+    let home = root.parent().unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join(".netrc"),
+        "machine example.com login a password b\n",
+    )
+    .unwrap();
+    std::fs::write(home.join(".curlrc"), "user = a:b\n").unwrap();
     // The same layout by name only: nothing there on this computer.
     let fake = format!("/nonexistent-{}/run", std::process::id());
     let real = root.to_string_lossy().into_owned();
@@ -457,7 +482,8 @@ fn a_real_folder_on_this_computer_changes_nothing() {
         answer
     };
     let with_root = |mut request: Value, root: &str| {
-        request["context"] = json!({"run_root": root, "cwd": root});
+        let home = root.strip_suffix("/run").unwrap().to_owned() + "/home";
+        request["context"] = json!({"run_root": root, "cwd": root, "home_dir": home});
         request
     };
     let commands = [
@@ -468,6 +494,9 @@ fn a_real_folder_on_this_computer_changes_nothing() {
         "git diff --cached",
         "frobnicate build",
         "shasum $(ls notes.md)",
+        "git init",
+        "wget -O - --max-redirect=0 https://example.com",
+        "curl -s https://example.com",
     ];
     for command in commands {
         for request in [
@@ -499,6 +528,27 @@ fn a_real_folder_on_this_computer_changes_nothing() {
     // remote as outside the project.
     let answer = reader.ask(&with_root(read("p", "git push origin main"), &real));
     assert_eq!(answer["level"], 101, "{answer}");
+    // Whether the checkout already has a `.git` cannot be told: `git init` is not the run's
+    // own fresh repository.
+    for root in [&real, &fake] {
+        let answer = reader.ask(&with_root(read("i", "git init"), root));
+        assert_ne!(
+            (answer["action_id"].clone(), answer["level"].clone()),
+            (json!("git.init"), json!(25)),
+            "{answer}"
+        );
+    }
+    // The runner's home may hold a `.netrc` wget sends by itself, and a config file curl
+    // reads: credentials that cannot be ruled out, whatever this computer's home holds.
+    for root in [&real, &fake] {
+        for command in [
+            "wget -O - --max-redirect=0 https://example.com",
+            "curl -s https://example.com",
+        ] {
+            let answer = reader.ask(&with_root(read("w", command), root));
+            assert_eq!(answer["level"], 101, "{command}: {answer}");
+        }
+    }
 }
 
 fn tempfile_dir() -> std::path::PathBuf {

@@ -13739,7 +13739,9 @@ fn classify_bash_segment_inner(
             .or(eff_ctx.run_root.as_deref())
             .map(normalize_path);
         let root = eff_ctx.run_root.as_deref().map(normalize_path);
+        // Offline, the reader cannot tell whether the checkout already has a `.git`: fail closed.
         let exact = plain
+            && !super::host_disk::offline()
             && here.is_some()
             && here == root
             && root
