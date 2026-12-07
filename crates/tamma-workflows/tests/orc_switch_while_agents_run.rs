@@ -81,9 +81,11 @@ impl Rig {
         .unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let store = events.clone();
-        let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e: ProviderEvent| {
-            store.lock().unwrap().push(e);
-        })));
+        let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(
+            move |e: ProviderEvent| {
+                store.lock().unwrap().push(e);
+            },
+        )));
         Rig {
             _dir: dir,
             factory,
@@ -195,7 +197,10 @@ fn a_model_then_provider_switch_on_the_orchestrator_does_not_wait_for_a_running_
     // The Orchestrator answered once on its default, so its route exists.
     let first = chat.reply(&chat_request("hello", None)).unwrap();
     assert_eq!(
-        (first.provider_instance_id.as_deref(), first.models.resolved.as_deref()),
+        (
+            first.provider_instance_id.as_deref(),
+            first.models.resolved.as_deref()
+        ),
         (Some("first"), Some("m"))
     );
 
@@ -213,7 +218,10 @@ fn a_model_then_provider_switch_on_the_orchestrator_does_not_wait_for_a_running_
         let provider_switch = chat
             .reply(&chat_request("use second", Some(("second", "m"))))
             .unwrap();
-        assert_eq!(provider_switch.provider_instance_id.as_deref(), Some("second"));
+        assert_eq!(
+            provider_switch.provider_instance_id.as_deref(),
+            Some("second")
+        );
         assert!(at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
         // A route switch takes effect for the next Orchestrator turn: nothing is in flight on
         // the Orchestrator's route, though the step still is on its own.
@@ -390,7 +398,13 @@ impl ChatModel for HeldChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let release = self.release.lock().unwrap().take();
         if let Some(release) = release {
-            self.started.lock().unwrap().take().unwrap().send(()).unwrap();
+            self.started
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
             let _ = release.recv();
         }
         self.inner.reply(req)
@@ -431,9 +445,16 @@ fn a_message_with_a_new_model_runs_at_once_while_an_earlier_orchestrator_turn_ru
                 root.clone(),
             )
             .expect("answered while the earlier turn runs");
-        assert_eq!(switched["reply"], "Acknowledged: Answer on second", "{switched}");
+        assert_eq!(
+            switched["reply"], "Acknowledged: Answer on second",
+            "{switched}"
+        );
         let calls = h.chat.calls();
-        assert_eq!(calls.len(), 1, "only the switch has reached the model so far");
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the switch has reached the model so far"
+        );
         assert_eq!(calls[0].model.as_ref().unwrap().instance_id, "second");
         release.send(()).unwrap();
         earlier.join().unwrap().unwrap();
@@ -600,7 +621,10 @@ fn after_a_switch_the_orchestrator_reads_history_events_sub_agents_and_their_tas
     for (payload, tags) in &reads {
         assert!(has_tag(tags, "workflowId", &id), "{tags:?}");
         assert_eq!(payload["from"]["instance_id"], "scripted", "{payload}");
-        assert_eq!(payload["to"], json!({"instance_id": "second", "model": "m"}));
+        assert_eq!(
+            payload["to"],
+            json!({"instance_id": "second", "model": "m"})
+        );
         // `m` is a model the price table does not know: it reads as much as the median
         // window holds.
         assert_eq!(payload["contextTokens"], typical);
@@ -654,7 +678,8 @@ fn a_side_quest_runs_on_a_background_thread_and_the_orchestrator_answers_at_once
         "Let me check.",
         &[("workflow.list", json!({})), ("chat.history", json!({}))],
     ));
-    h.chat.push(reply("I am looking it up and will tell you.", &[]));
+    h.chat
+        .push(reply("I am looking it up and will tell you.", &[]));
     let out = wf
         .orc_project_chat(
             json!({"project_id": "proj", "text": "Is anything running?"}),
@@ -662,7 +687,10 @@ fn a_side_quest_runs_on_a_background_thread_and_the_orchestrator_answers_at_once
             root.clone(),
         )
         .unwrap();
-    assert_eq!(out["reply"], "I am looking it up and will tell you.", "{out}");
+    assert_eq!(
+        out["reply"], "I am looking it up and will tell you.",
+        "{out}"
+    );
     // A read of Tamma's own state stays in the turn; the side task started and answered at once.
     let results = out["tool_results"].as_array().unwrap();
     assert_eq!(results[0]["tool"], "workflow.list");
@@ -708,7 +736,10 @@ fn a_side_quest_runs_on_a_background_thread_and_the_orchestrator_answers_at_once
         "already_finished"
     );
     let trigger = done["message_id"].as_str().unwrap().to_owned();
-    assert_eq!(*wakes.lock().unwrap(), [("proj".to_owned(), trigger.clone())]);
+    assert_eq!(
+        *wakes.lock().unwrap(),
+        [("proj".to_owned(), trigger.clone())]
+    );
     wf.orc_wake("proj", &trigger).unwrap();
     let wake = h.chat.calls().last().cloned().unwrap();
     assert_eq!(
@@ -735,7 +766,10 @@ fn without_a_background_runner_a_side_task_runs_in_the_turn() {
         "Checking.",
         &[
             ("chat.history", json!({})),
-            ("background_agent", json!({"title": "Look", "task": "Read the README."})),
+            (
+                "background_agent",
+                json!({"title": "Look", "task": "Read the README."}),
+            ),
             ("background_agent", json!({"title": "Empty"})),
         ],
     ));
@@ -795,13 +829,20 @@ fn a_switch_while_two_background_threads_run_hands_both_to_the_new_orchestrator(
         if let Some((instance_id, model)) = model {
             args["model"] = json!({"instance_id": instance_id, "model": model});
         }
-        wf.orc_project_chat(args, "local:test", root.clone()).unwrap()
+        wf.orc_project_chat(args, "local:test", root.clone())
+            .unwrap()
     };
     h.chat.push(reply(
         "Starting two agents.",
         &[
-            ("background_agent", json!({"title": "Docs", "task": "Summarise the docs folder."})),
-            ("background_agent", json!({"title": "Deps", "task": "List outdated dependencies; ask which to bump."})),
+            (
+                "background_agent",
+                json!({"title": "Docs", "task": "Summarise the docs folder."}),
+            ),
+            (
+                "background_agent",
+                json!({"title": "Deps", "task": "List outdated dependencies; ask which to bump."}),
+            ),
         ],
     ));
     h.chat.push(reply("Two agents are working.", &[]));
@@ -820,7 +861,10 @@ fn a_switch_while_two_background_threads_run_hands_both_to_the_new_orchestrator(
         assert!(ids.iter().any(|id| has_tag(&tags, "sideQuestId", id)));
         assert_eq!(payload["parentThreadId"], "orc-proj");
         assert_eq!(payload["reason"], "background_agent");
-        assert_eq!(payload["model"], json!({"instance_id": "first", "model": "m"}));
+        assert_eq!(
+            payload["model"],
+            json!({"instance_id": "first", "model": "m"})
+        );
     }
 
     std::thread::scope(|s| {
@@ -836,13 +880,20 @@ fn a_switch_while_two_background_threads_run_hands_both_to_the_new_orchestrator(
         let prompt = h.chat.calls().last().unwrap().prompt.clone();
         for (id, title, task) in [
             (&ids[0], "Docs", "Summarise the docs folder."),
-            (&ids[1], "Deps", "List outdated dependencies; ask which to bump."),
+            (
+                &ids[1],
+                "Deps",
+                "List outdated dependencies; ask which to bump.",
+            ),
         ] {
             assert!(
                 prompt.contains(&format!("- background thread {id} (background_agent, \"{title}\"): running; started by orc-proj")),
                 "{prompt}"
             );
-            assert!(prompt.contains(&format!("- background thread {id}: {task}")), "{prompt}");
+            assert!(
+                prompt.contains(&format!("- background thread {id}: {task}")),
+                "{prompt}"
+            );
         }
         release.send(()).unwrap();
         let done = docs.join().unwrap().unwrap();
@@ -891,7 +942,8 @@ fn a_switch_while_two_background_threads_run_hands_both_to_the_new_orchestrator(
         wake.prompt
     );
     assert!(
-        wake.prompt.contains(&format!("({}) finished: completed", ids[1]))
+        wake.prompt
+            .contains(&format!("({}) finished: completed", ids[1]))
             && wake.prompt.contains("ask which to bump"),
         "{}",
         wake.prompt
@@ -989,7 +1041,12 @@ fn a_background_agents_turn_has_its_own_thread_and_never_defers_a_switch() {
         assert_eq!(route["scheduled_for_next_turn"], false, "{route}");
         release.send(()).unwrap();
         assert_eq!(
-            quest.join().unwrap().unwrap().provider_instance_id.as_deref(),
+            quest
+                .join()
+                .unwrap()
+                .unwrap()
+                .provider_instance_id
+                .as_deref(),
             Some("first")
         );
     });

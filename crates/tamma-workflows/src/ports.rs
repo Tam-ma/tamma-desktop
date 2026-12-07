@@ -2020,13 +2020,13 @@ impl ChatModel for HubChat {
             other => other,
         }
         .map_err(|e| PortError {
-                reason: e
-                    .data
-                    .as_ref()
-                    .and_then(|d| d["reason"].as_str())
-                    .map(str::to_owned),
-                ..PortError::retryable(e.message)
-            })?;
+            reason: e
+                .data
+                .as_ref()
+                .and_then(|d| d["reason"].as_str())
+                .map(str::to_owned),
+            ..PortError::retryable(e.message)
+        })?;
         if v["status"] != "completed" {
             // Out of usage: the real reason, the reset time and the account it may switch to.
             if let Some(quota) = v.get("quota").filter(|q| q.is_object()) {

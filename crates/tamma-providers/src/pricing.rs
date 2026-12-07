@@ -260,7 +260,12 @@ impl Pricing {
     /// The median context window the table knows: what a model the table does not know (or an
     /// account's unnamed default) is assumed to hold.
     pub fn typical_context_tokens(&self) -> Option<u64> {
-        let mut windows: Vec<u64> = self.table.models.iter().filter_map(|m| m.context_tokens).collect();
+        let mut windows: Vec<u64> = self
+            .table
+            .models
+            .iter()
+            .filter_map(|m| m.context_tokens)
+            .collect();
         windows.sort_unstable();
         windows.get(windows.len() / 2).copied()
     }
@@ -371,7 +376,10 @@ mod tests {
     fn context_windows_resolve_like_prices() {
         let p = Pricing::shipped();
         assert_eq!(p.context_tokens("claude-haiku-4-5"), Some(200_000));
-        assert_eq!(p.context_tokens("anthropic/claude-haiku-4-5-20251001"), Some(200_000));
+        assert_eq!(
+            p.context_tokens("anthropic/claude-haiku-4-5-20251001"),
+            Some(200_000)
+        );
         assert_eq!(
             p.context_tokens("opus"),
             p.context_tokens("claude-opus-5-5"),
@@ -380,10 +388,18 @@ mod tests {
         assert!(p.context_tokens("claude-opus-5-5").is_some());
         assert_eq!(p.context_tokens("no-such-model"), None);
         let typical = p.typical_context_tokens().unwrap();
-        let windows: Vec<u64> = p.table().models.iter().filter_map(|m| m.context_tokens).collect();
+        let windows: Vec<u64> = p
+            .table()
+            .models
+            .iter()
+            .filter_map(|m| m.context_tokens)
+            .collect();
         let below = windows.iter().filter(|c| **c < typical).count();
         let above = windows.iter().filter(|c| **c > typical).count();
-        assert!(below <= windows.len() / 2 && above <= windows.len() / 2, "{typical}");
+        assert!(
+            below <= windows.len() / 2 && above <= windows.len() / 2,
+            "{typical}"
+        );
         assert!(windows.iter().any(|c| *c < typical) && windows.iter().any(|c| *c > typical));
     }
 

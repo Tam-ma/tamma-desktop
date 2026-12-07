@@ -6765,7 +6765,8 @@ impl ProviderHub {
                     return Err(HubError::conflict(format!(
                         "workflow `{}` already has a live attempt",
                         spec.workflow_id
-                    )).with_data(json!({"reason": ROUTE_BUSY})));
+                    ))
+                    .with_data(json!({"reason": ROUTE_BUSY})));
                 }
                 // Refuse cross-project writes to either the primary or `#review` lineage BEFORE
                 // consuming pending switches, reserving budget, or dispatching to the provider.

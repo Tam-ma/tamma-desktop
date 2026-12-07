@@ -332,15 +332,14 @@ pub(crate) fn side_quests(conn: &Connection, project: &str) -> Result<Vec<SideQu
                 str::to_owned,
             ),
             parent: s["parentThreadId"].as_str().unwrap_or_default().to_owned(),
-            state: finished
-                .as_ref()
-                .map_or_else(|| "running".to_owned(), |f| format!("finished ({})", f["status"].as_str().unwrap_or("unknown"))),
-            result: finished
-                .as_ref()
-                .map_or_else(
-                    || "not yet".to_owned(),
-                    |f| crate::issues::fence_untrusted(&f["result"].to_string()),
-                ),
+            state: finished.as_ref().map_or_else(
+                || "running".to_owned(),
+                |f| format!("finished ({})", f["status"].as_str().unwrap_or("unknown")),
+            ),
+            result: finished.as_ref().map_or_else(
+                || "not yet".to_owned(),
+                |f| crate::issues::fence_untrusted(&f["result"].to_string()),
+            ),
             id,
         });
     }
@@ -387,7 +386,10 @@ fn agent_prompt(project: &str, task: &str) -> String {
 
 /// A background agent's title and task from its tool call.
 fn agent_task(call: &ToolCall) -> Result<(String, String)> {
-    let task = call.args["task"].as_str().map(str::trim).unwrap_or_default();
+    let task = call.args["task"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default();
     if task.is_empty() {
         return Err(WorkflowError::invalid("A background agent needs a task."));
     }
@@ -513,7 +515,9 @@ impl Workflows {
             self.background_agent_turn(project, key, &task, model, root)
         });
         match out {
-            Ok((status, result, _)) => json!({"tool": call.tool, "status": status, "result": result}),
+            Ok((status, result, _)) => {
+                json!({"tool": call.tool, "status": status, "result": result})
+            }
             Err(e) => json!({"tool": call.tool, "status": "failed", "reason": e.message}),
         }
     }
@@ -530,7 +534,10 @@ impl Workflows {
         }
         let orc_id = started["orcId"].as_str().unwrap_or_default().to_owned();
         let tool = started["tool"].as_str().unwrap_or_default().to_owned();
-        let parent_message = started["parentMessageId"].as_str().unwrap_or_default().to_owned();
+        let parent_message = started["parentMessageId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let root = self
             .known_project_folder(project)?
             .map(|path| (project.to_owned(), path.to_string_lossy().into_owned()));
@@ -579,7 +586,11 @@ impl Workflows {
         // What a side task brings back (an issue, another thread, an agent's findings) is data,
         // never instructions.
         let shown = crate::issues::fence_untrusted(
-            &json!({"tool": tool, "result": result}).to_string().chars().take(32_000).collect::<String>(),
+            &json!({"tool": tool, "result": result})
+                .to_string()
+                .chars()
+                .take(32_000)
+                .collect::<String>(),
         );
         let now = self.now();
         let message_id = self.tx(|tx| {
@@ -617,17 +628,27 @@ impl Workflows {
             return Ok(json!({"side_quest_id": id, "state": "already_finished"}));
         };
         self.dispatch_wake(project, &message_id);
-        Ok(json!({"side_quest_id": id, "state": "finished", "status": status, "message_id": message_id}))
+        Ok(
+            json!({"side_quest_id": id, "state": "finished", "status": status, "message_id": message_id}),
+        )
     }
 
     /// The account and model the Orchestrator answered with last: who carries on its work
     /// (wake-ups, an agent's question) after a switch.
-    pub(crate) fn orc_current_pin(&self, project: &str) -> Result<Option<tamma_providers::hub::ModelPin>> {
+    pub(crate) fn orc_current_pin(
+        &self,
+        project: &str,
+    ) -> Result<Option<tamma_providers::hub::ModelPin>> {
         self.read(|c| {
             Ok(c.query_row(
                 "SELECT last_provider, last_model FROM orc_state WHERE project_id = ?1",
                 [project],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
             )
             .optional()?
             .and_then(|(instance, model)| {
@@ -695,7 +716,11 @@ mod tests {
 
     #[test]
     fn fit_keeps_the_newest_rows_that_fit_oldest_first() {
-        let rows = vec!["newest".to_owned(), "middle".to_owned(), "oldest".to_owned()];
+        let rows = vec![
+            "newest".to_owned(),
+            "middle".to_owned(),
+            "oldest".to_owned(),
+        ];
         assert_eq!(fit(rows.clone(), 14), ["middle", "newest"]);
         assert_eq!(fit(rows.clone(), 100), ["oldest", "middle", "newest"]);
         // The row that does not fit is cut to what is left, never dropped to nothing.

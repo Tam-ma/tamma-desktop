@@ -1916,7 +1916,12 @@ fn an_orchestrators_reading_after_a_switch_shows_as_tamma_time() {
     let events = vec![
         ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
         turn(2, 10, 10, "t1"),
-        ev(3, CONTEXT_READ, 40, json!({"workflowId": "wf-x", "item": "sub_agents"})),
+        ev(
+            3,
+            CONTEXT_READ,
+            40,
+            json!({"workflowId": "wf-x", "item": "sub_agents"}),
+        ),
         turn(4, 60, 10, "t2"),
     ];
     let t = build("wf-x", &events).unwrap();
