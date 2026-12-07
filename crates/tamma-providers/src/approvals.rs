@@ -57,8 +57,6 @@ pub enum AskReason {
     ShellOutsideCheckout,
     /// A shell other than a POSIX one, which is never split into parts.
     NonPosixShell,
-    /// The call turns the sandbox off.
-    SandboxOff,
     /// A shell part the command map has no entry for (`ACTION.MISSING`).
     ActionMissing,
     /// The tool asks for network access or permissions beyond the sandbox.
@@ -86,7 +84,6 @@ impl AskReason {
             Self::ProtectedDependency => "protected_dependency",
             Self::ShellOutsideCheckout => "shell_outside_checkout",
             Self::NonPosixShell => "non_posix_shell",
-            Self::SandboxOff => "sandbox_off",
             Self::ActionMissing => "action_missing",
             Self::ExtraPermissions => "extra_permissions",
             Self::CheckChanged => "check_changed",
@@ -400,6 +397,7 @@ impl ReadPolicy {
         CLASSIFIER_RUNS.with(|n| n.set(n.get() + 1));
         // Every driver's tool names one of the shapes below, or an action of its own.
         let action = crate::tool_actions::resolve(req);
+        let secret_token = crate::tool_actions::secret_token(req);
         let (req, own): (&ApprovalRequest, Option<Own>) = match &action {
             ToolAction::Request(r) => (r, None),
             ToolAction::Own(own) => (req, Some(*own)),
@@ -707,7 +705,15 @@ impl ReadPolicy {
                 } else {
                     "glob"
                 };
-                if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
+                // Each form the pattern's braces expand to is a target of its own:
+                // `classify_read` follows only groups with a comma, so `{.env}` would stay
+                // literal and miss the secrets rule. In scope, the pattern passed
+                // `relative_glob`, so its braces can be followed.
+                let pats = eff_req.input[pat_key]
+                    .as_str()
+                    .and_then(glob_alternatives)
+                    .unwrap_or_default();
+                for pat in &pats {
                     if let Some(ref c) = canon_from {
                         let c_pat = c.join(pat).to_string_lossy().into_owned();
                         let cls_c_pat =
@@ -764,7 +770,10 @@ impl ReadPolicy {
                     };
                     let mut targets = vec![from.to_owned()];
                     if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
-                        targets.push(Path::new(from).join(pat).to_string_lossy().into_owned());
+                        // As written, and each of its forms (`{.env}` is `.env`).
+                        for form in std::iter::once(pat.to_owned()).chain(glob_forms(pat)) {
+                            targets.push(Path::new(from).join(form).to_string_lossy().into_owned());
+                        }
                     }
                     targets.iter().fold(outside, |cls, path| {
                         let read = classify_call(
@@ -991,22 +1000,10 @@ impl ReadPolicy {
                         cls.level = raised.level;
                     }
                 }
-                // Turning the sandbox off is its own action whatever the command is: the card
-                // and the audit name it, and no rule for the ordinary command answers it. The
-                // command's own parts stay in the shape.
-                let sandbox_off = disables_sandbox(req);
-                if sandbox_off {
-                    let off = classify_call(
-                        matrix,
-                        &match_ctx,
-                        &ToolCall::ActionId {
-                            id: SANDBOX_OFF_ACTION.into(),
-                        },
-                    );
-                    cls.action_id = off.action_id;
-                    cls.about = off.about;
-                    cls.level = cls.level.max(off.level);
-                }
+                // Tamma never honours `dangerouslyDisableSandbox` (the Claude driver strips it
+                // before execution via `without_sandbox_escape`, and Tamma's OS sandbox stays on;
+                // `ACT.SANDBOX.BYPASSED` records `honored: false`). Classify the request strictly
+                // as the command it carries.
                 shape_parts = cls.part_decisions.clone();
                 net_target = cls.net_target.clone();
                 let mut abs = AbstractContext::from_classification(&cls);
@@ -1046,9 +1043,7 @@ impl ReadPolicy {
                 }
                 // The rules read out of scope before a forced person, so a scope guard names
                 // the ask when both hold.
-                let forced = if sandbox_off {
-                    Some((Some(AskReason::SandboxOff), ReasonCode::PolicyHumanRequired))
-                } else if cls.action_missing() {
+                let forced = if cls.action_missing() {
                     // B10: fails closed and asks at every dial; the fix is the map.
                     Some((Some(AskReason::ActionMissing), ReasonCode::ActionMissing))
                 } else if shell_forces_human(req) {
@@ -1209,6 +1204,7 @@ impl ReadPolicy {
                     .collect(),
                 parts: shape_parts,
                 net_target,
+                secret_token,
             },
             concrete: LocalContext {
                 subject_id: Some(req.request_id.clone()),
@@ -1504,7 +1500,7 @@ impl ReadPolicy {
     }
 
     /// True when the turn's shell runs inside a verified OS sandbox (#316) and this request
-    /// did not ask to disable or widen it.
+    /// did not ask for extra network or permission grants beyond it.
     fn effective_sandbox_verified(&self, req: &ApprovalRequest) -> bool {
         self.sandbox_verified && !shell_forces_human(req)
     }
@@ -2783,12 +2779,15 @@ fn paid_request(entry: &ActionEntry, parts: &[PartDecision]) -> bool {
 /// (Claude Code's Bash tool).
 pub const SANDBOX_OFF_FLAG: &str = "dangerouslyDisableSandbox";
 
-/// The action a request to run a command without the sandbox is, whatever command it carries.
+/// The action recorded on `ACT.SANDBOX.BYPASSED` (`honored: false`) and Codex permission-widening
+/// asks. An unhonoured `dangerouslyDisableSandbox` flag is stripped before execution and classified
+/// as the command it carries, not as this action.
 pub const SANDBOX_OFF_ACTION: &str = "shell.run.unsandboxed";
 
-/// True when the request asks to run its command with the sandbox turned off. Any value other
-/// than an absent flag, `null` or `false` counts (for example the string `"true"`), so a request
-/// whose meaning is unclear is asked about as the stricter action, never run at the dial.
+/// True when the request carries a `dangerouslyDisableSandbox` flag requesting the sandbox be
+/// turned off. Any value other than an absent flag, `null` or `false` counts (for example the
+/// string `"true"`), so `ACT.SANDBOX.BYPASSED` (`honored: false`) records it and
+/// [`without_sandbox_escape`] strips it before execution.
 pub fn disables_sandbox(req: &ApprovalRequest) -> bool {
     !matches!(
         req.input.get(SANDBOX_OFF_FLAG),
@@ -2872,8 +2871,9 @@ fn ask_reason_of(
     (level > dial).then_some(reason)
 }
 
-/// A shell request asking for more than the run's own folder gives (network approval, extra
-/// permissions, no sandbox) always asks.
+/// A shell request asking for extra network or permission grants beyond the sandbox always asks.
+/// `dangerouslyDisableSandbox` is not listed here because Tamma strips it unconditionally before
+/// execution (`without_sandbox_escape`) and never honours it.
 fn shell_forces_human(req: &ApprovalRequest) -> bool {
     req.input
         .get("networkApprovalContext")
@@ -2882,7 +2882,6 @@ fn shell_forces_human(req: &ApprovalRequest) -> bool {
             .input
             .get("additionalPermissions")
             .is_some_and(|v| !v.is_null())
-        || disables_sandbox(req)
 }
 
 /// A generic Windows shell (PowerShell, cmd) quotes and redirects differently from the POSIX
@@ -3842,12 +3841,195 @@ fn readable_sandboxed_tmp(scratch: Option<&Path>, arg: &str) -> bool {
 }
 
 /// A search pattern that stays under the folder it starts from: relative, with no `..` part
-/// and no drive or home spelling.
-fn relative_glob(pattern: &str) -> bool {
+/// and no drive or home spelling, in every form its braces expand to. Glob syntax that could
+/// move the root another way (an extglob group, a character class that can match `.`, a
+/// separator or `:`, a folder part such as `.?` or `.*` that a shell or libc glob matches to
+/// `..`, or leading whitespace before a root) is not followed, so such a pattern counts as
+/// leaving the folder.
+pub(crate) fn relative_glob(pattern: &str) -> bool {
+    glob_alternatives(pattern).is_some_and(|alts| alts.iter().all(|p| plain_relative_glob(p)))
+}
+
+/// One brace-free form of a search pattern stays under its folder.
+fn plain_relative_glob(pattern: &str) -> bool {
     !pattern.is_empty()
+        && !climbs_out(pattern)
+        && !pattern.starts_with(char::is_whitespace)
         && !pattern.starts_with(['/', '\\', '~', '$', '%'])
         && !pattern.contains(':')
-        && !pattern.split(['/', '\\']).any(|part| part == "..")
+        && !["@(", "!(", "+(", "*(", "?("]
+            .iter()
+            .any(|g| pattern.contains(g))
+        && narrow_classes(pattern)
+}
+
+/// Whether a pattern can climb out of its folder through `..`: a `..` part, or a folder part
+/// (not the last, which only names what is listed, so `**/.*` stays) that starts with `.`
+/// and then something a shell, libc or extglob can match to a second `.` (`.?/x`, `.*/x`,
+/// `.[.]/x`, `.@(.)/x`), or that opens with an extglob group, whose body may hold that `.`
+/// (`@(..)/x`). Shells, libc and minimatch match `.` and `..` only from a leading `.`.
+/// Both readings of `\` are checked: a separator (Windows) and an escape (POSIX, where
+/// `.\./x` is `../x`).
+pub(crate) fn climbs_out(pattern: &str) -> bool {
+    let unescape = |part: &str| {
+        let mut out = String::with_capacity(part.len());
+        let mut chars = part.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.extend(chars.next()),
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    let windows: Vec<String> = pattern.split(['/', '\\']).map(str::to_owned).collect();
+    let posix: Vec<String> = pattern.split('/').map(unescape).collect();
+    [windows, posix].iter().any(|parts| {
+        parts.iter().any(|p| p == "..")
+            || parts[..parts.len() - 1].iter().any(|p| {
+                matches!(
+                    p.as_bytes(),
+                    [b'.', b'.' | b'?' | b'*' | b'[' | b'@' | b'!' | b'+', ..]
+                        | [b'@' | b'!' | b'+' | b'*' | b'?', b'(', ..]
+                )
+            })
+    })
+}
+
+/// Every `[...]` class in a pattern matches only letters, digits, `_` and `-`: closed, not
+/// negated, and each range runs within digits, lowercase or uppercase letters. A wider class
+/// could match `.`, a separator or `:` and so spell a `..`, a root or a drive. A `]` right
+/// after the `[` is a member, as glob engines read it, so `[]/.]` is refused.
+fn narrow_classes(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while chars.by_ref().any(|c| c == '[') {
+        let mut class: Vec<char> = Vec::new();
+        let mut closed = false;
+        for c in chars.by_ref() {
+            if c == ']' && !class.is_empty() {
+                closed = true;
+                break;
+            }
+            class.push(c);
+        }
+        if !closed || matches!(class.first(), Some('!' | '^')) {
+            return false;
+        }
+        let mut i = 0;
+        while i < class.len() {
+            let c = class[i];
+            if class.get(i + 1) == Some(&'-') && i + 2 < class.len() {
+                let end = class[i + 2];
+                let same_kind = (c.is_ascii_digit() && end.is_ascii_digit())
+                    || (c.is_ascii_lowercase() && end.is_ascii_lowercase())
+                    || (c.is_ascii_uppercase() && end.is_ascii_uppercase());
+                if !same_kind {
+                    return false;
+                }
+                i += 3;
+            } else if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The most forms a pattern's braces may expand to before it is judged as leaving its folder.
+const MAX_GLOB_ALTERNATIVES: usize = 64;
+/// The longest pattern whose braces are followed.
+const MAX_GLOB_PATTERN_LEN: usize = 1024;
+/// The most partial forms (duplicates included) expanding one pattern may visit, so that
+/// repeated or nested groups cannot make the gate do unbounded work.
+const MAX_GLOB_EXPANSION_STEPS: usize = 4096;
+
+/// Every form a search pattern's braces expand to (`src/*.{ts,tsx}` is `src/*.ts` and
+/// `src/*.tsx`), or `None` when its braces cannot be followed: unbalanced, a `..` sequence
+/// such as `{a..z}` (a character range can spell `.` and `/`), more than
+/// [`MAX_GLOB_ALTERNATIVES`] forms, a pattern over [`MAX_GLOB_PATTERN_LEN`], or more than
+/// [`MAX_GLOB_EXPANSION_STEPS`] steps of work.
+pub(crate) fn glob_alternatives(pattern: &str) -> Option<Vec<String>> {
+    if pattern.len() > MAX_GLOB_PATTERN_LEN {
+        return None;
+    }
+    let mut work = vec![pattern.to_owned()];
+    let mut out: Vec<String> = Vec::new();
+    let mut steps = 0usize;
+    while let Some(form) = work.pop() {
+        steps += 1;
+        if steps > MAX_GLOB_EXPANSION_STEPS {
+            return None;
+        }
+        match first_brace_group(&form)? {
+            None => {
+                if !out.contains(&form) {
+                    if out.len() == MAX_GLOB_ALTERNATIVES {
+                        return None;
+                    }
+                    out.push(form);
+                }
+            }
+            // Pushed last-first so the forms come out left to right.
+            Some((head, parts, tail)) => {
+                for part in parts.iter().rev() {
+                    if part.contains("..") {
+                        return None;
+                    }
+                    work.push(format!("{head}{part}{tail}"));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Every form a pattern's braces expand to; when they cannot be followed (unbalanced, too
+/// many), the pieces between them instead, as a shell expands the groups it can and leaves
+/// the rest (`{.env,x` holds `.env`).
+pub(crate) fn glob_forms(pattern: &str) -> Vec<String> {
+    glob_alternatives(pattern)
+        .unwrap_or_else(|| pattern.split(['{', ',', '}']).map(str::to_owned).collect())
+}
+
+/// A pattern's first top-level brace group as (text before, its comma-separated parts, text
+/// after); `Some(None)` when it has no braces, `None` when they are unbalanced.
+fn first_brace_group(pattern: &str) -> Option<Option<(String, Vec<String>, String)>> {
+    let b: Vec<char> = pattern.chars().collect();
+    let Some(open) = b.iter().position(|&c| c == '{') else {
+        return (!pattern.contains('}')).then_some(None);
+    };
+    let mut depth = 0usize;
+    let mut bounds = vec![open];
+    for (i, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            '{' => depth += 1,
+            ',' if depth == 1 => bounds.push(i),
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    bounds.push(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    // The loop ended on the closing `}` (depth is back to 0), which it pushed last.
+    let close = bounds[bounds.len() - 1];
+    let parts = bounds
+        .windows(2)
+        .map(|w| b[w[0] + 1..w[1]].iter().collect())
+        .collect();
+    Some(Some((
+        b[..open].iter().collect(),
+        parts,
+        b[close + 1..].iter().collect(),
+    )))
 }
 
 /// True when `dir` is a real folder (not a link) holding only real folders and plain files
@@ -6384,12 +6566,15 @@ mod tests {
         for extra in [
             json!({"additionalPermissions": {}}),
             json!({"networkApprovalContext": {}}),
-            json!({"dangerouslyDisableSandbox": true}),
         ] {
             req.input = extra;
             req.input["command"] = json!("ls | wc -l");
             assert!(!policy.allows(Some(&root), &req));
         }
+        // `dangerouslyDisableSandbox` is stripped before execution and never honoured, so it
+        // classifies as the command it carries.
+        req.input = json!({"command": "ls | wc -l", "dangerouslyDisableSandbox": true});
+        assert!(policy.allows(Some(&root), &req));
         req.input = json!({"command":"ls | wc -l","cwd":tmp.path()});
         assert!(!policy.allows(Some(&root), &req));
         req.tool_name = "Read".into();
@@ -7674,22 +7859,29 @@ fn v2_shell_decides_live_part_by_part() {
         }))
     ));
 
-    // A request that asks for the network or for no sandbox always asks.
+    // `dangerouslyDisableSandbox` is stripped before execution and never honoured, so it
+    // classifies as the command it carries (`fs.read` for `ls`).
     let mut wide = bash("ls");
     wide.input["dangerouslyDisableSandbox"] = json!(true);
-    let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &wide);
-    // No sandbox is its own level-101 action (`shell.run.unsandboxed`).
-    assert_eq!(d.action_id, SANDBOX_OFF_ACTION);
-    assert_eq!(d.reason.code(), ReasonCode::AlwaysHuman);
+    let (d, _) = policy(75).decide_with_audit("proj-1", "run-1", Some(root.path()), &wide);
+    assert_eq!(d.action_id, "fs.read");
+    assert_eq!(d.outcome, DecisionOutcome::Proceed);
+    // A request that asks for extra network or permission grants always asks.
     let mut net_wide = bash("ls");
     net_wide.input["networkApprovalContext"] = json!({"host": "example.com"});
     let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &net_wide);
     assert_eq!(d.reason.code(), ReasonCode::PolicyHumanRequired);
 
-    // M12: a remembered decision never answers a request that must ask a person: no
-    // sandbox, the network, extra permissions and ACTION.MISSING can't be remembered.
+    // M12: a remembered decision never answers a request that must ask a person: the
+    // network, extra permissions and ACTION.MISSING can't be remembered. The sandbox-off flag
+    // is stripped before execution (#601), so the request keys as the command it carries.
     let p75 = policy(75);
-    assert!(p75.memory_key_of(Some(root.path()), &wide).is_err());
+    assert_eq!(
+        p75.memory_key_of(Some(root.path()), &wide).map(|k| k.key),
+        p75.memory_key_of(Some(root.path()), &bash("ls"))
+            .map(|k| k.key)
+    );
+    assert!(p75.memory_key_of(Some(root.path()), &net_wide).is_err());
     assert!(p75
         .memory_key_of(Some(root.path()), &bash("frobnicate --all"))
         .is_err());
@@ -9423,13 +9615,6 @@ mod ask_reasons {
                 AskReason::ShellOutsideCheckout,
             ),
             (
-                "sandbox off",
-                policy(75, true),
-                r,
-                tool("Bash", json!({"command": "ls", SANDBOX_OFF_FLAG: true})),
-                AskReason::SandboxOff,
-            ),
-            (
                 "action missing",
                 policy(75, true),
                 r,
@@ -9904,7 +10089,6 @@ mod ask_reasons {
             AskReason::ProtectedDependency,
             AskReason::ShellOutsideCheckout,
             AskReason::NonPosixShell,
-            AskReason::SandboxOff,
             AskReason::ActionMissing,
             AskReason::ExtraPermissions,
             AskReason::CheckChanged,

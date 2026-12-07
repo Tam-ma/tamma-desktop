@@ -48,6 +48,7 @@ fn request(primary: ActionEntry, parts: Vec<PartDecision>) -> DecisionRequest {
             additional: Vec::new(),
             parts,
             net_target: None,
+            secret_token: None,
         },
         concrete: LocalContext::default(),
         abstract_view: AbstractContext::new("shell.run.local", ActionCategory::Other, 85),

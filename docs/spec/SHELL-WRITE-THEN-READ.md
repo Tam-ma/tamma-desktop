@@ -59,7 +59,7 @@ When all of these hold, the confirmed check also does not count as a change:
   - the turn's policy passed its check (`verify_turn`);
   - the agent's binary ran its commands through the wrapper;
   - no confinement failure has latched;
-  - the command did not turn the sandbox off (`dangerouslyDisableSandbox`).
+  - the command did not ask for extra network or permission grants (`additionalPermissions`, `networkApprovalContext`); Tamma strips `dangerouslyDisableSandbox` before execution, so that flag does not turn the sandbox off.
 
   When the command runs, the wrapper repeats the self-test and spawns it through the probe. The
   probe checks its own confinement before the command starts. A failure refuses the command and

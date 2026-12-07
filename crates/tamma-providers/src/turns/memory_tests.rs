@@ -745,12 +745,6 @@ fn memory_never_answers_an_always_ask_unknown_opaque_missing_or_guarded_ask() {
         bash("opaque", "echo $((1+"),
         // ACTION.MISSING, which policy also puts before the person.
         bash("missing", "frobnicate --all"),
-        // A guard that needs the person: asking to run without the sandbox.
-        request(
-            "sandbox-off",
-            "Bash",
-            json!({"command": "npm test", "dangerouslyDisableSandbox": true}),
-        ),
         // A guard that needs the person: a path outside the project.
         request("outside", "Read", json!({"file_path": "/etc/hosts"})),
         // A shape that would widen: `rm -rf` reads as `rm <other>`, like `rm -rv`.

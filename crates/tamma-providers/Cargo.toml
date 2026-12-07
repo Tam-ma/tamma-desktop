@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 tokio-util.workspace = true
 tamma-decide.workspace = true
+tamma-sensitive-paths.workspace = true
 tamma-git.workspace = true
 tamma-core.workspace = true
 tamma-sandbox.workspace = true

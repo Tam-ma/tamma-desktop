@@ -982,24 +982,23 @@ mod tests {
                 "net.request.tamma_token",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
-                "shell.run.unsandboxed",
                 "governance.change",
             ]
         );
     }
 
-    /// A shell request that asks to turn the sandbox off is its own action: always asks, can
-    /// never be overridden, and is at least as strict as every other sandbox escape or
-    /// administrator command in the table.
+    /// `shell.run.unsandboxed` stays in the shipped matrix at level 101 for the
+    /// `ACT.SANDBOX.BYPASSED` record (`honored: false`) and Codex permission-widening asks,
+    /// without appearing in the tutorial's locked-action list (TAM-96).
     #[test]
-    fn running_a_command_without_the_sandbox_is_its_own_locked_always_ask_action() {
+    fn shell_run_unsandboxed_stays_in_matrix_without_being_locked() {
         let m = shipped_matrix();
         let a = m
             .action_by_id("shell.run.unsandboxed")
             .expect("shell.run.unsandboxed is in the shipped matrix");
         assert_eq!(a.level, ALWAYS_HUMAN);
-        assert!(a.locked, "no account override may lower it");
-        assert!(m
+        assert!(!a.locked);
+        assert!(!m
             .overrides
             .locked
             .iter()
@@ -1055,7 +1054,7 @@ mod tests {
             "fs.write.agent_permissions",
             "account.credentials.change",
             "net.request.local.tamma",
-            "shell.run.unsandboxed",
+            "net.request.tamma_token",
         ] {
             assert_eq!(
                 m.effective_level_with(locked, &LooseResolver),
