@@ -9,6 +9,23 @@ A shell line can change files and then read them in the same line. The change ma
 link where the read looks, so the read may follow it to a file the agent may not read. The rule
 below keeps a person in the loop for that.
 
+## Owner's rule: no floor inside the verified sandbox
+
+**Ruling:** the owner's, gridcalc v0.1.54 (19 asks, 57 clicks). The write-then-read floor stays
+only where there is no OS sandbox. When the sandbox is verified for the command
+(`sandbox_verified`, below) on macOS or Linux, no part of the line is floored for an earlier
+change or code run: `cat > "$TMPDIR/x.mjs" <<'EOF' … EOF; node "$TMPDIR/x.mjs"` and `python3 - <<'EOF'
+(edit a test) EOF; npm test` run within the dial. The sandbox already keeps every read, through
+any link a part made, inside the run's read roots, and sandboxed code (`node -e`, 40) could
+read any file there itself, so the floor added nothing. What asks on its own still asks there
+(`ln -s .env x`, `cat .env`, a write outside the run, `fs.read.outside`).
+
+Without a verified sandbox, and on every other platform, the rule below holds unchanged, and
+the sections on the sandbox describe the exceptions that applied before this ruling (they still
+decide the audit's reason, `map.s1_sandbox_unverified`, when the sandbox is not verified).
+
+A `cd` after a change also no longer falls back to `shell.run` inside the verified sandbox.
+
 ## The rule
 
 After a part of the line changes files or git state, every later part that names a file floors
@@ -105,3 +122,21 @@ The OS denies every read, and the script's own read of a file in the run succeed
   printf x > package.json; wait; cat "$TMPDIR/o"`, `…; node gen.js`);
 - the check writing into the run folder rather than scratch (`npm test > index.js`);
 - a part with a file redirect of its own, after code ran.
+
+## Other rules that lean on the verified sandbox (gridcalc v0.1.54)
+
+- **`kill` stops only what the command started, on macOS.** Seatbelt allows `signal` only to
+  `(target same-sandbox)` (`tamma-sandbox` `macos.rs`). With the sandbox verified, `kill` with any
+  operand (`kill $P` after `P=$!`, `kill "$(cat "$TMPDIR/server.pid")"`, a signal option) is
+  `process.stop.own` (25), form `kill.same_sandbox`, guard `requires_signal_confined`. On Linux
+  (Landlock scopes signals only from ABI 6) and without a verified sandbox it stays
+  `process.kill.other` (85). `pkill` and `killall` pick processes by name and always stay there.
+- **`tar -x` into scratch.** `git archive <run commit> | tar -x -C "$TMPDIR/base"` is not raised
+  as an archive extraction when the sandbox is verified on macOS or Linux and the one `-C`
+  (`--directory`) resolves inside the run's scratch folder. A second `-C`, a clustered `-xC`, or a
+  folder anywhere else keeps the raise.
+- **A loopback request to the line's own server.** A port that nothing listens on when the
+  command is decided, that the same command starts a server on (`PORT=3917 node src/server.js &`,
+  a `node`/`npm`/`python` run with a numeric `PORT` of 1024 or more), and that is not a Tamma,
+  control or risky port, is classed `run` (`local_service::ports_the_line_serves`). This does not
+  need the sandbox.

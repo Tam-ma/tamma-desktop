@@ -47,6 +47,42 @@ pub struct ServiceCheckContext<'a> {
     pub current_uid: Option<u32>,
     /// Tamma's own in-memory runtime ports and `state_root`.
     pub tamma_endpoints: &'a TammaEndpoints,
+    /// Ports a server the command itself starts listens on ([`ports_the_line_serves`]).
+    pub line_ports: &'a [u16],
+}
+
+/// Programs that run the project's own server code from the run folder.
+const SERVER_RUNNERS: &[&str] = &[
+    "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "python", "python3",
+];
+
+/// The ports a server this command itself starts listens on: a project program run with a
+/// numeric `PORT` above the well-known range in its environment (`PORT=3917 node src/server.js
+/// &`). A loopback request to such a port that nothing listens on yet can only reach that
+/// server (see [`classify_loopback_url`]).
+pub fn ports_the_line_serves(command: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for argv in shell_part_argvs(command).unwrap_or_default() {
+        let stripped = strip_shell_wrappers(argv);
+        let runs_server = stripped.argv.first().is_some_and(|raw0| {
+            SERVER_RUNNERS.contains(&raw0.rsplit(['/', '\\']).next().unwrap_or(raw0))
+        });
+        if !runs_server {
+            continue;
+        }
+        for (key, value) in &stripped.env_assignments {
+            if let Some(port) = (key == "PORT")
+                .then(|| value.parse::<u16>().ok())
+                .flatten()
+                .filter(|p| *p >= 1024)
+            {
+                if !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    ports
 }
 
 /// Output of inspecting one or more `curl`/`wget` parts in a shell command.
@@ -163,6 +199,16 @@ fn classify_loopback_url(
     let lookup = listeners_for_target(snapshot, target_addr_for_url(url), port);
     if lookup.result != IdentResult::Ok || lookup.listeners.is_empty() {
         let (svc, kind) = classify_unidentified_port(port, ctx.tamma_endpoints);
+        // Nothing listens on the port yet and the command itself starts a server there: the
+        // request can only reach that server, the run's own. A Tamma, control or risky port
+        // keeps its class.
+        let own_server = matches!(lookup.result, IdentResult::Ok | IdentResult::NoListener)
+            && lookup.listeners.is_empty()
+            && svc == LocalServiceClass::Unidentified
+            && ctx.line_ports.contains(&port);
+        if own_server {
+            return (LocalServiceClass::Run, None, lookup.backend, lookup.result);
+        }
         return (svc, kind, lookup.backend, lookup.result);
     }
 
@@ -533,6 +579,7 @@ mod tests {
             run_started_at: Some(ProcStartTime(1000)),
             current_uid: Some(501),
             tamma_endpoints: &tamma,
+            line_ports: &[],
         };
 
         let probe = FakeProbe::new(IdentBackend::Libproc)
@@ -787,6 +834,37 @@ mod tests {
         assert_eq!(
             none.net_target.as_ref().map(|t| t.ident_result.as_str()),
             Some("no_listener")
+        );
+
+        // 10b. No listener yet on a port the same line starts its own server on: the run's.
+        let line_ports = ports_the_line_serves(
+            "PORT=7777 node src/server.js > log 2>&1 & curl -s http://127.0.0.1:7777/; \
+             PORT=5432 node src/server.js &",
+        );
+        assert_eq!(line_ports, [7777, 5432]);
+        let own_ctx = ServiceCheckContext {
+            line_ports: &line_ports,
+            ..svc_ctx.clone()
+        };
+        // (The request alone: the server's own `node` asks here, outside any sandbox.)
+        let own = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:7777/",
+            base_match_ctx(),
+            &own_ctx,
+        );
+        assert!(own.level <= 75, "{} {}", own.action_id, own.level);
+        // A risky port keeps its class, and a port with a listener is decided by who listens.
+        let pg = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:5432/",
+            base_match_ctx(),
+            &own_ctx,
+        );
+        assert!(pg.level >= 90, "{} {}", pg.action_id, pg.level);
+        assert!(
+            ports_the_line_serves("PORT=80 node s.js & PORT=x node s.js & PORT=3000 cat f")
+                .is_empty()
         );
 
         // 11. No listener on distinctive Postgres port 5432 -> Risky 95!
@@ -1063,6 +1141,7 @@ mod tests {
             run_started_at: None,
             current_uid: Some(501),
             tamma_endpoints: &tamma,
+            line_ports: &[],
         };
         let match_ctx_sub = MatchContext::for_run(&wt)
             .with_cwd(&wt_sub)

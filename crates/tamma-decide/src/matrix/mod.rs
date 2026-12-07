@@ -18,6 +18,13 @@ mod read_meter;
 pub mod risky_services;
 mod tracked;
 
+/// The names `git ls-files` prints in `cwd`, read from the index without running git, when
+/// each is a plain tracked file that exists as one now (the reading #584 expands
+/// `$(git ls-files)` with). `None` when it cannot be read that way.
+pub fn tracked_listing(cwd: &std::path::Path) -> Option<Vec<String>> {
+    tracked::tracked_files(cwd)
+}
+
 pub use normalize::{DataHeredocs, PlainStage};
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use read_meter::{measure_reads, Reads};

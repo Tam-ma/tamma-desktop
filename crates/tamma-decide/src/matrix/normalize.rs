@@ -103,6 +103,10 @@ pub(crate) struct Part {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Flat {
     pub parts: Vec<Part>,
+    /// The folder the first part's `cd` surely enters: it is the line's first part, outside
+    /// any branch, loop or function, into a folder that is there and can be entered. Every
+    /// later part then runs there or where a later `cd` takes it, never where the line started.
+    pub sure_cd: Option<String>,
 }
 
 impl Flat {
@@ -257,6 +261,8 @@ fn new_state(scratch: Option<&Path>, cwd: Option<&Path>, listings_off: bool) -> 
         status_assigned: false,
         scratch: scratch.map(shell_spelling),
         cwd: cwd.map(shell_spelling),
+        oldpwd: None,
+        first_sure_cd: None,
         temp_seq: 0,
         out_len: 0,
         cond: 0,
@@ -312,7 +318,10 @@ impl State {
         if parts.len() > MAX_PARTS {
             return Err(Why::Limit("more than 256 commands"));
         }
-        Ok(Flat { parts })
+        Ok(Flat {
+            parts,
+            sure_cd: st.first_sure_cd.take(),
+        })
     }
 }
 
@@ -1936,6 +1945,14 @@ fn ansi_c(word: &str, start: usize) -> Option<(String, usize)> {
     Some((String::from_utf8_lossy(&bytes).into_owned(), j + 1))
 }
 
+/// Whether a flattened part is `cd -`, its printing of the folder at most sent to `/dev/null`.
+fn back_to_oldpwd(text: &str) -> bool {
+    let mut words = text.split(' ').filter(|w| !w.is_empty());
+    words.next() == Some("cd")
+        && words.next() == Some("-")
+        && words.all(|w| matches!(w, ">/dev/null" | "1>/dev/null" | "2>/dev/null" | "2>&1"))
+}
+
 /// Quotes a literal value for the shell.
 fn quote(value: &str) -> String {
     // A leading `=` is zsh's `=cmd` path expansion, so such a word is quoted.
@@ -2327,7 +2344,7 @@ const GIT_READS: &[&str] = &["ls-files", "status", "diff", "log", "show", "rev-p
 /// of [`GIT_READS`] right after it (global options included), or names `.git` or a `GIT_…`
 /// variable anywhere.
 fn may_change_git(text: &str) -> bool {
-    if text.contains(".git") || text.contains("GIT_") {
+    if names_git_dir(text) || text.contains("GIT_") {
         return true;
     }
     let words: Vec<&str> = text.split(' ').collect();
@@ -2344,6 +2361,26 @@ fn may_change_git(text: &str) -> bool {
                             .iter()
                             .any(|o| a.starts_with(o))
                 }))
+    })
+}
+
+/// Whether `text` may name the `.git` entry: a path component that is `.git` itself, or one
+/// that may become it when the shell expands it (a glob, brace, escape, quote or expansion in a
+/// component that starts with `.` or spells `git`: `.g*`, `{.,}git`, `.gi\t`). A tracked file
+/// whose name only starts with `.git` (`.gitignore`, `.gitattributes`, `.github/x.yml`) is not
+/// the git folder: a listing of tracked files expanded into a later command (`wc -l $(git
+/// ls-files)` over a checkout with a `.gitignore`, gridcalc v0.1.54 ask 1) no longer reads as
+/// changing git.
+fn names_git_dir(text: &str) -> bool {
+    const EXPANDS: &[char] = &['*', '?', '[', '{', '\\', '$', '`', '\'', '"'];
+    text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '/' | '=' | ':' | ';' | '<' | '>' | '(' | ')' | '|' | '&')
+    })
+    .map(|component| component.trim_matches(['\'', '"']))
+    .any(|c| {
+        c == ".git"
+            || (c.contains(EXPANDS)
+                && (c.starts_with('.') || c.contains("git") || c.contains(".g")))
     })
 }
 
@@ -2650,6 +2687,11 @@ struct State {
     status_assigned: bool,
     scratch: Option<String>,
     cwd: Option<String>,
+    /// `$OLDPWD` while it is known: the folder a sure `cd` (see `sure_cd`) left, until anything
+    /// else may change directory or the script sets `OLDPWD`. `cd -` goes back there.
+    oldpwd: Option<String>,
+    /// The folder a sure `cd` as the line's first part entered ([`Flat::sure_cd`]).
+    first_sure_cd: Option<String>,
     temp_seq: usize,
     out_len: usize,
     /// Above zero inside a branch, loop body, group, chain, substitution or inner shell: code there
@@ -2725,6 +2767,12 @@ impl State {
         } else {
             (text, None)
         };
+        // `cd -` goes back to `$OLDPWD`, and prints it: while that folder is known, it is a
+        // `cd` there whose printing is dropped (only its output changes).
+        let text = match (self.oldpwd.as_deref(), back_to_oldpwd(&text)) {
+            (Some(old), true) => format!("cd {}", quote(old)),
+            _ => text,
+        };
         self.out_len += text.len() + 4;
         if self.out_len > MAX_OUTPUT {
             return None;
@@ -2742,6 +2790,7 @@ impl State {
         let plain_chain = self.cond == self.chain && self.next_and && matches!(sep, ";" | "&&");
         if let (true, ["cd", dir]) = (plain_chain, words.as_slice()) {
             let dir = literal(dir).filter(|d| !d.starts_with(['-', '~']) && !d.is_empty());
+            let left = self.cwd.clone();
             self.cwd = match (dir, self.cwd.take()) {
                 (Some(d), _) if d.starts_with('/') => Some(d),
                 (Some(d), Some(cwd)) => Some(format!("{}/{d}", cwd.trim_end_matches('/'))),
@@ -2759,12 +2808,18 @@ impl State {
                     super::host_disk::read_dir(d).is_ok()
                         && super::host_disk::symlink_metadata(Path::new(d).join(".")).is_ok()
                 });
+            // Only a `cd` that surely runs and succeeds sets `$OLDPWD` to a folder known here.
+            self.oldpwd = left.filter(|_| self.sure_cd);
+            if self.sure_cd && !self.dry && self.calling.is_empty() {
+                self.first_sure_cd = self.cwd.clone();
+            }
         } else if text
             .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
             .map(|w| w.trim_matches(['\'', '"']))
             .any(|w| matches!(w.rsplit('/').next(), Some("cd" | "pushd" | "popd")))
         {
             self.cwd = None;
+            self.oldpwd = None;
         }
         let line_breaks = std::mem::take(&mut self.line_breaks);
         parts.push(Part {
@@ -2782,6 +2837,7 @@ impl State {
         match name.split('[').next().unwrap_or(name) {
             "TMPDIR" | "TMP" | "TEMP" => self.tmp_overridden = true,
             "PWD" => self.cwd = None,
+            "OLDPWD" => self.oldpwd = None,
             "IFS" => self.ifs_changed = true,
             "PIPESTATUS" | "pipestatus" => self.status_assigned = true,
             n if n.starts_with("GIT_") => {
@@ -3171,6 +3227,7 @@ impl State {
                         self.scratch.clone().map(Value::Literal)
                     }
                     "PWD" => self.cwd.clone().map(Value::Literal),
+                    "OLDPWD" => self.oldpwd.clone().map(Value::Literal),
                     _ => None,
                 });
                 if len > 1 {
@@ -6549,6 +6606,12 @@ mod tests {
             "cp x .git/index",
             "export GIT_DIR=/x",
             "echo x | git apply",
+            "rm -rf .git",
+            "mv .g* /tmp",
+            "cp x '.git'/config",
+            "rm -rf {.,}git",
+            "cat .gi\\t/HEAD",
+            "cp x .g'i't/index",
         ] {
             assert!(may_change_git(t), "{t}");
         }
@@ -6559,6 +6622,9 @@ mod tests {
             "ls",
             "echo gitx",
             "cd src",
+            // Tracked files whose names start with `.git` are not the git folder.
+            "wc -l .gitignore .gitattributes .github/ci.yml src/app.js",
+            "cat \"$TMPDIR/x\"",
         ] {
             assert!(!may_change_git(t), "{t}");
         }

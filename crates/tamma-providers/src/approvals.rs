@@ -491,6 +491,7 @@ impl ReadPolicy {
         }
         .with_read_roots(readable_roots.clone())
         .with_test_commands(self.commands.clone())
+        .with_run_commits(self.revisions.clone())
         .with_sandbox_verified(eff_sandbox)
         .with_private_tmp_mounted(private_tmp_active)
         // The project's host lists are read (one short database read) only for shell
@@ -1798,18 +1799,23 @@ impl ReadPolicy {
         let run = scratch.map(|s| self.scratch_dir.as_deref().unwrap_or(s));
         let mut ctx = MatchContext::for_run(run.unwrap_or(cwd))
             .with_cwd(cwd)
+            .with_run_commits(self.revisions.clone())
             .with_sandbox_verified(editing.effective_sandbox_verified(req))
             .with_net(self.net.policy());
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
         }
         let cls = self.classify_shell(&ctx, command);
+        // A network request writes no file: its level, which the rules already held within the
+        // dial, is the whole of it. Classed here without the listener check, a request to the
+        // line's own server reads as a write to another service (gridcalc v0.1.54 asks 12, 18).
         shell_part_ids(&cls).into_iter().any(|id| {
             shipped_matrix().action_by_id(id).is_none_or(|a| {
-                a.verb.iter().zip(a.where_.iter()).any(|(v, w)| {
-                    matches!(v, ActionVerb::Write | ActionVerb::Delete)
-                        && (run.is_none() || *w != ActionWhere::In)
-                })
+                a.app != "net"
+                    && a.verb.iter().zip(a.where_.iter()).any(|(v, w)| {
+                        matches!(v, ActionVerb::Write | ActionVerb::Delete)
+                            && (run.is_none() || *w != ActionWhere::In)
+                    })
             })
         })
     }
@@ -2246,6 +2252,7 @@ impl ReadPolicy {
             .with_cwd(cwd)
             .with_read_roots(roots.iter().cloned())
             .with_test_commands(self.confirmed_commands(root))
+            .with_run_commits(self.revisions.clone())
             .with_sandbox_verified(sandbox_verified)
             .with_private_tmp_mounted(
                 self.private_tmp_mounted && sandbox_verified && scratch.is_some(),
@@ -2278,6 +2285,7 @@ impl ReadPolicy {
             || command.contains("wget")
         {
             let snap = crate::run_ports::cached_os_snapshot();
+            let line_ports = crate::local_service::ports_the_line_serves(command);
             let svc_ctx = crate::local_service::ServiceCheckContext {
                 run_root: raw_root,
                 cwd: Some(cwd),
@@ -2290,6 +2298,7 @@ impl ReadPolicy {
                 run_started_at: self.run_started_at,
                 current_uid: crate::local_service::current_effective_uid(),
                 tamma_endpoints: &tamma_endpoints,
+                line_ports: &line_ports,
             };
             if let Some(insp) = crate::local_service::inspect_shell_command(
                 &crate::run_ports::OsListenerProbe,
@@ -6552,21 +6561,14 @@ mod tests {
             worktree_edits: true,
             ..ReadPolicy::default()
         };
-        // The shell reader reads a process substitution as the pipe path `/dev/fd/63`, which
-        // the program opens: outside the project on macOS (`OutsideProject`), and on Linux,
-        // where `/dev/fd` links to `/proc/self/fd`, under `/proc`, which always asks
-        // (`AlwaysAsk`). Never remembered either way.
-        const PIPE: NotRememberable = if cfg!(target_os = "linux") {
-            NotRememberable::AlwaysAsk
-        } else {
-            NotRememberable::OutsideProject
-        };
+        // A process substitution's pipe (`diff <(ls) <(ls a)`, read as `/dev/fd/63`) is no file
+        // a read-only program opens outside the project since gridcalc v0.1.54 ask 8: the
+        // commands inside are read on their own, so the line is read whole.
         for (c, why) in [
             ("eval \"$x\"", NotRememberable::AlwaysAsk),
             ("sh -c \"$X\"", NotRememberable::AlwaysAsk),
             ("$CMD a", NotRememberable::AlwaysAsk),
             ("cat <(ls) > /tmp/x", NotRememberable::AlwaysAsk),
-            ("diff <(ls) <(ls a)", PIPE),
             ("ls `pwd`", NotRememberable::AlwaysAsk),
         ] {
             let r = ApprovalRequest {

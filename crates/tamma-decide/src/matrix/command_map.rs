@@ -132,6 +132,8 @@ pub enum ArgKind {
     LiteralOneOf { values: Vec<String> },
     /// Strictly `HEAD`, `@`, `HEAD~N`, `HEAD^...` (no `:`, `..`, `/`, `^{...}`).
     RevHeadRelative,
+    /// `HEAD`, or one of the run's own commits as a full id (`MatchContext::run_commits`).
+    RunCommit,
     /// Non-empty git rev/range without `:`, leading `-`, or lexical climb above repo top.
     RevNoColon,
     /// Safe local git branch name (`[A-Za-z0-9._/-]+`, no `..`, no leading `-`, not `HEAD`).
@@ -227,6 +229,11 @@ pub enum FormGuard {
     /// The run folder is a linked worktree (its git dir differs from the common dir), so moving
     /// its HEAD never moves the person's own checkout.
     RequiresLinkedWorktree,
+    /// The verified OS sandbox lets a signal reach only processes inside the same sandbox, so
+    /// a `kill` can only stop what this command itself started ([`signals_confined`]).
+    ///
+    /// [`signals_confined`]: crate::matrix::matcher::signals_confined
+    RequiresSignalConfined,
 }
 
 /// One option specification inside a [`CommandFormSpec`].
@@ -812,6 +819,11 @@ impl FormValidationHost for LexicalHost {
             ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
+            ArgKind::RunCommit => {
+                value == "HEAD"
+                    || (matches!(value.len(), 40 | 64)
+                        && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            }
             ArgKind::SafePattern | ArgKind::Text => true,
             _ => !value.is_empty(),
         }

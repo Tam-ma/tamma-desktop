@@ -202,6 +202,26 @@ options = [
 positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
 examples = { match = ["sort -u names.txt", "sort -n"] }
 
+# `sort … -o FILE`: the sorted lines written to FILE, a path in the run (its scratch folder
+# included), never outside, a secret or `.git` (gridcalc v0.1.54 ask 9:
+# `sort "$T/sorted.page.txt" -o "$T/p.s"`).
+[[form]]
+id = "sort.output"
+command = "sort"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["-o", "--output"]
+options = [
+  { names = ["-r", "-n", "-u", "-f", "-b", "-d", "-g", "-h", "-M", "-R", "-V", "-s", "-z", "--reverse", "--numeric-sort", "--unique", "--ignore-case", "--human-numeric-sort", "--version-sort"], arity = "flag" },
+  { names = ["-k", "-t"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--key", "--field-separator"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-o", "--output"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["sort a.txt -o b.txt", "sort -u -o out.txt a.txt"], not_match = ["sort a.txt -o /etc/hosts", "sort a.txt"] }
+
 [[form]]
 id = "uniq.read"
 command = "uniq"
@@ -326,8 +346,8 @@ options = [
   { names = ["--after-context", "--before-context", "--context", "--max-count"], arity = "separate_or_attached", value_kind = { kind = "int" } },
   { names = ["--include", "--exclude", "--exclude-dir"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
 ]
-positionals = { any = [{ kind = { kind = "safe_pattern" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["grep -n TODO src/app.js", "grep -E 'a|b' src/app.js", "grep -n '' src/app.js", "grep -rn x --include=*.js src"] }
+positionals = { any = [{ kind = { kind = "safe_pattern" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["grep -n TODO src/app.js", "grep -E 'a|b' src/app.js", "grep -n '' src/app.js", "grep -rn x --include=*.js src", "grep -c . /dev/null"] }
 
 [[form]]
 id = "grep.expr"
@@ -348,7 +368,7 @@ options = [
   { names = ["-e"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" }, cluster_tail = true },
   { names = ["--regexp"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" } },
 ]
-positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
 examples = { match = ["grep -n -e TODO src/app.js"] }
 
 [[form]]
@@ -1231,6 +1251,24 @@ double_dash = "forbidden"
 positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
 examples = { match = ["wait", "wait 0"] }
 
+# `kill` inside the verified macOS sandbox: Seatbelt lets a signal reach only processes in the
+# same sandbox, so whatever it is given it stops only what this command started (a server the
+# line ran in the background to test). Elsewhere `kill` stays `process.kill.other`.
+[[form]]
+id = "kill.same_sandbox"
+command = "kill"
+action_id = "process.stop.own"
+verb = ["execute"]
+where = ["in"]
+short_numeric_flag = true
+options = [
+  { names = ["-s", "-n"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["-TERM", "-KILL", "-INT", "-HUP", "-QUIT", "-USR1", "-USR2", "-SIGTERM", "-SIGKILL", "-SIGINT", "-SIGHUP", "-SIGQUIT"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_signal_confined"]
+examples = { match = ["kill 4312", "kill -9 4312", "kill -TERM %1", "kill -s TERM 4312"], not_match = ["kill", "kill -l"] }
+
 [[form]]
 id = "break.loop"
 command = "break"
@@ -1762,10 +1800,13 @@ action_id = "shell.run.local"
 verb = ["execute"]
 where = ["in"]
 allow_short_clusters = true
+# `-0` sets the input record separator (`-0`, `-00`, `-0777`; `-0pi` clusters it): it reads
+# no file and runs nothing of its own.
+short_numeric_flag = true
 options_after_positionals = false
 required_any_option = ["-e", "-E"]
 options = [
-  { names = ["-n", "-p", "-l", "-a", "-w"], arity = "flag" },
+  { names = ["-n", "-p", "-l", "-a", "-w", "-0"], arity = "flag" },
   { names = ["-e", "-E"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
   { names = ["-F"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
 ]
@@ -1784,17 +1825,19 @@ action_id = "shell.run.local"
 verb = ["execute"]
 where = ["in"]
 allow_short_clusters = true
+# `-0` as in `perl.eval` (`perl -0pi -e …`, `perl -0777 -pi -e …`).
+short_numeric_flag = true
 options_after_positionals = false
 required_all_options = ["-i"]
 required_any_option = ["-e", "-E"]
 options = [
-  { names = ["-i", "-n", "-p", "-l", "-a", "-w"], arity = "flag" },
+  { names = ["-i", "-n", "-p", "-l", "-a", "-w", "-0"], arity = "flag" },
   { names = ["-e", "-E"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
   { names = ["-F"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
 ]
 positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["perl -pi -e 's/a/b/' src/app.js", "perl -i -pe 's/a/b/' a.txt b.txt"], not_match = ["perl -pi -e 's/a/b/'", "perl -pi -e 's/a/b/' /etc/hosts", "perl -pi -e 's/a/b/' -", "perl -i.bak -pe 's/a/b/' a.txt", "perl -pe 's/a/b/' a.txt", "perl -pi -F -i.bak -e 's/a/b/' a.txt", "perl -pi -F -MPOSIX -e 's/a/b/' a.txt", "perl -pi -F -I/tmp -e 's/a/b/' a.txt"] }
+examples = { match = ["perl -pi -e 's/a/b/' src/app.js", "perl -i -pe 's/a/b/' a.txt b.txt", "perl -0pi -e 's/a/b/' a.txt", "perl -0777 -pi -e 's/a/b/' a.txt"], not_match = ["perl -pi -e 's/a/b/'", "perl -pi -e 's/a/b/' /etc/hosts", "perl -pi -e 's/a/b/' -", "perl -i.bak -pe 's/a/b/' a.txt", "perl -pe 's/a/b/' a.txt", "perl -pi -F -i.bak -e 's/a/b/' a.txt", "perl -pi -F -MPOSIX -e 's/a/b/' a.txt", "perl -pi -F -I/tmp -e 's/a/b/' a.txt"] }
 
 [[form]]
 id = "npm.test"
@@ -2209,9 +2252,9 @@ options = [
   { names = ["--format"], arity = "attached_only", value_kind = { kind = "literal_one_of", values = ["tar", "tgz", "tar.gz", "zip"] } },
   { names = ["--prefix"], arity = "attached_only", value_kind = { kind = "bare_name" } },
 ]
-positionals = { pre_dd = [{ kind = { kind = "literal_one_of", values = ["HEAD"] }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+positionals = { pre_dd = [{ kind = { kind = "run_commit" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
 guards = ["requires_same_repo", "requires_clean_index"]
-examples = { match = ["git archive HEAD", "git archive HEAD src"], not_match = ["git archive -o /tmp/x.tar HEAD", "git archive --remote=x HEAD", "git archive HEAD~3"] }
+examples = { match = ["git archive HEAD", "git archive HEAD src"], not_match = ["git archive -o /tmp/x.tar HEAD", "git archive --remote=x HEAD", "git archive HEAD~3", "git archive main"] }
 
 [[form]]
 id = "git.worktree.list"

@@ -273,7 +273,11 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   `CI=1 $(ls)`, `if $(ls)`), not given to a runner (`eval`, `sh -c`, `xargs`, `source`) or an
   interpreter (`python3`, `node`, `perl`, `ruby`, `php`, `lua`, `awk`, `osascript`), and the
   model maps the outer action to a project glob
-  the engine checks (`fs.read src/**` for `cat $(ls src)`). A file's content (`$(cat list)`) is
+  the engine checks (`fs.read src/**` for `cat $(ls src)`). A path the model gives as the
+  call's own `$(git ls-files)`, as written, stands for the files that listing names, read from
+  the index as the shell reader expands it (#584), and bounds it without a glob; every other
+  listing still needs one (gridcalc v0.1.54 ask 1, which the judge escalated for want of a
+  glob). A file's content (`$(cat list)`) is
   any text and is never bounded. A redirection anywhere in the command (`<f $(ls)`, which may
   stand before the program), `coproc`, `time` (`time -p`) and a versioned interpreter
   (`python3.12`, `lua5.4`, `node22`) count as running the output too. A program's name is

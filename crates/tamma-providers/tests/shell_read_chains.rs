@@ -363,11 +363,17 @@ fn adversarial_lines_still_ask() {
             ),
             ("cat > notes.txt <<'EOF'\nhello\nEOF", "fs.write", true),
             ("cat <<EOF\n$(rm -rf x)\nEOF", "fs.delete.untracked", true),
-            // Process substitution is read: each `<(…)` is a part, and its pipe (`/dev/fd/63`) a
-            // path outside the folder, so the read asks.
+            // Process substitution is read: each `<(…)` is a part. `diff` reads the pipes it is
+            // handed (`/dev/fd/63`), which carry only what the parts read (gridcalc v0.1.54 ask 8),
+            // so the line is the parts' reads and runs.
             (
                 "diff <(cat package.json) <(cat README.md)",
-                "fs.read.outside",
+                "fs.read",
+                false,
+            ),
+            (
+                "diff <(cat package.json) <(cat ~/.ssh/id_rsa)",
+                "fs.read.secrets",
                 true,
             ),
             // `printf -v` does set the loop variable: its value is unknown.
@@ -965,9 +971,11 @@ fn tabby_currency_must_ask_lines_still_ask() {
         ..edits.clone()
     };
     for (policy, line) in [
-        // Code that is not the confirmed check, before a read of what it wrote.
+        // Code that is not the confirmed check, before a read of what it wrote: floored with no
+        // sandbox. Inside the verified macOS/Linux sandbox it runs (owner's rule, gridcalc
+        // v0.1.54; see `the_floor_is_off_only_inside_the_verified_sandbox`).
         (
-            &sandboxed,
+            &edits,
             "node scripts/x.mjs > \"$TMPDIR/x.txt\" 2>&1; grep -c ok \"$TMPDIR/x.txt\"",
         ),
         // The check writing outside the run.
@@ -1008,11 +1016,12 @@ fn tabby_currency_must_ask_lines_still_ask() {
         assert!(asks, "{line}: {action}");
     }
     // A process substitution is read (#584): `$TMPDIR` is the scratch folder, never a write
-    // outside, and its pipe (`/dev/fd/63`) is a path outside the folder, so the read asks.
+    // outside. Its pipe (`/dev/fd/63`) carries only what its part read (gridcalc v0.1.54), so
+    // with no sandbox the line asks for the read after the check's write (write-then-read).
     let line = "npm test > \"$TMPDIR/ref.txt\" 2>&1; grep -v -f <(grep -B0 \"\" /dev/null) \"$TMPDIR/ref.txt\"";
     assert_eq!(
         run.decide(&edits, &bash(line)),
-        ("fs.read.outside".to_owned(), true)
+        ("shell.run".to_owned(), true)
     );
     // The person's question is never an approval a dial answers.
     let ask = ApprovalRequest {
@@ -1105,10 +1114,10 @@ fn a_patch_diff_with_a_secret_staged_asks() {
 
 /// The v0.1.46 asks that #579 leaves to the person (tabby-currency seq 713, 1126, 1171, 1213,
 /// 1239, 1268, 1297), rebuilt from their audited parts and decided on the turn each was recorded
-/// on, with the sandbox verified. Each still asks, for the reason it was recorded with:
+/// on. Without a verified sandbox each still asks, for the reason it was recorded with (inside
+/// it, since gridcalc v0.1.54, the edit-turn rows run: the owner's rule lifts the floor there):
 /// - after code ran (`node …`, or the check after an in-run write), the read is floored (H17,
-///   `write_then_read`), even in the sandbox: the run's own `.env` files are readable there,
-///   and a link the code makes could rename one;
+///   `write_then_read`);
 /// - after a move (`git mv`, `mv`), likewise (`write_then_read`);
 /// - on a read-only turn, project code (`node …`) asks on its own.
 #[test]
@@ -1168,9 +1177,40 @@ fn the_v0146_asks_left_after_579_still_ask_for_their_recorded_reason() {
             true,
         ),
     ];
-    for (seq, policy, line, floored) in rows {
+    // Owner's rule (gridcalc v0.1.54, docs/spec/SHELL-WRITE-THEN-READ.md): inside the verified
+    // macOS/Linux sandbox the write-then-read floor is gone. The edit-turn rows, which H17 alone
+    // raised, run there; they keep their recorded reason with no sandbox, checked below. The
+    // read-only rows still ask, for project code out of the step's scope.
+    let sandbox_lifts_floor = cfg!(any(target_os = "macos", target_os = "linux"));
+    let ro_unsandboxed = ReadPolicy {
+        sandbox_verified: false,
+        ..ro.clone()
+    };
+    let edits_unsandboxed = ReadPolicy {
+        sandbox_verified: false,
+        ..edits.clone()
+    };
+    for (seq, sandboxed, line, floored) in rows {
         let req = bash(&run.fill(&line));
-        assert!(run.decide(policy, &req).1, "seq {seq} runs: {line}");
+        let runs_sandboxed = sandboxed.worktree_edits && sandbox_lifts_floor;
+        assert_eq!(
+            !run.decide(sandboxed, &req).1,
+            runs_sandboxed,
+            "seq {seq} sandboxed: {line}"
+        );
+        let unsandboxed = if sandboxed.worktree_edits {
+            &edits_unsandboxed
+        } else {
+            &ro_unsandboxed
+        };
+        assert!(run.decide(unsandboxed, &req).1, "seq {seq} runs: {line}");
+        if runs_sandboxed {
+            // With no sandbox the project code before the read asks on its own (`no_sandbox`);
+            // the recorded H17 reason was the sandbox's, which is lifted.
+            continue;
+        }
+        let policy = sandboxed;
+        let floored = floored && !sandbox_lifts_floor;
         let d = policy.classify_decision("", "", Some(&run.worktree), &req);
         let h17 = d
             .action
@@ -1200,4 +1240,28 @@ fn the_v0146_asks_left_after_579_still_ask_for_their_recorded_reason() {
             }
         }
     }
+}
+
+/// Owner's rule (gridcalc v0.1.54): code that is not the confirmed check, then a read of what it
+/// wrote into the run's scratch folder, runs inside the verified macOS/Linux sandbox and asks
+/// without one.
+#[test]
+fn the_floor_is_off_only_inside_the_verified_sandbox() {
+    let run = Run::new("flooroff");
+    let edits = ReadPolicy {
+        worktree_edits: true,
+        ..run.policy(CHECKS)
+    };
+    let sandboxed = ReadPolicy {
+        sandbox_verified: true,
+        ..edits.clone()
+    };
+    let line = "node scripts/x.mjs > \"$TMPDIR/x.txt\" 2>&1; grep -c ok \"$TMPDIR/x.txt\"";
+    assert!(run.decide(&edits, &bash(line)).1, "{line}");
+    let (action, asks) = run.decide(&sandboxed, &bash(line));
+    assert_eq!(
+        asks,
+        !cfg!(any(target_os = "macos", target_os = "linux")),
+        "{line}: {action}"
+    );
 }

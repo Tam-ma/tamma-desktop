@@ -217,6 +217,12 @@ pub struct MatchContext {
     /// `--no-ext-diff --no-textconv` leave on (a clean filter an attributes file names, an
     /// fsmonitor hook). Defaults to `false`.
     pub git_no_other_program: bool,
+    /// The run's own commits, as full ids (the run's base and the change under review): a
+    /// commit a form may name besides `HEAD` ([`ArgKind::RunCommit`]). Set by the caller.
+    pub run_commits: Vec<String>,
+    /// The folder the line's first part surely enters with `cd` ([`super::normalize::Flat::sure_cd`]),
+    /// set only for the whole-line pass: later parts never run where the line started.
+    pub(crate) sure_first_cd: Option<PathBuf>,
     pub facts: FactSet,
     pub log_fallbacks: bool,
     /// The project's approved, warned and blocked hosts and this computer's secret HMACs, for
@@ -276,6 +282,8 @@ impl Default for MatchContext {
             private_tmp_mounted: false,
             git_no_diff_program: false,
             git_no_other_program: false,
+            run_commits: Vec::new(),
+            sure_first_cd: None,
             facts: FactSet::new(),
             log_fallbacks: true,
             net: crate::netscan::NetPolicy::default(),
@@ -538,6 +546,12 @@ impl MatchContext {
     pub(crate) fn url_matches_run_listener(&self, u: &super::local_hosts::ParsedUrlTarget) -> bool {
         self.run_listeners.iter().any(|t| t.matches_url(u))
     }
+    /// The run's own commits as full ids ([`Self::run_commits`]).
+    pub fn with_run_commits(mut self, commits: Vec<String>) -> Self {
+        self.run_commits = commits;
+        self
+    }
+
     pub fn with_sandbox_verified(mut self, verified: bool) -> Self {
         self.sandbox_verified = verified;
         self
@@ -5736,9 +5750,14 @@ fn classify_bash(
         super::normalize::Split::Parts(_) => None,
     };
     let joined = flat.as_ref().map(|f| f.joined());
+    let mut whole_ctx = ctx.clone();
+    whole_ctx.sure_first_cd = flat
+        .as_ref()
+        .and_then(|f| f.sure_cd.as_deref())
+        .map(PathBuf::from);
     let mut whole = classify_bash_depth(
         matrix,
-        ctx,
+        &whole_ctx,
         joined.as_deref().unwrap_or(command),
         map,
         resolver,
@@ -7753,6 +7772,8 @@ fn classify_bash_depth(
 
     let mut current_ctx = ctx.clone();
     current_ctx.log_fallbacks = false;
+    // Only the whole line's own first part may be the sure `cd`: no part read below inherits it.
+    let sure_first = current_ctx.sure_first_cd.take();
     // H7 / H18: Track candidate working directories reachable at this point in the command.
     // `cd` NEVER drops earlier cwds (`X || cd D && Y` can skip `cd D` when `X` succeeds), so
     // every `cd`/`pushd`/`popd` appends its resulting cwd(s) while keeping all prior cwds active.
@@ -7806,6 +7827,14 @@ fn classify_bash_depth(
     let mut prior_spared_check = false;
     let mut spared_read = false;
     let mut other_change = false;
+    // Owner's rule (v0.1.54 gridcalc): inside the verified OS sandbox (Seatbelt on macOS,
+    // bubblewrap/Landlock on Linux) the write-then-read floor never applies. The sandbox keeps
+    // every read, through any link a part of the line made, inside the run's read roots and
+    // every write inside the run (`tamma-sandbox`
+    // `a_script_written_into_the_run_reads_nothing_outside_even_through_links`), which is all the
+    // floor stood for. Without a verified sandbox, and on any other platform, the floor stays
+    // (docs/spec/SHELL-WRITE-THEN-READ.md).
+    let s1_confined = s1_confined_by_sandbox(ctx);
 
     let all_and_or_pipe = prepared_segments
         .iter()
@@ -7822,7 +7851,9 @@ fn classify_bash_depth(
         probe_first.cwd = active_cwds.first().cloned().flatten();
         if let Some(cd_res) = try_apply_dir_change(seg_clean, &mut probe_first) {
             cd_count = cd_count.saturating_add(1);
-            if prior_mutated_general || prior_git_stage_or_commit || prior_ran_code {
+            if !s1_confined
+                && (prior_mutated_general || prior_git_stage_or_commit || prior_ran_code)
+            {
                 any_opaque = true;
                 consider(bash_fallback(
                     matrix,
@@ -7893,7 +7924,20 @@ fn classify_bash_depth(
                     infer_path_scope(&rp, &current_ctx) == Some("run")
                         && super::host_disk::read_dir(dir).is_ok()
                 });
-            if can_advance_and_chain {
+            // The line's first part is a `cd` the reader found sure to run and succeed (a folder
+            // that is there and can be entered, outside any branch, loop or function): nothing
+            // after it runs where the line started, whatever separates the parts.
+            let sure_first_cd = depth == 0
+                && seg_idx == 0
+                && cd_res.env_assignments.is_empty()
+                && active_cwds.len() == 1
+                && new_cwds.len() == 1
+                && sure_first.as_deref().is_some_and(|sure| {
+                    new_cwds[0]
+                        .as_deref()
+                        .is_some_and(|dir| normalize_path(dir) == normalize_path(sure))
+                });
+            if can_advance_and_chain || sure_first_cd {
                 active_cwds = new_cwds;
             } else {
                 for nc in new_cwds {
@@ -7929,7 +7973,7 @@ fn classify_bash_depth(
         let prior_state_change =
             (prior_mutated_general || prior_git_stage_or_commit || prior_ran_code)
                 && !segment_reads_no_files(matrix, seg_clean);
-        if prior_state_change && !s1_in_trailing_git_run {
+        if prior_state_change && !s1_in_trailing_git_run && !s1_confined {
             let allowed_trailing_git = map.allows_s1_git_commit_push_chain()
                 && !prior_mutated_general
                 && prior_git_stage_or_commit
@@ -8092,7 +8136,7 @@ fn classify_bash_depth(
             active_cwds.push(outside_unknown_cwd.clone());
         }
     }
-    if spared_read && other_change {
+    if spared_read && other_change && !s1_confined {
         let mut fb = bash_fallback(matrix, ctx, resolver, any_elevated, true, 0, 1);
         fb.command_shape = Some(build_command_shape(
             &[],
@@ -8407,6 +8451,58 @@ fn segment_has_file_redirect(seg_clean: &str) -> bool {
             .input_targets
             .iter()
             .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
+}
+
+/// Whether the verified OS sandbox confines what a line writes and then reads, so the
+/// write-then-read floor (S1) does not apply: the sandbox is verified for this command, on
+/// macOS or Linux, where `tamma-sandbox` proves a script the line wrote reads nothing outside
+/// the run, even through links it placed. Elsewhere the floor stays, verified or not.
+/// Whether the verified OS sandbox keeps every signal the command sends inside the sandbox:
+/// macOS Seatbelt allows `signal` only to `(target same-sandbox)` (`tamma-sandbox` `macos.rs`),
+/// so `kill`, whatever process id it is given, can only stop a process this command started.
+/// Linux is left out: its reduced mode scopes signals only where Landlock ABI 6 is there.
+pub(crate) fn signals_confined(ctx: &MatchContext) -> bool {
+    cfg!(target_os = "macos") && ctx.sandbox_verified
+}
+
+fn s1_confined_by_sandbox(ctx: &MatchContext) -> bool {
+    cfg!(any(target_os = "macos", target_os = "linux")) && ctx.sandbox_verified
+}
+
+/// Whether `tar`'s one `-C`/`--directory` folder resolves under the run's scratch folder,
+/// with links followed. No folder, more than one, or one anywhere else is not.
+fn tar_extracts_into_scratch(argv: &[String], ctx: &MatchContext) -> bool {
+    let Some(scratch) = ctx.scratch_root.as_deref() else {
+        return false;
+    };
+    let mut dirs = Vec::new();
+    let mut args = argv.iter().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--" {
+            break;
+        }
+        if a == "-C" || a == "--directory" {
+            match args.next() {
+                Some(d) => dirs.push(d.as_str()),
+                None => return false,
+            }
+        } else if let Some(d) = a.strip_prefix("--directory=") {
+            dirs.push(d);
+        } else if !a.starts_with("--") && a.starts_with('-') && a.contains('C') {
+            // `-C` inside a cluster (`-xC dir`, `-xCdir`): not read here.
+            return false;
+        }
+    }
+    let [dir] = dirs.as_slice() else {
+        return false;
+    };
+    let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+    let resolved = resolve_logical_paths_ctx(dir, cwd, ctx);
+    !resolved.is_empty()
+        && !ctx.is_path_budget_exceeded()
+        && resolved
+            .iter()
+            .all(|r| !r.unplaceable && canonicalize_if_exists(r.path.clone()).starts_with(scratch))
 }
 
 /// Whether `path` has another name too (a hard link; a folder always has). A missing file has none.
@@ -13059,6 +13155,16 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::Literal { value: expected } => value == expected,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::RevHeadRelative => is_head_relative_rev(value),
+            ArgKind::RunCommit => {
+                value == "HEAD"
+                    || (matches!(value.len(), 40 | 64)
+                        && value.bytes().all(|b| b.is_ascii_hexdigit())
+                        && self
+                            .eff_ctx
+                            .run_commits
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(value)))
+            }
             ArgKind::RevNoColon => {
                 if value.is_empty() || value.starts_with('-') || value.contains(':') {
                     return false;
@@ -13156,6 +13262,9 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::PathOrStdio => {
                 value == "-"
                     || value == "/dev/null"
+                    // A process substitution's pipe (`diff <(sort a) <(sort b)`), read by a
+                    // program that only reads: the commands inside are classified on their own.
+                    || (read_only && value == super::normalize::PROCESS_PIPE)
                     || self.validate_path_in_project(value, false, false, read_only)
             }
             ArgKind::AwkFileOperand => {
@@ -13335,6 +13444,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     .is_some_and(|project| project.git_dir == run.git_dir);
                 !own && run.git_dir != run.common_dir
             }
+            FormGuard::RequiresSignalConfined => signals_confined(self.eff_ctx),
         }
     }
 
@@ -13510,6 +13620,11 @@ fn classify_bash_segment_inner(
         },
         has_subcommands,
     );
+    // `kill` only sends a signal: whichever process or option a value not known here names,
+    // inside a sandbox that confines signals it reaches only what this command started.
+    if raw_cmd0 == "kill" && *unknown == Unknown::Action && signals_confined(ctx) {
+        *unknown = Unknown::Nothing;
+    }
 
     // Apply `env -C DIR` / `env --chdir DIR` override before git global option peeling and all
     // path resolution so `env -C ~ rm -rf Documents` / `env -C ~ sed -i 1d .zshrc` resolve in DIR.
@@ -13723,6 +13838,11 @@ fn classify_bash_segment_inner(
         }
     }
     infer_bash_facts(cmd0, argv, eff_ctx, &mut facts);
+    // A signal sent inside a sandbox that confines signals reaches only this command's own
+    // processes ([`signals_confined`]).
+    if cmd0 == "kill" && signals_confined(eff_ctx) && !facts.contains_key("process.owner") {
+        facts.set("process.owner", "run");
+    }
     // `git init` (`git.init`) is in the run's own folder only when it runs exactly there: no
     // git global option before `init` (`-C`, `--git-dir`, `--work-tree`, `-c`, …), no
     // `env -C`, the folder is the run root itself (not a subfolder, not `.git`), and it has no
@@ -13837,7 +13957,10 @@ fn classify_bash_segment_inner(
                 && (!is_git_readonly_subcommand(argv)
                     || (!pg.no_optional_locks && git_subcommand_may_refresh_index(argv))))
     });
+    // Any option a value could make `kill` take still only sends a signal, which a sandbox that
+    // confines signals keeps to this command's own processes.
     let opt_inject = !is_confirmed_project_command
+        && !(raw_cmd0 == "kill" && signals_confined(eff_ctx))
         && args_may_inject_option(
             raw_cmd0,
             &stripped.argv,
@@ -14816,7 +14939,18 @@ fn classify_bash_segment_inner(
         && perl_is_in_place(argv)
         && !(phase_a_form.as_deref() == Some("perl.inplace.eval")
             && perl_in_place_has_no_suffix(argv));
-    let is_archive_extract = is_archive_extraction_command(cmd0, argv);
+    // `tar -x` the map read as `tar.extract` (no `-P`, no program run) into a folder under the
+    // run's scratch folder, inside the verified OS sandbox: whatever the archive holds, its
+    // members land under that folder (tar strips a leading `/` and refuses `..` without `-P`),
+    // and the sandbox keeps every write in the run and every read in its read roots, through
+    // any link a member makes. So it is the write into scratch it names, not a script
+    // (gridcalc v0.1.54 ask 15: `git archive <base> | tar -x -C "$TMPDIR/base"`). Into the
+    // checkout, or unsandboxed, it stays a script.
+    let is_archive_extract = is_archive_extraction_command(cmd0, argv)
+        && !(cmd0 == "tar"
+            && phase_a_form.as_deref() == Some("tar.extract")
+            && s1_confined_by_sandbox(eff_ctx)
+            && tar_extracts_into_scratch(argv, eff_ctx));
 
     // `rg --pre <cmd>` / `--pre=<cmd>`: execute preprocessor command (floor >= 85, never `fs.read` 1).
     let rg_pre_cmds = if cmd0 == "rg" {
@@ -15116,7 +15250,12 @@ fn classify_bash_segment_inner(
         let path_args = extract_read_command_paths(cmd0, argv);
         let mut worst_scope: Option<&str> = None;
         let cwd = eff_ctx.cwd.as_deref().or(eff_ctx.run_root.as_deref());
-        for p in &path_args {
+        // A process substitution's pipe (`diff <(sort a) <(sort b)`) is no file: the commands
+        // inside are classified on their own.
+        for p in path_args
+            .iter()
+            .filter(|p| *p != super::normalize::PROCESS_PIPE)
+        {
             let read_cls = classify_read(matrix, eff_ctx, p, resolver);
             if read_cls.level > 1 {
                 let mut elevated_read = read_cls;
