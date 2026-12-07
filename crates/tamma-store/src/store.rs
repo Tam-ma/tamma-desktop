@@ -21,6 +21,7 @@ use crate::error::{Result, StoreError};
 use crate::migrations;
 use crate::projection;
 use crate::query::{self, EventPage, EventQuery, Snapshot, SyncResponse};
+use crate::shred::{self, Keyring, Opener, ShredReport, ShredScope};
 use crate::telemetry::{
     CheckpointMode, CheckpointReport, EventFamily, EventGrowth, EventStats, StatsState,
     StoreTelemetry,
@@ -141,6 +142,7 @@ struct Inner {
     readers: Mutex<Vec<Connection>>,
     hints: broadcast::Sender<Seq>,
     blobs: BlobFiles,
+    keys: Arc<Keyring>,
     reconcile: ReconcileReport,
     stats: Arc<Mutex<StatsState>>,
     last_checkpoint: Mutex<Option<CheckpointReport>>,
@@ -205,6 +207,9 @@ pub struct ReplaySession {
     checkpoints: BTreeMap<Seq, Connection>,
     next_checkpoint: u64,
     interval: u64,
+    /// The keyring epoch the folded state was read at; a shred since then starts over, so no
+    /// erased payload survives in a session's projection or snapshots.
+    epoch: Option<u64>,
 }
 
 impl fmt::Debug for ReplaySession {
@@ -226,6 +231,7 @@ impl ReplaySession {
             checkpoints: BTreeMap::new(),
             next_checkpoint: REPLAY_CHECKPOINT_INTERVAL,
             interval: REPLAY_CHECKPOINT_INTERVAL,
+            epoch: None,
         })
     }
 
@@ -279,6 +285,11 @@ impl ReplaySession {
     }
 
     fn fold_to(&mut self, store: &Store, target: Seq) -> Result<Seq> {
+        let epoch = store.inner.keys.epoch();
+        if self.epoch.is_some_and(|e| e != epoch) {
+            *self = ReplaySession::new()?;
+        }
+        self.epoch = Some(epoch);
         let through = target.min(store.head()?);
         if through < self.cursor {
             self.restore_before(through)?;
@@ -286,8 +297,10 @@ impl ReplaySession {
         let all = EventFilter::all();
         while self.cursor < through {
             let after = self.cursor;
-            let batch = store
-                .read(|conn| query::matching_events(conn, &all, after, through, REPLAY_BATCH))?;
+            let batch = store.read(|conn| {
+                let mut opener = Opener::new(&store.inner.keys);
+                query::matching_events(conn, &all, after, through, REPLAY_BATCH, &mut opener)
+            })?;
             let Some(last) = batch.last() else {
                 break;
             };
@@ -372,6 +385,7 @@ impl Store {
         let store_id = ensure_store_id(&conn)?;
         let blobs = BlobFiles::new(blobs_dir)?;
         let reconcile = reconcile_blobs(&conn, &blobs)?;
+        let keys = Arc::new(Keyring::load(&conn)?);
 
         let (tx, rx) = mpsc::sync_channel::<Job>(config.writer_queue);
         let thread = std::thread::Builder::new()
@@ -397,6 +411,7 @@ impl Store {
                 readers: Mutex::new(Vec::new()),
                 hints,
                 blobs,
+                keys,
                 reconcile,
                 stats: Arc::new(Mutex::new(StatsState::default())),
                 last_checkpoint: Mutex::new(None),
@@ -482,9 +497,10 @@ impl Store {
         append::prepare(&mut req)?;
         let hints = self.inner.hints.clone();
         let stats = self.inner.stats.clone();
+        let keys = self.inner.keys.clone();
         self.on_writer(move |conn| {
             let started = std::time::Instant::now();
-            let outcome = append::commit(conn, &req)?;
+            let outcome = append::commit(conn, &req, &keys)?;
             if !outcome.events.is_empty() {
                 lock(&stats).record(outcome.events.len() as u64, started.elapsed());
             }
@@ -502,13 +518,21 @@ impl Store {
     /// Keyset page of matching events (≤ 128, within the page byte budget).
     pub fn read_page(&self, q: &EventQuery) -> Result<EventPage> {
         let budget = self.inner.config.page_byte_budget;
-        self.read(|c| query::read_page(c, q, budget))
+        self.read(|c| query::read_page(c, q, budget, &mut Opener::new(&self.inner.keys)))
     }
 
     /// Delta-or-snapshot cursor sync.
     pub fn sync(&self, filter: &EventFilter, after_seq: Seq) -> Result<SyncResponse> {
         let budget = self.inner.config.page_byte_budget;
-        self.read(|c| query::sync(c, filter, after_seq, budget))
+        self.read(|c| {
+            query::sync(
+                c,
+                filter,
+                after_seq,
+                budget,
+                &mut Opener::new(&self.inner.keys),
+            )
+        })
     }
 
     /// Current projected state.
@@ -526,6 +550,50 @@ impl Store {
     /// effects. Returns the snapshot and its digest.
     pub fn state_at(&self, target: Seq) -> Result<(Snapshot, String)> {
         ReplaySession::new()?.state_at(self, target)
+    }
+
+    /// Erases one project's or person's local data for good (crypto-shredding).
+    ///
+    /// Deletes the scope's data key (so every event sealed under it reads back as an erased
+    /// tombstone), its command receipts, the blobs only it referenced (index rows and files),
+    /// and every projection row derived from it (the read models are rebuilt from the log
+    /// without it). Then truncates the WAL and vacuums with `secure_delete` on, so neither the
+    /// key nor erased projection content stays in a free page or WAL frame, and appends a
+    /// `STORE.SCOPE.SHREDDED` audit event with the scope hash and counts only. `dcb_events`
+    /// itself is never updated or deleted.
+    pub fn shred_scope(&self, scope: ShredScope) -> Result<ShredReport> {
+        let keys = self.inner.keys.clone();
+        let files = self.inner.blobs.clone();
+        let hints = self.inner.hints.clone();
+        self.on_writer(move |conn| {
+            let previous: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
+            conn.pragma_update(None, "secure_delete", "ON")?;
+            let result = (|| {
+                let (mut report, victims) = shred::commit(conn, &keys, &scope)?;
+                keys.mark_shredded(&report.scope_hash);
+                let _ = hints.send(report.audit_seq);
+                for digest in victims {
+                    if let Err(e) = files.remove(&digest) {
+                        tracing::warn!(digest = %digest, error = %e, "failed to unlink an erased blob");
+                    }
+                }
+                report.compacted = shred::compact(conn)?;
+                Ok(report)
+            })();
+            let _ = conn.pragma_update(None, "secure_delete", previous);
+            result
+        })
+    }
+
+    /// Erases one project's local data: [`Store::shred_scope`] for `project:<id>`.
+    pub fn shred_project(&self, project_id: &str) -> Result<ShredReport> {
+        self.shred_scope(ShredScope::project(project_id)?)
+    }
+
+    /// Erases one person's local data outside any project: [`Store::shred_scope`] for
+    /// `user:<principal>`.
+    pub fn shred_user(&self, principal: &PrincipalId) -> Result<ShredReport> {
+        self.shred_scope(ShredScope::user(principal.as_str())?)
     }
 
     pub fn receipt(

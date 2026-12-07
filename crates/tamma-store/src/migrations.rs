@@ -27,6 +27,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0005_dcb_events_no_replace",
         include_str!("migrations/0005_dcb_events_no_replace.sql"),
     ),
+    (
+        "0006_shred_keys",
+        include_str!("migrations/0006_shred_keys.sql"),
+    ),
 ];
 
 /// SQL that creates only the projection read models (used for in-memory historical replay).
@@ -90,7 +94,8 @@ mod tests {
             vec![
                 "0003_command_receipts",
                 "0004_blobs",
-                "0005_dcb_events_no_replace"
+                "0005_dcb_events_no_replace",
+                "0006_shred_keys"
             ]
         );
         assert!(migrate(&mut conn).unwrap().is_empty());

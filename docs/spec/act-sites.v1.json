@@ -4518,6 +4518,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-store/src/append.rs",
+      "function": "link_blobs",
+      "kind": "durable_state",
+      "site": "stmt.execute(params![digest, scope])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-store/src/append.rs",
       "function": "pin_blobs",
       "kind": "durable_state",
       "site": ".execute([digest])?;"
@@ -4625,6 +4633,92 @@
       "function": "apply",
       "kind": "durable_state",
       "site": ".execute(params![spec.table, REDUCER_VERSION, seq])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "blobs_deleted += tx.execute(\"DELETE FROM blobs WHERE digest = ?1\", [digest])? as u64;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "let key_destroyed = tx.execute(\"DELETE FROM shred_keys WHERE scope_hash = ?1\", [&hash])? > 0;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "receipts_deleted += tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM blob_scopes WHERE scope_hash = ?1\", [&hash])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM projection_cursors\", [])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute(&format!(\"DELETE FROM {}\", spec.table), [])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "compact",
+      "kind": "durable_state",
+      "site": "conn.execute_batch(\"VACUUM\")?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "create_key",
+      "kind": "durable_state",
+      "site": ".execute(params!["
     },
     {
       "count": 1,

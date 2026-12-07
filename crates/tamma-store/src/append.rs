@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::blob::is_valid_digest;
 use crate::error::{Result, StoreError};
+use crate::shred::{self, Keyring, Sealer};
 use crate::{projection, query};
 
 /// Most events a single command may append.
@@ -105,6 +106,7 @@ pub fn prepare(req: &mut AppendRequest) -> Result<()> {
     }
     for event in &mut req.events {
         event.validate()?;
+        shred::check_reserved(&event.payload)?;
     }
     if let Some(boundary) = &req.boundary {
         boundary.validate()?;
@@ -199,13 +201,21 @@ fn pin_blobs(conn: &Connection, digests: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn insert_event(
+/// An appended event as its reducers and caller see it (plaintext), and the scope its stored
+/// payload was sealed under.
+pub(crate) struct Inserted {
+    pub event: StoredEvent,
+    pub scope_hash: Option<String>,
+}
+
+pub(crate) fn insert_event(
     conn: &Connection,
     event: &NewEvent,
     command: Option<&CommandIdentity>,
     default_correlation: Uuid,
     recorded_at: &str,
-) -> Result<StoredEvent> {
+    sealer: &mut Sealer<'_>,
+) -> Result<Inserted> {
     let event_id = Uuid::now_v7();
     let correlation_id = event.correlation_id.unwrap_or(default_correlation);
     let payload = if event.payload.is_null() {
@@ -213,6 +223,13 @@ fn insert_event(
     } else {
         event.payload.clone()
     };
+    let (stored_payload, scope_hash) = sealer.seal(
+        conn,
+        event_id,
+        event,
+        &payload,
+        command.map(|c| c.principal.as_str()),
+    )?;
     conn.prepare_cached(
         "INSERT INTO dcb_events
            (event_id, type, schema_version, recorded_at, correlation_id, causation_id,
@@ -228,7 +245,7 @@ fn insert_event(
         event.causation_id.map(|u| u.to_string()),
         command.map(|c| c.command_id.to_string()),
         command.map(|c| c.principal.as_str().to_owned()),
-        serde_json::to_string(&payload)?,
+        stored_payload,
     ])?;
     let seq = Seq::from_sql(conn.last_insert_rowid())?;
     let mut tag_stmt = conn.prepare_cached(
@@ -237,22 +254,43 @@ fn insert_event(
     for tag in &event.tags {
         tag_stmt.execute(params![seq.as_sql(), tag.key, tag.value])?;
     }
-    Ok(StoredEvent {
-        seq,
-        event_id,
-        event_type: event.event_type.clone(),
-        schema_version: event.schema_version,
-        recorded_at: recorded_at.to_owned(),
-        correlation_id,
-        causation_id: event.causation_id,
-        command_id: command.map(|c| c.command_id.as_uuid()),
-        payload,
-        tags: event.tags.clone(),
+    Ok(Inserted {
+        event: StoredEvent {
+            seq,
+            event_id,
+            event_type: event.event_type.clone(),
+            schema_version: event.schema_version,
+            recorded_at: recorded_at.to_owned(),
+            correlation_id,
+            causation_id: event.causation_id,
+            command_id: command.map(|c| c.command_id.as_uuid()),
+            payload,
+            tags: event.tags.clone(),
+        },
+        scope_hash,
     })
 }
 
+/// Records which scopes referenced each blob, so erasing a scope can remove its blobs.
+fn link_blobs(conn: &Connection, digests: &[String], scopes: &[String]) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO blob_scopes (digest, scope_hash) VALUES (?1, ?2)
+         ON CONFLICT (digest, scope_hash) DO NOTHING",
+    )?;
+    for digest in digests {
+        for scope in scopes {
+            stmt.execute(params![digest, scope])?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs the full commit protocol. The caller must have run [`prepare`].
-pub fn commit(conn: &mut Connection, req: &AppendRequest) -> Result<AppendOutcome> {
+pub(crate) fn commit(
+    conn: &mut Connection,
+    req: &AppendRequest,
+    keys: &Keyring,
+) -> Result<AppendOutcome> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     if let Some(ident) = &req.command {
@@ -307,12 +345,27 @@ pub fn commit(conn: &mut Connection, req: &AppendRequest) -> Result<AppendOutcom
         .command
         .as_ref()
         .map_or_else(Uuid::now_v7, |c| c.command_id.as_uuid());
+    let mut sealer = Sealer::new(keys);
     let mut stored = Vec::with_capacity(req.events.len());
+    let mut scopes = Vec::new();
     for event in &req.events {
-        let event = insert_event(&tx, event, req.command.as_ref(), correlation, &completed_at)?;
-        projection::apply(&tx, &event)?;
-        stored.push(event);
+        let inserted = insert_event(
+            &tx,
+            event,
+            req.command.as_ref(),
+            correlation,
+            &completed_at,
+            &mut sealer,
+        )?;
+        projection::apply(&tx, &inserted.event)?;
+        if let Some(scope) = inserted.scope_hash {
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        stored.push(inserted.event);
     }
+    link_blobs(&tx, &req.blob_refs, &scopes)?;
 
     let (first_seq, last_seq) = match (stored.first(), stored.last()) {
         (Some(f), Some(l)) => (f.seq, l.seq),
@@ -335,6 +388,7 @@ pub fn commit(conn: &mut Connection, req: &AppendRequest) -> Result<AppendOutcom
         store_receipt(&tx, ident, &receipt)?;
     }
     tx.commit()?;
+    sealer.publish();
     Ok(AppendOutcome {
         receipt,
         replayed: false,
