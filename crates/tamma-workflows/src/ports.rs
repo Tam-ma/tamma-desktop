@@ -2461,6 +2461,17 @@ fn incomplete_reply(v: &Value) -> PortError {
             ))
         };
     }
+    // A turn that may have changed something (tools ran, or a call reached outside the
+    // worktree) is reconciled before anything runs it again, as for a used-up account.
+    if v["reconcile_required"] == true {
+        return PortError {
+            reason: v["status"].as_str().map(str::to_owned),
+            outcome_unknown: true,
+            ..PortError::fatal(
+                "The provider stopped partway; check what it did before running it again.",
+            )
+        };
+    }
     PortError {
         reason: v["status"].as_str().map(str::to_owned),
         ..PortError::retryable("The provider did not complete the reply.")
@@ -2667,6 +2678,12 @@ mod tests {
         let other = incomplete_reply(&json!({"status": "failed"}));
         assert_eq!(other.reason.as_deref(), Some("failed"));
         assert!(other.retryable);
+        // Not out of usage, but stopped partway (a model gone after tools, or a call that
+        // reached outside): reconciled, never retried as it is.
+        let partway = incomplete_reply(&json!({"status": "failed",
+            "error": {"kind": "model_unavailable"}, "reconcile_required": true,
+            "reached_outside": true}));
+        assert!(partway.outcome_unknown && !partway.retryable, "{partway:?}");
     }
 
     #[test]
