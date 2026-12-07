@@ -5415,6 +5415,34 @@
       "site": "tx.execute("
     },
     {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/approval_memory.rs",
+      "function": "governance_memory_remove",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/approval_memory.rs",
+      "function": "open",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags("
+    },
+    {
+      "count": 2,
+      "events": [
+        "APPROVAL.MEMORY.REMEMBERED"
+      ],
+      "file": "crates/tamma-workflows/src/approval_memory.rs",
+      "function": "remember",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
       "count": 2,
       "events": [
         "(event via helper)"
@@ -5521,6 +5549,22 @@
       "function": "migrate_15",
       "kind": "durable_state",
       "site": "tx.execute_batch(crate::net_hosts::SCHEMA)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_16",
+      "kind": "durable_state",
+      "site": "tx.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_17",
+      "kind": "durable_state",
+      "site": "tx.execute_batch(crate::approval_memory::SCHEMA)?;"
     },
     {
       "count": 1,
@@ -6934,7 +6978,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 1,
+      "count": 2,
       "events": [
         "ORC.MESSAGE.APPENDED",
         "ORC.TOOL.APPROVAL_REQUIRED",
@@ -6948,7 +6992,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 3,
+      "count": 4,
       "events": [
         "(event via helper)"
       ],
@@ -7054,6 +7098,16 @@
       "events": [],
       "file": "crates/tamma-workflows/src/orc/peer.rs",
       "function": "save_outbound",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/orc/subthreads.rs",
+      "function": "finish_side_quest",
       "kind": "durable_state",
       "site": "tx.execute("
     },

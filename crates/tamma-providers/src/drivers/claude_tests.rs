@@ -712,6 +712,31 @@ fn stream_json_argv_resume_fork_and_mcp_injection() {
 }
 
 #[test]
+fn an_orchestrator_turn_disallows_claude_native_agents() {
+    let (_tmp, ctx) = context(json!({}));
+    let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hello");
+    req.no_native_agents = true;
+    let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    let idx = launch
+        .args
+        .iter()
+        .position(|a| a == "--disallowedTools")
+        .expect("expected --disallowedTools in claude CLI args");
+    assert_eq!(
+        launch.args.get(idx + 1).map(String::as_str),
+        Some("Task,Agent")
+    );
+
+    let normal = TurnRequest::new("wf", "a", "claude-opus-5-5", "hello");
+    let launch = ClaudeDriver::new().prepare(&ctx, &normal).unwrap();
+    assert!(
+        !launch.args.iter().any(|a| a == "--disallowedTools"),
+        "non-orchestrator turns should not pass --disallowedTools: {:?}",
+        launch.args
+    );
+}
+
+#[test]
 fn agent_sdk_launch_uses_node_bridge_and_start_frame() {
     let bridge = std::env::temp_dir().join("bridge.mjs");
     let (_tmp, mut ctx) = context(json!({

@@ -26,7 +26,7 @@ use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::service::Workflows;
 
-/// Schema 16.
+/// Schema 17.
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS approval_memory (
     id INTEGER PRIMARY KEY,
