@@ -19,7 +19,9 @@ use std::sync::LazyLock;
 use serde_json::json;
 use tamma_decide::decision::{ActionShape, DecisionModule};
 use tamma_decide::env_floor;
-use tamma_providers::approvals::{ReadPolicy, SANDBOX_OFF_ACTION, SANDBOX_OFF_FLAG};
+use tamma_providers::approvals::{
+    AskReason, Baseline, ReadPolicy, SANDBOX_OFF_ACTION, SANDBOX_OFF_FLAG,
+};
 use tamma_providers::driver::ApprovalRequest;
 
 /// Shared state root for this test binary (`env_floor::set_state_root` is process-wide). The
@@ -1176,5 +1178,26 @@ fn the_v0146_asks_left_after_579_still_ask_for_their_recorded_reason() {
             .iter()
             .any(|p| p.raised_by.as_deref() == Some("write_then_read"));
         assert_eq!(h17, floored, "seq {seq}: {:?}", d.action.parts);
+        // The recorded reason is the one that asks, and nothing else would: on a read-only
+        // turn, project code is out of scope; on an edit turn, H17 alone raises the line.
+        let (reason, out_of_scope) = if policy.worktree_edits {
+            (AskReason::WriteThenRead, false)
+        } else {
+            (AskReason::ReadOnlyStep, true)
+        };
+        assert_eq!(
+            policy.baseline(Some(&run.worktree), &req),
+            Baseline::Ask(Some(reason)),
+            "seq {seq}: {:?}",
+            d.action
+        );
+        assert_eq!(d.action.primary.out_of_scope, out_of_scope, "seq {seq}");
+        if policy.worktree_edits {
+            for p in &d.action.parts {
+                if p.raised_by.as_deref() != Some("write_then_read") {
+                    assert!(p.level <= 75, "seq {seq}: part below the floor asks: {p:?}");
+                }
+            }
+        }
     }
 }
