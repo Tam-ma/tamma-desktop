@@ -2610,12 +2610,17 @@ impl Saqr {
                     },
                 )
             };
-            let executor = self
-                .executor
-                .read()
-                .map_err(|_| poisoned())?
-                .clone()
-                .ok_or_else(|| SaqrError::internal("no command executor is installed"))?;
+            let executor = match self.executor.read().map_err(|_| poisoned()).and_then(|e| {
+                e.clone()
+                    .ok_or_else(|| SaqrError::internal("no command executor is installed"))
+            }) {
+                Ok(executor) => executor,
+                Err(e) => {
+                    // Nothing ran: the id stays free for a retry, not `COMMAND.INTERRUPTED`.
+                    claim.release_reservation();
+                    return Err(e);
+                }
+            };
             let mut verified_command = command.clone();
             verified_command.device_label = device_label;
             let result = match executor.execute(&verified_command) {

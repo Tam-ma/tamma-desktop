@@ -4210,7 +4210,7 @@
       "site": "tx.execute(\"UPDATE pairing_requests SET status = 'superseded', decided_at = ?1 WHERE status = 'pending'\", [i64_of(now)])?;"
     },
     {
-      "count": 2,
+      "count": 1,
       "events": [],
       "file": "crates/tamma-saqr/src/service.rs",
       "function": "commit",
@@ -4223,7 +4223,15 @@
       "file": "crates/tamma-saqr/src/service.rs",
       "function": "commit",
       "kind": "durable_state",
-      "site": "let result = executor.execute(&verified_command)?;"
+      "site": "let result = match executor.execute(&verified_command) {"
+    },
+    {
+      "count": 3,
+      "events": [],
+      "file": "crates/tamma-saqr/src/service.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -4370,6 +4378,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-saqr/src/service.rs",
+      "function": "release_reservation",
+      "kind": "durable_state",
+      "site": "let _ = conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-saqr/src/service.rs",
       "function": "restrict_dir",
       "kind": "fs_write",
       "site": "let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));"
@@ -4393,6 +4409,22 @@
       "function": "session_open",
       "kind": "durable_state",
       "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-saqr/src/service.rs",
+      "function": "settle_reservations",
+      "kind": "durable_state",
+      "site": "let settled = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-saqr/src/service.rs",
+      "function": "settle_reservations",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,
