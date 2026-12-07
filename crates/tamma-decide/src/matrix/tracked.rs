@@ -374,6 +374,61 @@ mod tests {
         assert!(parse_index(&bad).is_none());
     }
 
+    /// Each check on its own: the index must call every name a regular file, the work tree
+    /// must hold one there now through real folders only, and a worktree config may not move
+    /// the work tree either. Each case fails only the check it names.
+    #[cfg(unix)]
+    #[test]
+    fn the_index_the_work_tree_and_the_worktree_config_each_must_agree() {
+        if GIT_ENV.iter().any(|v| std::env::var_os(v).is_some()) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(tmp.path()).unwrap();
+        let outside = top.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("b.js"), "secret\n").unwrap();
+        let repo = top.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        std::fs::write(repo.join("a.js"), "a\n").unwrap();
+        std::fs::write(repo.join("src/b.js"), "b\n").unwrap();
+        let write_index = |a_mode: u32| {
+            let entries = [("a.js", a_mode, false), ("src/b.js", MODE_FILE, false)];
+            std::fs::write(repo.join(".git/index"), index(2, &entries, &[])).unwrap();
+        };
+        write_index(MODE_FILE);
+        assert_eq!(
+            tracked_files(&repo),
+            Some(vec!["a.js".to_owned(), "src/b.js".to_owned()])
+        );
+        // The index says link or submodule though the work tree holds a regular file.
+        for mode in [0o120_000, 0o160_000] {
+            write_index(mode);
+            assert_eq!(tracked_files(&repo), None, "{mode:o}");
+        }
+        write_index(MODE_FILE);
+        // A worktree config that moves the work tree.
+        let wt_config = repo.join(".git/config.worktree");
+        std::fs::write(&wt_config, "[core]\n\tworktree = /\n").unwrap();
+        assert_eq!(tracked_files(&repo), None);
+        std::fs::write(&wt_config, "[core]\n\tsparseCheckout = false\n").unwrap();
+        assert!(tracked_files(&repo).is_some());
+        std::fs::remove_file(&wt_config).unwrap();
+        // The index says regular file, the work tree now holds a link to a file outside.
+        std::fs::remove_file(repo.join("a.js")).unwrap();
+        std::os::unix::fs::symlink(outside.join("b.js"), repo.join("a.js")).unwrap();
+        assert_eq!(tracked_files(&repo), None);
+        std::fs::remove_file(repo.join("a.js")).unwrap();
+        std::fs::write(repo.join("a.js"), "a\n").unwrap();
+        assert!(tracked_files(&repo).is_some());
+        // A folder on the way is now a link to a folder outside.
+        std::fs::remove_dir_all(repo.join("src")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("src")).unwrap();
+        assert_eq!(tracked_files(&repo), None);
+    }
+
     #[test]
     fn a_config_that_moves_the_work_tree_is_refused() {
         assert!(config_ok(

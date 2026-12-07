@@ -221,6 +221,25 @@ fn a_script_that_may_change_what_git_reads_has_no_listing() {
     }
     // The same commands without the change read inside.
     assert_inside(&ctx, "git status && wc -l $(git ls-files)");
+    // A name set with its letters quoted apart is still a `GIT_…` variable, and a part that
+    // may set any name (a name read from a variable, a setter under a wrapper) may set one,
+    // even when a later `cd` names the checkout again.
+    let (_tmp, ctx, repo) = repo_with(|_| {});
+    let back = format!("cd {} && wc -l $(git ls-files)", repo.display());
+    assert_inside(&ctx, &back);
+    assert_inside(&ctx, &format!("true; {back}"));
+    for before in [
+        "export GI''T_DIR=/x",
+        "export G\\IT_DIR=/x",
+        "export \"GIT\"_DIR=/x",
+        "read -r G''IT_DIR",
+        "read $n",
+        "export $n=/x",
+        "time read -r f",
+        "printf -v x hi",
+    ] {
+        assert_not_inside(&ctx, &format!("{before}; {back}"));
+    }
 }
 
 /// What a case does to the repository before its commit.
@@ -368,3 +387,4 @@ fn a_link_swapped_in_before_the_listing_asks_as_the_names_spelled_out_do() {
         assert_eq!(got, ("fs.write.outside".to_owned(), 101), "{listed}");
     }
 }
+
