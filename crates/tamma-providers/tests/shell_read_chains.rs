@@ -19,7 +19,9 @@ use std::sync::LazyLock;
 use serde_json::json;
 use tamma_decide::decision::{ActionShape, DecisionModule};
 use tamma_decide::env_floor;
-use tamma_providers::approvals::{ReadPolicy, SANDBOX_OFF_ACTION, SANDBOX_OFF_FLAG};
+use tamma_providers::approvals::{
+    AskReason, Baseline, ReadPolicy, SANDBOX_OFF_ACTION, SANDBOX_OFF_FLAG,
+};
 use tamma_providers::driver::ApprovalRequest;
 
 /// Shared state root for this test binary (`env_floor::set_state_root` is process-wide). The
@@ -1097,6 +1099,105 @@ fn a_patch_diff_with_a_secret_staged_asks() {
             let line = run.fill(line);
             let (action, asks) = run.decide(policy, &bash(&line));
             assert!(asks, "{line}: {action}");
+        }
+    }
+}
+
+/// The v0.1.46 asks that #579 leaves to the person (tabby-currency seq 713, 1126, 1171, 1213,
+/// 1239, 1268, 1297), rebuilt from their audited parts and decided on the turn each was recorded
+/// on, with the sandbox verified. Each still asks, for the reason it was recorded with:
+/// - after code ran (`node …`, or the check after an in-run write), the read is floored (H17,
+///   `write_then_read`), even in the sandbox: the run's own `.env` files are readable there,
+///   and a link the code makes could rename one;
+/// - after a move (`git mv`, `mv`), likewise (`write_then_read`);
+/// - on a read-only turn, project code (`node …`) asks on its own.
+#[test]
+fn the_v0146_asks_left_after_579_still_ask_for_their_recorded_reason() {
+    let run = Run::new("left579");
+    let ro = ReadPolicy {
+        sandbox_verified: true,
+        ..run.policy(&[&["npm", "test"], &["npm", "run", "lint"]])
+    };
+    let edits = ReadPolicy {
+        worktree_edits: true,
+        ..ro.clone()
+    };
+    let t = "\"$TMPDIR/t.txt\"";
+    let check = format!("npm test > {t} 2>&1; grep -c '^ok' {t}; grep -c '^not ok' {t}");
+    let rows: [(&str, &ReadPolicy, String, bool); 7] = [
+        (
+            "1126",
+            &edits,
+            format!("cd '{{WT}}' && npm run lint 2>&1 | tail -5; node scripts/check.mjs | grep -c ok | head -1; {check}"),
+            true,
+        ),
+        (
+            "1171",
+            &edits,
+            format!("cd '{{WT}}' && sed -i 's/x/y/' src/ops.js && sed -n 1,3p src/ops.js; npm run lint 2>&1 | tail -3; {check}"),
+            true,
+        ),
+        (
+            "1213",
+            &edits,
+            format!("cd '{{WT}}' && grep -n x src/ops.js; node --check src/ops.js; node scripts/check.mjs | head -3; {check}; node scripts/check.mjs | grep -c ok"),
+            true,
+        ),
+        (
+            "1239",
+            &edits,
+            format!("cd '{{WT}}' && npm run lint 2>&1 | tail -3; node scripts/check.mjs | grep -c ok; {check}"),
+            true,
+        ),
+        (
+            "1268",
+            &ro,
+            "cd '{WT}' && ls src | head -3; grep -n x src/ops.js; npm run lint 2>&1 | tail -3; node scripts/check.mjs | grep -c ok".to_owned(),
+            false,
+        ),
+        (
+            "1297",
+            &ro,
+            "cd '{WT}' && git diff --stat --no-ext-diff; git status --short; node scripts/check.mjs | grep -c ok; grep -c x src/ops.js".to_owned(),
+            true,
+        ),
+        (
+            "713",
+            &edits,
+            "cd '{WT}' && git mv src/time.js src/clock.js; mv test/b.test.js test/clock.test.js; ls src; grep -n x src/clock.js".to_owned(),
+            true,
+        ),
+    ];
+    for (seq, policy, line, floored) in rows {
+        let req = bash(&run.fill(&line));
+        assert!(run.decide(policy, &req).1, "seq {seq} runs: {line}");
+        let d = policy.classify_decision("", "", Some(&run.worktree), &req);
+        let h17 = d
+            .action
+            .parts
+            .iter()
+            .any(|p| p.raised_by.as_deref() == Some("write_then_read"));
+        assert_eq!(h17, floored, "seq {seq}: {:?}", d.action.parts);
+        // The recorded reason is the one that asks, and nothing else would: on a read-only
+        // turn, project code is out of scope; on an edit turn, H17 alone raises the line.
+        let (reason, out_of_scope) = if policy.worktree_edits {
+            (AskReason::WriteThenRead, false)
+        } else {
+            (AskReason::ReadOnlyStep, true)
+        };
+        assert_eq!(
+            policy.baseline(Some(&run.worktree), &req),
+            Baseline::Ask(Some(reason)),
+            "seq {seq}: {:?}",
+            d.action
+        );
+        assert_eq!(d.action.primary.out_of_scope, out_of_scope, "seq {seq}");
+        if policy.worktree_edits {
+            for p in &d.action.parts {
+                if p.raised_by.as_deref() != Some("write_then_read") {
+                    assert!(p.level <= 75, "seq {seq}: part below the floor asks: {p:?}");
+                }
+            }
         }
     }
 }
