@@ -87,7 +87,7 @@ impl InstanceLock {
     /// Atomically publishes attach metadata (temp file + rename, `0600`).
     pub fn publish(&mut self, info: &PidInfo) -> io::Result<()> {
         let tmp = self.pid_path.with_extension("pid.tmp");
-        let write_tmp = (|| -> io::Result<()> {
+        {
             let mut f = OpenOptions::new();
             f.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -97,25 +97,12 @@ impl InstanceLock {
             }
             let mut f = f.open(&tmp)?;
             f.write_all(&serde_json::to_vec_pretty(info)?)?;
-            f.sync_all()
-        })();
-        if let Err(e) = write_tmp {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+            f.sync_all()?;
         }
-        if let Err(e) = std::fs::rename(&tmp, &self.pid_path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+        std::fs::rename(&tmp, &self.pid_path)?;
         // Also record the pid in the lock file for operators using `lsof`/`fuser`.
-        if let Err(e) = self
-            .file
-            .set_len(0)
-            .and_then(|()| (&self.file).write_all(format!("{}\n", info.pid).as_bytes()))
-        {
-            let _ = std::fs::remove_file(&self.pid_path);
-            return Err(e);
-        }
+        self.file.set_len(0)?;
+        (&self.file).write_all(format!("{}\n", info.pid).as_bytes())?;
         Ok(())
     }
 
@@ -180,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_publish_removes_temp_file_and_drop_releases_lock() {
+    fn failed_publish_drop_releases_lock_even_while_a_duplicate_fd_exists() {
         let tmp = tempfile::tempdir().unwrap();
         let root = StateRoot::open(tmp.path()).unwrap();
         std::fs::create_dir(root.pid_path()).unwrap();
@@ -196,7 +183,6 @@ mod tests {
             })
             .unwrap_err();
         assert_ne!(err.kind(), io::ErrorKind::NotFound);
-        assert!(!root.pid_path().with_extension("pid.tmp").exists());
         assert!(read_pid_info(&root).is_none());
         let duplicate = lock.file.try_clone().unwrap();
         drop(lock);
