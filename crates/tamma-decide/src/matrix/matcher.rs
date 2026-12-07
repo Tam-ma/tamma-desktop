@@ -12623,13 +12623,22 @@ fn perl_in_place_has_no_suffix(argv: &[String]) -> bool {
 
 /// One word of `perl`'s short options, `-` dropped: the plain flags before the first option
 /// that reads a value, that option, and the rest of the word (its value, maybe empty). `None`
-/// when the whole word is plain flags. `-i`, `-F`, `-x`, `-C`, `-d`, `-D`, `-V`, `-M` and `-m`
-/// read the rest of the word (`-pie` is `-p` and `-i` with the suffix `e`; `-CI` is `-C` with
-/// `I`); `-e`, `-E` and `-I` the rest, or else the next word ([`perl_option_takes_next_word`]).
+/// when the whole word is plain flags. `-i`, `-F`, `-x`, `-C`, `-D`, `-M` and `-m` read the
+/// rest of the word (`-pie` is `-p` and `-i` with the suffix `e`; `-CI` is `-C` with `I`), as do
+/// `-V:…` and `-d:…`/`-d=…`/`-dt:…`/`-dt=…`; a bare `-V` or `-d`/`-dt` is a flag and the word
+/// goes on (`-Ves/a/b/` runs `s/a/b/`). `-e`, `-E` and `-I` read the rest, or else the next
+/// word ([`perl_option_takes_next_word`]).
 fn perl_option_split(body: &str) -> Option<(&str, char, &str)> {
-    let at = body.find(['e', 'E', 'i', 'F', 'x', 'I', 'M', 'm', 'C', 'd', 'D', 'V'])?;
-    let opt = body[at..].chars().next()?;
-    Some((&body[..at], opt, &body[at + opt.len_utf8()..]))
+    body.char_indices().find_map(|(at, opt)| {
+        let rest = &body[at + opt.len_utf8()..];
+        let reads = match opt {
+            'e' | 'E' | 'i' | 'F' | 'x' | 'I' | 'M' | 'm' | 'C' | 'D' => true,
+            'V' => rest.starts_with(':'),
+            'd' => rest.starts_with([':', '=']) || rest.starts_with("t:") || rest.starts_with("t="),
+            _ => false,
+        };
+        reads.then(|| (&body[..at], opt, rest))
+    })
 }
 
 /// Whether perl's option `opt`, with nothing after it in its word, takes the next word as its

@@ -190,6 +190,13 @@ fn perl_in_place_outside_the_checkout_on_a_secret_or_with_a_suffix_still_asks() 
         "perl -pi -e 's/a/b/' -CI ~/.zshrc",
         "perl -pi -e 's/a/b/' -CE ~/.zshrc",
         "perl -pi -e 's/a/b/' -Dm ~/.zshrc",
+        // A bare `-V` or `-d`/`-dt` is a flag: the word goes on to `-e` and its code.
+        "perl -pi -Ves/a/b/ ~/.zshrc",
+        "perl -pi -des/a/b/ ~/.zshrc",
+        "perl -pi -dtes/a/b/ ~/.zshrc",
+        // `-V:…` and `-d:…` read the rest of their word.
+        "perl -pi -e 's/a/b/' -V:I ~/.zshrc",
+        "perl -pi -e 's/a/b/' -d:I ~/.zshrc",
         // No switch after the first operand or `-`: a later `-e` is a file name.
         "perl -pi -e 's/a/b/' test/move.test.js -e ~/.zshrc",
         "perl -pi script.pl -e ~/.zshrc",
