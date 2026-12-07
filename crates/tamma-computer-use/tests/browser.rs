@@ -538,6 +538,52 @@ fn generic_agent_rpc_cannot_open_headless_chromium_without_governance() {
 #[path = "browser/session_artifacts.rs"]
 mod session_artifacts;
 
+/// The screen check's preview secret: the headless tab takes it before it opens the page, a tab
+/// that can't take it is closed with its profile, and an agent's request can never set it.
+#[test]
+fn a_headless_session_takes_its_origin_secret_before_the_page_opens() {
+    use tamma_computer_use::browser::BrowserBackend as _;
+    use tamma_computer_use::browser::{OpenSession, OriginSecret, UnattachedBackend};
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(0);
+    let headless = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    let rt = runtime(dir.path(), &clock, std::slice::from_ref(&headless));
+    let secret = OriginSecret {
+        origin: "http://127.0.0.1:4000".into(),
+        header: "X-Tamma-Preview".into(),
+        value: "SECRETVALUE".into(),
+    };
+    let url = "http://127.0.0.1:4000/";
+    rt.browser
+        .open_headless_session_with_secret("t", Some(url.into()), Some(secret.clone()))
+        .unwrap();
+    assert_eq!(headless.origin_secrets(), vec![(secret.clone(), 0)]);
+    assert_eq!(headless.navigated_urls(), [url]);
+    assert!(!format!("{secret:?}").contains("SECRETVALUE"));
+
+    headless.set_fail_origin_header(Some(tamma_computer_use::CuError::unavailable("no Fetch")));
+    let err = rt
+        .browser
+        .open_headless_session_with_secret("t2", Some(url.into()), Some(secret.clone()))
+        .unwrap_err();
+    assert!(err.message.contains("no Fetch"), "{err}");
+    let counts = rt.browser.counts();
+    assert_eq!((counts.sessions, counts.open_profiles), (1, 1));
+    assert_eq!(headless.navigated_urls(), [url]);
+
+    let from_agent: OpenSession = serde_json::from_value(json!({
+        "url": url,
+        "origin_secret": {"origin": "http://127.0.0.1:4000", "header": "h", "value": "v"},
+    }))
+    .unwrap();
+    assert!(from_agent.origin_secret.is_none());
+    // Only the headless browser can add one.
+    let err = UnattachedBackend::new(BackendKind::WryChild)
+        .add_origin_header("tab", &secret)
+        .unwrap_err();
+    assert!(err.message.contains("can't add a header"), "{err}");
+}
+
 #[test]
 fn filters_and_invalid_references_have_observable_broker_results() {
     let dir = tempfile::tempdir().unwrap();

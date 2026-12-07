@@ -306,7 +306,7 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // Taking the account Tamma's chat offered when its account ran out: only the person.
         "provider.routing.switch.accept" => Some("switch Tamma's chat to another account"),
         "provider.routing.switching.set" => Some("change how Tamma switches AI accounts"),
-        "provider.sandbox.local_server.set" => Some("turn local test servers on or off"),
+        "provider.sandbox.local_server.set" => Some("turn local servers on or off"),
         // A person's check of an out-of-usage account: it may send one small real request.
         "provider.limits.try_again" => Some("check whether an account is available again"),
         // A benchmark run's Jev act thresholds and context mode: never from an agent. (With a
