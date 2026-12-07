@@ -196,9 +196,13 @@
   </div>
   {#if approval.routing}
     {@const agent = approval.routing.role ? `@${approval.routing.role}` : i18n.t("approval.askedBy.agent")}
-    <p class="mt-1 text-2xs text-muted" data-testid="approval-asked-by" data-route-rule={approval.routing.rule} data-route-kind={approval.routing.kind}>
+    <!-- A raised privilege or the judge's own outcome (the kind) is the most specific reason;
+         then the guard that asked (#609); then the rule. -->
+    <p class="mt-1 text-2xs text-muted" data-testid="approval-asked-by" data-route-rule={approval.routing.rule} data-route-kind={approval.routing.kind} data-reason-code={approval.reasonCode}>
       {approval.routing.stage ? i18n.t("approval.askedBy", { agent, step: approval.routing.stage }) : i18n.t("approval.askedBy.currentStep", { agent })}
-      · {i18n.t(routeLineKey(approval.routing, approval.elevated === true))}
+      · {approval.reasonCode && approval.elevated !== true && !approval.routing.kind
+        ? i18n.t(`approval.reason.${approval.reasonCode}`)
+        : i18n.t(routeLineKey(approval.routing, approval.elevated === true))}
     </p>
   {/if}
   {#if editPreview}

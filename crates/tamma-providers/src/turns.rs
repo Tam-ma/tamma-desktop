@@ -319,6 +319,10 @@ struct PendingApproval {
     /// which agent and step asked. The card is the main chat's.
     #[serde(skip_serializing_if = "Option::is_none")]
     routing: Option<Routing>,
+    /// Which guard or floor asked (`reasonCode` on `DECISION.APPROVAL.REQUESTED`), so the
+    /// card can name it in plain words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason_code: Option<AskReason>,
 }
 
 /// What a pending card offers to remember: the shape in words only.
@@ -1395,6 +1399,7 @@ impl LiveTurn {
                         elevated,
                         memory_key: meta.memory_key.clone(),
                         routing: routing.cloned(),
+                        reason_code: *ask_reason,
                     },
                     tx,
                 ),
@@ -1426,6 +1431,9 @@ impl LiveTurn {
             }
             if let Some(routing) = &meta.routing {
                 event["routing"] = json!(routing);
+            }
+            if let Some(reason) = ask_reason {
+                event["reason_code"] = json!(reason);
             }
             self.push(event);
         }

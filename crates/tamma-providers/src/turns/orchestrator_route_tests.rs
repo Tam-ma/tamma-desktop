@@ -442,6 +442,12 @@ fn above_the_dial_in_the_same_step_still_goes_to_the_person() {
         page["pending_approvals"][0]["routing"]["rule"], "above_dial",
         "{page}"
     );
+    // The live card and the page both say which guard asked, for the card to name it.
+    assert_eq!(card["reason_code"], "dial", "{card}");
+    assert_eq!(
+        page["pending_approvals"][0]["reason_code"], "dial",
+        "{page}"
+    );
 }
 
 /// The guard and level an ask carries decide its route, not only the rules' audit: an ask that

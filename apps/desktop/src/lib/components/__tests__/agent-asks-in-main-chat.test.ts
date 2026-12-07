@@ -31,7 +31,7 @@ afterEach(() => {
 });
 
 /** The daemon's page for an agent's ask the Orchestrator passed to the person. */
-function agentAsk(routing: Record<string, unknown>) {
+function agentAsk(routing: Record<string, unknown>, reasonCode?: string) {
   return normalizeTurnPage({
     turn_id: "t-agent",
     pending_approvals: [
@@ -39,6 +39,7 @@ function agentAsk(routing: Record<string, unknown>) {
         request: { request_id: "r1", tool_name: "Bash", input: { command: "curl https://example.com" } },
         expires_at_ms: 300_000,
         routing,
+        ...(reasonCode === undefined ? {} : { reason_code: reasonCode }),
       },
     ],
   }).approvals[0]!;
@@ -216,6 +217,53 @@ describe("the card is in the main chat, not the agent's thread", () => {
     i18n.setLocale("ar");
     render(Approvals, { props: { projectId: "p" } });
     expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("قاعدة في المشروع أو نطاقه تطلب سؤالك");
+  });
+
+  // v0.1.51 gridcalc-sort, screenshot 0098: a `git show <commit>:SPEC.md` the scope guard held
+  // read only "a project or scope rule says to ask you". The card names the guard that asked.
+  it("an ask a guard sends to the person names that guard in plain words, in English and Arabic", () => {
+    const guarded = (code: string) => [{ ...agentAsk({ ...ABOVE, rule: "guard_needs_person" }, code), projectId: "p", subThreadId: "wf:verify" }];
+    for (const [code, en] of [
+      ["git_outside_run", "its git command reaches a commit, folder or program outside this run"],
+      ["check_changed", "a project check changed since you confirmed it"],
+    ] as const) {
+      daemon.approvals = guarded(code);
+      render(Approvals, { props: { projectId: "p" } });
+      const line = screen.getByTestId("approval-asked-by");
+      expect(line).toHaveTextContent(en);
+      expect(line).not.toHaveTextContent("a project or scope rule says to ask you");
+      expect(line).toHaveAttribute("data-reason-code", code);
+      cleanup();
+    }
+    daemon.approvals = guarded("git_outside_run");
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    render(Approvals, { props: { projectId: "p" } });
+    expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("يصل أمر git فيه إلى إيداع أو مجلد أو برنامج خارج هذا التشغيل");
+  });
+
+  // #587 with #609: the judge's own outcome (the kind) and a raised privilege say more than the
+  // guard that sent the call to the judge.
+  it("a judged ask or a raised privilege keeps its own words over the guard's", () => {
+    const line = (routing: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      cleanup();
+      daemon.approvals = [{ ...agentAsk({ ...ABOVE, ...routing }, "action_missing"), ...extra, projectId: "p", subThreadId: "wf:verify" }];
+      render(Approvals, { props: { projectId: "p" } });
+      return screen.getByTestId("approval-asked-by").textContent ?? "";
+    };
+    expect(line({ rule: "unclear", kind: "unclear" })).toContain("what its model said it does needs you");
+    expect(line({ rule: "unclear", kind: "unseeable_value" })).toContain("it holds a value nobody can see before it runs");
+    expect(line({ rule: "guard_needs_person" }, { elevated: true })).toContain("raised privileges");
+    expect(line({ rule: "guard_needs_person" })).toContain("Tamma does not know part of this command");
+  });
+
+  it("an ask the dial or an always-ask action sends, or an unknown code, keeps the route's words", () => {
+    for (const code of ["dial", "always_asks", "made_up"]) {
+      daemon.approvals = [{ ...agentAsk({ ...ABOVE, rule: "guard_needs_person" }, code), projectId: "p", subThreadId: "wf:verify" }];
+      render(Approvals, { props: { projectId: "p" } });
+      expect(screen.getByTestId("approval-asked-by")).toHaveTextContent("a project or scope rule says to ask you");
+      cleanup();
+    }
   });
 
   it("the agent's own question says so, in English and Arabic", () => {
