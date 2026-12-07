@@ -1834,6 +1834,11 @@ pub(crate) fn release(
     force_retest: bool,
     now: &str,
 ) -> Result<bool> {
+    // A run held for the Orchestrator's decision is released only through
+    // `workflow.ask_person` or new work, never by a check-again or resume.
+    if held_for_orchestrator(wf) {
+        return Ok(false);
+    }
     let Some(esc) = wf.escalation.as_ref().filter(|e| e["code"] == NOT_DONE) else {
         return Ok(false);
     };
@@ -1868,6 +1873,32 @@ pub(crate) fn release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run held for the Orchestrator's decision is not released by a check-again or resume:
+    /// it stays held, with nothing changed.
+    #[test]
+    fn a_run_held_for_the_orchestrator_is_not_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let definition = crate::engine::definition("adl.plan").unwrap();
+        let graph = serde_json::to_string(&definition.stages).unwrap();
+        let escalation = json!({"code": NOT_DONE, "decides": ORCHESTRATOR});
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params, graph,
+                accepted, outputs, escalation, created_at, updated_at)
+             VALUES ('wf-held', 'adl.plan', 1, 'T-1', 'proj', 'test', 'escalated', ?1, 0, 0, '{}',
+                ?2, '{}', '{}', ?3, '2026-01-01', '2026-01-01')",
+            params![definition.stages.len(), graph, escalation.to_string()],
+        )
+        .unwrap();
+        let wf = crate::engine::load_workflow(&conn, "wf-held").unwrap();
+        assert!(held_for_orchestrator(&wf));
+        assert!(!release(&conn, &wf, "local:test", None, false, "2026-01-02").unwrap());
+        let after = crate::engine::load_workflow(&conn, "wf-held").unwrap();
+        assert_eq!(after.status, "escalated");
+        assert_eq!(after.escalation, Some(escalation));
+    }
 
     #[test]
     fn every_done_gate_rewinds_work_for_check_again_and_resume() {
@@ -2593,7 +2624,7 @@ mod tests {
             occurrences: 1,
             cap_hit: false,
             runs: Vec::new(),
-            files: Default::default(),
+            change: String::new(),
             reused: false,
         };
         let diff = "diff --git a/src/row.js b/src/row.js\n+++ b/src/row.js\n@@ -0,0 +1 @@\n+x\n";

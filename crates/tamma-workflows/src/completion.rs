@@ -1748,13 +1748,14 @@ impl Workflows {
     /// ([`crate::exact_proof::prove`]): the confirmed test command runs once per changed point
     /// of each literal the change added. Each run is recorded as a
     /// `WORKFLOW.EXACT_STRING.MUTATED` event, with the failing tests' names (bounded) and how
-    /// long it took; a verdict reused from an earlier check makes no run. `None` without a
-    /// readable diff.
+    /// long it took; a verdict reused from an earlier check of the same change makes no run.
+    /// `tests` are this commit's command results; the first, the test command's, is the
+    /// baseline. `None` without a readable diff.
     fn prove_exact(
         &self,
         v: &Verify<'_>,
         cmds: &[Vec<String>],
-        baseline_passed: bool,
+        tests: &[Value],
         clean: &dyn Fn() -> std::result::Result<(), String>,
     ) -> std::result::Result<Option<Vec<crate::exact_proof::Proof>>, String> {
         let Verify {
@@ -1786,15 +1787,18 @@ impl Workflows {
             })
             .flatten()
             .collect();
-        let proofs = crate::exact_proof::prove(
-            &ctx.exact,
+        // The unchanged commit's own run of the test command is the baseline.
+        let baseline = crate::exact_proof::Baseline {
+            passed: tests.first().is_some_and(|r| r["passed"] == true),
+            counted: tests.first().is_some_and(|r| r["total"].is_u64()),
+        };
+        let checked = crate::exact_proof::Checked {
             diff,
+            test,
             dir,
-            baseline_passed,
-            &prior,
-            &mut run,
-            clean,
-        )?;
+            baseline,
+        };
+        let proofs = crate::exact_proof::prove(&ctx.exact, &checked, &prior, &mut run, clean)?;
         self.tx(|tx| {
             for proof in proofs.iter().filter(|p| !p.reused) {
                 for r in &proof.runs {
@@ -1921,7 +1925,7 @@ impl Workflows {
                         .flatten();
                     evidence.exact_proofs = match proofs {
                         Some(proofs) => Some(proofs),
-                        None => self.prove_exact(v, &cmds, true, &clean)?,
+                        None => self.prove_exact(v, &cmds, &evidence.tests, &clean)?,
                     };
                     if let Some(cache) = evidence.test_cache.as_mut() {
                         cache["exact"] = json!(ctx.exact);
@@ -1995,8 +1999,7 @@ impl Workflows {
         }
         // The asked exact strings: runtime evidence on this commit, from the test command's
         // runs with each literal changed. The unchanged commit's own run is the baseline.
-        let baseline_passed = evidence.tests.first().is_some_and(|r| r["passed"] == true);
-        evidence.exact_proofs = self.prove_exact(v, &cmds, baseline_passed, &clean)?;
+        evidence.exact_proofs = self.prove_exact(v, &cmds, &evidence.tests, &clean)?;
         let runs_passed = evidence
             .run_commands
             .iter()

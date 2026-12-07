@@ -1933,7 +1933,9 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
 
 /// Whether `head` (a sentence up to a quoted string) states a failure before a colon and then
 /// says, with a subject and no modal, what the program shows: "X can never be booked: the
-/// page says". Not when the words after the colon ask ("show", "it must say").
+/// page says". Not when the words after the colon ask ("show", "it must say"), and not when
+/// the words before it are a condition ("When a user is not found: the API returns"): that
+/// states what to do in that case. Only a colon outside quotes counts.
 fn reports_the_failure(head: &str) -> bool {
     const FAILURE: &[&str] = &[
         "never", "not", "can't", "cannot", "won't", "doesn't", "isn't", "fails", "failed",
@@ -1942,15 +1944,48 @@ fn reports_the_failure(head: &str) -> bool {
     const ASKING: &[&str] = &[
         "must", "should", "shall", "will", "to", "needs", "need", "please", "instead", "now",
     ];
-    let Some((failure, after)) = head.rsplit_once(": ") else {
+    const CONDITION: &[&str] = &["when", "if", "whenever", "unless"];
+    let Some(colon) = last_colon_outside_quotes(head) else {
         return false;
     };
-    let after = lower_words(after);
+    let (failure, after) = (lower_words(&head[..colon]), lower_words(&head[colon + 2..]));
+    if failure
+        .first()
+        .is_some_and(|w| CONDITION.contains(&w.as_str()))
+    {
+        return false;
+    }
     let verb = after.iter().position(|w| output_word(w));
-    lower_words(failure)
-        .iter()
-        .any(|w| FAILURE.contains(&w.as_str()))
+    failure.iter().any(|w| FAILURE.contains(&w.as_str()))
         && verb.is_some_and(|v| v > 0 && !after[..v].iter().any(|w| ASKING.contains(&w.as_str())))
+}
+
+/// The byte index of the last ": " in `text` that is outside a quoted string: `"…"`, `“…”`,
+/// `‘…’`, a backtick span, or `'…'` opened after a character that is not a letter or digit
+/// (so "can't" opens nothing).
+fn last_colon_outside_quotes(text: &str) -> Option<usize> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut close: Option<char> = None;
+    let mut last = None;
+    for (k, &(i, c)) in chars.iter().enumerate() {
+        let prev = k.checked_sub(1).map(|j| chars[j].1);
+        let next = chars.get(k + 1).map(|x| x.1);
+        if let Some(q) = close {
+            if c == q && !(q == '\'' && next.is_some_and(char::is_alphanumeric)) {
+                close = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '`' => close = Some(c),
+            '“' => close = Some('”'),
+            '‘' => close = Some('’'),
+            '\'' if !prev.is_some_and(char::is_alphanumeric) => close = Some('\''),
+            ':' if next == Some(' ') => last = Some(i),
+            _ => {}
+        }
+    }
+    last
 }
 
 /// The places in `sentence` where one clause ends and the next starts, as (start, end) byte
@@ -3068,6 +3103,15 @@ mod tests {
                 "Room taken",
             ),
             ("It can be moved: the page says `Moved`.", "Moved"),
+            // A condition before the colon says what to do in that case.
+            (
+                "When a user is not found: the API returns 'User not found'.",
+                "User not found",
+            ),
+            (
+                "If the room is not free: the page shows `Room taken`.",
+                "Room taken",
+            ),
             ("It replies `ok: 1` to a ping.", "ok: 1"),
             ("Send the header `X-Rate: 1` exactly.", "X-Rate: 1"),
             ("Send exactly the text `X-Rate: 1` with it.", "X-Rate: 1"),
@@ -3104,6 +3148,21 @@ mod tests {
         // A string its text does not hold is kept: unclear goes to a test.
         assert!(asks_to_show(None, "Keep it.", "€1"));
         assert!(!asks_to_show(None, "Run `npm test`.", "npm test"));
+        // The colon that splits a failure from what is shown is outside quotes.
+        assert!(!reports_the_failure(
+            "It never fails: show 'Mode: on', then the page says "
+        ));
+        assert!(reports_the_failure("It never fails: the page says "));
+        assert!(reports_the_failure(
+            "Saving 'Mode: on' never works: the dialog shows "
+        ));
+        assert!(!reports_the_failure(
+            "Whenever it can't save: the dialog shows "
+        ));
+        assert_eq!(
+            last_colon_outside_quotes("a \"b: c\" `d: e` “f: g” 'h: i' can't: j"),
+            Some(39)
+        );
         // A sentence ends at ";" too.
         assert!(!asks_to_show(
             None,
