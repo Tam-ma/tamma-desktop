@@ -94,24 +94,15 @@ pub(crate) enum Segment {
 
 /// The commands in a shell call's strings: split at `;|&()` and newlines, quotes dropped,
 /// leading keywords (`if`, `then`, `do`, ...) off, each with its wrappers peeled. The `&` of
-/// a redirection (`2>&1`, `<&3`, `&>out`) is not a separator: what follows it is the
-/// redirection's target, never a command.
+/// a redirection (`2>&1`, `<&3`, `&>out`) is not a separator, and the redirection is kept as
+/// written: what follows it is its target, never a command.
 pub(crate) fn segments(req: &ApprovalRequest) -> BTreeSet<Segment> {
     const KEYWORDS: &[&str] = &[
         "if", "then", "elif", "else", "do", "while", "until", "time", "!", "{",
     ];
     run_strings(&req.input)
         .iter()
-        .map(|s| {
-            s.replace(">&", "> ")
-                .replace("<&", "< ")
-                .replace("&>", " >")
-        })
-        .flat_map(|s| {
-            s.split(|c: char| ";|&()\n{}".contains(c))
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
+        .flat_map(|s| split_commands(s))
         .filter_map(|seg| {
             let seg = seg.replace(['\'', '"', '`'], " ");
             let mut words = seg.split_whitespace().peekable();
@@ -123,21 +114,46 @@ pub(crate) fn segments(req: &ApprovalRequest) -> BTreeSet<Segment> {
 }
 
 /// Whether `command`, one of [`segments`]' commands, is a piece the split makes of the shell's
-/// own grammar rather than a command: the word that closes a block (`fi`, `done`, `esac`, with
-/// only its redirections after it in a call the shell accepts) or a `for`, `select` or `case`
-/// header, whose words are not run. A command substitution in one is split off as a command
-/// of its own; backquotes are not, so in a call with a backquote nothing counts.
+/// own grammar rather than a command: a bare `fi`, `done` or `esac` (anything after one, such
+/// as a redirection, is not passed over), or a `for`, `select` or `case` header with no `do`
+/// in it (`for y do ssh host ls` holds its body). A command substitution in a header is split
+/// off as a command of its own; backquotes are not, so in a call with a backquote nothing
+/// counts.
 pub(crate) fn grammar_piece(command: &str, backquoted: bool) -> bool {
+    let words = command.split_whitespace().collect::<Vec<_>>();
     !backquoted
-        && matches!(
-            command.split_whitespace().next(),
-            Some("fi" | "done" | "esac" | "for" | "select" | "case")
-        )
+        && match words.as_slice() {
+            ["fi" | "done" | "esac"] => true,
+            ["for" | "select" | "case", rest @ ..] => !rest.contains(&"do"),
+            _ => false,
+        }
 }
 
 /// Whether any string the call runs holds a backquote.
 pub(crate) fn backquoted(req: &ApprovalRequest) -> bool {
     run_strings(&req.input).iter().any(|s| s.contains('`'))
+}
+
+/// `s` cut at `;|&()`, newlines and braces, but not at a redirection's `&`: one after `>` or
+/// `<` (`2>&1`, `<&0`), or before `>` (`&>out`; in `&&>out` the first `&` still cuts).
+fn split_commands(s: &str) -> Vec<String> {
+    let chars = s.chars().collect::<Vec<_>>();
+    let mut out = Vec::new();
+    let mut command = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let redirection = c == '&'
+            && (i
+                .checked_sub(1)
+                .is_some_and(|p| matches!(chars[p], '>' | '<'))
+                || chars.get(i + 1) == Some(&'>'));
+        if ";|&()\n{}".contains(c) && !redirection {
+            out.push(std::mem::take(&mut command));
+        } else {
+            command.push(c);
+        }
+    }
+    out.push(command);
+    out
 }
 
 /// Whether a flag word `w` is one of `plain` (no value), or takes a value: as the next word

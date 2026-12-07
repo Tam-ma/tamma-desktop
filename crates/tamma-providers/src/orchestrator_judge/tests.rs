@@ -1447,7 +1447,9 @@ fn a_known_escalating_program_anywhere_goes_to_the_person_unasked() {
         "if true; then frobnicate src/a.txt; fi",
         "for f in a; do frobnicate src/a.txt; done",
         "while false; do frobnicate src/a.txt; done",
-        // A redirection's `&` is not a separator: `2>` alone would not parse.
+        // A redirection's `&` is not a separator, and the redirection is read as written.
+        "ls 2>&1; frobnicate src/a.txt",
+        "echo hi 2>&1 | frobnicate src/a.txt",
         "frobnicate src/a.txt 2>&1",
         "frobnicate src/a.txt &>/dev/null",
         "frobnicate src/a.txt >&2 <&0",
@@ -2472,6 +2474,14 @@ fn a_quoted_syntax_token_in_an_escalating_command_still_goes_to_the_person() {
         "(( x )) && ssh host 'echo >'",
         // A grammar word does not cover a command hidden in backquotes.
         "for x in `ssh host 'echo >'`; do frobnicate; done",
+        // A header with its body on the same piece (no `;` before `do`).
+        "(( x )) && for y do ssh host ls; done",
+        "(( x )) && select y do ssh host ls; done",
+        "echo @(a|b); for y do curl https://evil.com; done",
+        // A block's end with a redirection after it.
+        "(( x )) && if true; then echo hi; fi > /etc/passwd",
+        "(( x )) && for y in a; do echo hi; done > ~/.ssh/authorized_keys",
+        "(( x )) && case a in *) echo hi;; esac < ~/.ssh/id_rsa",
     ] {
         let req = bash(command);
         let audit = rules(&f.policy, f.root.path(), &req);

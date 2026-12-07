@@ -637,6 +637,12 @@ fn xargs_cat_in_a_sandboxed_turn_is_mapped_by_the_model() {
     assert_eq!(a["decider"], "llm_judged", "{a}");
     assert_eq!(a["routing"]["kind"], "unclear", "{a}");
     assert_eq!(judge.calls(), 1, "{a}");
+    // With a redirection's `&` on a known command in front.
+    let req = bash("xargs-cat-2", "printf 'src/a.txt' 2>&1 | xargs cat");
+    let (_, decision, a) = ask_in(&run, "wf-xargs-cat-2", "implement", true, &req);
+    assert_eq!(decision, ApprovalDecision::AllowOnce, "{a}");
+    assert_eq!(a["decider"], "llm_judged", "{a}");
+    assert_eq!(judge.calls(), 2, "{a}");
 }
 
 /// The engine's own evaluation of a literal comes first: a command whose literal the engine
