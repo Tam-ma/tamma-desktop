@@ -1022,7 +1022,7 @@ fn numeric_address(w: &str) -> Numeric {
     }
 }
 
-/// `host` without its port, lowercased.
+/// `host` lowercased, with its port when it names a number ([`host_with_port`]).
 fn host_name(host: &str) -> String {
     host_with_port(host)
         .unwrap_or_else(|| host.split(':').next().unwrap_or("").to_ascii_lowercase())
