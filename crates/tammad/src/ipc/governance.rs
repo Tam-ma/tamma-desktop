@@ -196,6 +196,10 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // The Juice budget lets the designer spend money without asking: only the person
         // sets it, never an agent. Reading it (used and remaining) is open.
         "governance.design_budget.set" => Some("set the Juice budget"),
+        // Erasing a project's or the person's local data destroys its key for good: only the
+        // person decides, from Tamma Desktop; never an agent, the CLI or the autonomy policy.
+        "storage.erase_project" => Some("erase a project's local data"),
+        "storage.erase_user" => Some("erase your local data"),
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
         "orc.dismiss_start" => Some("dismiss workflow starts"),
@@ -958,6 +962,8 @@ mod tests {
             "decision.key.set",
             "decision.key.clear",
             "decision.key.verify",
+            "storage.erase_project",
+            "storage.erase_user",
             "connector.juice.status",
             "connector.juice.sign_in.start",
             "connector.juice.sign_in.cancel",

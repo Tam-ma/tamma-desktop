@@ -7,6 +7,8 @@
 //! | `storage.refresh` | Starts a new background measurement (replacing a running one). |
 //! | `storage.clear.preview` | `{section, row}`: what clearing that row will remove and how much, with a `token` for the clear. |
 //! | `storage.clear` | `{section, row, token}`: clears what that preview listed (and still may go), records each item as `ACT.STORAGE.CLEARED` and the whole clear as `STORAGE.CLEAR.COMPLETED`, also when some items fail. |
+//! | `storage.erase_project` | `{project_id, confirmed: true}`: erases one project's local data for good (crypto-shredding, see `tamma_store::shred`). Its events stay in the append-only log as erased tombstones; its data key, receipts, blobs and read-model rows are deleted, and the store records `STORE.SCOPE.SHREDDED` (scope hash and counts only). |
+//! | `storage.erase_user` | `{confirmed: true}`: the same for the caller's own data outside any project (`user:<principal>`). |
 //!
 //! Governance. Reading sizes is the `storage.read` action (level 1). Each clear is its own
 //! action (`storage.clear.logs`, `storage.clear.worktree`, …) in the action matrix. Agents may
@@ -14,6 +16,10 @@
 //! has shown what will go. Any other local client (`tamma storage clear`) goes through the
 //! autonomy policy like every other action: it runs only when the action's level is within
 //! the dial, and otherwise is refused with `STORAGE.NEEDS_PERSON`.
+//!
+//! An erase can't be undone, so it is the person's alone: both erase methods are
+//! `required_action`s (Tamma Desktop's session, never an agent or a descendant of one, never
+//! the autonomy policy), and each names `confirmed: true`.
 
 use std::sync::Arc;
 
@@ -36,6 +42,8 @@ pub(crate) enum Method {
     Refresh,
     Preview,
     Clear,
+    EraseProject,
+    EraseUser,
 }
 
 pub(crate) fn method(name: &str) -> Option<Method> {
@@ -44,6 +52,8 @@ pub(crate) fn method(name: &str) -> Option<Method> {
         "storage.refresh" => Method::Refresh,
         "storage.clear.preview" => Method::Preview,
         "storage.clear" => Method::Clear,
+        "storage.erase_project" => Method::EraseProject,
+        "storage.erase_user" => Method::EraseUser,
         _ => return None,
     })
 }
@@ -66,6 +76,40 @@ struct Confirmed {
     section: String,
     row: String,
     token: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EraseProject {
+    project_id: String,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EraseUser {
+    #[serde(default)]
+    confirmed: bool,
+}
+
+fn require_confirmed(confirmed: bool) -> Result<(), RpcError> {
+    if confirmed {
+        return Ok(());
+    }
+    Err(RpcError::new(
+        ErrorCode::InvalidParams,
+        "an erase can't be undone: confirm it with `confirmed: true`",
+    ))
+}
+
+fn erase_error(e: &tamma_store::StoreError) -> RpcError {
+    let message = if e.is_client_facing() {
+        e.to_string()
+    } else {
+        "the erase failed".to_owned()
+    };
+    RpcError::new(e.code(), message)
 }
 
 /// Runs a background measurement on a blocking thread.
@@ -168,6 +212,30 @@ pub(crate) async fn dispatch(
                     .map_err(|e| clear_error(&e))
             })
             .await
+        }
+        Method::EraseProject => {
+            let t: EraseProject = params(raw)?;
+            require_confirmed(t.confirmed)?;
+            let store = state.store.clone();
+            let report = blocking(move || {
+                store
+                    .shred_project(&t.project_id)
+                    .map_err(|e| erase_error(&e))
+            })
+            .await?;
+            // Sizes changed: measure again in the background.
+            storage.start(true, spawn_blocking);
+            Ok(serde_json::to_value(report).expect("a shred report serializes"))
+        }
+        Method::EraseUser => {
+            let t: EraseUser = params(raw)?;
+            require_confirmed(t.confirmed)?;
+            let store = state.store.clone();
+            let principal = peer.principal.clone();
+            let report =
+                blocking(move || store.shred_user(&principal).map_err(|e| erase_error(&e))).await?;
+            storage.start(true, spawn_blocking);
+            Ok(serde_json::to_value(report).expect("a shred report serializes"))
         }
     }
 }
@@ -487,5 +555,178 @@ mod tests {
         // Only the daemon writes `STORAGE.*` events.
         let forged = json!({"events": [{"type": "STORAGE.CLEAR.COMPLETED", "payload": {}}]});
         assert!(required_action("command.submit", Some(&forged)).is_some());
+    }
+
+    fn erase_peer() -> Peer {
+        peer(UserSessionKind::DesktopCapability)
+    }
+
+    fn sealed(project: &str, marker: &str) -> tamma_core::NewEvent {
+        tamma_core::NewEvent::new(
+            tamma_core::EventType::parse("PROJECT.CREATE.COMPLETED").unwrap(),
+            json!({"project_id": project, "name": marker}),
+        )
+        .with_tag("projectId", project)
+        .unwrap()
+    }
+
+    fn payloads(state: &ServerState, project: &str) -> Vec<Value> {
+        state
+            .store
+            .read_page(&EventQuery::after(Seq::ZERO))
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|e| e.tag("projectId") == Some(project))
+            .map(|e| e.payload)
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_person_erases_a_project_and_other_projects_stay() {
+        let f = fx();
+        let store = &f.state.store;
+        for (project, marker) in [("A", "alpha-content"), ("B", "bravo-content")] {
+            store
+                .append(tamma_store::AppendRequest::events(vec![sealed(
+                    project, marker,
+                )]))
+                .unwrap();
+        }
+        let state = Arc::new(f.state);
+        let desktop = erase_peer();
+
+        // An erase names its confirmation, and a project id.
+        let unconfirmed = dispatch(
+            &state,
+            &desktop,
+            Method::EraseProject,
+            Some(json!({"project_id": "A"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unconfirmed.code, ErrorCode::InvalidParams.code());
+        let missing = dispatch(
+            &state,
+            &desktop,
+            Method::EraseProject,
+            Some(json!({"confirmed": true})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::InvalidParams.code());
+        assert_eq!(payloads(&state, "A")[0]["name"], "alpha-content");
+
+        let report = dispatch(
+            &state,
+            &desktop,
+            Method::EraseProject,
+            Some(json!({"project_id": "A", "confirmed": true})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report["scope_kind"], "project");
+        assert_eq!(report["key_destroyed"], true);
+        assert_eq!(report["events_erased"], 1);
+        assert_eq!(payloads(&state, "A")[0]["__tamma_erased"], true);
+        assert_eq!(payloads(&state, "B")[0]["name"], "bravo-content");
+        let audit = events(&state, tamma_store::shred::SHREDDED_EVENT);
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["scope_hash"], report["scope_hash"]);
+        assert!(!audit[0].to_string().contains("alpha-content"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_person_erases_their_own_data() {
+        let f = fx();
+        let desktop = erase_peer();
+        let params = json!({"n": 1});
+        f.state
+            .store
+            .append(tamma_store::AppendRequest {
+                command: Some(tamma_store::CommandIdentity {
+                    principal: desktop.principal.clone(),
+                    command_id: tamma_core::CommandId::generate(),
+                    digest: tamma_core::RequestDigest::compute("command.submit", &params),
+                }),
+                boundary: None,
+                events: vec![tamma_core::NewEvent::new(
+                    tamma_core::EventType::parse("DEVICE.PAIR.COMPLETED").unwrap(),
+                    json!({"device_id": "d1", "label": "my-laptop-content"}),
+                )],
+                blob_refs: vec![],
+            })
+            .unwrap();
+        let state = Arc::new(f.state);
+        let report = dispatch(
+            &state,
+            &desktop,
+            Method::EraseUser,
+            Some(json!({"confirmed": true})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report["scope_kind"], "user");
+        assert_eq!(report["events_erased"], 1);
+        assert_eq!(report["receipts_deleted"], 1);
+        let device = events(&state, "DEVICE.PAIR.COMPLETED");
+        assert_eq!(device[0]["__tamma_erased"], true);
+        // Nobody erases someone else: the method takes no principal.
+        let other = dispatch(
+            &state,
+            &desktop,
+            Method::EraseUser,
+            Some(json!({"confirmed": true, "principal_id": "local-uid:0"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(other.code, ErrorCode::InvalidParams.code());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_person_in_desktop_may_erase() {
+        let f = fx();
+        let project = json!({"project_id": "A", "confirmed": true});
+        for (method, raw) in [
+            ("storage.erase_project", Some(&project)),
+            ("storage.erase_user", None),
+        ] {
+            // A plain local client (the CLI), even one that isn't an agent, needs the person.
+            let cli = peer(UserSessionKind::None);
+            let err = enforce_if_required(&f.state, &cli, method, raw)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.data.unwrap()["code"],
+                crate::ipc::governance::CODE_USER_SESSION_REQUIRED,
+                "{method}"
+            );
+            // A caller whose process can't be identified counts as an agent.
+            let unknown = Peer {
+                pid: None,
+                ..peer(UserSessionKind::DesktopCapability)
+            };
+            let err = enforce_if_required(&f.state, &unknown, method, raw)
+                .await
+                .unwrap_err();
+            assert_eq!(err.data.unwrap()["code"], CODE_AGENT_FORBIDDEN, "{method}");
+            // Tamma Desktop's session may.
+            enforce_if_required(&f.state, &erase_peer(), method, raw)
+                .await
+                .unwrap();
+        }
+        // An agent's own process is refused even when it holds the Desktop session.
+        let me = std::process::id();
+        let _agent = f.state.agent_pids.register(me);
+        let agent = Peer {
+            pid: Some(me),
+            ..peer(UserSessionKind::DesktopCapability)
+        };
+        for method in ["storage.erase_project", "storage.erase_user"] {
+            let err = enforce_if_required(&f.state, &agent, method, Some(&project))
+                .await
+                .unwrap_err();
+            assert_eq!(err.data.unwrap()["code"], CODE_AGENT_FORBIDDEN, "{method}");
+        }
     }
 }

@@ -249,6 +249,10 @@ impl Keyring {
         self.lock().cache.get(scope_hash).cloned()
     }
 
+    fn any_shredded(&self) -> bool {
+        !self.lock().shredded.is_empty()
+    }
+
     fn is_shredded(&self, scope_hash: &str) -> bool {
         self.lock().shredded.contains(scope_hash)
     }
@@ -514,7 +518,11 @@ impl<'k> Opener<'k> {
         stored: Value,
     ) -> Result<Value> {
         let Some(raw) = envelope(&stored) else {
-            // Plaintext: either unscoped, or written before sealing existed.
+            // Plaintext: either unscoped, or written before sealing existed. Only a row of an
+            // erased scope is masked, so skip deriving while nothing was ever erased.
+            if self.erasing.is_none() && !self.keys.any_shredded() {
+                return Ok(stored);
+            }
             if let Some(scope) = derive_scope(id.event_type, id.tags, &stored, id.principal) {
                 let hash = scope.hash();
                 if self.is_erasing(&hash) || self.keys.is_shredded(&hash) {

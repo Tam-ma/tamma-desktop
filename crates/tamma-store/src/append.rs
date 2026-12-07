@@ -107,6 +107,13 @@ pub fn prepare(req: &mut AppendRequest) -> Result<()> {
     for event in &mut req.events {
         event.validate()?;
         shred::check_reserved(&event.payload)?;
+        // `STORE.*` events (an erase's audit record) are written by the store itself only.
+        if event.event_type.aggregate() == "STORE" {
+            return Err(StoreError::Invalid(format!(
+                "`{}` is recorded by the store itself",
+                event.event_type
+            )));
+        }
     }
     if let Some(boundary) = &req.boundary {
         boundary.validate()?;

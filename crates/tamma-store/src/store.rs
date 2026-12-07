@@ -285,11 +285,21 @@ impl ReplaySession {
     }
 
     fn fold_to(&mut self, store: &Store, target: Seq) -> Result<Seq> {
-        let epoch = store.inner.keys.epoch();
-        if self.epoch.is_some_and(|e| e != epoch) {
-            *self = ReplaySession::new()?;
+        loop {
+            let epoch = store.inner.keys.epoch();
+            if self.epoch.is_some_and(|e| e != epoch) {
+                *self = ReplaySession::new()?;
+            }
+            self.epoch = Some(epoch);
+            let through = self.fold_once(store, target)?;
+            // A shred while folding: some batches were read before it, so fold again.
+            if store.inner.keys.epoch() == epoch {
+                return Ok(through);
+            }
         }
-        self.epoch = Some(epoch);
+    }
+
+    fn fold_once(&mut self, store: &Store, target: Seq) -> Result<Seq> {
         let through = target.min(store.head()?);
         if through < self.cursor {
             self.restore_before(through)?;

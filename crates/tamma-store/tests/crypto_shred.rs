@@ -189,6 +189,15 @@ fn reserved_payload_fields_are_refused() {
             .unwrap_err();
         assert!(matches!(err, StoreError::Invalid(_)), "{err}");
     }
+    // Nobody forges an erase's audit record.
+    let err = store
+        .append(AppendRequest::events(vec![ev(
+            SHREDDED_EVENT,
+            json!({"scope_hash": "x"}),
+            &[],
+        )]))
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Invalid(_)), "{err}");
 }
 
 #[test]
