@@ -69,6 +69,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
             workflow_id: WF.into(),
             project_id: "proj".into(),
             cwd: None,
+            approval_policy: Default::default(),
             stage: "write".into(),
             action: "write".into(),
             prompt: "Write the requirements.".into(),

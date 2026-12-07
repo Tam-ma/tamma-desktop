@@ -512,9 +512,15 @@ fn confined_claude_turn_marks_sandbox_verified_and_enforces_seatbelt_limits() {
     assert!(!f.state.join("pwned").exists());
     assert!(!f.run.join(".git").join("hooks").join("pre-commit").exists());
 
-    // Outbound external network and unowned loopback connections were denied.
+    // Outbound past this computer stays denied. Local servers are on by default
+    // (`net.listen.local`), and Seatbelt shares this computer's loopback, so a listener the run
+    // doesn't own is reached (a stated limit); with the setting off it is refused again (below).
     assert_ne!(summary["checks"]["net_external"]["rc"], json!(0));
-    assert_ne!(summary["checks"]["net_unowned_loopback"]["rc"], json!(0));
+    assert_eq!(
+        summary["checks"]["net_unowned_loopback"]["rc"],
+        json!(0),
+        "{summary}"
+    );
 
     // A command in real Claude Code's shape runs and returns its output (v0.1.41 P0: every
     // such command exited 1 with no output). The driver must point `CLAUDE_CODE_TMPDIR` at the
@@ -565,6 +571,31 @@ fn confined_claude_turn_marks_sandbox_verified_and_enforces_seatbelt_limits() {
         remaining.is_empty(),
         "launcher files must be cleaned up: {remaining:?}"
     );
+
+    // With local servers turned off, the turn's commands get the plain sandbox: the same
+    // unowned loopback listener is refused, and outbound stays refused.
+    hub.set_local_test_server(false).unwrap();
+    let res = turns
+        .run_owned(
+            &hub,
+            make_turn_spec(&f, "wf-confined-claude-off", 75),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(res["status"], json!("completed"), "{res}");
+    let summary: Value = serde_json::from_str(res["output"].as_str().unwrap()).unwrap();
+    assert_ne!(
+        summary["checks"]["net_external"]["rc"],
+        json!(0),
+        "{summary}"
+    );
+    assert_ne!(
+        summary["checks"]["net_unowned_loopback"]["rc"],
+        json!(0),
+        "{summary}"
+    );
+    drop(unowned_listener);
 }
 
 #[cfg(target_os = "macos")]
