@@ -1174,36 +1174,23 @@ fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String
 
 /// `--settings` permission rules that prevent Claude Code's built-in file tools from silently
 /// bypassing Tamma's `can_use_tool` gate inside `~/.claude*/projects/**` (and any configured
-/// `CLAUDE_CONFIG_DIR/projects/**`).
+/// absolute `CLAUDE_CONFIG_DIR/projects/**`).
 ///
-/// - `deny` (highest precedence): hard-blocks all edits/writes under `projects/**` plus direct
-///   reads of `.jsonl` session transcripts and `memory/` files.
-/// - `ask` (overrides Claude Code's built-in default-mode auto-allow and `--allowedTools`):
-///   forces `Read`, `Grep`, and `Glob` under `projects/**` to call `can_use_tool` over stdio so
-///   Tamma's approval gate can allow ONLY the active turn's own `tool-results/` read-only while
-///   refusing everything else at level 101.
+/// Claude Code's file permission matcher evaluates only `Read(...)` (covering `Read`, `Grep`, and
+/// `Glob`) and `Edit(...)` (covering `Edit`, `Write`, and `NotebookEdit`), in strict precedence
+/// order `deny` -> `ask` -> built-in auto-allow / `allow` (`--allowedTools`):
+/// - `deny`: hard-blocks all edits/writes under `projects/**` via `Edit(...)`, plus direct reads
+///   of `.jsonl` session transcripts and `memory/` files via `Read(...)`.
+/// - `ask`: forces `Read` (and `Grep`/`Glob`) under `projects/**` to invoke `can_use_tool` over
+///   stdio before Claude Code's default-mode / `CLAUDE_CONFIG_DIR` auto-allow or `--allowedTools`,
+///   so Tamma's gate can allow ONLY the active turn's own `tool-results/` read-only while refusing
+///   everything else at level 101.
 fn claude_projects_permissions(ctx: &DriverContext) -> Value {
     let mut prefixes = vec!["~/.claude*/projects".to_owned()];
     if let Some(raw_dir) = ctx.env.get("CLAUDE_CONFIG_DIR") {
-        if !raw_dir.is_empty()
-            && !raw_dir
-                .bytes()
-                .any(|b| b == b')' || b == b'\n' || b == b'\r' || b == 0)
-        {
-            let normalized = raw_dir.replace('\\', "/");
-            let trimmed = normalized.trim_end_matches('/');
-            let abs = if trimmed.starts_with('/') {
-                let rest = trimmed.trim_start_matches('/');
-                (!rest.is_empty()).then(|| format!("//{rest}/projects"))
-            } else if !trimmed.is_empty() {
-                Some(format!("//{trimmed}/projects"))
-            } else {
-                None
-            };
-            if let Some(abs) = abs {
-                if !prefixes.contains(&abs) {
-                    prefixes.push(abs);
-                }
+        if let Some(abs) = claude_abs_projects_prefix(raw_dir) {
+            if !prefixes.contains(&abs) {
+                prefixes.push(abs);
             }
         }
     }
@@ -1211,10 +1198,7 @@ fn claude_projects_permissions(ctx: &DriverContext) -> Value {
     let mut deny = Vec::new();
     for p in &prefixes {
         ask.push(Value::String(format!("Read({p}/**)")));
-        ask.push(Value::String(format!("Grep({p}/**)")));
-        ask.push(Value::String(format!("Glob({p}/**)")));
         deny.push(Value::String(format!("Edit({p}/**)")));
-        deny.push(Value::String(format!("Write({p}/**)")));
         deny.push(Value::String(format!("Read({p}/**/*.jsonl)")));
         deny.push(Value::String(format!("Read({p}/**/memory/**)")));
     }
@@ -1222,6 +1206,47 @@ fn claude_projects_permissions(ctx: &DriverContext) -> Value {
         "ask": ask,
         "deny": deny,
     })
+}
+
+/// Converts an absolute `CLAUDE_CONFIG_DIR` into Claude Code's `//`-anchored gitignore prefix
+/// (`//path/projects` on Unix, `//c/path/projects` for a Windows drive path `C:\path`).
+/// Returns `None` for relative paths, UNC/device namespaces, empty paths, or rule-breaking chars.
+fn claude_abs_projects_prefix(raw_dir: &str) -> Option<String> {
+    if raw_dir.is_empty()
+        || raw_dir
+            .bytes()
+            .any(|b| b == b')' || b == b'\n' || b == b'\r' || b == 0)
+    {
+        return None;
+    }
+    // Reject UNC / device prefixes (`\\server\share`, `//server/share`, `\\?\...`).
+    if raw_dir.starts_with("\\\\") || raw_dir.starts_with("//") {
+        return None;
+    }
+    let normalized = raw_dir.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        // Windows drive absolute path (`C:/foo` or `C:`) -> `//c/foo/projects` so Claude Code's
+        // path-rule parser (`/^\/[a-z]\//i` after stripping one `/`) anchors it to `C:\`.
+        if bytes.len() > 2 && bytes[2] != b'/' {
+            // Drive-relative path like `C:foo` is NOT absolute.
+            return None;
+        }
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = trimmed.get(2..).unwrap_or("").trim_start_matches('/');
+        return if rest.is_empty() {
+            Some(format!("//{drive}/projects"))
+        } else {
+            Some(format!("//{drive}/{rest}/projects"))
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        if !rest.is_empty() {
+            return Some(format!("//{rest}/projects"));
+        }
+    }
+    None
 }
 
 impl ClaudeDriver {

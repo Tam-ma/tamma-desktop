@@ -491,6 +491,8 @@ struct LiveTurn {
     notify: Mutex<Option<TurnNotifier>>,
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`.
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// Effective `CLAUDE_CONFIG_DIR` passed to the child process via `LaunchEnv`.
+    claude_config_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// The provider CLI the hub found for the turn's dispatch ([`crate::driver::CliSlot`]).
     cli: crate::driver::CliSlot,
     store: EventSink,
@@ -936,11 +938,15 @@ impl LiveTurn {
         let agent_anchor = self.agent_anchor.get();
         let xdg = self.xdg_config_home.lock().ok().and_then(|g| g.clone());
         let xdg_changed = xdg.is_some() && xdg != self.policy.xdg_config_home;
+        let claude_dir = self.claude_config_dir.lock().ok().and_then(|g| g.clone());
+        let claude_dir_changed =
+            claude_dir.is_some() && claude_dir != self.policy.claude_config_dir;
         let session_changed = harness_session_id.is_some()
             && harness_session_id != self.policy.harness_session_id.as_deref();
         if confirmed_checks.is_none()
             && agent_anchor.is_none()
             && !xdg_changed
+            && !claude_dir_changed
             && !session_changed
             && sandbox_verified == self.policy.sandbox_verified
         {
@@ -952,6 +958,7 @@ impl LiveTurn {
                     .or_else(|| self.policy.project_checks.clone()),
                 agent_anchor: agent_anchor.or(self.policy.agent_anchor),
                 xdg_config_home: xdg.or_else(|| self.policy.xdg_config_home.clone()),
+                claude_config_dir: claude_dir.or_else(|| self.policy.claude_config_dir.clone()),
                 harness_session_id: harness_session_id
                     .map(str::to_owned)
                     .or_else(|| self.policy.harness_session_id.clone()),
@@ -2282,6 +2289,8 @@ impl ActiveTurnRegistry {
         let agent_anchor = crate::run_ports::TurnAnchorSlot::new();
         let xdg_slot: Arc<Mutex<Option<std::path::PathBuf>>> =
             Arc::new(Mutex::new(spec.approval_policy.xdg_config_home.clone()));
+        let claude_dir_slot: Arc<Mutex<Option<std::path::PathBuf>>> =
+            Arc::new(Mutex::new(spec.approval_policy.claude_config_dir.clone()));
         let cli_slot = crate::driver::CliSlot::default();
         let turn = Arc::new(LiveTurn {
             decisions,
@@ -2326,6 +2335,7 @@ impl ActiveTurnRegistry {
             changed: Condvar::new(),
             notify: Mutex::new(notify),
             xdg_config_home: xdg_slot.clone(),
+            claude_config_dir: claude_dir_slot.clone(),
             cli: cli_slot.clone(),
             store: self.store.clone(),
             store_writer: self.store_writer.clone(),
@@ -2344,6 +2354,7 @@ impl ActiveTurnRegistry {
             .with_sandbox_controller(sandbox)
             .with_agent_anchor(agent_anchor)
             .with_xdg_config_home_slot(xdg_slot)
+            .with_claude_config_dir_slot(claude_dir_slot)
             .with_cli_slot(cli_slot)
             // The registry's own bound fires first so the resolution is recorded.
             .with_approval_timeout(timeout + Duration::from_secs(2));

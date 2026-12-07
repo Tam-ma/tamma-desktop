@@ -938,19 +938,20 @@ fn session_tool_results_under(transcript_root: &Path, session_id: &str) -> Vec<P
 }
 
 /// Validated canonical `tool-results/` directories for `harness_session_id` under
-/// `transcripts_home()/.claude*/projects`. Used by [`crate::approvals::ReadPolicy`] so a
-/// read-only access to the active turn's own spilled tool results classifies as an in-scope
-/// read rather than `fs.read.outside`, while keeping all writes and every other transcript path
-/// refused at level 101.
-pub(crate) fn own_session_tool_results_dirs(harness_session_id: Option<&str>) -> Vec<PathBuf> {
+/// `transcripts_home()/.claude*/projects` (plus `<claude_config_dir>/projects` when configured).
+/// Used by [`crate::approvals::ReadPolicy`] so a read-only access to the active turn's own
+/// spilled tool results classifies as an in-scope read rather than `fs.read.outside`, while
+/// keeping all writes and every other transcript path refused at level 101.
+pub(crate) fn own_session_tool_results_dirs(
+    harness_session_id: Option<&str>,
+    claude_config_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let Some(session_id) = harness_session_id.filter(|s| valid_session_id(s)) else {
         return Vec::new();
     };
-    let Some(home) = transcripts_home() else {
-        return Vec::new();
-    };
+    let home = transcripts_home();
     let mut dirs = Vec::new();
-    for root in transcript_roots(&home) {
+    for root in transcript_roots(home.as_deref(), claude_config_dir) {
         for d in session_tool_results_under(&root, session_id) {
             if !dirs.contains(&d) {
                 dirs.push(d);
@@ -963,12 +964,13 @@ pub(crate) fn own_session_tool_results_dirs(harness_session_id: Option<&str>) ->
 /// Returns validated `tool-results/` directories under `transcript_root` for `harness_session_id`
 /// ONLY when `req` is a non-shell read-only file tool whose paths touching `transcript_root`
 /// stay strictly within the session's own `tool-results/` directory with no `..` traversal,
-/// no wildcards/variables, no symlinks (live or dangling), and no hardlinked/special files.
+/// no wildcards/variables, no symlinks (live or dangling), no hardlinked/special files, and
+/// every component exists on disk (failing closed on `NotFound` to eliminate TOCTOU races).
 fn own_tool_results_for_request(
     req: &ApprovalRequest,
     place: Place<'_>,
     transcript_root: &Path,
-    home: &Path,
+    home: Option<&Path>,
     harness_session_id: Option<&str>,
 ) -> Vec<PathBuf> {
     let Some(session_id) = harness_session_id.filter(|s| valid_session_id(s)) else {
@@ -1023,7 +1025,10 @@ fn own_tool_results_for_request(
                 return Vec::new();
             }
             let p = if form == "~" || form.starts_with("~/") || form.starts_with("~\\") {
-                home.join(form[1..].trim_start_matches(['/', '\\']))
+                match home {
+                    Some(h) => h.join(form[1..].trim_start_matches(['/', '\\'])),
+                    None => return Vec::new(),
+                }
             } else if form.starts_with('~') {
                 return Vec::new();
             } else {
@@ -1077,7 +1082,9 @@ fn own_tool_results_for_request(
                 return Vec::new();
             };
             // Walk every path component inside `allowed_dir` and reject any symlink (live or
-            // dangling), hardlink (`nlink > 1`), or non-regular/non-directory entry.
+            // dangling), hardlink (`nlink > 1`), non-regular/non-directory entry, or missing
+            // path (failing closed on `NotFound` because Claude Code always writes the spill
+            // file before prompting the model to read it).
             let mut cur = allowed_dir.clone();
             for comp in lex_p
                 .components()
@@ -1096,7 +1103,6 @@ fn own_tool_results_for_request(
                                     return Vec::new();
                                 }
                             }
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                             Err(_) => return Vec::new(),
                         }
                     }
@@ -1117,50 +1123,78 @@ fn own_tool_results_for_request(
     }
 }
 
-/// Every transcripts folder under `home`: [`TRANSCRIPTS`] in each `.claude…` folder there
-/// (names compared without case).
-fn transcript_roots(home: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(home) else {
-        return Vec::new();
+/// Every transcripts folder under `home` (`<home>/.claude*/projects`, names compared without
+/// case) plus `<claude_config_dir>/projects` when an explicit absolute `CLAUDE_CONFIG_DIR` is
+/// configured outside `~/.claude*`.
+fn transcript_roots(home: Option<&Path>, claude_config_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut canonical_seen: Vec<PathBuf> = Vec::new();
+    let mut push_if_dir = |p: PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let canon = landing(&p);
+        if !canonical_seen.contains(&canon) {
+            canonical_seen.push(canon);
+            roots.push(p);
+        }
     };
-    let mut roots: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .starts_with(".claude")
-        })
-        .map(|e| e.path().join(TRANSCRIPTS))
-        .filter(|p| p.is_dir())
-        .collect();
+    if let Some(home) = home {
+        if let Ok(entries) = std::fs::read_dir(home) {
+            let mut found: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with(".claude")
+                })
+                .map(|e| e.path().join(TRANSCRIPTS))
+                .filter(|p| p.is_dir())
+                .collect();
+            found.sort();
+            for p in found {
+                push_if_dir(p);
+            }
+        }
+    }
+    if let Some(cfg_dir) = claude_config_dir.filter(|d| d.is_absolute()) {
+        if std::fs::symlink_metadata(cfg_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            let projects = cfg_dir.join(TRANSCRIPTS);
+            if std::fs::symlink_metadata(&projects).is_ok_and(|m| m.file_type().is_dir()) {
+                push_if_dir(projects);
+            }
+        }
+    }
     roots.sort();
     roots
 }
 
-/// What the request does with agent session transcripts under `home`, the strongest over
-/// every transcripts folder. Each is fenced exactly like Tamma's state root
-/// ([`state_root_reach_with_home`]): refused for a tool aimed in it, a search from a folder that
-/// holds it, and a shell command that names a path in it or whose programs open one (wildcards,
-/// `$HOME`, relative paths and links included); asked when Tamma cannot tell. The OS sandbox
-/// denies `~/.claude*` too (`tamma_sandbox::defaults::deny_read`), so a verified sandbox
-/// contains what it contains for the state root.
+/// What the request does with agent session transcripts under `home` (and any explicit
+/// `claude_config_dir`), the strongest over every transcripts folder. Each is fenced exactly
+/// like Tamma's state root ([`state_root_reach_with_home`]): refused for a tool aimed in it, a
+/// search from a folder that holds it, and a shell command that names a path in it or whose
+/// programs open one (wildcards, `$HOME`, relative paths and links included); asked when Tamma
+/// cannot tell. The OS sandbox denies `~/.claude*` too (`tamma_sandbox::defaults::deny_read`),
+/// so a verified sandbox contains what it contains for the state root.
 ///
-/// The sole narrow carve-out is a read-only file tool targeting the active turn's own session
-/// `tool-results/` directory (`~/.claude*/projects/<project>/<harness_session_id>/tool-results/`)
-/// with no `..` traversal, no symlinks, and no hardlinks. Everything else under `projects/` stays
-/// refused.
+/// The sole narrow carve-out is a read-only file tool targeting an existing file inside the
+/// active turn's own session `tool-results/` directory
+/// (`<claude_dir>/projects/<project>/<harness_session_id>/tool-results/`) with no `..` traversal,
+/// no symlinks, and no hardlinks. Everything else under `projects/` stays refused.
 fn transcripts_reach(
     req: &ApprovalRequest,
     place: Place<'_>,
     home: Option<&Path>,
     sandbox_verified: bool,
     harness_session_id: Option<&str>,
+    claude_config_dir: Option<&Path>,
 ) -> Reach {
-    let Some(home) = home else {
+    let roots = transcript_roots(home, claude_config_dir);
+    if roots.is_empty() {
         return Reach::Clear;
-    };
-    transcript_roots(home)
+    }
+    roots
         .iter()
         .map(|root| {
             let own_dirs = own_tool_results_for_request(req, place, root, home, harness_session_id);
@@ -1171,7 +1205,7 @@ fn transcripts_reach(
                 &own_dirs,
                 None,
                 sandbox_verified,
-                Some(home),
+                home,
                 false,
             )
         })
@@ -1216,6 +1250,7 @@ pub(crate) fn with_transcripts_home_for_test<T>(home: Option<&Path>, f: impl FnO
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verdict(
     root: Option<&Path>,
     req: &ApprovalRequest,
@@ -1223,6 +1258,7 @@ fn verdict(
     scratch_dir: Option<&Path>,
     sandbox_verified: bool,
     harness_session_id: Option<&str>,
+    claude_config_dir: Option<&Path>,
 ) -> Option<Verdict> {
     let (project, cwd) = place_paths(root, req);
     let place = Place {
@@ -1236,6 +1272,7 @@ fn verdict(
         home.as_deref(),
         sandbox_verified,
         harness_session_id,
+        claude_config_dir,
     );
     if transcripts == Reach::Refuse {
         return Some(Verdict::Transcripts);
@@ -1268,6 +1305,7 @@ pub(crate) fn floor_entry(
     scratch_dir: Option<&Path>,
     sandbox_verified: bool,
     harness_session_id: Option<&str>,
+    claude_config_dir: Option<&Path>,
 ) -> Option<ActionEntry> {
     entry_of(verdict(
         root,
@@ -1276,6 +1314,7 @@ pub(crate) fn floor_entry(
         scratch_dir,
         sandbox_verified,
         harness_session_id,
+        claude_config_dir,
     )?)
 }
 
@@ -1307,6 +1346,7 @@ pub(crate) fn denied(
     read_roots: &[PathBuf],
     scratch_dir: Option<&Path>,
     harness_session_id: Option<&str>,
+    claude_config_dir: Option<&Path>,
 ) -> bool {
     verdict(
         root,
@@ -1315,6 +1355,7 @@ pub(crate) fn denied(
         scratch_dir,
         false,
         harness_session_id,
+        claude_config_dir,
     )
     .is_some_and(|v| refuses(&v))
 }
@@ -1372,7 +1413,7 @@ mod tests {
             }
         }
         let refused = |r: &ApprovalRequest, cwd: Option<&Path>| {
-            transcripts_reach(r, at(cwd, &home), Some(&home), false, None) == Reach::Refuse
+            transcripts_reach(r, at(cwd, &home), Some(&home), false, None, None) == Reach::Refuse
         };
         let named = [
             req(
@@ -1411,7 +1452,14 @@ mod tests {
             json!({"command": "python3 -c 'print(open(input()).read())'"}),
         );
         assert_eq!(
-            transcripts_reach(&opaque, at(Some(&account), &home), Some(&home), false, None),
+            transcripts_reach(
+                &opaque,
+                at(Some(&account), &home),
+                Some(&home),
+                false,
+                None,
+                None
+            ),
             Reach::Ask
         );
         // Recursive searches from an agent's folder are refused. A program that may read its
@@ -1430,6 +1478,7 @@ mod tests {
                 &[],
                 None,
                 false,
+                None,
                 None
             )),
             Some(Verdict::Unresolved)
@@ -1440,6 +1489,7 @@ mod tests {
             &[],
             None,
             false,
+            None,
             None
         ))
         .is_none());
@@ -1455,19 +1505,20 @@ mod tests {
             assert!(!refused(r, None), "{}", r.input);
         }
         assert!(
-            transcripts_reach(&named[0], at(None, &home), None, false, None) == Reach::Clear,
+            transcripts_reach(&named[0], at(None, &home), None, false, None, None) == Reach::Clear,
             "no home, no rule"
         );
         // The floor refuses it outright: no person can allow it.
         with_home(Some(&home), || {
-            assert!(denied(None, &named[0], &[], None, None));
-            let entry = floor_entry(None, &named[0], &[], None, true, None).expect("an entry");
+            assert!(denied(None, &named[0], &[], None, None, None));
+            let entry =
+                floor_entry(None, &named[0], &[], None, true, None, None).expect("an entry");
             assert!(entry.refused, "{entry:?}");
             assert!(matches!(
-                verdict(None, &named[0], &[], None, true, None),
+                verdict(None, &named[0], &[], None, true, None, None),
                 Some(Verdict::Transcripts)
             ));
-            assert!(floor_entry(None, &other[0], &[], None, true, None).is_none());
+            assert!(floor_entry(None, &other[0], &[], None, true, None, None).is_none());
         });
     }
 
@@ -1511,7 +1562,7 @@ mod tests {
         ];
         for r in &open {
             assert_eq!(
-                transcripts_reach(r, place, Some(&home), false, None),
+                transcripts_reach(r, place, Some(&home), false, None, None),
                 Reach::Clear,
                 "{}",
                 r.input
@@ -1519,7 +1570,7 @@ mod tests {
             with_home(Some(&home), || {
                 assert!(
                     !matches!(
-                        verdict(Some(&worktree), r, &[], None, false, None),
+                        verdict(Some(&worktree), r, &[], None, false, None, None),
                         Some(Verdict::Transcripts)
                     ),
                     "{}",
@@ -1532,11 +1583,11 @@ mod tests {
             json!({"command": "cat ~/.claude/projects/-repo/s.jsonl"}),
         );
         assert_eq!(
-            transcripts_reach(&transcript, place, Some(&home), false, None),
+            transcripts_reach(&transcript, place, Some(&home), false, None, None),
             Reach::Refuse
         );
         with_home(Some(&home), || {
-            assert!(denied(Some(&worktree), &transcript, &[], None, None));
+            assert!(denied(Some(&worktree), &transcript, &[], None, None, None));
         });
     }
 
@@ -2975,7 +3026,7 @@ mod tests {
         ];
         for r in &must_block {
             assert_eq!(
-                transcripts_reach(r, place, Some(&home), true, Some(own_session)),
+                transcripts_reach(r, place, Some(&home), true, Some(own_session), None),
                 Reach::Refuse,
                 "must stay blocked under ~/.claude*/projects: {:?}",
                 r.input
@@ -2985,17 +3036,35 @@ mod tests {
         // 2) Current session's own `tool-results` spill file, read-only, MUST be allowed:
         let own_read = req("Read", json!({"file_path": own_spill.to_string_lossy()}));
         assert_eq!(
-            transcripts_reach(&own_read, place, Some(&home), true, Some(own_session)),
+            transcripts_reach(&own_read, place, Some(&home), true, Some(own_session), None),
             Reach::Clear,
             "reading the current session's own tool-results spill file must be allowed read-only"
         );
+        // Non-existent path inside own `tool-results/` MUST fail closed (closes TOCTOU gap):
+        let missing_spill = own_spill_dir.join("does-not-exist.txt");
+        let missing_read = req(
+            "Read",
+            json!({"file_path": missing_spill.to_string_lossy()}),
+        );
+        assert_eq!(
+            transcripts_reach(
+                &missing_read,
+                place,
+                Some(&home),
+                true,
+                Some(own_session),
+                None
+            ),
+            Reach::Refuse,
+            "non-existent path inside own tool-results must fail closed"
+        );
         // Without a session id (or with a traversal session id), even own tool-results stays refused:
         assert_eq!(
-            transcripts_reach(&own_read, place, Some(&home), true, None),
+            transcripts_reach(&own_read, place, Some(&home), true, None, None),
             Reach::Refuse
         );
         assert_eq!(
-            transcripts_reach(&own_read, place, Some(&home), true, Some("../other")),
+            transcripts_reach(&own_read, place, Some(&home), true, Some("../other"), None),
             Reach::Refuse
         );
         // Shell commands targeting own tool-results stay refused (read-only file tools only):
@@ -3008,11 +3077,25 @@ mod tests {
             json!({"command": format!("echo tamper > {}", own_spill.display())}),
         );
         assert_eq!(
-            transcripts_reach(&bash_read, place, Some(&home), true, Some(own_session)),
+            transcripts_reach(
+                &bash_read,
+                place,
+                Some(&home),
+                true,
+                Some(own_session),
+                None
+            ),
             Reach::Refuse
         );
         assert_eq!(
-            transcripts_reach(&bash_write, place, Some(&home), true, Some(own_session)),
+            transcripts_reach(
+                &bash_write,
+                place,
+                Some(&home),
+                true,
+                Some(own_session),
+                None
+            ),
             Reach::Refuse
         );
         // A read-named tool carrying a shell `command` field is treated as a shell tool and refused:
@@ -3024,7 +3107,14 @@ mod tests {
             }),
         );
         assert_eq!(
-            transcripts_reach(&spoofed_shell, place, Some(&home), true, Some(own_session)),
+            transcripts_reach(
+                &spoofed_shell,
+                place,
+                Some(&home),
+                true,
+                Some(own_session),
+                None
+            ),
             Reach::Refuse
         );
     }
@@ -3100,6 +3190,11 @@ mod tests {
             req(
                 "Read",
                 json!({"file_path": format!("{}/../tool-results/toolu_01synthetic.txt", own_spill_dir.display())}),
+            ),
+            // Non-existent path inside own tool-results/ fails closed (TOCTOU guard)
+            req(
+                "Read",
+                json!({"file_path": own_spill_dir.join("missing.txt").to_string_lossy()}),
             ),
         ];
 
@@ -3236,5 +3331,73 @@ mod tests {
                 assert!(!linked_policy.allows(Some(&worktree), &linked_read));
             });
         }
+    }
+
+    /// A custom `CLAUDE_CONFIG_DIR` located outside `~/.claude*` is also fenced by the transcript
+    /// floor (refusing transcripts, other sessions, writes, and missing files at level 101) while
+    /// allowing ONLY the active session's own existing `tool-results/` files read-only.
+    #[test]
+    fn custom_claude_config_dir_outside_home_fences_transcripts_and_allows_own_tool_results() {
+        use crate::approvals::ReadPolicy;
+        LazyLock::force(&STATE);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let home = root.join("home");
+        let custom_cfg = root.join("custom-claude-account");
+        let worktree = root.join("worktree");
+        let own_session = "ae6fc6ee-dca2-42f2-80ea-50b2d29c55c7";
+        let other_session = "11111111-2222-3333-4444-555555555555";
+        let proj = custom_cfg.join("projects").join("-custom-repo");
+        let own_spill_dir = proj.join(own_session).join("tool-results");
+        let other_spill_dir = proj.join(other_session).join("tool-results");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&own_spill_dir).unwrap();
+        std::fs::create_dir_all(&other_spill_dir).unwrap();
+
+        let own_spill = own_spill_dir.join("toolu_01custom.txt");
+        let other_spill = other_spill_dir.join("toolu_01other.txt");
+        let own_transcript = proj.join(format!("{own_session}.jsonl"));
+        std::fs::write(&own_spill, "spilled\n").unwrap();
+        std::fs::write(&other_spill, "other\n").unwrap();
+        std::fs::write(&own_transcript, "{}\n").unwrap();
+
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            harness_session_id: Some(own_session.into()),
+            claude_config_dir: Some(custom_cfg.clone()),
+            ..ReadPolicy::default()
+        };
+
+        with_home(Some(&home), || {
+            let own_read = req("Read", json!({"file_path": own_spill.to_string_lossy()}));
+            assert!(!policy.refused(Some(&worktree), &own_read));
+            assert!(policy.allows(Some(&worktree), &own_read));
+
+            for blocked in [
+                req("Read", json!({"file_path": other_spill.to_string_lossy()})),
+                req(
+                    "Read",
+                    json!({"file_path": own_transcript.to_string_lossy()}),
+                ),
+                req(
+                    "Write",
+                    json!({"file_path": own_spill.to_string_lossy(), "content": "x"}),
+                ),
+                req(
+                    "Read",
+                    json!({"file_path": own_spill_dir.join("missing.txt").to_string_lossy()}),
+                ),
+            ] {
+                assert!(
+                    policy.refused(Some(&worktree), &blocked),
+                    "custom CLAUDE_CONFIG_DIR must refuse {:?}",
+                    blocked.input
+                );
+                assert!(!policy.allows(Some(&worktree), &blocked));
+            }
+        });
     }
 }

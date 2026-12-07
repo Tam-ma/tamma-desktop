@@ -1186,23 +1186,18 @@ fn claude_settings_gate_projects_reads_deny_writes_and_merge_with_turn_options()
         .filter_map(Value::as_str)
         .collect();
 
-    // `Read`, `Grep`, `Glob` under `~/.claude*/projects/**` are forced to `ask` (calling
+    // `Read(...)` covers Read/Grep/Glob in Claude Code and is forced to `ask` (calling
     // `can_use_tool`) so Tamma's gate allows ONLY own-session `tool-results/` while refusing
-    // everything else; they must NOT be broadly denied or own-session `tool-results/` would break.
+    // everything else; it must NOT be broadly denied or own-session `tool-results/` would break.
     assert!(ask.contains(&"Read(~/.claude*/projects/**)"), "ask={ask:?}");
-    assert!(ask.contains(&"Grep(~/.claude*/projects/**)"), "ask={ask:?}");
-    assert!(ask.contains(&"Glob(~/.claude*/projects/**)"), "ask={ask:?}");
     assert!(
         !deny.contains(&"Read(~/.claude*/projects/**)"),
         "broad Read deny would block own-session tool-results before can_use_tool: deny={deny:?}"
     );
-    // Edits, writes, `.jsonl` transcripts, and `memory/` are hard-denied directly.
+    // `Edit(...)` (covers Edit/Write/NotebookEdit), `.jsonl` transcripts, and `memory/` are
+    // hard-denied directly. Dead Write/Grep/Glob path rules are not emitted.
     assert!(
         deny.contains(&"Edit(~/.claude*/projects/**)"),
-        "deny={deny:?}"
-    );
-    assert!(
-        deny.contains(&"Write(~/.claude*/projects/**)"),
         "deny={deny:?}"
     );
     assert!(
@@ -1213,31 +1208,43 @@ fn claude_settings_gate_projects_reads_deny_writes_and_merge_with_turn_options()
         deny.contains(&"Read(~/.claude*/projects/**/memory/**)"),
         "deny={deny:?}"
     );
+    assert!(
+        ask.iter()
+            .chain(deny.iter())
+            .all(|r| r.starts_with("Read(") || r.starts_with("Edit(")),
+        "only Read(...) and Edit(...) rules are honored by Claude Code: ask={ask:?} deny={deny:?}"
+    );
 
-    // The active `CLAUDE_CONFIG_DIR` (even when outside `~/.claude*`) is gated too via `//...`.
+    // The active absolute `CLAUDE_CONFIG_DIR` (even when outside `~/.claude*`) is gated too.
     let cfg_dir = ctx
         .env
         .get("CLAUDE_CONFIG_DIR")
         .expect("isolated test context sets CLAUDE_CONFIG_DIR");
-    let cfg_norm = cfg_dir.replace('\\', "/");
-    let cfg_trimmed = cfg_norm.trim_end_matches('/');
-    let expected_prefix = if cfg_trimmed.starts_with('/') {
-        format!("//{}/projects", cfg_trimmed.trim_start_matches('/'))
-    } else {
-        format!("//{cfg_trimmed}/projects")
-    };
+    let expected_prefix =
+        super::claude_abs_projects_prefix(cfg_dir).expect("test CLAUDE_CONFIG_DIR is absolute");
     assert!(
         ask.contains(&format!("Read({expected_prefix}/**)").as_str()),
         "ask={ask:?} expected={expected_prefix}"
     );
     assert!(
-        deny.contains(&format!("Write({expected_prefix}/**)").as_str()),
-        "deny={deny:?} expected={expected_prefix}"
-    );
-    assert!(
         deny.contains(&format!("Edit({expected_prefix}/**)").as_str()),
         "deny={deny:?} expected={expected_prefix}"
     );
+
+    // `claude_abs_projects_prefix` accepts Unix and Windows absolute paths and rejects relative,
+    // drive-relative, UNC, or rule-breaking paths.
+    assert_eq!(
+        super::claude_abs_projects_prefix("/Users/dev/.claude-work").as_deref(),
+        Some("//Users/dev/.claude-work/projects")
+    );
+    assert_eq!(
+        super::claude_abs_projects_prefix(r"C:\Users\dev\.claude-work\").as_deref(),
+        Some("//c/Users/dev/.claude-work/projects")
+    );
+    assert_eq!(super::claude_abs_projects_prefix("relative/claude"), None);
+    assert_eq!(super::claude_abs_projects_prefix("C:relative"), None);
+    assert_eq!(super::claude_abs_projects_prefix(r"\\server\share"), None);
+    assert_eq!(super::claude_abs_projects_prefix("/bad)path"), None);
 
     // Restricted turns with `--allowedTools Read` still carry `--settings` permissions so
     // `ask`/`deny` override `--allowedTools` for `~/.claude*/projects/**`.

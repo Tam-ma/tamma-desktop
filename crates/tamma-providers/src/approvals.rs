@@ -231,6 +231,11 @@ pub struct ReadPolicy {
     /// inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`.
     #[serde(default, skip)]
     pub xdg_config_home: Option<PathBuf>,
+    /// Effective `CLAUDE_CONFIG_DIR` passed to the child process via `LaunchEnv`, so custom
+    /// Claude config directories outside `~/.claude*` are also fenced by the transcript floor
+    /// and eligible for the active session's own read-only `tool-results/` carve-out.
+    #[serde(default, skip)]
+    pub claude_config_dir: Option<PathBuf>,
     /// Active provider harness session ID for this turn (e.g. Claude Code's `session_id` from
     /// `TurnEvent::SessionStarted`). Used solely to allow read-only access to this session's own
     /// `tool-results/` spill directory under `~/.claude*/projects/<project>/<session>/tool-results`
@@ -1143,6 +1148,7 @@ impl ReadPolicy {
                 scratch.as_deref(),
                 eff_sandbox,
                 self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             )
         });
         let outside = floor_target.and_then(|target| self.outside_project(root, target));
@@ -1239,6 +1245,7 @@ impl ReadPolicy {
                 &self.floor_roots(root, r),
                 scratch.as_deref(),
                 self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ),
             MountedTmpRequest::Translated(r) => crate::env_access::denied(
                 root,
@@ -1246,6 +1253,7 @@ impl ReadPolicy {
                 &self.floor_roots(root, &r),
                 scratch.as_deref(),
                 self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ),
             MountedTmpRequest::MissingScratch { remaining: Some(r) } => crate::env_access::denied(
                 root,
@@ -1253,6 +1261,7 @@ impl ReadPolicy {
                 &self.floor_roots(root, &r),
                 scratch.as_deref(),
                 self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ),
             MountedTmpRequest::MissingScratch { remaining: None } => false,
         }
@@ -1433,6 +1442,7 @@ impl ReadPolicy {
                 scratch.as_deref(),
                 eff_sandbox,
                 self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ),
             MountedTmpRequest::Translated(r) => crate::env_access::floor_entry(
                 root,
@@ -1441,6 +1451,7 @@ impl ReadPolicy {
                 scratch.as_deref(),
                 eff_sandbox,
                 self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ),
             MountedTmpRequest::MissingScratch { .. } => return true,
         };
@@ -2459,6 +2470,7 @@ impl ReadPolicy {
             .cloned()
             .chain(crate::env_access::own_session_tool_results_dirs(
                 self.harness_session_id.as_deref(),
+                self.claude_config_dir.as_deref(),
             ))
             .filter(|r| r.is_absolute())
             .filter_map(|r| {
