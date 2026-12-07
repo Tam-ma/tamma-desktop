@@ -1699,6 +1699,7 @@ impl ApprovalHandler for RegistryApprovals {
                 let audit = AuditEvent {
                     shape,
                     net_target: None,
+                    secret_token: None,
                     routing: None,
                     audit_id: uuid::Uuid::now_v7().to_string(),
                     event_type: DECISION_MADE_EVENT.to_owned(),
