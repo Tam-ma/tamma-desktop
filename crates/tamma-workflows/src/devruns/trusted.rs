@@ -1221,7 +1221,7 @@ pub fn refusal_note(rc: &RedCounts) -> Option<String> {
     Some(match reason {
         Refusal::OldTestBroke { undeclared } => {
             let names = undeclared.iter().map(|n| format!("`{}`", note_name(n))).collect();
-            format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name.", name_list(names))
+            format!("These failing tests are not titles the new tests declare, so Tamma counts them as tests that were there before red and now fail: {}. Red adds failing tests only: leave the existing tests and the code as they were. If one of these is a new test, declare it with a title that gives exactly this name; a title an existing test already has names that test, not a new one.", name_list(names))
         }
         Refusal::OldTestMissing => "Fewer of the existing tests ran after red than before. Red adds tests only: do not remove, rename or skip existing ones.".into(),
         Refusal::Unnamed => "Tamma could not name every failing test from the test run, so it cannot tell new tests from old ones. Keep each new test a plain named test case (no nested subtests).".into(),

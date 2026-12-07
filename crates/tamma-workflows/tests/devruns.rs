@@ -3954,7 +3954,7 @@ fn verify_reply() -> Value {
         {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
         {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
         {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
-        {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+        {"id": "data", "status": "n/a", "evidence": "the change writes no data", "na": {"kind": "no_write_or_fail_path"}}
     ]})
 }
 
