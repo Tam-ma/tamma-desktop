@@ -1790,3 +1790,324 @@ mod review_r4 {
         assert_eq!(left, vec![record]);
     }
 }
+
+/// Review round 5 of #578: probes that pass (compaction, a kill mid-rename, a torn final line,
+/// the finished-key cap, a failed rewrite at open, a replay's receipt).
+#[cfg(test)]
+mod review_r5_probes {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    fn quiet() -> StoreFailure {
+        Arc::new(|_, _| {})
+    }
+
+    fn event(n: u64) -> ProviderEvent {
+        ProviderEvent::new("T", json!({ "n": n }))
+    }
+
+    fn rec(n: u64) -> StoreRecord {
+        StoreRecord::from(event(n))
+    }
+
+    fn n(r: &StoreRecord) -> u64 {
+        r.payload["n"].as_u64().unwrap()
+    }
+
+    /// A journal holding one stuck record (`rec(0)`) and enough finished lines that the next
+    /// `tidy` rewrites it.
+    fn journal_due_for_a_rewrite(path: &Path) -> Journal {
+        let (journal, _) = Journal::open(path).unwrap();
+        journal.append(&rec(0)).unwrap();
+        for i in 1..200 {
+            let seq = journal.append(&rec(i)).unwrap();
+            journal.done(seq);
+        }
+        journal
+    }
+
+    /// R5-2. Lines journaled while the new file is written survive the rename, whatever they
+    /// are: a final record that replaces a running one the snapshot holds, a record stored
+    /// (its done line), a running record under another key.
+    #[test]
+    fn r5_2_a_tidy_keeps_a_final_a_done_and_a_running_record_written_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let journal = Arc::new(journal_due_for_a_rewrite(&path));
+        journal
+            .provisional("k", 1, CommandId::generate(), &rec(900))
+            .unwrap();
+        let in_the_snapshot = journal.append(&rec(901)).unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        journal
+            .tidy_with(|| {
+                journal
+                    .add_replacing("k", CommandId::generate(), &rec(902))
+                    .unwrap();
+                journal.done(in_the_snapshot);
+                journal
+                    .provisional("k2", 3, CommandId::generate(), &rec(903))
+                    .unwrap();
+            })
+            .unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size < before / 4, "{before} bytes before, {size} after");
+        drop(journal);
+        let (_, left) = Journal::open(&path).unwrap();
+        assert_eq!(
+            left.iter().map(n).collect::<Vec<_>>(),
+            vec![0, 902, 903],
+            "{left:?}"
+        );
+    }
+
+    /// R5-3. A kill between the temporary file's fsync and the rename leaves the journal as it
+    /// was and a temporary file beside it; the next open replays the journal, not the
+    /// temporary file, and tidies without trouble.
+    #[test]
+    fn r5_3_a_kill_before_the_rename_leaves_the_journal_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let temp = dir.path().join("j.jsonl.tmp");
+        let journal = journal_due_for_a_rewrite(&path);
+        let before = std::fs::read(&path).unwrap();
+        let killed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            journal.tidy_with(|| panic!("killed before the rename"))
+        }));
+        assert!(killed.is_err());
+        assert!(temp.exists(), "no temporary file was left");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(journal);
+        let (reopened, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![rec(0)]);
+        assert_eq!(reopened.take_trouble(), None);
+        assert!(!temp.exists(), "the stale temporary file is still there");
+    }
+
+    /// R5-4. A stale temporary file, whatever it holds, is neither replayed nor an obstacle.
+    #[test]
+    fn r5_4_a_stale_temporary_file_at_open_is_neither_replayed_nor_an_obstacle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        journal.append(&rec(1)).unwrap();
+        drop(journal);
+        let stale = r#"{"s":0,"r":{"event_type":"T","payload":{"n":999},"tags":[]}}"#;
+        std::fs::write(dir.path().join("j.jsonl.tmp"), format!("{stale}\n")).unwrap();
+        let (journal, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![rec(1)]);
+        assert_eq!(journal.take_trouble(), None, "the rewrite failed");
+    }
+
+    /// R5-5. A kill in the middle of the one line that holds a final record and retires the
+    /// running one: wherever it is cut, the next start replays one record. The running one
+    /// when the line is torn, the final one once it is whole.
+    #[test]
+    fn r5_5_a_final_line_cut_anywhere_replays_exactly_one_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        journal
+            .provisional("k", 1, CommandId::generate(), &rec(1))
+            .unwrap();
+        journal
+            .add_replacing("k", CommandId::generate(), &rec(2))
+            .unwrap();
+        drop(journal);
+        let bytes = std::fs::read(&path).unwrap();
+        let end = bytes.len() - 1;
+        let start = bytes[..end].iter().rposition(|b| *b == b'\n').unwrap() + 1;
+        let whole = end - start;
+        for cut in [0, 1, whole / 4, whole / 2, whole - 2, whole - 1, whole] {
+            let case = dir.path().join(format!("cut-{cut}.jsonl"));
+            std::fs::write(&case, &bytes[..start + cut]).unwrap();
+            let (_, left) = Journal::open(&case).unwrap();
+            let want = if cut == whole { rec(2) } else { rec(1) };
+            assert_eq!(left, vec![want], "cut {cut} of {whole} bytes");
+        }
+    }
+
+    /// R5-6. A key finished again after its marker was evicted is remembered once, and a
+    /// running record journaled late under it is dropped.
+    #[test]
+    fn r5_6_a_key_finished_again_after_its_marker_was_evicted_is_remembered_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        journal
+            .add_replacing("first", CommandId::generate(), &rec(1))
+            .unwrap();
+        for turn in 0..FINISHED_KEPT {
+            journal
+                .add_replacing(&format!("turn-{turn}"), CommandId::generate(), &rec(1))
+                .unwrap();
+        }
+        assert!(!journal.lock().provisional.contains_key("first"));
+        journal
+            .add_replacing("first", CommandId::generate(), &rec(2))
+            .unwrap();
+        {
+            let j = journal.lock();
+            assert_eq!(j.finished.len(), FINISHED_KEPT);
+            assert_eq!(j.finished.iter().filter(|k| *k == "first").count(), 1);
+            assert_eq!(j.provisional.len(), FINISHED_KEPT);
+            assert_eq!(j.provisional.get("first"), Some(&Running::Finished));
+        }
+        journal
+            .provisional("first", 9, CommandId::generate(), &rec(3))
+            .unwrap();
+        let j = journal.lock();
+        assert_eq!(j.provisional.get("first"), Some(&Running::Finished));
+        assert!(
+            !j.open
+                .values()
+                .any(|l| l.windows(5).any(|w| w == b"\"n\":3")),
+            "a late running record was journaled"
+        );
+    }
+
+    /// R5-7. A journal whose rewrite failed at open takes what is appended to the old file,
+    /// marks the replayed records done in it, and is reported; the next start finds nothing
+    /// open.
+    #[test]
+    fn r5_7_a_journal_whose_rewrite_failed_marks_replayed_records_done_in_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let (journal, _) = Journal::open(&path).unwrap();
+        journal.append(&rec(1)).unwrap();
+        drop(journal);
+        std::fs::create_dir(dir.path().join("j.jsonl.tmp")).unwrap();
+        let (journal, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![rec(1)]);
+        let stored = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let sink = stored.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |r: &StoreRecord| {
+                sink.lock().unwrap().push(n(r));
+                Ok(())
+            }),
+            Some(journal),
+            Retry::default(),
+            quiet(),
+        );
+        writer.send(event(2));
+        assert_eq!(writer.flush(), 0);
+        assert!(
+            writer
+                .journal_trouble()
+                .is_some_and(|t| t.contains("rewrite")),
+            "{:?}",
+            writer.journal_trouble()
+        );
+        drop(writer);
+        assert_eq!(*stored.lock().unwrap(), vec![1, 2]);
+        std::fs::remove_dir(dir.path().join("j.jsonl.tmp")).unwrap();
+        let (_, left) = Journal::open(&path).unwrap();
+        assert!(left.is_empty(), "records still open: {left:?}");
+    }
+
+    /// R5-8. The same entry replayed is the same command: a record whose acknowledgement was
+    /// lost (the store took it, the writer was told it failed) comes back from the journal at
+    /// the next start under the receipt it had, so a store that keeps commands once stores it
+    /// once.
+    #[test]
+    fn r5_8_a_replayed_record_is_stored_once_under_its_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let store = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let appends = Arc::new(AtomicUsize::new(0));
+        let first = |ack_lost: bool| {
+            let (store, appends) = (store.clone(), appends.clone());
+            Arc::new(move |r: &StoreRecord| -> Result<(), String> {
+                appends.fetch_add(1, Ordering::SeqCst);
+                let receipt = r.receipt.expect("a record carries its receipt").to_string();
+                store.lock().unwrap().insert(receipt);
+                if ack_lost {
+                    Err("the acknowledgement was lost".into())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        let (journal, _) = Journal::open(&path).unwrap();
+        let retry = Retry {
+            backoff: Vec::new(),
+            later: Duration::from_secs(3600),
+        };
+        let writer = StoreWriter::spawn(first(true), Some(journal), retry.clone(), quiet());
+        writer.send(event(1));
+        assert_eq!(writer.flush(), 1);
+        drop(writer);
+        let (journal, left) = Journal::open(&path).unwrap();
+        assert_eq!(left, vec![rec(1)]);
+        let writer = StoreWriter::spawn(first(false), Some(journal), retry, quiet());
+        assert_eq!(writer.flush(), 0);
+        drop(writer);
+        assert!(appends.load(Ordering::SeqCst) >= 3, "{appends:?}");
+        assert_eq!(
+            store.lock().unwrap().len(),
+            1,
+            "stored under several receipts"
+        );
+        let (_, left) = Journal::open(&path).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+/// Review round 5 of #578: failing before the fix.
+#[cfg(test)]
+mod review_r5 {
+    use super::*;
+    use serde_json::json;
+
+    fn quiet() -> StoreFailure {
+        Arc::new(|_, _| {})
+    }
+
+    fn event(n: u64) -> ProviderEvent {
+        ProviderEvent::new("T", json!({ "n": n }))
+    }
+
+    fn n(r: &StoreRecord) -> u64 {
+        r.payload["n"].as_u64().unwrap()
+    }
+
+    /// R5-1. The writer's contract (module doc, PR body): a record that fails is "retried
+    /// later, after the records behind it", "at every flush" and every `Retry::later`, and a
+    /// flush gives each record one attempt. `store` instead retries every record that has
+    /// failed before it tries each new one, so with the store down the attempts grow with the
+    /// square of the queue: the first record is tried once for every record behind it. With
+    /// `giving_up` deleted nothing else ends it, in a flush or out of one (a flush's caller
+    /// stops waiting at 2.5 s, the writer does not). F13's backlog is 3000 records: about
+    /// 4.5 million attempts at a store that refuses. Counted, not timed.
+    #[test]
+    fn r5_1_a_store_that_is_down_is_not_retried_for_every_record_queued_behind_it() {
+        let attempts = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
+        let seen = attempts.clone();
+        let writer = StoreWriter::spawn(
+            Arc::new(move |r: &StoreRecord| {
+                *seen.lock().unwrap().entry(n(r)).or_default() += 1;
+                Err("down".into())
+            }),
+            None,
+            Retry {
+                backoff: Vec::new(),
+                // Never, in this test: only the first try and the flush's retry remain.
+                later: Duration::from_secs(3600),
+            },
+            quiet(),
+        );
+        for i in 0..40 {
+            writer.send(event(i));
+        }
+        assert_eq!(writer.flush(), 40);
+        let attempts = attempts.lock().unwrap();
+        let (most, record) = attempts.iter().map(|(r, a)| (*a, *r)).max().unwrap();
+        let total: usize = attempts.values().sum();
+        assert!(
+            most <= 2,
+            "record {record} was tried {most} times by one flush ({total} attempts for 40 records)"
+        );
+    }
+}
