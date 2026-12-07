@@ -2959,9 +2959,11 @@ pub const SANDBOX_OFF_ACTION: &str = "shell.run.unsandboxed";
 pub const WAKE_ACTION: &str = "schedule.create";
 
 /// Whether `req` is a sleep, wake-up or schedule tool ([`WAKE_ACTION`]), by the same reading
-/// the classifier gives it: a harness tool that is the action whatever its input, or an MCP
-/// tool the shipped matrix matches to it. Codex, OpenCode, Pi and ACP have no such tool of
-/// their own; Tamma's MCP tool is matched by name on every harness.
+/// the classifier gives it: a harness tool that is the action whatever its input (Claude
+/// Code's), or an `mcp__*` tool the shipped matrix matches to it. Only a Claude Code request
+/// (or one with no tool set) resolves an `mcp__*` name to the MCP tool itself; Codex,
+/// OpenCode, Pi and ACP have no wake-up tool of their own and send no `mcp__tamma__*`
+/// approval request, so for them this is never true.
 pub fn schedules_wake(req: &ApprovalRequest) -> bool {
     match crate::tool_actions::resolve(req) {
         ToolAction::Own(Own::Fixed(id)) => id == WAKE_ACTION,

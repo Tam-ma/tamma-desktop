@@ -379,7 +379,7 @@ for the Orchestrator's answers.
 
 Supervisor's ruling: "in a workflow turn, an agent putting itself to sleep is never right." In a
 workflow step's turn (`ReadPolicy::workflow_step`: research, plan, implement, a review, a coding or
-debug step, a requirements step, a Tamma AI step), a sleep, wake-up or schedule tool
+debug step, a requirements step, the completion check, a Tamma AI step), a sleep, wake-up or schedule tool
 (`schedule.create`: Claude Code's `ScheduleWakeup` and `CronCreate`, Tamma's `tamma_wake_schedule`;
 Codex, OpenCode, Pi and ACP have none of their own) is refused by the rules at every dial, even 100
 (`ReadPolicy::sleep_refused`). It never reaches `route`: no person card and no model or judge call
@@ -392,9 +392,11 @@ The audit is the rules': `decider: "rules"`, `outcome: "refuse"`, `escalate: fal
 `ACT.TOOL.STARTED` records `decision: "denied"`. A foreground wait (`sleep 30 && npm test`, a
 long test run) is not this rule's: the rules read it as the command it is. Every second of it counts
 against the run's time (tool time, or the turn's agent time), and the run timing view drops no
-wait inside or between a step's turns. Tamma sets the flag where it starts a step's turn
-(`run_provider_turn` in `crates/tamma-workflows/src/ports.rs`, and the Tamma AI step's policy in
-`crates/tammad/src/brain_exec.rs`); the Orchestrator's chat and a person's own turn leave it off,
+wait inside or between a step's turns. Tamma sets the flag on every step's policy (`Workflows::approval_policy` in
+`crates/tamma-workflows/src/engine.rs`, which the stage, completion-check, requirements and
+dev-run policies build on), where it starts a step's turn (`run_provider_turn` in
+`crates/tamma-workflows/src/ports.rs`, for a requirements or dev-run step with no work run), and
+on the Tamma AI step's policy (`crates/tammad/src/brain_exec.rs`); the Orchestrator's chat and a person's own turn leave it off,
 and a wake-up there follows the dial (`schedule.create` is 40).
 
 ## For a simulated person (benchmarks)

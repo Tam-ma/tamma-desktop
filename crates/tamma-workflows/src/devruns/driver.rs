@@ -3797,6 +3797,31 @@ mod tests {
             assert!(policy.declared_checks);
             assert_eq!(policy.worktree_edits, edits);
             assert!(!policy.sandbox_verified);
+            assert!(policy.workflow_step, "{stage}");
+        }
+        // The completion check runs on the person's checkout policy, outside
+        // `run_provider_turn`: its agent may never put itself to sleep either, at any dial.
+        let wake = |name: &str| tamma_providers::driver::ApprovalRequest {
+            request_id: format!("wake-{name}"),
+            tool_name: name.into(),
+            input: json!({}),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+        };
+        let mut check = service.person_checkout_policy(&row).unwrap();
+        assert!(check.workflow_step);
+        for dial in [30, 75, 100] {
+            check.dial = dial;
+            for name in [
+                "ScheduleWakeup",
+                "CronCreate",
+                "mcp__tamma__tamma_wake_schedule",
+            ] {
+                assert!(check.sleep_refused(&wake(name)), "{name} at {dial}");
+                assert!(check.refused(None, &wake(name)), "{name} at {dial}");
+            }
+            assert!(!check.sleep_refused(&wake("CronList")));
         }
     }
 

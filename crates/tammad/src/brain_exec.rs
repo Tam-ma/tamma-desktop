@@ -328,7 +328,11 @@ Return a JSON object with:
             stage_id: None,
             place: Default::default(),
             required_session: None,
-            approval_policy: permissions.turn_policy(access.scratch_dir.clone()),
+            // A step's agent never puts itself to sleep, as the approvals below hold too.
+            approval_policy: tamma_providers::approvals::ReadPolicy {
+                workflow_step: true,
+                ..permissions.turn_policy(access.scratch_dir.clone())
+            },
             cwd: Some(cwd),
             workflow_id,
             input: input.to_string(),
