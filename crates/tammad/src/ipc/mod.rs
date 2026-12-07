@@ -10,6 +10,7 @@ pub(crate) mod gateway;
 pub mod governance;
 mod health;
 mod lawh;
+pub mod lawh_hosted;
 mod native;
 pub(crate) mod providers;
 mod remote_reads;

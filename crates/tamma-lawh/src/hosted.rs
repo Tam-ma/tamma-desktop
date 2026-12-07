@@ -157,7 +157,9 @@ pub(crate) fn enqueue_answer(
     idempotency_key: Option<&str>,
     now: i64,
 ) -> Result<()> {
-    if idempotency_key.is_some_and(|k| k.starts_with(REMOTE_PREFIX)) || link_for(conn, tenant_id)?.is_none() {
+    if idempotency_key.is_some_and(|k| k.starts_with(REMOTE_PREFIX))
+        || link_for(conn, tenant_id)?.is_none()
+    {
         return Ok(());
     }
     insert_op(
@@ -207,14 +209,18 @@ fn slugs(conn: &Connection, tenant_id: &str, page_id: &str) -> Result<Option<(St
 }
 
 fn page_path(link: &HostedLink, project: &str, page: &str, action: &str) -> String {
-    format!("/api/t/{}/p/{project}/pages/{page}/{action}", link.remote_tenant)
+    format!(
+        "/api/t/{}/p/{project}/pages/{page}/{action}",
+        link.remote_tenant
+    )
 }
 
 /// Hosted slugs are `[a-z0-9_-]{1,64}`; local slugs already are (see `ids::check_slug`).
 fn hosted_slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
-        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 /// What one queued row turned into when built.
@@ -231,7 +237,12 @@ impl Lawh {
     /// Links `principal`'s personal workspace to its hosted workspace (idempotent). A first
     /// link, or a link to a different hosted workspace, queues every current page so the
     /// hosted copy is complete; the queue drains in order.
-    pub fn hosted_link(&self, principal: &str, remote_tenant: &str, remote_account: &str) -> Result<HostedLink> {
+    pub fn hosted_link(
+        &self,
+        principal: &str,
+        remote_tenant: &str,
+        remote_account: &str,
+    ) -> Result<HostedLink> {
         crate::service::check_account(principal)?;
         if !hosted_slug(remote_tenant) || remote_account.is_empty() || remote_account.len() > 128 {
             return Err(LawhError::invalid("invalid hosted workspace"));
@@ -291,7 +302,9 @@ impl Lawh {
     /// Every linked workspace (the host syncs each).
     pub fn hosted_links(&self) -> Result<Vec<HostedLink>> {
         self.read(|c| {
-            let mut stmt = c.prepare(&format!("SELECT {LINK_COLS} FROM hosted_links ORDER BY tenant_id"))?;
+            let mut stmt = c.prepare(&format!(
+                "SELECT {LINK_COLS} FROM hosted_links ORDER BY tenant_id"
+            ))?;
             let rows = stmt.query_map([], link_row)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
@@ -323,7 +336,9 @@ impl Lawh {
                     tracing::warn!(op = %kind, rule = %rule, "hosted lawh: secret scanner blocked an outgoing change");
                     self.hosted_finish(&op_key, "blocked", Some(&rule), now)?;
                 }
-                Err(e) if e.kind == ErrorKind::NotFound => self.hosted_finish(&op_key, "done", Some("LAWH.HOSTED.GONE"), now)?,
+                Err(e) if e.kind == ErrorKind::NotFound => {
+                    self.hosted_finish(&op_key, "done", Some("LAWH.HOSTED.GONE"), now)?
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -340,8 +355,16 @@ impl Lawh {
         })
     }
 
-    fn build_op(&self, tenant_id: &str, op_key: &str, kind: &str, page_id: &str, target: &Value) -> Result<Built> {
-        let (link, slugs) = self.read(|c| Ok((link_for(c, tenant_id)?, slugs(c, tenant_id, page_id)?)))?;
+    fn build_op(
+        &self,
+        tenant_id: &str,
+        op_key: &str,
+        kind: &str,
+        page_id: &str,
+        target: &Value,
+    ) -> Result<Built> {
+        let (link, slugs) =
+            self.read(|c| Ok((link_for(c, tenant_id)?, slugs(c, tenant_id, page_id)?)))?;
         let link = link.ok_or_else(LawhError::not_found)?;
         let (project, page) = slugs.ok_or_else(LawhError::not_found)?;
         if !hosted_slug(&project) || !hosted_slug(&page) {
@@ -355,10 +378,20 @@ impl Lawh {
         }
     }
 
-    fn build_publish(&self, link: &HostedLink, op_key: &str, page_id: &str, target: &Value, project: &str, page: &str) -> Result<Built> {
+    fn build_publish(
+        &self,
+        link: &HostedLink,
+        op_key: &str,
+        page_id: &str,
+        target: &Value,
+        project: &str,
+        page: &str,
+    ) -> Result<Built> {
         use base64::Engine;
         let version = target["version"].as_i64().unwrap_or(0);
-        let tenant = self.tenant_by_id(&link.tenant_id)?.ok_or_else(LawhError::not_found)?;
+        let tenant = self
+            .tenant_by_id(&link.tenant_id)?
+            .ok_or_else(LawhError::not_found)?;
         let (state, files, decisions) = self.read(|c| {
             let state: Option<String> = c
                 .query_row(
@@ -421,7 +454,14 @@ impl Lawh {
         }))
     }
 
-    fn build_answer(&self, link: &HostedLink, op_key: &str, target: &Value, project: &str, page: &str) -> Result<Built> {
+    fn build_answer(
+        &self,
+        link: &HostedLink,
+        op_key: &str,
+        target: &Value,
+        project: &str,
+        page: &str,
+    ) -> Result<Built> {
         let answer_id = target["answerId"].as_str().unwrap_or_default();
         let row: Option<(String, Option<String>, String, String, String)> = self.read(|c| {
             Ok(c.query_row(
@@ -457,10 +497,23 @@ impl Lawh {
         if !notes.is_empty() {
             body["notes"] = json!(notes.chars().take(4000).collect::<String>());
         }
-        Ok(Built::Send(HostedOp { op_key: op_key.to_owned(), kind: "answer".into(), method: "POST", path: page_path(link, project, page, "answers"), body }))
+        Ok(Built::Send(HostedOp {
+            op_key: op_key.to_owned(),
+            kind: "answer".into(),
+            method: "POST",
+            path: page_path(link, project, page, "answers"),
+            body,
+        }))
     }
 
-    fn build_comment(&self, link: &HostedLink, op_key: &str, target: &Value, project: &str, page: &str) -> Result<Built> {
+    fn build_comment(
+        &self,
+        link: &HostedLink,
+        op_key: &str,
+        target: &Value,
+        project: &str,
+        page: &str,
+    ) -> Result<Built> {
         let comment_id = target["commentId"].as_str().unwrap_or_default();
         let row: Option<(String, String, Option<String>, String)> = self.read(|c| {
             Ok(c.query_row(
@@ -483,12 +536,23 @@ impl Lawh {
         if let Some(s) = section.filter(|s| hosted_slug(s)) {
             out["sectionId"] = json!(s);
         }
-        Ok(Built::Send(HostedOp { op_key: op_key.to_owned(), kind: "comment".into(), method: "POST", path: page_path(link, project, page, "comments"), body: out }))
+        Ok(Built::Send(HostedOp {
+            op_key: op_key.to_owned(),
+            kind: "comment".into(),
+            method: "POST",
+            path: page_path(link, project, page, "comments"),
+            body: out,
+        }))
     }
 
     /// Records what sending `op` produced. Returns `true` when the drain may continue with the
     /// next op, `false` when it must stop and retry later (order is kept).
-    pub fn hosted_sent(&self, tenant_id: &str, op: &HostedOp, outcome: &SendOutcome) -> Result<bool> {
+    pub fn hosted_sent(
+        &self,
+        tenant_id: &str,
+        op: &HostedOp,
+        outcome: &SendOutcome,
+    ) -> Result<bool> {
         let now = self.now();
         match outcome {
             SendOutcome::Transient(code) => {
@@ -535,7 +599,9 @@ impl Lawh {
                 // A CAS conflict on an answer: the local answer already resumed its gate, so it
                 // wins: resubmit it against the hosted sequence it lost to.
                 if *status == 409 && op.kind == "answer" {
-                    if let (Some(seq), Some(key)) = (body["answerSeq"].as_i64(), op.body["decisionKey"].as_str()) {
+                    if let (Some(seq), Some(key)) =
+                        (body["answerSeq"].as_i64(), op.body["decisionKey"].as_str())
+                    {
                         let attempts = self.tx(|tx| {
                             let page_id: String = tx.query_row("SELECT page_id FROM hosted_outbox WHERE op_key = ?1", [&op.op_key], |r| r.get(0))?;
                             tx.execute(
@@ -556,7 +622,11 @@ impl Lawh {
                 }
                 // 401: the seat is gone or expired; keep everything queued until sign-in works again.
                 if *status == 401 {
-                    return self.hosted_sent(tenant_id, op, &SendOutcome::Transient("LAWH.HOSTED.UNAUTHENTICATED".into()));
+                    return self.hosted_sent(
+                        tenant_id,
+                        op,
+                        &SendOutcome::Transient("LAWH.HOSTED.UNAUTHENTICATED".into()),
+                    );
                 }
                 let code = match (status, body["reason"].as_str()) {
                     (422, Some(r)) => format!("LAWH.HOSTED.REFUSED.{r}"),
@@ -574,7 +644,9 @@ impl Lawh {
     pub fn hosted_apply(&self, tenant_id: &str, events: &[Value]) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         for e in events {
-            let link = self.read(|c| link_for(c, tenant_id))?.ok_or_else(LawhError::not_found)?;
+            let link = self
+                .read(|c| link_for(c, tenant_id))?
+                .ok_or_else(LawhError::not_found)?;
             let Some(seq) = e["seq"].as_i64() else {
                 report.skipped += 1;
                 continue;
@@ -601,7 +673,9 @@ impl Lawh {
             report.cursor = seq;
         }
         if report.cursor == 0 {
-            report.cursor = self.read(|c| link_for(c, tenant_id))?.map_or(0, |l| l.cursor);
+            report.cursor = self
+                .read(|c| link_for(c, tenant_id))?
+                .map_or(0, |l| l.cursor);
         }
         self.flush();
         Ok(report)
@@ -646,7 +720,13 @@ impl Lawh {
         }
     }
 
-    fn apply_answer(&self, link: &HostedLink, seq: i64, page_id: &str, e: &Value) -> Result<&'static str> {
+    fn apply_answer(
+        &self,
+        link: &HostedLink,
+        seq: i64,
+        page_id: &str,
+        e: &Value,
+    ) -> Result<&'static str> {
         let key = e["decisionKey"].as_str().unwrap_or_default().to_owned();
         let remote_seq = e["answerSeq"].as_i64().unwrap_or(0);
         let pushed: i64 = self.tx(|tx| {
@@ -661,7 +741,10 @@ impl Lawh {
                 |r| r.get(0),
             )?)
         })?;
-        if e["idempotencyKey"].as_str().is_some_and(|k| k.starts_with(LOCAL_PREFIX)) {
+        if e["idempotencyKey"]
+            .as_str()
+            .is_some_and(|k| k.starts_with(LOCAL_PREFIX))
+        {
             return Ok("echo");
         }
         let Some(actor) = self.map_account(link, e["account"].as_str().unwrap_or_default())? else {
@@ -690,25 +773,44 @@ impl Lawh {
             return Ok("history");
         }
         let ctx = self.human_ctx(&actor, Some(&link.tenant_id))?;
-        let notes = e["notes"].as_str().filter(|n| !n.trim().is_empty()).map(str::to_owned);
+        let notes = e["notes"]
+            .as_str()
+            .filter(|n| !n.trim().is_empty())
+            .map(str::to_owned);
         let params = crate::decisions::AnswerParams {
             decision_id,
             revision,
             option_id: e["optionId"].as_str().map(str::to_owned),
             notes,
             expected_seq: local_seq,
-            idempotency_key: Some(format!("{REMOTE_PREFIX}{}-{seq}", &link.remote_tenant)),
+            idempotency_key: Some(format!("{REMOTE_PREFIX}{}-{seq}", link.remote_tenant)),
         };
         match self.answer(&ctx, params) {
             Ok(_) => Ok("applied"),
             Err(err) if err.kind == ErrorKind::Conflict => Ok("conflict"),
-            Err(err) if matches!(err.kind, ErrorKind::Invalid | ErrorKind::Forbidden | ErrorKind::NotFound) => Ok("rejected"),
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ErrorKind::Invalid | ErrorKind::Forbidden | ErrorKind::NotFound
+                ) =>
+            {
+                Ok("rejected")
+            }
             Err(err) => Err(err),
         }
     }
 
-    fn apply_comment(&self, link: &HostedLink, seq: i64, page_id: &str, e: &Value) -> Result<&'static str> {
-        if e["clientId"].as_str().is_some_and(|k| k.starts_with(LOCAL_PREFIX)) {
+    fn apply_comment(
+        &self,
+        link: &HostedLink,
+        seq: i64,
+        page_id: &str,
+        e: &Value,
+    ) -> Result<&'static str> {
+        if e["clientId"]
+            .as_str()
+            .is_some_and(|k| k.starts_with(LOCAL_PREFIX))
+        {
             return Ok("echo");
         }
         let Some(actor) = self.map_account(link, e["account"].as_str().unwrap_or_default())? else {
@@ -731,7 +833,17 @@ impl Lawh {
         };
         match self.comment_post(&ctx, post) {
             Ok(_) => Ok("applied"),
-            Err(err) if matches!(err.kind, ErrorKind::Invalid | ErrorKind::Forbidden | ErrorKind::NotFound | ErrorKind::Conflict) => Ok("rejected"),
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ErrorKind::Invalid
+                        | ErrorKind::Forbidden
+                        | ErrorKind::NotFound
+                        | ErrorKind::Conflict
+                ) =>
+            {
+                Ok("rejected")
+            }
             Err(err) => Err(err),
         }
     }
@@ -768,7 +880,13 @@ impl Lawh {
     /// Hosted state of one page: `hosted` (the hosted copy has the current version and nothing
     /// is queued), `queued` (changes wait for the drain), `blocked` (the scanner kept a change
     /// back), `failed`, or `local` (not linked). Also returns the hosted path parts.
-    pub fn hosted_page(&self, principal: &str, workspace: Option<&str>, project: Option<&str>, page: &str) -> Result<Value> {
+    pub fn hosted_page(
+        &self,
+        principal: &str,
+        workspace: Option<&str>,
+        project: Option<&str>,
+        page: &str,
+    ) -> Result<Value> {
         let ctx = self.human_ctx(principal, workspace)?;
         let mut lookup = json!({"page": page});
         if let Some(p) = project {
@@ -815,14 +933,22 @@ impl Lawh {
     }
 
     /// Decrypted bytes of one stored object (any key epoch).
-    fn plain_object(&self, conn: &Connection, tenant: &crate::authz::Tenant, sha: &str, oid: &str) -> Result<Vec<u8>> {
+    fn plain_object(
+        &self,
+        conn: &Connection,
+        tenant: &crate::authz::Tenant,
+        sha: &str,
+        oid: &str,
+    ) -> Result<Vec<u8>> {
         let epoch: i64 = conn.query_row(
             "SELECT key_epoch FROM blobs WHERE tenant_id = ?1 AND sha256 = ?2 AND object_id = ?3",
             params![tenant.tenant_id, sha, oid],
             |r| r.get(0),
         )?;
         let keys = self.keys_in(conn, tenant, epoch)?;
-        let stored = self.blobs.get(&tenant.tenant_id, &object_key(&tenant.tenant_id, sha, oid)?)?;
+        let stored = self
+            .blobs
+            .get(&tenant.tenant_id, &object_key(&tenant.tenant_id, sha, oid)?)?;
         crate::blobs::decrypt_object(&keys, &tenant.tenant_id, sha, oid, &stored)
     }
 }

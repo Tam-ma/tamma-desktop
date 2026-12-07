@@ -9,6 +9,11 @@
 //! Decisions bound to workflow gates are resumed through [`WorkflowGateResumer`], which calls
 //! `task.respond` (driving the resumed workflow) with a deterministic command id (`lawh-gate-<resumeId>`): a crash between
 //! the workflow resume and the Lawh consume replays the receipt instead of resuming twice.
+//!
+//! Lawh is for people signed in with a Tamma account: while signed out every `lawh.*` call is
+//! refused with `LAWH.SIGNED_OUT` (Desktop then answers decisions inline in the chat through
+//! `task.respond`), except `lawh.hosted_status`, which says so. Signed in, the personal
+//! workspace mirrors to hosted Lawh ([`super::lawh_hosted`]).
 
 use std::sync::{Arc, Weak};
 
@@ -24,7 +29,72 @@ use super::transport::Peer;
 pub(crate) const STORE_PRINCIPAL: &str = tamma_workflows::tasks::LAWH_PRINCIPAL;
 
 pub(crate) fn handles(method: &str) -> bool {
-    Lawh::handles(method)
+    super::lawh_hosted::HOSTED_METHODS.contains(&method) || Lawh::handles(method)
+}
+
+fn signed_out() -> RpcError {
+    RpcError::new(
+        ErrorCode::InvalidRequest,
+        "Lawh needs a Tamma account. Sign in to Tamma to use Lawh.",
+    )
+    .with_data(json!({"code": "LAWH.SIGNED_OUT", "status": 401}))
+}
+
+/// Whether a Tamma account is signed in (a file read, off the async runtime).
+async fn signed_in(state: &Arc<ServerState>) -> bool {
+    let Some(brain) = state.brain.clone() else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || brain.is_signed_in())
+        .await
+        .unwrap_or(false)
+}
+
+async fn hosted_dispatch(
+    state: &Arc<ServerState>,
+    principal: &str,
+    method: &str,
+    raw: Value,
+    signed_in: bool,
+) -> Result<Value, RpcError> {
+    let hosted = state.lawh_hosted.clone();
+    let fail = |code: String| {
+        RpcError::new(ErrorCode::InvalidRequest, "hosted Lawh is unavailable")
+            .with_data(json!({"code": code}))
+    };
+    match (method, hosted) {
+        ("lawh.hosted_status", None) => Ok(json!({
+            "configured": false, "signedIn": signed_in, "linked": false,
+            "pending": 0, "blocked": 0, "failed": 0,
+        })),
+        ("lawh.hosted_status", Some(h)) => Ok(h.status(principal).await),
+        ("lawh.hosted_view", None) => {
+            // Not configured: the page lives only in this computer's Lawh.
+            let svc = state
+                .lawh
+                .clone()
+                .ok_or_else(|| fail("LAWH.UNAVAILABLE".into()))?;
+            let who = principal.to_owned();
+            tokio::task::spawn_blocking(move || {
+                svc.hosted_page(
+                    &who,
+                    raw["workspace"].as_str(),
+                    raw["project"].as_str(),
+                    raw["page"].as_str().unwrap_or_default(),
+                )
+            })
+            .await
+            .map_err(|_| fail("LAWH.HOSTED.TASK".into()))?
+            .map_err(rpc_error)
+        }
+        ("lawh.hosted_view", Some(h)) => h.view(principal, &raw).await.map_err(fail),
+        ("lawh.hosted_open", Some(h)) => h.open(principal, &raw).await.map_err(fail),
+        ("lawh.hosted_sync", Some(h)) => {
+            let _ = h.run_once().await;
+            Ok(h.status(principal).await)
+        }
+        _ => Err(fail("LAWH.HOSTED.NOT_CONFIGURED".into())),
+    }
 }
 
 fn error_code(kind: ErrorKind) -> ErrorCode {
@@ -169,6 +239,24 @@ pub(crate) async fn dispatch(
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
+    let principal = peer.principal.as_str().to_owned();
+    let signed_in = signed_in(state).await;
+    if state.lawh_sign_in_required && !signed_in && method != "lawh.hosted_status" {
+        return Err(signed_out());
+    }
+    if let Some(h) = &state.lawh_hosted {
+        h.note_principal(&principal);
+    }
+    if super::lawh_hosted::HOSTED_METHODS.contains(&method) {
+        return hosted_dispatch(
+            state,
+            &principal,
+            method,
+            raw.unwrap_or(Value::Null),
+            signed_in,
+        )
+        .await;
+    }
     let svc = state.lawh.clone().ok_or_else(|| {
         RpcError::new(
             ErrorCode::Internal,
@@ -177,8 +265,8 @@ pub(crate) async fn dispatch(
     })?;
     let workflows = state.workflows.clone();
     let method = method.to_owned();
-    let principal = peer.principal.as_str().to_owned();
     let raw = raw.unwrap_or(Value::Null);
+    let hosted = state.lawh_hosted.clone();
     let task = move || {
         let out = svc.call(&method, &principal, raw);
         if out.is_ok() {
@@ -186,7 +274,12 @@ pub(crate) async fn dispatch(
         }
         out
     };
-    match tokio::task::spawn_blocking(task).await {
+    let out = tokio::task::spawn_blocking(task).await;
+    // A local change may have queued work for hosted Lawh: drain it now (no-op otherwise).
+    if let Some(h) = hosted {
+        h.kick();
+    }
+    match out {
         Ok(r) => r.map_err(rpc_error),
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "lawh task failed")),
     }
