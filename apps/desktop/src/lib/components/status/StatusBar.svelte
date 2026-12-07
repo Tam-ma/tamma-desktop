@@ -10,6 +10,7 @@
   import { requestQuit } from "../../shell/quit";
   import { i18n } from "../../i18n/i18n.svelte";
   import { reversible } from "../../reversible/actions.svelte";
+  import { approvalRecords } from "../../stores/approval-records.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
@@ -92,6 +93,11 @@
   });
   const aiPaid = $derived(tammaAi.status?.enabled ?? false);
 
+  // #590: answered approvals the store has not taken yet; it goes once Tamma has written them.
+  const recordsDetail = $derived(approvalRecords.waiting === null
+    ? i18n.t("status.approvalRecords.detail")
+    : i18n.t("status.approvalRecords.detailCount", { count: approvalRecords.waiting }));
+
   function toggleLocale(): void {
     i18n.setLocale(i18n.locale === "en" ? "ar" : "en");
   }
@@ -139,6 +145,12 @@
   </button>
 
   <ProviderHealth />
+
+  {#if approvalRecords.pending}
+    <span role="status" class="flex h-6 items-center gap-1 px-2 font-medium text-warn" data-testid="status-approval-records" title={recordsDetail}>
+      <Icon name="alert" size={13} />{i18n.t("status.approvalRecords.label")}<span class="sr-only">{recordsDetail}</span>
+    </span>
+  {/if}
 
   {#if daemon.approvals.length}
     <button type="button" class="btn btn-sm text-warn" onclick={openApproval} data-testid="status-approvals">Waiting on you ({daemon.approvals.length})</button>

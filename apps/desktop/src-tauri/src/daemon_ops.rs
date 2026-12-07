@@ -337,6 +337,8 @@ pub enum DaemonOp {
         source_message_id: Option<String>,
     },
     ProviderTurnList,
+    /// `daemon.health.check` (never `deep`): Desktop reads `APPROVAL_RECORDS_PENDING` from it.
+    DaemonHealthCheck,
     ActivityList {
         project_id: String,
         #[serde(default)]
@@ -2298,6 +2300,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "orc.steer_mirror"
         }
         DaemonOp::ProviderTurnList => "provider.turn.list",
+        DaemonOp::DaemonHealthCheck => "daemon.health.check",
         DaemonOp::ActivityList {
             project_id,
             run_id,
