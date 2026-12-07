@@ -1618,9 +1618,51 @@ fn skeleton(text: &str) -> Vec<char> {
     out
 }
 
+/// A currency or unit sign written next to a number: "50.00 €" and "€50.00" are the same
+/// amount with the sign on another side.
+fn unit_sign(c: char) -> bool {
+    matches!(c, '€' | '$' | '£' | '¥' | '₹' | '₩' | '₽' | '¢' | '%')
+}
+
+/// `text` with each currency or unit sign that follows its number moved in front of it
+/// ("50.00 €" as "€50.00"). It runs on the text as written, where spaces still end a number:
+/// a sign moves only from right behind a number (spaces between them allowed), only over
+/// that number's own digits, points and commas, and not when a number follows it, where it
+/// is that number's sign ("1. €50", "Buy 2 $50"). Nothing else moves: letters, numbers and
+/// arrows keep their order, so "Sort Z→A" is not "Sort A→Z" and "$54.25 → €50.00" is not
+/// "€50.00 → $54.25".
+fn signs_first(text: &str) -> String {
+    let gap = |c: char| c.is_whitespace() || invisible(c);
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if unit_sign(c) {
+            let before = out.iter().rposition(|c| !gap(*c));
+            let after = chars[i + 1..].iter().find(|c| !gap(**c));
+            if let Some(end) = before.filter(|e| out[*e].is_ascii_digit()) {
+                if !after.is_some_and(char::is_ascii_digit) {
+                    let mut start = end;
+                    while start > 0
+                        && (out[start - 1].is_ascii_digit() || matches!(out[start - 1], '.' | ','))
+                    {
+                        start -= 1;
+                    }
+                    while !out[start].is_ascii_digit() {
+                        start += 1;
+                    }
+                    out.insert(start, c);
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out.into_iter().collect()
+}
+
 /// Whether `line` writes `exact` in another form: a run of it shows the same characters as
-/// the string, in the same order but with other spaces or invisible characters, or (for a
-/// string of six characters or more) in another order ("50.00 € → 54.25 $"). Where it is
+/// the string, in the same order but with other spaces or invisible characters, or with a
+/// currency or unit sign on the other side of its number ("50.00 € → 54.25 $"). Where it is
 /// written exactly it is not looked at again.
 fn changed_form(exact: &str, line: &str) -> bool {
     let line = line.replace(exact, "\u{1}");
@@ -1629,14 +1671,12 @@ fn changed_form(exact: &str, line: &str) -> bool {
     if want.is_empty() || have.len() < want.len() {
         return false;
     }
-    let sorted = |s: &[char]| {
-        let mut v = s.to_vec();
-        v.sort_unstable();
-        v
-    };
-    let target = sorted(&want);
-    have.windows(want.len())
-        .any(|w| w == want.as_slice() || (want.len() >= 6 && sorted(w) == target))
+    let want_signs = skeleton(&signs_first(exact));
+    let have_signs = skeleton(&signs_first(&line));
+    have.windows(want.len()).any(|w| w == want.as_slice())
+        || have_signs
+            .windows(want_signs.len())
+            .any(|w| w == want_signs.as_slice())
 }
 
 /// Words that name a symbol: a sentence about "the arrow" is about "→".
@@ -2145,6 +2185,13 @@ pub fn exact_changes(
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
+    // The given strings, the longest first (see `masked` below).
+    let mut exacts: Vec<&str> = given
+        .iter()
+        .map(|(s, _)| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    exacts.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for (exact, origin) in given {
         let spaced = exact.contains(' ');
         // A line about "the arrow" is about a string made of symbols and numbers, not about a
@@ -2165,9 +2212,21 @@ pub fn exact_changes(
                             .any(|w| w == *n || w.strip_suffix('s') == Some(*n))
                     }))
         };
+        // Where the string is checked, each given string that holds it in another form is
+        // masked where written as given, the longest first: one given string is never another
+        // given one written wrong ("€50.00→$54.25" next to "€50.00 → $54.25"). A given string
+        // that does not ("€50.00") is not masked, so it cannot hide this one written wrong.
+        let hiding: Vec<&str> = exacts
+            .iter()
+            .copied()
+            .filter(|o| *o != exact.as_str() && changed_form(exact, o))
+            .collect();
         for line in &lines {
             let lower = line.to_lowercase();
-            let wrong = changed_form(exact, line)
+            let masked = hiding
+                .iter()
+                .fold((*line).to_owned(), |l, o| l.replace(o, "\u{1}"));
+            let wrong = changed_form(exact, &masked)
                 || (about(line)
                     && ((spaced && says(&lower, OTHER_SPACE)) || (tests && loosens(&lower))));
             if wrong {
@@ -2584,6 +2643,26 @@ mod tests {
             kind: SourceKind::Message,
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn a_sign_moves_in_front_of_its_number_and_nothing_else_moves() {
+        let s = |t: &str| skeleton(&signs_first(t)).into_iter().collect::<String>();
+        assert_eq!(s("50.00 € → 54.25 $"), "€50.00→$54.25");
+        assert_eq!(s("€50.00 → $54.25"), "€50.00→$54.25");
+        assert_eq!(s("12,5 %"), "%12,5");
+        assert_eq!(s("Sort Z→A"), "SortZ→A");
+        assert_eq!(s("$ alone"), "$alone");
+        assert_eq!(s("1. 50 €"), "1.€50");
+        assert_eq!(s("note 1. € sign"), "note1.€sign");
+        assert_eq!(s("row 1, $ sign"), "row1,$sign");
+        assert_eq!(s("1. €50.00"), "1.€50.00");
+        assert_eq!(s("Buy 2 $50"), "Buy2$50");
+        assert_eq!(s("1,234.50 €"), "€1,234.50");
+        assert!(changed_form("€50.00 → $54.25", "Pay 50.00 € → 54.25 $ now"));
+        assert!(!changed_form("€50.00 → $54.25", "Pay $54.25 → €50.00 now"));
+        assert!(!changed_form("Sort A→Z", "Click Sort Z→A"));
+        assert!(!changed_form("room 12 → 14", "room 14 → 12"));
     }
 
     #[test]

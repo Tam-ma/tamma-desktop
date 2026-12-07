@@ -157,7 +157,8 @@ fn p7_arrow_ascii() {
 }
 #[test]
 fn p6_correct_copy_elsewhere_does_not_hide() {
-    let t = "Show €50.00 → $54.25 on the page.\nIn the test, assert the text is $54.25 → €50.00.\n";
+    let t =
+        "Show €50.00 → $54.25 on the page.\nIn the test, assert the text is 50.00 € → 54.25 $.\n";
     assert!(!asked::exact_changes(&given(), t, true).is_empty());
 }
 #[test]
