@@ -5576,12 +5576,70 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
     // heredoc body that is only data (#353) is file content, not something the shell runs.
     req.input["command"].as_str().is_some_and(|c| {
         let c = without_data_heredocs(c);
+        // A `# …` comment is not run: words in it are not paths.
+        let c = without_shell_comments(c.as_ref());
         let c = c.as_ref();
         c.split(|ch: char| ch.is_whitespace() || "<>|;&()=$`'\",{}:".contains(ch))
             .filter(|t| !t.is_empty())
             .any(concrete_secret)
             || tamma_secrets::guard::reads_secret_env(c)
     })
+}
+
+/// `command` without its shell comments: from an unquoted `#` that starts a word to the end
+/// of that line. Quotes (`'…'`, `"…"`) and `\` escapes are respected, so `echo "a #b"` and
+/// `echo a\#b` keep their text.
+fn without_shell_comments(command: &str) -> std::borrow::Cow<'_, str> {
+    if !command.contains('#') {
+        return std::borrow::Cow::Borrowed(command);
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    let (mut single, mut double) = (false, false);
+    // Whether the next character would start a word.
+    let mut word_start = true;
+    while let Some(c) = chars.next() {
+        if single {
+            single = c != '\'';
+        } else if double {
+            match c {
+                '"' => double = false,
+                '\\' => {
+                    out.push(c);
+                    if let Some(e) = chars.next() {
+                        out.push(e);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        } else {
+            match c {
+                '#' if word_start => {
+                    // Skip to the end of the line; the newline itself is kept.
+                    while chars.peek().is_some_and(|&n| n != '\n') {
+                        chars.next();
+                    }
+                    word_start = true;
+                    continue;
+                }
+                '\'' => single = true,
+                '"' => double = true,
+                '\\' => {
+                    out.push(c);
+                    if let Some(e) = chars.next() {
+                        out.push(e);
+                    }
+                    word_start = false;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+        word_start = !single && !double && (c.is_whitespace() || ";|&()".contains(c));
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// What P4 derives locally from a tool request before it asks: the baseline after a governance
@@ -7127,6 +7185,9 @@ mod tests {
             ("Read", json!({"file_path": "*/secrets.toml"})),
             ("Bash", json!({"command": "cat .vault-tok*"})),
             ("Bash", json!({"command": "cat config/**/deploy-creds.txt"})),
+            // A comment never hides a real read before it.
+            ("Bash", json!({"command": "cat .env # just looking"})),
+            ("Bash", json!({"command": "echo '#' && cat .env"})),
         ] {
             let r = req(tool, &input);
             assert!(reads_secret_file(&r), "{input}");
@@ -7138,12 +7199,29 @@ mod tests {
             assert!(!policy.allows(Some(root.path()), &r), "{input}");
         }
         // General globs stay with the matrix.
-        for input in ["cat ./*", "ls src/*", "wc -l *.md"] {
+        for input in [
+            "cat ./*",
+            "ls src/*",
+            "wc -l *.md",
+            // Words in a comment are not read.
+            "git status --short # the credentials module is under review",
+            "ls\n# .env stays out of git\nls src",
+        ] {
             assert!(
                 !reads_secret_file(&req("Bash", &json!({"command": input}))),
                 "{input}"
             );
         }
+        // Only an unquoted `#` that starts a word begins a comment.
+        assert_eq!(without_shell_comments("ls # x\nls"), "ls \nls");
+        assert_eq!(
+            without_shell_comments("echo \"a #b\" 'c #d'"),
+            "echo \"a #b\" 'c #d'"
+        );
+        assert_eq!(
+            without_shell_comments("echo a\\#b ${#x} $#"),
+            "echo a\\#b ${#x} $#"
+        );
         // The guard's own knowledge lifts a read the matrix would run to `fs.read.secrets`.
         let policy = ReadPolicy {
             dial: 100,

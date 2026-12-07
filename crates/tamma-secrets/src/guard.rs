@@ -318,19 +318,36 @@ fn names_written(candidate: &str, written: &str) -> bool {
 }
 
 /// Whether path parts `pattern` match `file` exactly, `**` standing for zero or more parts.
+/// Linear in practice: one pass that backs up only to the last `**` (no exponential
+/// backtracking on `**/**/…`).
 fn parts_match(pattern: &[&str], file: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => file.is_empty(),
-        Some((&"**", rest)) => (0..=file.len()).any(|skip| parts_match(rest, &file[skip..])),
-        Some((p, rest)) => file.split_first().is_some_and(|(f, more)| {
-            let one = if is_glob(p) {
-                glob_match(p.as_bytes(), f.as_bytes())
-            } else {
-                p == f
-            };
-            one && parts_match(rest, more)
-        }),
+    let one = |p: &str, f: &str| {
+        if is_glob(p) {
+            glob_match(p.as_bytes(), f.as_bytes())
+        } else {
+            p == f
+        }
+    };
+    let (mut p, mut f) = (0, 0);
+    // The last `**` seen, and the file part it is currently assumed to stop before.
+    let mut star: Option<(usize, usize)> = None;
+    while f < file.len() {
+        if pattern.get(p) == Some(&"**") {
+            star = Some((p, f));
+            p += 1;
+        } else if pattern.get(p).is_some_and(|q| one(q, file[f])) {
+            p += 1;
+            f += 1;
+        } else if let Some((sp, sf)) = star {
+            // Let the last `**` take one more part and try again after it.
+            star = Some((sp, sf + 1));
+            p = sp + 1;
+            f = sf + 1;
+        } else {
+            return false;
+        }
     }
+    pattern[p..].iter().all(|q| *q == "**")
 }
 
 /// Whether `path` names (or, as a glob, can match) a file Tamma wrote a secret into.
@@ -373,6 +390,7 @@ const ORDINARY_SAMPLES: &[&str] = &[
     "config.yml",
     "config.yaml",
     "docker-compose.yml",
+    "cache.tmp",
     ".gitignore",
     ".github",
     ".eslintrc",
@@ -527,6 +545,8 @@ const SECRET_SAMPLES: &[&str] = &[
     "server.kdbx",
     "server.keystore",
     "server.jks",
+    // Leftovers of an interrupted secret write.
+    ".tamma-1.tmp",
 ];
 
 fn glob_could_match_secret(glob: &str) -> bool {
@@ -536,37 +556,64 @@ fn glob_could_match_secret(glob: &str) -> bool {
         .any(|n| glob_match(g.as_bytes(), n.as_bytes()))
 }
 
-/// A small shell glob: `*`, `?` and `[…]` (with `!`/`^` negation and ranges).
+/// A small shell glob: `*`, `?` and `[…]` (with `!`/`^` negation and ranges). One pass that
+/// backs up only to the last `*`, so no pattern can make it exponential.
 fn glob_match(p: &[u8], s: &[u8]) -> bool {
-    match (p.first(), s.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => glob_match(&p[1..], s) || (!s.is_empty() && glob_match(p, &s[1..])),
-        (Some(b'?'), Some(_)) => glob_match(&p[1..], &s[1..]),
-        (Some(b'['), Some(&c)) => {
-            let Some(end) = p[1..].iter().position(|&b| b == b']').map(|e| e + 1) else {
-                return c == b'[' && glob_match(&p[1..], &s[1..]);
-            };
-            let mut set = &p[1..end];
-            let negate = matches!(set.first(), Some(b'!' | b'^'));
-            if negate {
-                set = &set[1..];
-            }
-            let mut hit = false;
-            let mut i = 0;
-            while i < set.len() {
-                if i + 2 < set.len() && set[i + 1] == b'-' {
-                    hit |= (set[i]..=set[i + 2]).contains(&c);
-                    i += 3;
-                } else {
-                    hit |= set[i] == c;
-                    i += 1;
+    /// Whether the one-character token at the start of `p` matches `c`, and its length.
+    fn token(p: &[u8], c: u8) -> (bool, usize) {
+        match p[0] {
+            b'?' => (true, 1),
+            b'[' => {
+                let Some(end) = p[1..].iter().position(|&b| b == b']').map(|e| e + 1) else {
+                    return (c == b'[', 1);
+                };
+                let mut set = &p[1..end];
+                let negate = matches!(set.first(), Some(b'!' | b'^'));
+                if negate {
+                    set = &set[1..];
                 }
+                let mut hit = false;
+                let mut i = 0;
+                while i < set.len() {
+                    if i + 2 < set.len() && set[i + 1] == b'-' {
+                        hit |= (set[i]..=set[i + 2]).contains(&c);
+                        i += 3;
+                    } else {
+                        hit |= set[i] == c;
+                        i += 1;
+                    }
+                }
+                (hit != negate, end + 1)
             }
-            hit != negate && glob_match(&p[end + 1..], &s[1..])
+            b => (b == c, 1),
         }
-        (Some(a), Some(b)) => a == b && glob_match(&p[1..], &s[1..]),
-        _ => false,
     }
+    let (mut pi, mut si) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while si < s.len() {
+        if p.get(pi) == Some(&b'*') {
+            star = Some((pi, si));
+            pi += 1;
+            continue;
+        }
+        if pi < p.len() {
+            let (ok, len) = token(&p[pi..], s[si]);
+            if ok {
+                pi += len;
+                si += 1;
+                continue;
+            }
+        }
+        match star {
+            Some((sp, ss)) => {
+                star = Some((sp, ss + 1));
+                pi = sp + 1;
+                si = ss + 1;
+            }
+            None => return false,
+        }
+    }
+    p[pi..].iter().all(|&b| b == b'*')
 }
 
 fn secret_env_names() -> &'static Mutex<HashSet<String>> {
@@ -657,7 +704,15 @@ pub fn reads_secret_env(command: &str) -> bool {
         };
         // Lower-casing ASCII keeps every byte offset, so `command` slices line up.
         for (i, _) in haystack.match_indices(needle.as_str()) {
-            match env_name_after(&command[i + needle.len()..]) {
+            let after = &command[i + needle.len()..];
+            if needle == "${env:" {
+                // PowerShell's braced form takes any name up to `}` (`${env:MY-TOKEN}`).
+                match after.split_once('}') {
+                    Some((name, _)) if !name.is_empty() && !credential(name) => continue,
+                    _ => return true,
+                }
+            }
+            match env_name_after(after) {
                 Some(name) if !credential(name) => {}
                 _ => return true,
             }
@@ -678,11 +733,12 @@ pub fn reads_secret_env(command: &str) -> bool {
 
 /// Whether `env <args>` runs no command, and so prints the environment: only options
 /// (`-u NAME`, `-0` …), `NAME=value` assignments and redirections follow it. `env -i` (an
-/// empty environment) prints nothing Tamma injected.
-fn env_runs_nothing(args: &[&str]) -> bool {
+/// empty environment) prints nothing Tamma injected. A command that itself prints the
+/// environment (`env env`, `env printenv`) counts as running nothing.
+fn env_runs_nothing<S: AsRef<str>>(args: &[S]) -> bool {
     let mut cleared = false;
     let mut i = 0;
-    while let Some(&a) = args.get(i) {
+    while let Some(a) = args.get(i).map(AsRef::as_ref) {
         i += 1;
         let redirect = a.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
         if redirect.starts_with('>') || redirect.starts_with('<') {
@@ -692,35 +748,129 @@ fn env_runs_nothing(args: &[&str]) -> bool {
             }
             continue;
         }
+        if a == "--split-string" {
+            return !cleared && split_runs_nothing("", &args[i..]);
+        }
+        if let Some(payload) = a.strip_prefix("--split-string=") {
+            return !cleared && split_runs_nothing(payload, &args[i..]);
+        }
         match a {
-            "-u" | "--unset" | "-C" | "--chdir" | "-P" => i += 1,
-            "-i" | "--ignore-environment" | "-" => cleared = true,
-            _ if a.starts_with("-S") || a.starts_with("--split-string") => {
-                // `-S STRING` is split into words that act as more `env` arguments: read them
-                // the same way (`env -S ""` or `env -S "-u FOO"` still runs nothing).
-                let attached = a
-                    .strip_prefix("--split-string")
-                    .map(|r| r.trim_start_matches('='))
-                    .or_else(|| a.strip_prefix("-S"))
-                    .unwrap_or("");
-                let rest = std::iter::once(attached)
-                    .chain(args[i..].iter().copied())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let words: Vec<&str> = rest
-                    .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
-                    .filter(|w| !w.is_empty())
-                    .collect();
-                return !cleared && env_runs_nothing(&words);
-            }
+            "--unset" | "--chdir" => i += 1,
+            "--ignore-environment" | "-" => cleared = true,
             _ if a.starts_with("--") => {}
-            _ if a.starts_with("-u") || a.starts_with("-C") || a.starts_with("-P") => {}
-            _ if a.starts_with('-') => cleared |= a.contains('i'),
+            _ if a.starts_with('-') => {
+                // A cluster of short options (`-0v`, `-iu NAME`, `-0S "…"`).
+                let cluster = &a[1..];
+                for (k, c) in cluster.char_indices() {
+                    let after = &cluster[k + c.len_utf8()..];
+                    match c {
+                        'i' => cleared = true,
+                        'u' | 'C' | 'P' => {
+                            if after.is_empty() {
+                                i += 1;
+                            }
+                            break;
+                        }
+                        'S' => {
+                            return !cleared && split_runs_nothing(after, &args[i..]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ if a.find('=').is_some_and(|n| n > 0) => {}
-            _ => return false,
+            _ => {
+                // A command: it prints the environment only if it is `env` or `printenv`.
+                let base = a.rsplit(['/', '\\']).next().unwrap_or(a);
+                return !cleared
+                    && match base {
+                        "printenv" => true,
+                        "env" => env_runs_nothing(&args[i..]),
+                        _ => false,
+                    };
+            }
         }
     }
     !cleared
+}
+
+/// `env -S STRING`: `attached` is what follows `-S` in the same word (empty when the string
+/// is the next word); `rest` the words after. The shell's quotes come off first, then `env`
+/// splits the string itself (its own quotes, `\` escapes, and `#` comments), and the words
+/// it makes act as more `env` arguments.
+fn split_runs_nothing<S: AsRef<str>>(attached: &str, rest: &[S]) -> bool {
+    let raw = std::iter::once(attached)
+        .chain(rest.iter().map(AsRef::as_ref))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut outer = shell_words(&raw, false);
+    // `env -S` with nothing after it splits an empty string.
+    let payload = if outer.is_empty() {
+        String::new()
+    } else {
+        outer.remove(0)
+    };
+    let mut words = shell_words(&payload, true);
+    words.extend(outer);
+    env_runs_nothing(&words)
+}
+
+/// Splits `text` into words the way a shell would: whitespace separates, `'…'` is literal,
+/// `"…"` and a bare `\` escape. With `comments`, an unquoted word starting with `#` ends it.
+/// An empty quoted word (`""`) is kept.
+fn shell_words(text: &str, comments: bool) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '#' if comments && !in_word => break,
+            '\'' => {
+                in_word = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(e) = chars.next() {
+                                word.push(e);
+                            }
+                        }
+                        _ => word.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(e) = chars.next() {
+                    word.push(e);
+                }
+            }
+            _ => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
 }
 
 /// The variable name an interpreter's environment access reads (`.NAME`, `["NAME"]`,
@@ -1168,6 +1318,26 @@ mod tests {
             "env --split-string=\"FOO=1\"",
             // A credential-named variable through PowerShell's braced form.
             "pwsh -c 'echo ${env:DEPLOY_TOKEN}'",
+            "pwsh -c 'echo ${env:MY-TOKEN}'",
+            "pwsh -c 'echo ${env:APP.SECRET}'",
+            "pwsh -c 'echo ${env:GLM_API_KEY'",
+            // `-S` inside a cluster of short options.
+            "env -0S \"\"",
+            "env -vS \"\"",
+            "env -0S \"-u FOO\"",
+            "env -vS \"FOO=1\"",
+            "env -0vS''",
+            // `env` splits the string with its own quotes: an assignment stays one word.
+            "env -S 'FOO=\"1\"'",
+            "env -S 'FOO=\"hello world\"'",
+            "env -S 'FOO=hello\\ world'",
+            // A comment, or a command that itself prints the environment.
+            "env -S '# cargo test'",
+            "env -S '#'",
+            "env -S 'env'",
+            "env -S 'printenv'",
+            "env -S 'env -u FOO'",
+            "env -S",
         ] {
             assert!(reads_secret_env(c), "{c}");
         }
@@ -1177,7 +1347,12 @@ mod tests {
             "env -i",
             "env -S 'cargo test'",
             "env -S \"-u FOO cargo test\"",
+            "env -0S 'cargo test'",
+            "env -S 'FOO=\"a b\" cargo test'",
+            "env -S 'cargo test # with a comment'",
+            "env -S 'env cargo test'",
             "pwsh -c 'echo ${env:TEMP}'",
+            "pwsh -c 'echo ${env:APP-HOME}'",
             "pwsh -c 'echo $env:TEMP'",
             "env FOO=1 cargo test",
             "cargo test",
@@ -1338,6 +1513,39 @@ mod tests {
             assert!(!is_written_secret(other), "{other}");
         }
         assert!(!is_written_secret("/elsewhere/config/deploy-creds.txt"));
+    }
+
+    #[test]
+    fn many_double_stars_and_wildcards_stay_fast() {
+        remember_secret_path("/proj/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/deep-creds.txt");
+        let pattern = format!("{}nope.txt", "**/".repeat(40));
+        let started = std::time::Instant::now();
+        assert!(!is_written_secret(&pattern));
+        assert!(is_written_secret(&format!(
+            "{}deep-creds.txt",
+            "**/".repeat(40)
+        )));
+        assert!(!glob_match(
+            "*a".repeat(40).as_bytes(),
+            "a".repeat(200)
+                .as_bytes()
+                .iter()
+                .chain(b"b")
+                .copied()
+                .collect::<Vec<_>>()
+                .as_slice()
+        ));
+        assert!(glob_match(b"*a*b*c", b"xxaxxbxxc"));
+        assert!(glob_match(b"[!x]?[a-c]*", b"yzb-rest"));
+        assert!(!glob_match(b"[!x]?[a-c]*", b"xzb-rest"));
+        assert!(glob_match(b"[abc", b"[abc"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "matching is linear, not exponential"
+        );
+        // An interrupted secret write's leftover.
+        assert!(glob_names_secret(".tamma-*.tmp"));
+        assert!(!glob_names_secret("*.tmp"), "a general listing");
     }
 
     #[test]
