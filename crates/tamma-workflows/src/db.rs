@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -704,6 +704,12 @@ fn migrate_16(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 17: the optional Juice budget per project and the credits recorded as spent.
+fn migrate_17(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(crate::design_budget::SCHEMA)?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -721,6 +727,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (14, migrate_14),
     (15, migrate_15),
     (16, migrate_16),
+    (17, migrate_17),
 ];
 
 /// Opens (creating if needed) and migrates the database.

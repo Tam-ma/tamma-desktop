@@ -328,7 +328,13 @@ pub struct Workflows {
     pub(crate) design: Mutex<Option<Arc<tamma_connectors::juice::Juice>>>,
     /// Workflow id → the question its design step must ask before it goes on: one of its
     /// Juice calls ended in something only the person can clear.
-    pub(crate) design_stops: Mutex<HashMap<String, String>>,
+    pub(crate) design_stops: Mutex<HashMap<String, crate::design_tools::DesignStop>>,
+    /// Held across a design's budget check, the Juice call and its spend record, so two
+    /// designs at once cannot both fit in the last of a budget.
+    pub(crate) design_spend: Mutex<()>,
+    /// Spend ids of the creates live in this process, from the reserve to their own settle:
+    /// start-up recovery leaves these rows to the create that owns them.
+    pub(crate) design_in_flight: Mutex<std::collections::HashSet<String>>,
     models: Mutex<Option<Arc<dyn crate::tools::ModelsSource>>>,
     pub(crate) thread_history: Mutex<Option<Arc<dyn crate::tools::ThreadHistorySource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
@@ -402,6 +408,8 @@ impl Workflows {
             thread_switch: Mutex::new(None),
             design: Mutex::new(None),
             design_stops: Mutex::new(HashMap::new()),
+            design_spend: Mutex::new(()),
+            design_in_flight: Mutex::new(std::collections::HashSet::new()),
             models: Mutex::new(None),
             thread_history: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(
@@ -888,12 +896,20 @@ impl Workflows {
         })
     }
 
-    /// Restart recovery: re-delivers the outbox, boots the resident orchestrator, marks
-    /// interrupted schedule claims `unknown`, redelivers pending acceptance requests and drives
-    /// workflows that were mid-stage when the daemon stopped.
+    /// Restart recovery: re-delivers the outbox, settles Juice spends left pending, boots the
+    /// resident orchestrator, marks interrupted schedule claims `unknown`, redelivers pending
+    /// acceptance requests and drives workflows that were mid-stage when the daemon stopped.
     pub fn recover(&self) -> Result<Value> {
         crate::design_snapshot::sweep(&self.cfg.dir);
         self.flush();
+        // Juice creates whose spend was never settled may have been charged: settle each now.
+        let design_spends = match self.settle_pending_design_spends() {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(error = %e, "settling pending Juice spends failed");
+                0
+            }
+        };
         let orc = self.orc_boot()?;
         let unknown = self.schedule_recover()?;
         let rerouted = self.redeliver_acceptance()?;
@@ -955,6 +971,7 @@ impl Workflows {
         }
         Ok(serde_json::json!({
             "orc": orc,
+            "design_spends_settled": design_spends,
             "schedule_unknown": unknown,
             "acceptance_redelivered": rerouted,
             "help_answered": help_answered,

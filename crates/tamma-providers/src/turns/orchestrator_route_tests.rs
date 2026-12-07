@@ -380,6 +380,20 @@ fn the_eleven_benchmark_asks_are_answered_by_the_orchestrator_with_no_person_car
     }
 }
 
+/// Tabby v0.1.48 round 2: what the Orchestrator allows on a read-only step (a temp-folder write,
+/// a local run) may change something, so the attempt's work is no longer read-only: a review
+/// that ran one never moves to another reviewer with its outcome unknown.
+#[test]
+fn what_the_orchestrator_allows_may_change_something() {
+    let run = Run::new();
+    for (i, (from, req, _, _)) in benchmark_asks(&run.scratch_path()).into_iter().enumerate() {
+        let (_turn, exec) = run.step(&format!("wf-bench-judged-{i}"), "verify", false);
+        assert!(!exec.allowed_side_effects());
+        assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce, "{from}");
+        assert!(exec.allowed_side_effects(), "{from} {}", req.request_id);
+    }
+}
+
 /// In the same read-only step, an action above the dial still goes to the person, and its
 /// card carries the Orchestrator's routing: the rule, the guard and which agent and step asked.
 #[test]

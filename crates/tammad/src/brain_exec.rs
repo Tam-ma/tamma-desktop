@@ -328,10 +328,7 @@ Return a JSON object with:
             stage_id: None,
             place: Default::default(),
             required_session: None,
-            approval_policy: tamma_providers::approvals::ReadPolicy {
-                scratch_dir: access.scratch_dir.clone(),
-                ..Default::default()
-            },
+            approval_policy: permissions.turn_policy(access.scratch_dir.clone()),
             cwd: Some(cwd),
             workflow_id,
             input: input.to_string(),
@@ -1017,6 +1014,17 @@ struct TurnPermissions {
 }
 
 impl TurnPermissions {
+    /// The policy the hub routes the turn by: it may edit the worktree exactly when its
+    /// tools may (as the approvals that check each call say), so a step that may write is
+    /// never taken for a read-only review and handed to another account mid-change.
+    fn turn_policy(&self, scratch_dir: Option<PathBuf>) -> tamma_providers::approvals::ReadPolicy {
+        tamma_providers::approvals::ReadPolicy {
+            scratch_dir,
+            worktree_edits: self.write,
+            ..Default::default()
+        }
+    }
+
     fn has_read(&self) -> bool {
         self.tools
             .iter()
@@ -2018,6 +2026,25 @@ mod tests {
         // Well-formed restrictions pass on to the hub, which enforces them by routing.
         assert_eq!(turn_restriction_gap(&read, 4), None);
         assert_eq!(turn_restriction_gap(&[], 1), None);
+    }
+
+    /// Tabby v0.1.48 round 2: a reviewer step given a write tool may edit the worktree, so the
+    /// hub must not treat it as a read-only review (which fails over even when its outcome is
+    /// unknown). The policy the hub routes by says so, as the approvals do.
+    #[test]
+    fn a_reviewer_step_that_may_write_is_never_a_read_only_turn() {
+        let scratch = Some(PathBuf::from("scratch"));
+        for (tools, write) in [
+            (vec!["read".to_owned()], false),
+            (vec!["read".to_owned(), "run_tests".to_owned()], false),
+            (vec!["read".to_owned(), "edit_file".to_owned()], true),
+            (vec!["Write".to_owned()], true),
+        ] {
+            let p = TurnPermissions::for_call(Role::Reviewer, &tools).unwrap();
+            let policy = p.turn_policy(scratch.clone());
+            assert_eq!(policy.worktree_edits, write, "{tools:?}");
+            assert_eq!(policy.scratch_dir, scratch, "{tools:?}");
+        }
     }
 
     #[test]

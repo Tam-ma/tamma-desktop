@@ -299,6 +299,8 @@ struct DecisionMeta {
     routing: Option<Routing>,
     /// The request's shell parts, for the answer audit's shape and the request's shape key.
     parts: Vec<tamma_decide::matrix::PartDecision>,
+    /// The request only reads (its classification carries the read-only trait).
+    read_only: bool,
 }
 
 impl DecisionMeta {
@@ -348,6 +350,15 @@ fn decision_meta(decision_req: &DecisionRequest) -> DecisionMeta {
         level: winning.level.unwrap_or(ALWAYS_HUMAN),
         routing: None,
         parts: decision_req.action.parts.clone(),
+        // A command that runs the project's checks may write (build output, a cache).
+        read_only: decision_req
+            .abstract_view
+            .traits
+            .contains(&ActionTrait::ReadOnly)
+            && !decision_req
+                .abstract_view
+                .traits
+                .contains(&ActionTrait::ConfiguredCommand),
     }
 }
 
@@ -360,6 +371,9 @@ struct ReviewSlot {
     rechecked: Option<Routing>,
     published: bool,
     consumed: bool,
+    /// The request's last answer was the rules running a call that only reads: nothing a
+    /// person or the Orchestrator allowed, and nothing that changes anything.
+    ran_read_only: bool,
 }
 
 impl ReviewSlot {
@@ -1020,6 +1034,7 @@ impl LiveTurn {
                     rechecked: None,
                     published: false,
                     consumed: false,
+                    ran_read_only: false,
                 });
             if slot.fingerprint != fingerprint || (consume && slot.consumed) {
                 return Disposition::Refuse;
@@ -1205,6 +1220,11 @@ impl LiveTurn {
         let mut state = self.lock();
         if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
             return Disposition::Refuse;
+        }
+        let ran_read_only =
+            disposition == Disposition::Run && orchestrator_answer.is_none() && meta.read_only;
+        if let Some(slot) = state.reviews.get_mut(&req.request_id) {
+            slot.ran_read_only = ran_read_only;
         }
         if disposition == Disposition::Run {
             return disposition;
@@ -1655,6 +1675,20 @@ impl RegistryApprovals {
 }
 
 impl ApprovalHandler for RegistryApprovals {
+    /// Only a call the rules ran by themselves that only reads changes nothing: a person's
+    /// allow, or the Orchestrator's, may let anything through.
+    fn decide_judged(&self, req: &ApprovalRequest) -> (ApprovalDecision, bool) {
+        let decision = self.decide(req);
+        let ran_read_only = self
+            .turn
+            .lock()
+            .reviews
+            .get(&req.request_id)
+            .is_some_and(|s| s.ran_read_only);
+        let may_change = decision.is_allow() && !ran_read_only;
+        (decision, may_change)
+    }
+
     fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
         if crate::shell_git_guard::commits_or_pushes(req) {
             return false;

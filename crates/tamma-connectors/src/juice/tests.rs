@@ -932,7 +932,11 @@ fn every_failure_reaches_the_caller_as_itself() {
         broke.detail["billing_url"],
         "https://tryjuice.ai/platform/dashboard/billing"
     );
-    assert_eq!(broke.detail["balance_usd"], 0);
+    assert_eq!(broke.detail["balance_usd"].as_f64(), Some(0.0));
+    assert_eq!(
+        broke.detail["estimated_per_design_usd"].as_f64(),
+        Some(0.04)
+    );
     let busy = provoke(JuiceFailure::TooManyJobs);
     assert_eq!(
         (&busy.detail["active_jobs"], &busy.detail["max_active_jobs"]),

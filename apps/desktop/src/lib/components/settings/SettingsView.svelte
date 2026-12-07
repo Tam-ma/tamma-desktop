@@ -28,6 +28,7 @@
   import DevicesSettingsPanel from "./DevicesSettingsPanel.svelte";
   import EnvironmentsPanel from "./EnvironmentsPanel.svelte";
   import NetHostsPanel from "./NetHostsPanel.svelte";
+  import DesignBudgetPanel from "./DesignBudgetPanel.svelte";
   import LocalServerSetting from "./LocalServerSetting.svelte";
   import CliInstallPanel from "./CliInstallPanel.svelte";
   import FastDecisionsPanel from "./FastDecisionsPanel.svelte";
@@ -270,6 +271,8 @@
       {:else if key === "agents/net-hosts"}
         <NetHostsPanel />
         <div class="mx-auto flex max-w-[44rem] flex-col px-6 pb-6"><LocalServerSetting /></div>
+      {:else if key === "agents/design-budget"}
+        <DesignBudgetPanel />
       {:else if key === "agents/prompts"}
         <PromptsPanel />
       {:else if key === "agents/messaging"}

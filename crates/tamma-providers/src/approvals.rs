@@ -1047,10 +1047,15 @@ impl ReadPolicy {
                 let mut entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level)
                     .with_out_of_scope(out_of_scope);
                 abs.traits.insert(ActionTrait::Command);
+                // The winning part's traits came across with the classification: a read that
+                // outranks the checks or a write must not leave the whole command read-only.
                 if shell_part_ids(&cls).contains(&"test.run") {
+                    abs.traits.remove(&ActionTrait::ReadOnly);
                     abs.traits.insert(ActionTrait::ConfiguredCommand);
                 } else if shell_reads_only(&cls) {
                     abs.traits.insert(ActionTrait::ReadOnly);
+                } else {
+                    abs.traits.remove(&ActionTrait::ReadOnly);
                 }
                 // The rules read out of scope before a forced person, so a scope guard names
                 // the ask when both hold.
@@ -9641,6 +9646,55 @@ mod ask_reasons {
         assert_eq!(codes.len(), all.len());
         for r in all {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(r.code()));
+        }
+    }
+
+    /// Tabby v0.1.48 round 3: the winning part's traits come across to the whole command, so
+    /// a read that outranks the checks or a write (a read outside the folder at 90) must not
+    /// leave a command that runs or changes something marked read-only.
+    #[test]
+    fn a_read_joined_to_a_check_or_a_write_is_not_read_only() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("readme.txt"), "hi").unwrap();
+        let policy = ReadPolicy {
+            own_scope: None,
+            dial: 75,
+            worktree_edits: false,
+            commands: vec![vec!["cargo".into(), "test".into()]],
+            ..Default::default()
+        };
+        let traits = |command: &str| {
+            let req = ApprovalRequest {
+                request_id: "req-compound".into(),
+                tool_name: "Bash".into(),
+                input: json!({"command": command}),
+                tool_use_id: None,
+                suggestions: None,
+                tool_set: None,
+            };
+            policy
+                .classify_decision("proj-1", "run-1", Some(root.path()), &req)
+                .abstract_view
+                .traits
+        };
+        for (command, read_only, check) in [
+            ("cat /etc/hosts", true, false),
+            ("cat /etc/hosts && cat readme.txt", true, false),
+            ("cat /etc/hosts && cargo test", false, true),
+            ("cat /etc/hosts && touch new.txt", false, false),
+            ("ls /etc && rm readme.txt", false, false),
+        ] {
+            let traits = traits(command);
+            assert_eq!(
+                traits.contains(&ActionTrait::ReadOnly),
+                read_only,
+                "{command}: {traits:?}"
+            );
+            assert_eq!(
+                traits.contains(&ActionTrait::ConfiguredCommand),
+                check,
+                "{command}: {traits:?}"
+            );
         }
     }
 }
