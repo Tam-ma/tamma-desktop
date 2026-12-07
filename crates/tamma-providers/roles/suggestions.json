@@ -1,18 +1,18 @@
 {
   "version": "2026-12-02",
-  "note": "Which model families suit each kind of work (role ids from roles.rs WORK_ROLES), best first, with a one-line reason the Roles page shows. Read by suggestions.rs; nothing is fetched at runtime. A family matches an account's model once the model is resolved through pricing/prices.json (aliases included): `models` are exact table ids, `prefixes` match the start of the resolved id. `order` is `listed` (the order below is the vendor preference) or `cheapest` (cheapest good fit first, by output price; ties keep the order below). A role entry may carry its own `reason`. Owner rule table of 2026-12-02.",
+  "note": "Which model families suit each kind of work (role ids from roles.rs WORK_ROLES), best first, with a one-line reason the Roles page shows. Read by suggestions.rs; nothing is fetched at runtime. A family matches an account's model once the model is resolved through pricing/prices.json (aliases included): `models` are exact table ids, `prefixes` match the start of the resolved id. `order` is `listed` (the order below is the vendor preference) or `cheapest` (cheapest good fit first, by output price; ties keep the order below). A role entry may carry its own `reason`. `context_tokens` is the family's context window: a turn whose prompt and reply do not fit is not sent to it (an unknown size counts as small). Owner rule table of 2026-12-02.",
   "families": [
-    {"id": "fable-5.2", "label": "Fable 5.2", "models": ["claude-fable-5-2"], "reason": "Leads FrontierCode 2.0 and the coding arena"},
-    {"id": "opus-5.5", "label": "Opus 5.5", "models": ["claude-opus-5-5"], "reason": "Close behind Fable 5.2 at half the price"},
-    {"id": "sonnet-5.5", "label": "Sonnet 5.5", "models": ["claude-sonnet-5-5"], "reason": "Half the price of Opus 5.5"},
-    {"id": "gpt-6.2-astra", "label": "gpt-6.2-astra", "models": ["gpt-6.2-astra"], "reason": "Leads the Vibe Code bench, at about 3.5× Sol's cost per task"},
-    {"id": "gpt-6.2-sol", "label": "gpt-6.2-sol", "models": ["gpt-6.2-sol"], "reason": "Near Astra at max effort, for far less"},
-    {"id": "gpt-6.1-terra", "label": "gpt-6.1-terra", "models": ["gpt-6.1-terra"], "reason": "Half the price of gpt-6.2-sol"},
-    {"id": "gemini-4-neon", "label": "gemini-4-neon", "models": ["gemini-4-neon"], "reason": "Strong on coding at a lower cost; results swing a lot with the harness"},
-    {"id": "gemini-4-carbon", "label": "gemini-4-carbon", "models": ["gemini-4-carbon"], "reason": "Gemini 4 for design work; results swing with the harness"},
-    {"id": "gemini-4-hydrogen", "label": "gemini-4-hydrogen", "models": ["gemini-4-hydrogen"], "reason": "Half the price of gemini-4-neon"},
-    {"id": "kimi-k3.1-pro", "label": "Kimi K3.1 Pro", "models": ["kimi-k3.1-pro"], "reason": "Strong on terminal tasks, weaker at code repair"},
-    {"id": "kimi-k2", "label": "Kimi K2", "prefixes": ["kimi-k2"], "reason": "Kimi's lowest-cost models"}
+    {"id": "fable-5.2", "label": "Fable 5.2", "context_tokens": 200000, "models": ["claude-fable-5-2"], "reason": "Leads FrontierCode 2.0 and the coding arena"},
+    {"id": "opus-5.5", "label": "Opus 5.5", "context_tokens": 200000, "models": ["claude-opus-5-5"], "reason": "Close behind Fable 5.2 at half the price"},
+    {"id": "sonnet-5.5", "label": "Sonnet 5.5", "context_tokens": 200000, "models": ["claude-sonnet-5-5"], "reason": "Half the price of Opus 5.5"},
+    {"id": "gpt-6.2-astra", "label": "gpt-6.2-astra", "context_tokens": 400000, "models": ["gpt-6.2-astra"], "reason": "Leads the Vibe Code bench, at about 3.5× Sol's cost per task"},
+    {"id": "gpt-6.2-sol", "label": "gpt-6.2-sol", "context_tokens": 400000, "models": ["gpt-6.2-sol"], "reason": "Near Astra at max effort, for far less"},
+    {"id": "gpt-6.1-terra", "label": "gpt-6.1-terra", "context_tokens": 400000, "models": ["gpt-6.1-terra"], "reason": "Half the price of gpt-6.2-sol"},
+    {"id": "gemini-4-neon", "label": "gemini-4-neon", "context_tokens": 1048576, "models": ["gemini-4-neon"], "reason": "Strong on coding at a lower cost; results swing a lot with the harness"},
+    {"id": "gemini-4-carbon", "label": "gemini-4-carbon", "context_tokens": 1048576, "models": ["gemini-4-carbon"], "reason": "Gemini 4 for design work; results swing with the harness"},
+    {"id": "gemini-4-hydrogen", "label": "gemini-4-hydrogen", "context_tokens": 1048576, "models": ["gemini-4-hydrogen"], "reason": "Half the price of gemini-4-neon"},
+    {"id": "kimi-k3.1-pro", "label": "Kimi K3.1 Pro", "context_tokens": 262144, "models": ["kimi-k3.1-pro"], "reason": "Strong on terminal tasks, weaker at code repair"},
+    {"id": "kimi-k2", "label": "Kimi K2", "context_tokens": 131072, "prefixes": ["kimi-k2"], "reason": "Kimi's lowest-cost models"}
   ],
   "roles": {
     "chat": {"order": "listed", "families": ["opus-5.5", "gpt-6.2-sol", "gemini-4-neon", "kimi-k3.1-pro"]},

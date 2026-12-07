@@ -490,7 +490,8 @@ fn stage_of(wf: &crate::engine::WorkflowRow) -> &str {
 /// responsible for, what happens next. Work goes on until it is done: a step that stopped for
 /// a reason Tamma recovers from ([`recoverable`]) is continued by Tamma itself, up to
 /// [`AUTO_CONTINUE_LIMIT`] times per step since the person last wrote, and the thread says
-/// so. At that bound, or when no account can run the step, the run stops: the thread says
+/// so. At that bound, when no account can run the step, when only a much weaker model is
+/// left for it, or when its prompt fits no available model's window, the run stops: the thread says
 /// why, and the Orchestrator is woken to tell the person without resuming the run itself. Any
 /// other failure wakes the Orchestrator to fix the cause ([`run_failed_wake`]).
 pub(crate) fn run_failed(
@@ -525,6 +526,15 @@ pub(crate) fn run_failed(
     } else if failure.code == Some(NO_ACCOUNT) {
         format!(
             "No account can run the {stage} step. Tamma stopped the run. Sign in to an account in Settings → Providers, then press Continue."
+        )
+    } else if failure.code == Some(crate::ports::WEAKER_MODEL_ONLY) {
+        format!(
+            "Only a much weaker model is left for the {stage} step, so Tamma stopped the run instead of handing it over. Wait for a stronger account's limits to reset or sign in to another account, then press Continue. To use the weaker model anyway, rank it for this work by name in Settings → Roles."
+        )
+    } else if failure.code == Some(crate::ports::CONTEXT_TOO_SMALL) {
+        format!(
+            "Tamma stopped the run at the {stage} step: {} Then press Continue.",
+            failure.message
         )
     } else {
         return Ok(run_failed_wake(tx, wf, failure.message, None, now)?
