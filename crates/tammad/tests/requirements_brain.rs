@@ -234,6 +234,15 @@ async fn restart(
     (d, c)
 }
 
+/// Every request the server got, in order, with its answer: what a failure needs to show.
+fn requests_seen(mock: &MockBrain) -> String {
+    mock.seen()
+        .iter()
+        .map(|s| format!("{} {} -> {}", s.method, s.path, s.status))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn assert_private(mock: &MockBrain) {
     let sent = mock
         .request_bodies()
@@ -477,19 +486,26 @@ async fn cancel_ends_the_run_there_and_a_cancel_that_failed_is_sent_again() {
     assert!(events.contains("REQUIREMENTS.RUN.CANCELLED"), "{events}");
 
     // With nothing open here any more, the next start still ends the server's run, once.
+    // `restart` stops the first daemon fully (its restart recovery included) before the second
+    // starts, so every cancel after it is the second daemon's.
+    let server_runs = mock.requirements_runs();
+    assert_eq!(server_runs.len(), 1, "{}", requests_seen(&mock));
     let (d, mut c) = restart(d, &home, &mock, &chat, &model, false).await;
     tokio::time::timeout(Duration::from_secs(20), async {
-        while mock.count("/v1/workflows/cancel") < 2 {
+        while mock.count("/v1/workflows/cancel") < 2
+            || !mock.requirements_run_ended(&server_runs[0])
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("the cancel is sent again");
+    .unwrap_or_else(|_| panic!("the cancel is sent again: {}", requests_seen(&mock)));
     c.call("requirements.resume", json!({})).await.unwrap();
     assert_eq!(
         mock.count("/v1/workflows/cancel"),
         2,
-        "confirmed once, then left alone"
+        "confirmed once, then left alone: {}",
+        requests_seen(&mock)
     );
     assert_private(&mock);
     d.shutdown().await;

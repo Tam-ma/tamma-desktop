@@ -845,9 +845,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let Some(host) = &state.saqr {
         let _ = host.state.set(Arc::downgrade(&state));
     }
-    if let Some(wf) = state.workflows.clone() {
-        start_workflow_background(wf, config.schedule_tick, shutdown.clone());
-    }
+    let workflow_background = state
+        .workflows
+        .clone()
+        .map(|wf| start_workflow_background(wf, config.schedule_tick, shutdown.clone()));
     // GitHub App updates run with the other background work (bindings and the event poll; no
     // network at all until the person connects GitHub).
     if let (Some(github), Some(_)) = (&state.github, config.schedule_tick) {
@@ -880,7 +881,14 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         // Before the first connection is served, so `daemon.status` always knows.
         crate::parent_watch::spawn(shutdown.clone(), config.expected_parent);
     }
-    let task = tokio::spawn(serve(state, listener, lock, act_sink, config));
+    let task = tokio::spawn(serve(
+        state,
+        listener,
+        lock,
+        act_sink,
+        config,
+        workflow_background,
+    ));
     Ok(RunningDaemon {
         #[cfg(test)]
         decision_port,
@@ -1580,26 +1588,36 @@ async fn open_threads(
 
 /// Restart recovery (outbox redelivery, resident orc boot, unknown schedule claims, acceptance
 /// redelivery, resuming interrupted workflows) and the schedule ticker, both off the request
-/// path.
+/// path. The returned task ends once recovery is done and, after shutdown, the ticker has
+/// stopped: the drain waits for it, so nothing of this daemon still works on the state root
+/// (or sends a run's cancel again) after the lock is released.
 fn start_workflow_background(
     wf: Arc<tamma_workflows::Workflows>,
     tick: Option<Duration>,
     shutdown: CancellationToken,
-) {
+) -> tokio::task::JoinHandle<()> {
     let recovering = wf.clone();
     let recovery = tokio::task::spawn_blocking(move || match recovering.recover() {
         Ok(report) => tracing::info!(%report, "workflow runtime recovered"),
         Err(e) => tracing::warn!(error = %e, "workflow recovery failed"),
     });
     let Some(period) = tick else {
-        return;
+        return tokio::spawn(async move {
+            let _ = recovery.await;
+        });
     };
     tokio::spawn(async move {
         let _ = recovery.await;
+        // A shutdown that came while recovery ran stops here: no tick after it.
+        if shutdown.is_cancelled() {
+            return;
+        }
         let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                // Shutdown wins over a tick that is due at the same moment.
+                biased;
                 _ = shutdown.cancelled() => break,
                 _ = interval.tick() => {
                     let wf = wf.clone();
@@ -1624,7 +1642,7 @@ fn start_workflow_background(
                 }
             }
         }
-    });
+    })
 }
 
 /// Opens the Tamma AI Brain client (local state only — no network I/O) and binds the
@@ -1869,6 +1887,7 @@ async fn serve(
     lock: InstanceLock,
     act_sink: Option<tamma_core::act_own::SinkGuard>,
     config: DaemonConfig,
+    workflow_background: Option<tokio::task::JoinHandle<()>>,
 ) -> Option<InstanceLock> {
     let tracker = TaskTracker::new();
     tracker.spawn(crate::ipc::gateway::supervise(state.clone()));
@@ -1920,6 +1939,19 @@ async fn serve(
     // Stop owned terminals (and record their exits) before the store closes.
     let pty = state.pty.clone();
     let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
+    // Restart recovery and the schedule ticker finish first (the ticker stops at shutdown), so
+    // they neither write the stores nor call out once this daemon has stopped.
+    if let Some(mut background) = workflow_background {
+        if tokio::time::timeout(config.drain_timeout, &mut background)
+            .await
+            .is_err()
+        {
+            // Abort rather than detach: the task must not go on into the ticker once the
+            // stores are closed (a blocking step already running can't be stopped).
+            background.abort();
+            tracing::warn!("workflow recovery or a schedule tick still running at shutdown");
+        }
+    }
     // Deliver any committed workflow events before the store closes (the rest redeliver at
     // the next start).
     if let Some(wf) = state.workflows.clone() {
