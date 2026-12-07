@@ -252,7 +252,9 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   classifies. A `cannot_map`, a failed turn, no judge attached, or no reply by the deadline: the
   person. The judge never refuses on its own.
 - **Never remembered.** A judged decision is not kept: the same call asked again is mapped
-  again.
+  again. The project's remembered answers (#581) are looked up only after the Orchestrator
+  passes an ask on, so a judged allow never reaches them, and they keep only asks the rules
+  escalated for being above the dial, never an unread call the judge maps.
 
 ## What is recorded
 
