@@ -38,6 +38,7 @@ pub(crate) use native::{
 };
 pub use native::{ConsentProof, ATTESTATION_FILE, ATTESTATION_PARAM};
 pub(crate) use providers::event_sink as provider_event_sink;
+pub(crate) use providers::store_append as provider_store_append;
 pub use saqr::SaqrHost;
 pub(crate) use saqr::SaqrPeerTransport;
 pub(crate) use secret_hooks::sync_projects as secret_hooks_open_projects;

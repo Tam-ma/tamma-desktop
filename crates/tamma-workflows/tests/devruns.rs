@@ -403,6 +403,76 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
     );
 }
 
+/// A read-only step must not change the run's worktree, but a local run the Orchestrator
+/// allowed can (until the sandbox mounts the run folder read-only). Tamma diffs the worktree
+/// around each read-only step, records what changed as an event, and tells verify and
+/// self-review so they report it. Steps that may edit record nothing.
+#[test]
+fn a_read_only_step_that_changes_the_worktree_is_recorded_and_verify_and_self_review_are_told() {
+    let f = fx();
+    let wf = f.open();
+    // Design is read-only. Its local runs, which the Orchestrator allows, left `x.txt` in the
+    // run's worktree and emptied the tracked README.md, as an allowed
+    // `node -e "require('fs').writeFileSync('README.md','')"` does.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi; errors are logged once.", "checks": ok_checks_coding(coding::DESIGN)}),
+        &[("x.txt", "left by a local run\n"), ("README.md", "")],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion",
+            "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let changed = f.h.events_of(tamma_workflows::read_only_watch::EVENT);
+    assert_eq!(
+        changed.len(),
+        1,
+        "only the read-only step's change: {changed:?}"
+    );
+    let e = &changed[0];
+    assert_eq!(e["stage"], "design", "{e}");
+    assert_eq!(e["paths"], json!(["README.md", "x.txt"]), "{e}");
+    assert_eq!(e["pathCount"], 2, "{e}");
+    assert_eq!(e["headMoved"], false, "{e}");
+    assert_eq!(e["projectId"], "proj", "{e}");
+    for stage in [coding::VERIFY, coding::SELF_REVIEW] {
+        let call = f
+            .agent
+            .calls()
+            .into_iter()
+            .find(|c| c.stage == stage)
+            .unwrap();
+        assert!(
+            call.prompt
+                .contains(tamma_workflows::read_only_watch::NOTE_HEADING)
+                && call.prompt.contains("- design: \"README.md\"; \"x.txt\""),
+            "{stage} is not told what the read-only step changed:\n{}",
+            call.prompt
+        );
+    }
+    // Steps that may edit, and read-only steps that changed nothing, are not told.
+    for call in f.agent.calls() {
+        if call.stage != coding::VERIFY && call.stage != coding::SELF_REVIEW {
+            assert!(
+                !call
+                    .prompt
+                    .contains(tamma_workflows::read_only_watch::NOTE_HEADING),
+                "{}",
+                call.stage
+            );
+        }
+    }
+}
+
 /// The coding run's steps get the accepted plan and test spec whole, as every other stage does
 /// (#509): a plan over the old 32 KiB fence lost its first tasks in the failing-tests step.
 #[test]
