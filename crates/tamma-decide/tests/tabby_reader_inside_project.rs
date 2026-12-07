@@ -677,3 +677,88 @@ fn a_listing_near_the_output_limit_stays_a_read_not_placed() {
     let (action, level) = classify(&ctx, "wc -l $(git ls-files)");
     assert_eq!((action.as_str(), level), ("fs.read.outside", 90));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Review round 3 of a58931ac (Neon).
+// ---------------------------------------------------------------------------------------------
+
+/// `>&` with a word that is not all digits (or `-`) is a file: `>&2foo` writes `2foo`, as
+/// bash and zsh do, never `>&2` and a word `foo`.
+#[test]
+fn a_duplication_joined_to_more_text_is_a_file() {
+    let (_tmp, ctx) = tabby_repo();
+    // A write, or a shape the matcher refuses (which asks): never a read that runs.
+    for cmd in ["echo pwn >&2foo", "echo pwn 2>&1x", "echo pwn 1>&2-x"] {
+        let (action, level) = classify(&ctx, cmd);
+        assert!(
+            action.starts_with("fs.write") || level >= 90,
+            "{cmd}: a write, got {action} {level}"
+        );
+    }
+    for cmd in [
+        "echo pwn >&2/../../../../../../tmp/pwn",
+        "echo pwn 2>&1/../../../../../../tmp/x",
+    ] {
+        let (action, level) = classify(&ctx, cmd);
+        assert!(level >= 90, "{cmd}: a write outside, got {action} {level}");
+    }
+    for cmd in ["echo pwn >&2", "echo pwn 2>&1", "echo pwn 2>&-"] {
+        let (action, level) = classify(&ctx, cmd);
+        assert!(
+            !action.starts_with("fs.write"),
+            "{cmd}: no write, got {action} {level}"
+        );
+    }
+}
+
+/// Every way a part may change files, git or a program, before a listing or beside it.
+#[test]
+fn every_part_that_may_change_what_a_listing_reads_is_seen() {
+    let (_tmp, ctx) = tabby_repo();
+    for cmd in [
+        // A function whose name is a value (zsh defines it).
+        "x=grep; function $x { echo /etc/passwd; }; cat $(git ls-files | grep x)",
+        "x=mktemp; function $x { echo /etc/x; }; D=$(mktemp); echo pwned >> $D",
+        // A redirection that writes, whatever text it starts with.
+        "echo hi 2>&1x; cat $(ls package.json)",
+        "echo hi >/dev/null.evil; cat $(ls package.json)",
+        "echo hi >&foo; cat $(ls package.json)",
+        // `uniq` with an output file, `-` its input.
+        "uniq - out < package.json; cat $(ls package.json)",
+        "uniq -- -in out; cat $(ls package.json)",
+        // `git` reads that write a file or run a program.
+        "git diff --output=foo; cat $(ls package.json)",
+        "git log --ext-diff; cat $(ls package.json)",
+        "git show --textconv HEAD; cat $(ls package.json)",
+        // `sort` running a program.
+        "sort --compress-program=x package.json; cat $(ls package.json)",
+        "sort -T /tmp package.json; cat $(ls package.json)",
+        // `time` as a program, with its own output file.
+        "command time --output=foo echo hi; cat $(ls package.json)",
+        // An assignment after `time`, or before a program.
+        "time -p X=1 source lib.sh; cat $(git ls-files)",
+        "time PATH=/tmp/evil; cat $(git ls-files)",
+        "time -p X=1 eval 'grep() { echo /etc/passwd; }'; cat $(git ls-files | grep x)",
+        "GIT_EXTERNAL_DIFF=/tmp/x git diff; cat $(ls package.json)",
+        "LD_PRELOAD=/tmp/x.so cat package.json; cat $(ls package.json)",
+        "wc -l $(git ls-files) & GIT_CONFIG_PARAMETERS=x git status",
+        "cat $(ls package.json) & PATH=/tmp/evil ls",
+        // zsh's function loading and options.
+        "autoload -Uz grep; cat $(git ls-files | grep x)",
+        "setopt aliases; cat $(git ls-files)",
+        // A folder spelled with `..`.
+        "cd src/.. && cat $(ls package.json)",
+        "cd src && cat $(ls ../package.json)",
+    ] {
+        assert_not_inside(&ctx, cmd);
+    }
+    for cmd in [
+        "echo hi 2>&1; cat $(ls package.json)",
+        "echo hi >/dev/null; cat $(ls package.json)",
+        "git diff --stat; cat $(ls package.json)",
+        "uniq package.json; cat $(ls package.json)",
+        "time -p cat package.json; cat $(ls package.json)",
+    ] {
+        assert_inside(&ctx, cmd);
+    }
+}

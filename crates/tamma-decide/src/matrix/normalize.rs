@@ -44,7 +44,7 @@
 //! highest level among the parts.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Most words a loop may expand to before the pass gives up.
 const MAX_LOOP_WORDS: usize = 64;
@@ -1282,9 +1282,7 @@ fn lex_with(src: &str, comments: bool) -> Result<Vec<Tok>, Why> {
                     }
                     if b.get(i) == Some(&b'&') {
                         i += 1;
-                        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'-') {
-                            i += 1;
-                        }
+                        i = dup_end(b, i);
                     }
                     if b.get(i) == Some(&b'(') {
                         return Err(Why::Syntax("`(` right after a redirection".into()));
@@ -1311,9 +1309,7 @@ fn lex_with(src: &str, comments: bool) -> Result<Vec<Tok>, Why> {
                         }
                         if b.get(i) == Some(&b'&') {
                             i += 1;
-                            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'-') {
-                                i += 1;
-                            }
+                            i = dup_end(b, i);
                         }
                         toks.push(Tok::Redir(src[start..i].to_owned()));
                         continue;
@@ -1985,18 +1981,72 @@ fn whole_substitution(word: &str) -> bool {
     word.starts_with("$(") && !word.starts_with("$((") && skip_paren(word, 2) == Some(word.len())
 }
 
-/// Whether a part may make a program name find something else: an alias or `shopt` (which
-/// turns aliases on), `hash`, `enable`, a sourced file or an `eval` (either may define a
-/// function this pass doesn't see), behind any assignments and `builtin`, `command`, `time`
-/// or `!` with their options. A program not known here may be any of them. A `PATH`,
-/// `BASH_ENV` or `ENV` set is [`State::overrides`]'s.
+/// Where a `>&`/`<&` redirection's descriptor ends, from `at` just after the `&`: the digits
+/// or `-` there when the word ends with them (`>&2`, `2>&-`), else `at`, so the word is a file
+/// (`>&2foo` writes `2foo` in bash and zsh, as `>&foo` does).
+fn dup_end(b: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'-') {
+        i += 1;
+    }
+    let ends = b
+        .get(i)
+        .is_none_or(|c| c.is_ascii_whitespace() || b";&|<>()".contains(c));
+    if ends {
+        i
+    } else {
+        at
+    }
+}
+
+/// Names that, set, change which program a name finds: the path (zsh ties `path` to `PATH`
+/// and `fpath` to `FPATH`), a file the shell runs first (`BASH_ENV`, `ENV`, zsh's `ZDOTDIR`),
+/// and zsh's tables of functions, aliases and command paths.
+const PROGRAM_NAMES: &[&str] = &[
+    "PATH",
+    "BASH_ENV",
+    "ENV",
+    "path",
+    "fpath",
+    "FPATH",
+    "ZDOTDIR",
+    "functions",
+    "aliases",
+    "galiases",
+    "saliases",
+    "commands",
+];
+
+/// Whether a part may make a program name find something else: an alias or `shopt`/`setopt`
+/// (which turn aliases on), `hash`, `enable`, `autoload`, a sourced file or an `eval` (either
+/// may define a function this pass doesn't see), or one of [`PROGRAM_NAMES`] assigned. A
+/// program not known here may be any of them.
 fn may_redefine_programs(text: &str) -> bool {
-    match program_of(text) {
+    let Some(part) = part_of(text) else {
+        return true;
+    };
+    if part
+        .assigned
+        .iter()
+        .any(|n| PROGRAM_NAMES.contains(&n.as_str()))
+    {
+        return true;
+    }
+    match part.program {
         Program::None => false,
         Program::Unknown => true,
         Program::Named(p, _) => matches!(
             p.as_str(),
-            "alias" | "unalias" | "shopt" | "hash" | "enable" | "source" | "." | "eval"
+            "alias"
+                | "unalias"
+                | "shopt"
+                | "setopt"
+                | "hash"
+                | "enable"
+                | "autoload"
+                | "source"
+                | "."
+                | "eval"
         ),
     }
 }
@@ -2011,55 +2061,140 @@ enum Program {
     Named(String, Vec<Option<String>>),
 }
 
-fn program_of(text: &str) -> Program {
-    let Some(toks) = lex(text) else {
-        return Program::Unknown;
-    };
+/// A part's words as the shell reads them.
+struct PartWords {
+    /// The names it assigns, before its program or after `time`/`!`.
+    assigned: Vec<String>,
+    program: Program,
+    /// Whether a redirection may write a file: any `>`, `>>`, `>|`, `<>` or `>&`/`&>` to a
+    /// file but `/dev/null`. Duplicating or closing a descriptor writes nothing.
+    writes: bool,
+}
+
+/// `text` read as one simple command, or `None` when it can't be lexed.
+fn part_of(text: &str) -> Option<PartWords> {
+    let toks = lex(text)?;
+    let mut writes = false;
+    for (k, t) in toks.iter().enumerate() {
+        let Tok::Redir(r) = t else { continue };
+        if !r.contains('>') {
+            continue;
+        }
+        let dup = r.contains('&') && r.ends_with(|c: char| c.is_ascii_digit() || c == '-');
+        let to_null = matches!(toks.get(k + 1), Some(Tok::Word(w)) if literal(w.as_str()).as_deref() == Some("/dev/null"));
+        if !(dup || to_null) {
+            writes = true;
+        }
+    }
     let mut words = toks
         .iter()
         .map_while(|t| match t {
             Tok::Word(w) => Some(w.as_str()),
             _ => None,
         })
-        .skip_while(|w| w.split_once('=').is_some_and(|(n, _)| is_name(n)))
         .peekable();
-    loop {
+    let mut assigned = Vec::new();
+    fn assignment(w: &str) -> Option<&str> {
+        w.split_once('=').map(|(n, _)| n).filter(|n| is_name(n))
+    }
+    let mut assignments_here = true;
+    let program = loop {
+        if assignments_here {
+            while let Some(n) = words.peek().and_then(|w| assignment(w)) {
+                assigned.push(n.to_owned());
+                words.next();
+            }
+        }
         let Some(w) = words.next() else {
-            return Program::None;
+            break Program::None;
         };
         let Some(p) = literal(w) else {
-            return Program::Unknown;
+            break Program::Unknown;
         };
-        // A wrapper that runs a builtin, and its options.
-        if matches!(p.as_str(), "builtin" | "command" | "time" | "!") {
-            while words
-                .peek()
-                .is_some_and(|w| literal(w).is_none_or(|l| l.starts_with('-')))
-            {
-                if words.next().and_then(literal).is_none() {
-                    return Program::Unknown;
+        // A wrapper that runs a builtin, with the options it takes; `time` and `!` are
+        // reserved words, and assignments may follow them.
+        let options: &[&str] = match p.as_str() {
+            "builtin" => &["--"],
+            "command" => &["-p", "-v", "-V", "--"],
+            "time" => &["-p"],
+            "!" => &[],
+            _ => break Program::Named(p, words.map(literal).collect()),
+        };
+        assignments_here = matches!(p.as_str(), "time" | "!");
+        let mut unknown = false;
+        while let Some(w) = words.peek() {
+            match literal(w) {
+                Some(l) if options.contains(&l.as_str()) => {
+                    words.next();
+                }
+                Some(l) if !l.starts_with('-') || l == "-" => break,
+                _ => {
+                    unknown = true;
+                    break;
                 }
             }
-            continue;
         }
-        return Program::Named(p, words.map(literal).collect());
-    }
+        if unknown {
+            break Program::Unknown;
+        }
+    };
+    Some(PartWords {
+        assigned,
+        program,
+        writes,
+    })
 }
 
-/// Whether a part may change files: anything but a program known only to read (and print)
-/// with no redirection that writes. `git` reads with one of [`GIT_READS`]; `sort` without
-/// `-o`; `uniq` with one name at most.
+/// Whether a part may change files: anything but a program known only to read (and print),
+/// with no assignment before it (`LD_PRELOAD=…`, `GIT_EXTERNAL_DIFF=…` change what it runs)
+/// and no redirection that writes. `git` reads with one of [`GIT_READS`] and no option that
+/// writes a file or runs a program; `sort` with no output file, temporary folder or program;
+/// `uniq` with one name at most (`-` is a name).
 fn may_change_fs(text: &str) -> bool {
-    let quiet = ["2>&1", ">&2", ">/dev/null", "> /dev/null"]
-        .iter()
-        .fold(text.to_owned(), |t, r| t.replace(r, ""));
-    if quiet.contains('>') {
+    let Some(part) = part_of(text) else {
+        return true;
+    };
+    if part.writes {
         return true;
     }
-    let (p, args) = match program_of(text) {
+    let (p, args) = match part.program {
         Program::None => return false,
         Program::Unknown => return true,
         Program::Named(p, args) => (p, args),
+    };
+    if !part.assigned.is_empty() {
+        return true;
+    }
+    let Some(args) = args.into_iter().collect::<Option<Vec<String>>>() else {
+        return !matches!(
+            p.as_str(),
+            "cd" | "echo"
+                | "printf"
+                | "true"
+                | "false"
+                | ":"
+                | "test"
+                | "["
+                | "cat"
+                | "ls"
+                | "head"
+                | "tail"
+                | "wc"
+                | "grep"
+                | "egrep"
+                | "fgrep"
+                | "stat"
+                | "du"
+                | "basename"
+                | "dirname"
+                | "realpath"
+                | "readlink"
+                | "shasum"
+                | "sha1sum"
+                | "sha256sum"
+                | "md5sum"
+                | "cksum"
+        );
     };
     match p.as_str() {
         "cd" | "pwd" | "echo" | "printf" | "true" | "false" | ":" | "test" | "[" | "cat" | "ls"
@@ -2067,21 +2202,33 @@ fn may_change_fs(text: &str) -> bool {
         | "dirname" | "realpath" | "readlink" | "shasum" | "sha1sum" | "sha256sum" | "md5sum"
         | "cksum" | "which" | "type" => false,
         "sort" => args.iter().any(|a| {
-            a.as_deref().is_none_or(|a| {
-                a.starts_with("--o")
-                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('o'))
-            })
+            ["--o", "--compress", "--temporary", "-T"]
+                .iter()
+                .any(|o| a.starts_with(o))
+                || (a.starts_with('-') && !a.starts_with("--") && a.contains(['o', 'T']))
         }),
         "uniq" => {
-            args.iter()
-                .filter(|a| a.as_deref().is_none_or(|a| !a.starts_with('-')))
-                .count()
-                > 1
+            let mut operands = 0;
+            let mut options = true;
+            for a in &args {
+                if options && a == "--" {
+                    options = false;
+                } else if !(options && a.starts_with('-') && a != "-") {
+                    operands += 1;
+                }
+            }
+            operands > 1
         }
-        "git" => !args
-            .first()
-            .and_then(|a| a.as_deref())
-            .is_some_and(|a| GIT_READS.contains(&a)),
+        "git" => {
+            !args
+                .first()
+                .is_some_and(|a| GIT_READS.contains(&a.as_str()))
+                || args.iter().any(|a| {
+                    ["--output", "--ext-diff", "--textconv"]
+                        .iter()
+                        .any(|o| a.starts_with(o))
+                })
+        }
         _ => true,
     }
 }
@@ -2498,17 +2645,13 @@ impl State {
         if self.out_len > MAX_OUTPUT {
             return None;
         }
-        if may_change_git(&text) {
-            self.git_changed = true;
-        }
-        if may_redefine_programs(&text) {
-            self.programs_changed = true;
-        }
-        // Every part that may change git or redefine a program is one that may change files.
-        if may_change_fs(&text) {
-            self.fs_changed = true;
-            self.listing_invalidated |= self.listing_used;
-        }
+        let git = may_change_git(&text);
+        let programs = may_redefine_programs(&text);
+        let files = may_change_fs(&text);
+        self.git_changed |= git;
+        self.programs_changed |= programs;
+        self.fs_changed |= files;
+        self.listing_invalidated |= self.listing_used && (git || programs || files);
         // `cd DIR` with a literal DIR, outside any branch, moves `$PWD`; anything else that may
         // change directory makes it unknown.
         let words: Vec<&str> = text.split(' ').collect();
@@ -2557,11 +2700,14 @@ impl State {
             "PWD" => self.cwd = None,
             "IFS" => self.ifs_changed = true,
             "PIPESTATUS" | "pipestatus" => self.status_assigned = true,
-            n if n.starts_with("GIT_") => self.git_changed = true,
-            // zsh ties `path` to `PATH` and `fpath` to `FPATH`, reads its startup files from
-            // `ZDOTDIR`, and defines functions, aliases and command paths through its tables.
-            "PATH" | "BASH_ENV" | "ENV" | "path" | "fpath" | "FPATH" | "ZDOTDIR" | "functions"
-            | "aliases" | "galiases" | "saliases" | "commands" => self.programs_changed = true,
+            n if n.starts_with("GIT_") => {
+                self.git_changed = true;
+                self.listing_invalidated |= self.listing_used;
+            }
+            n if PROGRAM_NAMES.contains(&n) => {
+                self.programs_changed = true;
+                self.listing_invalidated |= self.listing_used;
+            }
             _ => {}
         }
     }
@@ -2688,10 +2834,20 @@ impl State {
             }
         };
         let cwd = Path::new(self.cwd.as_deref()?);
+        // A folder spelled with `.` or `..` is where the shell is, which a link on the way
+        // makes another folder than the spelling names (as in `tracked_files`).
+        let dotted = |p: &Path| {
+            p.components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        };
+        if dotted(cwd) {
+            return None;
+        }
         let mut names = Vec::new();
         for t in &ls[1..] {
             let Tok::Word(w) = t else { return None };
             let plain = !w.starts_with(['-', '~'])
+                && !dotted(Path::new(w))
                 && w.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._/+@,%:=-".contains(&b));
             let file = std::fs::symlink_metadata(cwd.join(w)).is_ok_and(|m| m.is_file());
@@ -3220,8 +3376,15 @@ impl State {
         let certain = ran
             && self.cond == 0
             && !matches!(toks.get(cmd_end), Some(Tok::Op("&&" | "||" | "|" | "&")));
-        if let Some(n) = literal(name) {
-            self.defined_fns.insert(n);
+        match literal(name) {
+            Some(n) => {
+                self.defined_fns.insert(n);
+            }
+            // A name that is a value (zsh's `function $x { … }`) may be any program's.
+            None => {
+                self.programs_changed = true;
+                self.listing_invalidated |= self.listing_used;
+            }
         }
         self.fns.insert(name.clone(), (body.clone(), certain));
         self.cond += 1;
@@ -4237,6 +4400,7 @@ impl State {
         self.status_assigned = true;
         self.git_changed = true;
         self.programs_changed = true;
+        self.listing_invalidated |= self.listing_used;
         self.cwd = None;
     }
 }
