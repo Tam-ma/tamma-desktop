@@ -5834,6 +5834,32 @@ mod tests {
         assert!(widened.is_empty(), "{widened:#?}");
     }
 
+    /// Round 2, finding 1, the part the shape can't see: a folder named as an argument is
+    /// every file in it, so `rm -r sub` or `git add sub` is never remembered, while the same
+    /// command on a file (`rm -r a`) still is. Only the disk tells `sub` from `a`.
+    #[test]
+    fn review581r2_a_folder_argument_is_never_remembered() {
+        use tamma_decide::approval_memory::NotRememberable;
+        for (file, folder) in [
+            ("rm -r a", "rm -r sub"),
+            ("git add a", "git add sub"),
+            ("git restore a", "git restore sub"),
+            ("cp a b", "cp sub b"),
+        ] {
+            let k = review_r2_keys(&[(file, None), (folder, None)]);
+            assert!(
+                k[0].is_ok(),
+                "control: `{file}` is rememberable: {:?}",
+                k[0]
+            );
+            assert_eq!(
+                k[1].as_ref().err(),
+                Some(&NotRememberable::WideArgument),
+                "`{folder}` names a folder"
+            );
+        }
+    }
+
     /// A variable or wrapper the map reads past (`LC_ALL=C`, `timeout 5`, `env`, `nice`) keeps
     /// the plain command's action, but its value is not in the shape: such a part is never
     /// remembered, while the plain command is.
