@@ -16,12 +16,16 @@
 //! - outbound TCP only to `localhost` on the policy's allowed ports. No listening, no UDP,
 //!   no pseudo-terminals, no POSIX semaphores; `sysctl` reads from a short list.
 //!
-//! A policy with a local test server ([`crate::Network::local_server`]) also gets TCP bind and
-//! inbound on any port and TCP outbound to any `localhost` port, and may not create symbolic
-//! links. Measured on macOS: `(local ip "localhost:0")` does not compile and port ranges
-//! don't either, and a bind to port 0 is checked as port 0, so no port list covers the port
-//! the kernel picks for `listen(0)`. `(local ... "localhost:N")` checks only the port, so a
-//! bind to `0.0.0.0` or the LAN address passes too.
+//! A policy with local servers ([`crate::Network::local_server`]) also gets, over TCP and UDP,
+//! bind and inbound on any port and outbound to any `localhost` port, plus Unix sockets
+//! (bind, listen, connect) inside the run and scratch folders only. Outbound to any other
+//! address stays refused, and so does every Unix socket elsewhere (Tamma's own, Docker's).
+//! Measured on macOS: `(local ip "localhost:0")` does not compile and port ranges don't
+//! either, and a bind to port 0 is checked as port 0, so no port list covers the port the
+//! kernel picks for `listen(0)`. `(local ... "localhost:N")` checks only the port, so a bind
+//! to `0.0.0.0` or the LAN address passes too: Seatbelt can't keep a listener on loopback.
+//! Tamma's own listeners ([`crate::Network::tamma_ports`]) are denied after that, by port: the
+//! last matching rule wins.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -254,14 +258,41 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
         p.push_str(")\n");
     }
     if policy.network().local_server {
-        // A local test server: bind and accept on any port (the kernel picks it), connect to
-        // any port on this computer's loopback. TCP only.
-        p.push_str("(allow network-bind network-inbound (local tcp \"localhost:*\"))\n");
-        p.push_str("(allow network-outbound (remote tcp \"localhost:*\"))\n");
-        // Last, so it wins over the run folder's `file-write*`: no new symbolic links (a link
-        // in the run folder that Tamma's own unconfined steps later follow). Hard links and
-        // renaming an existing link are not covered.
-        p.push_str("(deny file-write-create (vnode-type SYMLINK))\n");
+        // Local servers: bind and accept on any port (the kernel picks it for `listen(0)`),
+        // connect to any port on this computer's loopback, over TCP and UDP. Unix sockets only
+        // inside the run and scratch folders.
+        p.push_str(
+            "(allow network-bind network-inbound (local tcp \"localhost:*\") \
+             (local udp \"localhost:*\"))\n",
+        );
+        p.push_str(
+            "(allow network-outbound (remote tcp \"localhost:*\") (remote udp \"localhost:*\"))\n",
+        );
+        p.push_str("(allow network-bind network-inbound network-outbound");
+        for r in roots {
+            let _ = write!(
+                p,
+                " (local unix-socket (subpath {0})) (remote unix-socket (subpath {0}))",
+                lit(r)?
+            );
+        }
+        p.push_str(")\n");
+        // Last, so it wins over `localhost:*`: never Tamma's own listeners. A port 0 means a
+        // broken registry, never "no port".
+        let tamma = &policy.network().tamma_ports;
+        if tamma.contains(&0) {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        if !tamma.is_empty() {
+            p.push_str("(deny network-outbound");
+            for port in tamma {
+                let _ = write!(
+                    p,
+                    " (remote tcp \"localhost:{port}\") (remote udp \"localhost:{port}\")"
+                );
+            }
+            p.push_str(")\n");
+        }
     }
     Ok(p)
 }
@@ -321,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_local_server_policy_listens_and_loses_symlinks() {
+    fn only_a_local_server_policy_listens_and_reaches_local_sockets() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let (home, state) = (root.join("home"), root.join("home/.tamma"));
@@ -343,19 +374,28 @@ mod tests {
         };
         let probe = Path::new("/usr/bin/true");
         let plain = render(&builder().build().unwrap(), probe).unwrap();
-        let open = render(&builder().local_test_server().build().unwrap(), probe).unwrap();
+        let open = render(&builder().local_servers().build().unwrap(), probe).unwrap();
+        let unix = |dir: &Path| format!("(local unix-socket (subpath \"{}\"))", dir.display());
         for rule in [
-            "network-bind",
-            "network-inbound",
-            "(remote tcp \"localhost:*\")",
-            "(deny file-write-create (vnode-type SYMLINK))",
+            "network-bind".to_owned(),
+            "network-inbound".to_owned(),
+            "(remote tcp \"localhost:*\")".to_owned(),
+            "(local udp \"localhost:*\")".to_owned(),
+            "(remote udp \"localhost:*\")".to_owned(),
+            unix(&run),
+            unix(&tmp),
         ] {
-            assert!(!plain.contains(rule), "{rule}");
-            assert!(open.contains(rule), "{rule}");
+            assert!(!plain.contains(&rule), "{rule}");
+            assert!(open.contains(&rule), "{rule}");
         }
-        // The symlink rule comes after every file allowance, so it wins.
-        let last_allow = open.rfind("(allow file-").unwrap();
-        assert!(open.rfind("(deny file-write-create").unwrap() > last_allow);
-        assert!(!open.contains("udp"));
+        // Every outbound rule names localhost or a Unix socket in the run or scratch folder.
+        for line in open.lines().filter(|l| l.contains("network-outbound")) {
+            assert!(
+                !line.contains("(remote ip") && !line.contains("\"*:"),
+                "{line}"
+            );
+        }
+        // Links stay allowed: `python3 -m venv` and npm's `.bin` need them.
+        assert!(!open.contains("SYMLINK"));
     }
 }

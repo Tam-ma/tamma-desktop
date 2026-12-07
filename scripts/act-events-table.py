@@ -14,6 +14,7 @@ MATRIX = ROOT / "crates/tamma-decide/src/matrix/action-matrix-v2.toml"
 GATE = "DECISION.AUDIT.MADE"
 CHUNK = "TURN.STREAMED (name, bytes)"
 TOOL = "ACT.TOOL.STARTED/COMPLETED"
+ASKED = "DECISION.APPROVAL.REQUESTED (reasonCode)"
 
 # Tamma's own record when Tamma itself performs the action (verified event constants).
 OWN = [
@@ -56,6 +57,7 @@ OWN = [
     ("orchestrator.config.change", "CONFIG.CHANGE.APPLIED"),
     ("account.switch", "THREAD.PROVIDER.SWITCHED"),
     ("net.request.lan.approved", "NET.HOST.GRANTED"),
+    ("design.generation.create", "CONNECTOR.MUTATION.*; DESIGN.BUDGET.APPROVED when the Juice budget answers the ask; DESIGN.APPROVAL.ALLOWED when the person allows a held design on its card; DESIGN.BUDGET.SPENT"),
     ("design.generation.", "CONNECTOR.MUTATION.*"),
     ("orc.ask", "THREAD.AGENT_WAIT.STARTED/FINISHED"),
     ("orc.answer", "ORC.MESSAGE.APPENDED"),
@@ -97,7 +99,7 @@ AFTER = [
     ("fs.delete", "act.kind=file_write + COMPLETED.changed (deleted)"),
     ("repo.ignore", "COMPLETED.changed"),
     ("repo.untrack", "COMPLETED.changed"),
-    ("net.listen.local", "act.kind=shell; ACT.SANDBOX.LOOSENED on each call that ran with its ticket"),
+    ("net.listen.local", "act.kind=shell; ACT.SANDBOX.CREATED sandbox.localServers, once per turn (never asked)"),
     ("net.", "act.kind=web_fetch (scheme, host, path, host class) or shell"),
     ("web.", "act.kind=web_fetch (scheme, host, path, host class) or web_search"),
     ("mcp.", "act.kind=mcp: server, tool, sizes, status"),
@@ -173,7 +175,7 @@ def main():
         after = []
         if tool:
             extra, _ = first(AFTER, aid)
-            after.append(TOOL + (f"; {extra}" if extra else ""))
+            after.append(TOOL + (f"; {extra}" if extra else "") + f"; {ASKED} when asked")
         if own:
             after.append(own)
         if aid in process:

@@ -509,6 +509,19 @@ pub fn reads_checks(kind: Kind, stage: &str) -> bool {
     .contains(&crate::inputs::InputKind::Checks)
 }
 
+/// Whether a stage is shown Tamma's own lint output. A coding run's only lint run is the last
+/// verify's (verify clears it before each run). It is shown to green, which that run sends
+/// back and which keeps it through its own retries; to red review, which judges a change green
+/// made to the red tests, whose reason may be that lint failure; and to self-review, which
+/// follows it. Refactor and verify itself (which runs lint again) are not shown it.
+pub fn reads_lint(kind: Kind, stage: &str) -> bool {
+    kind != Kind::Coding
+        || matches!(
+            stage,
+            coding::GREEN | coding::RED_REVIEW | coding::SELF_REVIEW
+        )
+}
+
 /// Whether a stage reads the change itself (a diff).
 pub fn reads_diff(kind: Kind, stage: &str) -> bool {
     match kind {
@@ -524,7 +537,7 @@ fn fence(tag: &str, text: &str) -> String {
 
 /// The reply contract of a stage (the JSON object the model returns).
 fn reply_contract(kind: Kind, stage: &str) -> String {
-    let common = "\"status\": \"succeeded\" | \"failed\" | \"blocked\", \"document\": \"the stage's document as markdown (kept on this computer)\", \"notes\": \"anything the next attempt should know\"";
+    let common = "\"status\": \"succeeded\" | \"failed\" | \"blocked\", \"document\": \"the stage's document as markdown (kept on this computer)\", \"notes\": \"anything the next attempt should know\", \"missing_tool\": {\"tool\": \"only with status blocked: the program this step needs that is not installed\", \"why\": \"why it could not be installed in this folder\"}";
     let extra = match (kind, stage) {
         (Kind::Debug, debug::INTAKE) => ", \"environment\": \"local\" | \"target_runtime\" | \"staging\" | \"prod\", \"verdict\": \"ready\" | \"clarify\", \"questions\": [{\"text\": \"...\", \"options\": [\"...\"]}]",
         (Kind::Debug, debug::GATHER) => ", \"evidence\": \"enough\" | \"thin\", \"checks\": [{\"check\": \"logs\", \"status\": \"done\" | \"failed\" | \"unavailable\" | \"not_applicable\", \"commands\": [\"the commands you ran\"]}]",
@@ -538,11 +551,42 @@ fn reply_contract(kind: Kind, stage: &str) -> String {
         (Kind::Debug, debug::VERIFY) => ", \"repro_passed\": true | false, \"matches_root_cause\": true | false, \"masking\": [\"catch_all\" | \"disabled_feature\" | \"skipped_test\" | \"weakened_test\" | \"symptom_suppressed\"], \"checks\": [{\"check\": \"repro\", \"status\": \"done\" | \"failed\", \"commands\": [\"...\"]}]",
         (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
         (Kind::Coding, coding::GREEN | coding::REFACTOR) => ", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
-        (Kind::Coding, coding::RED_REVIEW | coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
+        (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
+        (Kind::Coding, coding::SELF_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
+        (Kind::Coding, coding::DESIGN | coding::VERIFY) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, _) => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         _ => "",
     };
     format!("{{{common}{extra}}}")
+}
+
+/// How the field rules a role prompt keeps after its reply example carry into this stage's
+/// reply object: what they ask of the work stands, and each member they name lands in a member
+/// of the contract.
+fn guidance_mapping(kind: Kind, stage: &str) -> String {
+    let mut m = String::from(
+        "\nThe guidance above may give field rules for a reply shape of its own. Do what they ask of the work, and carry what they ask you to report into this object: a member this object has keeps its name; anything else goes in `document`, and what the next attempt should know in `notes`.\n",
+    );
+    match (kind, stage) {
+        (Kind::Coding, coding::DESIGN) => m.push_str(
+            "Where the guidance says to return a single task with `\"id\": \"BLOCKED\"` because the inputs are not enough to plan from, reply with \"status\": \"blocked\" and say in `notes` what is missing.\n",
+        ),
+        (Kind::Coding, coding::RED) => m.push_str(
+            "Write the tests the guidance describes (`testCases`, `testCode`) into the project's test files, not into this object.\n",
+        ),
+        (Kind::Debug, debug::VERIFY) => m.push_str(
+            "Where the guidance describes its review verdict reply (one `issues` entry per criterion, `file` the criterion id, `severity` met, unmet or untested, `issue` the evidence, `summary.decision` and `summary.text`), write that judgement in `document` instead: one line per criterion id with its result (met, unmet or untested) and its evidence, then any criterion you think is missing. Its decision has no member here: `repro_passed` and `matches_root_cause` say whether the fix holds.\n",
+        ),
+        (Kind::Debug, debug::GATHER) => m.push_str(
+            "The guidance's `telemetry`, its list of `evidence` and `attached` go in `document`; this object's `evidence` is only \"enough\" or \"thin\".\n",
+        ),
+        (Kind::Debug, debug::ROOT_CAUSE_REVIEW | debug::REVIEW)
+        | (Kind::Coding, coding::RED_REVIEW | coding::SELF_REVIEW) => m.push_str(
+            "A review decision in the guidance sets `review_approved`: `approve` or `APPROVE` is true; `request-changes`, `needs-discussion`, `REQUEST_CHANGES` or any other is false. The issues it asks for go in `document`, one per line with its severity, file and line. When you find nothing, `review_approved` is true and `document` says what you checked (the guidance's `summary.text`); counts such as `filesReviewed` and `issuesBySeverity` are not given.\n",
+        ),
+        _ => {}
+    }
+    m
 }
 
 /// The whole prompt of a stage turn.
@@ -645,7 +689,7 @@ pub fn prompt(
         // froze: they never saw red write them.
         if matches!(stage, coding::GREEN | coding::REFACTOR) && !f.red_files.is_empty() {
             context.push_str(&format!(
-                "\n### The red tests (frozen)\nThe failing tests written first are in these files. Leave them unchanged and report coding.red_tests_sha256 over them, sorted by path.\n{}\n",
+                "\n### The red tests (frozen)\nThe failing tests written first are in these files. Leave them unchanged: Tamma hashes them itself after this step, so do not compute or report a hash. Test files the project already tracks are kept unchanged too; a new test file you add is not frozen.\n{}\n",
                 fence("tamma-red-files", &f.red_files.join("\n"))
             ));
         }
@@ -670,6 +714,11 @@ pub fn prompt(
             }
         }
     }
+    if kind == Kind::Coding {
+        if let Some(note) = measured_note(stage, f, inp.test_output.is_some()) {
+            context.push_str(&format!("\n### What Tamma measures\n{note}\n"));
+        }
+    }
     if let Some(out) = &inp.test_output {
         context.push_str(&format!(
             "\n### Tamma's own test run\n{}\n",
@@ -677,8 +726,14 @@ pub fn prompt(
         ));
     }
     if let Some(out) = &inp.lint_output {
+        // Green reads the lint run of the verify that sent it back, not of its own change.
+        let when = if stage == coding::GREEN {
+            " (from the last verify, before your changes)"
+        } else {
+            ""
+        };
         context.push_str(&format!(
-            "\n### Tamma's own lint run\n{}\n",
+            "\n### Tamma's own lint run{when}\n{}\n",
             fence("tamma-lint-output", out)
         ));
     }
@@ -696,11 +751,164 @@ pub fn prompt(
         p.push_str(&context);
     }
     p.push_str(&format!(
-        "\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. Reply with ONLY one JSON object:\n{}\n",
+        "\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. {MISSING_PROGRAM} Reply with ONLY one JSON object:\n{}\n",
         reply_contract(kind, stage)
     ));
+    if role_prompt.is_some_and(|r| !r.trim().is_empty()) {
+        p.push_str(&guidance_mapping(kind, stage));
+    }
     crate::role_prompts::compose(role_prompt, p)
 }
+
+/// What Tamma runs itself around a coding step, so the step does not run it again: the
+/// baseline before red (design), the tests and lint after verify (verify), and those results
+/// (self-review). Nothing when the project has no pinned test command. `has_test_run` says
+/// whether Tamma's latest test run is in the prompt.
+fn measured_note(stage: &str, f: &Facts, has_test_run: bool) -> Option<String> {
+    let test = shown_command(f.test_command.as_deref()?);
+    let lint = f.lint_command.as_deref().map(shown_command);
+    let below = if has_test_run {
+        " Tamma's test run after the last code change is below."
+    } else {
+        ""
+    };
+    let note = match (stage, lint) {
+        (coding::DESIGN, _) => format!(
+            "Before red, Tamma runs the test command {test} itself and records which tests pass and fail before the change. Do not run it in this step."
+        ),
+        (coding::VERIFY, Some(lint)) => format!(
+            "Right after this step, Tamma runs the test command {test} and the lint command {lint} itself and records their results as this step's tests and lint checks. Do not run either one: this replaces the step's and the role guidance's instruction to run the full suite and the linter. Run the build and the change itself.{below}"
+        ),
+        (coding::VERIFY, None) => format!(
+            "Right after this step, Tamma runs the test command {test} itself and records its result as this step's tests check. Do not run it: this replaces the step's and the role guidance's instruction to run the full suite. The project has no pinned lint command: run its linter yourself if it has one and report lint_passed.{below}"
+        ),
+        (coding::SELF_REVIEW, Some(lint)) => format!(
+            "Tamma ran the test command {test} and the lint command {lint} after verify; their output is below. Do not run them again."
+        ),
+        (coding::SELF_REVIEW, None) => format!(
+            "Tamma ran the test command {test} after verify; its output is below. Do not run it again."
+        ),
+        _ => return None,
+    };
+    Some(note)
+}
+
+/// A pinned command as one line for a prompt: credentials removed, each argument's whitespace
+/// collapsed, a long word clipped, and the whole line clipped, in backticks.
+fn shown_command(argv: &[String]) -> String {
+    const MAX_WORD: usize = 60;
+    const MAX_LINE: usize = 160;
+    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'"`]+"#).expect("static regex")
+    });
+    // `user:password@` after every `scheme://`, wherever it sits in a word (a second URL in a
+    // list, a URL inside another's query) and whatever the password holds but `/?#`, quotes
+    // included.
+    static USERINFO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)([a-z][a-z0-9+.\-]*://)[^/?#\s]*@").expect("static regex")
+    });
+    // What that leaves: a password with an unencoded `/` or `#` (`u:pa/ss@host`). A `:` after
+    // the scheme and an `@` later in the word; a path's `@` with no `user:` before it is kept.
+    // A `host:port/` (digits, then `/`) or an IPv6 `[…]` host is an address, not a password,
+    // so a scoped package path after it (`https://reg.example:8443/@scope/pkg`) is kept. The
+    // price: a password that is all digits before a `/` is shown. The user may be empty
+    // (`redis://:pa/ss@h`: a host never is), and no `\b` before the scheme, since a scheme
+    // glued to a word (`x_https://`) is still one.
+    static USERINFO_SPLIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)([a-z][a-z0-9+.\-]*://)([^\s@:/]*):([^\s@]*)@")
+            .expect("static regex")
+    });
+    let clip = |text: &str, max: usize| {
+        if text.chars().count() <= max {
+            text.to_owned()
+        } else {
+            format!("{}…", text.chars().take(max).collect::<String>())
+        }
+    };
+    let joined = argv
+        .iter()
+        .map(|arg| arg.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|arg| !arg.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Only the first MAX_LINE characters are ever shown, so a pinned command longer than
+    // MAX_REDACT is cut before redacting, at the last whole word (the half word is dropped).
+    // A performance guard, not a security one: it bounds redaction on hostile input
+    // (thousands of URLs in one word).
+    const MAX_REDACT: usize = 4096;
+    let joined = if joined.len() > MAX_REDACT {
+        let mut cut = MAX_REDACT;
+        while !joined.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let head = &joined[..cut];
+        format!("{} …", head.rsplit_once(' ').map_or("", |(kept, _)| kept))
+    } else {
+        joined
+    };
+    // `user:password@` in any URL, then the shared redactor over the whole line: a key and its
+    // value in two arguments (`--token VALUE`, `Authorization: Bearer VALUE`) match only there.
+    // Both run before clipping, since a clipped secret no longer matches.
+    let joined = USERINFO.replace_all(&joined, "$1").into_owned();
+    // A kept address keeps only its own `host:` and scans the rest of the match again, so a
+    // later URL in the same word (`https://h:8443/x,https://u:pa/ss@h2`) is still stripped.
+    // A loop, not recursion: a word of many kept addresses costs one more search each and
+    // never grows the stack.
+    fn strip_split(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut at = 0;
+        while let Some(m) = USERINFO_SPLIT.captures_at(line, at) {
+            let whole = m.get_match();
+            let (_, [scheme, host, rest]) = m.extract();
+            out.push_str(&line[at..whole.start()]);
+            let before_path = rest.split_once('/').map_or(rest, |(head, _)| head);
+            let port = rest.contains('/')
+                && !before_path.is_empty()
+                && before_path.bytes().all(|b| b.is_ascii_digit());
+            // An IPv6 host: `[`, an address the standard library reads as IPv6, an optional
+            // `%zone`, its `]`, then nothing or a `:port` before the `/`. So `[::1]:8080/` and
+            // `[::ffff:1.2.3.4]/` are kept, and `[bad:a:b]/` or `[::1]:pw/` is a password.
+            let ipv6 = host.strip_prefix('[').is_some_and(|first| {
+                before_path.find(']').is_some_and(|close| {
+                    let inside = format!("{first}:{}", &before_path[..close]);
+                    let address = inside.split_once('%').map_or(&*inside, |(a, _)| a);
+                    let after = &before_path[close + 1..];
+                    address.parse::<std::net::Ipv6Addr>().is_ok()
+                        && (after.is_empty()
+                            || after
+                                .strip_prefix(':')
+                                .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())))
+                })
+            });
+            if port || ipv6 {
+                // Keep `scheme://host:` and search again right after it.
+                at = whole.start() + scheme.len() + host.len() + 1;
+                out.push_str(&line[whole.start()..at]);
+            } else {
+                out.push_str(scheme);
+                at = whole.end();
+            }
+        }
+        out.push_str(&line[at..]);
+        out
+    }
+    let joined = strip_split(&joined);
+    let unlinked = URL
+        .replace_all(&joined, |m: &regex::Captures<'_>| {
+            tamma_computer_use::redact::strip_url_credentials(&m[0])
+        })
+        .into_owned();
+    let line = tamma_core::redact::redact(&unlinked)
+        .split(' ')
+        .map(|word| clip(word, MAX_WORD))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('`', "'");
+    format!("`{}`", clip(&line, MAX_LINE))
+}
+
+/// What a stage does when a command needs a program that is not installed.
+const MISSING_PROGRAM: &str = "If a command needs a program that is not installed, install it into this folder with the project's own package manager (for npm: `npm install --no-save --ignore-scripts <package>`, a package from the registry by name; Tamma asks the person when it must), never for the whole computer (no `-g`, `--global`, `brew`, `sudo`). Run its install scripts only when the person approved them. Only when it cannot be installed here, reply with status \"blocked\" and `missing_tool` naming the program and why it could not be installed: Tamma asks the person once how to go on.";
 
 /// A reply read into what the driver records and sends.
 #[derive(Debug, Clone)]
@@ -712,6 +920,8 @@ pub struct Parsed {
     pub facts: Facts,
     /// Intake questions in this computer's wording (the driver fingerprints them).
     pub questions: Vec<WireQuestion>,
+    /// Each `n/a` the driver checks before it is accepted ([`coding::na_needs_check`]).
+    pub na_claims: Vec<coding::NaClaim>,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -752,6 +962,7 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
         documents: Vec::new(),
         facts: facts.clone(),
         questions: Vec::new(),
+        na_claims: Vec::new(),
     };
     let Some(v) = extract_json_object(raw) else {
         out.facts.notes =
@@ -759,6 +970,12 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
         return out;
     };
     let mut r = StepReceipt::with_status(status_of(&v));
+    if r.status == Status::Blocked {
+        r.missing_tool = super::missing_tool::read(
+            v["missing_tool"]["tool"].as_str(),
+            v["missing_tool"]["why"].as_str(),
+        );
+    }
     out.facts.notes = s(&v, "notes").map(|n| n.chars().take(coding::MAX_NOTES_CHARS).collect());
     if let Some(doc) = s(&v, "document") {
         out.documents.push((doc_kind(kind, stage), doc));
@@ -962,9 +1179,28 @@ fn read_debug(stage: &str, round: u32, v: &Value, r: &mut StepReceipt, out: &mut
     r.debug = Some(d);
 }
 
+/// The reason an `n/a` reply gives in its `na` object, when it is one Tamma can check.
+fn na_claim(id: &str, na: &Value) -> coding::NaClaim {
+    let cap = |t: String, n: usize| t.chars().take(n).collect::<String>();
+    let reason = match na["kind"].as_str().map(str::trim) {
+        Some(coding::NA_NO_WRITE_OR_FAIL_PATH) => Some(coding::NaReason::NoWriteOrFailPath),
+        Some(coding::NA_REPO_RULE) => match (s(na, "file"), s(na, "quote")) {
+            (Some(file), Some(quote)) => Some(coding::NaReason::RepoRule {
+                file: cap(file, 1_000),
+                quote: cap(quote, 1_000),
+            }),
+            _ => None,
+        },
+        _ => None,
+    };
+    coding::NaClaim {
+        id: id.to_owned(),
+        reason,
+    }
+}
+
 fn read_coding(stage: &str, v: &Value, r: &mut StepReceipt, out: &mut Parsed) {
     let mut c = CodingReceipt::default();
-    let f = &mut out.facts;
     if let Some(list) = v["checks"].as_array() {
         let mut checks = Vec::new();
         for x in list.iter().take(coding::MAX_CHECKS) {
@@ -981,6 +1217,10 @@ fn read_coding(stage: &str, v: &Value, r: &mut StepReceipt, out: &mut Parsed) {
                 continue;
             };
             let evidence = x["evidence"].as_str().unwrap_or_default();
+            if status == "n/a" && coding::na_needs_check(id) {
+                out.na_claims.push(na_claim(id, &x["na"]));
+            }
+            let f = &mut out.facts;
             f.coding_checks
                 .retain(|(st, i, _)| !(st == stage && i == id));
             f.coding_checks
@@ -994,6 +1234,7 @@ fn read_coding(stage: &str, v: &Value, r: &mut StepReceipt, out: &mut Parsed) {
         c.checks = Some(checks);
     }
     c.fail_reason = one_of(v, "fail_reason", &["assertion", "missing_code"]);
+    let f = &mut out.facts;
     if let Some(reason) = s(v, "red_change_reason") {
         let reason: String = reason.chars().take(2_000).collect();
         c.red_change_reason = Some(evidence_ref(&reason));
@@ -1034,6 +1275,415 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn design_verify_and_self_review_are_told_what_tamma_runs_itself() {
+        let argv = |a: &[&str]| Some(a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let mut f = Facts::default();
+        // No pinned test command: Tamma measures nothing, so no step is told it does.
+        for stage in [coding::DESIGN, coding::VERIFY, coding::SELF_REVIEW] {
+            assert_eq!(measured_note(stage, &f, true), None, "{stage}");
+        }
+        f.test_command = argv(&["npm", "test"]);
+        let design = measured_note(coding::DESIGN, &f, false).unwrap();
+        assert!(
+            design.contains("`npm test`") && design.contains("Do not run it"),
+            "{design}"
+        );
+        let verify = measured_note(coding::VERIFY, &f, false).unwrap();
+        assert!(
+            verify.contains("Do not run it: this replaces the step's and the role guidance's"),
+            "{verify}"
+        );
+        assert!(verify.contains("run its linter yourself"), "{verify}");
+        // Verify is told a test run is below only when one is.
+        assert!(!verify.contains("is below"), "{verify}");
+        let verify = measured_note(coding::VERIFY, &f, true).unwrap();
+        assert!(
+            verify.ends_with("Tamma's test run after the last code change is below."),
+            "{verify}"
+        );
+        let review = measured_note(coding::SELF_REVIEW, &f, true).unwrap();
+        assert!(
+            review.contains("Do not run it again") && !review.contains("lint"),
+            "{review}"
+        );
+        f.lint_command = argv(&["npm", "run", "lint"]);
+        let verify = measured_note(coding::VERIFY, &f, true).unwrap();
+        assert!(
+            verify.contains("`npm run lint`") && verify.contains("Do not run either one"),
+            "{verify}"
+        );
+        let review = measured_note(coding::SELF_REVIEW, &f, true).unwrap();
+        assert!(
+            review.contains("`npm run lint`") && review.contains("Do not run them again"),
+            "{review}"
+        );
+        // The steps that write and run tests are not told to skip them.
+        for stage in [
+            coding::RED,
+            coding::GREEN,
+            coding::RED_REVIEW,
+            coding::REFACTOR,
+        ] {
+            assert_eq!(measured_note(stage, &f, true), None, "{stage}");
+        }
+    }
+
+    #[test]
+    fn verify_without_a_pinned_test_command_keeps_the_goal_to_run_the_suite() {
+        let mut state = coding::State::initial(&[], 0);
+        state.stage = coding::VERIFY.into();
+        let p = prompt(
+            Kind::Coding,
+            coding::VERIFY,
+            None,
+            &state.brief(),
+            &PromptInputs::default(),
+        );
+        assert!(
+            p.contains("Run the project's own build, full test suite and linter, then run the change itself"),
+            "{p}"
+        );
+        assert!(!p.contains("What Tamma measures"), "{p}");
+    }
+
+    #[test]
+    fn a_pinned_command_is_shown_on_one_line_and_clipped() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            shown_command(&argv(&["sh", "-c", "npm  test\n&&\tnpm run lint"])),
+            "`sh -c npm test && npm run lint`"
+        );
+        assert_eq!(
+            shown_command(&argv(&["sh", "-c", "npm test\n\t&& `lint`"])),
+            "`sh -c npm test && 'lint'`"
+        );
+        let long = "x".repeat(100);
+        let shown = shown_command(&argv(&["run", &long]));
+        assert_eq!(shown, format!("`run {}…`", "x".repeat(60)));
+        let many: Vec<String> = (0..40).map(|i| format!("arg{i}")).collect();
+        let shown = shown_command(&many);
+        assert_eq!(shown.chars().count(), 160 + 3, "the shown command is wrong");
+        assert!(shown.ends_with("…`"), "the shown command is wrong");
+    }
+
+    #[test]
+    fn a_pinned_command_never_shows_a_token() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // Built here, never pasted: a GitHub-token-shaped value long enough to be clipped.
+        let token = format!("gh{}_{}", 'p', "a1".repeat(40));
+        let inline = format!("GH_TOKEN={token} npm test");
+        let shown = shown_command(&argv(&["sh", "-c", &inline]));
+        assert!(!shown.contains("a1a1"), "the token is shown");
+        assert!(
+            shown.contains(tamma_core::redact::REDACTED),
+            "the token is not redacted"
+        );
+        let shown = shown_command(&argv(&["npm", "test", "--", &token]));
+        let want = format!("`npm test -- {}`", tamma_core::redact::REDACTED);
+        assert!(shown == want, "the token argument is not redacted");
+        let shown = shown_command(&argv(&["deploy", "--api-key=hunter2"]));
+        assert!(!shown.contains("hunter2"), "the key is shown");
+        // The round-2 review's inputs, each with the secret built here.
+        let secret = format!("S3cr{}tVa1ue", 'e');
+        let url = format!("https://user:{secret}@host.example/r.git");
+        let database = format!("DATABASE_URL=postgres://u:{secret}@db/x npm test");
+        let bearer = format!("Bearer {secret}");
+        for (args, kept) in [
+            (
+                vec!["git", "clone", url.as_str()],
+                "https://host.example/r.git",
+            ),
+            (
+                vec!["sh", "-c", database.as_str()],
+                "postgres://db/x npm test",
+            ),
+            (
+                vec!["npm", "test", "--", "--token", secret.as_str()],
+                "npm test -- --token",
+            ),
+            (
+                vec!["curl", "-H", "Authorization:", bearer.as_str()],
+                "curl -H Authorization:",
+            ),
+            (
+                vec!["curl", "-H", "Authorization:", "Bearer", secret.as_str()],
+                "curl -H Authorization:",
+            ),
+        ] {
+            let shown = shown_command(&argv(&args));
+            assert!(
+                !shown.contains(&secret),
+                "the row keeping {kept} shows its password"
+            );
+            assert!(shown.contains(kept), "the row keeping {kept} lost it");
+        }
+    }
+
+    /// Every password in a shown command is removed: a second URL in one argument, a URL
+    /// nested in another's query, and a password holding a quote, `/` or `#` (review of #555).
+    #[test]
+    fn no_url_password_is_shown_wherever_it_sits() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let secret: String = ["s3", "cr", "et", "Pw", "42"].concat();
+        let repos = format!("--repos=https://u:{secret}@h1/a,https://v:{secret}@h2/b");
+        let nested = format!("https://proxy.example/fetch?url=https://u:{secret}@h2/b");
+        let quoted = format!("https://u:a'{secret}@h/r.git");
+        let double = format!("https://u:a\"{secret}@h/r.git");
+        let tick = format!("https://u:a`{secret}@h/r.git");
+        let slash = format!("https://u:a/{secret}@h/r.git");
+        let hash = format!("https://u:a#{secret}@h/r.git");
+        for (args, kept) in [
+            (
+                vec!["fetch", repos.as_str()],
+                "--repos=https://h1/a,https://h2/b",
+            ),
+            (
+                vec!["curl", nested.as_str()],
+                "https://proxy.example/fetch?url=https://h2/b",
+            ),
+            (vec!["git", "clone", quoted.as_str()], "https://h/r.git"),
+            (vec!["git", "clone", double.as_str()], "https://h/r.git"),
+            (vec!["git", "clone", tick.as_str()], "https://h/r.git"),
+            (vec!["git", "clone", slash.as_str()], "https://h/r.git"),
+            (vec!["git", "clone", hash.as_str()], "https://h/r.git"),
+        ] {
+            let shown = shown_command(&argv(&args));
+            assert!(
+                !shown.contains(&secret),
+                "the row keeping {kept} shows its password"
+            );
+            assert!(shown.contains(kept), "the row keeping {kept} lost it");
+        }
+        // A path's `@` with no `user:` before it stays.
+        assert_eq!(
+            shown_command(&argv(&["npm", "i", "https://r.example/pkg@1.2"])),
+            "`npm i https://r.example/pkg@1.2`"
+        );
+        // A port or an IPv6 host before a scoped path is an address, not a password
+        // (round-4 review of #555).
+        for url in [
+            "https://reg.example:8443/@scope/pkg",
+            "http://[::1]:8080/@x",
+            "http://[::1]/@x",
+            "https://[2001:db8::1]:8443/x@scope/p",
+            "https://[fe80::1%25en0]:80/@s",
+        ] {
+            assert_eq!(
+                shown_command(&argv(&["npm", "i", url])),
+                format!("`npm i {url}`")
+            );
+        }
+        // A password with a `/` after a port-like start is still removed when it is not
+        // all digits before the `/`.
+        let mixed = format!("https://u:8a/{secret}@h/r.git");
+        let shown = shown_command(&argv(&["git", "clone", mixed.as_str()]));
+        assert!(!shown.contains(&secret), "the password is shown");
+        // A kept port or IPv6 address never hides a later URL's password in the same word.
+        for (row, word) in [
+            format!("--repos=https://h:8443/x,https://u:a/{secret}@h2/b"),
+            format!("--repos=http://[::1]:8080/x,https://u:a/{secret}@h2/b"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let shown = shown_command(&argv(&["fetch", word.as_str()]));
+            assert!(!shown.contains(&secret), "row {row} leaks its password");
+            assert!(shown.contains("h2/b"), "the shown command is wrong");
+        }
+        // Thousands of kept addresses in one word, then a password: no stack overflow and
+        // quick. (The shown line is clipped, so the stripping itself is checked above.)
+        let many = format!(
+            "{}https://u:a/{secret}@h2/b",
+            "https://h:8443/x,".repeat(20_000)
+        );
+        let started = std::time::Instant::now();
+        let shown = shown_command(&argv(&["fetch", many.as_str()]));
+        assert!(!shown.contains(&secret), "the password is shown");
+        assert!(shown.starts_with("`fetch"), "the shown command is wrong");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        // The cut lands inside a two-byte character: it steps back to the character's start
+        // instead of panicking, and the half word is dropped.
+        let pad = "a".repeat(4096 - "fetch ".len() - 1);
+        let wide = format!("{pad}é https://u:{secret}@h/r.git");
+        let shown = shown_command(&argv(&["fetch", wide.as_str()]));
+        assert!(!shown.contains(&secret), "the password is shown");
+        assert!(shown.starts_with("`fetch"), "the shown command is wrong");
+        // One word longer than the cut has no whole word to keep.
+        assert_eq!(shown_command(&argv(&[&"a".repeat(5000)])), "` …`");
+        // A password-only userinfo, a scheme glued to a word, and a user that only looks
+        // like an IPv6 host (review of 7ba61880).
+        for (row, word) in [
+            format!("redis://:a/{secret}@h:6379/0"),
+            format!("x_https://u:a/{secret}@h/r"),
+            format!("https://[bob:a/{secret}@h"),
+            format!("https://[bad:a/{secret}@h"),
+            format!("https://[bob:a]/{secret}@h"),
+            format!("https://[bad:a]/{secret}@h"),
+            format!("https://[:a]/{secret}@h"),
+            format!("https://[a:]{secret}/x@h"),
+            format!("https://[:{secret}]/x@h"),
+            format!("https://u:/{secret}@h"),
+            format!("https://[bob:a:b]/{secret}@h"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let shown = shown_command(&argv(&["f", word.as_str()]));
+            assert!(!shown.contains(&secret), "row {row} leaks its password");
+        }
+    }
+
+    /// A bracket is an IPv6 host only when it holds an address: hex digits and colons with `::`
+    /// or all eight groups, then an optional `%zone`. Anything else before the `@` is a
+    /// password (re-check of #555: `[bad:a:b]` passed as an address, and the colon had to sit
+    /// before the `]`, not after it).
+    #[test]
+    fn only_a_real_ipv6_address_keeps_its_bracket() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let secret: String = ["s3", "cr", "et", "Pw", "42"].concat();
+        for (row, word) in [
+            format!("https://[bad:a:b]/{secret}@h"),
+            format!("https://[:a:b]/{secret}@h"),
+            format!("https://[fe:a:b]/{secret}@h"),
+            format!("https://[bad:a]:1/{secret}@h"),
+            format!("https://[bad:a]:b/{secret}@h"),
+            format!("https://[1:2:3:4:5:6:7]/{secret}@h"),
+            format!("https://[fe80::g%25en0]/{secret}@h"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let shown = shown_command(&argv(&["f", word.as_str()]));
+            assert!(!shown.contains(&secret), "row {row} leaks its password");
+        }
+        for (row, url) in [
+            "https://[1:2:3:4:5:6:7:8]:8443/@scope/p",
+            "https://[fe80::1%25en0]/@s",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let shown = shown_command(&argv(&["f", url]));
+            assert!(shown.contains(url), "row {row} lost its address");
+        }
+    }
+
+    /// Re-check of #555 (a0d7eab27): the text after `]` is never checked, so a bracket that
+    /// holds a valid address still keeps a password written after it.
+    #[test]
+    fn text_after_the_bracket_is_a_password_not_a_port() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let secret: String = ["s3", "cr", "et", "Pw", "42"].concat();
+        let mut leaking = Vec::new();
+        for (row, word) in [
+            format!("https://[::1]:b/{secret}@h"),
+            format!("https://[::1]x/{secret}@h"),
+            format!("https://[::1]:80:90/{secret}@h"),
+            format!("https://[::1%x]:pw/{secret}@h"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let shown = shown_command(&argv(&["f", word.as_str()]));
+            if shown.contains(&secret) {
+                leaking.push(row);
+            }
+        }
+        assert!(leaking.is_empty(), "rows {leaking:?} leak their password");
+    }
+
+    /// Re-check of #555 (a0d7eab27): hex digits plus `::` or seven colons is not an address.
+    #[test]
+    fn a_non_address_of_hex_and_colons_does_not_keep_its_bracket() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let secret: String = ["s3", "cr", "et", "Pw", "42"].concat();
+        let mut leaking = Vec::new();
+        for (row, word) in [
+            // seven colons, but a leading or trailing single colon
+            format!("https://[:1:2:3:4:5:6:7]/{secret}@h"),
+            format!("https://[1:2:3:4:5:6:7:]/{secret}@h"),
+            // two `::`
+            format!("https://[a::b::c]/{secret}@h"),
+            // only colons
+            format!("https://[:::]/{secret}@h"),
+            // a group of five digits
+            format!("https://[12345::1]/{secret}@h"),
+            // nine groups
+            format!("https://[1::2:3:4:5:6:7:8:9]/{secret}@h"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let shown = shown_command(&argv(&["f", word.as_str()]));
+            if shown.contains(&secret) {
+                leaking.push(row);
+            }
+        }
+        assert!(leaking.is_empty(), "rows {leaking:?} leak their password");
+    }
+
+    /// Re-check of #555 (a0d7eab27): an IPv4-mapped address is a real host; its scoped path is
+    /// kept like any other address's.
+    #[test]
+    fn an_ipv4_mapped_host_keeps_its_scoped_path() {
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let url = "https://[::ffff:1.2.3.4]:8080/@scope/p";
+        let shown = shown_command(&argv(&["npm", "i", url]));
+        assert!(
+            shown == format!("`npm i {url}`"),
+            "the mapped address was mangled"
+        );
+    }
+
+    /// A coding run shows the last verify's lint run to green, red review and self-review:
+    /// refactor and verify never see it (review of #555). Red review keeps it because it
+    /// judges a red-test change whose reason may be that lint failure (#459's
+    /// `the_red_reviewer_gets_only_the_frozen_tests_diff_and_the_saved_lint_evidence`).
+    #[test]
+    fn refactor_and_verify_never_read_the_coding_lint_run() {
+        for stage in coding::STAGE_IDS {
+            assert_eq!(
+                reads_lint(Kind::Coding, stage),
+                matches!(
+                    stage,
+                    coding::GREEN | coding::RED_REVIEW | coding::SELF_REVIEW
+                ),
+                "{stage}"
+            );
+        }
+        for stage in [coding::REFACTOR, coding::VERIFY] {
+            assert!(!reads_lint(Kind::Coding, stage), "{stage}");
+        }
+        assert!(reads_lint(Kind::Debug, debug::VERIFY));
+    }
+
+    /// Green is told its lint output is the last verify's, from before its own change.
+    #[test]
+    fn green_reads_the_lint_run_as_the_last_verifys() {
+        let inp = PromptInputs {
+            lint_output: Some("src/a.js: 1 problem".into()),
+            ..Default::default()
+        };
+        let green = prompt(
+            Kind::Coding,
+            coding::GREEN,
+            None,
+            "Make the tests pass.",
+            &inp,
+        );
+        assert!(
+            green.contains("### Tamma's own lint run (from the last verify, before your changes)"),
+            "{green}"
+        );
+        let review = prompt(Kind::Coding, coding::SELF_REVIEW, None, "Review.", &inp);
+        assert!(review.contains("### Tamma's own lint run\n"), "{review}");
+    }
+
+    #[test]
     fn the_brief_names_the_cell() {
         let brief =
             "# Debug: gather\n\nUse the devops `collect-telemetry` prompt on the bug report.";
@@ -1068,6 +1718,43 @@ mod tests {
         assert_eq!(p.documents.len(), 1);
     }
 
+    /// A blocked reply names the program it needs and why it could not install it; that stays on
+    /// this computer (it is not in the receipt sent out). The prompt says to install locally first.
+    #[test]
+    fn a_blocked_reply_names_its_missing_program_and_the_prompt_says_install_locally() {
+        let raw = json!({
+            "status": "blocked",
+            "missing_tool": {"tool": "wrangler", "why": "npm install --no-save needs the network, which is off"}
+        })
+        .to_string();
+        let p = read_reply(Kind::Debug, debug::FIX, 1, &raw, &Facts::default());
+        let t = p.receipt.missing_tool.clone().expect("a missing program");
+        assert_eq!(t.tool, "wrangler");
+        assert!(t.why.contains("network"));
+        let wire = serde_json::to_value(&p.receipt).unwrap_or_default();
+        assert!(wire.get("missing_tool").is_none(), "{wire}");
+        // Only a blocked reply names one.
+        let ok = json!({"status": "succeeded", "missing_tool": {"tool": "wrangler"}}).to_string();
+        assert!(
+            read_reply(Kind::Coding, coding::GREEN, 0, &ok, &Facts::default())
+                .receipt
+                .missing_tool
+                .is_none()
+        );
+        let text = prompt(
+            Kind::Coding,
+            coding::VERIFY,
+            None,
+            "# Coding: verify",
+            &PromptInputs::default(),
+        );
+        assert!(
+            text.contains("`npm install --no-save --ignore-scripts <package>`")
+                && text.contains("no `-g`, `--global`"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn coding_evidence_leaves_as_a_hash_and_counts_are_not_read() {
         let raw = json!({
@@ -1082,6 +1769,63 @@ mod tests {
         assert_eq!(c.tests_written, None);
         let ev = &c.checks.unwrap_or_default()[0].evidence;
         assert!(ev.starts_with("sha256:") && !ev.contains("src/"));
+    }
+
+    /// An n/a on error handling, logging or data is passed on for the driver to check, with
+    /// the reason it gave; other items and other statuses are not.
+    #[test]
+    fn an_na_on_error_handling_logging_or_data_is_read_for_checking() {
+        let raw = json!({
+            "status": "succeeded",
+            "document": "Design notes.",
+            "checks": [
+                {"id": "conventions", "status": "n/a", "evidence": "nothing to follow here"},
+                {"id": "error_handling", "status": "done", "evidence": "the save path fails closed"},
+                {"id": "logging", "status": "n/a", "evidence": "lint forbids console",
+                    "na": {"kind": "repo_rule", "file": ".eslintrc.json", "quote": "no-console"}},
+                {"id": "data", "status": "n/a", "evidence": "the change writes no data",
+                    "na": {"kind": "no_write_or_fail_path"}},
+                {"id": "observability", "status": "n/a", "evidence": "no tracer in the project",
+                    "na": {"kind": "something_else"}}
+            ]
+        })
+        .to_string();
+        let p = read_reply(Kind::Coding, coding::DESIGN, 0, &raw, &Facts::default());
+        assert_eq!(
+            p.na_claims,
+            [
+                coding::NaClaim {
+                    id: "logging".into(),
+                    reason: Some(coding::NaReason::RepoRule {
+                        file: ".eslintrc.json".into(),
+                        quote: "no-console".into()
+                    })
+                },
+                coding::NaClaim {
+                    id: "data".into(),
+                    reason: Some(coding::NaReason::NoWriteOrFailPath)
+                },
+            ]
+        );
+        let raw = json!({"status": "succeeded", "checks": [
+            {"id": "logs", "status": "n/a", "evidence": "the change logs nothing"},
+            {"id": "data", "status": "n/a", "evidence": "a rule", "na": {"kind": "repo_rule", "file": "x"}}
+        ]})
+        .to_string();
+        let p = read_reply(Kind::Coding, coding::VERIFY, 0, &raw, &Facts::default());
+        assert_eq!(
+            p.na_claims,
+            [
+                coding::NaClaim {
+                    id: "logs".into(),
+                    reason: None
+                },
+                coding::NaClaim {
+                    id: "data".into(),
+                    reason: None
+                },
+            ]
+        );
     }
 
     #[test]

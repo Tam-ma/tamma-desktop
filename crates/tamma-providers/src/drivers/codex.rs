@@ -986,6 +986,16 @@ const TOOL_ITEMS: &[&str] = &[
     "collabAgentToolCall",
 ];
 
+/// The `codex exec --json` item types that are tool calls. The others are `agent_message`,
+/// `reasoning`, `todo_list` and `error`, which run no tool.
+const EXEC_TOOL_ITEMS: &[&str] = &[
+    "command_execution",
+    "file_change",
+    "mcp_tool_call",
+    "collab_tool_call",
+    "web_search",
+];
+
 /// Tool name and input for a Codex tool item.
 fn tool_identity(item: &Value) -> Option<(String, Value)> {
     let ty = str_at(item, "type")?;
@@ -1090,7 +1100,6 @@ fn tool_result(item: &Value) -> (String, bool) {
 pub fn codex_decision(decision: &ApprovalDecision) -> &'static str {
     match decision {
         ApprovalDecision::AllowOnce => "accept",
-        ApprovalDecision::AllowSession => "acceptForSession",
         ApprovalDecision::Deny { .. } => "decline",
     }
 }
@@ -1484,6 +1493,7 @@ impl CodexDriver {
         model: &str,
         servers: &[McpServerSpec],
         options: Option<&TurnOptions>,
+        no_native_agents: bool,
     ) -> Value {
         let mut p = json!({ "model": (!model.is_empty()).then_some(model), "approvalPolicy": Self::approval_policy(&ctx.instance) });
         // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
@@ -1497,6 +1507,12 @@ impl CodexDriver {
         let mut config = codex_mcp_config(servers);
         if let Some(level) = options.and_then(|o| o.reasoning_effort.as_deref()) {
             config.insert("model_reasoning_effort".into(), json!(level));
+        }
+        // An Orchestrator turn's sub-agents run on threads of their own: Codex starts none.
+        if no_native_agents {
+            for feature in ["features.multi_agent", "features.multi_agent_v2"] {
+                config.insert(feature.into(), json!(false));
+            }
         }
         if !config.is_empty() {
             p["config"] = Value::Object(config);
@@ -1525,7 +1541,13 @@ impl CodexDriver {
         servers: &[McpServerSpec],
         exec: &TurnExecutionContext,
     ) -> Result<(String, Option<String>), ProviderError> {
-        let mut params = Self::thread_params(ctx, model, servers, req.options.as_ref());
+        let mut params = Self::thread_params(
+            ctx,
+            model,
+            servers,
+            req.options.as_ref(),
+            req.no_native_agents,
+        );
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
                 params["threadId"] = json!(safe_token("native thread id", id)?);
@@ -1754,7 +1776,6 @@ impl CodexDriver {
                 } else {
                     exec.decide(&req)
                 };
-                let decision = crate::approvals::narrow_session_grant(&req, decision);
                 conn.respond(id, json!({"decision": codex_decision(&decision)}));
             }
             "item/tool/requestUserInput" => {
@@ -1924,7 +1945,7 @@ impl CodexDriver {
                         });
                     }
                 }
-                "item.started" if item_ty != "agent_message" && item_ty != "reasoning" => {
+                "item.started" if EXEC_TOOL_ITEMS.contains(&item_ty) => {
                     if tools.insert(item_id.clone()) {
                         exec.sink.on_event(TurnEvent::ToolCallStarted {
                             call_id: item_id,
@@ -1946,7 +1967,9 @@ impl CodexDriver {
                                 .on_event(TurnEvent::ThinkingDelta { text: t.into() });
                         }
                     }
-                    _ => {
+                    // Only a real tool call counts as one: an `error` item (such as missing
+                    // model metadata) or a plan update is no work done.
+                    t if EXEC_TOOL_ITEMS.contains(&t) => {
                         let output = str_at(item, "aggregated_output")
                             .map_or_else(|| item.to_string(), str::to_owned);
                         let is_error = str_at(item, "status") == Some("failed")
@@ -1964,6 +1987,7 @@ impl CodexDriver {
                                 .and_then(|c| i32::try_from(c).ok()),
                         });
                     }
+                    _ => {}
                 },
                 _ => {}
             }
@@ -2332,15 +2356,25 @@ mod shared_folder_tests {
             AccountHome::Custom("/home/dev/.codex-work".into()),
         ] {
             let (_tmp, ctx) = ctx(home.clone());
-            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None);
+            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
             assert_eq!(p["sandbox"], SHARED_FOLDER_SANDBOX, "{home:?}");
             assert_eq!(p["approvalPolicy"], "on-request");
         }
         // A separate sign-in keeps the settings Tamma gave it.
         let (_tmp, ctx) = ctx(AccountHome::Isolated);
-        assert!(CodexDriver::thread_params(&ctx, "gpt-5", &[], None)
+        assert!(CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false)
             .get("sandbox")
             .is_none());
+    }
+
+    #[test]
+    fn an_orchestrator_turn_turns_codex_sub_agents_off() {
+        let (_tmp, ctx) = ctx(AccountHome::Isolated);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true);
+        assert_eq!(p["config"]["features.multi_agent"], false, "{p}");
+        assert_eq!(p["config"]["features.multi_agent_v2"], false, "{p}");
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        assert!(p.get("config").is_none(), "{p}");
     }
 }
 

@@ -120,6 +120,8 @@ struct Gate {
     action_id: String,
     level: u8,
     decision: Decision,
+    /// `tamma` (the gate's rules or a person), or `orchestrator` (it answered an agent's ask).
+    by: &'static str,
 }
 
 /// A turn's act-event state (inside [`super::TurnState`]).
@@ -142,17 +144,6 @@ pub(super) struct ActState {
     sandbox_created: bool,
     /// Configuration events left out because unchanged: their key and fingerprint.
     unchanged: BTreeMap<&'static str, String>,
-    /// Calls that went out with a local test server ticket: gate key → request id.
-    loosened: HashMap<String, String>,
-}
-
-impl ActState {
-    /// `req` went out with a local test server ticket: its completion records
-    /// `ACT.SANDBOX.LOOSENED`. Takes the state its caller already holds locked.
-    pub(super) fn loosened(&mut self, req: &ApprovalRequest) {
-        self.loosened
-            .insert(gate_key(req).to_owned(), req.request_id.clone());
-    }
 }
 
 /// The key a request's gate answer is remembered under: the tool call's id when the harness
@@ -175,21 +166,26 @@ fn act_of(req: &ApprovalRequest, root: Option<&Path>) -> Map<String, Value> {
             "kind".into(),
             json!(if server == "tamma" { "tamma" } else { "mcp" }),
         );
-        m.insert("server".into(), json!(act::name_of(server)));
-        m.insert("tool".into(), json!(act::name_of(tool)));
-        // Another thread a Tamma tool reads or writes: an id, never its history.
+        for (field, name) in [("server", server), ("tool", tool)] {
+            if let Some(name) = act::name_of(name) {
+                m.insert(field.into(), json!(name));
+            }
+        }
+        // Another thread a Tamma tool reads or writes: an id, never its history, and never one
+        // shaped like a credential.
         let target = ["thread_id", "threadId", "target_thread_id", "to_thread_id"]
             .iter()
-            .find_map(|key| input.get(*key).and_then(Value::as_str));
+            .find_map(|key| input.get(*key).and_then(Value::as_str))
+            .and_then(act::name_of);
         if let Some(id) = target {
-            m.insert("targetThreadId".into(), json!(act::name_of(id)));
+            m.insert("targetThreadId".into(), json!(id));
         }
     } else if crate::env_access::is_shell(req) {
         m.insert("kind".into(), json!("shell"));
         // Only the command fields themselves: a shell tool without one records no command.
         if let Some(command) = act_command(input) {
-            if let Some(program) = act::program_of(&command) {
-                m.insert("program".into(), json!(act::name_of(&program)));
+            if let Some(program) = act::program_of(&command).and_then(|p| act::name_of(&p)) {
+                m.insert("program".into(), json!(program));
             }
             m.insert("command".into(), json!(act::shown_command(&command, root)));
         }
@@ -220,8 +216,9 @@ fn act_of(req: &ApprovalRequest, root: Option<&Path>) -> Map<String, Value> {
             .get("subagent_type")
             .or_else(|| input.get("agent"))
             .and_then(Value::as_str)
+            .and_then(act::name_of)
         {
-            m.insert("agentType".into(), json!(act::name_of(t)));
+            m.insert("agentType".into(), json!(t));
         }
     } else if lower.starts_with("todo") {
         m.insert("kind".into(), json!("todo"));
@@ -387,8 +384,11 @@ impl LiveTurn {
     }
 
     fn act_classify(&self, req: &ApprovalRequest) -> (String, u8) {
-        let confirmed = self.lock().confirmed_checks.clone();
-        let policy = self.effective_policy(confirmed.as_ref());
+        let (confirmed, session_id) = {
+            let st = self.lock();
+            (st.confirmed_checks.clone(), st.harness_session_id.clone())
+        };
+        let policy = self.effective_policy(confirmed.as_ref(), session_id.as_deref());
         let decision = policy.classify_decision(
             self.project_id.as_deref().unwrap_or(""),
             &self.workflow_id,
@@ -445,6 +445,10 @@ impl LiveTurn {
         );
         if let Some(role) = &self.role {
             body.insert("role".into(), json!(act::name_of(role)));
+        }
+        let cli = self.cli.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(cli) = cli {
+            body.insert("cli".into(), cli_record(cli));
         }
         self.act_fact(act::SESSION_STARTED, body);
     }
@@ -516,11 +520,13 @@ impl LiveTurn {
         action_id: &str,
         level: u8,
         decision: Decision,
+        by: &'static str,
     ) {
         let gate = Gate {
             action_id: action_id.to_owned(),
             level,
             decision,
+            by,
         };
         let key = gate_key(req).to_owned();
         let mut st = self.lock();
@@ -546,6 +552,17 @@ impl LiveTurn {
                 Decision::Denied
             };
         }
+    }
+
+    /// The act an approval request asks for, as `ACT.TOOL.STARTED` records it: its kind,
+    /// `toolName` (an identifier, or left out), and its target (the redacted, capped command;
+    /// paths relative to the checkout or `~`). Never the prompt or file content.
+    pub(super) fn act_of_request(&self, req: &ApprovalRequest) -> Map<String, Value> {
+        let mut body = act_of(req, self.cwd.as_deref());
+        if let Some(name) = act::name_of(&req.tool_name) {
+            body.insert("toolName".into(), json!(name));
+        }
+        body
     }
 
     /// `ACT.TOOL.STARTED`. `tool_set` is the harness's, as on its approval requests, so the
@@ -579,7 +596,7 @@ impl LiveTurn {
         let id = (!call_id.is_empty()).then_some(call_id);
         let gate = id.and_then(|id| self.lock().act.gates.get(id).cloned());
         let (decision, by) = match &gate {
-            Some(g) => (g.decision, "tamma"),
+            Some(g) => (g.decision, g.by),
             None => (Decision::Pending, "harness"),
         };
         let (aid, lvl) = gate.as_ref().map_or((action_id.clone(), level), |g| {
@@ -654,7 +671,7 @@ impl LiveTurn {
                 ((o.action_id.clone(), o.level), o.sandbox_off)
             });
         let (action_id, level, decision, by) = match &gate {
-            Some(g) => (g.action_id.clone(), g.level, g.decision, "tamma"),
+            Some(g) => (g.action_id.clone(), g.level, g.decision, g.by),
             None if evicted => (open_action.0, open_action.1, Decision::Unknown, "unknown"),
             None => (open_action.0, open_action.1, Decision::Auto, "harness"),
         };
@@ -681,10 +698,9 @@ impl LiveTurn {
         );
         body.insert("outputBytes".into(), json!(output_bytes));
         body.insert("exitCode".into(), json!(exit_code));
-        body.insert(
-            "sandboxed".into(),
-            json!(self.sandbox.is_verified() && !sandbox_off),
-        );
+        // Tamma strips `dangerouslyDisableSandbox` before execution (`honored: false`), so the
+        // command ran sandboxed whenever the turn's sandbox is verified.
+        body.insert("sandboxed".into(), json!(self.sandbox.is_verified()));
         body.insert("observed".into(), json!(observe));
         let gate_of_call = (action_id.as_str(), level, decision, by);
         let mut caused = if observe == Some(true) {
@@ -712,26 +728,6 @@ impl LiveTurn {
                 act::SANDBOX_BYPASSED,
                 id,
                 GateFields::Full("shell.run.unsandboxed", level, decision, by),
-                body,
-            );
-        }
-        let loosened = id.and_then(|id| self.lock().act.loosened.remove(id));
-        if let Some(spent) = loosened.and_then(|r| self.sandbox.local_server_ticket_spent(&r)) {
-            let mut body = Map::new();
-            body.insert("allowance".into(), json!("local_server"));
-            // The launcher spent the ticket: not that it gave the allowance, which it does only
-            // for exactly the ticket's command from the run root.
-            body.insert("ticketSpent".into(), json!(spent));
-            let (local_level, _) = crate::approvals::local_server_action();
-            self.act_emit(
-                act::SANDBOX_LOOSENED,
-                id,
-                GateFields::Full(
-                    crate::approvals::LOCAL_SERVER_ACTION,
-                    local_level,
-                    decision,
-                    by,
-                ),
                 body,
             );
         }
@@ -1117,9 +1113,110 @@ fn change_event(
     (event_type, action_id, m)
 }
 
+/// A turn's CLI as its session start records it: `kind` `program` (name, version, and the
+/// program's place with the home folder as `~`: where it was installed matters), `bundled`
+/// (the Agent SDK's own CLI) or `none` (the account runs no CLI).
+fn cli_record(cli: crate::detect::TurnCli) -> Value {
+    match cli {
+        crate::detect::TurnCli::Program {
+            name,
+            version,
+            path,
+        } => {
+            let path = path.map(|p| {
+                let shown = tamma_core::homes::Homes::local()
+                    .scrub(&p.to_string_lossy(), tamma_core::homes::Rules::Request)
+                    .into_owned();
+                act::clip(&shown, act::MAX_NAME_CHARS)
+            });
+            json!({
+                "kind": "program",
+                "name": act::name_of(&name),
+                "version": act::name_of(&version)
+                    .unwrap_or_else(|| crate::detect::UNKNOWN_CLI_VERSION.to_owned()),
+                "path": path,
+            })
+        }
+        crate::detect::TurnCli::Bundled => json!({"kind": "bundled", "name": "claude"}),
+        crate::detect::TurnCli::None => json!({"kind": "none"}),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(tool: &str, input: Value) -> ApprovalRequest {
+        ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        }
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_shown_is_left_out_never_null() {
+        let root = Path::new("/w/project");
+        let cases = [
+            (
+                request("Task", json!({"subagent_type": "my agent!"})),
+                "agentType",
+            ),
+            (
+                request(
+                    "Bash",
+                    json!({"command": format!("{} --go", "a".repeat(150))}),
+                ),
+                "program",
+            ),
+            (request("mcp__my server__run", json!({})), "server"),
+            (request("mcp__tamma__do it", json!({})), "tool"),
+        ];
+        for (req, field) in cases {
+            let act = act_of(&req, Some(root));
+            assert!(!act.contains_key(field), "{field}: {act:?}");
+            assert!(act.values().all(|v| !v.is_null()), "{act:?}");
+        }
+        let named = act_of(
+            &request("Task", json!({"subagent_type": "code-reviewer"})),
+            Some(root),
+        );
+        assert_eq!(named["agentType"], "code-reviewer");
+    }
+
+    #[test]
+    fn a_credential_shaped_thread_id_or_file_name_is_never_recorded() {
+        // Built at run time so no literal secret is in the source.
+        let token = format!("{}{}", ["gh", "p_"].concat(), "Zq7".repeat(12));
+        let root = Path::new("/w/project");
+        let thread = act_of(
+            &request(
+                "mcp__tamma__thread_read",
+                json!({"thread_id": format!("thr-{token}")}),
+            ),
+            Some(root),
+        );
+        assert_eq!(thread["kind"], "tamma", "{thread:?}");
+        assert!(!thread.contains_key("targetThreadId"), "{thread:?}");
+        let plain = act_of(
+            &request("mcp__tamma__thread_read", json!({"thread_id": "thr-42"})),
+            Some(root),
+        );
+        assert_eq!(plain["targetThreadId"], "thr-42");
+        let file = act_of(
+            &request(
+                "Write",
+                json!({"file_path": format!("/w/project/src/{token}.rs")}),
+            ),
+            Some(root),
+        );
+        let shown = Value::Object(file).to_string();
+        assert!(!shown.contains(&token), "{shown}");
+        assert!(shown.contains("src/"), "{shown}");
+    }
 
     #[test]
     fn branch_names_are_clipped_like_any_name() {

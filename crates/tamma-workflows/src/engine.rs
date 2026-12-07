@@ -1515,6 +1515,17 @@ fn request_parts(params: &Value) -> Vec<(&'static str, String)> {
 
 /// What a work run asks, as the request of a debug or coding run it starts (the rest reaches
 /// that run from the work run at every turn). The run's prompts fence it.
+/// Unfinished ends of a stage's debug or coding run continued without asking (a crash, a failed
+/// run); past them the person decides ([`Workflows::devrun_escalation`]).
+const MAX_AUTO_DEVRUN_CONTINUATIONS: u64 = 2;
+
+/// The person's answer to a stopped run: still waiting (or the work ends), or go on with a
+/// continuation run and their guidance.
+enum DevrunEscalation {
+    Waiting(Step),
+    Go(Option<String>),
+}
+
 pub fn work_request_text(params: &Value) -> String {
     request_parts(params)
         .into_iter()
@@ -1666,6 +1677,69 @@ pub fn run_origin(wf: &WorkflowRow) -> &'static str {
         Some(trigger) if crate::git_commit_push::TRIGGERS.contains(&trigger) => "agent",
         _ => "direct",
     }
+}
+
+/// Who does a stage's work: `agent` (a model, as `role`), `cloud` (Tamma AI) or `tamma`
+/// (Tamma itself, with no model: effects such as push, PR and merge, local steps such as the
+/// repository check, and the headless visual check).
+fn stage_actor(stage: &StageDef) -> (&'static str, Option<&str>) {
+    match stage {
+        StageDef::Lifecycle { spec, .. } => ("agent", Some(spec.role.as_str())),
+        // A coding run: its steps are done by several roles (developer, tester, senior
+        // developer), each named on its own turns, so the stage names none.
+        StageDef::Implement { .. } => ("agent", None),
+        StageDef::Cloud { .. } => ("cloud", None),
+        StageDef::VisualVerify { .. } | StageDef::Effect { .. } | StageDef::Local { .. } => {
+            ("tamma", None)
+        }
+    }
+}
+
+/// Records `WORKFLOW.STAGE.STARTED` the first time a stage of this generation is driven past
+/// its holds (the tutorial, open points and action gates, which are waits of their own), so
+/// the time between stages is measured rather than guessed. A stage is driven again after
+/// every wait; the `receipts` row (one per stage attempt, never removed) keeps it to one event
+/// per attempt. A failed stage the person resumes starts again: a new attempt, with its
+/// number and `reason: resumed_after_failure`, so the failure and the wait before the resume
+/// are not counted in the stage's span.
+fn stage_started(conn: &Connection, wf: &WorkflowRow, stage: &StageDef) -> Result<()> {
+    let stage_key = format!("{}:g{}:{}", wf.workflow_id, wf.generation, wf.stage_index);
+    let attempt = 1 + stage_resumes(conn, &stage_key)?;
+    let key = match attempt {
+        1 => stage_key,
+        n => format!("{stage_key}:a{n}"),
+    };
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO receipts (scope, command_id, digest, response, created_at)
+         VALUES ('workflow.stage_started', ?1, '', '{}', ?2)",
+        params![key, tamma_core::now_rfc3339()],
+    )?;
+    if inserted == 0 {
+        return Ok(());
+    }
+    let (actor, role) = stage_actor(stage);
+    let mut payload =
+        json!({"stage_id": stage.id(), "stage_index": wf.stage_index, "actor": actor});
+    if let Some(role) = role {
+        payload["role"] = json!(role);
+    }
+    if attempt > 1 {
+        payload["attempt"] = json!(attempt);
+        payload["reason"] = json!("resumed_after_failure");
+    }
+    wf_event(conn, "WORKFLOW.STAGE.STARTED", wf, "running", payload)
+}
+
+/// How many times the person resumed this stage (`{workflow}:g{generation}:{index}`) after it
+/// failed.
+fn stage_resumes(conn: &Connection, stage_key: &str) -> Result<u32> {
+    let prefix = format!("{stage_key}:");
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM receipts WHERE scope = 'workflow.stage_resumed'
+         AND substr(command_id, 1, length(?1)) = ?1",
+        [&prefix],
+        |r| r.get(0),
+    )?)
 }
 
 fn wf_event(
@@ -2158,6 +2232,10 @@ impl Workflows {
                 ],
             )?;
             let wf = load_workflow(tx, &workflow_id)?;
+            // A run started again after a failure keeps what the person asked for, item by item.
+            if let Some(from) = wf.params["input"]["asked_from"].as_str() {
+                crate::asked::carry(tx, &wf, from)?;
+            }
             if let (Some(run_id), Some(gate)) = (&requirements_run, &gate) {
                 let request = [&wf.params["input"]["original_request"], &wf.params["brief"], &wf.params["title"]]
                     .into_iter()
@@ -2558,6 +2636,15 @@ impl Workflows {
             "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1",
             params![wf.workflow_id, now],
         )?;
+        // A resume of the failed stage: its next drive records a new start (the event below
+        // says the run resumed).
+        let stage_key = format!("{}:g{}:{}", wf.workflow_id, wf.generation, wf.stage_index);
+        let resume = stage_resumes(tx, &stage_key)? + 1;
+        tx.execute(
+            "INSERT OR IGNORE INTO receipts (scope, command_id, digest, response, created_at)
+             VALUES ('workflow.stage_resumed', ?1, '', '{}', ?2)",
+            params![format!("{stage_key}:{resume}"), now],
+        )?;
         crate::intake::follow_resumed_run(tx, &wf.workflow_id, now)?;
         wf_event(
             tx,
@@ -2566,6 +2653,18 @@ impl Workflows {
             "running",
             json!({"resumed_by": principal}),
         )
+    }
+
+    /// `workflow.ask_person`: the Orchestrator decided that the person is needed on a run
+    /// held for its decision; the person gets the run's not-done question
+    /// ([`crate::done_gates::ask_person`]).
+    pub fn workflow_ask_person(&self, args: &Value) -> Result<Value> {
+        let id = args["workflow_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("workflow_id is required"))?
+            .to_owned();
+        let now = self.now();
+        self.tx(|tx| crate::done_gates::ask_person(tx, &id, &now))
     }
 
     /// `workflow.cancel`: closes every open gate, cancels its tasks and bumps the generation
@@ -3962,6 +4061,10 @@ impl Workflows {
                 Ok(())
             })?;
         }
+        // Held for the Orchestrator's decision: it waits for that, unchecked and unrepaired.
+        if crate::done_gates::held_for_orchestrator(wf) {
+            return Ok(Some("escalated".into()));
+        }
         let Some(stage) = wf.graph.get(wf.stage_index).cloned() else {
             // Local-only runs have nothing for a model to check: they finish here.
             if local_only(&wf.graph) && !wf.dry_run {
@@ -4067,7 +4170,7 @@ impl Workflows {
                 if !all_done.get() {
                     // Not verified: the run is not done and waits for the person; it never
                     // reaches `completed`, whatever any agent said.
-                    *wake.borrow_mut() = crate::done_gates::hold(tx, wf, &check, &now)?;
+                    *wake.borrow_mut() = crate::done_gates::hold_not_done(tx, wf, &check, &now)?;
                     return Ok(Some("escalated".into()));
                 }
                 tx.execute(
@@ -4245,9 +4348,16 @@ impl Workflows {
             None => self.open_points_hold(wf, &stage)?,
             held => held,
         };
+        // Part of the request the requirements left out: only the person drops it, on a card
+        // that says what is dropped, before planning or implementation starts.
+        let gated = match gated {
+            None => self.asked_drop_hold(wf, &stage)?,
+            held => held,
+        };
         let step = if let Some(step) = gated {
             step
         } else {
+            self.tx(|tx| stage_started(tx, wf, &stage))?;
             match &stage {
                 StageDef::Cloud { playbook } => self.drive_cloud(wf, playbook)?,
                 StageDef::Lifecycle { spec, review_of } => {
@@ -5406,6 +5516,22 @@ impl Workflows {
         Some(orig)
     }
 
+    /// A turn's policy where it runs in the person's own checkout, not a managed worktree:
+    /// requirements scoping and the completion check. The run's policy (the global dial, so a
+    /// read under it never asks) without the confirmed commands: no project check is pinned at
+    /// a base commit there, so a confirmed command would run whatever the checkout's script
+    /// says now. Build, test, and lint commands ask, as on the UX design turn. Read-only.
+    pub(crate) fn person_checkout_policy(
+        &self,
+        wf: &WorkflowRow,
+    ) -> Result<tamma_providers::approvals::ReadPolicy> {
+        let mut policy = self.approval_policy(wf)?;
+        policy.commands.clear();
+        policy.declared_checks = false;
+        policy.worktree_edits = false;
+        Ok(policy)
+    }
+
     /// A stage turn's approval policy: the dial, the person's confirmed commands, and the
     /// project's checks pinned at the run's base commit, so a confirmed check whose script an
     /// agent changed asks. Only the research, implement, and fix turns declare the pinned checks
@@ -5483,8 +5609,14 @@ impl Workflows {
             // The project's approved hosts and caller-info lists, read on every check, and this
             // computer's secret HMACs (the curl/wget secret scan).
             net: self.net_hosts_for(&wf.project_id),
+            // The project's remembered approval decisions, read when a request would ask.
+            memory: self.approval_memory_for(&wf.project_id),
             shared_dep_roots,
             dep_bin_pins,
+            // Every turn on this policy is a workflow step's (stages, the completion check,
+            // requirements and dev-run steps), never the Orchestrator's chat: its agent may
+            // never put itself to sleep.
+            workflow_step: true,
             ..Default::default()
         })
     }
@@ -5691,6 +5823,14 @@ impl Workflows {
                 InputKind::Answers,
                 format!("answers:open-points-{}", wf.workflow_id),
             ));
+        }
+        // What the person asked for, item by item: every later step delivers each one.
+        if let Some(line) = self
+            .read(|c| crate::asked::load(c, &wf.workflow_id))?
+            .and_then(|l| l.brief())
+        {
+            answers.push(line);
+            manifest.push((InputKind::Request, format!("asked:{}", wf.workflow_id)));
         }
         Ok(RequestInputs {
             request,
@@ -7525,7 +7665,8 @@ impl Workflows {
             format!("devrun_r{review_round}")
         };
         let base_oid = state["base_oid"].as_str().map(str::to_owned);
-        let start_devrun = |attempt: u64| -> Result<String> {
+        // `guidance`: what the person said when they let an escalated run go on.
+        let start_devrun = |attempt: u64, guidance: Option<&str>| -> Result<String> {
             // A review fix round is a coding revision whatever the first route was.
             let kind = if route == DebugRoute::Debug && review_round == 0 {
                 Kind::Debug
@@ -7539,7 +7680,13 @@ impl Workflows {
             // What was asked. The requirements, the answers, the plan, the test
             // specification and the review to answer reach every turn of the run from
             // this work run (see `work_inputs`), read fresh at each turn.
-            let request = work_request_text(&wf.params);
+            let mut request = work_request_text(&wf.params);
+            if let Some(g) = guidance.map(str::trim).filter(|g| !g.is_empty()) {
+                request.push_str(&format!(
+                    "\nThe person's guidance after the last run stopped: {}",
+                    crate::ports::person_feedback(g)
+                ));
+            }
             // The same thread, request and origin as the work's requirements: the server
             // sees the same run context.
             let source = self.requirements_source(wf)?;
@@ -7572,7 +7719,7 @@ impl Workflows {
             Some(id) => id.to_owned(),
             None => {
                 let attempt = state[&format!("{key}_attempts")].as_u64().unwrap_or(0);
-                let id = start_devrun(attempt)?;
+                let id = start_devrun(attempt, None)?;
                 state[&key] = json!(id);
                 self.save_stage_state(&wf.workflow_id, stage_id, state)?;
                 self.kick_devrun(&id);
@@ -7719,17 +7866,37 @@ impl Workflows {
             "cancelled" => Ok(Some(Step::Rejected {
                 reason: "cancelled by person".into(),
             })),
-            _ => {
-                // A devrun ended unfinished (e.g. remote stop/escalate) without the person
-                // cancelling: launch a fresh continuation run on the existing worktree.
+            // The person chose Stop at one of the run's waits (the step limit, a repeating
+            // result, a missing program): the work stops with it.
+            "halted" if run.outcome_code.as_deref() == Some("stopped") => {
+                Ok(Some(Step::Rejected {
+                    reason: "stopped by person".into(),
+                }))
+            }
+            status => {
                 if self.read(|c| Ok(load_workflow(c, &wf.workflow_id)?.status == "cancelled"))? {
                     return Ok(Some(Step::Rejected {
                         reason: "cancelled by person".into(),
                     }));
                 }
                 let attempts_key = format!("{key}_attempts");
+                let auto_key = format!("{key}_auto_continuations");
                 let next_attempt = state[&attempts_key].as_u64().unwrap_or(0) + 1;
-                let next_id = start_devrun(next_attempt)?;
+                let auto = state[&auto_key].as_u64().unwrap_or(0);
+                // An escalated run stopped on purpose (it found it would only loop, or needs a
+                // person): starting it again unasked would loop at the work run instead. Any
+                // other unfinished end (a crash, a failed run) is continued a few times first.
+                let mut guidance = None;
+                if status == "escalated" || auto >= MAX_AUTO_DEVRUN_CONTINUATIONS {
+                    match self.devrun_escalation(wf, stage_id, &key, &run, next_attempt)? {
+                        DevrunEscalation::Waiting(step) => return Ok(Some(step)),
+                        DevrunEscalation::Go(feedback) => guidance = feedback,
+                    }
+                } else {
+                    state[&auto_key] = json!(auto + 1);
+                }
+                // A devrun ended unfinished: a fresh continuation run on the existing worktree.
+                let next_id = start_devrun(next_attempt, guidance.as_deref())?;
                 state[&attempts_key] = json!(next_attempt);
                 state[&key] = json!(next_id);
                 self.save_stage_state(&wf.workflow_id, stage_id, state)?;
@@ -7740,6 +7907,118 @@ impl Workflows {
                 }))
             }
         }
+    }
+
+    /// A debug or coding run that escalated (or kept ending unfinished) asks the person before
+    /// the work goes on: request a revision to run it again (with their guidance), or reject to
+    /// stop. There is nothing to approve as it is, so the task offers no "Approve and continue".
+    fn devrun_escalation(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        key: &str,
+        run: &crate::devruns::store::DevRunRow,
+        attempt: u64,
+    ) -> Result<DevrunEscalation> {
+        let now = self.now();
+        let subject_id = format!("{stage_id}:{key}");
+        let gate = Gate {
+            workflow_id: &wf.workflow_id,
+            generation: wf.generation,
+            gate: "escalation",
+            subject_id: &subject_id,
+            subject_revision: &run.run_id,
+            attempt: i64::try_from(attempt).unwrap_or(i64::MAX),
+        };
+        let code = run
+            .outcome_code
+            .clone()
+            .unwrap_or_else(|| run.status.clone());
+        let notes = self
+            .read(|c| crate::devruns::store::data(c, &run.run_id))
+            .ok()
+            .and_then(|d| d.facts.notes)
+            .filter(|n| !n.trim().is_empty());
+        let why = notes
+            .as_deref()
+            .map(|n| n.chars().take(600).collect::<String>())
+            .unwrap_or_else(|| format!("The run ended {} ({code}).", run.status));
+        let summary = format!(
+            "{why} Request a revision to run it again with your guidance, or reject to stop this work."
+        );
+        let request = json!({
+            "outcome": code,
+            "stage_id": stage_id,
+            "devrun_id": run.run_id,
+            "devrun_status": run.status,
+        });
+        let subject = json!({
+            "kind": "stage",
+            "id": stage_id,
+            "devrun_id": run.run_id,
+            "outcome": code,
+            "evidence": {"can_accept": false},
+        });
+        let bm = self.tx(|tx| {
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            if cur.generation != wf.generation || cur.stage_index != wf.stage_index {
+                return Ok(None);
+            }
+            let (bm, fresh) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", &now)?;
+            if fresh {
+                let what = if run.kind == "debug" {
+                    "debugging"
+                } else {
+                    "coding"
+                };
+                create_task(
+                    tx,
+                    &bm.bookmark_id,
+                    &NewTask {
+                        kind: "escalation",
+                        workflow_id: wf.workflow_id.clone(),
+                        issue_id: wf.issue_id.clone(),
+                        project_id: wf.project_id.clone(),
+                        title: format!("Escalated: the {what} run stopped ({code})"),
+                        summary: summary.clone(),
+                        subject: subject.clone(),
+                        action_key: "agent-action:implement-task".into(),
+                        reason: code.clone(),
+                        always_escalate: false,
+                    },
+                    &now,
+                )?;
+                wf_event(
+                    tx,
+                    "WORKFLOW.LIFECYCLE.ESCALATED",
+                    wf,
+                    "escalated",
+                    json!({"stage_id": stage_id, "outcome": code, "devrun_id": run.run_id}),
+                )?;
+            }
+            Ok(Some(bm))
+        })?;
+        let Some(bm) = bm else {
+            return Ok(DevrunEscalation::Waiting(Step::Stale));
+        };
+        if bm.is_open() {
+            return Ok(DevrunEscalation::Waiting(Step::Waiting {
+                bookmark_id: bm.bookmark_id,
+                kind: "escalation".into(),
+            }));
+        }
+        let response = bm.response.unwrap_or_default();
+        if response["decision"] != "request_revision" {
+            return Ok(DevrunEscalation::Waiting(Step::Rejected {
+                reason: format!("The {stage_id} run stopped ({code}): {why}"),
+            }));
+        }
+        Ok(DevrunEscalation::Go(
+            response["feedback"]
+                .as_str()
+                .filter(|f| !f.trim().is_empty())
+                .map(str::to_owned),
+        ))
     }
 
     /// Review round budget exhausted while the reviewer still wants changes: a person may
@@ -8185,7 +8464,7 @@ impl Workflows {
                     now
                 ],
             )?;
-            crate::done_gates::hold(tx, wf, &check, &now)
+            crate::done_gates::hold_not_done(tx, wf, &check, &now)
         })?;
         if let Some(message_id) = wake {
             if self.unprompted_work_allowed()? {
@@ -8547,6 +8826,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stage_actor_says_who_does_the_work() {
+        let effect = StageDef::Effect {
+            stage_id: "push".into(),
+            action_key: "effect:git.push".into(),
+        };
+        assert_eq!(stage_actor(&effect), ("tamma", None));
+        let local = StageDef::Local {
+            stage_id: "hygiene-check".into(),
+            op: crate::repo_hygiene::LocalOp::HygieneCheck,
+        };
+        assert_eq!(stage_actor(&local), ("tamma", None));
+        let visual = StageDef::VisualVerify {
+            stage_id: "visual".into(),
+            role: "tester".into(),
+            implement_stage: "implement".into(),
+            plan_stage: "plan".into(),
+            test_spec_stage: "test_spec".into(),
+        };
+        assert_eq!(stage_actor(&visual), ("tamma", None));
+        let implement = StageDef::Implement {
+            stage_id: "implement".into(),
+            plan_stage: "plan".into(),
+            test_spec_stage: "test_spec".into(),
+        };
+        assert_eq!(stage_actor(&implement), ("agent", None));
+        let cloud = StageDef::Cloud {
+            playbook: "p".into(),
+        };
+        assert_eq!(stage_actor(&cloud), ("cloud", None));
+    }
+
+    #[test]
     fn run_origin_names_what_started_the_run() {
         let row = |params: Value, occurrence: Option<&str>| WorkflowRow {
             workflow_id: "wf-1".into(),
@@ -8796,6 +9107,48 @@ mod tests {
             limits_wait_message(&["GLM Work".into()], Some(1_796_168_340_000), false),
             "Waiting for GLM Work — resumes at 2026-12-01 23:39 UTC"
         );
+    }
+
+    /// Only a weak model is left for a step: the hub stops and asks. The step fails with the
+    /// hub's reason and words (it never waits for an account on its own, never runs again by
+    /// itself), so the person is asked.
+    #[test]
+    fn a_turn_stopped_for_a_weaker_model_asks_the_person() {
+        let turn = json!({"status": "suspended",
+        "error": {"kind": "weaker_model_only",
+                  "message": "Only a much weaker model is left in chain `c`: `opencode` on its default model."},
+        "suspension": {"reason": "weaker_model_only", "decisions": [
+            {"instance_id": "claude", "next_eligible_at_ms": 5_000,
+             "exclusions": [{"reason": "quota_exhausted", "window": "weekly", "resets_at_ms": 5_000}]},
+        ]}});
+        let failure = provider_failure(&turn);
+        assert_eq!(failure.reason.as_deref(), Some("weaker_model_only"));
+        assert!(failure.message.contains("Only a much weaker model is left"));
+        assert!(!failure.retryable && !failure.outcome_unknown);
+        assert!(crate::ports::limits_wait_of(&failure.message).is_none());
+    }
+
+    /// The prompt fits no available model's window (#540): the step fails with the hub's own
+    /// reason and words (tokens needed, the largest window, what to do), not a bare code, not
+    /// a wait for limits, and never retried.
+    #[test]
+    fn a_turn_too_big_for_every_window_surfaces_the_hub_message() {
+        let words = "The prompt needs about 20000 tokens but the largest available model in chain `c` holds 8192: shorten the prompt or rank a larger-window model by name in Settings → Agents → Roles. `ollama` (needs about 20000 tokens; window 8192).";
+        let turn = json!({"status": "suspended",
+        "error": {"kind": "context_too_small", "message": words},
+        "suspension": {"reason": "context_too_small", "detail": words, "decisions": [
+            {"instance_id": "ollama",
+             "exclusions": [{"reason": "context_too_small", "needed_tokens": 20_000, "window_tokens": 8_192}]},
+        ]}});
+        let failure = provider_failure(&turn);
+        assert_eq!(
+            failure.reason.as_deref(),
+            Some(crate::ports::CONTEXT_TOO_SMALL)
+        );
+        assert_eq!(failure.message, words);
+        assert!(!failure.retryable && !failure.outcome_unknown);
+        assert!(crate::ports::limits_wait_of(&failure.message).is_none());
+        assert!(!failure.message.contains("Redeem"));
     }
 
     /// A run the Orchestrator started, set to `status` with `escalation`.

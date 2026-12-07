@@ -184,6 +184,14 @@ const DETAIL_KEYS: [&str; 8] = [
 ];
 
 impl JuiceError {
+    /// Whether a create that ended in this error may still have been charged. A lost reply
+    /// may follow a design Juice made. So may `CONTENT_FILTERED`: Juice's docs list it only as
+    /// a job error (the filter stopped the design, maybe partway, after Juice took the create)
+    /// and never say a filtered design is not charged. Every other refusal made nothing.
+    pub fn may_have_charged(&self) -> bool {
+        self.failure == JuiceFailure::OutcomeUnknown || self.detail["code"] == "CONTENT_FILTERED"
+    }
+
     pub fn new(failure: JuiceFailure) -> Self {
         JuiceError {
             failure,
@@ -353,6 +361,28 @@ mod tests {
             assert_eq!(value["retry_later"], later);
             assert_eq!(value["message"], failure.message());
         }
+    }
+
+    #[test]
+    fn only_a_lost_reply_or_a_filtered_design_may_have_been_charged() {
+        let coded = |code: &str| {
+            JuiceError::new(JuiceFailure::from_code(code).unwrap())
+                .with_error_object(&json!({"code": code}))
+        };
+        assert!(JuiceError::new(JuiceFailure::OutcomeUnknown).may_have_charged());
+        assert!(coded("CONTENT_FILTERED").may_have_charged());
+        for code in [
+            "UNAUTHORIZED",
+            "INSUFFICIENT_FUNDS",
+            "REQUEST_NOT_ALLOWED",
+            "TOO_MANY_REQUESTS",
+            "PLATFORM_ACCESS_DISABLED",
+            "INVALID_REQUEST",
+            "PAYLOAD_TOO_LARGE",
+        ] {
+            assert!(!coded(code).may_have_charged(), "{code}");
+        }
+        assert!(!JuiceError::new(JuiceFailure::PromptRefused).may_have_charged());
     }
 
     #[test]

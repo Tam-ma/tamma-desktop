@@ -42,6 +42,14 @@ export type DaemonOp =
   | { op: "governance_hosts_grant"; project_id: string; host: string; kind?: "secret" | "lan"; port?: number; source_request_id?: string }
   | { op: "governance_hosts_revoke"; project_id: string; entry_id: string }
   | { op: "governance_hosts_clear"; project_id: string; entry_id: string }
+  // Remembered approval decisions, per project (omit project_id for every project), and
+  // removing one so Tamma asks again for that shape. Desktop only.
+  | { op: "governance_memory_list"; project_id?: string }
+  | { op: "governance_memory_remove"; entry_id: string }
+  // Settings → Agents → Juice budget: US dollars the designer may spend per project, per
+  // calendar month (UTC), without asking. 0 turns it off. Only the person sets it.
+  | { op: "governance_design_budget_get"; project_id: string }
+  | { op: "governance_design_budget_set"; project_id: string; usd: number }
   // Settings → Storage: what Tamma keeps and how big each part is. Reading is cached and
   // measured in the background; a clear shows its preview first and needs the person.
   | { op: "storage_report" }
@@ -58,7 +66,7 @@ export type DaemonOp =
   | { op: "roles_get"; project_id?: string }
   // `rules` replaces the role's allow / deny rules (omitted: kept).
   | { op: "roles_set"; roles: { role: string; entries: SettingsEntry[]; rules?: RoleRules }[]; expected_revision?: number }
-  // Whether the confirmed test command may run a local test server; only the person sets it.
+  // Whether agent commands may run local servers (on by default, never asked); only the person sets it.
   | { op: "sandbox_local_server_get" }
   | { op: "sandbox_local_server_set"; enabled: boolean }
   | { op: "routing_switching_set"; threshold: number; within_tier: boolean; switch_back: boolean; expected_revision?: number }
@@ -157,6 +165,8 @@ export type DaemonOp =
       binary?: string;
       models?: string[];
       default_model?: string;
+      /** The context window Tamma assumes for this account's models (at most 10,000,000); 0 clears it. */
+      context_tokens?: number;
     }
   | { op: "provider_acp_verify"; instance_id: string }
   | { op: "provider_acp_agents" }
@@ -352,7 +362,11 @@ export type DaemonOp =
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 
-export type ApprovalDecisionWire = "allow_once" | "deny";
+/**
+ * `allow_always` / `deny_always` remember the decision for the request's command shape in its
+ * project; only a request that carries `remember` may be answered with them.
+ */
+export type ApprovalDecisionWire = "allow_once" | "deny" | "allow_always" | "deny_always";
 
 /** Where a prompt edit is kept: your edit on this computer, or one project's (in Tamma's settings). */
 export type PromptScope = "user" | "project";

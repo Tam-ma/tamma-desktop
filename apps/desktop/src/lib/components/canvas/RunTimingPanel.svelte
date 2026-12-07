@@ -14,6 +14,7 @@
   import {
     BUCKETS,
     answeredByLabel,
+    mutationPointLabel,
     bucketCells,
     delayLabel,
     fmtClock,
@@ -215,6 +216,7 @@
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.agent")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.role")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.account")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.cli")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.requested")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.actual")}</th>
                 <th scope="col" class="text-start font-normal">{t("runTiming.col.session")}</th>
@@ -241,6 +243,13 @@
                     {/if}
                   </td>
                   <td><bdi dir="ltr" class="font-mono">{turn.account ?? "–"} · {turn.provider ?? "–"}</bdi></td>
+                  <td data-testid="run-timing-cli" title={turn.cli?.path ?? undefined}>
+                    {#if turn.cli?.kind === "none"}{t("runTiming.cliNone")}
+                    {:else if turn.cli?.kind === "bundled"}<bdi dir="ltr" class="font-mono">claude</bdi> {t("runTiming.cliBundled")}
+                    {:else if turn.cli?.name}<bdi dir="ltr" class="font-mono">{turn.cli.name}</bdi>
+                      {#if turn.cli.version && turn.cli.version !== "unknown"}<bdi dir="ltr" class="font-mono">{turn.cli.version}</bdi>{:else}<span class="text-warn">{t("runTiming.cliUnknown")}</span>{/if}
+                    {:else}<span class="text-warn">{t("runTiming.cliUnknown")}</span>{/if}
+                  </td>
                   <td data-testid="run-timing-requested">{#if turn.requestedModel}<bdi dir="ltr" class="font-mono">{turn.requestedModel}</bdi>{:else}–{/if}</td>
                   <td data-testid="run-timing-actual" title={turn.modelSource ?? undefined}>
                     {#if turn.actualModel}<bdi dir="ltr" class="font-mono">{turn.actualModel}</bdi>{:else}<span class="text-warn">{t("runTiming.modelUnknown")}</span>{/if}
@@ -296,6 +305,38 @@
                   <td>{answeredByLabel(answer.answeredBy, t)}</td>
                   <td dir="ltr" class="text-end tabular-nums">{fmtDuration(answer.waitMs)}</td>
                   <td><bdi dir="ltr" class="font-mono">{answer.subject}</bdi></td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+
+      {#if run.mutations.length > 0}
+        <div class="overflow-x-auto">
+          <table class="min-w-full" data-testid="run-timing-mutations">
+            <caption class="text-start font-medium">{t("runTiming.mutations")}</caption>
+            <thead class="text-faint">
+              <tr>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.checked")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.origin")}</th>
+                <th scope="col" class="text-end font-normal">{t("runTiming.col.place")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.point")}</th>
+                <th scope="col" class="text-start font-normal">{t("runTiming.col.caught")}</th>
+                <th scope="col" class="text-end font-normal">{t("runTiming.col.failed")}</th>
+                <th scope="col" class="text-end font-normal">{t("runTiming.col.length")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each run.mutations as mutation, i (i)}
+                <tr data-caught={mutation.caught}>
+                  <td dir="ltr" class="tabular-nums">{fmtClock(mutation.recordedAtMs)}</td>
+                  <td><bdi dir="ltr" class="font-mono">{mutation.origin}</bdi></td>
+                  <td dir="ltr" class="text-end tabular-nums">{mutation.occurrence}</td>
+                  <td>{mutationPointLabel(mutation.point, t)}</td>
+                  <td>{mutation.caught ? t("runTiming.caught") : t("runTiming.uncaught")}</td>
+                  <td dir="ltr" class="text-end tabular-nums">{mutation.failedTests}</td>
+                  <td dir="ltr" class="text-end tabular-nums">{fmtDuration(mutation.ms)}</td>
                 </tr>
               {/each}
             </tbody>

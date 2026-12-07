@@ -849,6 +849,87 @@ fn the_second_recorded_run_lists_every_turn_s_model_and_account() {
 const GRIDCALC_46: &str = include_str!("fixtures/gridcalc-sort-v0146.events.json");
 const GRIDCALC_46_WF: &str = "wf-01a24adf-4f3e-7385-b4c8-9d0ec9a2b7c6";
 
+/// The same recorded run as the Orchestrator now answers it (#578): its two below-dial asks
+/// from read-only steps (`shell.run.local`, `out_of_scope`) are answered by the Orchestrator at
+/// once, with no card. The run's record changes only there: the escalated audit becomes the
+/// Orchestrator's decision, and the card's ask, its answer and the person's audit are gone.
+/// Those two are counted as the Orchestrator's decisions, not as waits on the person.
+#[test]
+fn asks_the_orchestrator_answers_are_its_decisions_not_waits_on_the_person() {
+    let mut events: Vec<Value> = serde_json::from_str(GRIDCALC_46).unwrap();
+    let audit = |e: &Value| e["type"] == "DECISION.AUDIT.MADE";
+    let asked: Vec<String> = events
+        .iter()
+        .filter(|e| {
+            audit(e)
+                && e["payload"]["actionId"] == "shell.run.local"
+                && e["payload"]["escalate"] == true
+        })
+        .map(|e| e["seq"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(asked, ["767", "775"]);
+    // Each ask's card: the streamed ask right after the audit, and its answer.
+    let card = ["768", "771", "776", "779"];
+    for seq in card {
+        let e = events.iter().find(|e| e["seq"] == seq).unwrap();
+        let ty = &e["payload"]["event"]["type"];
+        assert!(
+            ty == "approval_requested" || ty == "approval_resolved",
+            "{e}"
+        );
+    }
+    events.retain(|e| {
+        let answered_by_person = audit(e)
+            && e["payload"]["actionId"] == "shell.run.local"
+            && e["payload"]["decider"] == "user";
+        !answered_by_person && !card.contains(&e["seq"].as_str().unwrap())
+    });
+    for e in events
+        .iter_mut()
+        .filter(|e| asked.contains(&e["seq"].as_str().unwrap().to_owned()))
+    {
+        // One answered within the accepted delay (100 ms), one over it.
+        let delay = if e["seq"] == "767" { 3 } else { 250 };
+        let p = e["payload"].as_object_mut().unwrap();
+        p.insert("delayMs".into(), json!(delay));
+        p.insert("escalate".into(), json!(false));
+        p.insert("decider".into(), json!("orchestrator"));
+        p.insert("choice".into(), json!("allow_once"));
+        p.insert("reasonCode".into(), json!("orchestrator_allowed"));
+        p.insert("guard".into(), json!("out_of_scope"));
+        p.insert(
+            "routing".into(),
+            json!({"to": "orchestrator", "rule": "read_only_step", "guard": "out_of_scope", "answer": "local_run"}),
+        );
+    }
+    let events: Vec<StoredEvent> = serde_json::from_value(Value::Array(events)).unwrap();
+    let t = build(GRIDCALC_46_WF, &events).unwrap();
+    assert_adds_up(&t);
+    // 9 waits on the person (11 before), none of them the Orchestrator's.
+    assert_eq!(t.person.tool_approvals, 9);
+    assert!(!t
+        .delays
+        .iter()
+        .any(|d| d.kind == "tool_approval" && d.cause.starts_with("shell.run.local")));
+    let answered: u32 = t
+        .phases
+        .iter()
+        .map(|p| p.orchestrator_answered_tool_calls)
+        .sum();
+    assert_eq!(answered, 2);
+    // An automatic answer over the accepted delay is a defect the timing view counts.
+    let slow: u32 = t.phases.iter().map(|p| p.slow_auto_approvals).sum();
+    assert_eq!(slow, 1);
+    // As recorded, nothing was the Orchestrator's.
+    let recorded: Vec<StoredEvent> = serde_json::from_str(GRIDCALC_46).unwrap();
+    let before = build(GRIDCALC_46_WF, &recorded).unwrap();
+    assert_eq!(before.person.tool_approvals, 11);
+    assert!(before
+        .phases
+        .iter()
+        .all(|p| p.orchestrator_answered_tool_calls == 0));
+}
+
 #[test]
 fn the_third_recorded_run_agrees_with_the_supervisor_s_rows() {
     let events: Vec<StoredEvent> = serde_json::from_str(GRIDCALC_46).unwrap();
@@ -1906,4 +1987,303 @@ fn a_phase_with_many_steps_keeps_its_longest_and_counts_the_rest() {
         .all(|w| w[0].started_at_ms <= w[1].started_at_ms));
     assert!(t.notes.iter().any(|n| n.code == "truncated"));
     assert_eq!(t.buckets.total(), t.wall_ms);
+}
+
+/// The same recorded run as if its two asks had been unclear: the Orchestrator's model allowed
+/// the first, and timed out on the second, which the person then answered as recorded. The
+/// model's allowance counts as its own decision, never a wait on the person; the time each ask
+/// waited on the model is kept apart from the rules' own decisions, whatever it answered.
+#[test]
+fn the_llm_path_s_delay_is_recorded_apart_from_the_rules() {
+    let mut events: Vec<Value> = serde_json::from_str(GRIDCALC_46).unwrap();
+    let audit = |e: &Value| e["type"] == "DECISION.AUDIT.MADE";
+    let asked: Vec<String> = events
+        .iter()
+        .filter(|e| {
+            audit(e)
+                && e["payload"]["actionId"] == "shell.run.local"
+                && e["payload"]["escalate"] == true
+        })
+        .map(|e| e["seq"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(asked, ["767", "775"]);
+    // The first ask's card, its answer and the person's audit are gone: the model allowed it.
+    let first_card = ["768", "771"];
+    let first_answer = events
+        .iter()
+        .filter(|e| {
+            audit(e)
+                && e["payload"]["actionId"] == "shell.run.local"
+                && e["payload"]["decider"] == "user"
+        })
+        .map(|e| e["seq"].as_str().unwrap().to_owned())
+        .next()
+        .unwrap();
+    events.retain(|e| {
+        let seq = e["seq"].as_str().unwrap();
+        !first_card.contains(&seq) && seq != first_answer
+    });
+    for e in events.iter_mut() {
+        let seq = e["seq"].as_str().unwrap().to_owned();
+        let p = e["payload"].as_object_mut().unwrap();
+        if seq == asked[0] {
+            p.insert("escalate".into(), json!(false));
+            p.insert("decider".into(), json!("llm_judged"));
+            p.insert("choice".into(), json!("allow_once"));
+            p.insert("reasonCode".into(), json!("llm_judged_allowed"));
+            p.insert(
+                "routing".into(),
+                json!({"to": "orchestrator", "rule": "unclear", "guard": "exceeds_dial",
+                       "answer": "judged",
+                       "judge": {"outcome": "allowed", "model": "m", "delayMs": 1_200}}),
+            );
+        } else if seq == asked[1] {
+            p.insert(
+                "routing".into(),
+                json!({"to": "person", "rule": "unclear", "guard": "exceeds_dial",
+                       "judge": {"outcome": "timed_out", "delayMs": 20_000}}),
+            );
+        }
+    }
+    let events: Vec<StoredEvent> = serde_json::from_value(Value::Array(events)).unwrap();
+    let t = build(GRIDCALC_46_WF, &events).unwrap();
+    assert_adds_up(&t);
+    assert_eq!(t.person.tool_approvals, 10);
+    let judged: u32 = t.phases.iter().map(|p| p.llm_judged_tool_calls).sum();
+    assert_eq!(judged, 1);
+    let waited: u64 = t.phases.iter().map(|p| p.llm_judge_ms).sum();
+    assert_eq!(waited, 21_200);
+    let by_rules: u32 = t
+        .phases
+        .iter()
+        .map(|p| p.orchestrator_answered_tool_calls)
+        .sum();
+    assert_eq!(by_rules, 0);
+    // As recorded, nothing waited on the model.
+    let recorded: Vec<StoredEvent> = serde_json::from_str(GRIDCALC_46).unwrap();
+    let before = build(GRIDCALC_46_WF, &recorded).unwrap();
+    assert!(before
+        .phases
+        .iter()
+        .all(|p| p.llm_judge_ms == 0 && p.llm_judged_tool_calls == 0));
+}
+
+#[test]
+fn an_orchestrators_reading_after_a_switch_shows_as_tamma_time() {
+    use tamma_workflows::orc::subthreads::CONTEXT_READ;
+    // The daemon reads only these types from the store.
+    assert!(TYPES.contains(&CONTEXT_READ));
+    let events = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        turn(2, 10, 10, "t1"),
+        ev(
+            3,
+            CONTEXT_READ,
+            40,
+            json!({"workflowId": "wf-x", "item": "sub_agents"}),
+        ),
+        turn(4, 60, 10, "t2"),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    let line = t.delays.iter().find(|d| d.kind == "tamma").unwrap();
+    assert_eq!((line.ms, line.cause.as_str()), (30_000, CONTEXT_READ));
+}
+
+#[test]
+fn a_turn_names_the_cli_its_session_start_recorded_and_an_older_turn_has_none() {
+    let events = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        ev(
+            2,
+            "ACT.SESSION.STARTED",
+            1,
+            json!({"workflowId": "wf-x", "turnId": "t1", "toolCallId": null,
+                   "harnessSessionId": "s-1",
+                   "cli": {"kind": "program", "name": "claude", "version": "2.1.337",
+                           "path": "~/.local/bin/claude"}}),
+        ),
+        turn(3, 10, 9, "t1"),
+        ev(
+            7,
+            "ACT.SESSION.STARTED",
+            12,
+            json!({"workflowId": "wf-x", "turnId": "t3", "toolCallId": null,
+                   "harnessSessionId": "s-3", "cli": {"kind": "none"}}),
+        ),
+        turn(8, 14, 1, "t3"),
+        // Recorded before session starts named their CLI.
+        ev(
+            4,
+            "ACT.SESSION.STARTED",
+            11,
+            json!({"workflowId": "wf-x", "turnId": "t2", "toolCallId": null,
+                   "harnessSessionId": "s-2"}),
+        ),
+        turn(5, 20, 9, "t2"),
+        ev(
+            6,
+            "WORKFLOW.RUN.COMPLETED",
+            20,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    let cli = |id: &str| {
+        t.turns
+            .iter()
+            .find(|t| t.turn_id == id)
+            .unwrap()
+            .cli
+            .clone()
+    };
+    assert_eq!(
+        cli("t1"),
+        Some(TurnCli {
+            kind: Some("program".into()),
+            name: Some("claude".into()),
+            version: Some("2.1.337".into()),
+            path: Some("~/.local/bin/claude".into()),
+        })
+    );
+    // An account that runs no CLI says so; an older turn has nothing on record.
+    assert_eq!(
+        cli("t3"),
+        Some(TurnCli {
+            kind: Some("none".into()),
+            name: None,
+            version: None,
+            path: None,
+        })
+    );
+    assert_eq!(cli("t2"), None);
+    // The fixture recorded before the field: every turn loads, with no CLI.
+    let t = gridcalc();
+    assert!(!t.turns.is_empty());
+    assert!(t.turns.iter().all(|turn| turn.cli.is_none()));
+}
+
+/// Each run of the tests with one asked exact string changed is listed with what it cost, and
+/// another run's mutations are not.
+#[test]
+fn each_exact_string_mutation_run_is_listed_with_its_cost() {
+    let mutated = |seq, wf: &str, point: &str, caught: bool, ms: u64| {
+        at(
+            seq,
+            "WORKFLOW.EXACT_STRING.MUTATED",
+            30_000,
+            json!({"workflow_id": wf, "origin": "ASK-28", "occurrence": 1, "point": point,
+                   "caught": caught, "failed_tests": u64::from(caught), "duration_ms": ms}),
+            &[("workflowId", wf)],
+        )
+    };
+    let events = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        mutated(2, "wf-x", "first", true, 4_000),
+        mutated(3, "wf-x", "last", false, 3_500),
+        mutated(4, "wf-other", "inner", true, 9_000),
+        ev(
+            5,
+            "WORKFLOW.RUN.COMPLETED",
+            60,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_eq!(
+        t.mutations,
+        [
+            Mutation {
+                recorded_at_ms: t.started_at_ms + 30_000,
+                origin: "ASK-28".into(),
+                occurrence: 1,
+                point: "first".into(),
+                caught: true,
+                failed_tests: 1,
+                ms: 4_000,
+            },
+            Mutation {
+                recorded_at_ms: t.started_at_ms + 30_000,
+                origin: "ASK-28".into(),
+                occurrence: 1,
+                point: "last".into(),
+                caught: false,
+                failed_tests: 0,
+                ms: 3_500,
+            },
+        ]
+    );
+    assert_eq!(t.buckets.total(), t.wall_ms);
+    assert_eq!(t.truncated.mutations, 0);
+}
+
+/// A workflow step's agent never sleeps (supervisor's ruling): it waits in the foreground on a
+/// command's exit, and every second of that wait counts against the run's time. A refused
+/// wake-up (`schedule.create`, refused by rule) is no wait on the person, and a step turn's
+/// own idle model time and a gap before the next turn are never dropped from the wall time.
+#[test]
+fn a_step_s_waits_count_against_the_run_s_time() {
+    let act = |seq, ms, ty: &str, call: &str| {
+        at(
+            seq,
+            ty,
+            ms,
+            json!({"workflowId": "wf-x", "turnId": "t7", "toolCallId": call}),
+            WFX,
+        )
+    };
+    let events = vec![
+        at(
+            1,
+            "WORKFLOW.RUN.STARTED",
+            0,
+            json!({"workflow_id": "wf-x"}),
+            WFX,
+        ),
+        // 10 s: the agent asks to sleep; the rules refuse it at once, no person asked.
+        act(2, 10_000, "ACT.TOOL.STARTED", "wake"),
+        at(
+            3,
+            "DECISION.AUDIT.MADE",
+            10_000,
+            json!({"runId": "wf-x", "decisionKind": "tool_approval",
+                   "actionId": "schedule.create", "decider": "rules", "outcome": "refuse",
+                   "escalate": false, "reasonCode": "policy_disabled"}),
+            WFX,
+        ),
+        act(4, 10_000, "ACT.TOOL.COMPLETED", "wake"),
+        // 20 s to 320 s: it waits in the foreground on the command's exit.
+        act(5, 20_000, "ACT.TOOL.STARTED", "fg"),
+        act(6, 320_000, "ACT.TOOL.COMPLETED", "fg"),
+        // The step's turn: 5 s to 400 s.
+        turn_at(7, 400_000, 395_000, "wf-x", WFX),
+        // Nothing from 400 s to 1000 s, then a second turn of 60 s.
+        turn_at(8, 1_060_000, 60_000, "wf-x", WFX),
+        at(
+            9,
+            "WORKFLOW.RUN.COMPLETED",
+            1_100_000,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+            WFX,
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_adds_up(&t);
+    assert_eq!(t.wall_ms, 1_100_000);
+    // The foreground wait is tool time, the rest of each turn agent time: both in the run's.
+    assert_eq!(t.buckets.tools_ms, 300_000);
+    assert_eq!(t.buckets.agent_ms, 395_000 - 300_000 + 60_000);
+    // The refused wake-up asked no one.
+    assert_eq!(t.buckets.person_ms, 0);
+    assert_eq!(t.person.tool_approvals, 0);
+    // The gap with no event is counted and named, never dropped.
+    let line = t
+        .delays
+        .iter()
+        .find(|d| d.kind == "unexplained" && d.ms == 600_000)
+        .unwrap_or_else(|| panic!("{:?}", t.delays));
+    assert_eq!(line.cause, "no_event");
+    assert_eq!(
+        t.buckets.agent_ms + t.buckets.tools_ms + t.buckets.tamma_ms + t.buckets.unexplained_ms,
+        t.wall_ms
+    );
 }

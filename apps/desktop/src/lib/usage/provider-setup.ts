@@ -163,17 +163,90 @@ function netGrant(value: unknown): NetGrantHost[] {
   });
 }
 
+/** The rule that made the Orchestrator pass an agent's ask to the person. */
+export type RouteRule = "above_dial" | "always_ask" | "guard_needs_person" | "unclear" | "agent_question";
+const ROUTE_RULES: readonly RouteRule[] = ["above_dial", "always_ask", "guard_needs_person", "unclear", "agent_question"];
+
+/** What kind of ask it is, when the Orchestrator tells it apart by that rather than by the rule. */
+export type RouteKind = "always_ask" | "unclear" | "unseeable_value" | "agent_question";
+const ROUTE_KINDS: readonly RouteKind[] = ["always_ask", "unclear", "unseeable_value", "agent_question"];
+
+/** Which agent and step asked, and the rule (and kind, when it has one) that sent the ask to the person. */
+export interface ApprovalRouting {
+  rule: RouteRule;
+  kind: RouteKind | null;
+  role: string | null;
+  stage: string | null;
+}
+
+/**
+ * The card's line for why it asks: a change of user or privileges as that (its rule stays the
+ * guard's), else the kind when the ask has one, else the rule. Only an ask the model was asked
+ * is `unclear`; one it never was (no judge, too large) is `always_ask`.
+ */
+export function routeLineKey(routing: ApprovalRouting, elevated = false): `approval.route.${RouteRule | RouteKind | "elevated"}` {
+  return elevated ? "approval.route.elevated" : `approval.route.${routing.kind ?? routing.rule}`;
+}
+
+function approvalRouting(value: unknown): ApprovalRouting | null {
+  const r = obj(value);
+  if (r["to"] !== "person") return null;
+  const rule = ROUTE_RULES.find((x) => x === r["rule"]);
+  if (!rule) return null;
+  const by = obj(r["askedBy"]);
+  const word = (x: unknown) => {
+    const t = s(x).trim();
+    return t && t.length <= 64 && /^[A-Za-z0-9_.:-]+$/.test(t) ? t : null;
+  };
+  const kind = ROUTE_KINDS.find((x) => x === r["kind"]) ?? null;
+  return { rule, kind, role: word(by["role"]), stage: word(by["stageId"]) ?? word(by["phase"]) };
+}
+
+/**
+ * The guards whose ask the card names in plain words (`reason_code`, as
+ * `DECISION.APPROVAL.REQUESTED` records it). `dial` and `always_asks` are not here: the
+ * route's own words already say them.
+ */
+export const APPROVAL_REASONS = [
+  "git_outside_run",
+  "shell_outside_checkout",
+  "outside_checkout",
+  "protected_dependency",
+  "check_changed",
+  "extra_permissions",
+  "non_posix_shell",
+  "no_checkout",
+  "read_only_step",
+  "write_then_read",
+  "access_floor",
+  "spend_over_limit",
+  "action_missing",
+  "unknown_tool",
+  "tool_input_unseen",
+] as const;
+export type ApprovalReason = (typeof APPROVAL_REASONS)[number];
+
+function approvalReason(value: unknown): ApprovalReason | null {
+  return APPROVAL_REASONS.find((r) => r === value) ?? null;
+}
+
 export interface PendingApproval {
+  /** The Orchestrator passed this agent's ask to the person: who asked and why. */
+  routing?: ApprovalRouting;
+  /** The guard that asked, when the card can name it in plain words. */
+  reasonCode?: ApprovalReason;
   hint?: { run: number; ask: number; refuse: number };
+  /**
+   * The request can be remembered for its project: `shape` is the value-free command shape
+   * "Always allow" / "Always refuse" would remember. Absent: the request can never be remembered.
+   */
+  remember?: { shape: string };
   /** Hosts the person may approve for the project with "Allow and remember" (H6). */
   netGrant?: NetGrantHost[];
   /** What the project check in this request runs that changed since it was pinned. */
   checkChanges?: CheckChange[];
-  /** The request asks to run its command without the sandbox (`shell.run.unsandboxed`). */
-  sandboxOff?: true;
-  /** The confirmed test command asks to run a local test server (`net.listen.local`); the
-   * answer holds for the rest of the run. */
-  localServer?: true;
+  /** The request changes the user or the privileges (`sudo`, `runas`, ...). */
+  elevated?: true;
   turnId: string;
   requestId: string;
   toolName: string;
@@ -333,11 +406,10 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const hint = approvalHint(p["hint"]);
       const changes = checkChanges(p["check_changes"]);
       const grant = netGrant(p["net_grant"]);
-      // The daemon marks it; the request's own flag counts too, so the card never shows
-      // turning the sandbox off as an ordinary command.
-      const sandboxOff = p["sandbox_off"] === true || ![undefined, null, false].includes(obj(req["input"])["dangerouslyDisableSandbox"] as never);
-      const localServer = !sandboxOff && p["local_server"] === true;
-      return [{ ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(sandboxOff ? { sandboxOff: true as const } : {}), ...(localServer ? { localServer: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      const shape = s(obj(p["remember"])["shape"]).trim();
+      const routing = approvalRouting(p["routing"]);
+      const reasonCode = approvalReason(p["reason_code"]);
+      return [{ ...(routing ? { routing } : {}), ...(reasonCode ? { reasonCode } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(shape ? { remember: { shape } } : {}), ...(p["elevated"] === true ? { elevated: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }

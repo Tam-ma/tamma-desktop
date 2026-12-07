@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 18;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -32,6 +32,12 @@ CREATE INDEX IF NOT EXISTS outbox_plan_acceptance ON outbox(json_extract(payload
     WHERE event_type = 'DOCUMENT.ACCEPT.RECORDED' AND json_extract(payload, '$.document_type') = 'plan';
 CREATE INDEX IF NOT EXISTS outbox_steers ON outbox(json_extract(payload, '$.projectId'), id)
     WHERE event_type = 'SUBTHREAD.STEER.SUBMITTED';
+CREATE INDEX IF NOT EXISTS outbox_side_quests
+    ON outbox(json_extract(payload, '$.sideQuestId'), event_type, id)
+    WHERE event_type = 'ORC.SIDE_QUEST.STARTED' OR event_type = 'ORC.SIDE_QUEST.FINISHED';
+CREATE INDEX IF NOT EXISTS outbox_side_quests_by_project
+    ON outbox(json_extract(payload, '$.projectId'), id)
+    WHERE event_type = 'ORC.SIDE_QUEST.STARTED';
 
 CREATE TABLE IF NOT EXISTS receipts (
     scope TEXT NOT NULL,
@@ -684,6 +690,36 @@ fn migrate_15(tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 16: partial indexes on `outbox` for Orchestrator background threads (`sideQuestId`
+/// and per-project `ORC.SIDE_QUEST.STARTED` lookups) so live-slot checks avoid full table scans.
+fn migrate_16(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS outbox_side_quests
+            ON outbox(json_extract(payload, '$.sideQuestId'), event_type, id)
+            WHERE event_type = 'ORC.SIDE_QUEST.STARTED' OR event_type = 'ORC.SIDE_QUEST.FINISHED';
+         CREATE INDEX IF NOT EXISTS outbox_side_quests_by_project
+            ON outbox(json_extract(payload, '$.projectId'), id)
+            WHERE event_type = 'ORC.SIDE_QUEST.STARTED';",
+    )?;
+    Ok(())
+}
+
+/// Schema 17: the optional Juice budget per project and the credits recorded as spent.
+fn migrate_17(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(crate::design_budget::SCHEMA)?;
+    Ok(())
+}
+
+/// Schema 18: remembered approval decisions, per project ([`crate::approval_memory`]). Early
+/// builds of #581 stored this table at version 16 or 17, which skipped main's version 16
+/// indexes and version 17 budget tables; both are idempotent, so ensure them here.
+fn migrate_18(tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
+    migrate_16(tx, now)?;
+    migrate_17(tx, now)?;
+    tx.execute_batch(crate::approval_memory::SCHEMA)?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -700,6 +736,9 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (13, migrate_13),
     (14, migrate_14),
     (15, migrate_15),
+    (16, migrate_16),
+    (17, migrate_17),
+    (18, migrate_18),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -920,5 +959,145 @@ mod tests {
         drop(conn);
         let conn = open(&path, "2026-12-03T00:00:00Z").unwrap();
         assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+    }
+
+    /// Does `name` exist in the database, as a table or an index?
+    fn has(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+            [name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Main's schema 17 (the Juice budget tables) gains the approval memory table at 18.
+    #[test]
+    fn schema_17_gains_the_approval_memory_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        conn.execute_batch(
+            "DROP TABLE approval_memory;
+             UPDATE meta SET value = '17' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        assert!(!has(&conn, "approval_memory"));
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(has(&conn, "approval_memory"));
+        assert!(has(&conn, "approval_memory_active"));
+        assert!(has(&conn, "design_budgets"));
+    }
+
+    /// Early builds of #581 stored the approval memory table at 16 or 17, so such a file has
+    /// the table but not main's side-quest indexes (16) or Juice budget tables (17): 18 adds
+    /// them and keeps the remembered rows.
+    #[test]
+    fn an_early_approval_memory_database_gains_main_s_16_and_17() {
+        for early in ["16", "17"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("workflows.sqlite");
+            let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+            conn.execute_batch(&format!(
+                "DROP INDEX outbox_side_quests;
+                 DROP INDEX outbox_side_quests_by_project;
+                 DROP TABLE design_budgets;
+                 DROP TABLE design_spend;
+                 DROP TABLE design_price;
+                 DROP TABLE design_held;
+                 UPDATE meta SET value = '{early}' WHERE key = 'schema_version';"
+            ))
+            .unwrap();
+            let rows = |conn: &Connection| -> i64 {
+                conn.query_row("SELECT COUNT(*) FROM approval_memory", [], |r| r.get(0))
+                    .unwrap()
+            };
+            let before = rows(&conn);
+            drop(conn);
+            let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+            assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION, "{early}");
+            for name in [
+                "outbox_side_quests",
+                "outbox_side_quests_by_project",
+                "design_budgets",
+                "design_spend",
+                "design_spend_period",
+                "design_price",
+                "design_held",
+            ] {
+                assert!(has(&conn, name), "{early}: {name}");
+            }
+            assert_eq!(rows(&conn), before, "{early}");
+        }
+    }
+
+    #[test]
+    fn schema_15_gains_side_quest_outbox_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS outbox_side_quests;
+             DROP INDEX IF EXISTS outbox_side_quests_by_project;
+             UPDATE meta SET value = '15' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        for index in ["outbox_side_quests", "outbox_side_quests_by_project"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                    [index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "missing partial index {index}");
+        }
+        let explain = |sql: &str| -> String {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n")
+        };
+        let live_plan = explain(
+            "SELECT json_extract(payload, '$.sideQuestId') FROM outbox
+             WHERE event_type = 'ORC.SIDE_QUEST.STARTED'
+               AND json_extract(payload, '$.projectId') = 'proj'
+               AND NOT EXISTS (
+                   SELECT 1 FROM outbox f
+                   WHERE f.event_type = 'ORC.SIDE_QUEST.FINISHED'
+                     AND json_extract(f.payload, '$.sideQuestId') = json_extract(outbox.payload, '$.sideQuestId')
+               )",
+        );
+        assert!(
+            live_plan.contains("outbox_side_quests_by_project (")
+                && live_plan.contains("outbox_side_quests (")
+                && !live_plan.contains("SCAN outbox")
+                && !live_plan.contains("SCAN f"),
+            "expected both partial indexes with no table scan in live_side_quests plan:\n{live_plan}"
+        );
+        for event_type in ["ORC.SIDE_QUEST.STARTED", "ORC.SIDE_QUEST.FINISHED"] {
+            let lookup_plan = explain(&format!(
+                "SELECT payload FROM outbox
+                 WHERE event_type = '{event_type}'
+                   AND json_extract(payload, '$.sideQuestId') = 'sq-1'
+                   AND EXISTS (SELECT 1 FROM json_each(outbox.tags) t
+                               WHERE json_extract(t.value, '$[0]') = 'sideQuestId'
+                                 AND json_extract(t.value, '$[1]') = 'sq-1')
+                 ORDER BY id DESC LIMIT 1"
+            ));
+            assert!(
+                lookup_plan.contains("outbox_side_quests (")
+                    && !lookup_plan.contains("SCAN outbox"),
+                "expected outbox_side_quests partial index with no table scan for {event_type}:\n{lookup_plan}"
+            );
+        }
     }
 }

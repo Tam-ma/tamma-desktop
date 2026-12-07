@@ -3,6 +3,7 @@
 //! and R3 abstract-only fallback logging.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -108,10 +109,16 @@ enum RemoteUrlRisk {
 struct PathEvalState {
     expanded_brace_paths: usize,
     total_path_evals: usize,
+    /// Directory entries a glob segment listed and compared by name, matched or not
+    /// ([`MAX_GLOB_DIR_SCAN_ENTRIES`]). Only a matched entry is a path evaluation.
+    glob_scan_entries: usize,
     budget_exceeded: bool,
     canon_cache: HashMap<PathBuf, Option<PathBuf>>,
     is_symlink_cache: HashMap<PathBuf, bool>,
     tree_walk_cache: HashMap<(PathBuf, bool, bool), TreeWalkOutcome>,
+    /// The names a glob segment matched in a directory (`None`: the directory could not be
+    /// listed), so a glob the classification judges several times lists its directory once.
+    glob_match_cache: HashMap<(PathBuf, String), Option<Arc<Vec<std::ffi::OsString>>>>,
     symlink_walk_cache: HashMap<PathBuf, SymlinkWalkOutcome>,
     git_remotes_cache: HashMap<PathBuf, GitConfigRemotes>,
     git_global_url_rules_cache: Option<GitGlobalUrlRules>,
@@ -123,8 +130,26 @@ struct PathEvalState {
     walk_deadline: Option<std::time::Instant>,
 }
 
+impl PathEvalState {
+    /// Starts the counted budget again and keeps every cache.
+    fn restart_budget(&mut self) {
+        self.expanded_brace_paths = 0;
+        self.total_path_evals = 0;
+        self.glob_scan_entries = 0;
+        self.budget_exceeded = false;
+        self.total_tree_walk_entries = 0;
+        self.walk_deadline = None;
+    }
+}
+
 const MAX_TOTAL_EXPANDED_PATHS: usize = 512;
 const MAX_TOTAL_PATH_EVALS: usize = 2048;
+/// The most directory entries the glob segments of one classification list and compare by name.
+/// An entry a segment does not match is never a path Tamma judges, so it is not charged to
+/// [`MAX_TOTAL_PATH_EVALS`] (a scratch folder holding thousands of earlier runs' folders must not
+/// make `$TMPDIR/sa*.txt`, which matches three files, unreadable); this cap still bounds the
+/// listing itself, and a classification that would list more fails closed.
+const MAX_GLOB_DIR_SCAN_ENTRIES: usize = 65_536;
 const MAX_SYMLINK_WALK_ENTRIES: usize = 512;
 // M5: High entry cap so the 150ms time cap is what binds on real `node_modules` trees.
 const MAX_TREE_WALK_ENTRIES: usize = 500_000;
@@ -201,6 +226,9 @@ pub struct MatchContext {
     created_links: Vec<PathBuf>,
     /// Set when an earlier segment in the same compound command assigned to `PWD`, `OLDPWD`, or `CDPATH`.
     pwd_tainted: bool,
+    /// Set when an earlier segment in the same compound command set `npm_config_global` (or
+    /// `npm_config_location=global`), so a later `npm i x` installs for the whole computer.
+    npm_global_env: bool,
     /// Set when an earlier `cd`/`pushd`/`popd` segment could not be resolved identically to the
     /// shell (e.g. `cd -P`, `cd sym/..`, `popd`, `cd -`, or escaped target), so relative Unix
     /// socket paths fail closed at level 101 instead of relying on a mismatched `cwd`.
@@ -253,6 +281,7 @@ impl Default for MatchContext {
             net: crate::netscan::NetPolicy::default(),
             created_links: Vec::new(),
             pwd_tainted: false,
+            npm_global_env: false,
             cwd_untrusted: false,
             home_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
@@ -395,6 +424,23 @@ impl MatchContext {
             if s.expanded_brace_paths > MAX_TOTAL_EXPANDED_PATHS
                 || s.total_path_evals > MAX_TOTAL_PATH_EVALS
             {
+                s.budget_exceeded = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Charges one directory entry a glob segment listed, matched or not, to
+    /// [`MAX_GLOB_DIR_SCAN_ENTRIES`]. Returns `true` (and marks the budget exceeded) when the
+    /// classification has listed more than that.
+    fn charge_glob_scan(&self) -> bool {
+        if let Ok(mut s) = self.eval_state.lock() {
+            if s.budget_exceeded {
+                return true;
+            }
+            s.glob_scan_entries = s.glob_scan_entries.saturating_add(1);
+            if s.glob_scan_entries > MAX_GLOB_DIR_SCAN_ENTRIES {
                 s.budget_exceeded = true;
                 return true;
             }
@@ -620,9 +666,84 @@ pub const ACTION_MISSING: &str = "ACTION.MISSING";
 /// The action id for a shell structure that cannot be reduced to known parts.
 pub const SHELL_OPAQUE: &str = "shell.opaque";
 
+/// The action id for a shell command no shell accepts. Its part keeps the parse error.
+pub const SHELL_INVALID: &str = "shell.invalid";
+
+/// The action id for valid shell past what one decision reads (size, nesting, commands, paths).
+pub const SHELL_OVERSIZE: &str = "shell.oversize";
+
+/// A shell command whose parts are not read, named for why: [`SHELL_INVALID`] (with the parse
+/// error), [`SHELL_OVERSIZE`] (with the limit) or [`SHELL_OPAQUE`]. One part, `command`, records
+/// `reason`. Every one is 101: it never runs without a person. Only a matrix without the
+/// action (a test's own matrix) gives `unknown`, still with the reason.
+fn unreadable(
+    matrix: &ActionMatrix,
+    resolver: &dyn LevelResolver,
+    action_id: &str,
+    command: &str,
+    reason: String,
+) -> Classification {
+    unreadable_opaque(matrix, resolver, action_id, command, reason, None)
+}
+
+/// [`unreadable`] for a `shell.opaque` command, with why ([`OpaqueCause`]) and, for a whole
+/// command, the text a judge in this process may read (a part's text is set where the part is
+/// recorded, in [`part_decision`]).
+fn unreadable_opaque(
+    matrix: &ActionMatrix,
+    resolver: &dyn LevelResolver,
+    action_id: &str,
+    command: &str,
+    reason: String,
+    opaque: Option<(OpaqueCause, Option<&str>)>,
+) -> Classification {
+    let mut cls = match matrix.action_by_id(action_id) {
+        Some(act) => build_classification(
+            matrix,
+            act,
+            resolver,
+            MatchedBy::Fallback,
+            0,
+            1,
+            false,
+            action_id == SHELL_OPAQUE,
+        ),
+        None => unknown_classification(1),
+    };
+    cls.part_decisions = vec![PartDecision {
+        command: command.to_owned(),
+        subcommand: None,
+        action_id: cls.action_id.clone(),
+        level: cls.level,
+        reason,
+        raised_by: None,
+        net: None,
+        options: Vec::new(),
+        arg_kinds: Vec::new(),
+        opaque_cause: opaque.map(|(cause, _)| cause),
+        text: opaque.and_then(|(_, text)| text).map(str::to_owned),
+        prefixed: false,
+        positionals: Vec::new(),
+        inline_code: false,
+    }];
+    cls
+}
+
+/// [`unreadable`] for a limit the matcher itself reached while reading a part.
+fn oversize(matrix: &ActionMatrix, resolver: &dyn LevelResolver, what: &str) -> Classification {
+    unreadable(
+        matrix,
+        resolver,
+        SHELL_OVERSIZE,
+        "<size>",
+        format!("limit: {what}"),
+    )
+}
+
 /// One part of a shell command, as recorded with the decision. It names only the program and
-/// subcommand (from [`CommandShape`]): no arguments, paths, hosts or URLs.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// subcommand (from [`CommandShape`]): no arguments, paths, hosts or URLs. Its `Debug` leaves
+/// out `text`, so a part, or anything holding one, can be logged.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PartDecision {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -642,6 +763,128 @@ pub struct PartDecision {
     /// URL, value, header name or HMAC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<crate::netscan::NetFacts>,
+    /// The part's option names as its [`CommandShape`] reads them (no values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// The kind of each argument in order, as its [`CommandShape`] reads it: `option`,
+    /// `positional` or `double_dash` (never a value). The shape key writes each as a word
+    /// (`<option>`), beside the option names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arg_kinds: Vec<String>,
+    /// For a `shell.opaque` part: why the reader left it to a person (a closed code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opaque_cause: Option<OpaqueCause>,
+    /// The part's own command text, for a judge in this process. Never serialized: it may hold
+    /// a value, path or URL, which nothing recorded or sent may.
+    #[serde(skip)]
+    pub text: Option<String>,
+    /// A variable, wrapper or folder change stood in front of the program (`FOO=1 ls`,
+    /// `env PATH=/tmp ls`, `nohup ls`, `sudo ls`, `env -C dir ls`). Its value is not in the shape
+    /// and can change what runs, so such a part is never remembered
+    /// ([`crate::approval_memory::shape_key`]). Never serialized, so events stay as they were.
+    #[serde(skip)]
+    pub prefixed: bool,
+    /// The part's positional words as written (after the program and subcommand; an option's
+    /// value counts too). Values, so kept in memory only for the remembered-decision guard,
+    /// which refuses a wildcard, `.`, `..` or a folder ([`crate::approval_memory`]); never
+    /// serialized.
+    #[serde(skip)]
+    pub positionals: Vec<String>,
+    /// The part runs code given inline or on stdin, not from a file: a command-map `*.eval`
+    /// form (`node -e`, `node -p`, `python3 -c`, `perl -e`) or `*.stdin` form
+    /// (`echo … | python3 -`, `… | node`). The code is a value the shape can't see, so such a
+    /// part is never remembered ([`crate::approval_memory::shape_key`]). Never serialized.
+    #[serde(skip)]
+    pub inline_code: bool,
+}
+
+impl std::fmt::Debug for PartDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            command,
+            subcommand,
+            action_id,
+            level,
+            reason,
+            raised_by,
+            net,
+            options,
+            arg_kinds,
+            opaque_cause,
+            text,
+            prefixed,
+            positionals,
+            inline_code,
+        } = self;
+        f.debug_struct("PartDecision")
+            .field("command", command)
+            .field("subcommand", subcommand)
+            .field("action_id", action_id)
+            .field("level", level)
+            .field("reason", reason)
+            .field("raised_by", raised_by)
+            .field("net", net)
+            .field("options", options)
+            .field("arg_kinds", arg_kinds)
+            .field("opaque_cause", opaque_cause)
+            .field("has_text", &text.is_some())
+            .field("prefixed", prefixed)
+            // Values: only how many.
+            .field("positionals", &positionals.len())
+            .field("inline_code", inline_code)
+            .finish()
+    }
+}
+
+/// Why a part is `shell.opaque`, for a judge to route on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpaqueCause {
+    /// Valid shell in a shape the reader does not model (`unread: …`, a grammar the map
+    /// refuses, `eval`, `xargs`, a remote or container shell, a script it does not open).
+    UnmodeledShape,
+    /// Arithmetic, a subscript or a `${…@…}` transform over a value not known here.
+    DynamicEvaluation,
+    /// A value not known here picks the program, a subcommand, an option or code.
+    UnknownValuePicks,
+}
+
+/// The normalised shape of a request, one key both the approval request and a remembered
+/// decision read: per shell part its program, subcommand, option names (sorted, once each;
+/// a count flag such as `-3` as `-<n>`), the kinds of its arguments (sorted) and its action
+/// id, parts joined with ` | `; a request with no shell parts is its action id. Names and
+/// kinds only: never a value, path or URL.
+pub fn shape_key(action_id: &str, parts: &[PartDecision]) -> String {
+    if parts.is_empty() {
+        return action_id.to_owned();
+    }
+    parts
+        .iter()
+        .map(|p| {
+            let mut words = vec![p.command.clone()];
+            words.extend(p.subcommand.clone());
+            // A count flag (`head -3`) is a value: every count is one shape.
+            let options: BTreeSet<&str> = p
+                .options
+                .iter()
+                .map(|o| {
+                    let count = o.len() > 1 && o[1..].bytes().all(|b| b.is_ascii_digit());
+                    if o.starts_with('-') && count {
+                        "-<n>"
+                    } else {
+                        o.as_str()
+                    }
+                })
+                .collect();
+            words.extend(options.into_iter().map(str::to_owned));
+            // The kinds as a sorted multiset, so option order makes no other shape.
+            let mut kinds: Vec<&String> = p.arg_kinds.iter().collect();
+            kinds.sort();
+            words.extend(kinds.into_iter().map(|k| format!("<{k}>")));
+            format!("{}={}", words.join(" "), p.action_id)
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 impl Classification {
@@ -838,7 +1081,29 @@ fn classify_call_with_inner(
             log_fallback_hit(hit);
         }
     }
+    raise_elevated(matrix, resolver, &mut result);
     result
+}
+
+/// The action an elevated call is (`sudo x`, `doas x`, ...): the `elevate` wrappers.
+const ELEVATED_ACTION: &str = "shell.run.elevated";
+
+/// An elevated call is [`ELEVATED_ACTION`] (101, locked) whatever runs under it, so no dial
+/// runs it (supervisor's ruling, #587, replacing decision 1's "classify-inner"). A command
+/// under it that is as strict already keeps its own action.
+fn raise_elevated(matrix: &ActionMatrix, resolver: &dyn LevelResolver, cls: &mut Classification) {
+    if !cls.elevated {
+        return;
+    }
+    let elevated = classify_action_id(matrix, ELEVATED_ACTION, resolver);
+    if elevated.level > cls.level {
+        cls.action_id = elevated.action_id;
+        cls.about = elevated.about;
+        cls.level = elevated.level;
+        cls.shipped_level = elevated.shipped_level;
+        cls.level_source = elevated.level_source;
+        cls.traits.extend(elevated.traits);
+    }
 }
 
 /// Evaluates a multi-action step and returns the winning (highest effective level) classification.
@@ -1837,7 +2102,8 @@ fn canonicalize_with_suffix(path: &Path, ctx: &MatchContext) -> Option<PathBuf> 
 }
 
 /// Expands shell glob wildcards (`*`, `?`, `[...]`, `**`) against the real filesystem within the
-/// per-classification path budget (512 expanded / 2048 total evals) so globs traversing symlinks
+/// per-classification path budget (512 expanded / 2048 total evals, charged for each entry a
+/// segment matches; the entries it lists are capped apart at 65,536) so globs traversing symlinks
 /// (e.g. `src/*/hl/.zshrc`, `rm -rf src/*/hl/*`, `cat src/*/*/.ssh/*`) evaluate every matched path.
 /// If the literal prefix does not exist on disk (e.g. a virtual root in unit tests) or nothing
 /// matches before hitting an existing directory, falls back to `[resolved]` cleanly. Exceeding the
@@ -1902,7 +2168,7 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                 }
             }
             while let Some(dir) = queue.pop_front() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
+                let Ok(entries) = super::read_meter::read_dir(&dir) else {
                     continue;
                 };
                 for entry in entries.flatten() {
@@ -1933,7 +2199,10 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                 if ctx.charge_path_budget(1, false) {
                     return Vec::new();
                 }
-                let Ok(entries) = std::fs::read_dir(&dir) else {
+                let Some(listed) = glob_segment_matches(&dir, &seg, allow_dot, ctx) else {
+                    return Vec::new();
+                };
+                let Some(names) = listed else {
                     if is_last {
                         if ctx.charge_path_budget(1, true) {
                             return Vec::new();
@@ -1943,19 +2212,13 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                     continue;
                 };
                 let mut matched_any = false;
-                for entry in entries.flatten() {
+                for name_os in names.iter() {
+                    // Only an entry the segment matches is a path evaluation (and only that one
+                    // is ever `stat`ed); the listing itself was bounded on its own.
                     if ctx.charge_path_budget(1, false) {
                         return Vec::new();
                     }
-                    let name_os = entry.file_name();
-                    let name = name_os.to_string_lossy();
-                    if name.starts_with('.') && !allow_dot {
-                        continue;
-                    }
-                    if !path_seg_glob_match(&seg, &name) {
-                        continue;
-                    }
-                    let ep = dir.join(&name_os);
+                    let ep = dir.join(name_os);
                     if !is_last && !std::fs::metadata(&ep).is_ok_and(|m| m.is_dir()) {
                         continue;
                     }
@@ -2018,6 +2281,50 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
             }
         })
         .collect()
+}
+
+/// The names in `dir` that the glob segment `seg` matches (a dot-named entry only when
+/// `allow_dot`), in listing order: `Some(None)` when `dir` cannot be listed, `None` when listing
+/// it would pass [`MAX_GLOB_DIR_SCAN_ENTRIES`] (the budget is then marked exceeded). Each entry
+/// listed, matched or not, is charged to that cap once per classification: the result is kept,
+/// so judging the same glob again (every pass over a command does) lists nothing.
+#[allow(clippy::option_option)]
+fn glob_segment_matches(
+    dir: &Path,
+    seg: &str,
+    allow_dot: bool,
+    ctx: &MatchContext,
+) -> Option<Option<Arc<Vec<std::ffi::OsString>>>> {
+    let key = (dir.to_path_buf(), seg.to_owned());
+    if let Ok(s) = ctx.eval_state.lock() {
+        if let Some(hit) = s.glob_match_cache.get(&key) {
+            return Some(hit.clone());
+        }
+    }
+    let listed = match super::read_meter::read_dir(dir) {
+        Err(_) => None,
+        Ok(entries) => {
+            let mut names = Vec::new();
+            for entry in entries.flatten() {
+                if ctx.charge_glob_scan() {
+                    return None;
+                }
+                let name_os = entry.file_name();
+                let name = name_os.to_string_lossy();
+                if name.starts_with('.') && !allow_dot {
+                    continue;
+                }
+                if path_seg_glob_match(seg, &name) {
+                    names.push(name_os);
+                }
+            }
+            Some(Arc::new(names))
+        }
+    };
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.glob_match_cache.insert(key, listed.clone());
+    }
+    Some(listed)
 }
 
 /// Resolves `raw` logically while respecting `ctx.pwd_tainted` / `ctx.home_tainted` (set after
@@ -2090,6 +2397,9 @@ fn resolve_logical_paths_ctx(
 fn normalize_path(path: &Path) -> PathBuf {
     if let Some(p) = plat_path::normalized(path) {
         return p;
+    }
+    if cfg!(windows) && plat_path::is_verbatim(path) {
+        return path.to_path_buf();
     }
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -3865,6 +4175,8 @@ fn is_in_simple_subset(command: &str) -> bool {
     }
     let mut i = 0usize;
     let mut at_cmd_start = true;
+    // Inside an `echo`'s words: a `[…]` glob there only changes what it prints.
+    let mut echo_args = false;
 
     let is_boundary = |idx: usize| -> bool {
         bytes
@@ -3888,12 +4200,14 @@ fn is_in_simple_subset(command: &str) -> bool {
         if b == b'\n' || b == b';' {
             i += 1;
             at_cmd_start = true;
+            echo_args = false;
             continue;
         }
         if b == b'&' {
             if bytes.get(i + 1) == Some(&b'&') {
                 i += 2;
                 at_cmd_start = true;
+                echo_args = false;
                 continue;
             }
             // Only `&>/dev/null` or `&> /dev/null` is allowed for `&>`.
@@ -3915,6 +4229,7 @@ fn is_in_simple_subset(command: &str) -> bool {
             if bytes.get(i + 1) == Some(&b'|') {
                 i += 2;
                 at_cmd_start = true;
+                echo_args = false;
                 continue;
             }
             if bytes.get(i + 1) == Some(&b'&') {
@@ -3923,6 +4238,7 @@ fn is_in_simple_subset(command: &str) -> bool {
             }
             i += 1;
             at_cmd_start = true;
+            echo_args = false;
             continue;
         }
 
@@ -3984,14 +4300,14 @@ fn is_in_simple_subset(command: &str) -> bool {
             while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
                 i += 1;
             }
-            if parse_simple_word(bytes, &mut i).is_none() {
+            if parse_simple_word(bytes, &mut i, false).is_none() {
                 return false;
             }
             continue;
         }
 
         // Parse a simple word and enforce word/glob/reserved-word rules.
-        let Some((word, saw_quotes)) = parse_simple_word(bytes, &mut i) else {
+        let Some((word, saw_quotes)) = parse_simple_word(bytes, &mut i, echo_args) else {
             return false;
         };
         // Reject any unlisted fd-prefixed redirection like `3>foo` or `0<bar`.
@@ -4035,6 +4351,7 @@ fn is_in_simple_subset(command: &str) -> bool {
                 return false;
             }
             at_cmd_start = false;
+            echo_args = !saw_quotes && word == "echo";
         }
     }
 
@@ -4043,8 +4360,9 @@ fn is_in_simple_subset(command: &str) -> bool {
 
 /// Parses one word in the A' simple-subset grammar, enforcing allowed characters, quote rules
 /// (no `\`, `$(`, `${`, or backtick inside `"..."`), plain `$NAME` variable syntax, and the
-/// last-segment non-dot glob restriction.
-fn parse_simple_word(bytes: &[u8], idx: &mut usize) -> Option<(String, bool)> {
+/// last-segment non-dot glob restriction. With `brackets`, an unquoted `[` or `]` is a glob
+/// character too.
+fn parse_simple_word(bytes: &[u8], idx: &mut usize, brackets: bool) -> Option<(String, bool)> {
     let mut i = *idx;
     if i >= bytes.len() {
         return None;
@@ -4116,7 +4434,7 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize) -> Option<(String, bool)> {
             }
             continue;
         }
-        if b == b'*' || b == b'?' {
+        if b == b'*' || b == b'?' || (brackets && matches!(b, b'[' | b']')) {
             saw_any = true;
             unquoted_glob_positions.push(word.len());
             word.push(b as char);
@@ -4902,6 +5220,8 @@ struct ParsedSegment {
     argv: Vec<String>,
     /// Per word of `argv`: whether it used dynamic shell syntax.
     argv_dynamic: Vec<bool>,
+    /// Per word: an expansion outside quotes, a glob character outside quotes.
+    argv_unquoted: Vec<(bool, bool)>,
     argv_starts_with_var: Vec<bool>,
     argv_starts_with_glob: Vec<bool>,
     output_targets: Vec<String>,
@@ -4918,6 +5238,10 @@ struct RawShellToken {
     has_dynamic_syntax: bool,
     starts_with_var: bool,
     starts_with_glob: bool,
+    /// An expansion outside quotes anywhere in the word: the shell splits its value into words.
+    unquoted_dynamic: bool,
+    /// A glob character outside quotes anywhere in the word.
+    unquoted_glob: bool,
 }
 
 /// Matches an unquoted redirection operator at the start of `rest`, including fd-prefixed forms
@@ -4928,13 +5252,10 @@ fn match_redirect_op(rest: &str, at_token_start: bool) -> Option<&str> {
         let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 && digits <= 3 {
             let after = &rest[digits..];
-            for op in [">>&", ">&", "<&", "<>", ">>", ">|", ">", "<"] {
+            for op in [">>&", ">|&", ">&", "<&", "<>", ">>", ">|", ">", "<"] {
                 if let Some(after_op) = after.strip_prefix(op) {
                     if matches!(op, ">&" | "<&") {
-                        let fd_len = after_op
-                            .bytes()
-                            .take_while(|b| b.is_ascii_digit() || *b == b'-')
-                            .count();
+                        let fd_len = fd_word_len(after_op);
                         if fd_len > 0
                             && after_op
                                 .as_bytes()
@@ -4952,10 +5273,7 @@ fn match_redirect_op(rest: &str, at_token_start: bool) -> Option<&str> {
     // Unprefixed `>&` followed by pure digits or `-` (e.g. `>&2`, `>&-`) is an fd dup;
     // `>&WORD` with a non-numeric target (e.g. `>&~/.zshrc`, `>& ~/.zshrc`) is a file redirect.
     if let Some(after_op) = rest.strip_prefix(">&") {
-        let fd_len = after_op
-            .bytes()
-            .take_while(|b| b.is_ascii_digit() || *b == b'-')
-            .count();
+        let fd_len = fd_word_len(after_op);
         if fd_len > 0
             && after_op
                 .as_bytes()
@@ -4966,10 +5284,23 @@ fn match_redirect_op(rest: &str, at_token_start: bool) -> Option<&str> {
         }
         return Some(">&");
     }
-    ["&>>", "&>|", "&>", "<<<", "<>", ">>", ">|", ">", "<"]
-        .iter()
-        .find(|&&op| rest.starts_with(op))
-        .copied()
+    // zsh's `>>&FILE` and `>|&FILE` send both outputs to the file: never a duplication.
+    [
+        "&>>", "&>|", "&>", "<<<", ">>&", ">|&", "<>", ">>", ">|", ">", "<",
+    ]
+    .iter()
+    .find(|&&op| rest.starts_with(op))
+    .copied()
+}
+
+/// The length of the descriptor a `>&`/`<&` duplicates or closes at the start of `s`: one
+/// `-`, or the digits there (never both: `>&1-2` and `>&2-` name files).
+fn fd_word_len(s: &str) -> usize {
+    if s.starts_with('-') {
+        1
+    } else {
+        s.bytes().take_while(u8::is_ascii_digit).count()
+    }
 }
 
 /// Tokenizes a shell segment while preserving unquoted redirection operators (`<<<`, `<>`, `1<>`,
@@ -4984,6 +5315,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
     let mut tok_dynamic = false;
     let mut tok_starts_var = false;
     let mut tok_starts_glob = false;
+    let mut tok_unquoted = (false, false);
     // The character at byte `i` and its length. `i` only ever moves by whole characters, so
     // it stays on a character boundary: a multi-byte character is pushed whole, never as
     // its bytes, and slicing at `i` cannot panic.
@@ -4999,7 +5331,8 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                  has_token: &mut bool,
                  tok_dynamic: &mut bool,
                  tok_starts_var: &mut bool,
-                 tok_starts_glob: &mut bool| {
+                 tok_starts_glob: &mut bool,
+                 tok_unquoted: &mut (bool, bool)| {
         if *has_token {
             out.push(RawShellToken {
                 text: std::mem::take(cur),
@@ -5007,11 +5340,14 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 has_dynamic_syntax: *tok_dynamic,
                 starts_with_var: *tok_starts_var,
                 starts_with_glob: *tok_starts_glob,
+                unquoted_dynamic: tok_unquoted.0,
+                unquoted_glob: tok_unquoted.1,
             });
             *has_token = false;
             *tok_dynamic = false;
             *tok_starts_var = false;
             *tok_starts_glob = false;
+            *tok_unquoted = (false, false);
         }
     };
 
@@ -5025,6 +5361,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 &mut tok_dynamic,
                 &mut tok_starts_var,
                 &mut tok_starts_glob,
+                &mut tok_unquoted,
             );
             i += 1;
             continue;
@@ -5139,6 +5476,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 &mut tok_dynamic,
                 &mut tok_starts_var,
                 &mut tok_starts_glob,
+                &mut tok_unquoted,
             );
             out.push(RawShellToken {
                 text: op.to_owned(),
@@ -5146,6 +5484,8 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 has_dynamic_syntax: false,
                 starts_with_var: false,
                 starts_with_glob: false,
+                unquoted_dynamic: false,
+                unquoted_glob: false,
             });
             i += op.len();
             continue;
@@ -5162,6 +5502,10 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
         }
         if b == b'$' || b == b'`' {
             tok_dynamic = true;
+            tok_unquoted.0 = true;
+        }
+        if matches!(b, b'*' | b'?' | b'[') {
+            tok_unquoted.1 = true;
         }
         has_token = true;
         let (c, n) = at(i);
@@ -5175,6 +5519,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
         &mut tok_dynamic,
         &mut tok_starts_var,
         &mut tok_starts_glob,
+        &mut tok_unquoted,
     );
     out
 }
@@ -5185,6 +5530,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
     let raw_tokens = split_tokens_with_redirects(segment);
     let mut argv = Vec::new();
     let mut argv_dynamic = Vec::new();
+    let mut argv_unquoted = Vec::new();
     let mut argv_starts_with_var = Vec::new();
     let mut argv_starts_with_glob = Vec::new();
     let mut output_targets = Vec::new();
@@ -5197,8 +5543,11 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
         if tok.is_op {
             let op = tok.text.as_str();
             let op_core = op.trim_start_matches(|c: char| c.is_ascii_digit());
-            // Pure fd duplication like `2>&1`, `1>&2`, `3<&0` -> no file target.
-            if (op_core.starts_with(">&") || op_core.starts_with("<&")) && op_core.len() > 2 {
+            // Pure fd duplication like `2>&1`, `1>&2`, `3<&0`, `2>&-` -> no file target.
+            if (op_core.starts_with(">&") || op_core.starts_with("<&"))
+                && op_core.len() > 2
+                && fd_word_len(&op_core[2..]) == op_core.len() - 2
+            {
                 i += 1;
                 continue;
             }
@@ -5229,11 +5578,11 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
                         continue;
                     }
                 }
-                ">" | ">>" | ">|" | "&>" | "&>>" | "&>|" | ">&" => {
+                ">" | ">>" | ">|" | "&>" | "&>>" | "&>|" | ">&" | ">>&" | ">|&" => {
                     if let Some(target) = raw_tokens.get(i + 1) {
                         let is_fd_target = op_core == ">&"
                             && !target.text.is_empty()
-                            && target.text.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+                            && fd_word_len(&target.text) == target.text.len();
                         if !is_fd_target
                             && !matches!(
                                 target.text.as_str(),
@@ -5252,6 +5601,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
         }
         argv.push(tok.text.clone());
         argv_dynamic.push(tok.has_dynamic_syntax);
+        argv_unquoted.push((tok.unquoted_dynamic, tok.unquoted_glob));
         argv_starts_with_var.push(tok.starts_with_var);
         argv_starts_with_glob.push(tok.starts_with_glob);
         i += 1;
@@ -5267,6 +5617,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
     ParsedSegment {
         argv,
         argv_dynamic,
+        argv_unquoted,
         argv_starts_with_var,
         argv_starts_with_glob,
         output_targets,
@@ -5283,6 +5634,22 @@ fn classify_bash(
     map: &CommandMap,
     resolver: &dyn LevelResolver,
 ) -> Classification {
+    // Nesting past what any reader walks is `shell.oversize` before one runs: every reader of
+    // the text, this pass's and the older parser's, recurses into what is nested, and a
+    // command thousands of levels deep would end the process.
+    let nested = super::normalize::nesting_depth(&super::normalize::join_continuations(command));
+    if nested > super::normalize::MAX_NESTING {
+        return unreadable(
+            matrix,
+            resolver,
+            SHELL_OVERSIZE,
+            "<size>",
+            format!(
+                "limit: nesting deeper than {}",
+                super::normalize::MAX_NESTING
+            ),
+        );
+    }
     // With an empty map every command is the fallback anyway; keep that path exactly as it was.
     if map.is_empty() {
         return classify_bash_depth(matrix, ctx, command, map, resolver, 0);
@@ -5300,44 +5667,72 @@ fn classify_bash(
                 reason: "empty".to_owned(),
                 raised_by: None,
                 net: None,
+                options: Vec::new(),
+                arg_kinds: Vec::new(),
+                opaque_cause: None,
+                text: None,
+                prefixed: false,
+                positionals: Vec::new(),
+                inline_code: false,
             }];
             return cls;
         }
     }
     let start_cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-    // A script past the size cap is never lexed: the whole command is `unknown` (101). Otherwise
-    // it is lexed once, and a list the shell itself refuses (`ls |`, `ls ; ; ls`) fails closed.
-    let split = (command.len() <= MAX_BASH_SCRIPT_BYTES)
-        .then(|| super::normalize::split(command, ctx.scratch_root.as_deref(), start_cwd));
-    if let None | Some(super::normalize::Split::Malformed) = split {
-        let mut cls = unknown_classification(1);
-        let what = if split.is_none() {
-            "<size>"
-        } else {
-            "<syntax>"
-        };
-        cls.part_decisions = vec![PartDecision {
-            command: what.to_owned(),
-            subcommand: None,
-            action_id: cls.action_id.clone(),
-            level: cls.level,
-            reason: "unknown".to_owned(),
-            raised_by: None,
-            net: None,
-        }];
-        return cls;
+    // The shell removes a backslash-newline before it reads anything else, so every reader
+    // below sees the command with its line continuations joined.
+    let joined_src = super::normalize::join_continuations(command);
+    let command: &str = &joined_src;
+    // A script past the size cap is never lexed: it is `shell.oversize` (101).
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return unreadable(
+            matrix,
+            resolver,
+            SHELL_OVERSIZE,
+            "<size>",
+            format!("limit: over {MAX_BASH_SCRIPT_BYTES} bytes"),
+        );
     }
-    // Text the normalizer does not read (a `case`, a function, a line break inside a word, a
-    // shape it refuses) never runs at any dial: it keeps main's parser's decision only when that
-    // is already 101, and is otherwise `unknown` (101).
-    let unread = matches!(split, Some(super::normalize::Split::Unread));
-    // The 16 KB cap is on the command text that runs: a heredoc body is data the normalizer
-    // drops, so a long `cat >> test/a.js <<'EOF'` is decided like the same write through Edit.
-    let flat = match split {
-        Some(super::normalize::Split::Parts(f)) if f.joined().len() <= MAX_BASH_COMMAND_BYTES => {
-            Some(f)
+    // A list the shell itself refuses (`ls |`, `ls ; ; ls`, an unclosed quote) is
+    // `shell.invalid` with its parse error; valid shell past a limit is `shell.oversize`.
+    let mut unsupported = None;
+    let flat = match super::normalize::split(command, ctx.scratch_root.as_deref(), start_cwd) {
+        super::normalize::Split::Unread(super::normalize::Why::Syntax(error)) => {
+            return unreadable(
+                matrix,
+                resolver,
+                SHELL_INVALID,
+                "<invalid>",
+                format!("syntax: {error}"),
+            );
         }
-        _ => None,
+        super::normalize::Split::Unread(super::normalize::Why::Limit(what)) => {
+            unsupported = Some((SHELL_OVERSIZE, "<size>", format!("limit: {what}"), None));
+            None
+        }
+        super::normalize::Split::Unread(super::normalize::Why::Unsupported(what)) => {
+            unsupported = Some((
+                SHELL_OPAQUE,
+                "<unread>",
+                format!("unread: {what}"),
+                Some(OpaqueCause::UnmodeledShape),
+            ));
+            None
+        }
+        super::normalize::Split::Unread(super::normalize::Why::Dynamic(what)) => {
+            unsupported = Some((
+                SHELL_OPAQUE,
+                "<dynamic>",
+                format!("dynamic: {what}"),
+                Some(OpaqueCause::DynamicEvaluation),
+            ));
+            None
+        }
+        // The 16 KB cap is on the command text that runs: a heredoc body is data the
+        // normalizer drops, so a long `cat >> test/a.js <<'EOF'` is decided like the same
+        // write through Edit.
+        super::normalize::Split::Parts(f) if f.joined().len() <= MAX_BASH_COMMAND_BYTES => Some(f),
+        super::normalize::Split::Parts(_) => None,
     };
     let joined = flat.as_ref().map(|f| f.joined());
     let mut whole = classify_bash_depth(
@@ -5348,57 +5743,39 @@ fn classify_bash(
         resolver,
         0,
     );
-    // A process substitution (`<(…)`, `>(…)`) is outside the normalizer, so main's parser read
-    // the line without the run's scratch folder: a read or write "outside" it names may be only
-    // `$TMPDIR`. Such a line is opaque, and named so, at the higher of the two levels; the parts
-    // main's parser found stay in the audit. Any other reading (a secret sent out, a script
-    // fetched and run) keeps its own name, or is `unknown` below.
-    if unread
-        && strip_process_substitutions(command) != command
-        && matches!(
-            whole.action_id.as_str(),
-            "fs.write.outside" | "fs.read.outside"
-        )
-    {
-        if let Some(act) = matrix.action_by_id(SHELL_OPAQUE) {
-            let mut cls =
-                build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
-            cls.level = cls.level.max(whole.level);
-            let mut parts = vec![PartDecision {
-                command: "<process_substitution>".to_owned(),
-                subcommand: None,
-                action_id: cls.action_id.clone(),
-                level: cls.level,
-                reason: SHELL_OPAQUE.to_owned(),
-                raised_by: None,
-                net: None,
-            }];
-            parts.extend(whole.part_decisions);
-            cls.part_decisions = parts;
-            return cls;
+    // Valid shell in a shape the reader does not model yet, or past one of its limits, never
+    // runs at any dial: it keeps main's parser's decision only when that already always asks
+    // under a name of its own, and is otherwise `shell.opaque` (101) with what was not read, or
+    // `shell.oversize` (101) with the limit. Each unread shape is a reader defect; the watch
+    // query (`scripts/unread-shell.py`) lists them.
+    // Why the reader left the script unread, for an opaque part of the older reading it keeps.
+    let mut reader_cause = None;
+    if let Some((action_id, part, reason, cause)) = unsupported {
+        if whole.level < ALWAYS_HUMAN || whole.action_id == "unknown" {
+            let opaque = cause.map(|c| (c, Some(command)));
+            return unreadable_opaque(matrix, resolver, action_id, part, reason, opaque);
         }
-    }
-    if unread && whole.level < 101 {
-        let mut cls = unknown_classification(1);
-        cls.part_decisions = vec![PartDecision {
-            command: "<unread>".to_owned(),
-            subcommand: None,
-            action_id: cls.action_id.clone(),
-            level: cls.level,
-            reason: "unknown".to_owned(),
-            raised_by: None,
-            net: None,
-        }];
-        return cls;
+        reader_cause = cause;
     }
 
     let mut part_ctx = ctx.clone();
     part_ctx.log_fallbacks = false;
+    // The parts are read on a budget of their own: the whole-command pass above spent the
+    // shared one, and a part should not be named oversize because the line it sits in was
+    // long. The caches stay, so repeated parts are not walked again.
+    if let Ok(mut st) = part_ctx.eval_state.lock() {
+        st.restart_budget();
+    }
     let mut parts: Vec<PartDecision> = Vec::new();
     match &flat {
         // One part with no `cd`: the whole command is that part.
         Some(f) if f.parts.len() == 1 && literal_cd_target(&f.parts[0].text).is_none() => {
-            parts.push(part_decision(matrix, &f.parts[0].text, &whole));
+            let mut d = part_decision(matrix, &f.parts[0].text, &whole);
+            if f.parts[0].line_breaks {
+                let semis = f.parts[0].semis.as_deref();
+                hold_line_breaks(matrix, &part_ctx, map, resolver, semis, false, &mut d);
+            }
+            parts.push(d);
             redirect_parts(
                 matrix,
                 &part_ctx,
@@ -5409,6 +5786,12 @@ fn classify_bash(
             );
         }
         Some(f) => {
+            // Each part is read on its own, from its text, whether it reads a pipe, whether it
+            // held a line break, and where it runs: a part repeated in the same folder
+            // (`rg foo src` 250 times) is read once.
+            type Seen<'a> =
+                HashMap<(&'a str, bool, Option<Option<&'a str>>, Option<PathBuf>), Range<usize>>;
+            let mut seen: Seen<'_> = HashMap::new();
             for p in &f.parts {
                 // Track `cd` so each part is placed where it runs (details only: the level
                 // comes from the whole command above).
@@ -5429,10 +5812,28 @@ fn classify_bash(
                             reason: "rule".to_owned(),
                             raised_by: None,
                             net: None,
+                            options: Vec::new(),
+                            arg_kinds: Vec::new(),
+                            opaque_cause: None,
+                            text: None,
+                            prefixed: false,
+                            positionals: Vec::new(),
+                            inline_code: false,
                         });
                     }
                     continue;
                 }
+                let key = (
+                    p.text.as_str(),
+                    p.sep == "|",
+                    p.line_breaks.then_some(p.semis.as_deref()),
+                    part_ctx.cwd.clone(),
+                );
+                if let Some(earlier) = seen.get(&key) {
+                    parts.extend_from_within(earlier.clone());
+                    continue;
+                }
+                let first = parts.len();
                 let cls = if p.sep == "|" {
                     classify_bash_segment(
                         matrix,
@@ -5447,8 +5848,15 @@ fn classify_bash(
                 } else {
                     classify_bash_depth(matrix, &part_ctx, &p.text, map, resolver, 0)
                 };
-                parts.push(part_decision(matrix, &p.text, &cls));
+                let mut d = part_decision(matrix, &p.text, &cls);
+                if p.line_breaks {
+                    let semis = p.semis.as_deref();
+                    let piped = p.sep == "|";
+                    hold_line_breaks(matrix, &part_ctx, map, resolver, semis, piped, &mut d);
+                }
+                parts.push(d);
                 redirect_parts(matrix, &part_ctx, &p.text, map, resolver, &mut parts);
+                seen.insert(key, first..parts.len());
             }
         }
         None => parts.push(part_decision(matrix, command, &whole)),
@@ -5537,7 +5945,17 @@ fn classify_bash(
             reason,
             raised_by,
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
+            opaque_cause: None,
+            text: None,
+            prefixed: false,
+            positionals: Vec::new(),
+            inline_code: false,
         });
+    }
+    for p in parts.iter_mut().filter(|p| p.action_id == SHELL_OPAQUE) {
+        p.opaque_cause = reader_cause.or(p.opaque_cause);
     }
     whole.part_decisions = parts;
     if whole.net_target.is_none() {
@@ -6074,6 +6492,13 @@ fn redirect_parts(
             reason: "redirect".to_owned(),
             raised_by: raised_by(&cls),
             net: None,
+            options: Vec::new(),
+            arg_kinds: Vec::new(),
+            opaque_cause: None,
+            text: None,
+            prefixed: false,
+            positionals: Vec::new(),
+            inline_code: false,
         });
     }
 }
@@ -6154,7 +6579,42 @@ fn raised_by(cls: &Classification) -> Option<String> {
         .then(|| "network".to_owned())
 }
 
-/// What one flattened part is, from its own classification.
+/// A part whose program words held line breaks (written as spaces, see
+/// `normalize::Part::line_breaks`): in a sed, awk or perl program a line break can end a command
+/// (`sed -n '1p<LF>w /tmp/x'` writes `/tmp/x`), so the one-line text the map read is not exactly
+/// what runs. The part is read again with each of those line breaks written as `;` (`semis`),
+/// the higher reading decides, and it is held at `shell.run`'s level or above.
+fn hold_line_breaks(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    map: &CommandMap,
+    resolver: &dyn LevelResolver,
+    semis: Option<&str>,
+    piped: bool,
+    d: &mut PartDecision,
+) {
+    if let Some(text) = semis {
+        let cls = if piped {
+            classify_bash_segment(matrix, ctx, text, true, &BTreeSet::new(), map, resolver, 0)
+        } else {
+            classify_bash_depth(matrix, ctx, text, map, resolver, 0)
+        };
+        let alt = part_decision(matrix, text, &cls);
+        if alt.level > d.level {
+            *d = alt;
+            d.raised_by = Some("line_breaks".to_owned());
+        }
+    }
+    if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+        if d.level < floor {
+            d.level = floor;
+            d.raised_by = Some("line_breaks".to_owned());
+        }
+    }
+}
+
+/// What one flattened part is, from its own classification. A `shell.opaque` part keeps why
+/// ([`OpaqueCause`]): the one its classification recorded, or an unmodelled shape.
 fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> PartDecision {
     let parsed = parse_segment_redirects(text);
     let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
@@ -6170,6 +6630,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
             cls.level,
         )
     });
+    let shape_subcommand_given = shape.subcommand.is_some();
     let fallback = matches!(cls.matched_by, MatchedBy::Fallback)
         && (is_r3_fallback_action(&cls.action_id) || cls.action_id == "unknown");
     // An env prefix or an elevated wrapper disqualifies the map but is not opaque: it keeps the
@@ -6177,6 +6638,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
     // refuses) is `shell.opaque`.
     let opaque = stripped.opaque
         || is_stdin_shell_interpreter(matrix, text)
+        || sources_unread_script(&stripped.argv)
         || shape.rejection_reason == MapRejectionReason::GrammarRejected && fallback;
     let (action_id, level, reason) = if fallback && opaque {
         let lvl = matrix
@@ -6217,6 +6679,12 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
     } else {
         raised_by(cls)
     };
+    let opaque_cause = (action_id == SHELL_OPAQUE).then(|| {
+        cls.part_decisions
+            .iter()
+            .find_map(|p| p.opaque_cause)
+            .unwrap_or(OpaqueCause::UnmodeledShape)
+    });
     PartDecision {
         command: shape.command,
         subcommand: shape.subcommand,
@@ -6225,7 +6693,47 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         reason,
         raised_by: raised,
         net: cls.net.clone(),
+        options: shape.options,
+        arg_kinds: shape.arg_kinds,
+        opaque_cause,
+        text: Some(text.to_owned()),
+        prefixed: !stripped.env_assignments.is_empty()
+            || stripped.saw_nohup
+            || stripped.stripped_wrapper
+            || stripped.elevated
+            || stripped.chdir_override.is_some(),
+        positionals: positional_words(&stripped.argv, shape_subcommand_given),
+        inline_code: cls.matched_form_id.as_deref().is_some_and(runs_inline_code),
     }
+}
+
+/// A command-map form whose program text is inline or piped in: `*.eval` (`node -e`/`-p`,
+/// `python3 -c`, `perl -e`) or `*.stdin` (`… | python3 -`, `… | node`).
+fn runs_inline_code(form_id: &str) -> bool {
+    form_id.ends_with(".eval") || form_id.ends_with(".stdin")
+}
+
+/// The words [`build_command_shape`] counts as `positional`, as written: after the program
+/// (and its subcommand, when the shape names one), every word that is not an option, every
+/// word after `--`, and the value of a `--name=value` option.
+fn positional_words(argv: &[String], has_subcommand: bool) -> Vec<String> {
+    let mut after_dd = false;
+    argv.iter()
+        .skip(if has_subcommand { 2 } else { 1 })
+        .filter_map(|tok| {
+            if !after_dd && tok == "--" {
+                after_dd = true;
+                return None;
+            }
+            if after_dd || !tok.starts_with('-') || tok == "-" {
+                return Some(tok.clone());
+            }
+            // A value after `=` (`--target-dir=sub`) is an argument too.
+            tok.strip_prefix("--")
+                .and_then(|t| t.split_once('='))
+                .map(|(_, v)| v.to_owned())
+        })
+        .collect()
 }
 
 /// Evaluates env assignments (prefix `VAR=val cmd`, `env VAR=val cmd`, `export VAR=val`) against
@@ -7045,6 +7553,18 @@ fn extract_literal_pipe_payload(matrix: &ActionMatrix, seg: &str) -> Option<Stri
     }
 }
 
+/// Returns true for `source`/`.` of a script whose name is only known while the command runs: a
+/// variable (`source $x`) or a process substitution (`source <(curl …)`). Like `bash <(curl …)`,
+/// the script's text is unread.
+fn sources_unread_script(argv: &[String]) -> bool {
+    let mut args = argv.iter().map(String::as_str);
+    if !matches!(args.next(), Some("source" | ".")) {
+        return false;
+    }
+    args.find(|a| *a != "--")
+        .is_some_and(|script| script.contains('$') || script == super::normalize::PROCESS_PIPE)
+}
+
 /// Returns true if `seg` invokes a shell interpreter reading commands from stdin (e.g. `| sh`, `| bash`).
 fn is_stdin_shell_interpreter(matrix: &ActionMatrix, seg: &str) -> bool {
     let parsed = parse_segment_redirects(seg);
@@ -7068,16 +7588,19 @@ fn classify_bash_depth(
     depth: usize,
 ) -> Classification {
     if ctx.is_path_budget_exceeded() {
-        return unknown_classification(1);
+        return oversize(matrix, resolver, "more paths than one decision walks");
     }
     let trimmed = trim_shell_ws(command);
     if trimmed.is_empty() {
         return bash_fallback(matrix, ctx, resolver, false, false, 0, 1);
     }
     // Per "never lower because of incomplete understanding", hitting a hard complexity cap
-    // returns `unknown` (101) immediately so nothing past the cap can ever be hidden at 85.
-    if depth > MAX_SHELL_RECURSION || trimmed.len() > MAX_BASH_COMMAND_BYTES {
-        return unknown_classification(1);
+    // returns `shell.oversize` (101) immediately so nothing past the cap can ever be hidden at 85.
+    if depth > MAX_SHELL_RECURSION {
+        return oversize(matrix, resolver, "nesting deeper than 8");
+    }
+    if trimmed.len() > MAX_BASH_COMMAND_BYTES {
+        return oversize(matrix, resolver, "over 16384 bytes once split into parts");
     }
     // A' positive simple-subset gate: anything outside the strict simple subset (compound
     // keywords, subshells/groups, lone `&`, `|&`, substitutions, `${...}`, `$'...'`/`$"..."`,
@@ -7160,12 +7683,16 @@ fn classify_bash_depth(
     // Recursively classify any embedded `$(...)`, backticks, `<(...)`, or `>(...)` substitutions.
     let (substitutions, subs_exceeded) = extract_shell_substitutions(effective_cmd);
     if subs_exceeded {
-        return unknown_classification(1);
+        return oversize(
+            matrix,
+            resolver,
+            "more than 64 substitutions in one command",
+        );
     }
 
     let (segments, _saw_background_amp) = split_shell_segments(effective_cmd);
     if segments.len() > MAX_BASH_SEGMENTS {
-        return unknown_classification(u16::try_from(segments.len()).unwrap_or(u16::MAX));
+        return oversize(matrix, resolver, "more than 256 commands");
     }
 
     // Whole-command patterns that span pipes or backgrounding (e.g. `curl ... | sh`, `curl |& sh`,
@@ -7340,6 +7867,7 @@ fn classify_bash_depth(
             }
             if cd_had_file_write {
                 prior_mutated_general = true;
+                other_change = true;
             }
             // H18 + Round 15: Never drop prior cwds across `||`/`;`, env-prefixed `cd`, or when the
             // target is not a verified existing readable directory inside `run_root`. On a pure
@@ -7465,10 +7993,17 @@ fn classify_bash_depth(
                     && git_hooks_present(&current_ctx);
             let in_run = seg_cls.scope == ActionScope::Run && !seg_cls.elevated;
             let in_run_action = S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
-            let check_in_run = SANDBOX_CONFINES_CHECK_READS
-                && in_run
+            // Only on macOS and Linux is the verified sandbox proven to keep a script the check
+            // runs from reading outside the run, even through a link it places there
+            // (`tamma-sandbox` `a_script_written_into_the_run_reads_nothing_outside_even_through_links`):
+            // only there does the confirmed check's in-run redirect not floor (S1). Elsewhere the
+            // floor stays, verified or not.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let check_in_run = in_run
                 && seg_cls.action_id == "test.run"
-                && redirects_write_only_in_run(matrix, &current_ctx, seg_clean, resolver);
+                && redirects_write_only_in_scratch(matrix, &current_ctx, seg_clean, resolver);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let check_in_run = false;
             seg_in_run_only &=
                 (in_run && in_run_action) || (current_ctx.sandbox_verified && check_in_run);
             seg_in_run_only_if_sandboxed &= (in_run && in_run_action) || check_in_run;
@@ -7497,15 +8032,21 @@ fn classify_bash_depth(
 
         prior_ran_code |= seg_runs_code;
         let role = classify_s1_segment_state_role(matrix, seg_clean);
-        // A change by anything but the sandboxed check's redirect.
+        // A change, or code run, by anything but the sandboxed check's redirect: in a loop or
+        // in the background it can come before the check, which then runs what it wrote.
         let spared_check =
             role == SegmentStateRole::Mutates && seg_in_run_only && !seg_in_run_only_unsandboxed;
-        other_change |= role != SegmentStateRole::None && !spared_check;
+        other_change |= !spared_check && (role != SegmentStateRole::None || seg_runs_code);
         prior_spared_check |= spared_check;
         match role {
             SegmentStateRole::None => {}
             SegmentStateRole::GitAddOrCommit if seg_in_run_only && !seg_runs_code => {}
             SegmentStateRole::GitAddOrCommit => prior_git_stage_or_commit = true,
+            // The sandboxed check's own redirect wrote only in the run's scratch folder, which no
+            // check runs (docs/spec/SHELL-WRITE-THEN-READ.md): it is not a write in the run that
+            // makes the next confirmed check run what the line wrote. `for i in 1 2; do npm test
+            // > "$TMPDIR/o$i"; done; grep … "$TMPDIR"/o*` reads as the one check does.
+            SegmentStateRole::Mutates if spared_check => {}
             SegmentStateRole::Mutates
                 if seg_in_run_only
                     && !segment_creates_link(matrix, seg_clean)
@@ -7562,7 +8103,7 @@ fn classify_bash_depth(
     }
 
     if ctx.is_path_budget_exceeded() {
-        return unknown_classification(part_count.max(1));
+        return oversize(matrix, resolver, "more paths than one decision walks");
     }
     drop(consider);
     if !in_simple_subset {
@@ -7696,13 +8237,6 @@ fn git_subcommand_name(argv: &[String]) -> Option<&str> {
 /// Each one only writes or deletes files there. Running code is not one of them: a script can
 /// make a link out of the folder that a later `cat` follows.
 const S1_IN_RUN_ACTIONS: &[&str] = &["fs.write", "fs.delete", "fs.delete.untracked", "git.commit"];
-
-/// Where the verified sandbox is proven to keep a script the check runs from reading outside the
-/// run, even through a link it places there (`tamma-sandbox` tests
-/// `a_script_written_into_the_run_reads_nothing_outside_even_through_links`, on macOS and Linux):
-/// only there does the confirmed check's in-run redirect not floor (S1). Elsewhere the floor
-/// stays, verified or not.
-const SANDBOX_CONFINES_CHECK_READS: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// Actions that run code the agent chose: a later part that names a file may meet a link the
 /// code made. The confirmed test command counts only after a write in the same command.
@@ -7870,13 +8404,24 @@ fn segment_has_file_redirect(seg_clean: &str) -> bool {
             .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
 }
 
-/// Whether every file a segment's redirections name is a plain write in the run's own folder
-/// or scratch folder, and it reads none (`npm test > "$TMPDIR/out.txt" 2>&1`). Used only when
+/// Whether `path` has another name too (a hard link; a folder always has). A missing file has none.
+/// Only asked on macOS and Linux, where the check's redirect may be spared.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn has_other_names(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.nlink() > 1)
+}
+
+/// Whether every file a segment's redirections name is a plain write in the run's scratch
+/// folder (with links followed), and it reads none
+/// (`npm test > "$TMPDIR/out.txt" 2>&1`). A write into the run's own folder is not: in a loop or
+/// in the background the check may then run what it wrote (`npm test > index.js`). Used only when
 /// the whole line runs in the verified OS sandbox: there secret paths are unreadable and writes
 /// stay in the run, so a link the check's code makes cannot lead a later read to a secret, and
 /// the confirmed check's redirect counts as a write in the run, like
 /// `cat README.md > "$TMPDIR/out.txt"`. Unsandboxed, the write-then-read floor stays.
-fn redirects_write_only_in_run(
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn redirects_write_only_in_scratch(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
     seg_clean: &str,
@@ -7898,7 +8443,23 @@ fn redirects_write_only_in_run(
             .filter(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr"))
             .all(|t| {
                 let c = classify_edit(matrix, &own_scratch_only, t, resolver);
-                c.action_id == "fs.write" && c.scope == ActionScope::Run && !c.elevated
+                // With links followed: a link left in scratch by an earlier line may point at a
+                // file the check runs. A hard link is the same file under a second name, which
+                // following links does not reveal, so a file with more than one name is not
+                // scratch.
+                let in_scratch = ctx.scratch_root.as_deref().is_some_and(|sc| {
+                    let r = resolve_logical_path_for_ctx(t, ctx.cwd.as_deref(), ctx);
+                    let canon = (
+                        canonicalize_with_suffix(&r.path, ctx),
+                        canonicalize_with_suffix(sc, ctx),
+                    );
+                    matches!(canon, (Some(cr), Some(cs))
+                        if plat_path::within(&cr, &cs) && !has_other_names(&cr))
+                });
+                c.action_id == "fs.write"
+                    && c.scope == ActionScope::Run
+                    && !c.elevated
+                    && in_scratch
             })
 }
 
@@ -8238,6 +8799,31 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
     else {
         return;
     };
+    // `export npm_config_global=true; npm i x` (or a bare assignment, or `&&`): every later npm
+    // install in this command installs for the whole computer.
+    let declares = matches!(
+        cmd0,
+        "export" | "declare" | "typeset" | "local" | "readonly"
+    );
+    let assigned = stripped
+        .env_assignments
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(
+            stripped
+                .argv
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| {
+                    (*i == 0 && stripped.argv.len() == 1)
+                        || (*i > 0 && declares && !a.starts_with('-'))
+                })
+                .filter_map(|(_, a)| split_env_assignment(a)),
+        )
+        .any(|(k, v)| npm_env_global(k, v));
+    if assigned {
+        current_ctx.npm_global_env = true;
+    }
     // LOW: Any assignment to `PWD`, `OLDPWD`, `HOME`, or `CDPATH` (bare `PWD=...`, `export`,
     // `declare`/`typeset`/`local`, or `printf -v`) taints the cwd/home model for all later
     // segments so `$PWD/...` or `~/...` deletes/writes escalate to 101 rather than staying at 85.
@@ -10526,7 +11112,7 @@ fn walk_for_escaping_symlinks(
             queue.push_back(r.raw_joined);
 
             'bfs: while let Some(dir) = queue.pop_front() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
+                let Ok(entries) = super::read_meter::read_dir(&dir) else {
                     continue;
                 };
                 for entry in entries.flatten() {
@@ -10699,6 +11285,12 @@ pub fn scan_search_dir_for_protection(
 
 /// Shared H16 sensitive-path predicate used uniformly by direct reads (`classify_read_single`),
 /// recursive search/archive walks, `git show <rev>:path`, and git-index checks.
+///
+/// A literal part keeps the path rules (secret folders anywhere, a secret file name last), so a
+/// folder named `credentials` is no secret; a part that is a pattern (`credentials*`, `.env*`)
+/// gets the shared token rule ([`tamma_sensitive_paths::secret_place`]). The token rule's
+/// allow-list holds here too: a public key (`id_rsa.pub`) is not secret unless a secret folder
+/// holds it.
 fn is_sensitive_file_path(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let name = if cfg!(windows) {
@@ -10709,37 +11301,15 @@ fn is_sensitive_file_path(path: &Path) -> bool {
         if is_env_example_file(name) {
             return false;
         }
-        if is_sensitive_filename(name) {
+        let public_key = name
+            .to_ascii_lowercase()
+            .ends_with(tamma_sensitive_paths::PUBLIC_KEY_EXTENSION);
+        if is_sensitive_filename(name) && !public_key {
             return true;
         }
     }
-    let comps: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    if comps.is_empty() {
-        return false;
-    }
-    for (idx, comp) in comps.iter().enumerate() {
-        let next = comps.get(idx + 1).map(String::as_str);
-        match comp.as_str() {
-            ".ssh" | ".aws" | ".gnupg" | ".password-store" | ".azure" => return true,
-            ".docker" if next.is_some_and(|n| n == "config.json" || n == "*") => return true,
-            ".kube" if next.is_some_and(|n| n == "config" || n == "*") => return true,
-            ".config" if next == Some("gcloud") => return true,
-            ".config"
-                if next == Some("gh")
-                    && comps.get(idx + 2).map(String::as_str) == Some("hosts.yml") =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
+    // The folder rules are the shared list's, so a folder cannot be secret here only.
+    tamma_sensitive_paths::secret_place(path)
 }
 
 /// Returns true if a `.gitignore` / `.git/info/exclude` file may contain a `!` negation rule
@@ -10876,7 +11446,7 @@ fn walk_single_root_for_sensitive_files(
     queue.push_back(root_raw.to_path_buf());
 
     'bfs: while let Some(dir) = queue.pop_front() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = super::read_meter::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -12046,6 +12616,60 @@ fn perl_is_in_place(argv: &[String]) -> bool {
     false
 }
 
+/// Whether every `-i` in `perl`'s options stands alone or ends its cluster (`-i`, `-pi`): perl
+/// reads what follows `i` in a cluster as the backup file suffix (`-pie` is `-p -ie`), which
+/// writes a file of its own beside each one edited.
+fn perl_in_place_has_no_suffix(argv: &[String]) -> bool {
+    let mut args = argv.iter().skip(1);
+    while let Some(arg) = args.next() {
+        // Switches end at `--`, `-` (standard input) or the first operand.
+        if arg == "--" || arg == "-" || !arg.starts_with('-') {
+            break;
+        }
+        if arg.starts_with("--") {
+            continue;
+        }
+        let Some((_, opt, value)) = perl_option_split(&arg[1..]) else {
+            continue;
+        };
+        // `-i` must end its word: anything after it is the backup suffix (`-pie`, `-i.bak`).
+        if opt == 'i' && !value.is_empty() {
+            return false;
+        }
+        if value.is_empty() && perl_option_takes_next_word(opt) {
+            args.next();
+        }
+    }
+    true
+}
+
+/// One word of `perl`'s short options, `-` dropped: the plain flags before the first option
+/// that reads a value, that option, and the rest of the word (its value, maybe empty). `None`
+/// when the whole word is plain flags. `-i`, `-F`, `-x`, `-C`, `-D`, `-M` and `-m` read the
+/// rest of the word (`-pie` is `-p` and `-i` with the suffix `e`; `-CI` is `-C` with `I`), as do
+/// `-V:…` and `-d:…`/`-d=…`/`-dt:…`/`-dt=…`; a bare `-V` or `-d`/`-dt` is a flag and the word
+/// goes on (`-Ves/a/b/` runs `s/a/b/`). `-e`, `-E` and `-I` read the rest, or else the next
+/// word ([`perl_option_takes_next_word`]).
+fn perl_option_split(body: &str) -> Option<(&str, char, &str)> {
+    body.char_indices().find_map(|(at, opt)| {
+        let rest = &body[at + opt.len_utf8()..];
+        let reads = match opt {
+            'e' | 'E' | 'i' | 'F' | 'x' | 'I' | 'M' | 'm' | 'C' | 'D' => true,
+            'V' => rest.starts_with(':'),
+            'd' => rest.starts_with([':', '=']) || rest.starts_with("t:") || rest.starts_with("t="),
+            _ => false,
+        };
+        reads.then(|| (&body[..at], opt, rest))
+    })
+}
+
+/// Whether perl's option `opt`, with nothing after it in its word, takes the next word as its
+/// value: only `-e`, `-E` and `-I`. (`-M`/`-m` with no module is an error, not a read of the
+/// next word.)
+fn perl_option_takes_next_word(opt: char) -> bool {
+    matches!(opt, 'e' | 'E' | 'I')
+}
+
 /// Returns `true` when `cmd0` explicitly supports `--` with path-checked operands after `--`.
 fn command_allows_double_dash_paths(cmd0: &str, argv: &[String]) -> bool {
     match cmd0 {
@@ -12133,6 +12757,154 @@ fn args_may_inject_option(
     false
 }
 
+/// What the tokenizer saw in each word of a simple command, from the program word on.
+struct WordFlags<'a> {
+    /// Any expansion (`$x`, a substitution, `$'…'`).
+    dynamic: &'a [bool],
+    /// The word starts with an expansion.
+    starts_with_var: &'a [bool],
+    /// An expansion outside quotes, a glob character outside quotes.
+    unquoted: &'a [(bool, bool)],
+}
+
+/// Programs whose operands are code they run or evaluate (a sed script, an awk program, a find
+/// expression, an interpreter's `-e`/`-c`): a value anywhere in one of their words changes it.
+const CODE_OPERANDS: &[&str] = &[
+    "sed", "gsed", "awk", "gawk", "mawk", "nawk", "find", "xargs", "perl", "ruby", "node",
+    "python", "python3", "sh", "bash", "zsh", "dash", "ksh",
+];
+
+/// Programs every option of which still only reads what it names: an unknown value that becomes
+/// one of their options leaves the action a read, its target unknown (judged as outside the
+/// project). Not `file` (`-C` writes a magic file), `tree` (`-o` writes), `sort` (`-o`), `rg`
+/// (`--pre` runs a program), or `test`/`[` (`-v 'a[$(cmd)]'` evaluates the subscript).
+pub(super) const OPTIONS_ONLY_READ: &[&str] = &[
+    "cat",
+    "ls",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "stat",
+    "du",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "nl",
+    "od",
+    "hexdump",
+    "strings",
+    "cmp",
+    "md5sum",
+    "shasum",
+    "sha1sum",
+    "sha256sum",
+];
+
+/// What a value the reader cannot know decides in one simple command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unknown {
+    /// Nothing the matcher does not already judge (no such value, or one it reads as a path).
+    Nothing,
+    /// The action itself: the command is `shell.opaque` unless it already always asks.
+    Action,
+    /// Only what a read of [`OPTIONS_ONLY_READ`] reads: it is at least `fs.read.outside`.
+    Target,
+}
+
+/// A read whose target a value the reader cannot know may name (an option such as
+/// `--file=…` included) asks as a read outside the project does; a higher reading stays.
+fn at_least_outside_read(
+    matrix: &ActionMatrix,
+    resolver: &dyn LevelResolver,
+    cls: Classification,
+) -> Classification {
+    matrix
+        .action_by_id("fs.read.outside")
+        .map(|act| build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false))
+        .filter(|outside| outside.level > cls.level)
+        .unwrap_or(cls)
+}
+
+/// Whether a value the reader cannot know (`$x`, a substitution's output, a `$'…'` string) can
+/// pick what a simple command does ([`Unknown::Action`]), or only what a read program reads
+/// ([`Unknown::Target`]). Elsewhere it is a value the program reads, and the action
+/// stands with that target unknown (`cat "$f"`, `ls "$HOME"`, `rg "x$HOME"`).
+///
+/// - The program word (left after the wrappers are stripped) picks the program when it holds
+///   such a value or a glob outside quotes (`/bin/r?`).
+/// - Past the output-only builtins (`echo`, `true`, `false`, `:`) and a typed `printf` format:
+///   - in every word of a program whose operands are code (`sed -n "1p;$x"`), even past `--`;
+///   - before the paths `--` starts, in a program that may have subcommands, since global
+///     options can put the subcommand at any word (`git -C . "pu$x"`);
+///   - before `--`, where the value can be an option (it starts the word, follows a typed `-`,
+///     or stands outside quotes, where the shell splits it into words: `find . -name a$x` with
+///     `x=' -delete'`), unless every option of the program still only reads
+///     ([`OPTIONS_ONLY_READ`]).
+fn unknown_value_picks_action(
+    cmd0: &str,
+    argv: &[String],
+    words: &WordFlags<'_>,
+    has_subcommands: bool,
+) -> Unknown {
+    let flag = |v: &[bool], idx: usize| v.get(idx).copied().unwrap_or(false);
+    // `a[1]=x` is an array assignment, not a glob.
+    let assigns = argv.first().is_some_and(|w| {
+        w.split_once('[').is_some_and(|(name, rest)| {
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && rest.contains("]=")
+        })
+    });
+    let glob = words.unquoted.first().is_some_and(|u| u.1) && !assigns;
+    if flag(words.dynamic, 0) || glob {
+        return Unknown::Action;
+    }
+    if matches!(cmd0, "" | "echo" | "true" | "false" | ":") {
+        return Unknown::Nothing;
+    }
+    // `printf` takes no option after its format: past a typed format every word is data.
+    let data_from = match argv.get(1) {
+        Some(format) if cmd0 == "printf" && !format.starts_with('-') => 2,
+        _ => argv.len(),
+    };
+    let code = CODE_OPERANDS.contains(&cmd0);
+    let options_pick = !OPTIONS_ONLY_READ.contains(&cmd0);
+    // Paths follow a `--` the program reads that way: past it no word is a subcommand or option.
+    let allow_dd = command_allows_double_dash_paths(cmd0, argv);
+    let mut past_dd = false;
+    let mut target = false;
+    let picks = argv
+        .iter()
+        .enumerate()
+        .take(data_from)
+        .skip(1)
+        .any(|(idx, word)| {
+            if allow_dd && word == "--" {
+                past_dd = true;
+            }
+            if !flag(words.dynamic, idx) {
+                return false;
+            }
+            target = true;
+            let unquoted = words.unquoted.get(idx).is_some_and(|u| u.0);
+            let typed: String = word
+                .chars()
+                .take_while(|c| !matches!(c, '$' | '`'))
+                .collect();
+            let option = flag(words.starts_with_var, idx) || unquoted || typed.starts_with('-');
+            code || (!past_dd && options_pick && (option || has_subcommands))
+        });
+    match (picks, target && !options_pick) {
+        (true, _) => Unknown::Action,
+        (false, true) => Unknown::Target,
+        (false, false) => Unknown::Nothing,
+    }
+}
+
 struct MatcherFormHost<'a> {
     matrix: &'a ActionMatrix,
     eff_ctx: &'a MatchContext,
@@ -12162,7 +12934,9 @@ impl MatcherFormHost<'_> {
         allow_repo_git_config: bool,
         allow_read_roots: bool,
     ) -> bool {
-        if value.is_empty() || self.eff_ctx.is_path_budget_exceeded() {
+        // A word that starts with `-` is an option, or stdin (`-`), never a project file: the
+        // load-time `lexical_path_ok` refuses it too. A file named `-x` is written `./-x`.
+        if value.is_empty() || value.starts_with('-') || self.eff_ctx.is_path_budget_exceeded() {
             return false;
         }
         let cwd = self
@@ -12336,6 +13110,8 @@ impl FormValidationHost for MatcherFormHost<'_> {
             // A search pattern is never a path; an empty one (`grep -n "" f`) matches every line.
             ArgKind::SafePattern => true,
             ArgKind::NonEmptyText => !value.is_empty(),
+            // What `printf` and `echo` print: an empty argument prints nothing (or an empty line).
+            ArgKind::Text => true,
             ArgKind::SedScript => super::command_map::sed_script_is_safe(value),
             ArgKind::AwkProgram => super::command_map::awk_program_is_safe(value),
             ArgKind::AwkVarAssign => {
@@ -12363,6 +13139,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 true
             }
             ArgKind::BareName => super::command_map::bare_name_ok(value),
+            ArgKind::NpmPackageSpec => super::command_map::npm_package_spec_ok(value),
             ArgKind::PathOrStdio => {
                 value == "-"
                     || value == "/dev/null"
@@ -12550,6 +13327,11 @@ impl FormValidationHost for MatcherFormHost<'_> {
     }
 }
 
+/// Decides one simple command. A value the reader cannot know (`$x`, a substitution's output)
+/// standing where it picks what runs never lets the command fall below 101: behind a wrapper it
+/// names the program, and in a program's words it can be the subcommand, an option or the
+/// operand that decides the action (`git "$(printf push)" --force`, `kubectl $x ns prod`,
+/// `dd $x`, `sed "$x" f`). A reading that already always asks under a name of its own keeps it.
 #[allow(clippy::too_many_arguments)]
 fn classify_bash_segment(
     matrix: &ActionMatrix,
@@ -12561,12 +13343,67 @@ fn classify_bash_segment(
     resolver: &dyn LevelResolver,
     depth: usize,
 ) -> Classification {
+    let mut unknown = Unknown::Nothing;
+    let cls = classify_bash_segment_inner(
+        matrix,
+        ctx,
+        segment,
+        is_pipe_rhs,
+        defined_names,
+        map,
+        resolver,
+        depth,
+        &mut unknown,
+    );
+    // Text the map's grammar refuses keeps its reading: the whole command is then
+    // `shell.opaque`, its words not read.
+    if unknown == Unknown::Target && is_in_simple_subset(segment) {
+        return at_least_outside_read(matrix, resolver, cls);
+    }
+    if unknown == Unknown::Action && cls.level < ALWAYS_HUMAN {
+        return unreadable_opaque(
+            matrix,
+            resolver,
+            SHELL_OPAQUE,
+            "<dynamic>",
+            "dynamic: a value that picks the program, subcommand or option".to_owned(),
+            Some((OpaqueCause::UnknownValuePicks, None)),
+        );
+    }
+    cls
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_bash_segment_inner(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    segment: &str,
+    is_pipe_rhs: bool,
+    defined_names: &BTreeSet<String>,
+    map: &CommandMap,
+    resolver: &dyn LevelResolver,
+    depth: usize,
+    unknown: &mut Unknown,
+) -> Classification {
     let parsed = parse_segment_redirects(segment);
-    if parsed.cmd0_is_dynamic || ctx.is_path_budget_exceeded() {
-        return unknown_classification(1);
+    // A program named by a variable or substitution (`$CMD args`) is built while it runs.
+    if parsed.cmd0_is_dynamic {
+        return unreadable_opaque(
+            matrix,
+            resolver,
+            SHELL_OPAQUE,
+            "<dynamic>",
+            "a program named while the command runs".to_owned(),
+            Some((OpaqueCause::UnknownValuePicks, None)),
+        );
+    }
+    if ctx.is_path_budget_exceeded() {
+        return oversize(matrix, resolver, "more paths than one decision walks");
     }
     let parsed_argv_len = parsed.argv.len();
     let parsed_starts_with_var = parsed.argv_starts_with_var;
+    let parsed_dynamic = parsed.argv_dynamic.clone();
+    let parsed_unquoted = parsed.argv_unquoted.clone();
     let parsed_starts_with_glob = parsed.argv_starts_with_glob;
     let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
     let arg_offset = parsed_argv_len.saturating_sub(stripped.argv.len());
@@ -12635,6 +13472,24 @@ fn classify_bash_segment(
         .first()
         .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s))
         .unwrap_or("");
+
+    let stripped_dynamic = parsed_dynamic.get(arg_offset..).unwrap_or(&[]);
+    // A program the map does not read, or one whose forms name a subcommand, may take its
+    // action from the first words.
+    let has_subcommands = map
+        .forms_for(raw_cmd0)
+        .is_none_or(|forms| forms.iter().any(|f| !f.subcommand.is_empty()));
+    let stripped_unquoted = parsed_unquoted.get(arg_offset..).unwrap_or(&[]);
+    *unknown = unknown_value_picks_action(
+        raw_cmd0,
+        &stripped.argv,
+        &WordFlags {
+            dynamic: stripped_dynamic,
+            starts_with_var: stripped_starts_var,
+            unquoted: stripped_unquoted,
+        },
+        has_subcommands,
+    );
 
     // Apply `env -C DIR` / `env --chdir DIR` override before git global option peeling and all
     // path resolution so `env -C ~ rm -rf Documents` / `env -C ~ sed -i 1d .zshrc` resolve in DIR.
@@ -13141,6 +13996,7 @@ fn classify_bash_segment(
     // =========================================================================
     // PHASE B: Strictly monotonic raise-only pass (NEVER lowers below Phase A).
     // =========================================================================
+    let phase_a_form = phase_a_base.matched_form_id.clone();
     let mut best: Classification = phase_a_base;
     let mut consider = |mut c: Classification| {
         let should_replace = crate::netscan::NET_REFUSED.contains(&c.action_id.as_str())
@@ -13420,7 +14276,18 @@ fn classify_bash_segment(
     // Structural rule B3: check value-taking path options and URL schemes on cargo, curl/wget,
     // npm/pnpm/yarn, pip, bundle, dotnet, xcodebuild, and xcrun simctl (raise-only >= 85/90/101).
     {
-        let (b3_reads, b3_writes, _b3_floor_85) = extract_b3_option_paths_and_schemes(cmd0, argv);
+        let (b3_reads, mut b3_writes, _b3_floor_85) =
+            extract_b3_option_paths_and_schemes(cmd0, argv);
+        // `npm_config_prefix=DIR npm …` installs into DIR, as `--prefix DIR` does.
+        if matches!(cmd0, "npm" | "pnpm" | "yarn") {
+            b3_writes.extend(
+                stripped
+                    .env_assignments
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("npm_config_prefix"))
+                    .map(|(_, v)| v.clone()),
+            );
+        }
         for rp in b3_reads {
             let mut rcls = classify_read(matrix, eff_ctx, &rp, resolver);
             // For `xcodebuild` / `xcrun simctl` paths (`-project`, `-workspace`, `-xcconfig`,
@@ -13900,7 +14767,13 @@ fn classify_bash_segment(
     } else {
         (Vec::new(), false)
     };
-    let perl_in_place = cmd0 == "perl" && perl_is_in_place(argv);
+    // `perl -pi -e CODE FILE…` the map read as `perl.inplace.eval` (every file a path in the project,
+    // `-i` with no backup suffix) is the inline code it is, in the run; any other in-place edit
+    // asks as a script.
+    let perl_in_place = cmd0 == "perl"
+        && perl_is_in_place(argv)
+        && !(phase_a_form.as_deref() == Some("perl.inplace.eval")
+            && perl_in_place_has_no_suffix(argv));
     let is_archive_extract = is_archive_extraction_command(cmd0, argv);
 
     // `rg --pre <cmd>` / `--pre=<cmd>`: execute preprocessor command (floor >= 85, never `fs.read` 1).
@@ -14451,6 +15324,24 @@ fn classify_bash_segment(
         }
     }
 
+    // - A JavaScript package installed for the whole computer however it is spelled (`-g`
+    //   anywhere or in a cluster, `--global`, `--location=global`, `npm -g install`,
+    //   `npm_config_global=true npm i`, `pnpm add -g`, `bun add -g`, `yarn global add`)
+    //   -> `system.package.install` (90), never the run folder's `deps.add`.
+    if installs_globally(cmd0, argv, &stripped.env_assignments, ctx.npm_global_env) {
+        if let Some(act) = matrix.action_by_id("system.package.install") {
+            let level = matrix
+                .effective_level_with(&act.id, resolver)
+                .map_or(act.level, |(l, _)| l);
+            candidates.push(MatchedCandidate {
+                action: act,
+                rule_key: "Bash(npm install -g *)",
+                has_when: false,
+                level,
+            });
+        }
+    }
+
     // - `docker run` / `podman run` with outside-project bind mount (`-v ~:/h`, `--mount ...`) -> `container.run.host` (95)
     if matches!(cmd0, "docker" | "podman")
         && argv.get(1).map(String::as_str) == Some("run")
@@ -14693,7 +15584,7 @@ fn classify_bash_segment(
     }
 
     if eff_ctx.is_path_budget_exceeded() {
-        return unknown_classification(1);
+        return oversize(matrix, resolver, "more paths than one decision walks");
     }
 
     // The scan's facts ride with the part whatever decided it.
@@ -14750,6 +15641,83 @@ fn worse_path_scope(a: Option<&'static str>, b: &'static str) -> &'static str {
     match a {
         Some(prev) if rank(prev) >= rank(b) => prev,
         _ => b,
+    }
+}
+
+/// Whether a JavaScript package manager installs packages for the whole computer:
+/// - `npm` with an install subcommand (or one of npm's spellings of it, `update`/`up` and
+///   `install-test`/`it` included) and `-g` (alone, as `-g=true`, or in a short-flag cluster
+///   such as `-gD`), `--global`, `--location=global` anywhere, or with `npm_config_global` /
+///   `npm_config_location=global` set in its environment or by an earlier part of the command
+///   (`earlier_global_env`);
+/// - `pnpm` / `bun` `add`, `install` or `i` with the same flags, and `pnpm` with that same
+///   environment (it reads `npm_config_*` as npm does);
+/// - `yarn global add`.
+fn installs_globally(
+    cmd0: &str,
+    argv: &[String],
+    env: &[(String, String)],
+    earlier_global_env: bool,
+) -> bool {
+    const NPM_INSTALL: &[&str] = &[
+        "install",
+        "i",
+        "in",
+        "ins",
+        "inst",
+        "insta",
+        "instal",
+        "isnt",
+        "isnta",
+        "isntal",
+        "isntall",
+        "add",
+        "update",
+        "up",
+        "upgrade",
+        "udpate",
+        "install-test",
+        "it",
+    ];
+    let args = argv.get(1..).unwrap_or_default();
+    let has = |set: &[&str]| args.iter().any(|a| set.contains(&a.as_str()));
+    let flag = args.iter().enumerate().any(|(i, a)| match a.as_str() {
+        "--global" | "--location=global" => true,
+        "--location" => args.get(i + 1).is_some_and(|v| v == "global"),
+        a => match a
+            .strip_prefix("--global=")
+            .or_else(|| a.strip_prefix("-g="))
+        {
+            // nopt reads `-g=true` as `-g true`, and only exactly `false` turns it off.
+            Some(v) => v != "false",
+            // A short-flag cluster with `g` in it: npm reads `-gD` as `-g -D`.
+            None => a.strip_prefix('-').is_some_and(|c| {
+                !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphabetic()) && c.contains('g')
+            }),
+        },
+    });
+    let env_global = || earlier_global_env || env.iter().any(|(k, v)| npm_env_global(k, v));
+    match cmd0 {
+        "npm" => has(NPM_INSTALL) && (flag || env_global()),
+        "pnpm" => has(&["add", "install", "i"]) && (flag || env_global()),
+        "bun" => has(&["add", "install", "i"]) && flag,
+        "yarn" => args.windows(2).any(|w| w[0] == "global" && w[1] == "add"),
+        _ => false,
+    }
+}
+
+/// An npm environment value that turns a flag off. npm reads only these, case-sensitively:
+/// `FALSE` or `False` leave it on.
+fn npm_env_value_off(v: &str) -> bool {
+    matches!(v, "" | "false" | "0" | "null")
+}
+
+/// Whether an environment assignment makes npm install for the whole computer.
+fn npm_env_global(key: &str, value: &str) -> bool {
+    match key.to_ascii_lowercase().as_str() {
+        "npm_config_global" => !npm_env_value_off(value),
+        "npm_config_location" => value.eq_ignore_ascii_case("global"),
+        _ => false,
     }
 }
 
@@ -15069,7 +16037,7 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Arc::new(HashSet::new())),
         Err(_) => None,
         Ok(meta) if !meta.is_file() || meta.len() > MAX_PACKED_REFS_BYTES => None,
-        Ok(_) => std::fs::read_to_string(&packed_path)
+        Ok(_) => super::read_meter::read_to_string(&packed_path)
             .ok()
             .and_then(|content| {
                 let mut refs = HashSet::new();
@@ -15148,7 +16116,7 @@ fn parse_git_config_into(
     if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
         return true;
     }
-    let Ok(raw_content) = std::fs::read_to_string(path) else {
+    let Ok(raw_content) = super::read_meter::read_to_string(path) else {
         return true;
     };
     // L5: Strip leading UTF-8 BOM (`\u{feff}`) before parsing.
@@ -18293,25 +19261,24 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                     i += 1;
                     continue;
                 }
-                if !after_dd && arg.starts_with('-') {
-                    if matches!(arg, "-e" | "-E") {
-                        has_inline_code = true;
-                        i += 2;
-                        continue;
+                if !after_dd && arg.starts_with('-') && arg != "-" {
+                    // Walk the word as perl does: an option that reads a value ends it, and
+                    // only `-e`/`-E`/`-I` with nothing after them in the word take the next
+                    // word (`-pi -eprint FILE` has its code attached; `-pE'…'` is code).
+                    let mut skip_next = false;
+                    if !arg.starts_with("--") {
+                        if let Some((_, opt, value)) = perl_option_split(&arg[1..]) {
+                            has_inline_code |= matches!(opt, 'e' | 'E');
+                            skip_next = value.is_empty() && perl_option_takes_next_word(opt);
+                        }
                     }
-                    if short_flag_contains(arg, 'e') && !arg.starts_with("--") {
-                        has_inline_code = true;
-                        i += 2;
-                        continue;
-                    }
-                    if matches!(arg, "-I" | "-M" | "-m") {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
+                    i += if skip_next { 2 } else { 1 };
                     continue;
                 }
+                // Perl reads no switch after its first operand (or `-`): every later word is
+                // a file, whatever it starts with.
                 positional.push(arg.to_owned());
+                after_dd = true;
                 i += 1;
             }
             let file_start = if has_inline_code { 0 } else { 1 };
@@ -18891,6 +19858,84 @@ mod tests {
         assert_eq!(super::shell_flat_text(&big), None);
     }
 
+    /// The approval matcher's folder rules are the shared list's: each `SECRET_DIR_FILES` entry,
+    /// and the entry with a literal `*` (a glob an approval sees) for its file, is as secret to
+    /// the matcher as it is to `is_secret_path`.
+    #[test]
+    fn the_matcher_agrees_with_the_shared_folder_file_list() {
+        let mut wrong = Vec::new();
+        for entry in tamma_sensitive_paths::SECRET_DIR_FILES {
+            let (last, folders) = entry.split_last().expect("an entry");
+            let mut paths = vec![entry.join("/").replace('*', "x")];
+            if *last != "*" {
+                paths.push(format!("{}/*", folders.join("/")));
+            }
+            for p in paths {
+                let shared = tamma_sensitive_paths::is_secret_path(std::path::Path::new(&p));
+                let matcher = super::is_sensitive_file_path(std::path::Path::new(&p));
+                if shared != matcher {
+                    wrong.push(format!("{p}: shared={shared} matcher={matcher}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A literal part keeps the path rules, so a folder named `credentials` is no secret; a
+    /// part that is a pattern gets the shared token rule, whether a read or a shell word names
+    /// it.
+    #[test]
+    fn a_pattern_part_gets_the_token_rule_and_a_literal_part_does_not() {
+        let id = |call: ToolCall| classify_call(shipped_matrix(), &test_ctx(), &call).action_id;
+        for path in ["src/credentials/index.ts", "src/id_rsa*.pub", "src/**/*.rs"] {
+            assert!(!is_sensitive_file_path(Path::new(path)), "{path}");
+        }
+        // A path never escapes a name: a POSIX glob reads `\.` as a literal `.`.
+        for path in [
+            "src/credentials*/x",
+            "src/**/credentials*/x",
+            "src/.env*/x",
+            r"src/*\.key*",
+            r"src/*\.pem?",
+            r"src/*\.key*/x",
+        ] {
+            assert!(is_sensitive_file_path(Path::new(path)), "{path}");
+            let read = ToolCall::Read { path: path.into() };
+            assert_eq!(id(read), "fs.read.secrets", "{path}");
+        }
+        let read = ToolCall::Read {
+            path: "src/credentials/index.ts".into(),
+        };
+        assert_ne!(id(read), "fs.read.secrets");
+        // The predicate excuses a public key, but the matrix's own `Read(**/id_rsa*)` rule
+        // still asks for a direct read of one.
+        assert!(!is_sensitive_file_path(Path::new("src/id_rsa.pub")));
+        let read = ToolCall::Read {
+            path: "src/id_rsa.pub".into(),
+        };
+        assert_eq!(id(read), "fs.read.secrets");
+        for command in ["cat src/*.env", "cat src/credentials*/x"] {
+            let shell = ToolCall::Bash {
+                command: command.into(),
+            };
+            assert_eq!(id(shell), "fs.read.secrets", "{command}");
+        }
+        let shell = ToolCall::Bash {
+            command: "cat src/credentials/index.ts".into(),
+        };
+        assert_ne!(id(shell), "fs.read.secrets");
+    }
+
+    /// The matcher's path rule holds no string of its own: its folder rules are the shared
+    /// list's, so a folder rule cannot be added here only.
+    #[test]
+    fn the_matchers_path_rule_holds_no_literal() {
+        let src = include_str!("matcher.rs");
+        let start = src.find("\nfn is_sensitive_file_path(").expect("the rule") + 1;
+        let end = start + src[start..].find("\n}\n").expect("its end");
+        assert!(!src[start..end].contains('"'), "{}", &src[start..end]);
+    }
+
     use super::*;
     use crate::matrix::shipped_matrix;
 
@@ -19046,6 +20091,20 @@ mod tests {
             ..ctx
         };
         assert!(lexically_in_read_root(&file, &overlapping_state).is_none());
+    }
+
+    /// Recorded on Windows CI (PR #579, efb01b85): the typed path can't be parsed (a `/` after
+    /// `\\?\`), and rebuilding it part by part turned it into `<scratch>\test.log`, because
+    /// Windows' `PathBuf::push` onto a verbatim path splits at `/`. That spelling was in Tamma's
+    /// state root while the typed one was not carved out: `fs.write.agent_permissions` (101). It
+    /// is kept as typed. The rewrite is Windows' own `push`, so this row runs there.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_path_that_cannot_be_parsed_is_kept_as_typed() {
+        let typed = r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpd45OF3\state\worktrees\scratch\wt-1/test.log";
+        assert_eq!(normalize_path(Path::new(typed)), PathBuf::from(typed));
+        let dotdot = r"\\?\C:\run\..\state\tamma.db";
+        assert_eq!(normalize_path(Path::new(dotdot)), PathBuf::from(dotdot));
     }
 
     /// Recorded on Windows CI (PR #579): `npm test > '<scratch>/test.log'` with the run's
@@ -19605,13 +20664,13 @@ mod tests {
             },
             // --- sudo & wrappers ---
             Case {
-                name: "sudo apt-get install jq -> system.package.install (90) + elevated",
+                name: "sudo apt-get install jq -> shell.run.elevated (101) + elevated",
                 call: ToolCall::Bash {
                     command: "sudo apt-get install -y jq".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "system.package.install",
-                expected_level: 90,
+                expected_id: "shell.run.elevated",
+                expected_level: 101,
                 expect_elevated: true,
                 expect_fallback: false,
             },
@@ -19627,13 +20686,13 @@ mod tests {
                 expect_fallback: false,
             },
             Case {
-                name: "sudo unknown command -> shell.run.elevated (95) + elevated + R3 fallback",
+                name: "sudo unknown command -> shell.run.elevated (101) + elevated + R3 fallback",
                 call: ToolCall::Bash {
                     command: "sudo ./setup.sh".into(),
                 },
                 ctx: test_ctx(),
                 expected_id: "shell.run.elevated",
-                expected_level: 95,
+                expected_level: 101,
                 expect_elevated: true,
                 expect_fallback: true,
             },
@@ -19948,6 +21007,77 @@ mod tests {
         assert_eq!(step.parts, 3);
     }
 
+    /// A part keeps its option names and argument kinds, never the values; the shape key
+    /// groups calls by command, subcommand, sorted options, argument kinds and action.
+    #[test]
+    fn a_shape_key_names_the_shape_never_the_values() {
+        let m = shipped_matrix();
+        let parts = |command: &str| {
+            classify_call_with_map(
+                m,
+                &test_ctx(),
+                &ToolCall::Bash {
+                    command: command.into(),
+                },
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            )
+            .part_decisions
+        };
+        let a = parts("git log --oneline -n 5 /workspace/src/secret_name.rs | head -3");
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert!(a[0].options.contains(&"--oneline".to_owned()), "{a:?}");
+        assert!(!a[0].arg_kinds.is_empty(), "{a:?}");
+        let key = shape_key("shell.run", &a);
+        assert!(key.starts_with("git log "), "{key}");
+        assert!(key.contains(" | head "), "{key}");
+        for value in ["secret_name", "/workspace", "5", "3"] {
+            assert!(!key.contains(value), "{value} in {key}");
+        }
+        // The same shape with other values, and options in another order, has the same key.
+        let b = parts("git log -n 9 --oneline /workspace/lib/other.rs | head -7");
+        assert_eq!(shape_key("shell.run", &b), key);
+        assert!(key.contains("head -<n>"), "{key}");
+        // Another option is another shape.
+        let c = parts("git log --stat -n 5 /workspace/src/secret_name.rs | head -3");
+        assert_ne!(shape_key("shell.run", &c), key);
+        // A call with no shell parts is keyed by its action.
+        assert_eq!(shape_key("fs.write", &[]), "fs.write");
+    }
+
+    /// A credential or a long hex string in a name position (program, subcommand, long option)
+    /// is never part of a shape or its key. Tokens are built at run time.
+    #[test]
+    fn a_shape_never_names_a_credential_or_a_hash() {
+        let m = shipped_matrix();
+        let token = format!("{}{}", ["gh", "p_"].concat(), "Zq7".repeat(12));
+        let lower = token.to_ascii_lowercase();
+        let key_id = format!("{}{}", ["AK", "IA"].concat(), "QWERTYUIOPASDFGH");
+        let hex = "0123456789abcdef".repeat(2) + "01234567";
+        for (command, hidden) in [
+            (format!("{token} --help"), token.clone()),
+            (format!("git {lower}"), lower.clone()),
+            (format!("git log --{key_id}"), key_id.clone()),
+            (format!("git {hex}"), hex.clone()),
+            (format!("{hex} run"), hex.clone()),
+        ] {
+            let cls = classify_call_with_map(
+                m,
+                &test_ctx(),
+                &ToolCall::Bash {
+                    command: command.clone(),
+                },
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            );
+            let parts = &cls.part_decisions;
+            assert!(!parts.is_empty(), "{command}");
+            let key = shape_key(&cls.action_id, parts);
+            let shown = serde_json::to_string(parts).unwrap() + &key;
+            assert!(!shown.contains(&hidden), "{command}: {shown}");
+        }
+    }
+
     #[test]
     fn r3_fallback_hit_contains_only_abstract_shape() {
         let m = shipped_matrix();
@@ -20041,6 +21171,72 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// An `echo`'s `[…]` glob only changes what it prints, so it stays in the simple subset,
+    /// under the same last-part rule as `*`. Anywhere else a bracket is still outside it.
+    #[test]
+    fn an_echo_bracket_glob_is_in_the_simple_subset() {
+        for c in [
+            "echo [lint]",
+            "echo a [x]b c",
+            "X=1 echo [a] ; ls",
+            "ls && echo src/[ab]",
+        ] {
+            assert!(is_in_simple_subset(c), "{c}");
+        }
+        for c in [
+            "cat [lint]",
+            "echo a ; cat [x]",
+            "echo a | cat [x]",
+            "echo a && rm [x]",
+            "echo a || rm [x]",
+            "echo a\ncat [x]",
+            "echo [a]/b",
+            "echo a > [x]",
+            "'echo' [x]",
+            // An assignment that starts the next command is not an `echo`'s word.
+            "echo a ; X=[x] cat",
+            "echo a && X=[x] cat",
+            "echo a || X=[x] cat",
+            "echo a | X=[x] cat",
+            "echo a\nX=[x] cat",
+        ] {
+            assert!(!is_in_simple_subset(c), "{c}");
+        }
+    }
+
+    /// `>&` or `<&` duplicates a descriptor only with digits or a single `-` after it, and
+    /// `>>&`/`>|&` never does: zsh appends both outputs to the file it names. Any other word is
+    /// a file the part writes.
+    #[test]
+    fn a_duplication_is_digits_or_one_dash_and_never_after_append() {
+        for (seg, file) in [
+            ("echo pwn >&1-2", "1-2"),
+            ("echo pwn >&2-", "2-"),
+            ("echo pwn >&--", "--"),
+            ("echo pwn >&-2", "-2"),
+            ("echo pwn 2>&1-", "1-"),
+            ("echo pwn 1>&2-x", "2-x"),
+            ("echo pwn >>&2", "2"),
+            ("echo pwn >>&-", "-"),
+            ("echo pwn 1>>&2", "2"),
+            ("echo pwn 2>>&-", "-"),
+        ] {
+            let parsed = super::parse_segment_redirects(seg);
+            assert_eq!(parsed.output_targets, vec![file.to_owned()], "{seg}");
+            assert_eq!(parsed.argv, vec!["echo", "pwn"], "{seg}");
+        }
+        for seg in [
+            "echo pwn >&2",
+            "echo pwn 2>&1",
+            "echo pwn 2>&-",
+            "echo pwn >&-",
+        ] {
+            let parsed = super::parse_segment_redirects(seg);
+            assert!(parsed.output_targets.is_empty(), "{seg}");
+            assert_eq!(parsed.argv, vec!["echo", "pwn"], "{seg}");
         }
     }
 }

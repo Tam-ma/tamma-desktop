@@ -61,6 +61,7 @@ pub(crate) const TYPES: &[&str] = &[
     "WORKFLOW.VISUAL_VERIFY.COMPLETED",
     "WORKFLOW.PREMERGE.CHECKED",
     "WORKFLOW.COMPLETION.CHECKED",
+    "WORKFLOW.EXACT_STRING.MUTATED",
     "WORKFLOW.WORKTREE.CREATED",
     "TASK.GATE.OPENED",
     "TASK.GATE.RESOLVED",
@@ -69,6 +70,8 @@ pub(crate) const TYPES: &[&str] = &[
     "ORC.TOOL.COMPLETED",
     "ORC.TOOL.APPROVAL_REQUIRED",
     "ORC.TOOL.FAILED",
+    // What a switched Orchestrator read before it acted (`tamma_workflows::orc::subthreads`).
+    "ORC.CONTEXT.READ",
     "REQUIREMENTS.RUN.STARTED",
     "REQUIREMENTS.RUN.STEPPED",
     "REQUIREMENTS.RUN.WAITING",
@@ -96,6 +99,7 @@ pub(crate) const TYPES: &[&str] = &[
     "ACT.TOOL.COMPLETED",
     "PROVIDER_RUN.TURN.STREAMED",
     "ACT.SESSION.ENDED",
+    "ACT.SESSION.STARTED",
 ];
 
 /// A Tamma gap or an unexplained gap shorter than this stays in the buckets but gets no delay
@@ -134,6 +138,9 @@ pub struct RunTiming {
     pub delays: Vec<Delay>,
     pub turns: Vec<Turn>,
     pub answers: Vec<Answer>,
+    /// Each test run with one asked exact string changed (the completion check's runtime
+    /// evidence), with what it cost.
+    pub mutations: Vec<Mutation>,
     /// Rows left out of each list to keep the reply bounded.
     pub truncated: Truncated,
     /// What the events could not tell, and why.
@@ -147,6 +154,7 @@ pub struct Truncated {
     pub turns: u32,
     pub delays: u32,
     pub answers: u32,
+    pub mutations: u32,
     /// Steps, over all phases.
     pub steps: u32,
 }
@@ -234,6 +242,17 @@ pub struct Phase {
     pub turns: u32,
     /// Tool calls Tamma's rules allowed without asking anyone.
     pub auto_allowed_tool_calls: u32,
+    /// Agent asks the Orchestrator answered itself (allowed or refused), bound by a rule: its
+    /// decisions, not waits on the person.
+    pub orchestrator_answered_tool_calls: u32,
+    /// Unclear asks the Orchestrator's model allowed (`decider: llm_judged`).
+    pub llm_judged_tool_calls: u32,
+    /// How long asking turns waited on the Orchestrator's model in this phase, whatever it
+    /// answered (`routing.judge.delayMs`): the LLM path's delay, apart from the rules' own.
+    pub llm_judge_ms: u64,
+    /// Automatic answers (no person) that took longer than the accepted delay (100 ms, the
+    /// audit's `delayMs`): each is a defect.
+    pub slow_auto_approvals: u32,
     pub steps: Vec<Step>,
 }
 
@@ -292,6 +311,9 @@ pub struct Turn {
     /// The turn record's `model_source` (`reported`, `selected`, `account_default`, `catalog`,
     /// `unresolved`), when it has one.
     pub model_source: Option<String>,
+    /// The provider CLI the turn ran, from its `ACT.SESSION.STARTED`. `None` for a turn
+    /// recorded before session starts named it.
+    pub cli: Option<TurnCli>,
     pub resumed: Option<bool>,
     pub fell_back: Option<bool>,
     pub fallback_reason: Option<String>,
@@ -301,6 +323,19 @@ pub struct Turn {
     pub ms: i64,
     /// Set for a repair round or a retry: the violation codes or the failure.
     pub repair: Option<String>,
+}
+
+/// A turn's provider CLI as its session start recorded it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TurnCli {
+    /// `program` (a program Tamma found), `bundled` (the Agent SDK's own CLI) or `none` (the
+    /// account runs no CLI). `None` when the record names no kind.
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    /// `unknown` when the CLI's version couldn't be read.
+    pub version: Option<String>,
+    /// Where it was found, the home folder shown as `~`.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
@@ -321,6 +356,24 @@ pub struct Answer {
     pub answered_by: String,
     pub asked_at_ms: i64,
     pub wait_ms: i64,
+}
+
+/// One run of the confirmed test command with one point of an asked exact string changed
+/// (`WORKFLOW.EXACT_STRING.MUTATED`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Mutation {
+    /// When the completion check recorded it.
+    pub recorded_at_ms: i64,
+    /// The asked item or criterion that gave the string.
+    pub origin: String,
+    /// Which place of the string in the added code (1-based).
+    pub occurrence: u64,
+    /// `first`, `last` or `inner`.
+    pub point: String,
+    /// Whether a test that passed before failed with the change.
+    pub caught: bool,
+    pub failed_tests: u64,
+    pub ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -481,6 +534,50 @@ pub(crate) fn request<'a>(wf: &str, events: &[&'a StoredEvent]) -> Option<Reques
     })
 }
 
+/// The ids that are a run's own: the workflow, its threads (`{wf}:…`), its requirements run and
+/// its coding or debugging runs.
+pub(crate) struct RunIds {
+    wf: String,
+    prefix: String,
+    pub(crate) req_run: Option<String>,
+    pub(crate) dev_runs: HashSet<String>,
+}
+
+impl RunIds {
+    pub(crate) fn of(wf: &str, events: &[StoredEvent]) -> Self {
+        let is = |e: &StoredEvent, ty: &str| {
+            e.event_type.as_str() == ty
+                && e.payload.get("workId").and_then(Value::as_str) == Some(wf)
+        };
+        let run = |e: &StoredEvent| {
+            e.payload
+                .get("runId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        RunIds {
+            wf: wf.to_owned(),
+            prefix: format!("{wf}:"),
+            req_run: events
+                .iter()
+                .find(|e| is(e, "REQUIREMENTS.RUN.STARTED"))
+                .and_then(run),
+            dev_runs: events
+                .iter()
+                .filter(|e| is(e, "DEVRUN.RUN.STARTED"))
+                .filter_map(run)
+                .collect(),
+        }
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        id == self.wf
+            || id.starts_with(&self.prefix)
+            || self.req_run.as_deref() == Some(id)
+            || self.dev_runs.contains(id)
+    }
+}
+
 /// A run's end events and the status each stands for.
 pub(crate) const END_TYPES: &[(&str, &str)] = &[
     ("WORKFLOW.RUN.COMPLETED", "completed"),
@@ -555,25 +652,9 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         ))
     });
 
-    // The runs behind the workflow: its requirements run and its coding or debugging runs.
-    let req_run = evs
-        .iter()
-        .find(|e| e.ty == "REQUIREMENTS.RUN.STARTED" && e.s("workId") == Some(wf))
-        .and_then(|e| e.s("runId"))
-        .map(str::to_owned);
-    let dev_runs: HashSet<String> = evs
-        .iter()
-        .filter(|e| e.ty == "DEVRUN.RUN.STARTED" && e.s("workId") == Some(wf))
-        .filter_map(|e| e.s("runId").map(str::to_owned))
-        .collect();
-    let is_ours = |id: Option<&str>| {
-        id.is_some_and(|id| {
-            id == wf
-                || id.starts_with(&wf_prefix)
-                || req_run.as_deref() == Some(id)
-                || dev_runs.contains(id)
-        })
-    };
+    let ids = RunIds::of(wf, events);
+    let (req_run, dev_runs) = (&ids.req_run, &ids.dev_runs);
+    let is_ours = |id: Option<&str>| id.is_some_and(|id| ids.contains(id));
     let related = |e: &Ev| {
         e.e.tag("workflowId") == Some(wf)
             || [
@@ -685,6 +766,10 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             buckets: Buckets::default(),
             turns: 0,
             auto_allowed_tool_calls: 0,
+            orchestrator_answered_tool_calls: 0,
+            llm_judged_tool_calls: 0,
+            llm_judge_ms: 0,
+            slow_auto_approvals: 0,
             steps: Vec::new(),
         });
         to
@@ -700,7 +785,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             start_source,
         );
     }
-    if let Some(run) = &req_run {
+    if let Some(run) = req_run {
         let done = evs
             .iter()
             .find(|e| e.ty == "REQUIREMENTS.RUN.COMPLETED" && e.s("runId") == Some(run))
@@ -894,6 +979,18 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         .filter(|e| is_ours(e.s("workflow_id")) || is_ours(e.s("run_id")))
         .collect();
     let mut inputs_used = vec![false; inputs.len()];
+    // The first session start of each turn: the CLI it ran.
+    let mut clis: HashMap<&str, TurnCli> = HashMap::new();
+    for e in evs.iter().filter(|e| e.ty == "ACT.SESSION.STARTED") {
+        if let (Some(turn), Some(cli)) = (e.s("turnId"), e.p.get("cli")) {
+            clis.entry(turn).or_insert_with(|| TurnCli {
+                kind: str_at(cli, "kind"),
+                name: str_at(cli, "name"),
+                version: str_at(cli, "version"),
+                path: str_at(cli, "path"),
+            });
+        }
+    }
     let session_ms: HashMap<&str, i64> = evs
         .iter()
         .filter(|e| e.ty == "ACT.SESSION.ENDED")
@@ -1046,6 +1143,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         let step = str_at(e.p, "step_id")
             .or(step)
             .or_else(|| (in_req || in_dev).then(|| stage.clone()).flatten());
+        let cli = clis.get(turn_id.as_str()).cloned();
         phases[phase_idx].turns += 1;
         turns.push(Turn {
             index: turns.len() as u32 + 1,
@@ -1080,6 +1178,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 .then(|| str_at(e.p, "model"))
                 .flatten(),
             model_source,
+            cli,
             resumed: if traced {
                 Some(e.p.get("resumed").and_then(Value::as_bool) == Some(true))
             } else {
@@ -1391,6 +1490,10 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     let mut escalations: Vec<(i64, String)> = Vec::new();
     let mut asked: HashMap<(String, String), Vec<(i64, String)>> = HashMap::new();
     let mut auto_allowed: Vec<(i64, u32)> = Vec::new();
+    let mut orchestrator_answered: Vec<i64> = Vec::new();
+    let mut llm_judged: Vec<i64> = Vec::new();
+    let mut llm_judge_waits: Vec<(i64, u64)> = Vec::new();
+    let mut slow_auto: Vec<i64> = Vec::new();
     // `DECISION.APPROVAL.REQUESTED`: when the person was asked, by request id. It can come
     // before the escalated audit; the earlier one starts the wait.
     let mut requested: HashMap<&str, (i64, String)> = evs
@@ -1414,6 +1517,12 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             Some(r) => (String::new(), r.to_owned()),
             None => (action.clone(), String::new()),
         };
+        if let Some(waited) =
+            e.p.pointer("/routing/judge/delayMs")
+                .and_then(Value::as_u64)
+        {
+            llm_judge_waits.push((e.ms, waited));
+        }
         let escalated = e.p.get("escalate").and_then(Value::as_bool) == Some(true);
         if escalated {
             let why = e.s("reason").or(e.s("reasonCode")).unwrap_or("asked");
@@ -1425,6 +1534,12 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             continue;
         }
         let decider = e.s("decider").unwrap_or("unknown");
+        // Only automatic answers carry `delayMs`.
+        if u64_at(e.p, "delayMs")
+            .is_some_and(|ms| ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS)
+        {
+            slow_auto.push(e.ms);
+        }
         let ask = e.s("requestId").and_then(|r| requested.remove(r));
         // Without a request id, Tamma's rules allowing another call of the same action do not
         // answer the person's pending ask.
@@ -1439,6 +1554,8 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
                 Some((from, subject)) => {
                     audit_waits.push((subject, from, e.ms, answerer(decider)));
                 }
+                None if decider == "orchestrator" => orchestrator_answered.push(e.ms),
+                None if decider == "llm_judged" => llm_judged.push(e.ms),
                 None if decider == "rules" && e.s("choice") == Some("allow_once") => {
                     let n = u64_at(e.p, "count").unwrap_or(1) as u32;
                     auto_allowed.push((e.ms, n));
@@ -1697,6 +1814,22 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         let i = phase_at(&phases, ms.max(start));
         phases[i].auto_allowed_tool_calls += n;
     }
+    for ms in orchestrator_answered {
+        let i = phase_at(&phases, ms.max(start));
+        phases[i].orchestrator_answered_tool_calls += 1;
+    }
+    for ms in llm_judged {
+        let i = phase_at(&phases, ms.max(start));
+        phases[i].llm_judged_tool_calls += 1;
+    }
+    for (ms, waited) in llm_judge_waits {
+        let i = phase_at(&phases, ms.max(start));
+        phases[i].llm_judge_ms = phases[i].llm_judge_ms.saturating_add(waited);
+    }
+    for ms in slow_auto {
+        let i = phase_at(&phases, ms.max(start));
+        phases[i].slow_auto_approvals += 1;
+    }
 
     // ── sweep ──
     // Elementary segments between every boundary; each goes to its best active interval.
@@ -1818,17 +1951,37 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
     }
     // The reply stays bounded: the longest rows of each list, in time order, with a count of
     // those left out. The buckets above still count everything.
+    let mut mutations: Vec<Mutation> = evs
+        .iter()
+        .filter(|e| e.ty == "WORKFLOW.EXACT_STRING.MUTATED" && related(e))
+        .map(|e| Mutation {
+            recorded_at_ms: e.ms,
+            origin: clip(e.s("origin").unwrap_or_default()),
+            occurrence: u64_at(e.p, "occurrence").unwrap_or_default(),
+            point: clip(e.s("point").unwrap_or_default()),
+            caught: e.p["caught"] == true,
+            failed_tests: u64_at(e.p, "failed_tests").unwrap_or_default(),
+            ms: u64_at(e.p, "duration_ms")
+                .and_then(|d| i64::try_from(d).ok())
+                .unwrap_or_default(),
+        })
+        .collect();
     let mut truncated = Truncated {
         turns: keep_longest(&mut turns, MAX_ROWS, |t| t.ms, |t| t.started_at_ms),
         delays: keep_longest(&mut delays, MAX_ROWS, |d| d.ms, |d| d.started_at_ms),
         answers: keep_longest(&mut answers, MAX_ROWS, |a| a.wait_ms, |a| a.asked_at_ms),
+        mutations: keep_longest(&mut mutations, MAX_ROWS, |m| m.ms, |m| m.recorded_at_ms),
         steps: 0,
     };
     for p in &mut phases {
         truncated.steps +=
             keep_longest(&mut p.steps, MAX_STEPS, |s| s.wall_ms, |s| s.started_at_ms);
     }
-    let left_out = truncated.turns + truncated.delays + truncated.answers + truncated.steps;
+    let left_out = truncated.turns
+        + truncated.delays
+        + truncated.answers
+        + truncated.mutations
+        + truncated.steps;
     if left_out > 0 {
         notes.push(Note {
             code: "truncated",
@@ -1855,6 +2008,7 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
         delays,
         turns,
         answers,
+        mutations,
         truncated,
         notes,
     })

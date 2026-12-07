@@ -59,6 +59,7 @@ const CHECK_PRIORITY: &[&str] = &[
     "tests_kept",
     "test_count",
     "acceptance",
+    "exact_strings",
     "run_command",
     "tasks",
     "ask_completed",
@@ -289,6 +290,41 @@ fn ask_verdict(
     (items, verdict)
 }
 
+/// The ask's verdict once the delivered work (a diff's added lines, or a delivered document)
+/// is read for asked items it says are not supported or out of scope: each one found is an
+/// item not done, and the ask fails naming it. (Whether the tests show each exact string is
+/// the `exact_strings` done gate.)
+fn left_out_verdict(
+    ledger: &crate::asked::Ledger,
+    delivered: &str,
+    items: &mut Vec<Item>,
+    ask: std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let found = crate::asked::delivered_contradictions(ledger, delivered);
+    if found.is_empty() {
+        return ask;
+    }
+    let lines: Vec<String> = found
+        .iter()
+        .map(|(item, said)| {
+            format!(
+                "{} (the delivered work says \"{}\")",
+                item.line(),
+                tamma_core::redact::sanitize(said, 200)
+            )
+        })
+        .collect();
+    items.extend(lines.iter().map(|text| Item {
+        text: tamma_core::redact::sanitize(text, 2048),
+        done: false,
+    }));
+    let said = format!("Left out of the delivered work: {}.", lines.join("; "));
+    Err(match ask {
+        Ok(()) => said,
+        Err(earlier) => format!("{earlier} {said}"),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompletionFingerprint {
     dial: u8,
@@ -316,6 +352,10 @@ struct BaseEvidence {
     test_diff: Option<String>,
     /// Files outside test paths that held tests at the base commit (kept here).
     base_test_files: Vec<String>,
+    /// The runtime evidence for each asked exact string ([`crate::exact_proof`]); `None` when
+    /// the mutation runs could not be made (no readable diff, a check that needs
+    /// confirmation).
+    exact_proofs: Option<Vec<crate::exact_proof::Proof>>,
     /// Each command's exit code and redacted output excerpt (kept here).
     excerpts: Vec<Value>,
     /// The run or deploy commands the requirements name, and what became of each.
@@ -326,6 +366,20 @@ struct BaseEvidence {
     tests_counted: Option<u32>,
 }
 
+/// What one run of the verification commands checks: the run, its checkout of `revision`
+/// (named `base_label` in messages), the checks pinned at the base commit, the gates' context
+/// and plan.
+#[derive(Clone, Copy)]
+struct Verify<'a> {
+    wf: &'a WorkflowRow,
+    dir: &'a Path,
+    revision: &'a str,
+    base_label: &'a str,
+    pin: Option<&'a tamma_providers::project_checks::ProjectChecks>,
+    ctx: &'a GateContext,
+    plan: &'a GatePlan,
+}
+
 /// What the done gates bring to the landed checkout: the texts that name run commands, and
 /// the commands a person confirmed (by landed commit).
 #[derive(Default)]
@@ -333,6 +387,9 @@ struct GateContext {
     texts: Vec<String>,
     /// (landed commit, command digest) pairs a person confirmed.
     confirmed: Vec<(String, String)>,
+    /// The asked exact strings that need runtime evidence, each with where it comes from
+    /// ([`crate::asked::exact_to_show`]).
+    exact: Vec<(String, String)>,
 }
 
 impl GateContext {
@@ -349,6 +406,7 @@ impl GateContext {
 struct GatePlan {
     diff: Option<String>,
     base_test_files: Vec<String>,
+
     runs: Vec<RunPlan>,
     /// Test or lint commands whose scripts or files this change edited.
     changed_checks: Vec<Vec<String>>,
@@ -436,6 +494,7 @@ const LANDING_CHECKS: &[&str] = &[
     "tests_kept",
     "test_count",
     "acceptance",
+    "exact_strings",
     "run_command",
     "tasks",
     "ask_completed",
@@ -530,7 +589,7 @@ fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
         "tests_on_base" | "tests_on_head" => {
             json!({"action": "rerun_tests", "label": "Re-run tests"})
         }
-        "tests_kept" | "test_count" | "acceptance" | "run_command" => {
+        "tests_kept" | "test_count" | "acceptance" | "exact_strings" | "run_command" => {
             json!({"action": "answer_decision", "label": "Answer decision"})
         }
         "nothing_waiting" => json!({"action": "answer_decision", "label": "Answer decision"}),
@@ -879,12 +938,24 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
             sources.push(raw);
         }
     };
-    if let Some(ask) = original_request(wf) {
-        push_unique(ask.to_owned());
-    }
-    // The approved requirements: the result is checked against them too.
-    if let Some(doc) = crate::requirements::driver::approved_document(c, wf)? {
-        push_unique(format!("Approved requirements:\n{doc}"));
+    // What the person asked for, item by item in their own words, when the requirements
+    // built that list: each item is checked on its own, and a later document cannot have lost
+    // one. Without it, the request and the approved requirements.
+    match crate::asked::load(c, &wf.workflow_id)?.filter(|l| !l.items.is_empty()) {
+        Some(ledger) => {
+            for item in ledger.live() {
+                push_unique(format!("Asked item {}{}", item.line(), item.exact_note()));
+            }
+        }
+        None => {
+            if let Some(ask) = original_request(wf) {
+                push_unique(ask.to_owned());
+            }
+            // The approved requirements: the result is checked against them too.
+            if let Some(doc) = crate::requirements::driver::approved_document(c, wf)? {
+                push_unique(format!("Approved requirements:\n{doc}"));
+            }
+        }
     }
     let mut stmt = c.prepare(
         "SELECT text FROM (
@@ -898,6 +969,7 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
            FROM bookmarks WHERE workflow_id=?4 AND response IS NOT NULL
              AND COALESCE(consumed_by, '') NOT LIKE 'orc:%'
              AND gate != 'test_command'
+             AND gate != 'asked_drop'
              AND NOT (gate='user_escalation' AND subject_id='not_done')
              AND NOT (
                gate IN ('accept','acceptance','user_escalation')
@@ -1304,11 +1376,12 @@ impl Workflows {
         ) else {
             return Ok(None);
         };
-        let (sources, requirements, answers) = self.read(|c| {
+        let (sources, requirements, answers, ledger) = self.read(|c| {
             Ok((
                 user_sources(c, wf)?,
                 crate::requirements::driver::approved_document(c, wf)?,
                 crate::done_gates::answers(c, wf)?,
+                crate::asked::load(c, &wf.workflow_id)?,
             ))
         })?;
         let ask_texts: Vec<String> = sources
@@ -1317,9 +1390,12 @@ impl Workflows {
             .collect();
         let mut texts = ask_texts.clone();
         texts.extend(requirements.iter().cloned());
+        let exact =
+            crate::asked::exact_to_show(&ledger.unwrap_or_default(), requirements.as_deref());
         let ctx = GateContext {
             texts,
             confirmed: answers.confirmed.clone(),
+            exact: exact.clone(),
         };
         let git = ws.git();
         let mut evidence = BaseEvidence::default();
@@ -1355,13 +1431,15 @@ impl Workflows {
                 }
             };
             self.run_verified_commands(
-                wf,
-                &tmp.path,
-                head,
-                "the change before merge",
-                pin.as_ref(),
-                &ctx,
-                &plan,
+                &Verify {
+                    wf,
+                    dir: &tmp.path,
+                    revision: head,
+                    base_label: "the change before merge",
+                    pin: pin.as_ref(),
+                    ctx: &ctx,
+                    plan: &plan,
+                },
                 &mut evidence,
                 clean,
             )
@@ -1376,6 +1454,8 @@ impl Workflows {
             base_test_files: evidence.base_test_files.clone(),
             answers,
             run_commands: evidence.run_commands.clone(),
+            exact,
+            exact_proofs: evidence.exact_proofs.clone(),
         });
         let mut checks = vec![Check::new(DoneGate::TestsOnHead, tests)];
         checks.extend(outcome.completion_checks());
@@ -1664,6 +1744,91 @@ impl Workflows {
         })
     }
 
+    /// The runtime evidence for each asked exact string of `ctx` on the checkout `dir`
+    /// ([`crate::exact_proof::prove`]): the confirmed test command runs once per changed point
+    /// of each literal the change added. Each run is recorded as a
+    /// `WORKFLOW.EXACT_STRING.MUTATED` event, with the failing tests' names (bounded) and how
+    /// long it took; a verdict reused from an earlier check of the same change makes no run.
+    /// `tests` are this commit's command results; the first, the test command's, is the
+    /// baseline. `None` without a readable diff.
+    fn prove_exact(
+        &self,
+        v: &Verify<'_>,
+        cmds: &[Vec<String>],
+        tests: &[Value],
+        clean: &dyn Fn() -> std::result::Result<(), String>,
+    ) -> std::result::Result<Option<Vec<crate::exact_proof::Proof>>, String> {
+        let Verify {
+            wf, dir, ctx, plan, ..
+        } = *v;
+        let (Some(diff), Some(test)) = (plan.diff.as_deref(), cmds.first()) else {
+            return Ok(None);
+        };
+        if ctx.exact.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        self.ensure_deps_ready_for_path(dir)
+            .map_err(|e| e.to_string())?;
+        let mut run = || {
+            self.cfg
+                .ports
+                .runner
+                .run(dir, test, self.cfg.limits.test_timeout)
+        };
+        // The runs are made once: an earlier check's verdict holds while the literal's file
+        // has the same diff (the landed commit after the check before merge). The check before
+        // merge keeps its proofs in the done evidence; a completion check, in its test cache.
+        let prior: Vec<crate::exact_proof::Proof> = ["completion_test_cache", "done_evidence"]
+            .iter()
+            .filter_map(|key| wf.outputs.get(*key))
+            .filter_map(|c| {
+                serde_json::from_value::<Vec<crate::exact_proof::Proof>>(c["exact_proofs"].clone())
+                    .ok()
+            })
+            .flatten()
+            .collect();
+        // The unchanged commit's own run of the test command is the baseline.
+        let baseline = crate::exact_proof::Baseline {
+            passed: tests.first().is_some_and(|r| r["passed"] == true),
+            counted: tests.first().is_some_and(|r| r["total"].is_u64()),
+        };
+        let checked = crate::exact_proof::Checked {
+            diff,
+            test,
+            dir,
+            baseline,
+        };
+        let proofs = crate::exact_proof::prove(&ctx.exact, &checked, &prior, &mut run, clean)?;
+        self.tx(|tx| {
+            for proof in proofs.iter().filter(|p| !p.reused) {
+                for r in &proof.runs {
+                    ev(
+                        "WORKFLOW.EXACT_STRING.MUTATED",
+                        json!({
+                            "workflow_id": wf.workflow_id,
+                            "project_id": wf.project_id,
+                            "origin": proof.origin,
+                            "occurrence": r.occurrence,
+                            "point": r.point.id(),
+                            "caught": r.caught,
+                            "failed_tests": r.failed.len(),
+                            "failed_test_names": r.failed.iter()
+                                .take(crate::exact_proof::MAX_NAMES)
+                                .collect::<Vec<_>>(),
+                            "duration_ms": r.duration_ms,
+                        }),
+                    )
+                    .tag("workflowId", &wf.workflow_id)
+                    .tag("projectId", &wf.project_id)
+                    .emit(tx)?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(Some(proofs))
+    }
+
     /// Re-runs confirmed test & lint commands in `dir`, checking cleanliness before and after
     /// each command via `clean`. Reuses a cached passing result only when the revision,
     /// commands, and environment fingerprint (lockfiles, toolchain env, binary metadata) all
@@ -1673,19 +1838,21 @@ impl Workflows {
     /// pinned at the base commit, `pin`) does not run until a person confirms it for this
     /// commit. Each command's exit code, counts and a redacted excerpt are kept in `evidence`.
     /// Once the checks pass, the run or deploy commands the requirements name (`runs`) run too.
-    #[allow(clippy::too_many_arguments)]
     fn run_verified_commands(
         &self,
-        wf: &WorkflowRow,
-        dir: &Path,
-        revision: &str,
-        base_label: &str,
-        pin: Option<&tamma_providers::project_checks::ProjectChecks>,
-        ctx: &GateContext,
-        plan: &GatePlan,
+        v: &Verify<'_>,
         evidence: &mut BaseEvidence,
         clean: impl Fn() -> std::result::Result<(), String>,
     ) -> std::result::Result<(), String> {
+        let Verify {
+            wf,
+            dir,
+            revision,
+            base_label,
+            pin,
+            ctx,
+            plan,
+        } = *v;
         let cmds = planned_verification_commands(wf)?;
         let runs = &plan.runs;
         // A check counts only when what it runs is as it was at the base commit (by the pinned
@@ -1751,6 +1918,19 @@ impl Workflows {
                         .as_u64()
                         .and_then(|n| u32::try_from(n).ok());
                     evidence.test_cache = Some(cached.clone());
+                    // The mutation runs are kept with the results they were made for: run
+                    // again only for other asked strings.
+                    let proofs = (cached["exact"] == json!(ctx.exact))
+                        .then(|| serde_json::from_value(cached["exact_proofs"].clone()).ok())
+                        .flatten();
+                    evidence.exact_proofs = match proofs {
+                        Some(proofs) => Some(proofs),
+                        None => self.prove_exact(v, &cmds, &evidence.tests, &clean)?,
+                    };
+                    if let Some(cache) = evidence.test_cache.as_mut() {
+                        cache["exact"] = json!(ctx.exact);
+                        cache["exact_proofs"] = json!(evidence.exact_proofs);
+                    }
                     return Ok(());
                 }
             }
@@ -1817,6 +1997,9 @@ impl Workflows {
                 "excerpt": crate::done_gates::excerpt(&r.output_tail),
             }));
         }
+        // The asked exact strings: runtime evidence on this commit, from the test command's
+        // runs with each literal changed. The unchanged commit's own run is the baseline.
+        evidence.exact_proofs = self.prove_exact(v, &cmds, &evidence.tests, &clean)?;
         let runs_passed = evidence
             .run_commands
             .iter()
@@ -1834,6 +2017,8 @@ impl Workflows {
                 .collect::<Vec<_>>(),
             "tests_counted": evidence.tests_counted,
             "passed": passed && runs_passed,
+            "exact": ctx.exact,
+            "exact_proofs": evidence.exact_proofs,
         }));
         if !passed {
             return Err(format!("A verification command failed on {base_label}."));
@@ -2170,13 +2355,15 @@ impl Workflows {
                     }
                 };
                 return self.run_verified_commands(
-                    wf,
-                    &tmp.path,
-                    &landed_oid,
-                    base_label,
-                    pin.as_ref(),
-                    ctx,
-                    &plan,
+                    &Verify {
+                        wf,
+                        dir: &tmp.path,
+                        revision: &landed_oid,
+                        base_label,
+                        pin: pin.as_ref(),
+                        ctx,
+                        plan: &plan,
+                    },
                     &mut evidence,
                     clean,
                 );
@@ -2265,13 +2452,15 @@ impl Workflows {
                 }
             };
             self.run_verified_commands(
-                wf,
-                &tmp.path,
-                &revision,
-                base,
-                pin.as_ref(),
-                ctx,
-                &plan,
+                &Verify {
+                    wf,
+                    dir: &tmp.path,
+                    revision: &revision,
+                    base_label: base,
+                    pin: pin.as_ref(),
+                    ctx,
+                    plan: &plan,
+                },
                 &mut evidence,
                 clean,
             )
@@ -2285,9 +2474,10 @@ impl Workflows {
     pub(crate) fn completion(&self, wf: &WorkflowRow) -> Result<CompletionAssessment> {
         let read_only = is_read_only_definition(wf);
         let final_deliverable_stage = deliverable_stage_for(wf);
-        let (sources, plan, deliverable, history, waiting, active, requirements, answers) =
+        let (sources, plan, deliverable, history, waiting, active, requirements, answers, ledger) =
             self.read(|conn| {
             let sources = user_sources(conn, wf)?;
+            let ledger = crate::asked::load(conn, &wf.workflow_id)?;
             let requirements = crate::requirements::driver::approved_document(conn, wf)?;
             let answers = crate::done_gates::answers(conn, wf)?;
             let plan = wf
@@ -2341,6 +2531,7 @@ impl Workflows {
                 active,
                 requirements,
                 answers,
+                ledger,
             ))
         })?;
         let reviews = history.as_array().map(Vec::as_slice).unwrap_or_default();
@@ -2488,7 +2679,9 @@ impl Workflows {
                         message_id: wf.workflow_id.clone(),
                         project_id: project_id_of(wf).to_owned(),
                         cwd: wf.params["repo_path"].as_str().map(Into::into),
-                        approval_policy: Default::default(),
+                        // The run's dial (never dial 0), read-only, and no project commands: the check
+                        // runs in the person's own checkout, where no check is pinned.
+                        approval_policy: self.person_checkout_policy(wf)?,
                         text: "Completion check".into(),
                         prompt,
                         allowed_tools: None,
@@ -2508,6 +2701,10 @@ impl Workflows {
                         Ok(a) => (items, ask) = ask_verdict(a.sources, &asked),
                         Err(cause) => ask = Err(not_verified(&cause, &asked)),
                     }
+                    if let Some(l) = &ledger {
+                        let text = crate::asked::body_text(&doc.envelope.body);
+                        ask = left_out_verdict(l, &text, &mut items, ask);
+                    }
                 } else if original_request(wf).is_none() {
                     ask = Err("No user request was recorded to verify.".into());
                 }
@@ -2520,6 +2717,10 @@ impl Workflows {
             let mut ctx = GateContext {
                 texts: ask_texts.clone(),
                 confirmed: answers.confirmed.clone(),
+                exact: crate::asked::exact_to_show(
+                    &ledger.clone().unwrap_or_default(),
+                    requirements.as_deref(),
+                ),
             };
             if let Some(doc) = &requirements {
                 ctx.texts.push(doc.clone());
@@ -2606,6 +2807,8 @@ impl Workflows {
                 }
                 let data = json!({
                     "sources": sources,
+                    // With asked items as the sources, the approved requirements are context.
+                    "approved_requirements": requirements.as_ref().filter(|_| ledger.is_some()),
                     "plan_tasks": plan,
                     "merged_diff": tamma_core::redact::truncate_to_budget(&base.diff, 96 * 1024),
                     "base_commit": base.revision,
@@ -2649,7 +2852,9 @@ impl Workflows {
                     message_id: wf.workflow_id.clone(),
                     project_id: project_id_of(wf).to_owned(),
                     cwd: wf.params["repo_path"].as_str().map(Into::into),
-                    approval_policy: Default::default(),
+                    // The run's dial (never dial 0), read-only, and no project commands: the check
+                    // runs in the person's own checkout, where no check is pinned.
+                    approval_policy: self.person_checkout_policy(wf)?,
                     text: "Completion check".into(),
                     prompt,
                     allowed_tools: None,
@@ -2732,6 +2937,11 @@ impl Workflows {
                         (items, ask) = ask_verdict(a.sources, &asked);
                     }
                 }
+                // Delivered work that says an asked item is not supported or out of scope
+                // fails, whatever the reply said.
+                if let Some(l) = &ledger {
+                    ask = left_out_verdict(l, &base.diff, &mut items, ask);
+                }
             }
 
             // For local merges, re-verify the base branch ref did not move during Tamma's chat turn.
@@ -2769,6 +2979,8 @@ impl Workflows {
                 base_test_files: base.base_test_files.clone(),
                 answers: answers.clone(),
                 run_commands: base.run_commands.clone(),
+                exact: ctx.exact.clone(),
+                exact_proofs: base.exact_proofs.clone(),
             });
             gate_checks.extend(outcome.completion_checks());
             let mut local = outcome.evidence;

@@ -586,7 +586,7 @@ fn codex_command_and_file_approvals_allow_deny_and_fail_closed() {
         out
     };
 
-    // A handler that allows shell once and file edits for the session.
+    // A handler that allows shell and file edits, once each.
     let picky =
         TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
             FnApprovals(|r: &ApprovalRequest| match r.tool_name.as_str() {
@@ -595,10 +595,10 @@ fn codex_command_and_file_approvals_allow_deny_and_fail_closed() {
                     assert_eq!(r.tool_use_id.as_deref(), Some("c1"));
                     ApprovalDecision::AllowOnce
                 }
-                _ => ApprovalDecision::AllowSession,
+                _ => ApprovalDecision::AllowOnce,
             }),
         ));
-    assert_eq!(run(picky), vec!["accept", "acceptForSession"]);
+    assert_eq!(run(picky), vec!["accept", "accept"]);
 
     let deny = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
         FnApprovals(|_: &ApprovalRequest| ApprovalDecision::deny("no")),
@@ -966,6 +966,82 @@ fn codex_failed_turns_are_classified() {
     );
     drop(driver);
     launcher.join();
+}
+
+/// A Codex exec `error` item (here: no model metadata for a local model) is not a tool call:
+/// the turn that then says nothing shows no tool activity, so the hub fails it as an empty
+/// reply instead of counting it as a tool-only turn.
+#[test]
+fn a_codex_exec_error_item_is_not_a_tool_call() {
+    let jsonl = |a: Agent| {
+        for line in [
+            json!({"type": "thread.started", "thread_id": "th-err"}),
+            json!({"type": "item.completed", "item": {"id": "e1", "type": "error",
+                "message": "Model metadata for qwen2.5-coder:7b not found; using defaults"}}),
+            json!({"type": "item.completed", "item": {"id": "t1", "type": "todo_list", "items": []}}),
+            json!({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": ""}}),
+            json!({"type": "turn.completed", "usage": {"input_tokens": 7, "cached_input_tokens": 0, "output_tokens": 0}}),
+        ] {
+            a.emit(line);
+        }
+    };
+    let f = fixture("codex", json!({"transport": "exec"}));
+    let launcher = MockLauncher::with(vec![script(jsonl)]);
+    let driver = codex(&launcher);
+    let (sink, exec) = collecting();
+    let out = driver
+        .run_turn_streaming(&f.ctx, &turn("qwen2.5-coder:7b", "hi"), &exec)
+        .unwrap();
+    assert_eq!(out.output, "");
+    assert!(!out.tool_activity);
+    assert!(!exec.saw_tool_activity());
+    assert!(!sink.events().iter().any(|e| matches!(
+        e,
+        TurnEvent::ToolCallStarted { .. } | TurnEvent::ToolCallCompleted { .. }
+    )));
+    drop(driver);
+    launcher.join();
+}
+
+/// Every `codex exec` item type: only the tool ones count as tool activity, whether the
+/// stream reports the item starting or completing.
+#[test]
+fn only_codex_exec_tool_items_are_tool_activity() {
+    let items = [
+        ("agent_message", false),
+        ("reasoning", false),
+        ("command_execution", true),
+        ("file_change", true),
+        ("mcp_tool_call", true),
+        ("collab_tool_call", true),
+        ("web_search", true),
+        ("todo_list", false),
+        ("error", false),
+    ];
+    for (ty, tool) in items {
+        for phase in ["item.started", "item.completed"] {
+            let jsonl = move |a: Agent| {
+                for line in [
+                    json!({"type": "thread.started", "thread_id": "th-items"}),
+                    json!({"type": phase, "item": {"id": "i1", "type": ty}}),
+                    json!({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "done"}}),
+                    json!({"type": "turn.completed", "usage": {"input_tokens": 7, "cached_input_tokens": 0, "output_tokens": 3}}),
+                ] {
+                    a.emit(line);
+                }
+            };
+            let f = fixture("codex", json!({"transport": "exec"}));
+            let launcher = MockLauncher::with(vec![script(jsonl)]);
+            let driver = codex(&launcher);
+            let (_sink, exec) = collecting();
+            driver
+                .run_turn_streaming(&f.ctx, &turn("gpt-x", "hi"), &exec)
+                .unwrap();
+            assert_eq!(exec.saw_tool_activity(), tool, "{phase} {ty}");
+            drop(driver);
+            launcher.join();
+        }
+    }
 }
 
 #[test]
@@ -1394,12 +1470,6 @@ fn acp_permission_requests_preserve_native_option_ids_and_fail_closed() {
     let selected = |v: Value| v["outcome"]["optionId"].as_str().unwrap().to_owned();
     assert_eq!(
         selected(run(with(ApprovalDecision::AllowOnce))),
-        "proceed-once-7"
-    );
-    // A shell request is never remembered for the session: "Approve and remember" keeps only
-    // that exact command in Tamma, so the harness is answered with its allow-once option.
-    assert_eq!(
-        selected(run(with(ApprovalDecision::AllowSession))),
         "proceed-once-7"
     );
     assert_eq!(
@@ -2252,6 +2322,12 @@ fn recorded_usage(f: &Fixture) -> String {
 #[cfg(unix)]
 fn recorded_usage_resetting_in(f: &Fixture, in_ms: i64) -> String {
     let now = tamma_providers::clock::Clock::now_ms(&tamma_providers::clock::SystemClock);
+    recorded_usage_resetting_at(f, now, in_ms)
+}
+
+/// [`recorded_usage`] as of `now`, with the Gemini 5-hour window resetting `in_ms` later.
+#[cfg(unix)]
+fn recorded_usage_resetting_at(f: &Fixture, now: i64, in_ms: i64) -> String {
     let text = include_str!("fixtures/agy-usage.json")
         .replace(
             "2026-12-02T15:30:00Z",
@@ -2334,9 +2410,15 @@ fn a_cached_agy_reading_ends_at_a_reset_and_try_again_reads_afresh() {
         json!({}),
         tamma_providers::registry::AccountHome::System,
     );
-    let usage = recorded_usage_resetting_in(&f, 1_500);
+    // The driver reads time from a clock the test moves, so nothing here waits on, or races,
+    // the real clock: a real 1.7 s sleep against a 1.5 s reset failed under parallel load.
+    let clock = Arc::new(tamma_providers::clock::ManualClock::new(
+        tamma_providers::clock::Clock::now_ms(&tamma_providers::clock::SystemClock),
+    ));
+    let start = tamma_providers::clock::Clock::now_ms(clock.as_ref());
+    let usage = recorded_usage_resetting_at(&f, start, 1_500);
     fake_agy_limits(&f, "1.5.22", &usage);
-    let driver = AcpDriver::new(DriverKind::Antigravity);
+    let driver = AcpDriver::new(DriverKind::Antigravity).with_clock(clock.clone());
     driver.probe_usage(&f.ctx).unwrap();
     driver.probe_usage(&f.ctx).unwrap();
     assert_eq!(agy_calls(&f, "usage --json"), 1, "cached");
@@ -2346,8 +2428,13 @@ fn a_cached_agy_reading_ends_at_a_reset_and_try_again_reads_afresh() {
         2,
         "Try again skips the cache"
     );
-    // The Gemini 5-hour window resets: the cached reading is read again, not served.
-    std::thread::sleep(Duration::from_millis(1_700));
+    // Just before the Gemini 5-hour window resets, the cached reading is still served.
+    clock.set(start + 1_499);
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "usage --json"), 2, "cached until the reset");
+    // At the reset it is read again, not served, though it is far younger than the cache's
+    // three minutes.
+    clock.set(start + 1_500);
     driver.probe_usage(&f.ctx).unwrap();
     assert_eq!(
         agy_calls(&f, "usage --json"),
@@ -2741,3 +2828,94 @@ fn a_separate_antigravity_sign_in_fails_closed() {
 
 #[path = "codex_and_acp/acp_models.rs"]
 mod acp_models;
+
+/// Each request's tool, and whether it mapped to no action (`tool:unknown`).
+type SeenTools = Arc<Mutex<Vec<(String, bool)>>>;
+
+/// A gate that records each request's tool and whether it maps to no action
+/// (`tool:unknown`), then refuses it.
+fn recording_gate() -> (SeenTools, TurnExecutionContext) {
+    use tamma_providers::tool_actions::{resolve, Own, ToolAction};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let slot = seen.clone();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+        FnApprovals(move |r: &ApprovalRequest| {
+            let unknown = resolve(r) == ToolAction::Own(Own::Unknown);
+            slot.lock().unwrap().push((r.tool_name.clone(), unknown));
+            ApprovalDecision::deny("no")
+        }),
+    ));
+    (seen, exec)
+}
+
+/// Every approval request a Codex app server sends reaches the gate, through the driver's own
+/// handler, as a tool of Codex's set with an action: none is `tool:unknown`.
+#[test]
+fn every_codex_approval_request_names_a_tool_with_an_action() {
+    const METHODS: &[&str] = &[
+        "item/commandExecution/requestApproval",
+        "item/fileChange/requestApproval",
+        "item/permissions/requestApproval",
+    ];
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        codex_handshake(&a);
+        codex_open(&a, "thread/start", "th-1", "tu-1");
+        for (i, method) in METHODS.iter().enumerate() {
+            let id = 900 + i as u64;
+            a.request(
+                id,
+                method,
+                json!({"threadId": "th-1", "turnId": "tu-1", "itemId": format!("i{i}"), "command": "ls"}),
+            );
+            assert_eq!(a.recv()["id"], id);
+        }
+        codex_complete(&a, "th-1", "tu-1");
+        a.wait_eof();
+    })]);
+    let (seen, exec) = recording_gate();
+    let driver = codex(&launcher);
+    driver
+        .run_turn_streaming(&f.ctx, &turn("m", "go"), &exec)
+        .unwrap();
+    drop(driver);
+    launcher.join();
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), METHODS.len(), "{seen:?}");
+    assert!(seen.iter().all(|(_, unknown)| !unknown), "{seen:?}");
+}
+
+/// Every ACP tool kind but `other` reaches the gate, through the driver's own permission
+/// handler, with an action: none is `tool:unknown`. `other` says nothing and asks as unknown.
+#[test]
+fn every_acp_tool_kind_names_a_tool_with_an_action() {
+    use tamma_providers::tool_actions::ACP_KINDS;
+    let f = fixture("antigravity", json!({}));
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-1"}));
+        let p = a.expect("session/prompt");
+        for (i, kind) in ACP_KINDS.iter().enumerate() {
+            let id = 10 + i as u64;
+            a.request(id, "session/request_permission", json!({"sessionId": "s-1",
+                "toolCall": {"toolCallId": format!("t{i}"), "title": "A title", "kind": kind, "rawInput": {}},
+                "options": [{"optionId": "no", "kind": "reject_once"}]}));
+            assert_eq!(a.recv()["id"], id);
+        }
+        a.reply(&p, json!({"stopReason": "end_turn"}));
+        a.wait_eof();
+    })]);
+    let (seen, exec) = recording_gate();
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    driver
+        .run_turn_streaming(&f.ctx, &turn("", "go"), &exec)
+        .unwrap();
+    drop(driver);
+    launcher.join();
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), ACP_KINDS.len(), "{seen:?}");
+    for (name, unknown) in &seen {
+        assert_eq!(*unknown, name.starts_with("other"), "{name}: {seen:?}");
+    }
+}

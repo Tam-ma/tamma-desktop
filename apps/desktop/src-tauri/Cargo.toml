@@ -1,6 +1,6 @@
 [package]
 name = "tamma-desktop"
-version = "0.1.47"
+version = "0.1.54"
 description = "TammaDesktop native shell (Tauri 2 host for the Svelte 5 control plane)"
 edition = "2021"
 rust-version = "1.80"
@@ -45,7 +45,7 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # Native folder picker that can list hidden account folders (the dialog plugin cannot).
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSButton", "NSControl", "NSView", "NSAccessibilityProtocols"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSButton", "NSControl", "NSView", "NSAccessibilityProtocols", "NSWorkspace"] }
 # NSUserDefaults: WebKit's text substitutions are turned off before the first web view (text_substitution.rs).
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSUserDefaults", "NSDictionary", "NSValue"] }
 

@@ -494,24 +494,6 @@ fn rate_limit_window(kind: &str) -> String {
     }
 }
 
-/// An allowed run of the confirmed test command that Tamma gave a local test server ticket
-/// (`net.listen.local`) runs with the ticket in front of it; any other request is unchanged.
-/// A refused request's ticket is destroyed.
-fn with_ticket(
-    req: &ApprovalRequest,
-    exec: &TurnExecutionContext,
-    allowed: bool,
-) -> ApprovalRequest {
-    let mut req = req.clone();
-    if let Some(ticketed) = exec
-        .sandbox_controller()
-        .take_local_server_ticket(&req.request_id, allowed)
-    {
-        req.input["command"] = Value::String(ticketed);
-    }
-    req
-}
-
 /// Claude Code's native bidirectional `stream-json`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StreamJsonWire;
@@ -532,13 +514,6 @@ impl Wire for StreamJsonWire {
         let input = crate::approvals::without_sandbox_escape(&req.input);
         let response = match decision {
             ApprovalDecision::AllowOnce => json!({"behavior": "allow", "updatedInput": input}),
-            ApprovalDecision::AllowSession => {
-                let mut r = json!({"behavior": "allow", "updatedInput": input});
-                if let Some(s) = &req.suggestions {
-                    r["updatedPermissions"] = s.clone();
-                }
-                r
-            }
             ApprovalDecision::Deny { reason } => json!({"behavior": "deny", "message": reason}),
         };
         json!({
@@ -789,13 +764,6 @@ impl Wire for BridgeWire {
                 f["behavior"] = json!("allow");
                 f["scope"] = json!("once");
             }
-            ApprovalDecision::AllowSession => {
-                f["behavior"] = json!("allow");
-                f["scope"] = json!("session");
-                if let Some(s) = &req.suggestions {
-                    f["updatedPermissions"] = s.clone();
-                }
-            }
             ApprovalDecision::Deny { reason } => {
                 f["behavior"] = json!("deny");
                 f["message"] = json!(reason);
@@ -984,7 +952,6 @@ fn drive_inner(
         }
     }
     let mut st = StreamState::default();
-    let mut session_allowed: HashSet<String> = HashSet::new();
     let mut outcome: Option<Result<TurnOutcome, ProviderError>> = None;
     let mut legacy: Option<Value> = None;
     // Every result's tokens so far, failed ones included: reported as a running total, as
@@ -1044,23 +1011,9 @@ fn drive_inner(
                         ApprovalDecision::deny("the turn is being cancelled")
                     } else if allowed_tools.is_some_and(|t| !t.contains(&req.tool_name)) {
                         ApprovalDecision::deny("the tool is not in this turn's allowlist")
-                    } else if crate::approvals::session_grant_key(&req)
-                        .is_some_and(|k| session_allowed.contains(&k))
-                        && exec.session_grant_applies(&req)
-                    {
-                        ApprovalDecision::AllowOnce
                     } else {
                         exec.decide(&req)
                     };
-                    if decision == ApprovalDecision::AllowSession {
-                        // Item 6: the exact command (or the tool, for other tools), never
-                        // Claude's own wider rule suggestions for a shell request.
-                        if let Some(k) = crate::approvals::session_grant_key(&req) {
-                            session_allowed.insert(k);
-                        }
-                    }
-                    let decision = crate::approvals::narrow_session_grant(&req, decision);
-                    let req = with_ticket(&req, exec, decision.is_allow());
                     peer.send(&wire.approval_frame(&req, &decision));
                 }
                 Inbound::UnsupportedControl { request_id } => {
@@ -1172,6 +1125,83 @@ fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String
         .map(str::to_owned)
 }
 
+/// `--settings` permission rules that prevent Claude Code's built-in file tools from silently
+/// bypassing Tamma's `can_use_tool` gate inside `~/.claude*/projects/**` (and any configured
+/// absolute `CLAUDE_CONFIG_DIR/projects/**`).
+///
+/// Claude Code's file permission matcher evaluates only `Read(...)` (covering `Read`, `Grep`, and
+/// `Glob`) and `Edit(...)` (covering `Edit`, `Write`, and `NotebookEdit`), in strict precedence
+/// order `deny` -> `ask` -> built-in auto-allow / `allow` (`--allowedTools`):
+/// - `deny`: hard-blocks all edits/writes under `projects/**` via `Edit(...)`, plus direct reads
+///   of `.jsonl` session transcripts and `memory/` files via `Read(...)`.
+/// - `ask`: forces `Read` (and `Grep`/`Glob`) under `projects/**` to invoke `can_use_tool` over
+///   stdio before Claude Code's default-mode / `CLAUDE_CONFIG_DIR` auto-allow or `--allowedTools`,
+///   so Tamma's gate can allow ONLY the active turn's own `tool-results/` read-only while refusing
+///   everything else at level 101.
+fn claude_projects_permissions(ctx: &DriverContext) -> Value {
+    let mut prefixes = vec!["~/.claude*/projects".to_owned()];
+    if let Some(raw_dir) = ctx.env.get("CLAUDE_CONFIG_DIR") {
+        if let Some(abs) = claude_abs_projects_prefix(raw_dir) {
+            if !prefixes.contains(&abs) {
+                prefixes.push(abs);
+            }
+        }
+    }
+    let mut ask = Vec::new();
+    let mut deny = Vec::new();
+    for p in &prefixes {
+        ask.push(Value::String(format!("Read({p}/**)")));
+        deny.push(Value::String(format!("Edit({p}/**)")));
+        deny.push(Value::String(format!("Read({p}/**/*.jsonl)")));
+        deny.push(Value::String(format!("Read({p}/**/memory/**)")));
+    }
+    json!({
+        "ask": ask,
+        "deny": deny,
+    })
+}
+
+/// Converts an absolute `CLAUDE_CONFIG_DIR` into Claude Code's `//`-anchored gitignore prefix
+/// (`//path/projects` on Unix, `//c/path/projects` for a Windows drive path `C:\path`).
+/// Returns `None` for relative paths, UNC/device namespaces, empty paths, or rule-breaking chars.
+fn claude_abs_projects_prefix(raw_dir: &str) -> Option<String> {
+    if raw_dir.is_empty()
+        || raw_dir
+            .bytes()
+            .any(|b| b == b')' || b == b'\n' || b == b'\r' || b == 0)
+    {
+        return None;
+    }
+    // Reject UNC / device prefixes (`\\server\share`, `//server/share`, `\\?\...`).
+    if raw_dir.starts_with("\\\\") || raw_dir.starts_with("//") {
+        return None;
+    }
+    let normalized = raw_dir.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        // Windows drive absolute path (`C:/foo` or `C:`) -> `//c/foo/projects` so Claude Code's
+        // path-rule parser (`/^\/[a-z]\//i` after stripping one `/`) anchors it to `C:\`.
+        if bytes.len() > 2 && bytes[2] != b'/' {
+            // Drive-relative path like `C:foo` is NOT absolute.
+            return None;
+        }
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = trimmed.get(2..).unwrap_or("").trim_start_matches('/');
+        return if rest.is_empty() {
+            Some(format!("//{drive}/projects"))
+        } else {
+            Some(format!("//{drive}/{rest}/projects"))
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        if !rest.is_empty() {
+            return Some(format!("//{rest}/projects"));
+        }
+    }
+    None
+}
+
 impl ClaudeDriver {
     pub fn new() -> Self {
         ClaudeDriver {
@@ -1259,10 +1289,9 @@ impl ClaudeDriver {
                     // The person's own Claude folder: their hooks must not run on Tamma's turns.
                     settings.insert("disableAllHooks".into(), Value::Bool(true));
                 }
-                if !settings.is_empty() {
-                    args.push("--settings".into());
-                    args.push(Value::Object(settings).to_string());
-                }
+                settings.insert("permissions".into(), claude_projects_permissions(ctx));
+                args.push("--settings".into());
+                args.push(Value::Object(settings).to_string());
                 if let Some(id) = resume {
                     args.push(format!("--resume={id}"));
                     if req.fork_session {
@@ -1314,6 +1343,12 @@ impl ClaudeDriver {
                     // A person's own `defaultMode` (e.g. `bypassPermissions`) must not skip
                     // Tamma's approval.
                     args.push("--permission-mode=default".into());
+                }
+                if req.no_native_agents {
+                    // An Orchestrator turn's sub-agents run on threads of their own: Claude Code
+                    // starts none. Defense in depth alongside `NATIVE_AGENT_REFUSAL` on stdio.
+                    args.push("--disallowedTools".into());
+                    args.push("Task,Agent".into());
                 }
                 let mcp_file = if servers.is_empty() {
                     None
@@ -1730,6 +1765,9 @@ impl ProviderDriver for ClaudeDriver {
                     prepared.local_server,
                 ) {
                     Ok(guard) => {
+                        if let Some(code) = guard.local_servers_unavailable() {
+                            exec.sandbox_controller().local_servers_unavailable(code);
+                        }
                         if let Some(bypass) = mcp_bypass {
                             tamma_bypass_token = Some(bypass.token);
                         }
@@ -1792,12 +1830,6 @@ impl ProviderDriver for ClaudeDriver {
             )),
             _ => None,
         };
-        if let (Some(_), Some(files)) = (
-            _active_sandbox.as_ref(),
-            launcher_guard.as_ref().and_then(|g| g.local_server()),
-        ) {
-            exec.sandbox_controller().arm_local_server(files.clone());
-        }
         let result = drive_session_restricted(
             peer,
             Self::wire(launch.transport),

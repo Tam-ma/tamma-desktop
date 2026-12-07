@@ -296,6 +296,7 @@ pub use reasoning::{
 };
 mod run;
 pub use run::{RunJev, RunJevError, BENCHMARK_POINTS, JEV_DECIDE_POINT};
+pub mod approval_memory;
 pub mod decision;
 pub mod env_floor;
 pub mod matrix;

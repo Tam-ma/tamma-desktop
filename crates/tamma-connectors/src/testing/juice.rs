@@ -41,6 +41,7 @@ struct PendingCode {
 struct State {
     offline: bool,
     lose_replies: bool,
+    unreadable_reply: Option<u16>,
     event_stream: bool,
     sessions: bool,
     access_disabled: bool,
@@ -54,9 +55,16 @@ struct State {
     rotate_refresh: bool,
     minted: u64,
     credits: u64,
+    /// The account balance and each design's price, in micro-dollars (Juice bills in USD).
+    balance_micros: u64,
+    price_micros: u64,
+    /// Whether `get_account` names the balance and the per-design price.
+    account_balance: bool,
+    account_price: bool,
     max_active: usize,
     checks_to_finish: u32,
     job_error: Option<String>,
+    create_error: Option<String>,
     generations: BTreeMap<String, Generation>,
     calls: Vec<(String, Value)>,
     log: Vec<HttpRequest>,
@@ -84,6 +92,10 @@ fn error_body(code: &str, details: Value) -> Value {
         "request_id": "req_fake",
         "details": details,
     }})
+}
+
+fn usd(micros: u64) -> Value {
+    json!(micros as f64 / 1_000_000.0)
 }
 
 fn tool_ok(value: &Value) -> Value {
@@ -172,12 +184,21 @@ impl State {
             return tool_error("NOT_FOUND", json!({}));
         }
         match name {
-            "get_account" => tool_ok(&json!({
-                "object": "account",
-                "credits": self.credits,
-                "active_jobs": self.active(),
-                "limits": {"max_active_jobs": self.max_active},
-            })),
+            "get_account" => {
+                let mut account = json!({
+                    "object": "account",
+                    "credits": self.credits,
+                    "active_jobs": self.active(),
+                    "limits": {"max_active_jobs": self.max_active},
+                });
+                if self.account_balance {
+                    account["balance_usd"] = usd(self.balance_micros);
+                }
+                if self.account_price {
+                    account["estimated_per_design_usd"] = usd(self.price_micros);
+                }
+                tool_ok(&account)
+            }
             "list_models" => tool_ok(&json!({"object": "list", "data": [
                 {"id": "juice-1", "object": "model", "default": true, "aliases": ["juice-latest"]}
             ]})),
@@ -323,7 +344,13 @@ impl State {
         if self.credits < count {
             return tool_error(
                 "INSUFFICIENT_FUNDS",
-                json!({"balance_usd": 0, "in_flight_designs": self.active(), "billing_url": BILLING}),
+                json!({
+                    // What is left is short of this create: the designs it still covers.
+                    "balance_usd": usd(self.credits * self.price_micros),
+                    "in_flight_designs": self.active(),
+                    "estimated_per_design_usd": usd(self.price_micros),
+                    "billing_url": BILLING,
+                }),
             );
         }
         if self.active() + count as usize > self.max_active {
@@ -333,6 +360,13 @@ impl State {
             );
         }
         self.credits -= count;
+        // Each design is billed on its own.
+        self.balance_micros = self
+            .balance_micros
+            .saturating_sub(count * self.price_micros);
+        if let Some(code) = self.create_error.clone() {
+            return tool_error(&code, json!({}));
+        }
         let mut made = Vec::new();
         for _ in 0..count {
             let id = format!("gen_{:04}", self.generations.len() + 1);
@@ -385,6 +419,7 @@ impl FakeJuice {
             state: Mutex::new(State {
                 offline: false,
                 lose_replies: false,
+                unreadable_reply: None,
                 event_stream: false,
                 sessions: false,
                 access_disabled: false,
@@ -398,9 +433,14 @@ impl FakeJuice {
                 rotate_refresh: true,
                 minted: 0,
                 credits: 100,
+                balance_micros: 4_000_000,
+                price_micros: 40_000,
+                account_balance: true,
+                account_price: true,
                 max_active: 12,
                 checks_to_finish: 1,
                 job_error: None,
+                create_error: None,
                 generations: BTreeMap::new(),
                 calls: Vec::new(),
                 log: Vec::new(),
@@ -426,6 +466,26 @@ impl FakeJuice {
         self
     }
 
+    /// The price of one design, in US dollars (each of a create's `count` is billed).
+    pub fn set_price_usd(&self, usd: f64) -> &Self {
+        self.lock().price_micros = (usd * 1_000_000.0).round() as u64;
+        self
+    }
+
+    /// Whether `get_account` names the balance (`balance_usd`) and the per-design price
+    /// (`estimated_per_design_usd`).
+    pub fn set_account_money(&self, balance: bool, price: bool) -> &Self {
+        let mut state = self.lock();
+        state.account_balance = balance;
+        state.account_price = price;
+        self
+    }
+
+    /// The balance left, in micro-dollars.
+    pub fn balance_micros(&self) -> u64 {
+        self.lock().balance_micros
+    }
+
     pub fn set_max_active(&self, max: usize) -> &Self {
         self.lock().max_active = max;
         self
@@ -441,6 +501,12 @@ impl FakeJuice {
     /// Jobs end as failed with this job error code instead of completing.
     pub fn fail_jobs_with(&self, code: Option<&str>) -> &Self {
         self.lock().job_error = code.map(str::to_owned);
+        self
+    }
+
+    /// Creates are billed and then answered with this error code instead of their jobs.
+    pub fn bill_then_fail_creates_with(&self, code: Option<&str>) -> &Self {
+        self.lock().create_error = code.map(str::to_owned);
         self
     }
 
@@ -465,6 +531,12 @@ impl FakeJuice {
     /// Tool calls reach Juice and take effect, but the reply never comes back.
     pub fn set_lose_replies(&self, on: bool) -> &Self {
         self.lock().lose_replies = on;
+        self
+    }
+
+    /// Tool calls take effect, but the reply is an unreadable body with this HTTP status.
+    pub fn set_unreadable_reply(&self, status: Option<u16>) -> &Self {
+        self.lock().unreadable_reply = status;
         self
     }
 
@@ -765,6 +837,9 @@ impl HttpTransport for FakeJuice {
             return Err(TransportError::LostAfterSend(
                 "fake juice dropped the reply".into(),
             ));
+        }
+        if let Some(status) = tool_call.then(|| self.lock().unreadable_reply).flatten() {
+            return Ok(HttpResponse::new(status, "<html>gateway</html>"));
         }
         Ok(response)
     }

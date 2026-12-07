@@ -1207,7 +1207,7 @@ fn opencode_run_streams_parts_tools_usage_and_scopes_mcp_per_thread() {
 }
 
 #[test]
-fn opencode_serve_bridge_replies_once_and_keeps_session_rules_local() {
+fn opencode_serve_bridge_replies_once_and_asks_for_each_request() {
     let tmp_bridge = std::env::temp_dir().join("tamma-opencode-bridge");
     let calls = Arc::new(AtomicUsize::new(0));
     let connector = MockConnector::new(|p| {
@@ -1226,7 +1226,7 @@ fn opencode_serve_bridge_replies_once_and_keeps_session_rules_local() {
         let reply = p.recv();
         assert_eq!(
             reply["reply"], "once",
-            "session grant never widens OpenCode's rules"
+            "Tamma never widens OpenCode's rules"
         );
         p.emit(json!({"type": "permission.asked", "properties": {"id": "per_3", "sessionID": "ses_9", "permission": "edit"}}));
         let reply = p.recv();
@@ -1246,7 +1246,7 @@ fn opencode_serve_bridge_replies_once_and_keeps_session_rules_local() {
         move |r: &ApprovalRequest| {
             counter.fetch_add(1, Ordering::SeqCst);
             if r.tool_name == "bash" {
-                ApprovalDecision::AllowSession
+                ApprovalDecision::AllowOnce
             } else {
                 ApprovalDecision::deny("no edits")
             }
@@ -1258,13 +1258,8 @@ fn opencode_serve_bridge_replies_once_and_keeps_session_rules_local() {
     assert_eq!(connector.launch().program, tmp_bridge.to_string_lossy());
     assert_eq!(out.output, "ok");
     assert_eq!(out.native_thread_id.as_deref(), Some("ses_9"));
-    // A remembered shell grant covers only that exact command: `ls` was remembered, so `pwd`
-    // asks again (then the edit asks).
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        3,
-        "a session grant for `ls` never covers `pwd`"
-    );
+    // Every request reaches Tamma's gate: `ls`, `pwd`, then the edit.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     let asked = sink
         .events()
         .iter()
@@ -1779,24 +1774,21 @@ fn unanswerable_transports_deny_approvals_fail_closed() {
 }
 
 #[test]
-fn pi_session_grants_never_cover_free_text_dialogs() {
+fn pi_asks_tamma_for_every_dialog() {
     let connector = MockConnector::new(|p| {
         let _prompt = p.recv();
         let ask = |id: &str, title: &str| {
             p.emit(json!({"type": "extension_ui_request", "id": id, "method": "confirm", "title": title}));
             p.recv()
         };
-        // Two unrelated free-text dialogs: a session grant on the first must not cover the second.
+        // Free-text dialogs and named tools alike: each one is answered by Tamma's gate.
         assert_eq!(ask("u1", "Proceed with deployment?")["confirmed"], true);
         assert_eq!(
             ask("u2", "Delete the production database?")["confirmed"],
             false
         );
-        // A named tool: the second `read` ask reuses the session grant.
         assert_eq!(ask("r1", "Allow read?")["confirmed"], true);
         assert_eq!(ask("r2", "Allow read?")["confirmed"], true);
-        // A shell tool is remembered only as an exact command; Pi's dialog carries none, so
-        // a `bash` grant covers that one request and the next one asks again.
         assert_eq!(ask("b1", "Allow bash?")["confirmed"], true);
         assert_eq!(ask("b2", "Allow bash?")["confirmed"], true);
         p.emit(json!({"type": "agent_end"}));
@@ -1812,14 +1804,17 @@ fn pi_session_grants_never_cover_free_text_dialogs() {
             log.lock().unwrap().push(r.request_id.clone());
             match r.request_id.as_str() {
                 "u2" => ApprovalDecision::deny("not that"),
-                _ => ApprovalDecision::AllowSession,
+                _ => ApprovalDecision::AllowOnce,
             }
         }),
     ));
     harness(ExtraHarness::Pi, connector)
         .run_turn_streaming(&ctx, &req("m", "x"), &exec)
         .unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec!["u1", "u2", "r1", "b1", "b2"]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["u1", "u2", "r1", "r2", "b1", "b2"]
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

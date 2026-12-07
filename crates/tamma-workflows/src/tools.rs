@@ -212,7 +212,11 @@ pub fn builtin_tool(name: &str) -> Option<&'static BuiltinTool> {
 /// How the governance gate answered a tool call.
 #[derive(Debug)]
 pub(crate) enum Governed {
-    Proceed(Value),
+    /// The call may run: the answer's fixed fields, and the id of the decision that let it.
+    Proceed {
+        base: Value,
+        decision_id: String,
+    },
     Stop(Value),
 }
 
@@ -1249,7 +1253,7 @@ impl Workflows {
             }
         }
         let base = match self.govern_tool_call(caller, tool, &req, dial)? {
-            Governed::Proceed(base) => base,
+            Governed::Proceed { base, .. } => base,
             Governed::Stop(answer) => return Ok(answer),
         };
         let with = |mut v: Value, extra: Value| {
@@ -1291,8 +1295,40 @@ impl Workflows {
         req: &DecisionRequest,
         dial: u8,
     ) -> Result<Governed> {
+        self.govern_tool_call_with(caller, tool, req, dial, &mut |_, _| Ok(false))
+    }
+
+    /// Decides one tool call without recording anything, so a caller can see a refusal before
+    /// it does any work of its own. [`Self::record_tool_call`] records it.
+    pub(crate) fn decide_tool_call(req: &DecisionRequest, dial: u8) -> (Decision, AuditEvent) {
+        DecisionModule::with_rules(dial).decide_with_audit(req)
+    }
+
+    /// [`Self::govern_tool_call`] where `answer` may answer an ask a person would otherwise
+    /// get. It runs only for an ask (never for a refusal or a call that may run anyway), inside
+    /// the transaction that records the ask, with that ask's decision id; it records its own
+    /// answer there and returns whether it gave one.
+    pub(crate) fn govern_tool_call_with(
+        &self,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        req: &DecisionRequest,
+        dial: u8,
+        answer: &mut dyn FnMut(&rusqlite::Connection, &AuditEvent) -> Result<bool>,
+    ) -> Result<Governed> {
+        self.record_tool_call(caller, tool, Self::decide_tool_call(req, dial), answer)
+    }
+
+    /// Records a decision made by [`Self::decide_tool_call`] (see
+    /// [`Self::govern_tool_call_with`]).
+    pub(crate) fn record_tool_call(
+        &self,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        (decision, audit): (Decision, AuditEvent),
+        answer: &mut dyn FnMut(&rusqlite::Connection, &AuditEvent) -> Result<bool>,
+    ) -> Result<Governed> {
         let project_id = caller.project_id();
-        let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(req);
         let confirmed = matches!(
             caller,
             ToolCaller::Person {
@@ -1301,8 +1337,10 @@ impl Workflows {
             }
         );
         let human = confirmed && decision.outcome == DecisionOutcome::Escalate;
-        self.tx(|tx| {
+        let answered = self.tx(|tx| {
             emit_decision_audit(tx, &audit)?;
+            let answered =
+                decision.outcome == DecisionOutcome::Escalate && !human && answer(tx, &audit)?;
             if human {
                 let resolution = AuditEvent::human_resolution(
                     project_id,
@@ -1317,7 +1355,7 @@ impl Workflows {
                 );
                 emit_decision_audit(tx, &resolution)?;
             }
-            Ok(())
+            Ok(answered)
         })?;
         let base = json!({
             "tool": tool.name,
@@ -1335,7 +1373,7 @@ impl Workflows {
                 base,
                 json!({"status": "denied", "reason": decision.reason.message()}),
             ))),
-            DecisionOutcome::Escalate if !human => Ok(Governed::Stop(with(
+            DecisionOutcome::Escalate if !human && !answered => Ok(Governed::Stop(with(
                 base,
                 json!({
                     "status": "needs_you",
@@ -1343,7 +1381,10 @@ impl Workflows {
                     "message": format!("{} needs your OK at the current automation level.", tool.step),
                 }),
             ))),
-            _ => Ok(Governed::Proceed(base)),
+            _ => Ok(Governed::Proceed {
+                base,
+                decision_id: decision.audit_id,
+            }),
         }
     }
 
@@ -1757,15 +1798,24 @@ impl Workflows {
         tool: &BuiltinTool,
         detail: Value,
     ) -> Result<()> {
+        self.tx(|tx| Self::tool_event_in(tx, caller, tool, detail))
+    }
+
+    /// [`Self::tool_event`] inside a transaction the caller holds, so it is written together
+    /// with that caller's own change or not at all.
+    pub(crate) fn tool_event_in(
+        tx: &rusqlite::Connection,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        detail: Value,
+    ) -> Result<()> {
         let project_id = caller.project_id().to_owned();
-        self.tx(|tx| {
-            ev(
-                "ORC.BUILTIN_TOOL.COMPLETED",
-                json!({"projectId": project_id, "tool": tool.name, "actionId": tool.action_id, "caller": caller.kind(), "detail": detail}),
-            )
-            .tag("projectId", &project_id)
-            .emit(tx)
-        })
+        ev(
+            "ORC.BUILTIN_TOOL.COMPLETED",
+            json!({"projectId": project_id, "tool": tool.name, "actionId": tool.action_id, "caller": caller.kind(), "detail": detail}),
+        )
+        .tag("projectId", &project_id)
+        .emit(tx)
     }
 }
 

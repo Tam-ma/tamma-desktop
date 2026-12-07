@@ -61,9 +61,6 @@ pub const PLUGINS_LOADED: &str = "ACT.PLUGINS.LOADED";
 pub const SANDBOX_CREATED: &str = "ACT.SANDBOX.CREATED";
 /// A command ran with the sandbox turned off, and the decision that allowed it.
 pub const SANDBOX_BYPASSED: &str = "ACT.SANDBOX.BYPASSED";
-/// A command ran with an allowance beyond the turn's sandbox (a local test server), and the
-/// decision that gave it.
-pub const SANDBOX_LOOSENED: &str = "ACT.SANDBOX.LOOSENED";
 /// Tamma itself started a program (its own git, a check, a dev server, a helper), outside any
 /// agent's tool call. Recorded by [`crate::process::Cmd`] and the git runner.
 pub const PROCESS_STARTED: &str = "ACT.PROCESS.STARTED";
@@ -100,7 +97,6 @@ pub const ALL_TYPES: &[&str] = &[
     PLUGINS_LOADED,
     SANDBOX_CREATED,
     SANDBOX_BYPASSED,
-    SANDBOX_LOOSENED,
     PROCESS_STARTED,
     ACTS_DROPPED,
     STORAGE_CLEARED,
@@ -196,10 +192,35 @@ pub fn shown_path(path: &str, root: Option<&Path>) -> String {
     let p = Path::new(path);
     if let Some(rel) = root.and_then(|r| p.strip_prefix(r).ok()) {
         let rel = rel.to_string_lossy();
-        return clip(if rel.is_empty() { "." } else { &rel }, MAX_NAME_CHARS);
+        return clip(
+            &without_credentials(if rel.is_empty() { "." } else { &rel }),
+            MAX_NAME_CHARS,
+        );
     }
     let homed = crate::homes::scrub_with_homes(path, &[]);
-    clip(&crate::redact::redact_local_paths(&homed), MAX_NAME_CHARS)
+    let local = crate::redact::redact_local_paths(&homed);
+    clip(&without_credentials(&local), MAX_NAME_CHARS)
+}
+
+/// Whether a name holds a credential anywhere, including after a separator or glued to the
+/// text before it (`thr-<token>`, `key.<token>.pem`), in time linear in the name.
+fn holds_credential(name: &str) -> bool {
+    crate::redact::contains_known_token(name)
+}
+
+/// A path with each part named like a credential replaced, then other secrets redacted.
+fn without_credentials(path: &str) -> String {
+    let parts: Vec<&str> = path
+        .split('/')
+        .map(|part| {
+            if holds_credential(part) {
+                crate::redact::REDACTED
+            } else {
+                part
+            }
+        })
+        .collect();
+    crate::redact::redact(&parts.join("/"))
 }
 
 /// A shell token: a word (quotes removed), or an operator.
@@ -1084,7 +1105,9 @@ pub fn name_of(text: &str) -> Option<String> {
         && t.len() <= 120
         && t.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         && t.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '+' | '-'));
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '+' | '-'))
+        // An identifier holding a credential (`thr-<token>`) is not shown.
+        && !holds_credential(t);
     ok.then(|| t.to_owned())
 }
 
@@ -1211,8 +1234,64 @@ const TOOL_FIELDS: &[&str] = &[
     "more",
 ];
 
-/// The fields an act event of `event_type` may carry besides `COMMON_FIELDS`. `None` for a
-/// type that isn't an act event.
+/// A tool call's approval card put to a person (recorded by the turn registry with the act it
+/// asks about, through [`sanitize`] like an act event; not itself an act event).
+pub const APPROVAL_REQUESTED: &str = "DECISION.APPROVAL.REQUESTED";
+
+/// What an approval request carries besides `COMMON_FIELDS`: its own ids and timeout, and the
+/// act it asks about.
+const APPROVAL_FIELDS: &[&str] = &[
+    "requestId",
+    "timeoutMs",
+    "reasonCode",
+    "shapeKey",
+    "stageId",
+    "phase",
+    "stepId",
+    "role",
+    "workRole",
+    "kind",
+    "toolName",
+    "server",
+    "tool",
+    "targetThreadId",
+    "program",
+    "command",
+    "cwd",
+    "scheme",
+    "host",
+    "path",
+    "hostClass",
+    "agentType",
+    "items",
+    "paths",
+    "more",
+];
+
+/// What an approval request never loses to the size cap: the ids that join it to its audit,
+/// its turn and its gate.
+const APPROVAL_KEPT: &[&str] = &["requestId", "actionId", "level", "turnId", "reasonCode"];
+
+/// The fields [`sanitize`] never removes to fit the size cap.
+fn kept_fields(event_type: &str) -> &'static [&'static str] {
+    match event_type {
+        APPROVAL_REQUESTED => APPROVAL_KEPT,
+        _ => &[],
+    }
+}
+
+/// An id from a tool (an approval's request id) as events record it: as it is when it is short,
+/// else a stable fingerprint, so every event that names it carries the same small key.
+pub fn join_key(id: &str) -> String {
+    if Value::from(id).to_string().len() <= MAX_NAME_CHARS + 2 {
+        id.to_owned()
+    } else {
+        format!("h:{}", fingerprint(&Value::from(id)))
+    }
+}
+
+/// The fields an event of `event_type` that goes through [`sanitize`] may carry besides
+/// `COMMON_FIELDS`: every act event, and [`APPROVAL_REQUESTED`]. `None` for any other type.
 pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
     Some(match event_type {
         TOOL_STARTED => TOOL_FIELDS,
@@ -1239,7 +1318,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         GIT_FETCHED => &["refs", "more", "truncated"],
         GIT_PUSHED => &["remote", "branch", "sha", "deleted"],
         GIT_WORKTREE_ADDED | GIT_WORKTREE_REMOVED => &["path"],
-        SESSION_STARTED => &["harnessSessionId", "role"],
+        SESSION_STARTED => &["harnessSessionId", "role", "cli"],
         SESSION_ENDED => &[
             "status",
             "durationMs",
@@ -1260,28 +1339,32 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         ],
         SANDBOX_CREATED => &["sandbox", "verified", "hash"],
         SANDBOX_BYPASSED => &["honored"],
-        SANDBOX_LOOSENED => &["allowance", "ticketSpent"],
         PROCESS_STARTED => &["program", "subcommand", "argc", "cwd", "actor", "coalesced"],
         ACTS_DROPPED => &["actor", "count", "noSink", "queueFull", "sinkFailed"],
         STORAGE_CLEARED => &["op", "path", "bytes", "files", "status"],
+        APPROVAL_REQUESTED => APPROVAL_FIELDS,
         _ => return None,
     })
 }
 
 /// The runtime half of "act only, never content, always small": removes from an act event's
-/// payload every field its type doesn't allow, every field holding a content key at any depth, a
-/// string longer than [`MAX_COMMAND_CHARS`] or a list longer than [`MAX_ITEMS`], and then, while
-/// the payload is larger than [`MAX_EVENT_BYTES`], its largest field. Returns the removed field
-/// names (sorted), which the caller records in `dropped` so nothing is lost silently.
+/// payload every field its type doesn't allow, every field holding a content key at any depth,
+/// a field (other than one its type keeps) holding a string longer than [`MAX_COMMAND_CHARS`] or
+/// a list longer than [`MAX_ITEMS`], and then, while the payload is larger than
+/// [`MAX_EVENT_BYTES`], its largest field that is neither required nor kept for its type (an
+/// approval request keeps its join keys and why it asked; the caller keeps those small). Returns
+/// the removed field names (sorted), which the caller records in `dropped` so nothing is lost
+/// silently.
 pub fn sanitize(event_type: &str, payload: &mut serde_json::Map<String, Value>) -> Vec<String> {
     let allowed = allowed_fields(event_type).unwrap_or(&[]);
+    let kept = kept_fields(event_type);
     let mut dropped: Vec<String> = payload
         .iter()
         .filter(|(k, v)| {
             !(COMMON_FIELDS.contains(&k.as_str()) || allowed.contains(&k.as_str()))
                 || !content_keys(v).is_empty()
-                || longest_string(v) > MAX_COMMAND_CHARS
-                || longest_list(v) > MAX_ITEMS
+                || (!kept.contains(&k.as_str())
+                    && (longest_string(v) > MAX_COMMAND_CHARS || longest_list(v) > MAX_ITEMS))
         })
         .map(|(k, _)| k.clone())
         .collect();
@@ -1299,7 +1382,7 @@ pub fn sanitize(event_type: &str, payload: &mut serde_json::Map<String, Value>) 
     while size(payload, &dropped) > MAX_EVENT_BYTES {
         let largest = payload
             .iter()
-            .filter(|(k, _)| !REQUIRED_FIELDS.contains(&k.as_str()))
+            .filter(|(k, _)| !(REQUIRED_FIELDS.contains(&k.as_str()) || kept.contains(&k.as_str())))
             .max_by_key(|(_, v)| v.to_string().len())
             .map(|(k, _)| k.clone());
         let Some(k) = largest else { break };
@@ -1577,6 +1660,137 @@ pub fn fingerprint(value: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_long_name_is_checked_for_credentials_in_linear_time() {
+        // A model can send a path part of any length before it is clipped. Doubling the input
+        // must not square the time: each size has its own deadline, checked as the loop goes,
+        // so a quadratic check fails here instead of hanging the turn.
+        let start = std::time::Instant::now();
+        let mut size = 16 * 1024;
+        while size <= 1024 * 1024 {
+            let name = "a-".repeat(size / 2);
+            let began = std::time::Instant::now();
+            assert!(!holds_credential(&name));
+            let _ = shown_path(&format!("/w/{name}"), Some(Path::new("/w")));
+            let took = began.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(2),
+                "{size} bytes took {took:?}"
+            );
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            size *= 2;
+        }
+    }
+
+    #[test]
+    fn a_credential_shaped_name_is_never_shown() {
+        // Built at run time so no literal secret is in the source.
+        let ghp = format!("{}{}", ["gh", "p_"].concat(), "Zq7".repeat(12));
+        let xoxb = format!("{}-1234567890-abcdefghij", ["xo", "xb"].concat());
+        let sk_ant = format!("{}-{}", ["sk", "-ant-api03"].concat(), "Qw9".repeat(30));
+        let jwt = format!(
+            "{}.{}.{}",
+            ["ey", "J"].concat() + &"hb9".repeat(6),
+            ["ey", "J"].concat() + &"zd4".repeat(8),
+            "Xy9_".repeat(10)
+        );
+        let sk_live = format!("{}{}", ["sk", "_live_"].concat(), "Rt5".repeat(8));
+        let root = Path::new("/w/project");
+        for token in [&ghp, &xoxb, &sk_ant, &jwt, &sk_live] {
+            assert_eq!(name_of(&format!("thr-{token}")), None, "{token}");
+            assert_eq!(name_of(token), None, "{token}");
+            for path in [
+                format!("/w/project/src/{token}.rs"),
+                format!("/w/project/src/thr_{token}.rs"),
+                format!("/w/project/keys/thr-{token}.pem"),
+                format!("/w/project/keys/a%2F{token}"),
+            ] {
+                let shown = shown_path(&path, Some(root));
+                assert!(
+                    !shown.contains(token.as_str()) && shown.ends_with("[REDACTED]"),
+                    "{shown}"
+                );
+            }
+            let outside = shown_path(&format!("/srv/keys/{token}"), Some(root));
+            assert!(!outside.contains(token.as_str()), "{outside}");
+        }
+        // Ordinary names stay as they are.
+        let sha = "0123456789abcdef".repeat(3)[..40].to_owned();
+        let uuid = "01a24b8e-802d-7432-85d6-800195e7860d";
+        for name in ["thr-1234", uuid, sha.as_str()] {
+            assert_eq!(name_of(name).as_deref(), Some(name));
+        }
+        for rel in [
+            "src/main.rs",
+            "keys/id_ed25519.pub",
+            "tests/ghp_helper.rs",
+            "tests/network_test_authenticationflow.rs",
+            "src/disk-usage-monitoring-service-config.rs",
+            "docs/100%25-coverage.md",
+            "target/debug/deps/libfoo-0123456789abcdef.rlib",
+        ] {
+            assert_eq!(shown_path(&format!("/w/project/{rel}"), Some(root)), rel);
+        }
+        assert_eq!(
+            shown_path(&format!("/w/project/{uuid}/{sha}"), Some(root)),
+            format!("{uuid}/{sha}")
+        );
+    }
+
+    #[test]
+    fn an_approval_request_over_the_cap_loses_its_content_never_its_join_keys() {
+        // Each kept key in turn is the largest field and longer than the per-string limit;
+        // the cap and the length filter remove the act's target instead, never the key.
+        let wide = "\u{1}".repeat(320);
+        // Listed here, not read from `APPROVAL_KEPT`, so taking a key out of it fails.
+        let kept = ["requestId", "actionId", "level", "turnId", "reasonCode"];
+        for key in kept {
+            let mut payload = json!({
+                "requestId": "r-1",
+                "actionId": "shell.run.local",
+                "level": 40,
+                "turnId": "t-1",
+                "reasonCode": "read_only_step",
+                "toolCallId": "c-1",
+                "kind": "shell",
+                "command": format!("c{}", "\u{1}".repeat(250)),
+                "cwd": format!("d{}", "\u{1}".repeat(150)),
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            payload.insert(key.to_owned(), json!(format!("k{wide}")));
+            let dropped = sanitize(APPROVAL_REQUESTED, &mut payload);
+            assert!(payload.contains_key(key), "{key}: dropped {dropped:?}");
+            assert!(
+                dropped.contains(&"command".to_owned()),
+                "{key}: {dropped:?}"
+            );
+            for k in kept.iter().chain(&["toolCallId"]) {
+                assert!(payload.contains_key(*k), "{key}: lost {k}");
+            }
+            let mut all = payload.clone();
+            all.insert("dropped".into(), json!(dropped));
+            assert!(
+                Value::Object(all).to_string().len() <= MAX_EVENT_BYTES,
+                "{key}"
+            );
+        }
+        // Another event type keeps nothing beyond the required ids.
+        let mut other = json!({"command": "x".repeat(400), "turnId": "t", "workflowId": "w", "toolCallId": "c"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            sanitize(TOOL_STARTED, &mut other),
+            vec!["command".to_owned()]
+        );
+        assert_eq!(join_key("req-1"), "req-1");
+        let long = "r".repeat(400);
+        assert_eq!(join_key(&long), join_key(&long));
+        assert!(join_key(&long).starts_with("h:"));
+    }
 
     #[test]
     fn command_lines_keep_what_tracing_needs_and_lose_every_secret() {
@@ -2473,7 +2687,7 @@ mod tests {
         assert_eq!(Decision::Denied.as_str(), "denied");
         assert_eq!(Decision::Pending.as_str(), "pending");
         assert_eq!(Decision::Unknown.as_str(), "unknown");
-        assert_eq!(ALL_TYPES.len(), 28);
+        assert_eq!(ALL_TYPES.len(), 27);
         for t in ALL_TYPES {
             assert!(crate::event::EventType::parse(t).is_ok(), "{t}");
         }

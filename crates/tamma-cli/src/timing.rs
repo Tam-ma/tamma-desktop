@@ -1,7 +1,7 @@
 //! `tamma timing <workflow>`: where a run's time went, read from the daemon's event store
 //! (`workflow.timing`). `--json` prints the daemon's object as is; the plain form is a set of
-//! tables: buckets, phases and steps, delays and blockers, turns with their models, answers,
-//! and what the events could not tell.
+//! tables: buckets, phases and steps, delays and blockers, turns with their CLIs and models,
+//! answers, and what the events could not tell.
 
 use std::fmt::Write as _;
 
@@ -318,6 +318,23 @@ pub fn human(v: &Value) -> String {
                 Some(false) => "no".into(),
                 None => "?".into(),
             };
+            // The CLI the turn ran: a program, the Agent SDK's own, or none (an API account, or a local server such as Ollama or LM Studio),
+            // in the same words as the desktop's run card.
+            // A turn recorded before session starts named it: unknown.
+            let c = &t["cli"];
+            let cli = match (
+                c["kind"].as_str(),
+                c["name"].as_str(),
+                c["version"].as_str(),
+            ) {
+                (Some("none"), _, _) => "no CLI".into(),
+                (Some("bundled"), _, _) => "claude (Agent SDK's own)".into(),
+                (_, Some(name), Some(version)) => {
+                    format!("{} {}", format::clean(name), format::clean(version))
+                }
+                (_, Some(name), None) => format!("{} unknown", format::clean(name)),
+                (_, None, _) => "unknown".into(),
+            };
             let tk = &t["tokens"];
             vec![
                 t["index"].to_string(),
@@ -326,6 +343,7 @@ pub fn human(v: &Value) -> String {
                 role,
                 text(t, "account"),
                 text(t, "provider"),
+                cli,
                 requested,
                 actual,
                 session.into(),
@@ -356,6 +374,7 @@ pub fn human(v: &Value) -> String {
                     "ROLE/WORK ROLE",
                     "ACCOUNT",
                     "PROVIDER",
+                    "CLI",
                     "REQUESTED",
                     "ACTUAL",
                     "SESSION",
@@ -394,6 +413,41 @@ pub fn human(v: &Value) -> String {
             "\n\n{}",
             format::table(
                 &["ASKED AT", "PHASE", "KIND", "ANSWERED BY", "WAIT", "WHAT"],
+                &rows
+            )
+        );
+    }
+    // Each test run with one asked exact string changed: the cost of its runtime evidence.
+    let rows: Vec<Vec<String>> = v["mutations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            vec![
+                clock(ms(m, "recorded_at_ms")),
+                text(m, "origin"),
+                m["occurrence"].as_u64().unwrap_or_default().to_string(),
+                text(m, "point"),
+                if m["caught"] == true { "yes" } else { "no" }.to_owned(),
+                m["failed_tests"].as_u64().unwrap_or_default().to_string(),
+                dur(ms(m, "ms")),
+            ]
+        })
+        .collect();
+    if !rows.is_empty() {
+        let _ = write!(
+            out,
+            "\n\n{}",
+            format::table(
+                &[
+                    "CHECKED AT",
+                    "ASKED",
+                    "PLACE",
+                    "POINT",
+                    "CAUGHT",
+                    "FAILED",
+                    "TIME"
+                ],
                 &rows
             )
         );
@@ -528,7 +582,7 @@ mod tests {
              "model_source": "account_default"},
             {"index": 2, "requested_model": null, "actual_model": null},
             {"index": 3, "requested_model": null, "actual_model": "model-real",
-             "model_source": "reported"},
+             "model_source": "reported", "cli": {"name": "claude", "version": "2.1.337"}},
             {"index": 4, "requested_model": "model-asked", "actual_model": null,
              "model_source": "selected"},
             {"index": 5, "requested_model": null, "actual_model": null,
@@ -545,6 +599,65 @@ mod tests {
         assert!(row("4 ").contains("model-asked") && row("4 ").contains("unknown (selected)"));
         assert!(row("5 ").contains("unknown (catalog)"));
         assert!(row("6 ").contains("unknown (unresolved)"));
+    }
+
+    #[test]
+    fn each_turn_names_its_cli_and_a_turn_recorded_without_one_shows_unknown() {
+        let v = json!({"turns": [
+            {"index": 1, "provider": "claudeAgent", "actual_model": "model-real",
+             "cli": {"name": "claude", "version": "2.1.337", "path": "~/.local/bin/claude"}},
+            {"index": 2, "provider": "codex", "actual_model": "model-real", "cli": null},
+            {"index": 3, "provider": "codex", "actual_model": "model-real",
+             "cli": {"name": "codex", "version": null, "path": null}},
+            {"index": 4, "provider": "anthropicApi", "actual_model": "model-real",
+             "cli": {"kind": "none"}},
+            {"index": 5, "provider": "claudeAgent", "actual_model": "model-real",
+             "cli": {"kind": "bundled", "name": "claude"}},
+        ]});
+        let out = human(&v);
+        assert!(out.contains(" CLI "), "{out}");
+        let row = |i: &str| out.lines().find(|l| l.starts_with(i)).unwrap().to_owned();
+        assert!(row("1 ").contains("claude 2.1.337"), "{}", row("1 "));
+        assert!(row("2 ").contains(" unknown "), "{}", row("2 "));
+        assert!(row("3 ").contains("codex unknown"), "{}", row("3 "));
+        // No CLI ran, or the Agent SDK's own: said so, never "unknown".
+        assert!(
+            row("4 ").contains(" no CLI ") && !row("4 ").contains("unknown"),
+            "{}",
+            row("4 ")
+        );
+        assert!(
+            row("5 ").contains("claude (Agent SDK's own)"),
+            "{}",
+            row("5 ")
+        );
+        // A run recorded before the field: its turns load and show the CLI as unknown.
+        let old = human(&gridcalc());
+        let review = old
+            .lines()
+            .find(|l| l.contains("claude-sonnet-5-5"))
+            .unwrap();
+        assert!(review.contains(" unknown "), "{review}");
+    }
+
+    #[test]
+    fn each_exact_string_mutation_run_shows_its_cost() {
+        let v = json!({"mutations": [
+            {"recorded_at_ms": 1_796_540_021_375_i64, "origin": "ASK-28", "occurrence": 1,
+             "point": "first", "caught": true, "failed_tests": 1, "ms": 4_000},
+            {"recorded_at_ms": 1_796_540_021_375_i64, "origin": "ASK-28", "occurrence": 1,
+             "point": "last", "caught": false, "failed_tests": 0, "ms": 65_000},
+        ]});
+        let out = human(&v);
+        assert!(out.contains("CAUGHT"), "{out}");
+        let first = out.lines().find(|l| l.contains("first")).unwrap();
+        assert!(
+            first.contains("ASK-28") && first.contains(" yes ") && first.contains("4s"),
+            "{first}"
+        );
+        let last = out.lines().find(|l| l.contains("last")).unwrap();
+        assert!(last.contains(" no ") && last.contains("1m 05s"), "{last}");
+        assert!(!human(&json!({})).contains("CAUGHT"));
     }
 
     #[test]

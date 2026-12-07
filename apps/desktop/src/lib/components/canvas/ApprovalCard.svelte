@@ -9,9 +9,9 @@
   file path and a truncated unified diff preview, keeping raw JSON behind
   "Details" so absolute worktree paths never clutter the summary.
 
-  A request to run a command without the sandbox (`shell.run.unsandboxed`) is its own
-  action: its own heading, what turning the sandbox off would allow, that Tamma keeps its
-  sandbox on, and a button that says so. It offers nothing to remember.
+  A request the daemon can remember carries `remember.shape`: the card shows that value-free
+  shape and offers "Always allow this in this project" / "Always refuse this in this project"
+  (`allow_always` / `deny_always`). Without it the card offers neither.
 
   Deny stays one click; "Deny with a reason…" opens a field whose text goes to the agent with
   the denial, up to DENY_REASON_MAX_BYTES (what the daemon accepts and the agent receives in
@@ -30,9 +30,10 @@
   import type { ApprovalDecisionWire } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
   import { formatCountdown } from "../../usage/limits";
-  import type { NetGrantHost, PendingApproval } from "../../usage/provider-setup";
+  import { routeLineKey, type NetGrantHost, type PendingApproval } from "../../usage/provider-setup";
   import { hostLabel } from "../../settings/net-hosts";
   import Icon from "../primitives/Icon.svelte";
+  import { approvalAnchor } from "../../approvals/anchor";
 
   /**
    * UTF-8 bytes of a deny reason: the daemon refuses more, and the agent receives exactly this
@@ -174,15 +175,13 @@
   }
 
   const remaining = $derived(approval.expiresAt === null ? null : approval.expiresAt - now);
-  const sandboxOff = $derived(approval.sandboxOff === true);
-  const localServer = $derived(approval.localServer === true);
 </script>
 
-<div class="my-1.5 rounded-lg border {sandboxOff ? 'border-danger/60' : 'border-warn/50'} bg-surface-2 px-3 py-2 text-xs" role="group" aria-labelledby={headingId} data-testid="approval-card" data-approval-turn={approval.turnId} data-approval-request={approval.requestId} data-approval-action={sandboxOff ? "shell.run.unsandboxed" : localServer ? "net.listen.local" : undefined}>
+<div class="my-1.5 rounded-lg border border-warn/50 bg-surface-2 px-3 py-2 text-xs" role="group" aria-labelledby={headingId} data-approval-anchor={approvalAnchor(approval)} data-testid="approval-card" data-approval-turn={approval.turnId} data-approval-request={approval.requestId}>
   <div class="flex items-center gap-1.5">
     <p id={headingId} class="flex min-w-0 flex-1 items-center gap-1.5 font-medium">
-      <Icon name="shield" size={13} class="shrink-0 {sandboxOff ? 'text-danger' : 'text-warn'}" />
-      {sandboxOff ? i18n.t("approval.sandboxOff.title") : localServer ? i18n.t("approval.localServer.title") : i18n.t("approval.title", { tool: approval.toolName })}
+      <Icon name="shield" size={13} class="shrink-0 text-warn" />
+      {i18n.t("approval.title", { tool: approval.toolName })}
     </p>
     {#if fullText}
       <button type="button" class="btn btn-sm btn-ghost !h-6 !px-2 text-2xs" onclick={() => void copyCommand()} data-testid="approval-copy">
@@ -195,6 +194,18 @@
       </button>
     {/if}
   </div>
+  {#if approval.routing}
+    {@const agent = approval.routing.role ? `@${approval.routing.role}` : i18n.t("approval.askedBy.agent")}
+    <!-- A raised privilege or the judge's own outcome (an unclear or unseeable kind, or the
+         agent's question) is the most specific reason; then the guard that asked (#609), which
+         also names a level-101 guard's ask (kind always_ask); then the rule. -->
+    <p class="mt-1 text-2xs text-muted" data-testid="approval-asked-by" data-route-rule={approval.routing.rule} data-route-kind={approval.routing.kind} data-reason-code={approval.reasonCode}>
+      {approval.routing.stage ? i18n.t("approval.askedBy", { agent, step: approval.routing.stage }) : i18n.t("approval.askedBy.currentStep", { agent })}
+      · {approval.reasonCode && approval.elevated !== true && (!approval.routing.kind || approval.routing.kind === "always_ask")
+        ? i18n.t(`approval.reason.${approval.reasonCode}`)
+        : i18n.t(routeLineKey(approval.routing, approval.elevated === true))}
+    </p>
+  {/if}
   {#if editPreview}
     <div class="mt-1.5 overflow-hidden rounded-md border border-line bg-bg" data-testid="approval-edit-preview">
       <div class="flex items-center gap-2 border-b border-line bg-surface px-2.5 py-1.5 text-[11px]">
@@ -271,19 +282,6 @@
       {/if}
     {/if}
   {/if}
-  {#if sandboxOff}
-    <div class="mt-1.5 space-y-1 rounded-md border border-danger/40 bg-bg px-2.5 py-2 text-fg" data-testid="approval-sandbox-off">
-      <p>{i18n.t("approval.sandboxOff.risk")}</p>
-      <p class="text-muted">{i18n.t("approval.sandboxOff.kept")}</p>
-    </div>
-  {/if}
-  {#if localServer}
-    <div class="mt-1.5 space-y-1 rounded-md border border-warn/40 bg-bg px-2.5 py-2 text-fg" data-testid="approval-local-server">
-      <p>{i18n.t("approval.localServer.allows")}</p>
-      <p class="text-muted">{i18n.t("approval.localServer.exposure")}</p>
-      <p class="text-muted">{i18n.t("approval.localServer.holds")}</p>
-    </div>
-  {/if}
   {#if approval.checkChanges?.length}
     <div class="mt-1.5 rounded-md border border-warn/40 bg-bg px-2.5 py-2" data-testid="approval-check-changes">
       <p class="text-fg">{i18n.t("approval.checkChanged")}</p>
@@ -312,11 +310,25 @@
       ask you {Math.round(approval.hint.ask * 100)}%, refuse {Math.round(approval.hint.refuse * 100)}%.
     </p>
   {/if}
+  {#if approval.remember}
+    <div class="mt-2 rounded-md border border-line bg-bg px-2.5 py-2" data-testid="approval-always">
+      <p class="text-muted">{i18n.t("approval.always.shape")}</p>
+      <p class="mt-1 font-mono text-[11px] leading-relaxed break-all text-fg select-text" dir="ltr" data-testid="approval-always-shape">{approval.remember.shape}</p>
+      <div class="mt-1.5 flex flex-wrap items-center gap-2">
+        <button data-testid="approval-allow-always" type="button" class="btn btn-sm" title={i18n.t("approval.always.hint")} disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_always")}>
+          {sending === "allow_always" ? i18n.t("approval.sending") : i18n.t("approval.allowAlways")}
+        </button>
+        <button data-testid="approval-deny-always" type="button" class="btn btn-sm" title={i18n.t("approval.always.hint")} disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("deny_always")}>
+          {sending === "deny_always" ? i18n.t("approval.sending") : i18n.t("approval.denyAlways")}
+        </button>
+      </div>
+    </div>
+  {/if}
   <div class="mt-2 flex flex-wrap items-center gap-2">
     <button data-testid="approval-approve" type="button" class="btn btn-sm btn-primary" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_once")}>
-      {sending === "allow_once" ? i18n.t("approval.sending") : sandboxOff ? i18n.t("approval.sandboxOff.allow") : localServer ? i18n.t("approval.localServer.allow") : i18n.t("approval.allowOnce")}
+      {sending === "allow_once" ? i18n.t("approval.sending") : i18n.t("approval.allowOnce")}
     </button>
-    {#if projectId && !sandboxOff && !localServer}
+    {#if projectId}
       {#each approval.netGrant ?? [] as host (host.host + "/" + host.port)}
         <button data-testid="approval-remember" type="button" class="btn btn-sm" title={i18n.t("approval.rememberHint")} disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void rememberAndAllow(host)}>
           {i18n.t("approval.remember", { host: hostLabel(host) })}

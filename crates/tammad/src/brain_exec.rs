@@ -326,10 +326,12 @@ Return a JSON object with:
         };
         let spec = TurnSpec {
             stage_id: None,
+            place: Default::default(),
             required_session: None,
+            // A step's agent never puts itself to sleep, as the approvals below hold too.
             approval_policy: tamma_providers::approvals::ReadPolicy {
-                scratch_dir: access.scratch_dir.clone(),
-                ..Default::default()
+                workflow_step: true,
+                ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd),
             workflow_id,
@@ -373,6 +375,8 @@ Return a JSON object with:
             // tool argument against the same path and command rules as local implementation.
             worktree_edits: permissions.write,
             commands,
+            // A step's agent never puts itself to sleep.
+            workflow_step: true,
             // The secret scan's approved hosts, caller-info lists and this computer's HMACs.
             net: match (self.workflows.upgrade(), &self.workflow) {
                 (Some(wf), Some(row)) => wf.net_hosts_for(&row.project_id),
@@ -386,6 +390,9 @@ Return a JSON object with:
         let cancel = ctx.cancel.clone();
         let execution = tamma_providers::driver::TurnExecutionContext::default()
             .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
+                if policy.sleep_refused(request) {
+                    return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
+                }
                 if cancel.is_cancelled() || !within_bounds(&policy, scope.as_deref(), request) {
                     return ApprovalDecision::deny(
                         "Outside the approved project worktree or commands.",
@@ -1016,6 +1023,17 @@ struct TurnPermissions {
 }
 
 impl TurnPermissions {
+    /// The policy the hub routes the turn by: it may edit the worktree exactly when its
+    /// tools may (as the approvals that check each call say), so a step that may write is
+    /// never taken for a read-only review and handed to another account mid-change.
+    fn turn_policy(&self, scratch_dir: Option<PathBuf>) -> tamma_providers::approvals::ReadPolicy {
+        tamma_providers::approvals::ReadPolicy {
+            scratch_dir,
+            worktree_edits: self.write,
+            ..Default::default()
+        }
+    }
+
     fn has_read(&self) -> bool {
         self.tools
             .iter()
@@ -2017,6 +2035,25 @@ mod tests {
         // Well-formed restrictions pass on to the hub, which enforces them by routing.
         assert_eq!(turn_restriction_gap(&read, 4), None);
         assert_eq!(turn_restriction_gap(&[], 1), None);
+    }
+
+    /// Tabby v0.1.48 round 2: a reviewer step given a write tool may edit the worktree, so the
+    /// hub must not treat it as a read-only review (which fails over even when its outcome is
+    /// unknown). The policy the hub routes by says so, as the approvals do.
+    #[test]
+    fn a_reviewer_step_that_may_write_is_never_a_read_only_turn() {
+        let scratch = Some(PathBuf::from("scratch"));
+        for (tools, write) in [
+            (vec!["read".to_owned()], false),
+            (vec!["read".to_owned(), "run_tests".to_owned()], false),
+            (vec!["read".to_owned(), "edit_file".to_owned()], true),
+            (vec!["Write".to_owned()], true),
+        ] {
+            let p = TurnPermissions::for_call(Role::Reviewer, &tools).unwrap();
+            let policy = p.turn_policy(scratch.clone());
+            assert_eq!(policy.worktree_edits, write, "{tools:?}");
+            assert_eq!(policy.scratch_dir, scratch, "{tools:?}");
+        }
     }
 
     #[test]

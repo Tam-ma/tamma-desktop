@@ -86,6 +86,7 @@ impl DevPolicy for Policies {
         };
         let spec = StartSpec {
             labels: labels.to_vec(),
+            ..Default::default()
         };
         let a = backend(workflow_id)
             .start("srv", &ctx, &spec, now_ms as i64)
@@ -140,7 +141,7 @@ impl RequirementsModel for Model {
             "assess" => json!({"score": 0.1, "confidence": 0.9, "rationale": "Clear.",
                 "ambiguities": [], "causeUnknown": true}),
             _ => json!({"issueId": "x", "criteria": [
-                {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC the export no longer crashes."}],
+                {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC the export no longer crashes.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
                 "summary": "KIWI-DOC export fix.", "outOfScope": [], "assumptions": []}),
         }
         .to_string())

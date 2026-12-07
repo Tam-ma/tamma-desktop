@@ -432,12 +432,12 @@ fn a_long_heredoc_write_follows_the_dial() {
 
     // What still fails closed: command text that runs past 16 KB, and a script past 256 KB.
     let words = format!("echo {}", "a ".repeat(9_000));
-    assert_eq!(bash(&run, &ctx, &words).action_id, "unknown");
+    assert_eq!(bash(&run, &ctx, &words).action_id, "shell.oversize");
     let huge = format!(
         "cat >> test/api.test.js <<'EOF'\n{}EOF",
         "x\n".repeat(140_000)
     );
-    assert_eq!(bash(&run, &ctx, &huge).action_id, "unknown");
+    assert_eq!(bash(&run, &ctx, &huge).action_id, "shell.oversize");
     // A shell reading a heredoc runs its body: that body counts toward the 16 KB.
     let script = format!("bash <<'EOF'\n{}EOF", "echo a\n".repeat(3_000));
     assert!(bash(&run, &ctx, &script).level > 75);
@@ -512,6 +512,34 @@ fn build_test_and_install_tools_map_to_named_actions() {
         ("bundle install", "deps.install", 85),
         ("pnpm install --frozen-lockfile", "deps.install", 85),
         ("yarn add -D vitest", "deps.add", 85),
+        ("npm install --no-save wrangler@4", "deps.add", 85),
+        ("npm i -D wrangler", "deps.add", 85),
+        ("npm install -g wrangler@4", "system.package.install", 90),
+        (
+            "npm install --global wrangler",
+            "system.package.install",
+            90,
+        ),
+        (
+            "npm install --location=global wrangler",
+            "system.package.install",
+            90,
+        ),
+        ("npm install wrangler -g", "system.package.install", 90),
+        ("npm -g install wrangler", "system.package.install", 90),
+        ("npm add -g wrangler", "system.package.install", 90),
+        (
+            "npm_config_global=true npm install wrangler",
+            "system.package.install",
+            90,
+        ),
+        ("npm i -gD wrangler", "system.package.install", 90),
+        ("npm i -Dg wrangler", "system.package.install", 90),
+        ("npm install -g=true wrangler", "system.package.install", 90),
+        ("npm update -g wrangler", "system.package.install", 90),
+        ("npm up -g wrangler", "system.package.install", 90),
+        ("npm it -g", "system.package.install", 90),
+        ("npm install-test -g", "system.package.install", 90),
         ("bun install", "deps.install", 85),
     ];
     let mut wrong = Vec::new();
@@ -583,4 +611,222 @@ fn exit_status_reads_do_not_hide_a_write() {
     assert_ne!(cls.action_id, SHELL_OPAQUE);
 
     assert!(bash(&run, &ctx, "echo x > \"$OUT\"").level > 75);
+}
+
+/// A CLI the run needs is installed into the run folder (`npm install --no-save`), a governed
+/// `deps.add` in the run's scope; installing it for the whole computer stays
+/// `system.package.install` (the tabby-currency run asked for `npm install -g wrangler@4`).
+#[test]
+fn a_missing_cli_installs_into_the_run_folder_never_globally() {
+    let run = run_for(&[]);
+    let ctx = run.ctx();
+    let local = bash(
+        &run,
+        &ctx,
+        "npm install --no-save --no-package-lock wrangler@4",
+    );
+    assert_eq!(local.action_id, "deps.add", "{:?}", local.part_decisions);
+    assert!(!local.action_missing());
+    for global in [
+        "npm install -g wrangler@4",
+        "npm i -g wrangler@4",
+        "npm install --global wrangler",
+        "npm install --global=true wrangler",
+        "npm install --location=global wrangler",
+        "npm install --location global wrangler",
+        "npm install wrangler -g",
+        "npm -g install wrangler",
+        "npm add -g wrangler",
+        "npm isntall -g wrangler",
+        "npm_config_global=true npm install wrangler",
+        "NPM_CONFIG_GLOBAL=1 npm i wrangler",
+        "npm_config_location=global npm install wrangler",
+        "npm i -gD wrangler",
+        "npm i -Dg wrangler",
+        "npm i -gE wrangler",
+        "pnpm add -g wrangler",
+        "pnpm add --global wrangler",
+        "bun add -g wrangler",
+        "bun install --global wrangler",
+        "yarn global add wrangler",
+        "npm_config_global=true pnpm add wrangler",
+        "npm_config_location=global pnpm i wrangler",
+        "npm install -g=true wrangler",
+        "npm i -g=1 wrangler",
+        "export npm_config_global=true; npm i wrangler",
+        "export npm_config_global=true && npm i wrangler",
+        "npm_config_global=true; npm install wrangler",
+        "export npm_config_location=global && pnpm add wrangler",
+        "npm update -g wrangler",
+        "npm up -g wrangler",
+        "npm upgrade -g wrangler",
+        "npm it -g",
+        "npm install-test -g",
+        // npm turns a flag value off only for exactly `false`, and an environment value only
+        // for `false`, `0`, `null` or empty, case-sensitively: these all install globally.
+        "npm_config_global=FALSE npm i wrangler",
+        "npm_config_global=False npm i wrangler",
+        "npm i --global=FALSE wrangler",
+        "npm i -g=0 wrangler",
+        "npm i --global= wrangler",
+    ] {
+        let cls = bash(&run, &ctx, global);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("system.package.install", 90),
+            "{global}"
+        );
+    }
+    // Not a global install: global turned off, a local location, or not an install at all.
+    for not_global in [
+        "npm install --global=false wrangler",
+        "npm install --location project wrangler",
+        "npm_config_global=false npm install wrangler",
+        "npm_config_location=project npm install wrangler",
+        "FORCE_COLOR=0 npm install wrangler",
+        "npm -g ls",
+        "npm install -g=false wrangler",
+        "npm_config_global=0 npm install wrangler",
+        "npm_config_global=null npm install wrangler",
+        "npm_config_global= npm install wrangler",
+        "export npm_config_global=false && npm i --no-save wrangler",
+        "export FORCE_COLOR=0 && npm i --no-save wrangler",
+        "npm update wrangler",
+        "npm i -D wrangler",
+        "npm i --no-save -E wrangler",
+        "pnpm add wrangler",
+        "npm_config_global=false pnpm add wrangler",
+        "pnpm -g ls",
+        "bun add wrangler",
+        "yarn add wrangler",
+        "yarn global list",
+    ] {
+        let cls = bash(&run, &ctx, not_global);
+        assert_ne!(cls.action_id, "system.package.install", "{not_global}");
+    }
+    // A package from anywhere but the registry is not a plain add: it asks, never below 85.
+    for spec in [
+        "npm install --no-save https://example.invalid/wrangler.tgz",
+        "npm install --no-save git+https://example.invalid/wrangler.git",
+        "npm i --no-save github:cloudflare/workers-sdk",
+        "npm install --no-save file:../wrangler",
+        "npm install --no-save ../wrangler",
+        "npm install --no-save ./vendor/wrangler",
+        "npm install --no-save wrangler@npm:evil",
+        "npm install --no-save @scope",
+        "npm install --no-save Wrangler",
+        "npm install --no-save evil.tgz",
+        "npm i --no-save x@y.tar",
+        "npm i --no-save x@1.tar.gz",
+        "npm i --no-save x@y.TGZ",
+        "npm i --no-save x@1.Tar.Gz",
+    ] {
+        let cls = bash(&run, &ctx, spec);
+        assert_ne!(cls.action_id, "deps.add", "{spec}");
+        assert!(cls.level >= 85, "{spec}: {} {}", cls.action_id, cls.level);
+    }
+    // `npm_config_prefix=DIR` installs into DIR, exactly as `--prefix DIR` does.
+    for dir in ["/usr/local", "~/.npm-global"] {
+        let flag = bash(&run, &ctx, &format!("npm install --prefix {dir} wrangler"));
+        let env = bash(
+            &run,
+            &ctx,
+            &format!("npm_config_prefix={dir} npm install wrangler"),
+        );
+        assert_eq!(
+            env.level, flag.level,
+            "{dir}: {} vs {}",
+            env.action_id, flag.action_id
+        );
+        assert!(env.level > 90, "{dir}: {} {}", env.action_id, env.level);
+    }
+    let scoped = bash(
+        &run,
+        &ctx,
+        "npm install --no-save @cloudflare/workers-types@^4",
+    );
+    assert_eq!(scoped.action_id, "deps.add");
+}
+
+/// v0.1.44 gridcalc-sort: hashing the red test files cost 4 approvals. The coding steps no
+/// longer ask the agent for that hash; reading or hashing test files in the run folder by
+/// name stays in the folder at 75, so a read inside the run's worktree is not what asks.
+/// (A loop over a variable path is #535's shape.)
+#[test]
+fn reading_and_hashing_test_files_in_the_run_folder_stays_in_the_folder() {
+    let cmds: Vec<String> = [
+        "cat test/sort.test.js",
+        "cat test/ops.test.js test/sort.test.js",
+        "shasum -a 256 test/ops.test.js test/sort.test.js",
+        "cat test/ops.test.js test/sort.test.js | shasum -a 256",
+    ]
+    .iter()
+    .map(|c| (*c).to_owned())
+    .collect();
+    let run = run_for(&cmds);
+    let ctx = run.ctx();
+    for c in &cmds {
+        let cls = bash(&run, &ctx, c);
+        assert!(in_folder(&cls), "{c}: {:?}", cls.part_decisions);
+        assert!(
+            cls.level <= 75,
+            "{c}: level {} ({})",
+            cls.level,
+            cls.action_id
+        );
+    }
+}
+
+/// The other side: a test-file read that leaves the run folder, directly or through a symlink
+/// inside it, still asks at dial 75.
+#[test]
+fn reading_a_test_file_outside_the_run_folder_still_asks() {
+    let cmds: Vec<String> = [
+        "cat {OUTSIDE}/test/sort.test.js",
+        "cat test/sort.test.js {HOME}/notes.test.js | shasum -a 256",
+    ]
+    .iter()
+    .map(|c| (*c).to_owned())
+    .collect();
+    let run = run_for(&cmds);
+    let ctx = run.ctx();
+    for c in &cmds {
+        let cls = bash(&run, &ctx, c);
+        assert!(!in_folder(&cls), "{c}: {:?}", cls.part_decisions);
+        assert!(
+            cls.level > 75,
+            "{c}: level {} ({})",
+            cls.level,
+            cls.action_id
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reading_a_test_file_through_a_symlink_out_of_the_run_folder_still_asks() {
+    let cmds: Vec<String> = [
+        "cat test/linked.test.js",
+        "cat test/sort.test.js test/linked.test.js | shasum -a 256",
+    ]
+    .iter()
+    .map(|c| (*c).to_owned())
+    .collect();
+    let run = run_for(&cmds);
+    let target = run.home.join("secret.test.js");
+    std::fs::write(&target, "x\n").unwrap();
+    let link = run.worktree.join("test/linked.test.js");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let ctx = run.ctx();
+    for c in &cmds {
+        let cls = bash(&run, &ctx, c);
+        assert!(!in_folder(&cls), "{c}: {:?}", cls.part_decisions);
+        assert!(
+            cls.level > 75,
+            "{c}: level {} ({})",
+            cls.level,
+            cls.action_id
+        );
+    }
 }

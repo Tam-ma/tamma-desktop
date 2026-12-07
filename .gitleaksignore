@@ -17,3 +17,11 @@ db1f303fb46236891977ebbb1559ab0e28e5d873:crates/tamma-providers/src/hub/tool_loo
 711c867fc36dd5263a28e390607139558e22626d:docs/spec/ACT-EVENTS.md:curl-auth-user:119
 # This file's own earlier comment line (commit c8a3419, since reworded) matched the basic-auth rule; no credential.
 c8a3419b7aa5a8ba50fd2f7e7d275a08a68e51b0:.gitleaksignore:curl-auth-user:15
+# Fake key (not a real key) in #576's kept_names_are_redacted test (branch commit); replaced with a runtime-built value in a later commit.
+ace3d90d1ac25760c004dd9cc3c49cd7bdc7e599:crates/tamma-workflows/src/devruns/driver.rs:generic-api-key:3830
+# Fake token fixture (not a real key) in #612's guard triage guidance test (branch commit); to be built at runtime in a later commit. Listed on main because gitleaks scans every fetched branch.
+57c7f937d3d7f72206cb15a43114db5a33a58a22:crates/tamma-providers/src/turns/orchestrator_route_tests/guard_triage_tests.rs:generic-api-key:387
+57c7f937d3d7f72206cb15a43114db5a33a58a22:crates/tamma-providers/src/turns/orchestrator_route_tests/guard_triage_tests.rs:github-pat:387
+# Synthetic GitHub PAT fixtures in PR #617's serve.rs tests (replaced with runtime-built strings on the branch)
+70e5eee58394eedba3efdd380621c0bd5cda3711:crates/tamma-shell-reader/tests/serve.rs:github-pat:151
+70e5eee58394eedba3efdd380621c0bd5cda3711:crates/tamma-shell-reader/tests/serve.rs:github-pat:200
