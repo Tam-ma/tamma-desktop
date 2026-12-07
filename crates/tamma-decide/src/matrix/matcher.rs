@@ -109,10 +109,16 @@ enum RemoteUrlRisk {
 struct PathEvalState {
     expanded_brace_paths: usize,
     total_path_evals: usize,
+    /// Directory entries a glob segment listed and compared by name, matched or not
+    /// ([`MAX_GLOB_DIR_SCAN_ENTRIES`]). Only a matched entry is a path evaluation.
+    glob_scan_entries: usize,
     budget_exceeded: bool,
     canon_cache: HashMap<PathBuf, Option<PathBuf>>,
     is_symlink_cache: HashMap<PathBuf, bool>,
     tree_walk_cache: HashMap<(PathBuf, bool, bool), TreeWalkOutcome>,
+    /// The names a glob segment matched in a directory (`None`: the directory could not be
+    /// listed), so a glob the classification judges several times lists its directory once.
+    glob_match_cache: HashMap<(PathBuf, String), Option<Arc<Vec<std::ffi::OsString>>>>,
     symlink_walk_cache: HashMap<PathBuf, SymlinkWalkOutcome>,
     git_remotes_cache: HashMap<PathBuf, GitConfigRemotes>,
     git_global_url_rules_cache: Option<GitGlobalUrlRules>,
@@ -129,6 +135,7 @@ impl PathEvalState {
     fn restart_budget(&mut self) {
         self.expanded_brace_paths = 0;
         self.total_path_evals = 0;
+        self.glob_scan_entries = 0;
         self.budget_exceeded = false;
         self.total_tree_walk_entries = 0;
         self.walk_deadline = None;
@@ -137,6 +144,12 @@ impl PathEvalState {
 
 const MAX_TOTAL_EXPANDED_PATHS: usize = 512;
 const MAX_TOTAL_PATH_EVALS: usize = 2048;
+/// The most directory entries the glob segments of one classification list and compare by name.
+/// An entry a segment does not match is never a path Tamma judges, so it is not charged to
+/// [`MAX_TOTAL_PATH_EVALS`] (a scratch folder holding thousands of earlier runs' folders must not
+/// make `$TMPDIR/sa*.txt`, which matches three files, unreadable); this cap still bounds the
+/// listing itself, and a classification that would list more fails closed.
+const MAX_GLOB_DIR_SCAN_ENTRIES: usize = 65_536;
 const MAX_SYMLINK_WALK_ENTRIES: usize = 512;
 // M5: High entry cap so the 150ms time cap is what binds on real `node_modules` trees.
 const MAX_TREE_WALK_ENTRIES: usize = 500_000;
@@ -411,6 +424,23 @@ impl MatchContext {
             if s.expanded_brace_paths > MAX_TOTAL_EXPANDED_PATHS
                 || s.total_path_evals > MAX_TOTAL_PATH_EVALS
             {
+                s.budget_exceeded = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Charges one directory entry a glob segment listed, matched or not, to
+    /// [`MAX_GLOB_DIR_SCAN_ENTRIES`]. Returns `true` (and marks the budget exceeded) when the
+    /// classification has listed more than that.
+    fn charge_glob_scan(&self) -> bool {
+        if let Ok(mut s) = self.eval_state.lock() {
+            if s.budget_exceeded {
+                return true;
+            }
+            s.glob_scan_entries = s.glob_scan_entries.saturating_add(1);
+            if s.glob_scan_entries > MAX_GLOB_DIR_SCAN_ENTRIES {
                 s.budget_exceeded = true;
                 return true;
             }
@@ -2050,7 +2080,8 @@ fn canonicalize_with_suffix(path: &Path, ctx: &MatchContext) -> Option<PathBuf> 
 }
 
 /// Expands shell glob wildcards (`*`, `?`, `[...]`, `**`) against the real filesystem within the
-/// per-classification path budget (512 expanded / 2048 total evals) so globs traversing symlinks
+/// per-classification path budget (512 expanded / 2048 total evals, charged for each entry a
+/// segment matches; the entries it lists are capped apart at 65,536) so globs traversing symlinks
 /// (e.g. `src/*/hl/.zshrc`, `rm -rf src/*/hl/*`, `cat src/*/*/.ssh/*`) evaluate every matched path.
 /// If the literal prefix does not exist on disk (e.g. a virtual root in unit tests) or nothing
 /// matches before hitting an existing directory, falls back to `[resolved]` cleanly. Exceeding the
@@ -2146,7 +2177,10 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                 if ctx.charge_path_budget(1, false) {
                     return Vec::new();
                 }
-                let Ok(entries) = super::read_meter::read_dir(&dir) else {
+                let Some(listed) = glob_segment_matches(&dir, &seg, allow_dot, ctx) else {
+                    return Vec::new();
+                };
+                let Some(names) = listed else {
                     if is_last {
                         if ctx.charge_path_budget(1, true) {
                             return Vec::new();
@@ -2156,19 +2190,13 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
                     continue;
                 };
                 let mut matched_any = false;
-                for entry in entries.flatten() {
+                for name_os in names.iter() {
+                    // Only an entry the segment matches is a path evaluation (and only that one
+                    // is ever `stat`ed); the listing itself was bounded on its own.
                     if ctx.charge_path_budget(1, false) {
                         return Vec::new();
                     }
-                    let name_os = entry.file_name();
-                    let name = name_os.to_string_lossy();
-                    if name.starts_with('.') && !allow_dot {
-                        continue;
-                    }
-                    if !path_seg_glob_match(&seg, &name) {
-                        continue;
-                    }
-                    let ep = dir.join(&name_os);
+                    let ep = dir.join(name_os);
                     if !is_last && !std::fs::metadata(&ep).is_ok_and(|m| m.is_dir()) {
                         continue;
                     }
@@ -2231,6 +2259,50 @@ fn expand_on_disk_glob(resolved: ResolvedPath, ctx: &MatchContext) -> Vec<Resolv
             }
         })
         .collect()
+}
+
+/// The names in `dir` that the glob segment `seg` matches (a dot-named entry only when
+/// `allow_dot`), in listing order: `Some(None)` when `dir` cannot be listed, `None` when listing
+/// it would pass [`MAX_GLOB_DIR_SCAN_ENTRIES`] (the budget is then marked exceeded). Each entry
+/// listed, matched or not, is charged to that cap once per classification: the result is kept,
+/// so judging the same glob again (every pass over a command does) lists nothing.
+#[allow(clippy::option_option)]
+fn glob_segment_matches(
+    dir: &Path,
+    seg: &str,
+    allow_dot: bool,
+    ctx: &MatchContext,
+) -> Option<Option<Arc<Vec<std::ffi::OsString>>>> {
+    let key = (dir.to_path_buf(), seg.to_owned());
+    if let Ok(s) = ctx.eval_state.lock() {
+        if let Some(hit) = s.glob_match_cache.get(&key) {
+            return Some(hit.clone());
+        }
+    }
+    let listed = match super::read_meter::read_dir(dir) {
+        Err(_) => None,
+        Ok(entries) => {
+            let mut names = Vec::new();
+            for entry in entries.flatten() {
+                if ctx.charge_glob_scan() {
+                    return None;
+                }
+                let name_os = entry.file_name();
+                let name = name_os.to_string_lossy();
+                if name.starts_with('.') && !allow_dot {
+                    continue;
+                }
+                if path_seg_glob_match(seg, &name) {
+                    names.push(name_os);
+                }
+            }
+            Some(Arc::new(names))
+        }
+    };
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.glob_match_cache.insert(key, listed.clone());
+    }
+    Some(listed)
 }
 
 /// Resolves `raw` logically while respecting `ctx.pwd_tainted` / `ctx.home_tainted` (set after
@@ -7948,6 +8020,11 @@ fn classify_bash_depth(
             SegmentStateRole::None => {}
             SegmentStateRole::GitAddOrCommit if seg_in_run_only && !seg_runs_code => {}
             SegmentStateRole::GitAddOrCommit => prior_git_stage_or_commit = true,
+            // The sandboxed check's own redirect wrote only in the run's scratch folder, which no
+            // check runs (docs/spec/SHELL-WRITE-THEN-READ.md): it is not a write in the run that
+            // makes the next confirmed check run what the line wrote. `for i in 1 2; do npm test
+            // > "$TMPDIR/o$i"; done; grep … "$TMPDIR"/o*` reads as the one check does.
+            SegmentStateRole::Mutates if spared_check => {}
             SegmentStateRole::Mutates
                 if seg_in_run_only
                     && !segment_creates_link(matrix, seg_clean)
@@ -12517,6 +12594,37 @@ fn perl_is_in_place(argv: &[String]) -> bool {
     false
 }
 
+/// Whether every `-i` in `perl`'s options stands alone or ends its cluster (`-i`, `-pi`): perl
+/// reads what follows `i` in a cluster as the backup file suffix (`-pie` is `-p -ie`), which
+/// writes a file of its own beside each one edited.
+fn perl_in_place_has_no_suffix(argv: &[String]) -> bool {
+    let mut args = argv.iter().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--" || !arg.starts_with('-') {
+            break;
+        }
+        if arg.starts_with("--") {
+            continue;
+        }
+        let body = &arg[1..];
+        // The flags run up to the first option that takes a value (`-e`, `-E`, `-F`): the
+        // rest of the word, or else the next word, is that value.
+        let (flags, valued) = match body.find(['e', 'E', 'F']) {
+            Some(at) => (&body[..at], Some(&body[at + 1..])),
+            None => (body, None),
+        };
+        // `-i` must end the flags and not be followed by a valued option in the same word:
+        // `-ie`/`-pie` is `-i` with the suffix `e`.
+        if flags.contains('i') && (!flags.ends_with('i') || valued.is_some()) {
+            return false;
+        }
+        if valued == Some("") {
+            args.next();
+        }
+    }
+    true
+}
+
 /// Returns `true` when `cmd0` explicitly supports `--` with path-checked operands after `--`.
 fn command_allows_double_dash_paths(cmd0: &str, argv: &[String]) -> bool {
     match cmd0 {
@@ -12957,6 +13065,8 @@ impl FormValidationHost for MatcherFormHost<'_> {
             // A search pattern is never a path; an empty one (`grep -n "" f`) matches every line.
             ArgKind::SafePattern => true,
             ArgKind::NonEmptyText => !value.is_empty(),
+            // What `printf` and `echo` print: an empty argument prints nothing (or an empty line).
+            ArgKind::Text => true,
             ArgKind::SedScript => super::command_map::sed_script_is_safe(value),
             ArgKind::AwkProgram => super::command_map::awk_program_is_safe(value),
             ArgKind::AwkVarAssign => {
@@ -13841,6 +13951,7 @@ fn classify_bash_segment_inner(
     // =========================================================================
     // PHASE B: Strictly monotonic raise-only pass (NEVER lowers below Phase A).
     // =========================================================================
+    let phase_a_form = phase_a_base.matched_form_id.clone();
     let mut best: Classification = phase_a_base;
     let mut consider = |mut c: Classification| {
         let should_replace = crate::netscan::NET_REFUSED.contains(&c.action_id.as_str())
@@ -14611,7 +14722,12 @@ fn classify_bash_segment_inner(
     } else {
         (Vec::new(), false)
     };
-    let perl_in_place = cmd0 == "perl" && perl_is_in_place(argv);
+    // `perl -pi -e CODE FILE…` the map read as `perl.inplace` (every file a path in the project,
+    // `-i` with no backup suffix) is the inline code it is, in the run; any other in-place edit
+    // asks as a script.
+    let perl_in_place = cmd0 == "perl"
+        && perl_is_in_place(argv)
+        && !(phase_a_form.as_deref() == Some("perl.inplace") && perl_in_place_has_no_suffix(argv));
     let is_archive_extract = is_archive_extraction_command(cmd0, argv);
 
     // `rg --pre <cmd>` / `--pre=<cmd>`: execute preprocessor command (floor >= 85, never `fs.read` 1).

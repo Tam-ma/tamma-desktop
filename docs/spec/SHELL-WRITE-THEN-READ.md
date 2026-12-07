@@ -69,6 +69,11 @@ When all of these hold, the confirmed check also does not count as a change:
 
 So `npm test > "$TMPDIR/out.txt" 2>&1; grep -c ok "$TMPDIR/out.txt"` runs.
 
+The check's own redirect into scratch is not "a write in the run" either: no check runs a file
+of scratch. So the same check repeated, in a loop or in the background, each into scratch, reads
+as the one check does (`for i in 1 2; do npm test > "$TMPDIR/o$i" 2>&1 & done; wait; grep -c ok
+"$TMPDIR"/o*`, roombook v0.1.51).
+
 **Without a verified sandbox** the floor stays, and the line asks. When the check's redirect was
 the only change before the floored read, the audit's `<script>` part says why: reason
 `map.s1_sandbox_unverified`, raised by `no_sandbox`. Every other floor keeps

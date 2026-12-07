@@ -148,8 +148,8 @@ where = ["in"]
 options = [
   { names = ["-n", "-e", "-E"], arity = "flag" },
 ]
-positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["echo ok", "echo -n done", "echo ----"], not_match = ["echo --help"] }
+positionals = { any = [{ kind = { kind = "text" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["echo ok", "echo -n done", "echo ----", "echo ''"], not_match = ["echo --help"] }
 
 [[form]]
 id = "printf.read"
@@ -157,8 +157,8 @@ command = "printf"
 action_id = "fs.read"
 verb = ["read"]
 where = ["in"]
-positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
-examples = { match = ["printf '%s' x"] }
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "text" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["printf '%s' x", "printf '%s\\n' '' 'a b' ''"], not_match = ["printf ''", "printf -v PATH x"] }
 
 [[form]]
 id = "true.noop"
@@ -1433,7 +1433,7 @@ options = [
   { names = ["-v"], arity = "separate_or_attached", value_kind = { kind = "awk_var_assign" } },
 ]
 positionals = { any = [{ kind = { kind = "awk_program" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "awk_file_operand" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["awk '{print $1}' data.csv", "awk -F, 'NR<=2' data.csv", "awk -v x=1 '{print x}' data.csv", "awk -v f=src/app.js 'length($0)>100 {print f\":\"NR\": \"$0}' src/app.js", "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/app.js", "awk '/^ERROR/{f=1} f' data.csv", "awk '{print $1}' ./foo=bar", "awk '{print $1}' ./*"], not_match = ["awk '{system(\"ls\")}'", "awk '{print > \"out\"}'", "awk '{print >> \"out\"}'", "awk '{print $1 | \"sh\"}'", "awk '{getline}' data.csv", "awk 'BEGIN { ARGV[1] = \"..\" } { print }' data.csv", "awk 'BEGIN { print ENVIRON[\"HOME\"] }' data.csv", "awk 'BEGIN { print PROCINFO[\"pid\"] }' data.csv", "awk '/[/]/ { print $1 > $1 }' data.csv", "awk -v ENVIRON=1 '{print}' data.csv", "awk -v f=/etc/passwd '{print f}' data.csv", "awk '{print}' FS=: data.csv", "awk '{print}' ARGC=0", "awk '{print}' ENVIRON=1 data.csv", "awk '{print}' awk::FS=: data.csv", "awk '{print}' ns::var=1 data.csv", "awk '{print}' *", "awk '{print}' foo*", "awk -f script.awk data.csv", "awk -i inplace '{print}' data.csv", "awk -l filefuncs '{print}' data.csv"] }
+examples = { match = ["awk '{print $1}' data.csv", "awk -F, 'NR<=2' data.csv", "awk -v x=1 '{print x}' data.csv", "awk -v f=src/app.js 'length($0)>100 {print f\":\"NR\": \"$0}' src/app.js", "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/app.js", "awk '/^ERROR/{f=1} f' data.csv", "awk '{print $1}' ./foo=bar", "awk '{print $1}' ./*", "awk '!seen[$0]++'", "awk '{n[$1]++} END {print n[\"a\"]}' data.csv"], not_match = ["awk '{a[$0] > \"/tmp/x\"}'", "awk '{print a[$0] > \"/tmp/x\"}'", "awk '{ARGV[1]=\"..\"}' data.csv", "awk '{delete a[$0]}'", "awk '{print a[system(\"id\")]}'", "awk '(k in seen)'", "awk '{system(\"ls\")}'", "awk '{print > \"out\"}'", "awk '{print >> \"out\"}'", "awk '{print $1 | \"sh\"}'", "awk '{getline}' data.csv", "awk 'BEGIN { ARGV[1] = \"..\" } { print }' data.csv", "awk 'BEGIN { print ENVIRON[\"HOME\"] }' data.csv", "awk 'BEGIN { print PROCINFO[\"pid\"] }' data.csv", "awk '/[/]/ { print $1 > $1 }' data.csv", "awk -v ENVIRON=1 '{print}' data.csv", "awk -v f=/etc/passwd '{print f}' data.csv", "awk '{print}' FS=: data.csv", "awk '{print}' ARGC=0", "awk '{print}' ENVIRON=1 data.csv", "awk '{print}' awk::FS=: data.csv", "awk '{print}' ns::var=1 data.csv", "awk '{print}' *", "awk '{print}' foo*", "awk -f script.awk data.csv", "awk -i inplace '{print}' data.csv", "awk -l filefuncs '{print}' data.csv"] }
 
 [[form]]
 id = "sed.read"
@@ -1772,6 +1772,29 @@ options = [
 positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
 guards = ["requires_cwd_in_run"]
 examples = { match = ["perl -e 'print 1'", "perl -ne 'print' a.txt"], not_match = ["perl -i -pe 's/a/b/' a.txt"] }
+
+# `perl -pi -e CODE FILE…`: the inline code `perl.eval` runs, editing files of the checkout in
+# place. Every file must be a path in the project (never outside, a secret or `.git`), and
+# `-i` stands alone or ends its cluster (`-pi`): in `-pie` perl reads `e` as the backup suffix,
+# so the matcher keeps any other spelling at `shell.run` (85).
+[[form]]
+id = "perl.inplace"
+command = "perl"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+allow_short_clusters = true
+options_after_positionals = false
+required_all_options = ["-i"]
+required_any_option = ["-e", "-E"]
+options = [
+  { names = ["-i", "-n", "-p", "-l", "-a", "-w"], arity = "flag" },
+  { names = ["-e", "-E"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["-F"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["perl -pi -e 's/a/b/' src/app.js", "perl -i -pe 's/a/b/' a.txt b.txt"], not_match = ["perl -pi -e 's/a/b/'", "perl -pi -e 's/a/b/' /etc/hosts", "perl -pi -e 's/a/b/' -", "perl -i.bak -pe 's/a/b/' a.txt", "perl -pe 's/a/b/' a.txt"] }
 
 [[form]]
 id = "npm.test"

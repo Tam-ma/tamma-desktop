@@ -525,10 +525,13 @@ fn performance_stress_generators_finish_quickly() {
 }
 
 #[test]
-fn a_glob_that_matches_nothing_in_a_big_directory_exhausts_the_path_evaluation_budget() {
-    // Each non-matching entry costs one evaluation, no expanded path: only the 2,048-evaluation
-    // budget can stop this (the glob bomb above stops at the 512-path one first).
-    let decide = |entries: usize| {
+fn a_glob_over_a_big_directory_spends_the_path_evaluation_budget_only_on_matches() {
+    // An entry the glob does not match is listed, not judged: it costs no path evaluation, so a
+    // scratch folder full of earlier runs' folders does not make `big/z*` unreadable (roombook
+    // v0.1.51). The listing itself has its own cap (65,536 entries; `roombook_v0151_classify.rs`
+    // `a_glob_over_a_folder_past_the_listing_cap_is_oversize`). Entries it matches still spend
+    // the 2,048-evaluation budget.
+    let decide = |entries: usize, glob: &str| {
         let tmp = Tmp::new("eval-budget");
         let run = tmp.p().join("run");
         std::fs::create_dir_all(run.join("big")).unwrap();
@@ -539,9 +542,10 @@ fn a_glob_that_matches_nothing_in_a_big_directory_exhausts_the_path_evaluation_b
             .with_project_root(&run)
             .with_home_dir(tmp.p().join("home"))
             .with_log_fallbacks(false);
-        bash_with(&c, "cat big/z*")
+        bash_with(&c, &format!("cat {glob}"))
     };
-    assert_eq!(decide(100), ("fs.read".to_owned(), 1));
+    assert_eq!(decide(100, "big/z*"), ("fs.read".to_owned(), 1));
+    assert_eq!(decide(3_000, "big/z*"), ("fs.read".to_owned(), 1));
     // Past the budget the command is `shell.oversize` (#584): always asks, named for the limit.
-    assert_eq!(decide(1_000), ("shell.oversize".to_owned(), 101));
+    assert_eq!(decide(3_000, "big/f*"), ("shell.oversize".to_owned(), 101));
 }

@@ -151,6 +151,9 @@ pub enum ArgKind {
     SafePattern,
     /// Non-empty plain text value (never treated as a filesystem path).
     NonEmptyText,
+    /// Plain text a program only prints, the empty string included (`printf '%s\n' '' x`,
+    /// `echo ''`); never treated as a filesystem path.
+    Text,
     /// A `sed` script with no command that writes or reads a file or runs a command
     /// (`w`, `W`, `r`, `R`, `e`, and the `w`/`e` flags of `s`). See [`sed_script_is_safe`].
     SedScript,
@@ -809,7 +812,7 @@ impl FormValidationHost for LexicalHost {
             ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
-            ArgKind::SafePattern => true,
+            ArgKind::SafePattern | ArgKind::Text => true,
             _ => !value.is_empty(),
         }
     }
@@ -1343,6 +1346,9 @@ enum AwkTok {
     Close,
     LParen,
     RParen,
+    /// `[` and `]` around the subscript of a user array element (`seen[$0]`).
+    LBracket,
+    RBracket,
 }
 
 /// The tokens of a read-only awk program, or `None` when any character or identifier falls outside it.
@@ -1363,6 +1369,7 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
                     | AwkTok::Length
                     | AwkTok::Regex
                     | AwkTok::RParen
+                    | AwkTok::RBracket
                     | AwkTok::IncDec
             )
         );
@@ -1460,6 +1467,10 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
             '}' => AwkTok::Close,
             '(' => AwkTok::LParen,
             ')' => AwkTok::RParen,
+            // Only after a safe user variable: an element of the script's own array. The
+            // tokens before it can only be such a variable for the parser to take it.
+            '[' if out.last() == Some(&AwkTok::Var) => AwkTok::LBracket,
+            ']' => AwkTok::RBracket,
             _ if c.is_ascii_digit() => {
                 while b
                     .get(i + 1)
@@ -1531,9 +1542,34 @@ impl AwkParser {
         }
     }
 
-    fn operand(&mut self) -> bool {
-        if self.eat(&AwkTok::Field) || self.eat(&AwkTok::Value) || self.eat(&AwkTok::Var) {
+    /// A safe user variable, or an element of a safe user array: `seen[$0]`, `c[$1, $2]`. The
+    /// subscript is pure operands (fields, values, variables, pure functions) separated by
+    /// commas, so it reads nothing and changes nothing. The names awk gives meaning to
+    /// (`ARGV`, `ENVIRON`, `PROCINFO`, `SYMTAB`, …) never tokenize as a variable.
+    fn lvalue(&mut self) -> bool {
+        if !self.eat(&AwkTok::Var) {
+            return false;
+        }
+        if !self.eat(&AwkTok::LBracket) {
             return true;
+        }
+        self.nested(|p| loop {
+            if !p.operand() {
+                return false;
+            }
+            if p.eat(&AwkTok::Comma) {
+                continue;
+            }
+            return p.eat(&AwkTok::RBracket);
+        })
+    }
+
+    fn operand(&mut self) -> bool {
+        if self.eat(&AwkTok::Field) || self.eat(&AwkTok::Value) {
+            return true;
+        }
+        if self.peek() == Some(&AwkTok::Var) {
+            return self.lvalue();
         }
         if self.eat(&AwkTok::Length) {
             if !self.eat(&AwkTok::LParen) {
@@ -1575,7 +1611,13 @@ impl AwkParser {
         if self.eat(&AwkTok::Regex) {
             return true;
         }
-        if !self.operand() {
+        if self.peek() == Some(&AwkTok::Var) {
+            if !self.lvalue() {
+                return false;
+            }
+            // `!seen[$0]++`: a post-increment of the script's own variable or element.
+            self.eat(&AwkTok::IncDec);
+        } else if !self.operand() {
             return false;
         }
         if self.eat(&AwkTok::Compare) {
@@ -1611,7 +1653,10 @@ impl AwkParser {
         if self.eat(&AwkTok::Next) {
             return true;
         }
-        if self.eat(&AwkTok::Var) {
+        if self.peek() == Some(&AwkTok::Var) {
+            if !self.lvalue() {
+                return false;
+            }
             if self.eat(&AwkTok::Assign) || self.eat(&AwkTok::CompoundAssign) {
                 return self.operand();
             }
@@ -1682,11 +1727,13 @@ impl AwkParser {
 /// Whether an `awk` program is strictly read-only: patterns (`NR<=2`, `length($0)>100`,
 /// `$3 == "x"`, `/re/`, `f`, `!`, `&&`, `||`, a range `p1, p2`) with optional actions that only
 /// `print`/`printf` operands (fields, `NR`/`NF`/`FNR`/`FILENAME`, numbers, strings, safe user
-/// scalar vars, pure string/int functions `length`/`substr`/`index`/`tolower`/`toupper`/`int`),
-/// update safe user scalar state variables (`{f=1}`, `{c++}`, `{c+=1}`), `next`, or `if (expr)`
-/// guarding one such statement. Anything else (`system`, `getline`, `ARGV`, `ENVIRON`, `PROCINFO`,
-/// `SYMTAB`, pipes `|`/`|&`, output redirections `>`/`>>`, arrays `[...]`, user functions,
-/// `#`/`@`, escapes in regexes) is refused.
+/// scalar vars and elements of safe user arrays, pure string/int functions
+/// `length`/`substr`/`index`/`tolower`/`toupper`/`int`), update safe user state variables or
+/// array elements (`{f=1}`, `{c++}`, `{c+=1}`, `{n[$1]++}`, and `!seen[$0]++` in a pattern),
+/// `next`, or `if (expr)` guarding one such statement. Anything else (`system`, `getline`,
+/// `ARGV`, `ENVIRON`, `PROCINFO`, `SYMTAB`, any element of a built-in array, `delete`, `in`,
+/// pipes `|`/`|&`, output redirections `>`/`>>`, user functions, `#`/`@`, escapes in regexes) is
+/// refused.
 pub fn awk_program_is_safe(prog: &str) -> bool {
     // A `#` (a comment to one reader, text to another) or `@` (`@include`, `@load`) refuses
     // the program wherever it sits, strings included (#320, third review H2).
