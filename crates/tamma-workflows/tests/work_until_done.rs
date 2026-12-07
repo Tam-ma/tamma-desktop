@@ -5,7 +5,8 @@
 //! - Unconfirmed test commands are NEVER executed (even when `person: false` or declined),
 //!   yet runs still proceed to completion instead of rejecting at `implement`.
 //! - Coding/debug devruns exceed old retry/debug/step caps and keep working until green;
-//!   debug handoff retries instead of aborting; devrun `blocked` never falsely claims
+//!   a debug hand-off that confirms a root cause retries green (one that ends without one
+//!   escalates the coding run: see `roombook_v0151_devruns.rs`); devrun `blocked` never falsely claims
 //!   "ended without a change" or rejects the parent workflow.
 //! - Requirements `Verdict::Escalate` / `needsPerson` never cancels parent work; stale
 //!   `earlier.open_points` are not re-injected when settled; `WRITE` prompt forbids placing

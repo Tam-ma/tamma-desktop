@@ -13,7 +13,9 @@
 //! → complete with the tests, the checks and the documents
 //!
 //! green (or a verify failure sent back to green) fails 3 times → WAIT needs_debug:
-//!   retry (with the root cause) → green | abort → escalate. At most 2 debug rounds.
+//!   retry (with the root cause) → green | abort → escalate. At most 2 debug rounds; a
+//!   hand-off for the same failure as the last one escalates instead of debugging it again,
+//!   and the debug run's steps and time count against this run's budget.
 //! A commit that needs approval or is denied escalates (action_needs_approval / action_denied).
 //! An n/a on error_handling, logging, logs or data needs a reason Desktop checks
 //! (no_write_or_fail_path against the diff, or repo_rule against the repository); one it
@@ -61,6 +63,9 @@ const ESCALATE: &str = "escalate";
 const HALT: &str = "halt";
 
 pub const MAX_STEPS: u32 = 40;
+/// The working time a run spends before it asks the person whether to go on (its own steps and
+/// its debug runs; time spent waiting on the person does not count).
+pub const MAX_WORK_MS: i64 = 2 * 60 * 60 * 1_000;
 pub const DEFAULT_MAX_GREEN_ATTEMPTS: u32 = 3;
 pub const MAX_DEBUG_ROUNDS: u32 = 2;
 pub const DEFAULT_WAIT_SECS: u64 = 3_600;
@@ -75,6 +80,13 @@ pub const CHOICE_RETRY: &str = "retry";
 pub const CHOICE_MORE_INFO: &str = "more_info";
 pub const CHOICE_ABORT: &str = "abort";
 pub const NEEDS_DEBUG: &str = "needs_debug";
+/// The debug run a hand-off started ended without a confirmed root cause (escalated, halted,
+/// failed): the coding run escalates with it instead of retrying the same way.
+pub const DEBUG_ESCALATED: &str = "debug_escalated";
+/// Green failed the same way again after a debug round for that failure.
+pub const REPEATING_DEBUG_HANDOFF: &str = "repeating_debug_handoff";
+/// The run spent its [`MAX_DEBUG_ROUNDS`].
+pub const DEBUG_ROUNDS_SPENT: &str = "debug_rounds_spent";
 /// Why an attempt failed when its turn was stopped before it finished.
 pub const TURN_STOPPED: &str = "turn_stopped";
 
@@ -346,6 +358,23 @@ pub struct State {
     pub refactor_done: bool,
     #[serde(default)]
     pub debug_rounds: u32,
+    /// The failure the last debug hand-off was for (a closed code, its stage prefix dropped):
+    /// the next hand-off for the same failure escalates instead of debugging it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_debug_failure: Option<String>,
+    /// The steps the run's debug hand-offs took: they count against [`MAX_STEPS`].
+    #[serde(default)]
+    pub debug_steps: u32,
+    /// Working time so far, in ms: each step's time and each debug run's (time waiting on the
+    /// person is left out). Counted against [`MAX_WORK_MS`].
+    #[serde(default)]
+    pub work_ms: i64,
+    /// The clock when the run last went to work (a step, or after an answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_ms: Option<i64>,
+    /// `work_ms` when the person last chose to go on past the limits.
+    #[serde(default)]
+    pub work_base_ms: i64,
     #[serde(default)]
     pub checks: Vec<CheckState>,
     #[serde(default)]
@@ -364,7 +393,8 @@ pub struct State {
     /// The checklist items the latest receipt with gaps had no evidence for (closed ids).
     #[serde(default)]
     pub last_gaps: Vec<String>,
-    /// The step count when the person last chose to go on past [`MAX_STEPS`].
+    /// The steps spent ([`State::spent`]) when the person last chose to go on past
+    /// [`MAX_STEPS`].
     #[serde(default)]
     pub steps_base: u32,
     /// The result the person last answered at a [`super::debug::REPEATING`] wait: got again
@@ -386,11 +416,16 @@ pub const NA_RULE: &str = "An n/a on error_handling, logging, logs or data needs
 pub const DEBUG_NOTE: &str = "Debugging found the root cause of the failing runs (the root cause is given below). Fix that cause; do not edit the red tests.";
 const VERIFY_FAILED_NOTE: &str = "Verification failed (build, full suite, lint, or the run checks). Fix the cause without editing the red tests.";
 const DESIGN_NOTES_MISSING_NOTE: &str = "The reply had no design notes. Give the notes in full in `document`; later steps get only what is there.";
-const RED_TESTS_EDITED_NOTE: &str = "The red tests were edited without a stated reason. Restore them and make them pass by changing the code.";
+pub const RED_TESTS_EDITED_NOTE: &str = "The red tests were edited without a stated reason. Restore them and make them pass by changing the code.";
+/// How the note starts when Tamma put the red tests back before a step itself.
+pub const RED_TESTS_RESTORED: &str = "Tamma restored the frozen red test file(s)";
+/// Refactor changed the red tests.
+pub const REFACTOR_CHANGED_RED_NOTE: &str =
+    "The refactor changed the red tests. Restore them; refactor the code only.";
 /// Why an attempt failed when Tamma could not run the tests (so it cannot say they failed).
 pub const TESTS_NOT_RUN: &str = "tests_not_run";
 const TESTS_NOT_RUN_NOTE: &str = "Tamma could not run the project's tests, so it cannot tell whether they pass. Nothing here says the tests failed; check that the test command can run.";
-const RED_CHANGE_REJECTED_NOTE: &str = "The reviewer did not accept the change to the red tests. Restore them and make them pass by changing the code.";
+pub const RED_CHANGE_REJECTED_NOTE: &str = "The reviewer did not accept the change to the red tests. Restore them and make them pass by changing the code.";
 
 /// The verdict on red's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,6 +596,11 @@ impl State {
             red_tests_changed: false,
             refactor_done: false,
             debug_rounds: 0,
+            last_debug_failure: None,
+            debug_steps: 0,
+            work_ms: 0,
+            clock_ms: None,
+            work_base_ms: 0,
             checks: Vec::new(),
             documents: Vec::new(),
             pending: None,
@@ -583,6 +623,62 @@ impl State {
 
     pub fn is_terminal(&self) -> bool {
         matches!(self.stage.as_str(), COMPLETE | ESCALATE | HALT)
+    }
+
+    /// The steps the run spent: its own and its debug hand-offs'.
+    pub fn spent(&self) -> u32 {
+        self.steps.saturating_add(self.debug_steps)
+    }
+
+    /// Starts the run's working clock at `now_ms` (`0`: no clock; the first step starts it).
+    #[must_use]
+    pub fn started_at(mut self, now_ms: i64) -> State {
+        self.clock_ms = (now_ms > 0).then_some(now_ms);
+        self
+    }
+
+    /// The note a step gets when Tamma put the red test `files` back before it (it replaces
+    /// the "restore them" note: Tamma already did).
+    pub fn red_restored_note(stage: &str, files: &[String]) -> String {
+        let list = files
+            .iter()
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if stage == REFACTOR {
+            format!("{RED_TESTS_RESTORED} ({list}) to their red version. Refactor the code only; leave those files as they are now.")
+        } else {
+            format!("{RED_TESTS_RESTORED} ({list}) to their red version. Make them pass by changing the code, or if a red test is genuinely wrong, change it and explain why in `red_change_reason` so a reviewer can decide.")
+        }
+    }
+
+    /// Counts a finished debug hand-off against this run: its steps and its time.
+    pub fn charge_debug(&mut self, steps: u32, elapsed_ms: i64) {
+        self.debug_steps = self.debug_steps.saturating_add(steps);
+        self.work_ms = self.work_ms.saturating_add(elapsed_ms.max(0));
+    }
+
+    /// Whether the run spent its steps or its working time since the person last let it go on.
+    fn over_budget(&self) -> bool {
+        self.spent().saturating_sub(self.steps_base) >= MAX_STEPS
+            || self.work_ms.saturating_sub(self.work_base_ms) >= MAX_WORK_MS
+    }
+
+    /// The person chose to go on: the budgets count from here.
+    fn rebase_budget(&mut self) {
+        self.steps_base = self.spent();
+        self.work_base_ms = self.work_ms;
+    }
+
+    /// Adds the time since the run last went to work and restarts the clock at `now_ms`. A
+    /// clock never started (or started at `0`, a token made without one) counts nothing.
+    fn tick(&mut self, now_ms: i64) {
+        if let Some(last) = self.clock_ms.filter(|l| *l > 0) {
+            self.work_ms = self
+                .work_ms
+                .saturating_add(now_ms.saturating_sub(last).max(0));
+        }
+        self.clock_ms = Some(now_ms);
     }
 
     pub fn decision(&self) -> DevDecision {
@@ -635,6 +731,7 @@ impl State {
             "red_rewrites": self.red_rewrites,
             "red_tests_changed": self.red_tests_changed,
             "debug_rounds": self.debug_rounds,
+            "debug_steps": self.debug_steps,
             "checks": self.checks,
             "documents": self.documents,
         })
@@ -644,10 +741,7 @@ impl State {
         let next = self.advance_inner(receipt, now_ms);
         // The backstop: a run that keeps going without finishing asks the person, whatever
         // mix of results kept it going.
-        if !next.is_terminal()
-            && next.pending.is_none()
-            && next.steps.saturating_sub(next.steps_base) >= MAX_STEPS
-        {
+        if !next.is_terminal() && next.pending.is_none() && next.over_budget() {
             return next.step_limit_wait();
         }
         next
@@ -662,8 +756,27 @@ impl State {
         next.pending = None;
         next.rerun = None;
         next.now_ms = now_ms;
+        next.tick(now_ms);
         let outcome = receipt.map_or(Outcome::Failed, StepReceipt::outcome);
         let stage = self.stage.clone();
+        // A green attempt that changed the red tests and said why keeps that reason, whatever
+        // its result: a flaky run that sends green back does not lose it (the next attempt
+        // that passes with the same tests goes to the reviewer with it).
+        if stage == GREEN {
+            if let Some(c) = receipt.and_then(|r| r.coding.as_ref()) {
+                let reason = c
+                    .red_change_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty());
+                if let (Some(sha), Some(reason)) = (&c.red_tests_sha256, reason) {
+                    if self.red_tests_sha256.as_ref() != Some(sha) {
+                        next.proposed_red_tests_sha256 = Some(sha.clone());
+                        next.proposed_red_change_reason = Some(truncate(reason, MAX_REASON_CHARS));
+                    }
+                }
+            }
+        }
         match outcome {
             Outcome::Blocked => {
                 if let Some(t) = receipt.and_then(|r| r.missing_tool.as_ref()) {
@@ -819,22 +932,36 @@ impl State {
                 if sha == accepted {
                     return next.after_green();
                 }
-                match c
+                // The reason given now, or the one an earlier attempt gave for these very
+                // tests (its run failed, so it never reached the reviewer).
+                let reason = c
                     .red_change_reason
                     .as_deref()
                     .map(str::trim)
                     .filter(|r| !r.is_empty())
-                {
-                    None => next.revise(
-                        GREEN,
-                        GREEN,
-                        Some(RED_TESTS_EDITED_NOTE),
-                        true,
-                        "red_tests_edited",
-                    ),
+                    .map(|r| truncate(r, MAX_REASON_CHARS))
+                    .or_else(|| {
+                        (self.proposed_red_tests_sha256.as_deref() == Some(sha.as_str()))
+                            .then(|| self.proposed_red_change_reason.clone())
+                            .flatten()
+                    });
+                match reason {
+                    // Edited again without a reason: Tamma restores the red tests before the
+                    // next attempt, so no earlier reason stands.
+                    None => {
+                        next.proposed_red_tests_sha256 = None;
+                        next.proposed_red_change_reason = None;
+                        next.revise(
+                            GREEN,
+                            GREEN,
+                            Some(RED_TESTS_EDITED_NOTE),
+                            true,
+                            "red_tests_edited",
+                        )
+                    }
                     Some(reason) => {
                         next.proposed_red_tests_sha256 = Some(sha);
-                        next.proposed_red_change_reason = Some(truncate(reason, MAX_REASON_CHARS));
+                        next.proposed_red_change_reason = Some(reason);
                         next.is_revision = false;
                         next.go(RED_REVIEW)
                     }
@@ -870,7 +997,13 @@ impl State {
                     return next.revise(REFACTOR, REFACTOR, Some("Tests are not green after the refactor. Keep the behaviour and the tests green."), true, "tests_not_passing");
                 }
                 if self.red_tests_sha256.is_some() && c.red_tests_sha256 != self.red_tests_sha256 {
-                    return next.revise(REFACTOR, REFACTOR, Some("The refactor changed the red tests. Restore them; refactor the code only."), true, "red_tests_edited");
+                    return next.revise(
+                        REFACTOR,
+                        REFACTOR,
+                        Some(REFACTOR_CHANGED_RED_NOTE),
+                        true,
+                        "red_tests_edited",
+                    );
                 }
                 next.refactor_done = true;
                 next.go(VERIFY)
@@ -940,6 +1073,8 @@ impl State {
         next.pending = None;
         next.rerun = None;
         next.now_ms = now_ms;
+        // Time spent waiting on the answer is not working time.
+        next.clock_ms = Some(now_ms);
         let Some(choice) = choice else {
             return self.clone();
         };
@@ -969,7 +1104,7 @@ impl State {
                 }
                 _ => return next.terminal(HALT, "stopped", "Stopped by the person."),
             }
-            next.steps_base = next.steps;
+            next.rebase_budget();
             let key = Self::budget_key(&self.stage).to_owned();
             next.attempts.insert(key.clone(), 0);
             next.failures.remove(&key);
@@ -982,7 +1117,7 @@ impl State {
             .is_some_and(|w| w.reason_code == super::debug::REPEATING)
         {
             if choice.trim().eq_ignore_ascii_case(CHOICE_MORE_INFO) {
-                next.steps_base = next.steps;
+                next.rebase_budget();
                 let key = Self::budget_key(&self.stage).to_owned();
                 // The result the person answered (when the wave got one result throughout).
                 next.answered_result = self.failures.get(&key).and_then(|codes| {
@@ -1014,14 +1149,29 @@ impl State {
                 None => next.needs_debug_wait("A retry needs the root cause as its answer. "),
                 Some(a) => {
                     let note = format!("Root cause: {}", truncate(a, MAX_NOTES_CHARS));
-                    next.retry_green_with_root_cause(note)
+                    let next = next.retry_green_with_root_cause(note);
+                    // The debug run's steps and time were charged: past the budget, the
+                    // person decides before green runs again.
+                    if next.over_budget() {
+                        return next.step_limit_wait();
+                    }
+                    next
                 }
             },
-            _ => next.terminal(
-                ESCALATE,
-                NEEDS_DEBUG,
-                "The implementation keeps failing; it needs debugging.",
-            ),
+            // A stop with a summary is the hand-off's: its debug run ended without a root
+            // cause, and the summary says which run and how it ended.
+            _ => match answer.map(str::trim).filter(|a| !a.is_empty()) {
+                Some(summary) => next.terminal(
+                    ESCALATE,
+                    DEBUG_ESCALATED,
+                    &truncate(summary, MAX_NOTES_CHARS),
+                ),
+                None => next.terminal(
+                    ESCALATE,
+                    NEEDS_DEBUG,
+                    "The implementation keeps failing; it needs debugging.",
+                ),
+            },
         }
     }
 
@@ -1034,7 +1184,10 @@ impl State {
         next.terminal(HALT, "cancelled", "Cancelled by the user.")
     }
 
-    fn after_green(self) -> State {
+    fn after_green(mut self) -> State {
+        // Past green: a reason kept for tests that never went to the reviewer is spent.
+        self.proposed_red_tests_sha256 = None;
+        self.proposed_red_change_reason = None;
         let to = if self.refactor_done { VERIFY } else { REFACTOR };
         self.go(to)
     }
@@ -1163,8 +1316,38 @@ impl State {
         self
     }
 
-    fn debug_handoff(self) -> State {
+    /// Green spent its budget: debugging, unless the run already spent its debug rounds or
+    /// the last round was for this same failure (debugging it again would loop).
+    fn debug_handoff(mut self) -> State {
+        let failure = self.dominant_green_failure();
+        if self.debug_rounds >= MAX_DEBUG_ROUNDS {
+            let m = format!(
+                "{} The run already had {} debug rounds; Tamma stopped instead of debugging again.",
+                self.green_failures_text(),
+                self.debug_rounds
+            );
+            return self.terminal(ESCALATE, DEBUG_ROUNDS_SPENT, &m);
+        }
+        if self.debug_rounds > 0 && failure.is_some() && failure == self.last_debug_failure {
+            let m = format!(
+                "{} The last debug round was for this same failure ({}); Tamma stopped instead of debugging it again.",
+                self.green_failures_text(),
+                failure.as_deref().unwrap_or_default()
+            );
+            return self.terminal(ESCALATE, REPEATING_DEBUG_HANDOFF, &m);
+        }
+        self.last_debug_failure = failure;
         self.needs_debug_wait("")
+    }
+
+    /// The failure most of green's spent attempts ended with (the latest on a tie), without
+    /// the stage that sent green back (`verify:tests_not_passing` is `tests_not_passing`).
+    fn dominant_green_failure(&self) -> Option<String> {
+        let bare = |c: &str| -> String { c.split_once(':').map_or(c, |(_, c)| c).to_owned() };
+        let codes: Vec<String> = self.failures.get(GREEN)?.iter().map(|c| bare(c)).collect();
+        let count = |c: &String| codes.iter().filter(|x| *x == c).count();
+        let top = codes.iter().map(count).max()?;
+        codes.iter().rev().find(|c| count(c) == top).cloned()
     }
 
     /// Why each attempt of a budget failed, in order: "attempt 1: evidence_missing; …".
@@ -1325,12 +1508,18 @@ impl State {
     fn step_limit_wait(mut self) -> State {
         self.wait_seq += 1;
         let stage = self.stage.clone();
-        let steps = self.steps.saturating_sub(self.steps_base);
+        let steps = self.spent().saturating_sub(self.steps_base);
+        let minutes = self.work_ms.saturating_sub(self.work_base_ms) / 60_000;
+        let debug = if self.debug_steps > 0 {
+            ", its debug runs included"
+        } else {
+            ""
+        };
         self.pending = Some(PendingWait {
             wait_id: format!("wait-{stage}-{}", self.wait_seq),
             kind: "escalation".into(),
             reason_code: super::debug::REPEATING.into(),
-            question: format!("{}: the run took {steps} steps without finishing. Tamma stopped instead of going on the same way. Tell it what to change and it tries again, or stop.", stage_label(&stage, false)),
+            question: format!("{}: the run took {steps} steps without finishing ({minutes} minutes of work{debug}). Tamma stopped instead of going on the same way. Tell it what to change and it tries again, or stop.", stage_label(&stage, false)),
             options: vec![
                 WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
                 WaitChoice::new(CHOICE_ABORT, "Stop"),

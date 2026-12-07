@@ -505,6 +505,14 @@ pub struct Facts {
     pub lint_red_hash: Option<(String, Option<String>)>,
     #[serde(default)]
     pub red_tests_sha256: Option<String>,
+    /// The guarded test files as they were at each red hash a step may be held to: red's, and
+    /// a green change with a reason a reviewer may accept. Tamma puts them back when a step
+    /// edits them without a reason, or the reviewer rejects the change (newest last).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub red_snapshots: Vec<RedSnapshot>,
+    /// The red test files Tamma restored before step `.0` (its prompt names them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_restored: Option<(u32, Vec<String>)>,
     #[serde(default)]
     pub tests_written: Option<u32>,
     #[serde(default)]
@@ -585,6 +593,18 @@ pub struct Facts {
     /// cleared on recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_data: Option<serde_json::Value>,
+}
+
+/// The guarded test files at one red hash: each file's git blob (`None`: the file was missing).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedSnapshot {
+    pub sha256: String,
+    pub files: Vec<(String, Option<String>)>,
+}
+
+impl RedSnapshot {
+    /// Snapshots kept per run: red's first one always stays.
+    pub const MAX_KEPT: usize = 6;
 }
 
 /// The local data of a run.

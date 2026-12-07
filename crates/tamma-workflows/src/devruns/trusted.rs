@@ -1627,6 +1627,83 @@ pub fn dirty_files(git: &tamma_git::Git, root: &Path) -> Vec<(String, String)> {
     files.into_iter().collect()
 }
 
+/// A path a snapshot may read and restore: relative, inside the worktree.
+fn snapshot_path_ok(path: &str) -> bool {
+    let p = Path::new(path);
+    !path.is_empty()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// The exact bytes of `files` kept as git blobs in the worktree's object store (`None` for a
+/// file that is missing), so Tamma can put them back later: untracked new test files and
+/// edited tracked ones alike. `None` when a file could not be kept.
+pub fn snapshot_files(
+    git: &tamma_git::Git,
+    root: &Path,
+    files: &[String],
+) -> Option<Vec<(String, Option<String>)>> {
+    let mut out = Vec::new();
+    for path in files {
+        if !snapshot_path_ok(path) {
+            return None;
+        }
+        let oid = if root.join(path).is_file() {
+            let o = git
+                .cmd(root)
+                .args(["hash-object", "-w", "--no-filters", "--", path])
+                .run()
+                .ok()?;
+            Some(String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        } else {
+            None
+        };
+        out.push((path.clone(), oid));
+    }
+    Some(out)
+}
+
+/// Puts each snapshot file back as it was kept (a file that was missing then is removed), and
+/// returns the paths it changed. Files outside the snapshot are left as they are. `Err` when a
+/// kept blob cannot be read or a file cannot be written.
+pub fn restore_files(
+    git: &tamma_git::Git,
+    root: &Path,
+    snapshot: &[(String, Option<String>)],
+) -> std::io::Result<Vec<String>> {
+    let mut restored = Vec::new();
+    for (path, oid) in snapshot {
+        if !snapshot_path_ok(path) {
+            continue;
+        }
+        let target = root.join(path);
+        let now = std::fs::read(&target).ok();
+        match oid {
+            Some(oid) => {
+                let kept = git
+                    .cmd(root)
+                    .args(["cat-file", "blob", oid])
+                    .run()
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
+                    .stdout;
+                if now.as_deref() != Some(kept.as_slice()) {
+                    if let Some(dir) = target.parent() {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                    std::fs::write(&target, &kept)?;
+                    restored.push(path.clone());
+                }
+            }
+            None if now.is_some() => {
+                std::fs::remove_file(&target)?;
+                restored.push(path.clone());
+            }
+            None => {}
+        }
+    }
+    Ok(restored)
+}
+
 /// The files a step changed: in `after` with another hash than in `before`, or back to the
 /// committed content (in `before` only). Sorted by path.
 pub fn changed_between(before: &[(String, String)], after: &[(String, String)]) -> Vec<String> {

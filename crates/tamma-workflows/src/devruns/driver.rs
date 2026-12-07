@@ -1161,8 +1161,13 @@ impl Workflows {
     }
 
     /// A coding run waiting with `needs_debug`: Desktop starts one debug run for the wait, and
-    /// answers the wait once it ends (`retry` with a reference to its root cause, or `abort`).
-    /// `true`: the run moved on (the caller looks again).
+    /// answers the wait once it ends: `retry` with a reference to its confirmed root cause, or
+    /// `abort` with a summary naming the debug run and how it ended when it confirmed none
+    /// (escalated, halted, failed, cancelled). Retrying green without a root cause is what kept
+    /// a run going round green and debugging for hours; an `abort` ends the coding run
+    /// escalated, and its work run takes it from there. Either way the debug run's steps and
+    /// time count against the coding run's budget. `true`: the run moved on (the caller looks
+    /// again).
     fn devrun_handoff(&self, row: &DevRunRow) -> Result<bool> {
         let Some(wait) = row.wait.clone() else {
             return Ok(false);
@@ -1293,8 +1298,15 @@ impl Workflows {
                 return Ok(());
             }
             let token = r.bookmark_token.clone().unwrap_or_default();
-            r.bookmark_token = Some(parent_backend.add_answered_tools(&token, &answered)?);
-            let choice = coding::CHOICE_RETRY;
+            let token = parent_backend.add_answered_tools(&token, &answered)?;
+            // The debug run worked for this coding run: its steps and time are this run's.
+            let elapsed_ms = child.updated_at_ms.saturating_sub(child.started_at_ms);
+            r.bookmark_token = Some(parent_backend.charge_debug(&token, child.step_seq, elapsed_ms)?);
+            let choice = if root_cause.is_some() {
+                coding::CHOICE_RETRY
+            } else {
+                coding::CHOICE_ABORT
+            };
             if let Some(doc) = &root_cause {
                 let mut d = store::data(tx, &r.run_id)?;
                 d.facts.root_cause = Some(doc.body.clone());
@@ -1305,17 +1317,14 @@ impl Workflows {
                 store::save_facts(tx, &r.run_id, &d.facts)?;
                 r.pending_answer = Some(format!("root cause document sha256:{}", doc.sha256));
             } else {
-                // Debug child ended without confirming a root cause: never abort coding;
-                // feed back its status and findings so coding keeps working.
-                let mut d = store::data(tx, &r.run_id)?;
-                let note = format!(
-                    "Previous debug run ({}) ended ({}) without confirming a root cause. Re-examine the failing behavior and try a different approach.",
+                // No confirmed root cause: green would only try again the same way. The coding
+                // run stops escalated, and the summary says which debug run and how it ended.
+                r.pending_answer = Some(format!(
+                    "Debug run {} ended {} ({}) without a confirmed root cause. Tamma stopped the coding run instead of trying the change again the same way.",
                     child.run_id,
+                    child.status,
                     child.outcome_code.as_deref().unwrap_or(child.status.as_str())
-                );
-                d.facts.root_cause = Some(note.clone());
-                store::save_facts(tx, &r.run_id, &d.facts)?;
-                r.pending_answer = Some(note);
+                ));
             }
             r.phase = phase::RESPOND.into();
             r.pending_choice = Some(choice.into());
@@ -1328,6 +1337,55 @@ impl Workflows {
             event(tx, "DEVRUN.RUN.ANSWERED", &r, json!({"waitId": wait.wait_id, "choice": choice, "answeredBy": HANDOFF, "debugRunId": child.run_id}))
         })?;
         Ok(true)
+    }
+
+    /// Puts the guarded test files back to the red tests the run is held to, when they differ
+    /// and no reason given for the change still stands (none was given, or the reviewer
+    /// rejected it): the paths it restored. Only a local run's policy says which red tests
+    /// hold. Tamma's own run, never the agent's: the step starts from red's exact bytes, new
+    /// untracked test files included, and the code the earlier attempts changed stays.
+    fn restore_red_tests(
+        &self,
+        row: &DevRunRow,
+        root: &Path,
+        git: Option<&tamma_git::Git>,
+        facts: &Facts,
+    ) -> Option<Vec<String>> {
+        if row.engine != "local" {
+            return None;
+        }
+        let state: coding::State = serde_json::from_str(row.bookmark_token.as_deref()?).ok()?;
+        let held = state.red_tests_sha256.as_ref()?;
+        let now = red_hash(root, facts)?;
+        // As red left them, or changed with a reason still on its way to the reviewer.
+        if &now == held || state.proposed_red_tests_sha256.as_ref() == Some(&now) {
+            return None;
+        }
+        // Tamma's own lint run at verify rewrote them (a fixing formatter), not the agent: the
+        // step is checked against verify's hash (`Facts::lint_red_hash`), so they stay.
+        if facts
+            .lint_red_hash
+            .as_ref()
+            .is_some_and(|(linted, before)| *linted == now && before.as_ref() == Some(held))
+        {
+            return None;
+        }
+        let snap = facts
+            .red_snapshots
+            .iter()
+            .rev()
+            .find(|s| &s.sha256 == held)?;
+        match trusted::restore_files(git?, root, &snap.files) {
+            Ok(files) if !files.is_empty() => {
+                tracing::info!(run_id = %row.run_id, files = files.len(), "restored the red test files");
+                Some(files)
+            }
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!(run_id = %row.run_id, error = %e, "could not restore the red test files");
+                None
+            }
+        }
     }
 
     /// The approval policy of a stage turn: the work run's (the dial, its confirmed commands
@@ -1671,8 +1729,26 @@ impl Workflows {
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
         }
+        // Green or refactor about to run with the red tests changed in a way nobody may accept
+        // (no reason, or a reason the reviewer rejected): Tamma puts them back first, so the
+        // step can match red's hash again instead of guessing what red wrote.
+        if kind == Kind::Coding && matches!(stage.as_str(), coding::GREEN | coding::REFACTOR) {
+            if let Some(files) = self.restore_red_tests(row, &root, git.as_ref(), &facts) {
+                facts.red_restored = Some((row.step_seq, files));
+                let saved = facts.clone();
+                self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+            }
+        }
         let brief = if row.engine == "local" {
-            facts.brief.clone()
+            let brief = facts.brief.clone();
+            match facts
+                .red_restored
+                .as_ref()
+                .filter(|(seq, _)| *seq == row.step_seq)
+            {
+                Some((_, files)) => with_restored_note(brief, &stage, files),
+                None => brief,
+            }
         } else {
             lock(&self.dev_briefs)
                 .get(&row.run_id)
@@ -2320,6 +2396,7 @@ impl Workflows {
                     let c = receipt.coding.get_or_insert_with(Default::default);
                     c.red_tests_sha256 = red_hash(facts);
                     facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
+                    keep_red_snapshot(git, root, facts, true);
                     return Ok(());
                 }
                 let counts = after
@@ -2452,6 +2529,7 @@ impl Workflows {
                 }
                 c.red_tests_sha256 = red_hash(facts);
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
+                keep_red_snapshot(git, root, facts, true);
                 facts.tests_written = rc.tests_written();
                 facts.tests_failed = rc.tests_failed();
                 if let Some(out) = &after {
@@ -2580,6 +2658,11 @@ impl Workflows {
                 let c = receipt.coding.get_or_insert_with(Default::default);
                 c.red_tests_sha256 = step_hash(facts);
                 let checked_hash = c.red_tests_sha256.clone();
+                // Green changed the red tests and said why: a reviewer may accept them as the
+                // new red tests, so Tamma keeps them as they are now too.
+                if stage == coding::GREEN && c.red_change_reason.is_some() {
+                    keep_red_snapshot(git, root, facts, false);
+                }
                 if run.as_ref().is_some_and(|o| !ran(o)) {
                     facts.tests_passed = None;
                     receipt.tests_passed = None;
@@ -2960,12 +3043,26 @@ impl Workflows {
                     row.waiting_for = "none".into();
                     row.wait = None;
                     row.outcome_code = Some(reason_code.clone());
-                    let detail = store::latest_doc(tx, run_id, &stage_id, None)?
-                        .map(|d| d.body)
-                        .filter(|b| !b.trim().is_empty())
-                        .or_else(|| {
-                            (!message.trim().is_empty()).then(|| message.clone())
-                        });
+                    // Ending a green ⇄ debug loop, the policy's own message says why (the
+                    // stage's last document is an attempt's, not the reason it stopped).
+                    let loop_end = kind == Kind::Coding
+                        && matches!(
+                            reason_code.as_str(),
+                            coding::DEBUG_ESCALATED
+                                | coding::REPEATING_DEBUG_HANDOFF
+                                | coding::DEBUG_ROUNDS_SPENT
+                        )
+                        && !message.trim().is_empty();
+                    let detail = if loop_end {
+                        Some(message.clone())
+                    } else {
+                        store::latest_doc(tx, run_id, &stage_id, None)?
+                            .map(|d| d.body)
+                            .filter(|b| !b.trim().is_empty())
+                            .or_else(|| {
+                                (!message.trim().is_empty()).then(|| message.clone())
+                            })
+                    };
                     if let Some(note) = &detail {
                         data.facts.notes = Some(clip(note, coding::MAX_NOTES_CHARS));
                     }
@@ -3674,6 +3771,53 @@ fn is_spawned_child(wf: &Workflows, row: &DevRunRow) -> Result<bool> {
             .work_stage
             .as_deref()
             .is_some_and(|s| s.starts_with("child/")))
+}
+
+/// Keeps the guarded test files as they are now, under their current hash ([`red_hash`]):
+/// `fresh` (red) starts the list over; otherwise a snapshot is added unless one for the hash is
+/// kept already. Red's snapshot stays; the oldest of the others goes past the cap.
+fn keep_red_snapshot(git: Option<&tamma_git::Git>, root: &Path, facts: &mut Facts, fresh: bool) {
+    let (Some(git), Some(sha)) = (git, red_hash(root, facts)) else {
+        return;
+    };
+    if fresh {
+        facts.red_snapshots.clear();
+    } else if facts.red_snapshots.iter().any(|s| s.sha256 == sha) {
+        return;
+    }
+    let Some(files) = trusted::snapshot_files(git, root, &facts.guarded_test_files) else {
+        tracing::warn!("could not keep the red test files");
+        return;
+    };
+    facts
+        .red_snapshots
+        .push(store::RedSnapshot { sha256: sha, files });
+    if facts.red_snapshots.len() > store::RedSnapshot::MAX_KEPT {
+        facts.red_snapshots.remove(1);
+    }
+}
+
+/// The note a step gets when Tamma put the red test `files` back before it: it replaces the
+/// policy's "restore them" note (Tamma already did), or is added when there was none.
+fn with_restored_note(brief: String, stage: &str, files: &[String]) -> String {
+    let note = coding::State::red_restored_note(stage, files);
+    let mut out = brief;
+    let mut replaced = false;
+    for old in [
+        coding::RED_TESTS_EDITED_NOTE,
+        coding::RED_CHANGE_REJECTED_NOTE,
+        coding::RED_TESTS_CHANGED_LATE_NOTE,
+        coding::REFACTOR_CHANGED_RED_NOTE,
+    ] {
+        if out.contains(old) {
+            out = out.replace(old, &note);
+            replaced = true;
+        }
+    }
+    if !replaced {
+        out.push_str(&format!("\n\n> {note}\n"));
+    }
+    out
 }
 
 /// The guarded tests' hash as the run checks it: over the guarded files (a run recorded before
