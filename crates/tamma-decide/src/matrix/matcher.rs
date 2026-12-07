@@ -5158,13 +5158,10 @@ fn match_redirect_op(rest: &str, at_token_start: bool) -> Option<&str> {
         let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 && digits <= 3 {
             let after = &rest[digits..];
-            for op in [">>&", ">&", "<&", "<>", ">>", ">|", ">", "<"] {
+            for op in [">>&", ">|&", ">&", "<&", "<>", ">>", ">|", ">", "<"] {
                 if let Some(after_op) = after.strip_prefix(op) {
                     if matches!(op, ">&" | "<&") {
-                        let fd_len = after_op
-                            .bytes()
-                            .take_while(|b| b.is_ascii_digit() || *b == b'-')
-                            .count();
+                        let fd_len = fd_word_len(after_op);
                         if fd_len > 0
                             && after_op
                                 .as_bytes()
@@ -5182,10 +5179,7 @@ fn match_redirect_op(rest: &str, at_token_start: bool) -> Option<&str> {
     // Unprefixed `>&` followed by pure digits or `-` (e.g. `>&2`, `>&-`) is an fd dup;
     // `>&WORD` with a non-numeric target (e.g. `>&~/.zshrc`, `>& ~/.zshrc`) is a file redirect.
     if let Some(after_op) = rest.strip_prefix(">&") {
-        let fd_len = after_op
-            .bytes()
-            .take_while(|b| b.is_ascii_digit() || *b == b'-')
-            .count();
+        let fd_len = fd_word_len(after_op);
         if fd_len > 0
             && after_op
                 .as_bytes()
@@ -5196,10 +5190,23 @@ fn match_redirect_op(rest: &str, at_token_start: bool) -> Option<&str> {
         }
         return Some(">&");
     }
-    ["&>>", "&>|", "&>", "<<<", "<>", ">>", ">|", ">", "<"]
-        .iter()
-        .find(|&&op| rest.starts_with(op))
-        .copied()
+    // zsh's `>>&FILE` and `>|&FILE` send both outputs to the file: never a duplication.
+    [
+        "&>>", "&>|", "&>", "<<<", ">>&", ">|&", "<>", ">>", ">|", ">", "<",
+    ]
+    .iter()
+    .find(|&&op| rest.starts_with(op))
+    .copied()
+}
+
+/// The length of the descriptor a `>&`/`<&` duplicates or closes at the start of `s`: one
+/// `-`, or the digits there (never both: `>&1-2` and `>&2-` name files).
+fn fd_word_len(s: &str) -> usize {
+    if s.starts_with('-') {
+        1
+    } else {
+        s.bytes().take_while(u8::is_ascii_digit).count()
+    }
 }
 
 /// Tokenizes a shell segment while preserving unquoted redirection operators (`<<<`, `<>`, `1<>`,
@@ -5442,8 +5449,11 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
         if tok.is_op {
             let op = tok.text.as_str();
             let op_core = op.trim_start_matches(|c: char| c.is_ascii_digit());
-            // Pure fd duplication like `2>&1`, `1>&2`, `3<&0` -> no file target.
-            if (op_core.starts_with(">&") || op_core.starts_with("<&")) && op_core.len() > 2 {
+            // Pure fd duplication like `2>&1`, `1>&2`, `3<&0`, `2>&-` -> no file target.
+            if (op_core.starts_with(">&") || op_core.starts_with("<&"))
+                && op_core.len() > 2
+                && fd_word_len(&op_core[2..]) == op_core.len() - 2
+            {
                 i += 1;
                 continue;
             }
@@ -5474,11 +5484,11 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
                         continue;
                     }
                 }
-                ">" | ">>" | ">|" | "&>" | "&>>" | "&>|" | ">&" => {
+                ">" | ">>" | ">|" | "&>" | "&>>" | "&>|" | ">&" | ">>&" | ">|&" => {
                     if let Some(target) = raw_tokens.get(i + 1) {
                         let is_fd_target = op_core == ">&"
                             && !target.text.is_empty()
-                            && target.text.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+                            && fd_word_len(&target.text) == target.text.len();
                         if !is_fd_target
                             && !matches!(
                                 target.text.as_str(),
@@ -21036,6 +21046,38 @@ mod tests {
         }
     }
 
+    /// `>&` or `<&` duplicates a descriptor only with digits or a single `-` after it, and
+    /// `>>&`/`>|&` never does: zsh appends both outputs to the file it names. Any other word is
+    /// a file the part writes.
+    #[test]
+    fn a_duplication_is_digits_or_one_dash_and_never_after_append() {
+        for (seg, file) in [
+            ("echo pwn >&1-2", "1-2"),
+            ("echo pwn >&2-", "2-"),
+            ("echo pwn >&--", "--"),
+            ("echo pwn >&-2", "-2"),
+            ("echo pwn 2>&1-", "1-"),
+            ("echo pwn 1>&2-x", "2-x"),
+            ("echo pwn >>&2", "2"),
+            ("echo pwn >>&-", "-"),
+            ("echo pwn 1>>&2", "2"),
+            ("echo pwn 2>>&-", "-"),
+        ] {
+            let parsed = super::parse_segment_redirects(seg);
+            assert_eq!(parsed.output_targets, vec![file.to_owned()], "{seg}");
+            assert_eq!(parsed.argv, vec!["echo", "pwn"], "{seg}");
+        }
+        for seg in [
+            "echo pwn >&2",
+            "echo pwn 2>&1",
+            "echo pwn 2>&-",
+            "echo pwn >&-",
+        ] {
+            let parsed = super::parse_segment_redirects(seg);
+            assert!(parsed.output_targets.is_empty(), "{seg}");
+            assert_eq!(parsed.argv, vec!["echo", "pwn"], "{seg}");
+        }
+    }
 }
 
 #[cfg(test)]

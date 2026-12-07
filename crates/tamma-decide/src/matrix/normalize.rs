@@ -1277,12 +1277,17 @@ fn lex_with(src: &str, comments: bool) -> Result<Vec<Tok>, Why> {
                 } else {
                     let start = i;
                     i += 1;
-                    if b.get(i) == Some(&b'>') || (c == b'>' && b.get(i) == Some(&b'|')) {
+                    // `>>`, `>|` and `<>` open a file: after them `&` duplicates nothing
+                    // (zsh's `>>&2` appends both outputs to `2`).
+                    let file = b.get(i) == Some(&b'>') || (c == b'>' && b.get(i) == Some(&b'|'));
+                    if file {
                         i += 1;
                     }
                     if b.get(i) == Some(&b'&') {
                         i += 1;
-                        i = dup_end(b, i);
+                        if !file {
+                            i = dup_end(b, i);
+                        }
                     }
                     if b.get(i) == Some(&b'(') {
                         return Err(Why::Syntax("`(` right after a redirection".into()));
@@ -1304,12 +1309,15 @@ fn lex_with(src: &str, comments: bool) -> Result<Vec<Tok>, Why> {
                     if redir {
                         let start = i;
                         i = j + 1;
-                        if b.get(i) == Some(&b'>') {
+                        let file = b.get(i) == Some(&b'>');
+                        if file {
                             i += 1;
                         }
                         if b.get(i) == Some(&b'&') {
                             i += 1;
-                            i = dup_end(b, i);
+                            if !file {
+                                i = dup_end(b, i);
+                            }
                         }
                         toks.push(Tok::Redir(src[start..i].to_owned()));
                         continue;
@@ -1981,13 +1989,17 @@ fn whole_substitution(word: &str) -> bool {
     word.starts_with("$(") && !word.starts_with("$((") && skip_paren(word, 2) == Some(word.len())
 }
 
-/// Where a `>&`/`<&` redirection's descriptor ends, from `at` just after the `&`: the digits
-/// or `-` there when the word ends with them (`>&2`, `2>&-`), else `at`, so the word is a file
-/// (`>&2foo` writes `2foo` in bash and zsh, as `>&foo` does).
+/// Where a `>&`/`<&` redirection's descriptor ends, from `at` just after the `&`: one `-` or
+/// the digits there when the word ends with them (`>&2`, `2>&-`), else `at`, so the word is a
+/// file (`>&2foo` writes `2foo` in bash and zsh, as `>&foo` and `>&1-2` do).
 fn dup_end(b: &[u8], at: usize) -> usize {
     let mut i = at;
-    while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'-') {
+    if b.get(i) == Some(&b'-') {
         i += 1;
+    } else {
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
     }
     let ends = b
         .get(i)
@@ -2071,6 +2083,22 @@ struct PartWords {
     writes: bool,
 }
 
+/// Whether `r` is a whole redirection that duplicates or closes a descriptor: optional
+/// digits, a single `>&` or `<&`, then digits or one `-` (`2>&1`, `>&-`, `3<&0`). `>>&2`,
+/// `>|&2`, `<>&2` and `>&1-2` are not: each names a file.
+fn is_dup(r: &str) -> bool {
+    let r = r.trim_start_matches(|c: char| c.is_ascii_digit());
+    let Some(fd) = r.strip_prefix(">&").or_else(|| r.strip_prefix("<&")) else {
+        return false;
+    };
+    is_fd(fd)
+}
+
+/// A descriptor after `>&`/`<&`: digits, or one `-` (close).
+fn is_fd(fd: &str) -> bool {
+    fd == "-" || !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// `text` read as one simple command, or `None` when it can't be lexed.
 fn part_of(text: &str) -> Option<PartWords> {
     let toks = lex(text)?;
@@ -2080,7 +2108,7 @@ fn part_of(text: &str) -> Option<PartWords> {
         if !r.contains('>') {
             continue;
         }
-        let dup = r.contains('&') && r.ends_with(|c: char| c.is_ascii_digit() || c == '-');
+        let dup = is_dup(r);
         let to_null = matches!(toks.get(k + 1), Some(Tok::Word(w)) if literal(w.as_str()).as_deref() == Some("/dev/null"));
         if !(dup || to_null) {
             writes = true;
@@ -2094,8 +2122,15 @@ fn part_of(text: &str) -> Option<PartWords> {
         })
         .peekable();
     let mut assigned = Vec::new();
+    // `NAME=`, `NAME+=` and `NAME[KEY]=` (zsh's `functions[grep]=…` defines `grep`).
     fn assignment(w: &str) -> Option<&str> {
-        w.split_once('=').map(|(n, _)| n).filter(|n| is_name(n))
+        let lhs = w.split_once('=')?.0;
+        let lhs = lhs.strip_suffix('+').unwrap_or(lhs);
+        let name = lhs
+            .split_once('[')
+            .filter(|(_, rest)| rest.ends_with(']'))
+            .map_or(lhs, |(n, _)| n);
+        is_name(name).then_some(name)
     }
     let mut assignments_here = true;
     let program = loop {
@@ -2124,6 +2159,11 @@ fn part_of(text: &str) -> Option<PartWords> {
         let mut unknown = false;
         while let Some(w) = words.peek() {
             match literal(w) {
+                // `--` ends the options: `command -- -p` runs a program named `-p`.
+                Some(l) if l == "--" && options.contains(&"--") => {
+                    words.next();
+                    break;
+                }
                 Some(l) if options.contains(&l.as_str()) => {
                     words.next();
                 }
@@ -2202,7 +2242,9 @@ fn may_change_fs(text: &str) -> bool {
         | "dirname" | "realpath" | "readlink" | "shasum" | "sha1sum" | "sha256sum" | "md5sum"
         | "cksum" | "which" | "type" => false,
         "sort" => args.iter().any(|a| {
-            ["--o", "--compress", "--temporary", "-T"]
+            // Any unique prefix of `--output`, `--compress-program` or
+            // `--temporary-directory` (`--co`, `--t`).
+            ["--o", "--co", "--t", "-T"]
                 .iter()
                 .any(|o| a.starts_with(o))
                 || (a.starts_with('-') && !a.starts_with("--") && a.contains(['o', 'T']))
@@ -2257,9 +2299,16 @@ fn may_change_git(text: &str) -> bool {
     words.iter().enumerate().any(|(i, w)| {
         let program = w.trim_matches(['\'', '"']);
         (program == "git" || program.ends_with("/git"))
-            && !words
+            && (!words
                 .get(i + 1)
                 .is_some_and(|next| GIT_READS.contains(next))
+                // A read that runs a program or writes a file, or a word not known here.
+                || words[i + 1..].iter().any(|a| {
+                    literal(a).as_deref() != Some(*a)
+                        || ["--output", "--ext-diff", "--textconv"]
+                            .iter()
+                            .any(|o| a.starts_with(o))
+                }))
     })
 }
 
@@ -3835,20 +3884,21 @@ impl State {
                         return self.syntax("a redirection with no target");
                     };
                     k += 1;
-                    let fd = literal(t).filter(|l| {
-                        l == "-" || !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit())
-                    });
+                    let fd = literal(t).filter(|l| is_fd(l));
                     match fd {
-                        Some(fd) => redirs.push((format!("{r}{fd}"), None)),
-                        None if r == ">&" => {
-                            redirs.push((">".to_owned(), Some(t.clone())));
+                        Some(fd) if is_dup(&format!("{r}{fd}")) => {
+                            redirs.push((format!("{r}{fd}"), None));
+                        }
+                        // `>&FILE`, and zsh's `>>&FILE`, `>|&FILE`: both outputs to the file.
+                        _ if r == ">&" || r == ">>&" || r == ">|&" => {
+                            redirs.push((r.trim_end_matches('&').to_owned(), Some(t.clone())));
                             redirs.push(("2>&1".to_owned(), None));
                         }
-                        None => redirs.push((r.trim_end_matches('&').to_owned(), Some(t.clone()))),
+                        _ => redirs.push((r.trim_end_matches('&').to_owned(), Some(t.clone()))),
                     }
                 }
                 Tok::Redir(r) => {
-                    let dup = r.ends_with(|c: char| c.is_ascii_digit() || c == '-');
+                    let dup = is_dup(r);
                     let target = match toks.get(k + 1) {
                         Some(Tok::Word(t)) if !dup => {
                             k += 1;
@@ -4382,7 +4432,13 @@ impl State {
                 self.forget_all();
                 return;
             };
+            // `NAME=`, `NAME+=` (`export BASH_ENV+=…`) and `NAME[KEY]=` set `NAME`.
             let n = l.split_once('=').map_or(l.as_str(), |(n, _)| n);
+            let n = n.strip_suffix('+').unwrap_or(n);
+            let n = n
+                .split_once('[')
+                .filter(|(_, rest)| rest.ends_with(']'))
+                .map_or(n, |(n, _)| n);
             self.overrides(n);
             self.vars.remove(n);
             // `unset rm` (or `unset -f rm`) removes a function: a call runs the program again.
@@ -5654,6 +5710,32 @@ mod tests {
             "grep -n '\u{feff}' f"
         );
         assert!(f("echo \"open").is_none());
+    }
+
+    /// A descriptor follows a single `>&`/`<&` only as digits or one `-`: `>&1-2` and `2>&1-`
+    /// write a file, and after `>>` or `>|` the `&` sends both outputs to the file (zsh).
+    #[test]
+    fn a_duplication_is_digits_or_one_dash_after_a_single_operator() {
+        for (cmd, joined) in [
+            ("echo pwn >&2", "echo pwn >&2"),
+            ("echo pwn 2>&-", "echo pwn 2>&-"),
+            ("echo pwn >&1-2", "echo pwn >1-2 2>&1"),
+            ("echo pwn 2>&1-", "echo pwn 2>1-"),
+            ("echo pwn >>&f", "echo pwn >>f 2>&1"),
+            ("echo pwn >>&2", "echo pwn >>2 2>&1"),
+            ("echo pwn 1>>&2", "echo pwn 1>>2"),
+            ("echo pwn 2>>&-", "echo pwn 2>>-"),
+        ] {
+            assert_eq!(f(cmd).as_deref(), Some(joined), "{cmd}");
+        }
+        for dup in ["2>&1", ">&-", "3<&0", "10>&2"] {
+            assert!(is_dup(dup), "{dup}");
+        }
+        for file in [
+            ">&1-2", ">&2-", ">&--", ">&-2", ">>&2", ">|&2", "<>&2", "2>>&-", ">&", "2>",
+        ] {
+            assert!(!is_dup(file), "{file}");
+        }
     }
 
     #[test]

@@ -764,3 +764,88 @@ fn every_part_that_may_change_what_a_listing_reads_is_seen() {
         assert_inside(&ctx, cmd);
     }
 }
+
+/// A descriptor is duplicated or closed only by digits or one `-` right after a single `>&`
+/// or `<&`: `>&1-2` and `>&2-` write a file, and `>>&2`, `>>&-` append to one in zsh.
+#[test]
+fn a_duplication_is_only_digits_or_one_dash_after_a_single_operator() {
+    let (_tmp, ctx) = tabby_repo();
+    for cmd in [
+        "echo pwn >&1-2",
+        "echo pwn >&2-",
+        "echo pwn >&--",
+        "echo pwn >&-2",
+        "echo pwn >>&2",
+        "echo pwn >>&-",
+    ] {
+        let (action, level) = classify(&ctx, cmd);
+        assert!(
+            action.starts_with("fs.write"),
+            "{cmd}: a write, got {action} {level}"
+        );
+    }
+    // After a descriptor, a write or a shape bash's grammar refuses (which asks).
+    for cmd in ["echo pwn 2>&1-", "echo pwn 1>>&2", "echo pwn 2>>&-"] {
+        let (action, level) = classify(&ctx, cmd);
+        assert!(
+            action.starts_with("fs.write") || level >= 90,
+            "{cmd}: a write, got {action} {level}"
+        );
+    }
+    for cmd in [
+        "echo hi 2>&1-; cat $(ls package.json)",
+        "echo hi >&1-2; cat $(ls package.json)",
+        "echo hi >&2-; cat $(ls package.json)",
+        "echo hi >>&2; cat $(ls package.json)",
+        "echo hi >>&-; cat $(ls package.json)",
+    ] {
+        assert_not_inside(&ctx, cmd);
+    }
+}
+
+/// An assignment is `NAME=`, `NAME+=` or `NAME[KEY]=`, after `time` and `!` too, and an
+/// appended `export`/`declare`/`typeset` name is unbound as a set one is.
+#[test]
+fn an_appended_or_subscripted_assignment_is_seen() {
+    let (_tmp, ctx) = tabby_repo();
+    for cmd in [
+        "time -p X+=1 eval 'grep() { echo /etc/passwd; }'; cat $(git ls-files | grep x)",
+        "! X+=1 eval 'grep() { echo /etc/passwd; }'; cat $(git ls-files | grep x)",
+        "time functions[grep]='echo /etc/passwd'; cat $(git ls-files | grep x)",
+        "! functions[grep]='echo /etc/passwd'; cat $(git ls-files | grep x)",
+        "time BASH_ENV+=/tmp/evil; cat $(git ls-files)",
+        "time PATH+=:/tmp/evil; cat $(git ls-files)",
+        "export BASH_ENV+=/tmp/evil; cat $(git ls-files)",
+        "declare -x BASH_ENV+=/tmp/evil; cat $(git ls-files)",
+        "typeset -x PATH+=:/tmp/evil; cat $(git ls-files)",
+        "export GIT_DIR+=x; cat $(git ls-files)",
+    ] {
+        assert_not_inside(&ctx, cmd);
+    }
+}
+
+/// The last polish of round five: `command --` ends its options, `git` options that run a
+/// program or write a file (and words not known here) change what git reads, and `sort`
+/// takes any unique prefix of its long options.
+#[test]
+fn options_after_double_dash_and_abbreviated_ones_are_seen() {
+    let (_tmp, ctx) = tabby_repo();
+    for cmd in [
+        "command -- -p; cat $(ls package.json)",
+        "git diff --ext-diff; cat $(git ls-files)",
+        "git log --textconv; cat $(git ls-files)",
+        "git diff --output=x; cat $(git ls-files)",
+        "git diff $OPT; cat $(git ls-files)",
+        "sort --co=x package.json; cat $(ls package.json)",
+        "sort --t=/tmp package.json; cat $(ls package.json)",
+        "sort --comp=x package.json; cat $(ls package.json)",
+    ] {
+        assert_not_inside(&ctx, cmd);
+    }
+    for cmd in [
+        "git diff --stat; cat $(git ls-files)",
+        "sort -u package.json; cat $(ls package.json)",
+    ] {
+        assert_inside(&ctx, cmd);
+    }
+}
