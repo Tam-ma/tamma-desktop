@@ -218,8 +218,13 @@ fn fence(tool: &str, input: &str, parts: &[String]) -> Result<String, JudgeOutco
         .map(|(i, p)| format!("{}: {p}", i + 1))
         .collect::<Vec<_>>()
         .join("\n");
-    let body = format!("tool: {tool}\ninput: {input}\nparts:\n{numbered}");
-    let cleaned = tamma_core::redact::strip_control_and_bidi(&tamma_core::redact::redact(&body));
+    fenced(&format!("tool: {tool}\ninput: {input}\nparts:\n{numbered}"))
+}
+
+/// `body` inside `<tool_call untrusted="true">`, with tag delimiters escaped so it cannot close
+/// the fence. `Withheld` when redaction or stripping would change it.
+pub(crate) fn fenced(body: &str) -> Result<String, JudgeOutcome> {
+    let cleaned = tamma_core::redact::strip_control_and_bidi(&tamma_core::redact::redact(body));
     if cleaned != body {
         return Err(JudgeOutcome::Withheld);
     }
@@ -1473,6 +1478,7 @@ pub fn run(
         reason: Some(reason.to_owned()),
         actions: Vec::new(),
         delay_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        guidance: None,
     };
     let Some(attached) = attached else {
         return record(
@@ -1505,15 +1511,38 @@ pub fn run(
             "the call holds a value nobody can see before it runs",
         );
     }
+    match model_turn(attached, prompt, project_id, cancelled, started) {
+        Ok(reply) => {
+            let mapped = map_reply(ask, &reply.text);
+            JudgeRecord {
+                actions: mapped.actions,
+                reason: mapped.reason,
+                ..record(mapped.outcome, reply.model, "")
+            }
+        }
+        Err((outcome, why)) => record(outcome, None, why),
+    }
+}
+
+/// Runs one turn of `attached`'s model on `prompt` on a background thread, on a key of its own
+/// ([`judge_key`]), and waits at most the deadline, or until `cancelled` says the asking turn
+/// ended. `Err` holds the outcome and the engine's reason when no reply came: `Busy`,
+/// `TimedOut` or `Failed`.
+pub(crate) fn model_turn(
+    attached: &Attached,
+    prompt: String,
+    project_id: &str,
+    cancelled: &dyn Fn() -> bool,
+    started: Instant,
+) -> Result<JudgeReply, (JudgeOutcome, &'static str)> {
     // A place among the running judge turns, held until the turn itself ends.
     let running = attached.running.clone();
     if running.fetch_add(1, Ordering::SeqCst) >= attached.cap {
         running.fetch_sub(1, Ordering::SeqCst);
-        return record(
+        return Err((
             JudgeOutcome::Busy,
-            None,
             "too many judge turns are running already",
-        );
+        ));
     }
     let place = Place(running);
     let key = judge_key();
@@ -1552,24 +1581,13 @@ pub fn run(
         if let Some(why) = gave_up {
             stopped.store(true, Ordering::SeqCst);
             attached.port.cancel(&key);
-            return record(JudgeOutcome::TimedOut, None, why);
+            return Err((JudgeOutcome::TimedOut, why));
         }
         match rx.recv_timeout(left.min(POLL)) {
-            Ok(Ok(reply)) => {
-                let mapped = map_reply(ask, &reply.text);
-                return JudgeRecord {
-                    actions: mapped.actions,
-                    reason: mapped.reason,
-                    ..record(mapped.outcome, reply.model, "")
-                };
-            }
-            Ok(Err(_)) => return record(JudgeOutcome::Failed, None, "the judge turn failed"),
+            Ok(Ok(reply)) => return Ok(reply),
+            Ok(Err(_)) => return Err((JudgeOutcome::Failed, "the judge turn failed")),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return record(
-                    JudgeOutcome::Failed,
-                    None,
-                    "the judge turn ended without a reply",
-                );
+                return Err((JudgeOutcome::Failed, "the judge turn ended without a reply"));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -1584,6 +1602,8 @@ impl Drop for Place {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
+
+pub mod triage;
 
 #[cfg(test)]
 mod tests;

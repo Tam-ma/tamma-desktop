@@ -20,14 +20,14 @@ const UNKNOWN_PROGRAM: &str = "frobnicate --all";
 const ALLOW: &str = r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["out.txt","src/a.txt","test"]}]}]}"#;
 
 /// A judge port that records each turn and answers `reply`, once `hold` (when set) lets it.
-struct FakeJudge {
-    seen: Mutex<Vec<JudgeRequest>>,
+pub(super) struct FakeJudge {
+    pub(super) seen: Mutex<Vec<JudgeRequest>>,
     reply: String,
     hold: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl FakeJudge {
-    fn new(reply: &str) -> Arc<Self> {
+    pub(super) fn new(reply: &str) -> Arc<Self> {
         Arc::new(Self {
             seen: Mutex::default(),
             reply: reply.into(),
@@ -36,14 +36,14 @@ impl FakeJudge {
     }
 
     /// A judge that answers only after the returned sender sends or drops.
-    fn held(reply: &str) -> (Arc<Self>, mpsc::Sender<()>) {
+    pub(super) fn held(reply: &str) -> (Arc<Self>, mpsc::Sender<()>) {
         let (release, held) = mpsc::channel();
         let judge = Self::new(reply);
         *judge.hold.lock().unwrap() = Some(held);
         (judge, release)
     }
 
-    fn calls(&self) -> usize {
+    pub(super) fn calls(&self) -> usize {
         self.seen.lock().unwrap().len()
     }
 }
@@ -73,7 +73,7 @@ fn turn_decide(turn: &LiveTurn, req: &ApprovalRequest) -> Disposition {
 }
 
 impl Run {
-    fn judged_by(&self, judge: Arc<FakeJudge>, deadline: Duration) {
+    pub(super) fn judged_by(&self, judge: Arc<FakeJudge>, deadline: Duration) {
         self.registry.set_approval_judge(judge, deadline);
     }
 }
@@ -90,7 +90,7 @@ fn outside_read(id: &str, path: &Path) -> ApprovalRequest {
 }
 
 /// Asks `req` in a fresh step and returns the turn, the decision and the ask's audit.
-fn ask_in(
+pub(super) fn ask_in(
     run: &Run,
     workflow: &str,
     stage: &str,
@@ -101,7 +101,7 @@ fn ask_in(
 }
 
 /// [`ask_in`] at `dial`.
-fn ask_at(
+pub(super) fn ask_at(
     run: &Run,
     workflow: &str,
     stage: &str,

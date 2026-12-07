@@ -72,6 +72,32 @@ pub enum AskReason {
 }
 
 impl AskReason {
+    /// Whether this guard is a soft scope guard: one the Orchestrator's model may triage below
+    /// the dial, refusing with guidance or passing it to the person, never allowing
+    /// ([`ReadPolicy::soft_scope_guard`]). Every other guard is policy, a hard floor, the dial,
+    /// or the rules not reading the call, which the model never triages.
+    pub const fn is_soft_scope_guard(self) -> bool {
+        match self {
+            Self::OutsideCheckout
+            | Self::NoCheckout
+            | Self::GitOutsideRun
+            | Self::ShellOutsideCheckout
+            | Self::NonPosixShell
+            | Self::ToolInputUnseen
+            | Self::ReadOnlyStep => true,
+            Self::AboveDial
+            | Self::WriteThenRead
+            | Self::UnknownTool
+            | Self::AlwaysAsks
+            | Self::ActionMissing
+            | Self::ProtectedDependency
+            | Self::ExtraPermissions
+            | Self::CheckChanged
+            | Self::AccessFloor
+            | Self::SpendOverLimit => false,
+        }
+    }
+
     /// The code recorded on the event.
     pub const fn code(self) -> &'static str {
         match self {
@@ -1586,6 +1612,46 @@ impl ReadPolicy {
             || (action.primary.out_of_scope && reason != Some(AskReason::ReadOnlyStep))
             || action.additional.iter().any(holds)
             || self.floor_beyond_reading(root, req)
+    }
+
+    /// The soft scope guard that alone holds `req`, when one does: a guard the Orchestrator's
+    /// model may triage, refusing with guidance or passing it to the person, never allowing
+    /// ([`crate::orchestrator_route::route`], [`tamma_decide::decision::RouteRule::GuardTriage`]).
+    ///
+    /// `None` when the rules' guard is not a soft one, or when any hard guard holds the call
+    /// too: extra network or permission grants, a changed project check, a forced person (a
+    /// managed rule, a protected dependency), an always-ask or unknown action, any action above
+    /// the dial, or an entry beside it that asks (the environment access floor, the spend
+    /// limit). The engine names a scope guard before a forced person, so each hard guard is
+    /// checked here on its own, not read from the guard the ask names.
+    pub(crate) fn soft_scope_guard(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Option<AskReason> {
+        let (request, reason) = self.classify_decision_inner("", "", root, req);
+        let reason = reason?;
+        let soft = reason.is_soft_scope_guard();
+        let action = &request.action;
+        let asks = |e: &ActionEntry| {
+            e.refused
+                || e.is_unknown()
+                || e.is_always_human()
+                || e.force_human
+                || e.level.is_none_or(|level| level > self.dial)
+        };
+        let hard = asks(&action.primary)
+            || action.additional.iter().any(|e| asks(e) || e.out_of_scope)
+            || action.parts.iter().any(|p| p.level > self.dial)
+            || self.held_by_hard_guard(root, req);
+        (soft && !hard).then_some(reason)
+    }
+
+    /// Whether a guard no model may answer holds `req` beside its own action: extra network or
+    /// permission grants, or a pinned project check that changed.
+    pub(crate) fn held_by_hard_guard(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        shell_forces_human(&crate::tool_actions::canonical(req))
+            || self.check_review(root, req).is_some()
     }
 
     /// Whether the floor holds `req` for a reason other than its command being unread: read as
