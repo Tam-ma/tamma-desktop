@@ -666,6 +666,12 @@ pub struct PartDecision {
     /// serialized.
     #[serde(skip)]
     pub positionals: Vec<String>,
+    /// The part runs code given inline or on stdin, not from a file: a command-map `*.eval`
+    /// form (`node -e`, `node -p`, `python3 -c`, `perl -e`) or `*.stdin` form
+    /// (`echo … | python3 -`, `… | node`). The code is a value the shape can't see, so such a
+    /// part is never remembered ([`crate::approval_memory::shape_key`]). Never serialized.
+    #[serde(skip)]
+    pub inline_code: bool,
 }
 
 /// The normalised shape of a request, one key both the approval request and a remembered
@@ -5369,6 +5375,7 @@ fn classify_bash(
                 arg_kinds: Vec::new(),
                 prefixed: false,
                 positionals: Vec::new(),
+                inline_code: false,
             }];
             return cls;
         }
@@ -5397,6 +5404,7 @@ fn classify_bash(
             arg_kinds: Vec::new(),
             prefixed: false,
             positionals: Vec::new(),
+            inline_code: false,
         }];
         return cls;
     }
@@ -5449,6 +5457,7 @@ fn classify_bash(
                 arg_kinds: Vec::new(),
                 prefixed: false,
                 positionals: Vec::new(),
+                inline_code: false,
             }];
             parts.extend(whole.part_decisions);
             cls.part_decisions = parts;
@@ -5469,6 +5478,7 @@ fn classify_bash(
             arg_kinds: Vec::new(),
             prefixed: false,
             positionals: Vec::new(),
+            inline_code: false,
         }];
         return cls;
     }
@@ -5514,6 +5524,7 @@ fn classify_bash(
                             arg_kinds: Vec::new(),
                             prefixed: false,
                             positionals: Vec::new(),
+                            inline_code: false,
                         });
                     }
                     continue;
@@ -5626,6 +5637,7 @@ fn classify_bash(
             arg_kinds: Vec::new(),
             prefixed: false,
             positionals: Vec::new(),
+            inline_code: false,
         });
     }
     whole.part_decisions = parts;
@@ -6167,6 +6179,7 @@ fn redirect_parts(
             arg_kinds: Vec::new(),
             prefixed: false,
             positionals: Vec::new(),
+            inline_code: false,
         });
     }
 }
@@ -6327,7 +6340,14 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
             || stripped.elevated
             || stripped.chdir_override.is_some(),
         positionals: positional_words(&stripped.argv, shape_subcommand_given),
+        inline_code: cls.matched_form_id.as_deref().is_some_and(runs_inline_code),
     }
+}
+
+/// A command-map form whose program text is inline or piped in: `*.eval` (`node -e`/`-p`,
+/// `python3 -c`, `perl -e`) or `*.stdin` (`… | python3 -`, `… | node`).
+fn runs_inline_code(form_id: &str) -> bool {
+    form_id.ends_with(".eval") || form_id.ends_with(".stdin")
 }
 
 /// The words [`build_command_shape`] counts as `positional`, as written: after the program

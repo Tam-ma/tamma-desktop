@@ -26,6 +26,7 @@ fn part(
         arg_kinds: kinds.iter().map(|s| (*s).to_owned()).collect(),
         prefixed: false,
         positionals: Vec::new(),
+        inline_code: false,
     }
 }
 
@@ -249,11 +250,33 @@ fn inline_code_is_never_remembered() {
         ("node", "--eval"),
         ("perl", "-e"),
         ("perl", "-E"),
+        ("node", "-p"),
+        ("node", "--print"),
     ] {
         assert_eq!(
             refused_because(&with(program, option)),
             NotRememberable::InlineCode,
             "{program} {option}"
+        );
+    }
+    // A `*.eval` or `*.stdin` form of the command map (`echo … | python3 -`).
+    let mut stdin = shell();
+    stdin.action.parts[0].inline_code = true;
+    assert_eq!(refused_because(&stdin), NotRememberable::InlineCode);
+    // An interpreter given `-` reads its program from stdin; a script file does not.
+    let program = |command: &str, words: &[&str]| {
+        let mut req = shell();
+        req.action.parts[0].command = command.to_owned();
+        req.action.parts[0].positionals = words.iter().map(|w| (*w).to_owned()).collect();
+        req
+    };
+    ok(&program("python", &["a.py"]));
+    ok(&program("cat", &["-"]));
+    for command in ["python", "python3", "node", "perl"] {
+        assert_eq!(
+            refused_because(&program(command, &["-"])),
+            NotRememberable::InlineCode,
+            "{command} -"
         );
     }
 }

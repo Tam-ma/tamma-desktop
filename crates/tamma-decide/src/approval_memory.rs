@@ -106,8 +106,9 @@ pub enum NotRememberable {
     /// outside the folder the key names, so `rm -r *` or `git restore :/` must not share a key
     /// with one file.
     WideArgument,
-    /// Inline code for an interpreter (`python3 -c`, `node -e`, `perl -e`): the code is a value
-    /// the shape can't see, so `python3 -c 'print(1)'` must not answer any other program.
+    /// Inline code for an interpreter (`python3 -c`, `node -e`/`-p`, `perl -e`), or code piped
+    /// to its stdin (`… | python3 -`): the code is a value the shape can't see, so
+    /// `python3 -c 'print(1)'` must not answer any other program.
     InlineCode,
 }
 
@@ -176,6 +177,22 @@ pub fn names_many(word: &str) -> bool {
         || word.starts_with(['~', ':'])
         || parts.clone().any(|s| s == "..")
         || parts.all(|s| s == ".")
+}
+
+/// An option whose value is code (`python3 -c`, `node -e`), or that makes the program run
+/// its argument as code (`node -p`/`--print` evaluates and prints it). A second check beside
+/// [`crate::matrix::PartDecision::inline_code`], which the command map's form sets.
+fn inline_code_option(program: &str, option: &str) -> bool {
+    crate::matrix::inline_code_flag(program, option)
+        || (program == "node" && matches!(option, "-p" | "--print"))
+}
+
+/// An interpreter told to read its program from stdin (`python -`, `node -`). The map's
+/// `*.stdin` forms set [`crate::matrix::PartDecision::inline_code`], but `python -` matches
+/// `python.script` first (a `-` reads as its script path).
+fn reads_code_from_stdin(program: &str, positionals: &[String]) -> bool {
+    matches!(program, "node" | "python" | "python3" | "perl")
+        && positionals.first().is_some_and(|w| w == "-")
 }
 
 /// What the command map writes for an option it could not read safely.
@@ -261,9 +278,9 @@ pub fn shape_key(
         if p.positionals.iter().any(|w| names_many(w)) {
             return Err(NotRememberable::WideArgument);
         }
-        if p.options
-            .iter()
-            .any(|o| crate::matrix::inline_code_flag(&p.command, o))
+        if p.inline_code
+            || p.options.iter().any(|o| inline_code_option(&p.command, o))
+            || reads_code_from_stdin(&p.command, &p.positionals)
         {
             return Err(NotRememberable::InlineCode);
         }

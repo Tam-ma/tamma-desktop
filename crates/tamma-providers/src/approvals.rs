@@ -6045,6 +6045,16 @@ mod tests {
             "node -pe '1'",
             "perl -e 'print 1'",
             "perl -ne 'print' a",
+            // Review 4: `node -p` prints what inline code evaluates, and code piped to an
+            // interpreter's stdin is inline code too.
+            "node -p '1+1'",
+            "node --print '1+1'",
+            "echo 'print(1)' | python3 -",
+            "echo 'print(1)' | python3",
+            "echo 'console.log(1)' | node",
+            "echo 'console.log(1)' | node -",
+            "printf 'print(1)' | python -",
+            "node --input-type=module < a.js",
         ] {
             if let Ok(k) = &review_r2_keys(&[(command, None)])[0] {
                 remembered.push(format!("`{command}` keys as `{}`", k.shape));
@@ -9871,6 +9881,7 @@ mod ask_reasons {
             arg_kinds: Vec::new(),
             prefixed: false,
             positionals: Vec::new(),
+            inline_code: false,
         };
         assert_eq!(
             ask_reason_of(&entry(85), None, &[raised], None, None, 75),

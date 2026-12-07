@@ -542,9 +542,14 @@ are governance events, written to the workflow outbox:
 | `APPROVAL.MEMORY.REMEMBERED` | `project_id`, `entry_id` (`am-<n>`), `decision` (`allow`, `deny`), `source` (`person`, `orchestrator`), `action_id` |
 | `APPROVAL.MEMORY.REMOVED` | `project_id`, `entry_id`, `reason`: `removed` (the person removed it in Settings) or `replaced` (a newer decision for the same shape) |
 
-**Order and delay.** The gate classifies the action first. It answers at once, with no model call, whatever the rules settle: a known action within the dial, or a refusal. A request that would ask is answered from memory next, still with no model call. Only a request that is still an ask goes to the fast-decisions model, which can only tighten it.
+**Order and delay.** The gate (`LiveTurn::approval`) works in four stages:
 
-Memory answers only an ask the rules escalated for being above the dial (or a read-only step's out-of-scope command). It never answers:
+1. **The rules.** The gate classifies the action. Whatever the rules settle, a known action within the dial or a refusal, is answered at once, with no model call.
+2. **The Orchestrator's rule-bound cases** ([AGENT-ASKS.md](AGENT-ASKS.md)). For an ask, it answers a read-only step's below-dial ask itself, with no model call.
+3. **Memory.** An ask the Orchestrator passes to the person is answered from memory when an entry covers it, still with no model call. Memory is consulted only when the turn has one, and only then does the card offer "Always".
+4. **The person.** Only a request that is still an ask goes to the fast-decisions model, which can only tighten it, and then to the person.
+
+Memory answers only an ask the rules escalated for being above the dial (or a read-only step's out-of-scope command that the Orchestrator passes on). It never answers:
 
 - a guard that needs the person;
 - level 101;
@@ -555,7 +560,7 @@ Memory answers only an ask the rules escalated for being above the dial (or a re
 - a part with a variable or wrapper in front of the program (`FOO=1 ls`, `timeout 5 ls`);
 - a part no command-map entry reads (a `map.*` reason);
 - an argument that stands for many files or a place the shape doesn't show: a wildcard or brace group (`*`, `a{1..9}`), `.`, any path through `..` (`../package.json`), a git magic pathspec (`:/`, `:(top)`), `~` or a `$` variable, or a folder on disk (`rm -r src`). The value of a `--name=value` option counts as an argument;
-- inline code for an interpreter (`python3 -c`, `node -e`, `perl -e`).
+- inline code for an interpreter (`python3 -c`, `node -e` or `-p`, `perl -e`), or code piped to its stdin (`echo … | python3 -`, `… | node`): the command map's `*.eval` and `*.stdin` forms.
 
 The key holds the action's level, each part's level, and the working folder relative to the run's folder, so an action whose level rises, or `npm test` run in `sub/`, no longer matches an entry made before.
 
