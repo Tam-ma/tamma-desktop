@@ -347,6 +347,7 @@ impl ReadPolicy {
     ) -> (DecisionRequest, Option<AskReason>) {
         // Every driver's tool names one of the shapes below, or an action of its own.
         let action = crate::tool_actions::resolve(req);
+        let secret_token = crate::tool_actions::secret_token(req);
         let (req, own): (&ApprovalRequest, Option<Own>) = match &action {
             ToolAction::Request(r) => (r, None),
             ToolAction::Own(own) => (req, Some(*own)),
@@ -1163,6 +1164,7 @@ impl ReadPolicy {
                     .collect(),
                 parts: shape_parts,
                 net_target,
+                secret_token,
             },
             concrete: LocalContext {
                 subject_id: Some(req.request_id.clone()),

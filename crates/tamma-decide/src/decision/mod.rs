@@ -706,6 +706,10 @@ pub struct ActionRef {
     /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_target: Option<crate::matrix::NetTargetEvent>,
+    /// The secret name the token rule found in a search's text pattern, as the shared list's
+    /// entry it matched (`.env`, `id_rsa`, `.kube/config`): never the pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_token: Option<String>,
 }
 
 impl ActionRef {
@@ -715,6 +719,7 @@ impl ActionRef {
             additional: Vec::new(),
             parts: Vec::new(),
             net_target: None,
+            secret_token: None,
         }
     }
 
@@ -724,6 +729,7 @@ impl ActionRef {
             additional: Vec::new(),
             parts: Vec::new(),
             net_target: None,
+            secret_token: None,
         }
     }
 
@@ -733,6 +739,7 @@ impl ActionRef {
             additional: Vec::new(),
             parts: Vec::new(),
             net_target: None,
+            secret_token: None,
         }
     }
 
@@ -742,6 +749,7 @@ impl ActionRef {
             additional: Vec::new(),
             parts: Vec::new(),
             net_target: None,
+            secret_token: None,
         }
     }
 
@@ -754,6 +762,7 @@ impl ActionRef {
                 additional: iter.collect(),
                 parts: Vec::new(),
                 net_target: None,
+                secret_token: None,
             },
             None => Self::unknown("unknown", "Unknown action"),
         }
@@ -1212,6 +1221,10 @@ pub struct AuditEvent {
     /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_target: Option<crate::matrix::NetTargetEvent>,
+    /// The secret name that made a search's text pattern a place (see
+    /// [`ActionRef::secret_token`]): the shared list's entry, never the pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_token: Option<String>,
 }
 
 fn default_count() -> u32 {
@@ -1310,6 +1323,7 @@ impl AuditEvent {
             choice: Some(choice),
             shape: None,
             net_target: None,
+            secret_token: None,
             reason,
             decider: DeciderKind::User,
             count: 1,
@@ -1345,6 +1359,7 @@ impl AuditEvent {
             count,
             shape: None,
             net_target: None,
+            secret_token: None,
         }
     }
 
@@ -1393,6 +1408,9 @@ impl AuditEvent {
             if let Ok(v) = serde_json::to_value(net_target) {
                 obj["net_target"] = v;
             }
+        }
+        if let Some(token) = &self.secret_token {
+            obj["secretToken"] = serde_json::Value::String(token.clone());
         }
         obj
     }

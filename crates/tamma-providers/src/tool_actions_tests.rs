@@ -1149,7 +1149,6 @@ fn an_ordinary_acp_text_query_runs() {
         r"\/\/ TODO",
         // An escaped dot before a name that holds no secret.
         r"\.test\.ts",
-        r"\.env\.local",
         r"\.github\/workflows",
         // A name and an escaped dot: the folder itself, a known gap like `\Windows`.
         r"\Windows\.",
@@ -2015,13 +2014,12 @@ fn a_bare_suffix_after_a_dot_part_after_a_regex_part_runs() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The folder rules open at a dot-part: a wildcard part after a regex part is no dot-folder
-/// (`*` skips dot-names in a shell glob), and a secret folder with nothing after it is the
-/// regex's escaped dot (`\w+\.ssh`).
+/// The folder-file rules open at a dot-part: a wildcard part after a regex part is no
+/// dot-folder (`*` skips dot-names in a shell glob).
 #[test]
 fn a_folder_rule_opens_only_at_a_dot_part_with_a_part_after_it() {
     let run = Run::new();
-    let wrong = disagreements(&run, &[r"\w+\*\config", r"\w+\.ssh"], true);
+    let wrong = disagreements(&run, &[r"\w+\*\config"], true);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -2062,8 +2060,7 @@ fn a_secret_file_name_under_a_dot_part_after_a_regex_part_asks() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A bare secret suffix that ends a tail stays an escaped extension in any case, and a file
-/// further down than the longest folder rule is not read (an accepted gap).
+/// A bare secret suffix that ends a tail stays an escaped extension in any case.
 #[test]
 fn an_escaped_extension_after_a_dot_part_runs() {
     let run = Run::new();
@@ -2081,9 +2078,255 @@ fn an_escaped_extension_after_a_dot_part_runs() {
             // A public key and an `.env` template are no secrets.
             r"\w+\.cache\id_rsa.pub",
             r"\w+\.a\.env.example",
-            r"\w+\.a\b\c\id_rsa",
         ],
         true,
     );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A secret file name under a dot-part asks whatever follows it: a word boundary or a quantifier
+/// in the next part (`\w+\.cache\id_rsa\b`) is a regex's tail, not a different file. Only the
+/// last of the three parts the folder rules read is not the file.
+#[test]
+fn a_secret_name_before_a_later_part_after_a_dot_part_asks() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\w+\.cache\id_rsa\b",
+            r"\w+\.a\.env\b",
+            r"\w+\.a\.env\s*",
+            r"\w+\.a\credentials\b",
+            r"\w+\.a\.npmrc\b",
+            r"\w+\.a\.git-credentials\b",
+            r"\w+\.a\secrets.yml\b",
+            r"\w+\.a\.env\.local",
+            r"\w+\.a\.env\.production",
+            r"\.a\.env\b",
+            r"\d\.a\id_rsa\b",
+            r"\bx\.a\id_rsa\b",
+        ],
+        false,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A regex character that ends the same part (`$`, `)`) does not make a secret name another
+/// name: `\w+\.a\credentials$` is `credentials`, as `\w+\.a\credentials` is.
+#[test]
+fn a_secret_name_with_a_regex_tail_in_its_part_after_a_dot_part_asks() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\w+\.a\credentials$",
+            r"\w+\.a\credentials.json$",
+            r"\w+\.a\secrets.yml$",
+            r"\w+\.a\.git-credentials$",
+            r"\w+\.a\.npmrc$",
+            r"\w+\.a\server.pem$",
+            r"\w+\.a\server.key$",
+            r"\w+\.a\ID_RSA$",
+            r"\w+\.a\.ssh$",
+            r"\w+\.a\.kube\config$",
+            r"\w+\.a\.docker\config.json$",
+            r"\w+\.a\.config\gh\hosts.yml$",
+        ],
+        false,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `.env` is a secret name, not an escaped extension, with a regex character after it as it is
+/// without one (`\w+\.a\.env` asks): the extension test reads the name, not the whole part.
+#[test]
+fn dot_env_with_a_regex_tail_after_a_dot_part_asks() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\w+\.a\.env$",
+            r"\w+\.a\.ENV$",
+            r"\w+\.a\.env)",
+            r"\w+\.a\.env.*",
+            r"\w+\.a\.env+",
+            r"\.a\.env$",
+        ],
+        false,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An escaped extension stays one when an escaped dot or a regex character follows it, as it
+/// does with `\b` (`\w+\.prod\.key\b`): `\w+\.prod\.key\.` is `.prod.key.`, no file in a folder.
+#[test]
+fn an_escaped_extension_before_an_escaped_dot_runs() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\w+\.prod\.key\.",
+            r"\w+\.prod\.key\.\b",
+            r"\bcert\.prod\.pem\.",
+            r"\w+\.a\.p12\.",
+        ],
+        true,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What a fix of the findings above must keep: a bare secret suffix, a public key and an `.env`
+/// template stay regexes under a dot-part, followed by a tail or not.
+#[test]
+fn pin_escaped_extensions_and_templates_with_a_tail_run() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\w+\.prod\.key\b",
+            r"\w+\.prod\.key$",
+            r"\w+\.prod\.KEY$",
+            r"\w+\.a\.pem$",
+            r"\w+\.a\.p12\b",
+            r"\w+\.a\.key\.pub",
+            r"\w+\.a\.key\.bak",
+            r"\w+\.cache\id_rsa.pub\b",
+            r"\w+\.cache\id_rsa\.pub",
+            r"\w+\.a\.env.example\b",
+            r"\w+\.a\.ENV.EXAMPLE",
+            r"\bcert\.prod\.pem$",
+        ],
+        true,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A dot-folder alone is no secret: only the file the shared lists name in it is.
+#[test]
+fn a_dot_folder_without_its_file_runs() {
+    let run = Run::new();
+    let wrong = disagreements(&run, &[r"\w+\.kube", r"\w+\.docker\b", r"\d\.kube$"], true);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Rows earlier rounds pinned as running that ask under the token rule: a secret folder or
+/// name anywhere in the pattern asks, whatever is around it (an accepted extra ask).
+#[test]
+fn rows_the_token_rule_moved_to_ask() {
+    let run = Run::new();
+    let wrong = disagreements(
+        &run,
+        &[
+            r"\w+\.ssh",
+            r"\w+\.env",
+            r"\w+\.a\b\c\id_rsa",
+            r"\.env\.local",
+        ],
+        false,
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The token rule's ask carries the secret name it found to the decision and its audit
+/// record, as the shared list's entry: never the pattern.
+#[test]
+fn the_token_rule_records_the_matched_token_on_the_ask() {
+    use tamma_decide::decision::DecisionModule;
+    let run = Run::new();
+    let root = Some(run.dir.path());
+    // Every reading of the pattern (a leading blank, an extglob group) and every key it may
+    // sit under (`metadata.pattern`).
+    for (input, want) in [
+        (json!({"query": r"\w+\.cache\ID_RSA_acme\b"}), "id_rsa"),
+        (json!({"query": r"\w+\.a\.env$"}), ".env"),
+        (json!({"query": r"\w+\.a\.kube\config$"}), ".kube/config"),
+        (json!({"query": r"  \w+\.a\.env$"}), ".env"),
+        (json!({"query": r"@(\w+\.a\.env$)"}), ".env"),
+        (json!({"metadata": {"pattern": r"\w+\.a\.env$"}}), ".env"),
+    ] {
+        let pattern = input.to_string();
+        let mut input = input;
+        input["path"] = json!("src");
+        let q = tool("acp", "search: Find", input);
+        assert_eq!(secret_token(&q).as_deref(), Some(want), "{pattern}");
+        let request = run.policy.classify_decision("p", "r", root, &q);
+        assert_eq!(
+            request.action.secret_token.as_deref(),
+            Some(want),
+            "{pattern}"
+        );
+        let (decision, audit) = DecisionModule::with_rules(100).decide_with_audit(&request);
+        assert!(!decision.is_proceed(), "{pattern} must ask");
+        assert_eq!(audit.secret_token.as_deref(), Some(want), "{pattern}");
+        let payload = audit.to_payload();
+        assert_eq!(payload["secretToken"], want, "{pattern}");
+        assert!(!payload.to_string().contains("acme"), "{payload}");
+    }
+    // No token for a pattern the rule does not judge, or for another request.
+    for q in [
+        tool(
+            "acp",
+            "search: Find",
+            json!({"query": r"\bTODO\b", "path": "src"}),
+        ),
+        tool(
+            "acp",
+            "search: Find",
+            json!({"query": r"\Users\bob", "path": "src"}),
+        ),
+        // Only a backslash-led pattern gets the token rule: a plain word is text to find.
+        tool(
+            "acp",
+            "search: Find",
+            json!({"query": "credentials|id_rsa", "path": "src"}),
+        ),
+        tool("acp", "read: Read", json!({"path": ".env"})),
+        // Only a search's pattern is judged, whatever another tool's input holds.
+        tool(
+            "acp",
+            "read: Read",
+            json!({"path": "src/a", "pattern": r"\w+\.a\.env$"}),
+        ),
+    ] {
+        assert_eq!(secret_token(&q), None, "{q:?}");
+        let request = run.policy.classify_decision("p", "r", root, &q);
+        assert_eq!(request.action.secret_token, None, "{q:?}");
+        let (_, audit) = DecisionModule::with_rules(100).decide_with_audit(&request);
+        assert!(audit.to_payload().get("secretToken").is_none());
+    }
+}
+
+/// The gate and the approval matcher read a pattern part with the one shared token rule: the
+/// gate in a backslash-led text pattern, the matcher in a path's part that holds a wildcard.
+#[test]
+fn the_gate_and_the_matcher_read_a_pattern_part_alike() {
+    let mut wrong = Vec::new();
+    for (part, asks) in [
+        ("credentials*", true),
+        ("[x]credentials", true),
+        (".env*", true),
+        ("*.env", true),
+        ("id_rsa?", true),
+        ("*.pem", true),
+        ("server*.key", true),
+        ("secrets*.yml", true),
+        ("service-account*.json", true),
+        (".ssh*", true),
+        (".git-credentials?", true),
+        ("*.rs", false),
+        ("*.pub", false),
+        ("id_rsa*.pub", false),
+        (".env*.example", false),
+        ("*.key*.bak", false),
+        ("config*", false),
+        ("[.]github", false),
+    ] {
+        let gate = backslash_token(&format!(r"\w+/{part}/x")).is_some();
+        let path = format!("src/{part}/x");
+        let matcher = tamma_decide::matrix::is_sensitive_path(std::path::Path::new(&path));
+        if (gate, matcher) != (asks, asks) {
+            wrong.push(format!("{part}: gate={gate} matcher={matcher} want={asks}"));
+        }
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

@@ -10822,6 +10822,12 @@ pub fn scan_search_dir_for_protection(
 
 /// Shared H16 sensitive-path predicate used uniformly by direct reads (`classify_read_single`),
 /// recursive search/archive walks, `git show <rev>:path`, and git-index checks.
+///
+/// A literal part keeps the path rules (secret folders anywhere, a secret file name last), so a
+/// folder named `credentials` is no secret; a part that is a pattern (`credentials*`, `.env*`)
+/// gets the shared token rule ([`tamma_sensitive_paths::secret_place`]). The token rule's
+/// allow-list holds here too: a public key (`id_rsa.pub`) is not secret unless a secret folder
+/// holds it.
 fn is_sensitive_file_path(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let name = if cfg!(windows) {
@@ -10832,12 +10838,15 @@ fn is_sensitive_file_path(path: &Path) -> bool {
         if is_env_example_file(name) {
             return false;
         }
-        if is_sensitive_filename(name) {
+        let public_key = name
+            .to_ascii_lowercase()
+            .ends_with(tamma_sensitive_paths::PUBLIC_KEY_EXTENSION);
+        if is_sensitive_filename(name) && !public_key {
             return true;
         }
     }
     // The folder rules are the shared list's, so a folder cannot be secret here only.
-    tamma_sensitive_paths::in_a_secret_folder(path)
+    tamma_sensitive_paths::secret_place(path)
 }
 
 /// Returns true if a `.gitignore` / `.git/info/exclude` file may contain a `!` negation rule
@@ -19117,6 +19126,36 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A literal part keeps the path rules, so a folder named `credentials` is no secret; a
+    /// part that is a pattern gets the shared token rule, whether a read or a shell word names
+    /// it.
+    #[test]
+    fn a_pattern_part_gets_the_token_rule_and_a_literal_part_does_not() {
+        let id = |call: ToolCall| classify_call(shipped_matrix(), &test_ctx(), &call).action_id;
+        for path in ["src/credentials/index.ts", "src/id_rsa*.pub", "src/**/*.rs"] {
+            assert!(!is_sensitive_file_path(Path::new(path)), "{path}");
+        }
+        for path in ["src/credentials*/x", "src/**/credentials*/x", "src/.env*/x"] {
+            assert!(is_sensitive_file_path(Path::new(path)), "{path}");
+            let read = ToolCall::Read { path: path.into() };
+            assert_eq!(id(read), "fs.read.secrets", "{path}");
+        }
+        let read = ToolCall::Read {
+            path: "src/credentials/index.ts".into(),
+        };
+        assert_ne!(id(read), "fs.read.secrets");
+        for command in ["cat src/*.env", "cat src/credentials*/x"] {
+            let shell = ToolCall::Bash {
+                command: command.into(),
+            };
+            assert_eq!(id(shell), "fs.read.secrets", "{command}");
+        }
+        let shell = ToolCall::Bash {
+            command: "cat src/credentials/index.ts".into(),
+        };
+        assert_ne!(id(shell), "fs.read.secrets");
     }
 
     /// The matcher's path rule holds no string of its own: its folder rules are the shared

@@ -564,12 +564,7 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
                 .flat_map(|l| strings(&l["path"])),
         ),
     );
-    let patterns = distinct(
-        ["pattern", "globPattern", "query", "regex", "patterns"]
-            .iter()
-            .flat_map(|k| strings(&input[*k]))
-            .chain(strings(&input["metadata"]["pattern"])),
-    );
+    let patterns = search_patterns(input);
     // ACP's `globPattern` is a glob by name; its other pattern keys may be text to find.
     let globs = strings(&input["globPattern"]);
     let filters = distinct(
@@ -612,6 +607,29 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
     request(req, tool, with_cwd(input, Value::Object(out)))
 }
 
+/// Every spelling of a search's pattern.
+fn search_patterns(input: &Value) -> Vec<String> {
+    distinct(
+        ["pattern", "globPattern", "query", "regex", "patterns"]
+            .iter()
+            .flat_map(|k| strings(&input[*k]))
+            .chain(strings(&input["metadata"]["pattern"])),
+    )
+}
+
+/// The secret name the token rule found in a search's text pattern, for the decision record:
+/// the shared list's entry it matched (`.env`, `id_rsa`, `.kube/config`), never the pattern.
+/// `None` for any other request.
+pub fn secret_token(req: &ApprovalRequest) -> Option<String> {
+    if shape_in(req.tool_set, &req.tool_name) != Some(Shape::Search) {
+        return None;
+    }
+    search_patterns(&req.input).iter().find_map(|pattern| {
+        readings(pattern)
+            .find_map(|p| backslash_token(&p).or_else(|| backslash_token(extglob_inner(&p))))
+    })
+}
+
 /// Whether a text pattern is spelled like a place outside its folder, in any form its braces
 /// expand to: a root (`/`, a `\\server` share, a `\name\` root, a drive letter and `:`), a
 /// home (`~`), a variable that opens a path (`$NAME/`, `${NAME}/`, `%NAME%`), anything the
@@ -621,17 +639,23 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
 /// `// TODO`, `[^/]+`, `{}`, `${x}`, `%d`, `\bfoo\.bar\(`) are text and must not ask; a real
 /// glob field is judged by the gate, which refuses anything it cannot prove relative.
 fn names_a_place(pattern: &str) -> bool {
-    // As written, and each form (or, when its braces cannot be followed, each piece between
-    // them, as a shell expands the groups it can and leaves the rest: `{/etc,x}/*{`). A brace
-    // or comma a backslash escapes is literal, as a shell and a regex read it: `\{\w+\}`.
-    // A quantifier after an escape letter is no group either: `\d{4}`, `\d{1,3}`.
+    readings(pattern).any(|p| spelled_like_a_place(&p))
+}
+
+/// Each reading of a text pattern: as written, and each form (or, when its braces cannot be
+/// followed, each piece between them, as a shell expands the groups it can and leaves the rest:
+/// `{/etc,x}/*{`), from its first non-blank, and again after any leading comment markers. A
+/// brace or comma a backslash escapes is literal, as a shell and a regex read it: `\{\w+\}`.
+/// A quantifier after an escape letter is no group either: `\d{4}`, `\d{1,3}`.
+fn readings(pattern: &str) -> impl Iterator<Item = String> {
     let forms = crate::approvals::glob_forms(&hide_escaped_braces(pattern));
     std::iter::once(pattern.to_owned())
-        .chain(forms.iter().map(|f| show_escaped_braces(f)))
-        .any(|form| {
+        .chain(forms.into_iter().map(|f| show_escaped_braces(&f)))
+        .flat_map(|form| {
             // An escaped `/` is a slash to find, not a separator: `\/api\/users`.
             let form = hide_escaped_slashes(form.trim_start());
-            spelled_like_a_place(&form) || spelled_like_a_place(after_comment_markers(&form))
+            let bare = after_comment_markers(&form).to_owned();
+            [form, bare]
         })
 }
 
@@ -719,14 +743,19 @@ fn show_escaped_braces(form: &str) -> String {
 /// The extglob group openers a leading group may start with.
 const EXTGLOB_OPENERS: [&str; 5] = ["@(", "!(", "+(", "*(", "?("];
 
-fn spelled_like_a_place(p: &str) -> bool {
-    // Leading extglob groups are stripped in a loop, not by recursion: `@(@(/etc))/*`.
+/// `p` without its leading extglob group openers, stripped in a loop, not by recursion:
+/// `@(@(/etc))/*` is `/etc))/*`.
+fn extglob_inner(p: &str) -> &str {
     let mut inner = p;
     while let Some(rest) = EXTGLOB_OPENERS.iter().find_map(|g| inner.strip_prefix(g)) {
         inner = rest;
     }
+    inner
+}
+
+fn spelled_like_a_place(p: &str) -> bool {
     opens_at_a_root(p)
-        || opens_at_a_root(inner)
+        || opens_at_a_root(extglob_inner(p))
         || crate::approvals::climbs_out(&read_escapes(p))
         || opens_with_a_class_before_a_place(p)
 }
@@ -835,8 +864,8 @@ fn regex_like(name: &str) -> bool {
     name.contains(REGEX_ONLY) || name.matches('(').count() != name.matches(')').count()
 }
 
-/// The letters and digits a regex escapes (`\b`, `\d`, `\w`, `\1`).
-const ESCAPE_LETTERS: &str = "bBdDwWsSnrtfv0123456789";
+// The letters and digits a regex escapes (`\b`, `\d`, `\w`, `\1`): the shared token rule's.
+use tamma_sensitive_paths::ESCAPE_LETTERS;
 
 /// The escapes that open a regex word: a word boundary or a tab (`\bpub`, `\treturn`). Any
 /// other first name is a root's (`\root`, `\var`, `\Windows`, `\Desktop`).
@@ -935,6 +964,14 @@ fn names_a_folder(segment: &str) -> bool {
     !segment.is_empty() && !lone_escape(segment) && !escaped_punctuation(segment)
 }
 
+/// The token rule for a backslash-led pattern ([`tamma_sensitive_paths::pattern_secret_token`]),
+/// the same rule the approval matcher applies to a path's pattern part.
+fn backslash_token(p: &str) -> Option<String> {
+    p.starts_with('\\')
+        .then(|| tamma_sensitive_paths::pattern_secret_token(p))
+        .flatten()
+}
+
 /// A backslash root, judged by its first part and the names after it:
 /// - `\\.\`, `\\?\` and `\??\` (a device, a long path, the NT prefix);
 /// - `\\server\` then anything (a share), and `\name\` then a name, a glob or nothing (a
@@ -953,57 +990,38 @@ fn opens_with_a_backslash_root(p: &str) -> bool {
     if slashes == 0 {
         return false;
     }
+    if backslash_token(p).is_some() {
+        return true;
+    }
     let Some((first, after)) = rest.split_once(['\\', '/']) else {
         return false;
     };
     if matches!((slashes, first), (2, "." | "?") | (1, "??")) {
         return true;
     }
-    // A secret folder and anything in it (`\.ssh\b`), or a dot-folder and a file the shared
-    // lists hold secret only in it, or a glob that can name them, matched as Windows matches
-    // names: `\.kube\config`, `\.kube.\config`, `\.docker\c*`, `\.config\gh\*`. Any part may
-    // open one, whatever the parts before it read as (`\d\.kube\config`, `\\s\.docker\*`), and
-    // so does a secret file name under a dot-part (`\w+\.cache\id_rsa`, `\w+\.a\.env`). A
-    // dot-part with nothing after it is judged below, since after a regex part it is an
-    // escaped extension (`\w+\.pem`), and so is a bare secret suffix that ends a tail
-    // (`\bcert\.prod\.pem`). Each tail is read no further than the longest folder rule
-    // (`.config/gh/hosts.yml`), so a long run of dot-parts is judged in linear time.
+    // A dot-folder and a file the shared lists hold secret only in it, or a glob that can name
+    // them, matched as Windows matches names: `\.kube\conf*`, `\.kube.\c*`, `\.config\gh\*`,
+    // `\[.]docker\*`. Any part may open one, whatever the parts before it read as
+    // (`\d\.docker\*`), and an entry's trailing `*` is anything in its folder (`\.c*\gcloud\x`).
+    // The token rule above reads the same entries spelled out.
     let parts: Vec<&str> = rest
         .split(['\\', '/'])
         .map(|part| part.trim_end_matches(['.', ' ']))
         .collect();
-    let span = tamma_sensitive_paths::SECRET_DIR_FILES
-        .iter()
-        .map(|file| file.len())
-        .fold(0, usize::max);
-    let in_a_dot_folder = |tail: &[&str]| {
-        // A glob that names the folder on the way to the file counts too (`\.config\gh`), and
-        // an entry's trailing `*` is anything in its folder (`\.c*\gcloud\x`).
+    let dir_file = |tail: &[&str]| {
         let names = |file: &&[&str]| {
             file.iter().zip(tail).all(|(name, part)| {
                 *name == "*" || crate::shell_reach::glob_match(part, name, true)
             })
         };
-        let head = &tail[..tail.len().min(span)];
-        let secret_file = || {
-            let file = head[head.len() - 1];
-            let escaped_extension =
-                bare_secret_suffix(file) && !secret_names().any(|n| file.eq_ignore_ascii_case(n));
-            !escaped_extension
-                && tamma_sensitive_paths::is_secret_path(std::path::Path::new(&head.join("/")))
-        };
         tail.len() >= 2
             && tail[0].starts_with('.')
-            && (tamma_sensitive_paths::SECRET_DIRS
-                .iter()
-                .any(|dir| tail[0].eq_ignore_ascii_case(dir))
-                || tamma_sensitive_paths::SECRET_DIR_FILES.iter().any(names)
-                || secret_file())
+            && tamma_sensitive_paths::SECRET_DIR_FILES.iter().any(names)
     };
     // A dot-led pattern is judged whole as a path too, file names included (`\.test\.key`).
     let dot_led_secret = first.starts_with('.')
         && tamma_sensitive_paths::is_secret_path(std::path::Path::new(&parts.join("/")));
-    if dot_led_secret || (0..parts.len()).any(|i| in_a_dot_folder(&parts[i..])) {
+    if dot_led_secret || (0..parts.len()).any(|i| dir_file(&parts[i..])) {
         return true;
     }
     let later: Vec<&str> = after.split(['\\', '/']).collect();

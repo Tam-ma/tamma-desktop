@@ -175,6 +175,8 @@ pub const SECRET_SUFFIXES: &[&str] = &[
     ".kdbx",
     ".secret",
 ];
+/// A secret file name by its prefix and its suffix together (`service-account-prod.json`).
+pub const SECRET_SERVICE_ACCOUNT: [&str; 2] = ["service-account", ".json"];
 /// Template names that are never secret.
 pub const SECRET_TEMPLATES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
 /// Directories whose whole content is secret.
@@ -453,7 +455,8 @@ fn is_sensitive_filename(name: &str) -> bool {
         || lower.starts_with("id_ed25519")
         || lower.starts_with("id_ecdsa")
         || lower.starts_with("id_dsa")
-        || (lower.starts_with("service-account") && lower.ends_with(".json"))
+        || (lower.starts_with(SECRET_SERVICE_ACCOUNT[0])
+            && lower.ends_with(SECRET_SERVICE_ACCOUNT[1]))
         || matches!(
             lower.as_str(),
             ".netrc"
@@ -485,13 +488,33 @@ fn is_sensitive_file_path(path: &Path) -> bool {
             return true;
         }
     }
+    secret_place(path)
+}
+
+/// The glob wildcards that make a path's part a pattern (`credentials*`, `.env?`, `[.]ssh`).
+pub const PATTERN_WILDCARDS: &[char] = &['*', '?', '['];
+
+/// Whether a path lies in a secret folder ([`SECRET_DIRS`]) or names a folder's secret file
+/// ([`SECRET_DIR_FILES`]), or holds a part that is a pattern (a glob wildcard in it) with a
+/// secret name in it by the token rule ([`pattern_secret_token`]): `src/credentials*/x`,
+/// `src/.env*/x`. A literal part keeps the folder rules alone, so `src/credentials/index.ts`
+/// is no secret place. The one way in to the folder rules: [`is_secret_path`] and the approval
+/// matcher both call this.
+pub fn secret_place(path: &Path) -> bool {
     in_a_secret_folder(path)
+        || path.components().any(|c| match c {
+            Component::Normal(part) => {
+                let part = part.to_string_lossy();
+                part.contains(PATTERN_WILDCARDS) && pattern_secret_token(&part).is_some()
+            }
+            _ => false,
+        })
 }
 
 /// Whether a path lies in a secret folder ([`SECRET_DIRS`]) or names a folder's secret file
 /// ([`SECRET_DIR_FILES`]), matched without regard to ASCII case. The folder rules live here
-/// only: the approval matcher calls this too.
-pub fn in_a_secret_folder(path: &Path) -> bool {
+/// only: [`secret_place`] and [`secret_token`] read the same lists.
+fn in_a_secret_folder(path: &Path) -> bool {
     let comps: Vec<String> = path
         .components()
         .filter_map(|c| match c {
@@ -523,6 +546,185 @@ fn opens_with_dir_file(comps: &[String], file: &[&str]) -> bool {
             .all(|(i, (part, comp))| comp == part || (!any && i + 1 == parts.len() && comp == "*"))
 }
 
+/// One name in a path or a text pattern, for [`secret_token`]: a path's part, or a run of name
+/// characters in a pattern with its regex syntax stripped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Token<'a> {
+    /// The name, without trailing dots (empty for a regex escape such as `\b`).
+    pub name: &'a str,
+    /// A name right after a backslash (`\.key`). Every secret suffix opens with a dot, so only
+    /// an escaped dot-name can be an extension to find as much as a file.
+    pub escaped: bool,
+    /// A dot-name after the name before it with only a backslash or glob wildcards between,
+    /// which it extends (`id_rsa\.pub`, `id_rsa*.pub`).
+    pub continues: bool,
+}
+
+/// The extension of a public key, which the allow-list excuses (`id_rsa.pub`, `id_rsa\.pub`).
+pub const PUBLIC_KEY_EXTENSION: &str = ".pub";
+
+/// The extension of a backup the allow-list excuses after a secret suffix (`*.key.bak`).
+const BACKUP_EXTENSION: &str = ".bak";
+
+/// The letters and digits a regex escapes (`\b`, `\d`, `\w`, `\1`).
+pub const ESCAPE_LETTERS: &str = "bBdDwWsSnrtfv0123456789";
+
+/// The token rule for a text pattern or a path's pattern part: the first secret name or folder
+/// its names hold ([`secret_token`], with its allow-list), read once as written and once with
+/// an escape letter glued to a name dropped (`\bid_rsa` is `id_rsa` to a regex).
+pub fn pattern_secret_token(pattern: &str) -> Option<String> {
+    [false, true]
+        .into_iter()
+        .find_map(|strip| secret_token(&pattern_tokens(pattern, strip)))
+}
+
+/// A pattern's names with its regex and glob syntax stripped: each run of name characters
+/// (letters, digits, `.`, `_`, `-`) is one, split at `\`, `/`, every operator and wildcard and
+/// whitespace, with its trailing dots dropped (`.env.*` and `.env*` hold `.env`). A lone escape
+/// letter (`\b`, `\w+`, `\d{4}`) is no name; one glued to a name (`\bcert`) is dropped when
+/// `strip_glued`. A name right after a backslash is escaped (`\.key`). A dot-name extends
+/// the name before it when only a backslash or glob wildcards stand between (`id_rsa\.pub`,
+/// `id_rsa*.pub`, `id_rsa.*\.pub`).
+fn pattern_tokens(pattern: &str, strip_glued: bool) -> Vec<Token<'_>> {
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let mut tokens = Vec::new();
+    let mut start = None;
+    let mut last_end = None;
+    for (i, c) in pattern
+        .char_indices()
+        .chain(std::iter::once((pattern.len(), ' ')))
+    {
+        match start {
+            None if name_char(c) => start = Some(i),
+            Some(s) if !name_char(c) => {
+                let raw = pattern[s..i].trim_end_matches('.');
+                let after_backslash = pattern[..s].ends_with('\\');
+                let escape =
+                    after_backslash && raw.starts_with(|l: char| ESCAPE_LETTERS.contains(l));
+                let name = match raw.len() {
+                    1 if escape => "",
+                    _ if escape && strip_glued => &raw[1..],
+                    _ => raw,
+                };
+                let joined = last_end.is_some_and(|end: usize| {
+                    pattern[end..s]
+                        .chars()
+                        .all(|c| matches!(c, '\\' | '*' | '?'))
+                });
+                tokens.push(Token {
+                    name,
+                    escaped: after_backslash,
+                    continues: raw.starts_with('.') && joined,
+                });
+                last_end = Some(i);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    tokens
+}
+
+/// How a name matched the shared lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    /// A whole name ([`SECRET_NAMES`]).
+    Name,
+    /// A prefix ([`SECRET_PREFIXES`]).
+    Prefix,
+    /// A suffix ([`SECRET_SUFFIXES`]) of a name that is not a whole secret name.
+    Suffix,
+}
+
+/// The list entry a lower-case file name matches, and how.
+fn file_entry(name: &str) -> Option<(String, Hit)> {
+    whole_entry(name).or_else(|| {
+        if let Some(p) = SECRET_PREFIXES.iter().find(|p| name.starts_with(**p)) {
+            Some(((*p).to_owned(), Hit::Prefix))
+        } else {
+            let s = SECRET_SUFFIXES.iter().find(|s| name.ends_with(**s))?;
+            Some(((*s).to_owned(), Hit::Suffix))
+        }
+    })
+}
+
+/// The list entry a lower-case name matches as a whole: a secret name, or a service account's
+/// prefix and suffix together. A name with the dot-name that extends it is judged by these
+/// only (`secrets\.yml`, `service-account*.json`): its own parts carry the prefix and suffix.
+fn whole_entry(name: &str) -> Option<(String, Hit)> {
+    let [account, json] = SECRET_SERVICE_ACCOUNT;
+    if let Some(n) = SECRET_NAMES.iter().find(|n| **n == name) {
+        Some(((*n).to_owned(), Hit::Name))
+    } else if name.starts_with(account) && name.ends_with(json) {
+        Some((format!("{account}*{json}"), Hit::Name))
+    } else {
+        None
+    }
+}
+
+/// The token rule: the first name that is a secret folder ([`SECRET_DIRS`]), opens a folder's
+/// secret file ([`SECRET_DIR_FILES`]) or is a secret file name (whole, by prefix or by suffix,
+/// alone or with the dot-name that extends it: `secrets\.yml`), compared without regard
+/// to ASCII case. It is returned as the list entry it matched, never as written, so a record of
+/// it holds no part of the path or pattern.
+///
+/// The allow-list excuses a file name (never a folder) in four forms:
+/// - a public key: the name with what extends it ends in `.pub` (`id_rsa.pub`, `id_rsa*.pub`,
+///   `.key\.pub`);
+/// - an `.env` template ([`SECRET_TEMPLATES`]): `.env.example`, `.env\.example`;
+/// - a backup of a secret suffix: `.key\.bak`;
+/// - an escaped extension: an escaped bare suffix that is no secret name itself, with no name
+///   after it (`\w+\.prod\.key\b`, `\.key$`). A path never escapes a name.
+///
+/// One pass over the tokens, each compared with lists of fixed length.
+pub fn secret_token(tokens: &[Token<'_>]) -> Option<String> {
+    let lower: Vec<String> = tokens.iter().map(|t| t.name.to_ascii_lowercase()).collect();
+    // The last token of the run of dot-names that extends each token.
+    let mut run_end: Vec<usize> = (0..tokens.len()).collect();
+    for i in (1..tokens.len()).rev() {
+        // A dot-name that continues has a name: only a lone escape letter is empty.
+        if tokens[i].continues {
+            run_end[i - 1] = run_end[i];
+        }
+    }
+    let last_name = lower.iter().rposition(|name| !name.is_empty());
+    for (i, name) in lower.iter().enumerate() {
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(dir) = SECRET_DIRS.iter().find(|dir| **dir == name.as_str()) {
+            return Some((*dir).to_owned());
+        }
+        if let Some(file) = SECRET_DIR_FILES
+            .iter()
+            .find(|file| opens_with_dir_file(&lower[i..], file))
+        {
+            return Some(file.join("/"));
+        }
+        let extended = (run_end[i] > i).then(|| format!("{name}{}", lower[i + 1]));
+        let Some((entry, hit)) = file_entry(name).or_else(|| whole_entry(extended.as_deref()?))
+        else {
+            continue;
+        };
+        let whole = match run_end[i] - i {
+            0 => Some(name.as_str()),
+            1 => extended.as_deref(),
+            _ => None,
+        };
+        let public_key = lower[run_end[i]].ends_with(PUBLIC_KEY_EXTENSION);
+        let template = whole.is_some_and(|w| SECRET_TEMPLATES.contains(&w));
+        let backup = hit == Hit::Suffix && run_end[i] == i + 1 && lower[i + 1] == BACKUP_EXTENSION;
+        let escaped_extension = hit == Hit::Suffix
+            && tokens[i].escaped
+            && SECRET_SUFFIXES.contains(&name.as_str())
+            && last_name == Some(i);
+        if !(public_key || template || backup || escaped_extension) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 #[test]
 fn every_secret_dir_file_is_a_secret_path() {
@@ -541,7 +743,11 @@ fn the_folder_rules_name_no_folder() {
     for name in [
         "fn is_sensitive_file_path",
         "fn in_a_secret_folder",
+        "pub fn secret_place",
         "fn opens_with_dir_file",
+        "fn file_entry",
+        "fn whole_entry",
+        "pub fn secret_token",
     ] {
         let start = src.find(name).expect(name);
         let body = &src[start..start + src[start..].find("\n}\n").expect("end")];
