@@ -521,6 +521,12 @@ pub enum Exclusion {
     CannotRun {
         code: String,
     },
+    /// The turn's prompt and reply do not fit this model's context window
+    /// ([`crate::suggestions::context_tokens`]; an unknown size counts as small).
+    ContextTooSmall {
+        needed_tokens: u64,
+        window_tokens: u64,
+    },
     /// The account said it cannot serve this model; it is set aside until `until_ms`.
     ModelUnavailable {
         until_ms: i64,
@@ -569,6 +575,12 @@ pub trait Oracle {
     fn enforces_restrictions(&self, _instance: &ProviderInstance) -> bool {
         true
     }
+    /// Tokens the turn needs from `entry`'s context window: its prompt and room for the reply.
+    /// `None` when the selection is not for a turn (nothing to fit), or when the person chose
+    /// this entry themselves (by name in the ranking, a pick or a pin): their choice stands.
+    fn context_needed(&self, _entry: &ChainEntry) -> Option<u64> {
+        None
+    }
 }
 
 pub(crate) fn sibling_subscriptions(a: &ProviderInstance, b: &ProviderInstance) -> bool {
@@ -584,6 +596,9 @@ pub struct SwitchContext<'a> {
     pub from: &'a ProviderInstance,
     pub from_tier: Option<String>,
     pub exhausted: bool,
+    /// `from` is past its usage threshold: its sibling subscriptions may take the work (each
+    /// still under its own threshold, which `exhausted` alone sets aside).
+    pub past_threshold: bool,
 }
 
 /// Evaluates every chain entry (pure).
@@ -635,6 +650,15 @@ pub fn evaluate(
                     if !oracle.enforces_restrictions(inst) {
                         ex.push(Exclusion::RestrictionsUnenforced);
                     }
+                    if let Some(needed) = oracle.context_needed(e) {
+                        let window = crate::suggestions::context_tokens(inst, &e.model);
+                        if needed > window {
+                            ex.push(Exclusion::ContextTooSmall {
+                                needed_tokens: needed,
+                                window_tokens: window,
+                            });
+                        }
+                    }
                     // A built-in catalog is a suggestion, not an account entitlement list.
                     if !inst.catalog_builtin
                         && !e.model.is_empty()
@@ -670,7 +694,7 @@ pub fn evaluate(
                         }
                         let same_vendor_subs = sibling_subscriptions(sw.from, inst);
                         ignore_threshold = same_vendor_subs && sw.exhausted;
-                        if same_vendor_subs && !sw.exhausted {
+                        if same_vendor_subs && !sw.exhausted && !sw.past_threshold {
                             ex.push(Exclusion::ActiveSubscriptionHasQuota {
                                 vendor: inst.driver.vendor(),
                             });
@@ -1082,6 +1106,7 @@ mod tests {
             from,
             from_tier: Some("frontier".into()),
             exhausted: false,
+            past_threshold: false,
         };
         let req = RoutingRequest {
             task_type: Some("coding".into()),
@@ -1090,6 +1115,15 @@ mod tests {
         let d = evaluate(&cfg, &c, &req, &o, Some(&sw));
         // Another subscription requires exhaustion on the active account.
         assert!(d[1]
+            .exclusions
+            .iter()
+            .any(|x| matches!(x, Exclusion::ActiveSubscriptionHasQuota { .. })));
+        // ...or the active account past its threshold: then a sibling may take the work.
+        let past = SwitchContext {
+            past_threshold: true,
+            ..sw.clone()
+        };
+        assert!(!evaluate(&cfg, &c, &req, &o, Some(&past))[1]
             .exclusions
             .iter()
             .any(|x| matches!(x, Exclusion::ActiveSubscriptionHasQuota { .. })));
