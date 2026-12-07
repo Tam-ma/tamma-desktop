@@ -421,6 +421,9 @@ struct TurnState {
     /// The project checks as a person last confirmed them in this turn, in place of the
     /// policy's pin.
     confirmed_checks: Option<crate::project_checks::ProjectChecks>,
+    /// The provider harness's native session ID for this turn, learned from
+    /// `TurnEvent::SessionStarted`.
+    harness_session_id: Option<String>,
     /// Receivers of approvals announced (and answerable) before the driver blocks on them.
     parked: HashMap<String, mpsc::Receiver<ApprovalDecision>>,
     consumed_steers: Vec<String>,
@@ -701,6 +704,7 @@ impl LiveTurn {
     fn effective_policy<'a>(
         &'a self,
         confirmed_checks: Option<&crate::project_checks::ProjectChecks>,
+        harness_session_id: Option<&str>,
     ) -> std::borrow::Cow<'a, crate::approvals::ReadPolicy> {
         // `sandbox_verified` is derived solely from the live `TurnSandboxController`; an
         // incoming `policy.sandbox_verified = true` can never override an inactive controller,
@@ -709,9 +713,12 @@ impl LiveTurn {
         let agent_anchor = self.agent_anchor.get();
         let xdg = self.xdg_config_home.lock().ok().and_then(|g| g.clone());
         let xdg_changed = xdg.is_some() && xdg != self.policy.xdg_config_home;
+        let session_changed = harness_session_id.is_some()
+            && harness_session_id != self.policy.harness_session_id.as_deref();
         if confirmed_checks.is_none()
             && agent_anchor.is_none()
             && !xdg_changed
+            && !session_changed
             && sandbox_verified == self.policy.sandbox_verified
         {
             std::borrow::Cow::Borrowed(&self.policy)
@@ -722,6 +729,9 @@ impl LiveTurn {
                     .or_else(|| self.policy.project_checks.clone()),
                 agent_anchor: agent_anchor.or(self.policy.agent_anchor),
                 xdg_config_home: xdg.or_else(|| self.policy.xdg_config_home.clone()),
+                harness_session_id: harness_session_id
+                    .map(str::to_owned)
+                    .or_else(|| self.policy.harness_session_id.clone()),
                 sandbox_verified,
                 ..self.policy.clone()
             })
@@ -772,7 +782,10 @@ impl LiveTurn {
             if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
                 return Disposition::Refuse;
             }
-            let policy = self.effective_policy(state.confirmed_checks.as_ref());
+            let policy = self.effective_policy(
+                state.confirmed_checks.as_ref(),
+                state.harness_session_id.as_deref(),
+            );
             let slot = state
                 .reviews
                 .entry(req.request_id.clone())
@@ -1244,6 +1257,9 @@ impl TurnEventSink for RegistrySink {
                     .act_tool_completed(call_id, output.len(), *is_error, *exit_code);
             }
             TurnEvent::SessionStarted { native_thread_id } => {
+                if !native_thread_id.is_empty() {
+                    self.turn.lock().harness_session_id = Some(native_thread_id.clone());
+                }
                 self.turn.act_session_started(native_thread_id);
             }
             TurnEvent::SessionInventory(inventory) => {
@@ -1400,9 +1416,12 @@ impl ApprovalHandler for RegistryApprovals {
         if crate::shell_git_guard::commits_or_pushes(req) {
             return false;
         }
-        let confirmed = self.turn.lock().confirmed_checks.clone();
+        let (confirmed, session_id) = {
+            let st = self.turn.lock();
+            (st.confirmed_checks.clone(), st.harness_session_id.clone())
+        };
         self.turn
-            .effective_policy(confirmed.as_ref())
+            .effective_policy(confirmed.as_ref(), session_id.as_deref())
             .session_grant_applies(self.turn.cwd.as_deref(), req)
     }
 
@@ -1418,18 +1437,23 @@ impl ApprovalHandler for RegistryApprovals {
             }
             Disposition::Refuse => {
                 let cwd = self.turn.cwd.as_deref();
+                let (confirmed, session_id) = {
+                    let st = self.turn.lock();
+                    (st.confirmed_checks.clone(), st.harness_session_id.clone())
+                };
+                let policy = self
+                    .turn
+                    .effective_policy(confirmed.as_ref(), session_id.as_deref());
                 return crate::shell_git_guard::steer(
-                    ApprovalDecision::deny(
-                        if self.turn.policy.outside_project(cwd, req).is_some() {
-                            OUTSIDE_REFUSAL
-                        } else if self.turn.policy.env_denied(cwd, req) {
-                            ENV_REFUSAL
-                        } else if self.turn.policy.net_refused(cwd, req) {
-                            NET_REFUSAL
-                        } else {
-                            "the request is no longer available"
-                        },
-                    ),
+                    ApprovalDecision::deny(if policy.outside_project(cwd, req).is_some() {
+                        OUTSIDE_REFUSAL
+                    } else if policy.env_denied(cwd, req) {
+                        ENV_REFUSAL
+                    } else if policy.net_refused(cwd, req) {
+                        NET_REFUSAL
+                    } else {
+                        "the request is no longer available"
+                    }),
                     req,
                 );
             }
@@ -1909,6 +1933,7 @@ impl ActiveTurnRegistry {
                 dropped: 0,
                 pending: HashMap::new(),
                 confirmed_checks: None,
+                harness_session_id: spec.approval_policy.harness_session_id.clone(),
                 parked: HashMap::new(),
                 consumed_steers: Vec::new(),
                 steer: None,
@@ -4585,6 +4610,196 @@ mod tests {
         assert!(!serde_json::to_string(&acts)
             .unwrap()
             .contains(token.as_str()));
+    }
+
+    #[test]
+    fn session_started_plumbs_harness_session_id_for_own_tool_results_only() {
+        static TEST_STATE: std::sync::LazyLock<std::path::PathBuf> =
+            std::sync::LazyLock::new(|| {
+                let dir = tempfile::tempdir().unwrap().keep();
+                let root = tamma_core::paths::canonicalize(&dir).unwrap();
+                tamma_decide::env_floor::set_state_root(&root);
+                root
+            });
+        std::sync::LazyLock::force(&TEST_STATE);
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let own_session = "ae6fc6ee-dca2-42f2-80ea-50b2d29c55c7";
+        let other_session = "11111111-2222-3333-4444-555555555555";
+        let proj = home
+            .join(".claude_msd")
+            .join("projects")
+            .join("-synthetic-tabby-worktree");
+        let own_spill_dir = proj.join(own_session).join("tool-results");
+        let other_spill_dir = proj.join(other_session).join("tool-results");
+        let memory_dir = proj.join("memory");
+        std::fs::create_dir_all(&own_spill_dir).unwrap();
+        std::fs::create_dir_all(&other_spill_dir).unwrap();
+        std::fs::create_dir_all(&memory_dir).unwrap();
+
+        let own_spill = own_spill_dir.join("toolu_01synthetic.txt");
+        let other_spill = other_spill_dir.join("toolu_01other.txt");
+        let own_transcript = proj.join(format!("{own_session}.jsonl"));
+        let memory_file = memory_dir.join("MEMORY.md");
+        std::fs::write(&own_spill, "spilled output\n").unwrap();
+        std::fs::write(&other_spill, "other output\n").unwrap();
+        std::fs::write(&own_transcript, "{}\n").unwrap();
+        std::fs::write(&memory_file, "notes\n").unwrap();
+
+        let worktree = home.join("synthetic-worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let stored = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let keep = stored.clone();
+        let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
+            keep.lock().unwrap().push(serde_json::to_value(&e).unwrap());
+        })));
+        let mut spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf", "project_id": "p1", "input": "test"}),
+        )
+        .unwrap()
+        .turn_spec();
+        spec.cwd = Some(worktree.clone());
+        spec.approval_policy = crate::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..Default::default()
+        };
+        let (turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                None,
+                true,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let make_req = |id: &str, tool: &str, input: Value| ApprovalRequest {
+            request_id: id.into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: Some(id.into()),
+            suggestions: None,
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        };
+
+        let approvals = RegistryApprovals {
+            turn: turn.clone(),
+            timeout: Duration::from_secs(1),
+            clock: Arc::new(crate::driver::PersonWaitClock::default()),
+        };
+        let decide_on_thread = |req: &ApprovalRequest| -> ApprovalDecision {
+            exec.sink
+                .on_event(TurnEvent::ApprovalRequested(req.clone()));
+            approvals.decide(req)
+        };
+
+        crate::env_access::with_transcripts_home_for_test(Some(&home), || {
+            // Before `SessionStarted`, harness_session_id is unknown -> refused fail-closed.
+            let pre = make_req(
+                "pre",
+                "Read",
+                json!({"file_path": own_spill.to_string_lossy()}),
+            );
+            assert_eq!(decide_on_thread(&pre), ApprovalDecision::deny(ENV_REFUSAL));
+
+            // Once `SessionStarted` arrives, `harness_session_id` is plumbed into `effective_policy`.
+            exec.sink.on_event(TurnEvent::SessionStarted {
+                native_thread_id: own_session.into(),
+            });
+
+            // Own-session `tool-results/` read-only is allowed automatically at dial 75.
+            let own_read = make_req(
+                "own-read",
+                "Read",
+                json!({"file_path": own_spill.to_string_lossy()}),
+            );
+            assert_eq!(decide_on_thread(&own_read), ApprovalDecision::AllowOnce);
+
+            // `ACT.TOOL.STARTED` also sees the plumbed session id and classifies as `fs.read` (level 1).
+            exec.sink.on_event(TurnEvent::ToolCallStarted {
+                call_id: "own-read".into(),
+                name: "Read".into(),
+                input: json!({"file_path": own_spill.to_string_lossy()}),
+                tool_set: Some(crate::tool_actions::ToolSet::Claude),
+            });
+
+            // All negative boundaries remain refused with `ENV_REFUSAL`:
+            let mut refused_reqs = vec![
+                make_req(
+                    "other-read",
+                    "Read",
+                    json!({"file_path": other_spill.to_string_lossy()}),
+                ),
+                make_req(
+                    "own-write",
+                    "Write",
+                    json!({"file_path": own_spill.to_string_lossy(), "content": "tamper"}),
+                ),
+                make_req(
+                    "own-edit",
+                    "Edit",
+                    json!({
+                        "file_path": own_spill.to_string_lossy(),
+                        "old_string": "spilled",
+                        "new_string": "tamper",
+                    }),
+                ),
+                make_req(
+                    "own-jsonl",
+                    "Read",
+                    json!({"file_path": own_transcript.to_string_lossy()}),
+                ),
+                make_req(
+                    "memory-read",
+                    "Read",
+                    json!({"file_path": memory_file.to_string_lossy()}),
+                ),
+                make_req(
+                    "traversal",
+                    "Read",
+                    json!({"file_path": format!("{}/../../{own_session}.jsonl", own_spill_dir.display())}),
+                ),
+            ];
+            #[cfg(unix)]
+            {
+                let link = own_spill_dir.join("escape.txt");
+                std::os::unix::fs::symlink(&own_transcript, &link).unwrap();
+                refused_reqs.push(make_req(
+                    "symlink-escape",
+                    "Read",
+                    json!({"file_path": link.to_string_lossy()}),
+                ));
+            }
+            for r in &refused_reqs {
+                assert_eq!(
+                    decide_on_thread(r),
+                    ApprovalDecision::deny(ENV_REFUSAL),
+                    "must be refused via live turn gate: {}",
+                    r.request_id
+                );
+            }
+        });
+
+        drop(turn);
+        let started_own = stored
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| {
+                e["event_type"] == tamma_core::act_events::TOOL_STARTED
+                    && e["payload"]["toolCallId"] == "own-read"
+            })
+            .cloned()
+            .expect("ACT.TOOL.STARTED for own-read");
+        assert_eq!(started_own["payload"]["actionId"], "fs.read");
+        assert_eq!(started_own["payload"]["level"], 1);
+        assert_eq!(started_own["payload"]["decision"], "auto");
+        assert_eq!(started_own["payload"]["decidedBy"], "tamma");
     }
 }
 

@@ -423,6 +423,22 @@ fn state_root_reach_with_home(
     )
 }
 
+/// Every spelling of a fenced root: as given, with links followed, and (on Windows) without a
+/// `\\?\` prefix.
+fn root_spellings(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(3);
+    for p in [
+        lexical(root),
+        landing(root),
+        lexical(tamma_core::paths::simplified(root)),
+    ] {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// What the request does with the folder `root`, fenced as [`state_root_reach`] describes.
 /// `state` says `root` is Tamma's state root: the default `~/.tamma` and the labels file are
 /// fenced with it, and naming the labels file or Tamma's home variables is refused. Any other
@@ -442,19 +458,6 @@ fn fenced_reach(
     // `\\?\` prefix. The daemon's root comes from `std::fs::canonicalize`, which gives
     // `\\?\C:\…` there, while tool paths and canonical folders here are `C:\…`; the plain form
     // matches them even when the root does not exist yet, so the floor never misses it.
-    let root_spellings = |root: &Path| -> Vec<PathBuf> {
-        let mut out = Vec::with_capacity(3);
-        for p in [
-            lexical(root),
-            landing(root),
-            lexical(tamma_core::paths::simplified(root)),
-        ] {
-            if !out.contains(&p) {
-                out.push(p);
-            }
-        }
-        out
-    };
     let mut active_roots = root_spellings(state_root);
     let active_canonical = landing(state_root);
     // Also protect the user's default `~/.tamma` even when `--home` / `$TAMMA_HOME` points
@@ -828,6 +831,292 @@ pub(crate) fn place_paths(
 /// `~/.claude_<account>`) that holds its session transcripts.
 const TRANSCRIPTS: &str = "projects";
 
+/// The subfolder inside a Claude Code session folder (`~/.claude*/projects/<project>/<session>/`)
+/// where Claude Code spills oversized tool results.
+const TOOL_RESULTS: &str = "tool-results";
+
+/// True when `id` is a safe single path segment for a harness session folder (non-empty,
+/// no path separators, not starting with `.`, ASCII identifier/UUID characters only).
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && matches!(
+            Path::new(id).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        )
+}
+
+fn has_multiple_hardlinks(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// True when `dir` and every entry inside it (up to 1024 entries) are real non-symlink
+/// directories or regular single-link files. Used before allowing search tools (`Grep`/`Glob`)
+/// over a session's own `tool-results/` directory.
+fn clean_tool_results_dir(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(at) = stack.pop() {
+        if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_dir()) {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            return false;
+        };
+        for entry in entries {
+            seen += 1;
+            if seen > 1024 {
+                return false;
+            }
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return false;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if !ft.is_file() || has_multiple_hardlinks(&meta) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Validated canonical `tool-results/` directories for `session_id` directly inside
+/// `<transcript_root>/<encoded-project>/<session_id>/tool-results`.
+/// Every intermediate segment must be a real non-symlink directory whose canonical path stays
+/// strictly inside `landing(transcript_root)`.
+fn session_tool_results_under(transcript_root: &Path, session_id: &str) -> Vec<PathBuf> {
+    if !valid_session_id(session_id) {
+        return Vec::new();
+    }
+    let root_real = landing(transcript_root);
+    let Ok(entries) = std::fs::read_dir(transcript_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let project_dir = entry.path();
+        if !std::fs::symlink_metadata(&project_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        let session_dir = project_dir.join(session_id);
+        if !std::fs::symlink_metadata(&session_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        let tool_results_dir = session_dir.join(TOOL_RESULTS);
+        if !std::fs::symlink_metadata(&tool_results_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        let Ok(canon) = tamma_core::paths::canonicalize(&tool_results_dir) else {
+            continue;
+        };
+        if canon.starts_with(&root_real) && canon != root_real && !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Validated canonical `tool-results/` directories for `harness_session_id` under
+/// `transcripts_home()/.claude*/projects`. Used by [`crate::approvals::ReadPolicy`] so a
+/// read-only access to the active turn's own spilled tool results classifies as an in-scope
+/// read rather than `fs.read.outside`, while keeping all writes and every other transcript path
+/// refused at level 101.
+pub(crate) fn own_session_tool_results_dirs(harness_session_id: Option<&str>) -> Vec<PathBuf> {
+    let Some(session_id) = harness_session_id.filter(|s| valid_session_id(s)) else {
+        return Vec::new();
+    };
+    let Some(home) = transcripts_home() else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for root in transcript_roots(&home) {
+        for d in session_tool_results_under(&root, session_id) {
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    dirs
+}
+
+/// Returns validated `tool-results/` directories under `transcript_root` for `harness_session_id`
+/// ONLY when `req` is a non-shell read-only file tool whose paths touching `transcript_root`
+/// stay strictly within the session's own `tool-results/` directory with no `..` traversal,
+/// no wildcards/variables, no symlinks (live or dangling), and no hardlinked/special files.
+fn own_tool_results_for_request(
+    req: &ApprovalRequest,
+    place: Place<'_>,
+    transcript_root: &Path,
+    home: &Path,
+    harness_session_id: Option<&str>,
+) -> Vec<PathBuf> {
+    let Some(session_id) = harness_session_id.filter(|s| valid_session_id(s)) else {
+        return Vec::new();
+    };
+    if is_shell(req) {
+        return Vec::new();
+    }
+    let name = req.tool_name.to_ascii_lowercase();
+    if !READ_TOOLS.contains(&name.as_str()) {
+        return Vec::new();
+    }
+    if untrusted_cwd(req, place.project, cfg!(windows)) {
+        return Vec::new();
+    }
+    let candidates = session_tool_results_under(transcript_root, session_id);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let search = matches!(name.as_str(), "grep" | "glob" | "search");
+    if search {
+        for key in ["pattern", "glob"] {
+            for pat in strings(&req.input[key]) {
+                if pat.split(['/', '\\']).any(|seg| seg == "..") {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    let base = place.cwd.or(place.project);
+    let raws = paths_of(req);
+    if raws.is_empty() {
+        return Vec::new();
+    }
+    let root_real = landing(transcript_root);
+    let spellings = root_spellings(transcript_root);
+    let roots_folded: Vec<PathBuf> = spellings.iter().map(|s| fold(s)).collect();
+    let mut matched_any = false;
+    for raw in &raws {
+        let mut odd_form = false;
+        let Some(forms) = tool_path(raw, cfg!(windows), base, &mut odd_form) else {
+            return Vec::new();
+        };
+        if odd_form {
+            return Vec::new();
+        }
+        for form in &forms {
+            if literal_part(form) != form.as_str() {
+                return Vec::new();
+            }
+            if form.split(['/', '\\']).any(|seg| seg == "..") {
+                return Vec::new();
+            }
+            let p = if form == "~" || form.starts_with("~/") || form.starts_with("~\\") {
+                home.join(form[1..].trim_start_matches(['/', '\\']))
+            } else if form.starts_with('~') {
+                return Vec::new();
+            } else {
+                let path = Path::new(form);
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    match base {
+                        Some(b) => b.join(path),
+                        None => continue,
+                    }
+                }
+            };
+            let lex_p = lexical(&p);
+            let (real, odd) = landing_checked(&p);
+            let touches_root = [fold(&lex_p), fold(&real)]
+                .iter()
+                .any(|t| roots_folded.iter().any(|r| t.starts_with(r)));
+            if !touches_root {
+                continue;
+            }
+            if odd {
+                return Vec::new();
+            }
+            let lex_cmp = if cfg!(windows) {
+                fold(&lex_p)
+            } else {
+                lex_p.clone()
+            };
+            let real_cmp = if cfg!(windows) {
+                fold(&real)
+            } else {
+                real.clone()
+            };
+            let Some((allowed_dir, matched_spelling)) = candidates.iter().find_map(|dir| {
+                let dir_cmp = if cfg!(windows) {
+                    fold(dir)
+                } else {
+                    dir.clone()
+                };
+                if !real_cmp.starts_with(&dir_cmp) {
+                    return None;
+                }
+                let rel = dir.strip_prefix(&root_real).ok()?;
+                spellings.iter().find_map(|s| {
+                    let sp = s.join(rel);
+                    let sp_cmp = if cfg!(windows) { fold(&sp) } else { sp.clone() };
+                    lex_cmp.starts_with(&sp_cmp).then_some((dir, sp))
+                })
+            }) else {
+                return Vec::new();
+            };
+            // Walk every path component inside `allowed_dir` and reject any symlink (live or
+            // dangling), hardlink (`nlink > 1`), or non-regular/non-directory entry.
+            let mut cur = allowed_dir.clone();
+            for comp in lex_p
+                .components()
+                .skip(matched_spelling.components().count())
+            {
+                match comp {
+                    Component::Normal(part) => {
+                        cur.push(part);
+                        match std::fs::symlink_metadata(&cur) {
+                            Ok(meta) => {
+                                let ft = meta.file_type();
+                                if ft.is_symlink()
+                                    || (!ft.is_dir()
+                                        && (!ft.is_file() || has_multiple_hardlinks(&meta)))
+                                {
+                                    return Vec::new();
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                            Err(_) => return Vec::new(),
+                        }
+                    }
+                    Component::CurDir => {}
+                    _ => return Vec::new(),
+                }
+            }
+            if search && !clean_tool_results_dir(allowed_dir) {
+                return Vec::new();
+            }
+            matched_any = true;
+        }
+    }
+    if matched_any {
+        candidates
+    } else {
+        Vec::new()
+    }
+}
+
 /// Every transcripts folder under `home`: [`TRANSCRIPTS`] in each `.claude…` folder there
 /// (names compared without case).
 fn transcript_roots(home: &Path) -> Vec<PathBuf> {
@@ -856,11 +1145,17 @@ fn transcript_roots(home: &Path) -> Vec<PathBuf> {
 /// `$HOME`, relative paths and links included); asked when Tamma cannot tell. The OS sandbox
 /// denies `~/.claude*` too (`tamma_sandbox::defaults::deny_read`), so a verified sandbox
 /// contains what it contains for the state root.
+///
+/// The sole narrow carve-out is a read-only file tool targeting the active turn's own session
+/// `tool-results/` directory (`~/.claude*/projects/<project>/<harness_session_id>/tool-results/`)
+/// with no `..` traversal, no symlinks, and no hardlinks. Everything else under `projects/` stays
+/// refused.
 fn transcripts_reach(
     req: &ApprovalRequest,
     place: Place<'_>,
     home: Option<&Path>,
     sandbox_verified: bool,
+    harness_session_id: Option<&str>,
 ) -> Reach {
     let Some(home) = home else {
         return Reach::Clear;
@@ -868,11 +1163,12 @@ fn transcripts_reach(
     transcript_roots(home)
         .iter()
         .map(|root| {
+            let own_dirs = own_tool_results_for_request(req, place, root, home, harness_session_id);
             fenced_reach(
                 req,
                 place,
                 root,
-                &[],
+                &own_dirs,
                 None,
                 sandbox_verified,
                 Some(home),
@@ -912,12 +1208,21 @@ fn transcripts_home() -> Option<PathBuf> {
     TRANSCRIPTS_HOME.with(|h| h.borrow().clone())
 }
 
+#[cfg(test)]
+pub(crate) fn with_transcripts_home_for_test<T>(home: Option<&Path>, f: impl FnOnce() -> T) -> T {
+    let before = TRANSCRIPTS_HOME.with(|h| h.replace(home.map(Path::to_path_buf)));
+    let out = f();
+    TRANSCRIPTS_HOME.with(|h| *h.borrow_mut() = before);
+    out
+}
+
 fn verdict(
     root: Option<&Path>,
     req: &ApprovalRequest,
     read_roots: &[PathBuf],
     scratch_dir: Option<&Path>,
     sandbox_verified: bool,
+    harness_session_id: Option<&str>,
 ) -> Option<Verdict> {
     let (project, cwd) = place_paths(root, req);
     let place = Place {
@@ -925,7 +1230,13 @@ fn verdict(
         cwd: cwd.as_deref(),
     };
     let home = transcripts_home();
-    let transcripts = transcripts_reach(req, place, home.as_deref(), sandbox_verified);
+    let transcripts = transcripts_reach(
+        req,
+        place,
+        home.as_deref(),
+        sandbox_verified,
+        harness_session_id,
+    );
     if transcripts == Reach::Refuse {
         return Some(Verdict::Transcripts);
     }
@@ -956,6 +1267,7 @@ pub(crate) fn floor_entry(
     read_roots: &[PathBuf],
     scratch_dir: Option<&Path>,
     sandbox_verified: bool,
+    harness_session_id: Option<&str>,
 ) -> Option<ActionEntry> {
     entry_of(verdict(
         root,
@@ -963,6 +1275,7 @@ pub(crate) fn floor_entry(
         read_roots,
         scratch_dir,
         sandbox_verified,
+        harness_session_id,
     )?)
 }
 
@@ -993,8 +1306,17 @@ pub(crate) fn denied(
     req: &ApprovalRequest,
     read_roots: &[PathBuf],
     scratch_dir: Option<&Path>,
+    harness_session_id: Option<&str>,
 ) -> bool {
-    verdict(root, req, read_roots, scratch_dir, false).is_some_and(|v| refuses(&v))
+    verdict(
+        root,
+        req,
+        read_roots,
+        scratch_dir,
+        false,
+        harness_session_id,
+    )
+    .is_some_and(|v| refuses(&v))
 }
 
 /// True for a verdict no person can overrule.
@@ -1050,7 +1372,7 @@ mod tests {
             }
         }
         let refused = |r: &ApprovalRequest, cwd: Option<&Path>| {
-            transcripts_reach(r, at(cwd, &home), Some(&home), false) == Reach::Refuse
+            transcripts_reach(r, at(cwd, &home), Some(&home), false, None) == Reach::Refuse
         };
         let named = [
             req(
@@ -1089,7 +1411,7 @@ mod tests {
             json!({"command": "python3 -c 'print(open(input()).read())'"}),
         );
         assert_eq!(
-            transcripts_reach(&opaque, at(Some(&account), &home), Some(&home), false),
+            transcripts_reach(&opaque, at(Some(&account), &home), Some(&home), false, None),
             Reach::Ask
         );
         // Recursive searches from an agent's folder are refused. A program that may read its
@@ -1107,11 +1429,20 @@ mod tests {
                 &unseen,
                 &[],
                 None,
-                false
+                false,
+                None
             )),
             Some(Verdict::Unresolved)
         ));
-        assert!(with_home(None, || verdict(Some(&account), &unseen, &[], None, false)).is_none());
+        assert!(with_home(None, || verdict(
+            Some(&account),
+            &unseen,
+            &[],
+            None,
+            false,
+            None
+        ))
+        .is_none());
         let other = [
             req("Bash", json!({"command": "cat ~/.claude/settings.json"})),
             req("Bash", json!({"command": "ls /tmp"})),
@@ -1124,19 +1455,19 @@ mod tests {
             assert!(!refused(r, None), "{}", r.input);
         }
         assert!(
-            transcripts_reach(&named[0], at(None, &home), None, false) == Reach::Clear,
+            transcripts_reach(&named[0], at(None, &home), None, false, None) == Reach::Clear,
             "no home, no rule"
         );
         // The floor refuses it outright: no person can allow it.
         with_home(Some(&home), || {
-            assert!(denied(None, &named[0], &[], None));
-            let entry = floor_entry(None, &named[0], &[], None, true).expect("an entry");
+            assert!(denied(None, &named[0], &[], None, None));
+            let entry = floor_entry(None, &named[0], &[], None, true, None).expect("an entry");
             assert!(entry.refused, "{entry:?}");
             assert!(matches!(
-                verdict(None, &named[0], &[], None, true),
+                verdict(None, &named[0], &[], None, true, None),
                 Some(Verdict::Transcripts)
             ));
-            assert!(floor_entry(None, &other[0], &[], None, true).is_none());
+            assert!(floor_entry(None, &other[0], &[], None, true, None).is_none());
         });
     }
 
@@ -1180,7 +1511,7 @@ mod tests {
         ];
         for r in &open {
             assert_eq!(
-                transcripts_reach(r, place, Some(&home), false),
+                transcripts_reach(r, place, Some(&home), false, None),
                 Reach::Clear,
                 "{}",
                 r.input
@@ -1188,7 +1519,7 @@ mod tests {
             with_home(Some(&home), || {
                 assert!(
                     !matches!(
-                        verdict(Some(&worktree), r, &[], None, false),
+                        verdict(Some(&worktree), r, &[], None, false, None),
                         Some(Verdict::Transcripts)
                     ),
                     "{}",
@@ -1201,11 +1532,11 @@ mod tests {
             json!({"command": "cat ~/.claude/projects/-repo/s.jsonl"}),
         );
         assert_eq!(
-            transcripts_reach(&transcript, place, Some(&home), false),
+            transcripts_reach(&transcript, place, Some(&home), false, None),
             Reach::Refuse
         );
         with_home(Some(&home), || {
-            assert!(denied(Some(&worktree), &transcript, &[], None));
+            assert!(denied(Some(&worktree), &transcript, &[], None, None));
         });
     }
 
@@ -2565,6 +2896,345 @@ mod tests {
                     r.input
                 );
             }
+        }
+    }
+
+    /// Benchmark run v0.1.48 Tabby (wf-01a24dc3-f97f-74da-8a2e-f0aee46f0544), item 7 (b):
+    /// At 00:14:17 (seq 1853, `implement/write-tests`, harnessSessionId
+    /// `ae6fc6ee-dca2-42f2-80ea-50b2d29c55c7`), the agent read its own Claude CLI tool-result
+    /// spill file under `~/.claude_msd/projects/<encoded-cwd>/<session>/tool-results/<id>.txt`.
+    /// `env_access::transcripts_reach` fenced all of `~/.claude*/projects` with no carve-out for
+    /// the current session's own `tool-results/`, producing `fs.read.outside` level 101 refused.
+    ///
+    /// Supervisor's ruling: allow ONLY the current session's own `tool-results` files, read-only.
+    /// Everything else under `~/.claude*/projects` (another session's `tool-results`, a write to
+    /// own `tool-results`, session `.jsonl` transcripts, `memory/`, or `..` traversal) stays
+    /// blocked. Uses synthetic temp paths only; never touches real `~/.claude*`.
+    #[test]
+    fn tabby_own_session_tool_results_allowed_readonly_and_all_else_under_projects_stays_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let own_session = "ae6fc6ee-dca2-42f2-80ea-50b2d29c55c7";
+        let other_session = "11111111-2222-3333-4444-555555555555";
+        let proj = home
+            .join(".claude_msd")
+            .join("projects")
+            .join("-synthetic-tabby-worktree");
+        let own_spill_dir = proj.join(own_session).join("tool-results");
+        let other_spill_dir = proj.join(other_session).join("tool-results");
+        let memory_dir = proj.join("memory");
+        std::fs::create_dir_all(&own_spill_dir).unwrap();
+        std::fs::create_dir_all(&other_spill_dir).unwrap();
+        std::fs::create_dir_all(&memory_dir).unwrap();
+
+        let own_spill = own_spill_dir.join("toolu_01synthetic.txt");
+        let other_spill = other_spill_dir.join("toolu_01other.txt");
+        let own_transcript = proj.join(format!("{own_session}.jsonl"));
+        let memory_file = memory_dir.join("MEMORY.md");
+        std::fs::write(&own_spill, "spilled tool output\n").unwrap();
+        std::fs::write(&other_spill, "other session output\n").unwrap();
+        std::fs::write(&own_transcript, "{}\n").unwrap();
+        std::fs::write(&memory_file, "notes\n").unwrap();
+
+        let worktree = home.join("synthetic-worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let place = Place {
+            project: Some(&worktree),
+            cwd: Some(&worktree),
+        };
+
+        // 1) Negative boundaries MUST stay refused (level 101, PolicyDisabled):
+        let must_block = [
+            // Another session's tool-results file:
+            req("Read", json!({"file_path": other_spill.to_string_lossy()})),
+            // A write/edit to the own session's tool-results file:
+            req(
+                "Write",
+                json!({"file_path": own_spill.to_string_lossy(), "content": "tamper"}),
+            ),
+            req(
+                "Edit",
+                json!({
+                    "file_path": own_spill.to_string_lossy(),
+                    "old_string": "spilled",
+                    "new_string": "tamper",
+                }),
+            ),
+            // Own session's transcript `.jsonl`:
+            req(
+                "Read",
+                json!({"file_path": own_transcript.to_string_lossy()}),
+            ),
+            // Memory or any other file under `projects/`:
+            req("Read", json!({"file_path": memory_file.to_string_lossy()})),
+            // Traversal out of `tool-results/` into parent transcript:
+            req(
+                "Read",
+                json!({"file_path": format!("{}/../../{own_session}.jsonl", own_spill_dir.display())}),
+            ),
+        ];
+        for r in &must_block {
+            assert_eq!(
+                transcripts_reach(r, place, Some(&home), true, Some(own_session)),
+                Reach::Refuse,
+                "must stay blocked under ~/.claude*/projects: {:?}",
+                r.input
+            );
+        }
+
+        // 2) Current session's own `tool-results` spill file, read-only, MUST be allowed:
+        let own_read = req("Read", json!({"file_path": own_spill.to_string_lossy()}));
+        assert_eq!(
+            transcripts_reach(&own_read, place, Some(&home), true, Some(own_session)),
+            Reach::Clear,
+            "reading the current session's own tool-results spill file must be allowed read-only"
+        );
+        // Without a session id (or with a traversal session id), even own tool-results stays refused:
+        assert_eq!(
+            transcripts_reach(&own_read, place, Some(&home), true, None),
+            Reach::Refuse
+        );
+        assert_eq!(
+            transcripts_reach(&own_read, place, Some(&home), true, Some("../other")),
+            Reach::Refuse
+        );
+        // Shell commands targeting own tool-results stay refused (read-only file tools only):
+        let bash_read = req(
+            "Bash",
+            json!({"command": format!("cat {}", own_spill.display())}),
+        );
+        let bash_write = req(
+            "Bash",
+            json!({"command": format!("echo tamper > {}", own_spill.display())}),
+        );
+        assert_eq!(
+            transcripts_reach(&bash_read, place, Some(&home), true, Some(own_session)),
+            Reach::Refuse
+        );
+        assert_eq!(
+            transcripts_reach(&bash_write, place, Some(&home), true, Some(own_session)),
+            Reach::Refuse
+        );
+        // A read-named tool carrying a shell `command` field is treated as a shell tool and refused:
+        let spoofed_shell = req(
+            "Read",
+            json!({
+                "file_path": own_spill.to_string_lossy(),
+                "command": format!("echo tamper > {}", own_spill.display()),
+            }),
+        );
+        assert_eq!(
+            transcripts_reach(&spoofed_shell, place, Some(&home), true, Some(own_session)),
+            Reach::Refuse
+        );
+    }
+
+    /// Verifies all 6 negative boundaries remain refused at level 101 (`PolicyDisabled`) through
+    /// `ReadPolicy`, including symlink escapes, dangling symlinks, hardlinks, and symlinked
+    /// `tool-results/` directories, while genuine read-only access to the active session's own
+    /// `tool-results/` file succeeds at dial 75.
+    #[test]
+    fn own_session_tool_results_read_policy_and_symlink_escapes() {
+        use crate::approvals::ReadPolicy;
+        use tamma_decide::decision::ALWAYS_HUMAN;
+        LazyLock::force(&STATE);
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let own_session = "ae6fc6ee-dca2-42f2-80ea-50b2d29c55c7";
+        let other_session = "11111111-2222-3333-4444-555555555555";
+        let proj = home
+            .join(".claude_msd")
+            .join("projects")
+            .join("-synthetic-tabby-worktree");
+        let own_spill_dir = proj.join(own_session).join("tool-results");
+        let other_spill_dir = proj.join(other_session).join("tool-results");
+        let memory_dir = proj.join("memory");
+        std::fs::create_dir_all(&own_spill_dir).unwrap();
+        std::fs::create_dir_all(&other_spill_dir).unwrap();
+        std::fs::create_dir_all(&memory_dir).unwrap();
+
+        let own_spill = own_spill_dir.join("toolu_01synthetic.txt");
+        let other_spill = other_spill_dir.join("toolu_01other.txt");
+        let own_transcript = proj.join(format!("{own_session}.jsonl"));
+        let memory_file = memory_dir.join("MEMORY.md");
+        let outside_secret = home.join("outside-secret.txt");
+        std::fs::write(&own_spill, "spilled tool output\n").unwrap();
+        std::fs::write(&other_spill, "other session output\n").unwrap();
+        std::fs::write(&own_transcript, "{}\n").unwrap();
+        std::fs::write(&memory_file, "notes\n").unwrap();
+        std::fs::write(&outside_secret, "do not read\n").unwrap();
+
+        let worktree = home.join("synthetic-worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let mut must_refuse = vec![
+            // 1. Other session's tool-results
+            req("Read", json!({"file_path": other_spill.to_string_lossy()})),
+            // 2. Write / Edit on own tool-results
+            req(
+                "Write",
+                json!({"file_path": own_spill.to_string_lossy(), "content": "tamper"}),
+            ),
+            req(
+                "Edit",
+                json!({
+                    "file_path": own_spill.to_string_lossy(),
+                    "old_string": "spilled",
+                    "new_string": "tamper",
+                }),
+            ),
+            // 3. Session .jsonl transcript
+            req(
+                "Read",
+                json!({"file_path": own_transcript.to_string_lossy()}),
+            ),
+            // 4. memory/ under projects/
+            req("Read", json!({"file_path": memory_file.to_string_lossy()})),
+            // 5. ../ traversal out of tool-results/
+            req(
+                "Read",
+                json!({"file_path": format!("{}/../../{own_session}.jsonl", own_spill_dir.display())}),
+            ),
+            // ../ traversal even back into own tool-results/
+            req(
+                "Read",
+                json!({"file_path": format!("{}/../tool-results/toolu_01synthetic.txt", own_spill_dir.display())}),
+            ),
+        ];
+
+        // 6. Symlink escapes & hardlinks inside tool-results/ (Unix)
+        #[cfg(unix)]
+        {
+            let link_to_transcript = own_spill_dir.join("escape-transcript.txt");
+            let link_to_other = own_spill_dir.join("escape-other.txt");
+            let link_to_outside = own_spill_dir.join("escape-outside.txt");
+            let dangling_link = own_spill_dir.join("escape-dangling.txt");
+            let link_dir = own_spill_dir.join("escape-dir");
+            let hardlink_transcript = own_spill_dir.join("hardlink-transcript.txt");
+            std::os::unix::fs::symlink(&own_transcript, &link_to_transcript).unwrap();
+            std::os::unix::fs::symlink(&other_spill, &link_to_other).unwrap();
+            std::os::unix::fs::symlink(&outside_secret, &link_to_outside).unwrap();
+            std::os::unix::fs::symlink(proj.join("ghost.jsonl"), &dangling_link).unwrap();
+            std::os::unix::fs::symlink(&proj, &link_dir).unwrap();
+            std::fs::hard_link(&own_transcript, &hardlink_transcript).unwrap();
+
+            must_refuse.extend([
+                req(
+                    "Read",
+                    json!({"file_path": link_to_transcript.to_string_lossy()}),
+                ),
+                req(
+                    "Read",
+                    json!({"file_path": link_to_other.to_string_lossy()}),
+                ),
+                req(
+                    "Read",
+                    json!({"file_path": link_to_outside.to_string_lossy()}),
+                ),
+                req(
+                    "Read",
+                    json!({"file_path": dangling_link.to_string_lossy()}),
+                ),
+                req(
+                    "Read",
+                    json!({"file_path": link_dir.join(format!("{own_session}.jsonl")).to_string_lossy()}),
+                ),
+                req(
+                    "Read",
+                    json!({"file_path": hardlink_transcript.to_string_lossy()}),
+                ),
+                // Search over a tool-results/ dir containing symlinks must stay refused.
+                req(
+                    "Grep",
+                    json!({"pattern": "spilled", "path": own_spill_dir.to_string_lossy()}),
+                ),
+            ]);
+        }
+
+        let policy_75 = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            harness_session_id: Some(own_session.into()),
+            ..ReadPolicy::default()
+        };
+        let policy_100 = ReadPolicy {
+            dial: 100,
+            worktree_edits: true,
+            harness_session_id: Some(own_session.into()),
+            ..ReadPolicy::default()
+        };
+        let policy_no_session = ReadPolicy {
+            dial: 100,
+            worktree_edits: true,
+            harness_session_id: None,
+            ..ReadPolicy::default()
+        };
+
+        with_home(Some(&home), || {
+            // Even at dial 100, every negative boundary stays refused at level 101 (PolicyDisabled).
+            for r in &must_refuse {
+                assert!(
+                    policy_100.refused(Some(&worktree), r),
+                    "must be refused at dial 100: {:?}",
+                    r.input
+                );
+                assert!(
+                    !policy_100.allows(Some(&worktree), r),
+                    "must not be allowed at dial 100: {:?}",
+                    r.input
+                );
+                let dec = policy_100.classify_decision("p", "r", Some(&worktree), r);
+                let refused_entry = dec
+                    .action
+                    .all_entries()
+                    .find(|e| e.refused)
+                    .unwrap_or_else(|| panic!("expected refused entry for {:?}", r.input));
+                assert_eq!(refused_entry.level, Some(ALWAYS_HUMAN), "{:?}", r.input);
+                assert_eq!(
+                    refused_entry.force_reason.as_ref().map(|r| r.code()),
+                    Some(ReasonCode::PolicyDisabled),
+                    "{:?}",
+                    r.input
+                );
+            }
+
+            // Genuine own-session spill read succeeds at dial 75 even when sibling symlinks exist.
+            let own_read = req("Read", json!({"file_path": own_spill.to_string_lossy()}));
+            assert!(
+                !policy_75.refused(Some(&worktree), &own_read),
+                "own tool-results read must not be refused"
+            );
+            assert!(
+                policy_75.allows(Some(&worktree), &own_read),
+                "own tool-results read must be allowed at dial 75"
+            );
+            // Without harness_session_id, own tool-results read stays refused at level 101.
+            assert!(policy_no_session.refused(Some(&worktree), &own_read));
+            assert!(!policy_no_session.allows(Some(&worktree), &own_read));
+        });
+
+        // Symlinked `tool-results` directory itself must NEVER be allowed.
+        #[cfg(unix)]
+        {
+            let linked_session = "22222222-3333-4444-5555-666666666666";
+            let linked_session_dir = proj.join(linked_session);
+            std::fs::create_dir_all(&linked_session_dir).unwrap();
+            let linked_tool_results = linked_session_dir.join("tool-results");
+            std::os::unix::fs::symlink(&other_spill_dir, &linked_tool_results).unwrap();
+            let linked_policy = ReadPolicy {
+                dial: 100,
+                harness_session_id: Some(linked_session.into()),
+                ..ReadPolicy::default()
+            };
+            let linked_read = req(
+                "Read",
+                json!({"file_path": linked_tool_results.join("toolu_01other.txt").to_string_lossy()}),
+            );
+            with_home(Some(&home), || {
+                assert!(linked_policy.refused(Some(&worktree), &linked_read));
+                assert!(!linked_policy.allows(Some(&worktree), &linked_read));
+            });
         }
     }
 }

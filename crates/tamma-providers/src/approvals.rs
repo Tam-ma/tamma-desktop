@@ -217,6 +217,12 @@ pub struct ReadPolicy {
     /// inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`.
     #[serde(default, skip)]
     pub xdg_config_home: Option<PathBuf>,
+    /// Active provider harness session ID for this turn (e.g. Claude Code's `session_id` from
+    /// `TurnEvent::SessionStarted`). Used solely to allow read-only access to this session's own
+    /// `tool-results/` spill directory under `~/.claude*/projects/<project>/<session>/tool-results`
+    /// while keeping all other transcript paths refused at level 101.
+    #[serde(default, skip)]
+    pub harness_session_id: Option<String>,
 }
 
 impl ReadPolicy {
@@ -1098,6 +1104,7 @@ impl ReadPolicy {
                 &self.floor_roots(root, target),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
             )
         });
         let outside = floor_target.and_then(|target| self.outside_project(root, target));
@@ -1188,15 +1195,27 @@ impl ReadPolicy {
             req,
             eff_sandbox,
         ) {
-            MountedTmpRequest::PassThrough(r) => {
-                crate::env_access::denied(root, r, &self.floor_roots(root, r), scratch.as_deref())
-            }
-            MountedTmpRequest::Translated(r) => {
-                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
-            }
-            MountedTmpRequest::MissingScratch { remaining: Some(r) } => {
-                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
-            }
+            MountedTmpRequest::PassThrough(r) => crate::env_access::denied(
+                root,
+                r,
+                &self.floor_roots(root, r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+            ),
+            MountedTmpRequest::Translated(r) => crate::env_access::denied(
+                root,
+                &r,
+                &self.floor_roots(root, &r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+            ),
+            MountedTmpRequest::MissingScratch { remaining: Some(r) } => crate::env_access::denied(
+                root,
+                &r,
+                &self.floor_roots(root, &r),
+                scratch.as_deref(),
+                self.harness_session_id.as_deref(),
+            ),
             MountedTmpRequest::MissingScratch { remaining: None } => false,
         }
     }
@@ -1375,6 +1394,7 @@ impl ReadPolicy {
                 &self.floor_roots(root, r),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
             ),
             MountedTmpRequest::Translated(r) => crate::env_access::floor_entry(
                 root,
@@ -1382,6 +1402,7 @@ impl ReadPolicy {
                 &self.floor_roots(root, &r),
                 scratch.as_deref(),
                 eff_sandbox,
+                self.harness_session_id.as_deref(),
             ),
             MountedTmpRequest::MissingScratch { .. } => return true,
         };
@@ -2280,12 +2301,17 @@ impl ReadPolicy {
                 tamma_core::paths::canonicalize(&s)
                     .unwrap_or_else(|_| tamma_core::paths::simplified(&s).to_path_buf())
             });
-        self.read_roots
+        let mut out: Vec<PathBuf> = self
+            .read_roots
             .iter()
+            .cloned()
+            .chain(crate::env_access::own_session_tool_results_dirs(
+                self.harness_session_id.as_deref(),
+            ))
             .filter(|r| r.is_absolute())
             .filter_map(|r| {
-                let real = tamma_core::paths::canonicalize(r).ok()?;
-                (real == tamma_core::paths::simplified(r) && real.is_dir()).then_some(real)
+                let real = tamma_core::paths::canonicalize(&r).ok()?;
+                (real == tamma_core::paths::simplified(&r) && real.is_dir()).then_some(real)
             })
             .filter(|r| {
                 if root.starts_with(r) || r.starts_with(root) {
@@ -2298,7 +2324,10 @@ impl ReadPolicy {
                     Some(_) => true,
                 }
             })
-            .collect()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// The read roots the state-root floor lets a request name: for a tool that only reads,

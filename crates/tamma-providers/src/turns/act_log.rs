@@ -393,8 +393,11 @@ impl LiveTurn {
     }
 
     fn act_classify(&self, req: &ApprovalRequest) -> (String, u8) {
-        let confirmed = self.lock().confirmed_checks.clone();
-        let policy = self.effective_policy(confirmed.as_ref());
+        let (confirmed, session_id) = {
+            let st = self.lock();
+            (st.confirmed_checks.clone(), st.harness_session_id.clone())
+        };
+        let policy = self.effective_policy(confirmed.as_ref(), session_id.as_deref());
         let decision = policy.classify_decision(
             self.project_id.as_deref().unwrap_or(""),
             &self.workflow_id,

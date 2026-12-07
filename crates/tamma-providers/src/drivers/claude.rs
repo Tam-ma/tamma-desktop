@@ -1172,6 +1172,58 @@ fn absolute_config_path(instance: &ProviderInstance, key: &str) -> Option<String
         .map(str::to_owned)
 }
 
+/// `--settings` permission rules that prevent Claude Code's built-in file tools from silently
+/// bypassing Tamma's `can_use_tool` gate inside `~/.claude*/projects/**` (and any configured
+/// `CLAUDE_CONFIG_DIR/projects/**`).
+///
+/// - `deny` (highest precedence): hard-blocks all edits/writes under `projects/**` plus direct
+///   reads of `.jsonl` session transcripts and `memory/` files.
+/// - `ask` (overrides Claude Code's built-in default-mode auto-allow and `--allowedTools`):
+///   forces `Read`, `Grep`, and `Glob` under `projects/**` to call `can_use_tool` over stdio so
+///   Tamma's approval gate can allow ONLY the active turn's own `tool-results/` read-only while
+///   refusing everything else at level 101.
+fn claude_projects_permissions(ctx: &DriverContext) -> Value {
+    let mut prefixes = vec!["~/.claude*/projects".to_owned()];
+    if let Some(raw_dir) = ctx.env.get("CLAUDE_CONFIG_DIR") {
+        if !raw_dir.is_empty()
+            && !raw_dir
+                .bytes()
+                .any(|b| b == b')' || b == b'\n' || b == b'\r' || b == 0)
+        {
+            let normalized = raw_dir.replace('\\', "/");
+            let trimmed = normalized.trim_end_matches('/');
+            let abs = if trimmed.starts_with('/') {
+                let rest = trimmed.trim_start_matches('/');
+                (!rest.is_empty()).then(|| format!("//{rest}/projects"))
+            } else if !trimmed.is_empty() {
+                Some(format!("//{trimmed}/projects"))
+            } else {
+                None
+            };
+            if let Some(abs) = abs {
+                if !prefixes.contains(&abs) {
+                    prefixes.push(abs);
+                }
+            }
+        }
+    }
+    let mut ask = Vec::new();
+    let mut deny = Vec::new();
+    for p in &prefixes {
+        ask.push(Value::String(format!("Read({p}/**)")));
+        ask.push(Value::String(format!("Grep({p}/**)")));
+        ask.push(Value::String(format!("Glob({p}/**)")));
+        deny.push(Value::String(format!("Edit({p}/**)")));
+        deny.push(Value::String(format!("Write({p}/**)")));
+        deny.push(Value::String(format!("Read({p}/**/*.jsonl)")));
+        deny.push(Value::String(format!("Read({p}/**/memory/**)")));
+    }
+    json!({
+        "ask": ask,
+        "deny": deny,
+    })
+}
+
 impl ClaudeDriver {
     pub fn new() -> Self {
         ClaudeDriver {
@@ -1259,10 +1311,9 @@ impl ClaudeDriver {
                     // The person's own Claude folder: their hooks must not run on Tamma's turns.
                     settings.insert("disableAllHooks".into(), Value::Bool(true));
                 }
-                if !settings.is_empty() {
-                    args.push("--settings".into());
-                    args.push(Value::Object(settings).to_string());
-                }
+                settings.insert("permissions".into(), claude_projects_permissions(ctx));
+                args.push("--settings".into());
+                args.push(Value::Object(settings).to_string());
                 if let Some(id) = resume {
                     args.push(format!("--resume={id}"));
                     if req.fork_session {
