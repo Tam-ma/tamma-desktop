@@ -109,6 +109,7 @@ fn request() -> AgentRequest {
         brief: "Plan the work.".into(),
         inputs: Vec::new(),
         previous: None,
+        previous_cut: false,
         violations: Vec::new(),
         review_notes: Vec::new(),
         subject: None,

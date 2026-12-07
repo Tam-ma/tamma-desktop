@@ -605,6 +605,10 @@ pub struct TurnRequest {
     /// Reasoning options the person chose for this turn (see [`ProviderDriver::model_options`]).
     #[serde(default)]
     pub options: Option<TurnOptions>,
+    /// The turn may start no native sub-agent (Claude's `Task` / `Agent`, Codex's collab
+    /// agents): an Orchestrator turn, whose sub-agents run on threads of their own.
+    #[serde(default)]
+    pub no_native_agents: bool,
 }
 
 impl TurnRequest {
@@ -628,6 +632,7 @@ impl TurnRequest {
             allowed_tools: None,
             max_turns: None,
             options: None,
+            no_native_agents: false,
         }
     }
 
@@ -1370,6 +1375,7 @@ pub struct TurnExecutionContext {
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv` (so approval
     /// checks inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`).
     xdg_config_home: Arc<Mutex<Option<PathBuf>>>,
+    claude_config_dir: Arc<Mutex<Option<PathBuf>>>,
     /// The provider CLI this dispatch runs, for the turn's `ACT.SESSION.STARTED`.
     cli: CliSlot,
 }
@@ -1611,6 +1617,7 @@ impl TurnExecutionContext {
             sandbox: Arc::default(),
             agent_anchor: crate::run_ports::TurnAnchorSlot::new(),
             xdg_config_home: Arc::default(),
+            claude_config_dir: Arc::default(),
             cli: Arc::default(),
         }
     }
@@ -1633,6 +1640,18 @@ impl TurnExecutionContext {
     /// Records the child's effective `XDG_CONFIG_HOME` from `LaunchEnv` before running a turn.
     pub fn record_xdg_config_home(&self, value: Option<&str>) {
         if let Ok(mut guard) = self.xdg_config_home.lock() {
+            *guard = value.filter(|v| !v.is_empty()).map(PathBuf::from);
+        }
+    }
+
+    pub fn with_claude_config_dir_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {
+        self.claude_config_dir = slot;
+        self
+    }
+
+    /// Records the child's effective `CLAUDE_CONFIG_DIR` from `LaunchEnv` before running a turn.
+    pub fn record_claude_config_dir(&self, value: Option<&str>) {
+        if let Ok(mut guard) = self.claude_config_dir.lock() {
             *guard = value.filter(|v| !v.is_empty()).map(PathBuf::from);
         }
     }

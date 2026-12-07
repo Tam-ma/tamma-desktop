@@ -2,37 +2,36 @@
 //! the person's project folder: each project gets one managed, detached worktree, made once
 //! (from the fetched remote default when there is one).
 //!
-//! One turn at a time uses it: a turn takes an exclusive lease, and other turns wait their turn
-//! in order. Holding the lease, a turn first moves the checkout to the latest remote default
-//! when it holds no edits.
+//! Turns share it and never wait for each other: a turn that waited would hold up the person's
+//! next message, and with it a provider or model switch. Only the first turn in (no other turn
+//! holds it) moves the checkout to the latest remote default, and only when it holds no edits, so
+//! the checkout never moves under a running turn.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
-/// A first-come, first-served lock: tickets are served in the order they were taken.
+/// A shared hold: how many turns hold the worktree. `setup` serializes only finding, making and
+/// refreshing the checkout (a few Git commands), never a whole turn.
 #[derive(Debug, Default)]
 struct Lease {
-    state: Mutex<(u64, u64)>, // (next ticket, now serving)
-    turn: Condvar,
+    holders: Mutex<usize>,
+    setup: Mutex<()>,
 }
 
 impl Lease {
-    fn take(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let ticket = s.0;
-        s.0 += 1;
-        while s.1 != ticket {
-            s = self.turn.wait(s).unwrap_or_else(|e| e.into_inner());
-        }
+    /// Joins the holders; true when no other turn holds the worktree.
+    fn take(&self) -> bool {
+        let mut n = self.holders.lock().unwrap_or_else(|e| e.into_inner());
+        *n += 1;
+        *n == 1
     }
 
     fn give_back(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.1 += 1;
-        self.turn.notify_all();
+        let mut n = self.holders.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
     }
 }
 
@@ -52,7 +51,7 @@ pub fn checkout_id(project: &str) -> String {
     format!("orc-{hex}")
 }
 
-/// One turn's exclusive hold on the orch worktree, released when dropped. `path` is `None`
+/// One turn's shared hold on the orch worktree, released when dropped. `path` is `None`
 /// when no checkout can be made (no workspace service, not a Git folder, no commit yet, or Git
 /// failed): the turn then runs without a folder, never in the project folder. `scratch_dir` is
 /// a private per-turn temp folder (`0700` on Unix) created inside the worktree's scratch area
@@ -84,8 +83,8 @@ fn create_turn_temp_subdir(parent: &Path) -> Option<tamma_core::private_dir::Pri
     tamma_core::private_dir::PrivateDirGuard::create_new(parent, &name).ok()
 }
 
-/// Waits for the project's orch worktree, then finds or makes it (refreshing it when clean)
-/// and holds it for one turn.
+/// Finds or makes the project's orch worktree (refreshing it when clean and no other turn
+/// holds it) and holds it for one turn, never waiting for another turn.
 pub fn acquire(ws: Option<&tamma_git::Workspace>, project: &str, root: &Path) -> OrcWorkdir {
     let Some(ws) = ws else {
         return OrcWorkdir {
@@ -102,21 +101,24 @@ pub fn acquire(ws: Option<&tamma_git::Workspace>, project: &str, root: &Path) ->
         .entry(format!("{}\0{id}", ws.root().display()))
         .or_default()
         .clone();
-    lease.take();
+    let alone = lease.take();
     // From here the lease is released on every path when `held` drops.
     let mut held = OrcWorkdir {
         path: None,
         scratch_dir: None,
         _scratch_guard: None,
-        lease: Some(lease),
+        lease: Some(lease.clone()),
     };
+    let setup = lease.setup.lock().unwrap_or_else(|e| e.into_inner());
     let existing = ws.list(Some(root)).ok().and_then(|l| {
         l.into_iter()
             .find(|w| w.workflow_id == id && w.mode == tamma_git::CheckoutMode::Detached)
     });
     let rec = match existing {
         Some(rec) => {
-            let _ = ws.refresh_detached_from_origin(&rec.worktree_id);
+            if alone {
+                let _ = ws.refresh_detached_from_origin(&rec.worktree_id);
+            }
             rec
         }
         None => match ws.create(&tamma_git::CreateRequest {
@@ -130,6 +132,7 @@ pub fn acquire(ws: Option<&tamma_git::Workspace>, project: &str, root: &Path) ->
             Err(_) => return held,
         },
     };
+    drop(setup);
     held.path = ws.active_path(&rec.worktree_id).ok();
     if let Some(guard) = ws
         .scratch_dir(&rec.worktree_id)
