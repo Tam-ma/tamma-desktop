@@ -307,11 +307,6 @@ trait Codec: Send {
     fn steer_frame(&mut self, _text: &str) -> Option<Value> {
         None
     }
-    /// The key an "allow for session" decision is remembered under, or `None` when the request
-    /// has no structured identity and a session grant must only cover this one request.
-    fn session_grant_key(&self, req: &ApprovalRequest) -> Option<String> {
-        crate::approvals::session_grant_key(req)
-    }
     /// The verdict when stdout ends without an explicit terminal frame.
     fn on_eof(&mut self) -> Option<Result<Final, ProviderError>> {
         None
@@ -672,9 +667,6 @@ struct PiCodec {
     awaiting_state: bool,
     seq: u64,
     tools_started: HashSet<String>,
-    /// Confirm dialogs whose title named a tool (`Allow <tool>?`); only these may be
-    /// remembered for the session.
-    structured_confirms: HashSet<String>,
 }
 
 impl PiCodec {
@@ -780,9 +772,6 @@ impl Codec for PiCodec {
                         .strip_prefix("Allow ")
                         .and_then(|t| t.strip_suffix('?'))
                         .filter(|t| !t.is_empty() && !t.contains(' '));
-                    if named.is_some() {
-                        self.structured_confirms.insert(id.clone());
-                    }
                     let tool = named.unwrap_or("confirm");
                     let req = ApprovalRequest {
                         request_id: id,
@@ -830,26 +819,6 @@ impl Codec for PiCodec {
             "id": req.request_id,
             "confirmed": decision.is_allow(),
         }))
-    }
-
-    /// Free-text dialogs never become session rules; a named tool is keyed like every other
-    /// harness's ([`crate::approvals::session_grant_key`]): a shell call by its exact command.
-    fn session_grant_key(&self, req: &ApprovalRequest) -> Option<String> {
-        // A shell dialog with no command text would make one grant cover every later command.
-        let shell_without_text = crate::env_access::is_shell(req)
-            && req
-                .input
-                .get("message")
-                .and_then(Value::as_str)
-                .is_none_or(|m| m.trim().is_empty());
-        if shell_without_text {
-            return None;
-        }
-        self.structured_confirms
-            .contains(&req.request_id)
-            .then(|| crate::approvals::session_grant_key(req))
-            .flatten()
-            .map(|k| format!("pi-tool:{k}"))
     }
 
     fn interrupt_frame(&mut self) -> Option<Value> {
@@ -1101,7 +1070,6 @@ fn drive(
     let mut text = String::new();
     let mut native: Option<String> = None;
     let mut last_usage: Option<TokenUsage> = None;
-    let mut session_allowed: HashSet<String> = HashSet::new();
     let mut done: Option<Result<Final, ProviderError>> = None;
     let mut interrupted_at: Option<Instant> = None;
 
@@ -1160,7 +1128,6 @@ fn drive(
                     exec.sink.on_event(e);
                 }
                 Inbound::Approval(req) => {
-                    let grant_key = codec.session_grant_key(&req);
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
                     let decision = if interrupted_at.is_some() {
@@ -1169,21 +1136,9 @@ fn drive(
                         ApprovalDecision::deny(
                             "this transport cannot answer approvals; the harness applies its own non-interactive policy",
                         )
-                    } else if grant_key
-                        .as_ref()
-                        .is_some_and(|k| session_allowed.contains(k))
-                        && exec.session_grant_applies(&req)
-                    {
-                        ApprovalDecision::AllowOnce
                     } else {
                         exec.decide(&req)
                     };
-                    if decision == ApprovalDecision::AllowSession {
-                        // Without a structured key the grant covers only this request.
-                        if let Some(k) = grant_key {
-                            session_allowed.insert(k);
-                        }
-                    }
                     if let Some(f) = codec.approval_frame(&req, &decision) {
                         peer.send(&f);
                     }
@@ -1835,9 +1790,11 @@ mod tests {
             suggestions: None,
             tool_set: None,
         };
-        for d in [ApprovalDecision::AllowOnce, ApprovalDecision::AllowSession] {
-            assert_eq!(c.approval_frame(&req, &d).unwrap()["reply"], "once");
-        }
+        assert_eq!(
+            c.approval_frame(&req, &ApprovalDecision::AllowOnce)
+                .unwrap()["reply"],
+            "once"
+        );
         assert_eq!(
             c.approval_frame(&req, &ApprovalDecision::deny("no"))
                 .unwrap()["reply"],

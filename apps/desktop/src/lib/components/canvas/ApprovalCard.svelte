@@ -9,6 +9,10 @@
   file path and a truncated unified diff preview, keeping raw JSON behind
   "Details" so absolute worktree paths never clutter the summary.
 
+  A request the daemon can remember carries `remember.shape`: the card shows that value-free
+  shape and offers "Always allow this in this project" / "Always refuse this in this project"
+  (`allow_always` / `deny_always`). Without it the card offers neither.
+
   Deny stays one click; "Deny with a reason…" opens a field whose text goes to the agent with
   the denial, up to DENY_REASON_MAX_BYTES (what the daemon accepts and the agent receives in
   full). A command box that overflows its height cap becomes a named, focusable region (so the
@@ -300,6 +304,20 @@
       Tamma estimated how to handle this request. Run {Math.round(approval.hint.run * 100)}%,
       ask you {Math.round(approval.hint.ask * 100)}%, refuse {Math.round(approval.hint.refuse * 100)}%.
     </p>
+  {/if}
+  {#if approval.remember}
+    <div class="mt-2 rounded-md border border-line bg-bg px-2.5 py-2" data-testid="approval-always">
+      <p class="text-muted">{i18n.t("approval.always.shape")}</p>
+      <p class="mt-1 font-mono text-[11px] leading-relaxed break-all text-fg select-text" dir="ltr" data-testid="approval-always-shape">{approval.remember.shape}</p>
+      <div class="mt-1.5 flex flex-wrap items-center gap-2">
+        <button data-testid="approval-allow-always" type="button" class="btn btn-sm" title={i18n.t("approval.always.hint")} disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_always")}>
+          {sending === "allow_always" ? i18n.t("approval.sending") : i18n.t("approval.allowAlways")}
+        </button>
+        <button data-testid="approval-deny-always" type="button" class="btn btn-sm" title={i18n.t("approval.always.hint")} disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("deny_always")}>
+          {sending === "deny_always" ? i18n.t("approval.sending") : i18n.t("approval.denyAlways")}
+        </button>
+      </div>
+    </div>
   {/if}
   <div class="mt-2 flex flex-wrap items-center gap-2">
     <button data-testid="approval-approve" type="button" class="btn btn-sm btn-primary" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_once")}>

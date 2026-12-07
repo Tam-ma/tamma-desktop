@@ -368,7 +368,7 @@ and:
 
 | field | what |
 |---|---|
-| `reasonCode` | Why it asked, a closed code from the rule that fired: `dial`, `write_then_read`, `unknown_tool`, `always_asks`, `tool_input_unseen`, `no_checkout`, `outside_checkout`, `read_only_step`, `protected_dependency`, `shell_outside_checkout`, `non_posix_shell`, `action_missing`, `extra_permissions`, `check_changed`, `access_floor`, `spend_over_limit`, `fast_decisions`, `decider_escalated`. Every ask has one (a test sweeps tools, commands, roots and dials). It names the guard even when the audit's level is within the dial. |
+| `reasonCode` | Why it asked, a closed code from the rule that fired: `dial`, `write_then_read`, `unknown_tool`, `always_asks`, `tool_input_unseen`, `no_checkout`, `outside_checkout`, `read_only_step`, `protected_dependency`, `shell_outside_checkout`, `non_posix_shell`, `action_missing`, `extra_permissions`, `check_changed`, `access_floor`, `spend_over_limit`. Every ask has one (a test sweeps tools, commands, roots and dials). It names the guard even when the audit's level is within the dial. |
 | `shapeKey` | The request's normalised shape: per shell part its program, subcommand, option names (sorted; a count flag as `-<n>`), argument kinds (sorted) and action id, parts joined with ` \| `; otherwise the action id. `h:` and a fingerprint when long. Never a value, path or URL. One function in `tamma_decide::matrix::shape_key` builds it. A name that holds a credential or is a long hex string is `<other>`. It groups waits; it is not fine enough to remember a decision by: `rm -rf x`, `rm -fr x` and `rm -rv x` share a key (one-letter flags in a bundle are one `<other>` option). Remembered decisions need a finer key. |
 | `stageId`, `phase`, `stepId` | Where in the run it asked, as the turn's usage record names them. |
 | `role`, `workRole` | The role doing the step (the step's own role, else the turn's), and the work role the turn's routing role belongs to. |
@@ -529,6 +529,50 @@ batch the store takes after that starts with one `ACT.ACTS.DROPPED` event (`plum
   dropped and records nothing: those sites go through `Cmd`, but their acts don't reach store A
   until those processes forward them to the daemon (a later change). [ACT-SITES.md](ACT-SITES.md)
   counts them separately.
+
+### Remembered approval decisions
+
+A project remembers an answer to a tool approval when the person picks "Always allow / Always
+refuse this in this project", or when the Orchestrator decides one
+(`tamma_decide::approval_memory`, the `approval_memory` table in the workflow database). These
+are governance events, written to the workflow outbox:
+
+| type | fields |
+|---|---|
+| `APPROVAL.MEMORY.REMEMBERED` | `project_id`, `entry_id` (`am-<n>`), `decision` (`allow`, `deny`), `source` (`person`, `orchestrator`), `action_id` |
+| `APPROVAL.MEMORY.REMOVED` | `project_id`, `entry_id`, `reason`: `removed` (the person removed it in Settings) or `replaced` (a newer decision for the same shape) |
+
+**Order and delay.** The gate (`LiveTurn::approval`) works in four stages:
+
+1. **The rules.** The gate classifies the action. Whatever the rules settle, a known action within the dial or a refusal, is answered at once, with no model call.
+2. **The Orchestrator's rule-bound cases** ([AGENT-ASKS.md](AGENT-ASKS.md)). For an ask, it answers a read-only step's below-dial ask itself, with no model call.
+3. **Memory.** An ask the Orchestrator passes to the person is answered from memory when an entry covers it, still with no model call. Memory is consulted only when the turn has one, and only then does the card offer "Always".
+4. **The person.** Only a request that is still an ask goes to the fast-decisions model, which can only tighten it, and then to the person.
+
+Memory answers only an ask the rules escalated for being above the dial (or a read-only step's out-of-scope command that the Orchestrator passes on). It never answers:
+
+- a guard that needs the person;
+- level 101;
+- an unknown or `ACTION.MISSING` action, or an opaque part (each opaque part is at level 101);
+- a request outside the project;
+- a request that reaches a host;
+- an option the shape can't read;
+- a part with a variable or wrapper in front of the program (`FOO=1 ls`, `timeout 5 ls`);
+- a part no command-map entry reads (a `map.*` reason);
+- an argument that stands for many files or a place the shape doesn't show: a wildcard or brace group (`*`, `a{1..9}`), `.`, any path through `..` (`../package.json`), a git magic pathspec (`:/`, `:(top)`), `~` or a `$` variable, or a folder on disk (`rm -r src`). The value of a `--name=value` option counts as an argument;
+- inline code for an interpreter (`python3 -c`, `node -e` or `-p`, `perl -e`), or code piped to its stdin (`echo … | python3 -`, `… | node`): the command map's `*.eval` and `*.stdin` forms.
+
+The key holds the action's level, each part's level, and the working folder relative to the run's folder, so an action whose level rises, or `npm test` run in `sub/`, no longer matches an entry made before.
+
+Every automated answer's `DECISION.AUDIT.MADE` carries `delayMs`, the time from the request reaching the gate to the decision. A per-turn read-only summary carries its slowest `delayMs`. An answer over the 100 ms budget also carries `delayReason: "slow_auto_approval"`. A person's answer carries neither field.
+
+The shape and the request id stay in the table. They never go into the events. A tool call that
+a remembered entry answered still records its `DECISION.AUDIT.MADE`, with reason code
+`remembered_decision`, `remembered: {entryId, decision, source}`, and `askReason`: why the gate
+would have asked had memory not answered (`dial`, `read_only_step`, …). The answer that created an
+entry carries `rememberedAs: "<entry id>"`. Clients can't submit `APPROVAL.MEMORY.*` events.
+`tamma watch-commands` lists the commands that can never be remembered (unknown, opaque or
+unmapped parts), by shape and count.
 
 ## Size
 

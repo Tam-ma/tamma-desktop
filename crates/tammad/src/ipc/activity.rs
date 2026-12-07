@@ -812,7 +812,6 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
             "the standard choice is not allowed at your automation level".into()
         }
         Some(ReasonCode::DeciderTightened) => "Tamma chose a more careful option".into(),
-        Some(ReasonCode::DeciderEscalated) => "Tamma asked you to decide".into(),
         Some(ReasonCode::DeciderRefused) => "Tamma refused this action".into(),
         Some(ReasonCode::DeciderOverrodeLooser) => {
             "Tamma kept the more careful standard choice".into()
@@ -849,6 +848,9 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
         Some(ReasonCode::BudgetRule) => "your monthly Juice budget answered this".into(),
         Some(ReasonCode::ActionMissing) => {
             "Tamma does not know this command yet (ACTION.MISSING), so it asks you".into()
+        }
+        Some(ReasonCode::RememberedDecision) => {
+            "answered from a decision you remembered for this project".into()
         }
         Some(ReasonCode::OrchestratorAllowed) => {
             "Tamma allowed it for the agent because it fits the step".into()
@@ -1401,6 +1403,13 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             };
             let choice = choice_label(string(p, &["choice"]));
             let reason = decision_reason(string(p, &["reasonCode"]), level, dial, count);
+            // An Orchestrator entry answers only the Orchestrator's asks: not "you".
+            let remembered_by = p.get("remembered").and_then(|r| r.get("source"));
+            let reason = if remembered_by.and_then(Value::as_str) == Some("orchestrator") {
+                "answered from a decision Tamma remembered for this project".to_owned()
+            } else {
+                reason
+            };
             let (shape, scope, cost, parts) = decision_shape(p, level);
             let outcome = match p.get("outcome").and_then(Value::as_str) {
                 Some("escalate") => "Needs you",

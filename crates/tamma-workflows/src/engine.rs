@@ -5598,6 +5598,8 @@ impl Workflows {
             // The project's approved hosts and caller-info lists, read on every check, and this
             // computer's secret HMACs (the curl/wget secret scan).
             net: self.net_hosts_for(&wf.project_id),
+            // The project's remembered approval decisions, read when a request would ask.
+            memory: self.approval_memory_for(&wf.project_id),
             shared_dep_roots,
             dep_bin_pins,
             ..Default::default()

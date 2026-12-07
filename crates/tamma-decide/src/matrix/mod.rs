@@ -11,6 +11,7 @@ pub mod git_write;
 pub mod local_hosts;
 mod matcher;
 mod normalize;
+pub(crate) use normalize::inline_code_flag;
 mod plat_path;
 mod read_meter;
 pub mod risky_services;

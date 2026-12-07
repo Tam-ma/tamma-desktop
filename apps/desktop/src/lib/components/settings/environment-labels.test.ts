@@ -15,6 +15,7 @@ it.each(ENVIRONMENTS)("saves the %s database label and both profile flags, leavi
       saved = op.targets;
       return { targets: [...discovered, ...saved.map(row => ({ ...row, labeled: true }))] };
     }
+    if (op.op === "governance_memory_list") return { entries: [] };
     throw new Error("Unexpected call");
   });
   render(EnvironmentsPanel);
@@ -40,14 +41,22 @@ it.each(ENVIRONMENTS)("saves the %s database label and both profile flags, leavi
 });
 
 it.each([new Error("Read failed"), "Read failed"])("shows a failed environment listing", async error => {
-  vi.spyOn(daemon, "call").mockRejectedValue(error);
+  // The remembered decisions below the labels read fine, so the one alert is the listing's.
+  vi.spyOn(daemon, "call").mockImplementation(async op => {
+    if (op.op === "governance_memory_list") return { entries: [] };
+    throw error;
+  });
   render(EnvironmentsPanel);
   expect(await screen.findByRole("alert")).toHaveTextContent("Read failed");
   expect(screen.getByTestId("environments-save")).toBeDisabled();
 });
 
 it.each([new Error("Write failed"), "Write failed"])("preserves dirty labels after a rejected write", async error => {
-  vi.spyOn(daemon, "call").mockResolvedValueOnce({ targets: [{ kind: "ssh", name: "ci" }] }).mockRejectedValueOnce(error);
+  vi.spyOn(daemon, "call").mockImplementation(async op => {
+    if (op.op === "governance_environments_list") return { targets: [{ kind: "ssh", name: "ci" }] };
+    if (op.op === "governance_memory_list") return { entries: [] };
+    throw error;
+  });
   render(EnvironmentsPanel);
   await fireEvent.change(await screen.findByTestId("environments-env-ci"), { target: { value: "qa" } });
   await fireEvent.click(screen.getByTestId("environments-save"));
