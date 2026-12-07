@@ -431,11 +431,22 @@ struct Channel {
     source: Option<(IpAddr, Arc<Unreadable>)>,
 }
 
-/// Fruitless handshakes (see [`fruitless`]) a LAN source may send a minute before its handshakes
-/// are refused unread. Separate from the pairing budget, which only a real invitation spends.
+/// Fruitless handshakes (see [`fruitless`]) a single canonical LAN address may send a minute
+/// before its handshakes are refused unread (Tier 1). Separate from the pairing budget, which
+/// only a real invitation spends.
 const UNREADABLE_PER_MINUTE: usize = 30;
-/// LAN sources tracked at once.
+/// Fruitless handshakes an IPv6 `/64` prefix may send a minute across rotating addresses before
+/// unauthenticated addresses in that prefix are refused unread (Tier 2). Higher than
+/// [`UNREADABLE_PER_MINUTE`] so one flooding device stops at Tier 1 and never locks out other
+/// devices on the same LAN `/64`.
+const UNREADABLE_PREFIX_PER_MINUTE: usize = 120;
+/// LAN addresses (Tier 1) and IPv6 `/64` prefixes (Tier 2) tracked at once.
 const UNREADABLE_SOURCES: usize = 4096;
+/// How long an IP address that completed an authenticated session open (`op == 3`) bypasses
+/// Tier 2 so a rotating-address `/64` flood cannot lock out an active paired phone.
+const RECENT_AUTH_TTL: Duration = Duration::from_secs(600);
+/// Most recently-authenticated IP addresses remembered at once.
+const RECENT_AUTH_MAX: usize = 256;
 
 /// Whether a handshake that failed with `code` cost the host work for nothing, and so spends its
 /// source's budget: one the Noise layer could not read, a session open from a device that is not
@@ -450,65 +461,167 @@ fn fruitless(code: &str) -> bool {
     .contains(&code)
 }
 
-/// The budget an address spends: an IPv4 address its own, an IPv6 address its /64, since a host
-/// on a LAN can send from every address of its prefix. An IPv4 address carried as IPv6
-/// (`::ffff:a.b.c.d`, from a dual-stack socket) is its IPv4 address.
-fn source_of(ip: IpAddr) -> IpAddr {
+/// The IPv6 `/64` prefix of `ip` after canonicalising IPv4-mapped addresses (`::ffff:a.b.c.d`
+/// becomes IPv4, so dual-stack IPv4 peers never share a `/64` bucket).
+fn ipv6_prefix(ip: IpAddr) -> Option<std::net::Ipv6Addr> {
     match ip.to_canonical() {
-        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(
+        IpAddr::V6(v6) => Some(std::net::Ipv6Addr::from(
             u128::from(v6) & !((1u128 << 64) - 1),
         )),
-        v4 => v4,
+        IpAddr::V4(_) => None,
     }
 }
 
-/// Per LAN source (see [`source_of`]), when its last fruitless handshakes arrived. Past
-/// [`UNREADABLE_PER_MINUTE`] in a minute, the source's handshakes are refused before any Noise
-/// work, so a flood costs the host a map lookup per packet.
+fn prune_window(times: &mut VecDeque<Instant>, now: Instant) {
+    while times
+        .front()
+        .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+    {
+        times.pop_front();
+    }
+}
+
+fn record_in<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, VecDeque<Instant>>,
+    key: K,
+    now: Instant,
+    max_entries: usize,
+) {
+    let recent = |times: &VecDeque<Instant>| {
+        times
+            .back()
+            .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60))
+    };
+    if !map.contains_key(&key) && map.len() >= max_entries {
+        map.retain(|_, times| recent(times));
+    }
+    if map.contains_key(&key) || map.len() < max_entries {
+        map.entry(key).or_default().push_back(now);
+    }
+}
+
+struct UnreadableState {
+    addresses: HashMap<IpAddr, VecDeque<Instant>>,
+    prefixes: HashMap<std::net::Ipv6Addr, VecDeque<Instant>>,
+    recent_auth: HashMap<IpAddr, Instant>,
+}
+
+/// Two-tier per-LAN fruitless-handshake limiter:
+/// - Tier 1 counts per canonical IP address ([`UNREADABLE_PER_MINUTE`]/min). One noisy device
+///   stops here and never charges Tier 2 further.
+/// - Tier 2 counts per IPv6 `/64` prefix ([`UNREADABLE_PREFIX_PER_MINUTE`]/min), stopping an
+///   attacker rotating addresses across a LAN prefix before it can exhaust Tier 1's slots.
+/// - Recently-authenticated paired-device IPs (`op == 3` success) bypass Tier 2 for
+///   [`RECENT_AUTH_TTL`] while remaining subject to Tier 1 if that IP itself misbehaves.
 struct Unreadable {
-    sources: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    state: Mutex<UnreadableState>,
     max_sources: usize,
 }
 
 impl Unreadable {
     fn new(max_sources: usize) -> Self {
         Self {
-            sources: Mutex::new(HashMap::new()),
+            state: Mutex::new(UnreadableState {
+                addresses: HashMap::new(),
+                prefixes: HashMap::new(),
+                recent_auth: HashMap::new(),
+            }),
             max_sources,
         }
     }
 
-    /// Whether `source`'s address has used its minute's budget.
+    /// Whether `source` has spent its Tier 1 per-address budget, or (for an unauthenticated IPv6
+    /// address) its Tier 2 `/64` prefix budget.
     fn spent(&self, source: IpAddr, now: Instant) -> bool {
-        let source = source_of(source);
-        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
-        sources.get_mut(&source).is_some_and(|times| {
-            while times
-                .front()
-                .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
-            {
-                times.pop_front();
-            }
+        let ip = source.to_canonical();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.addresses.get_mut(&ip).is_some_and(|times| {
+            prune_window(times, now);
             times.len() >= UNREADABLE_PER_MINUTE
+        }) {
+            return true;
+        }
+        let Some(prefix) = ipv6_prefix(ip) else {
+            return false;
+        };
+        if state
+            .recent_auth
+            .get(&ip)
+            .is_some_and(|t| now.duration_since(*t) < RECENT_AUTH_TTL)
+        {
+            return false;
+        }
+        state.prefixes.get_mut(&prefix).is_some_and(|times| {
+            prune_window(times, now);
+            times.len() >= UNREADABLE_PREFIX_PER_MINUTE
         })
     }
 
-    /// Counts one fruitless handshake from `source`'s address. With every slot taken by sources
-    /// still within their minute, a new one goes uncounted: the cost stays bounded either way.
+    /// Counts one fruitless handshake from `source`. Once an address hits Tier 1, further calls
+    /// for that address do not charge Tier 2 (even under concurrent connections). Once an IPv6
+    /// `/64` hits Tier 2, brand-new unauthenticated addresses in that prefix do not consume
+    /// additional Tier 1 slots.
     fn spend(&self, source: IpAddr, now: Instant) {
-        let source = source_of(source);
-        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
-        let recent = |times: &VecDeque<Instant>| {
-            times
-                .back()
-                .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60))
-        };
-        if !sources.contains_key(&source) && sources.len() >= self.max_sources {
-            sources.retain(|_, times| recent(times));
+        let ip = source.to_canonical();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let at_addr_cap = state.addresses.get_mut(&ip).is_some_and(|times| {
+            prune_window(times, now);
+            times.len() >= UNREADABLE_PER_MINUTE
+        });
+        if at_addr_cap {
+            return;
         }
-        if sources.contains_key(&source) || sources.len() < self.max_sources {
-            sources.entry(source).or_default().push_back(now);
+        if let Some(prefix) = ipv6_prefix(ip) {
+            let authed = state
+                .recent_auth
+                .get(&ip)
+                .is_some_and(|t| now.duration_since(*t) < RECENT_AUTH_TTL);
+            let at_prefix_cap = state.prefixes.get_mut(&prefix).is_some_and(|times| {
+                prune_window(times, now);
+                times.len() >= UNREADABLE_PREFIX_PER_MINUTE
+            });
+            if at_prefix_cap && !authed && !state.addresses.contains_key(&ip) {
+                return;
+            }
+            record_in(&mut state.addresses, ip, now, self.max_sources);
+            if !at_prefix_cap {
+                record_in(&mut state.prefixes, prefix, now, self.max_sources);
+            }
+        } else {
+            record_in(&mut state.addresses, ip, now, self.max_sources);
         }
+    }
+
+    /// Records that `source` completed an authenticated paired session open (`op == 3`).
+    fn note_authenticated(&self, source: IpAddr, now: Instant) {
+        let ip = source.to_canonical();
+        let cap = self.max_sources.min(RECENT_AUTH_MAX);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.recent_auth.contains_key(&ip) && state.recent_auth.len() >= cap {
+            state
+                .recent_auth
+                .retain(|_, t| now.duration_since(*t) < RECENT_AUTH_TTL);
+            if state.recent_auth.len() >= cap {
+                if let Some(oldest) = state
+                    .recent_auth
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(k, _)| *k)
+                {
+                    state.recent_auth.remove(&oldest);
+                }
+            }
+        }
+        state.recent_auth.insert(ip, now);
+    }
+
+    #[cfg(test)]
+    fn tracked_addresses(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .addresses
+            .len()
     }
 }
 impl Drop for Channel {
@@ -597,6 +710,9 @@ impl Channel {
                         self.svc.close_session(id);
                         return Err(bad());
                     }
+                    if let Some((source, unreadable)) = &self.source {
+                        unreadable.note_authenticated(*source, Instant::now());
+                    }
                     self.cursor = None;
                     if let Some(old) = self.session.replace(id.into()) {
                         self.svc.close_session(&old);
@@ -644,7 +760,8 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::{
-        accept_peers, lan_peers, Error, Unreadable, UNREADABLE_PER_MINUTE, UNREADABLE_SOURCES,
+        accept_peers, lan_peers, Error, Unreadable, RECENT_AUTH_TTL, UNREADABLE_PER_MINUTE,
+        UNREADABLE_PREFIX_PER_MINUTE, UNREADABLE_SOURCES,
     };
     use std::net::IpAddr;
     use std::sync::{
@@ -768,22 +885,39 @@ mod tests {
         );
     }
 
-    /// Review of #580 (round 7): a host on a LAN has a whole /64 of IPv6 addresses to send from
-    /// (every one of them passes `lan_peers::allowed` as ULA or link-local), and each is a budget
-    /// of its own, so "per source" is thirty garbage handshakes per address the sender cares to
-    /// configure, until the 4096 slots are taken and every further address goes uncounted. The
-    /// source of an IPv6 sender is its /64.
+    /// Review of #580 (round 7, updated in round 8 for two-tier IPv6 budgeting): a host on a LAN
+    /// can rotate across its `/64` of IPv6 addresses, so Tier 2 caps fruitless handshakes per `/64`
+    /// at [`UNREADABLE_PREFIX_PER_MINUTE`] (120) — high enough that a single flooding host stopped
+    /// by Tier 1 (30) never locks out other LAN devices, yet low enough to cut off rotating
+    /// addresses long before they can fill Tier 1's 4096 slots.
     #[test]
     fn rev580r7_addresses_in_one_ipv6_prefix_share_one_budget() {
         let unreadable = Unreadable::new(UNREADABLE_SOURCES);
         let t0 = Instant::now();
         let in_prefix = |n: u16| IpAddr::from([0xfd00u16, 0, 0, 1, 0, 0, 0, n]);
-        for n in 0..UNREADABLE_PER_MINUTE as u16 {
+        for n in 0..UNREADABLE_PREFIX_PER_MINUTE as u16 {
             unreadable.spend(in_prefix(n), t0);
         }
         assert!(
             unreadable.spent(in_prefix(1000), t0),
-            "an address of the same /64 had a budget of its own"
+            "an address of the same /64 escaped the Tier 2 prefix budget"
+        );
+        // Rotating across 5000 addresses in that /64 never exhausts Tier 1's 4096 slots, so an
+        // unrelated IPv4 host is still tracked and cut off at 30.
+        for n in 0..5000u16 {
+            unreadable.spend(in_prefix(n), t0);
+        }
+        assert!(
+            unreadable.tracked_addresses() <= UNREADABLE_PREFIX_PER_MINUTE,
+            "rotating /64 consumed {} Tier 1 slots",
+            unreadable.tracked_addresses()
+        );
+        for _ in 0..UNREADABLE_PER_MINUTE {
+            unreadable.spend(ip(99), t0);
+        }
+        assert!(
+            unreadable.spent(ip(99), t0),
+            "rotating /64 flood crowded out an unrelated IPv4 host"
         );
     }
 
@@ -796,30 +930,85 @@ mod tests {
     fn with_every_slot_taken_a_new_source_goes_uncounted_until_a_slot_is_stale() {
         let unreadable = Unreadable::new(2);
         let t0 = Instant::now();
+        // Fill both Tier 1 slots (ip(1), v6(1, 1)) and both Tier 2 slots (prefix 1, prefix 2).
         unreadable.spend(ip(1), t0);
         unreadable.spend(v6(1, 1), t0);
-        for n in 0..UNREADABLE_PER_MINUTE as u16 {
-            unreadable.spend(v6(2, n), t0);
+        unreadable.spend(v6(2, 1), t0);
+        // A third IPv4 address (Tier 1 full) and a third /64 prefix (Tier 2 full) go uncounted.
+        for _ in 0..UNREADABLE_PER_MINUTE {
+            unreadable.spend(ip(3), t0);
+        }
+        assert!(!unreadable.spent(ip(3), t0), "a third address was counted");
+        for n in 0..UNREADABLE_PREFIX_PER_MINUTE as u16 {
+            unreadable.spend(v6(3, n), t0);
         }
         assert!(
-            !unreadable.spent(v6(2, 0), t0),
-            "a third source was counted"
+            !unreadable.spent(v6(3, 0), t0),
+            "a third /64 prefix was counted"
         );
-        for n in 0..UNREADABLE_PER_MINUTE as u16 {
+        // Another address in an already-tracked /64 still counts against its Tier 2 slot.
+        for n in 0..UNREADABLE_PREFIX_PER_MINUTE as u16 {
             unreadable.spend(v6(1, 100 + n), t0);
         }
         assert!(
-            unreadable.spent(v6(1, 1), t0),
+            unreadable.spent(v6(1, 999), t0),
             "another address of a counted /64 was not counted against it"
         );
         let later = t0 + Duration::from_secs(61);
-        for n in 0..UNREADABLE_PER_MINUTE as u16 {
-            unreadable.spend(v6(2, n), later);
+        for _ in 0..UNREADABLE_PER_MINUTE {
+            unreadable.spend(ip(3), later);
         }
         assert!(
-            unreadable.spent(v6(2, 0), later),
-            "a stale slot was not given up"
+            unreadable.spent(ip(3), later),
+            "a stale Tier 1 slot was not given up"
         );
+        for n in 0..UNREADABLE_PREFIX_PER_MINUTE as u16 {
+            unreadable.spend(v6(3, n), later);
+        }
+        assert!(
+            unreadable.spent(v6(3, 999), later),
+            "a stale Tier 2 slot was not given up"
+        );
+    }
+
+    #[test]
+    fn recent_auth_expires_after_ttl_and_evicts_oldest_at_cap() {
+        let unreadable = Unreadable::new(2);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(10);
+        let t2 = t0 + Duration::from_secs(20);
+        unreadable.note_authenticated(v6(1, 1), t0);
+        unreadable.note_authenticated(v6(1, 2), t1);
+        // At cap=2, recording a third IP evicts the oldest (v6(1, 1)) while keeping v6(1, 2) and v6(1, 3).
+        unreadable.note_authenticated(v6(1, 3), t2);
+        for n in 100..(100 + UNREADABLE_PREFIX_PER_MINUTE as u16) {
+            unreadable.spend(v6(1, n), t2);
+        }
+        assert!(
+            unreadable.spent(v6(1, 1), t2),
+            "evicted auth entry still bypassed Tier 2"
+        );
+        assert!(
+            !unreadable.spent(v6(1, 2), t2),
+            "newer auth entry was evicted"
+        );
+        assert!(
+            !unreadable.spent(v6(1, 3), t2),
+            "newest auth entry did not bypass Tier 2"
+        );
+        // After RECENT_AUTH_TTL, the bypass expires (and a fresh flood cuts it off).
+        let after_ttl = t2 + RECENT_AUTH_TTL;
+        for n in 100..(100 + UNREADABLE_PREFIX_PER_MINUTE as u16) {
+            unreadable.spend(v6(1, n), after_ttl);
+        }
+        assert!(
+            unreadable.spent(v6(1, 3), after_ttl),
+            "expired auth entry still bypassed Tier 2"
+        );
+        // Stale entries are pruned before evicting a live one.
+        let t3 = after_ttl + Duration::from_secs(1);
+        unreadable.note_authenticated(v6(1, 4), t3);
+        assert!(!unreadable.spent(v6(1, 4), t3));
     }
 
     #[test]
@@ -844,6 +1033,255 @@ mod tests {
         assert!(
             !unreadable.spent(mapped(2), t0),
             "every IPv4 address carried as IPv6 shared one budget"
+        );
+        // Even 120 distinct IPv4-mapped addresses never trigger an IPv6 /64 Tier 2 cap.
+        for last in 10..=(10 + UNREADABLE_PREFIX_PER_MINUTE as u8) {
+            unreadable.spend(mapped(last), t0);
+        }
+        assert!(
+            !unreadable.spent(mapped(200), t0),
+            "IPv4-mapped addresses shared a Tier 2 IPv6 /64 prefix budget"
+        );
+    }
+
+    #[test]
+    fn rev580r8_unit_one_ipv6_address_never_locks_out_a_peer_in_its_prefix() {
+        let unreadable = Unreadable::new(UNREADABLE_SOURCES);
+        let t0 = Instant::now();
+        for _ in 0..(2 * UNREADABLE_PER_MINUTE) {
+            if !unreadable.spent(v6(1, 2), t0) {
+                unreadable.spend(v6(1, 2), t0);
+            }
+        }
+        assert!(
+            unreadable.spent(v6(1, 2), t0),
+            "the flooding address was not cut off"
+        );
+        assert!(
+            !unreadable.spent(v6(1, 1), t0),
+            "a single flooding IPv6 address locked out a peer in the same /64"
+        );
+    }
+
+    /// Starts a real `SaqrHost` + `Saqr` runtime and pairs + approves one phone so end-to-end
+    /// gateway `Channel` tests can drive real Noise handshakes from arbitrary LAN peer IPs.
+    fn paired_gateway_fixture() -> (
+        tempfile::TempDir,
+        Arc<super::SaqrHost>,
+        Arc<tamma_saqr::Saqr>,
+        tamma_saqr::keys::HostKeyBundle,
+        tamma_saqr::keys::DeviceKeys,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(temp.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let mut cfg = crate::DaemonConfig::new(root).saqr;
+        cfg.backup_params = tamma_saqr::backup::KdfParams::MIN;
+        let host = Arc::new(super::SaqrHost::new(cfg, store));
+        let svc = host.runtime().unwrap();
+        let started = svc
+            .call("device.pair.start", serde_json::json!({}))
+            .unwrap();
+        let now = tamma_saqr::util::now_ms();
+        let qr = tamma_saqr::qr::PairingQr::parse(started["uri"].as_str().unwrap(), now).unwrap();
+        let bundle: tamma_saqr::keys::HostKeyBundle =
+            serde_json::from_value(started["bundle"].clone()).unwrap();
+        let phone = tamma_saqr::keys::DeviceKeys::generate();
+        let pairing =
+            tamma_saqr::client::PairingClient::new(&phone, qr, &bundle, "Phone", "ios").unwrap();
+        let (m1, init) = pairing.request(now).unwrap();
+        let mut ch = super::Channel {
+            host: host.clone(),
+            svc: svc.clone(),
+            session: None,
+            cursor: None,
+            source: None,
+        };
+        let reply = ch.packet(&[&[2u8][..], &m1].concat(), None);
+        assert_eq!(reply[0], 2, "pairing handshake failed: {:?}", &reply[1..]);
+        let parsed = tamma_saqr::client::PairingClient::read_response(init, &reply[1..]).unwrap();
+        let request_id = parsed["requestId"].as_str().unwrap();
+        svc.call(
+            "device.pair.approve",
+            serde_json::json!({"requestId": request_id, "sas": pairing.sas()}),
+        )
+        .unwrap();
+        (temp, host, svc, bundle, phone)
+    }
+
+    /// Sends one op=3 Noise session open for `keys` through `ch`, returning either the completed
+    /// `SessionClient` or the gateway's `255` refusal code.
+    fn channel_open_session(
+        ch: &mut super::Channel,
+        bundle: &tamma_saqr::keys::HostKeyBundle,
+        keys: &tamma_saqr::keys::DeviceKeys,
+    ) -> Result<tamma_saqr::client::SessionClient, String> {
+        let noise_key: [u8; 32] = tamma_saqr::util::b64url_decode(&bundle.noise_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (m1, pending) = tamma_saqr::client::open_session(
+            keys,
+            &bundle.host_id,
+            noise_key,
+            tamma_saqr::util::now_ms(),
+            None,
+        )
+        .unwrap();
+        let reply = ch.packet(&[&[3u8][..], &m1].concat(), None);
+        match reply.split_first() {
+            Some((3, body)) => pending.finish(body).map_err(|e| e.code.to_owned()),
+            Some((255, code)) => Err(String::from_utf8_lossy(code).into_owned()),
+            other => panic!("unexpected gateway reply: {other:?}"),
+        }
+    }
+
+    /// Review of #580 (round 8): one LAN IPv6 host (`fd00:0:0:1::2`) flooding garbage and unknown
+    /// session opens gets `RATE_LIMITED` at 30, while a legitimate paired phone on the same `/64`
+    /// (`fd00:0:0:1::1`, never seen before) still opens a session cleanly.
+    #[test]
+    fn rev580r8_one_flooding_ipv6_address_does_not_lock_out_a_paired_phone_in_its_prefix() {
+        let (_tmp, host, svc, bundle, phone) = paired_gateway_fixture();
+        let unreadable = Arc::new(Unreadable::new(UNREADABLE_SOURCES));
+
+        let mut attacker = super::Channel {
+            host: host.clone(),
+            svc: svc.clone(),
+            session: None,
+            cursor: None,
+            source: Some((v6(1, 2), unreadable.clone())),
+        };
+        let mut worked = 0usize;
+        let mut rate_limited = 0usize;
+        for i in 0..60 {
+            let reply = if i % 2 == 0 {
+                attacker.packet(&[2, 0, 0, 0, 0, 0, 0, 0, 0], None)
+            } else {
+                let stranger = tamma_saqr::keys::DeviceKeys::generate();
+                match channel_open_session(&mut attacker, &bundle, &stranger) {
+                    Err(code) => [&[255u8][..], code.as_bytes()].concat(),
+                    Ok(_) => panic!("an unpaired device opened a session"),
+                }
+            };
+            assert_eq!(reply[0], 255);
+            let code = std::str::from_utf8(&reply[1..]).unwrap();
+            if code == codes::RATE_LIMITED {
+                rate_limited += 1;
+            } else {
+                assert!(
+                    code == codes::NOISE_HANDSHAKE || code == codes::DEVICE_UNKNOWN,
+                    "unexpected code {code}"
+                );
+                worked += 1;
+            }
+        }
+        assert_eq!(worked, UNREADABLE_PER_MINUTE);
+        assert_eq!(rate_limited, 60 - UNREADABLE_PER_MINUTE);
+
+        let mut legitimate = super::Channel {
+            host,
+            svc,
+            session: None,
+            cursor: None,
+            source: Some((v6(1, 1), unreadable)),
+        };
+        channel_open_session(&mut legitimate, &bundle, &phone)
+            .expect("a single flooding IPv6 peer locked out a paired phone in the same /64");
+    }
+
+    /// Review of #580 (round 8): an attacker rotating addresses across `fd00:0:0:1::/64` hits the
+    /// `/64` prefix cap and is cut off without exhausting all 4096 per-address slots, while a
+    /// previously-authenticated paired phone at `fd00:0:0:1::1` still opens a fresh session (yet
+    /// stays subject to its own Tier 1 per-address limit if it misbehaves).
+    #[test]
+    fn rev580r8_rotating_ipv6_addresses_hit_the_prefix_cap_while_a_known_paired_phone_stays_reachable(
+    ) {
+        let (_tmp, host, svc, bundle, phone) = paired_gateway_fixture();
+        let unreadable = Arc::new(Unreadable::new(UNREADABLE_SOURCES));
+
+        // Paired phone at fd00:0:0:1::1 authenticates once before the flood.
+        let mut phone_ch = super::Channel {
+            host: host.clone(),
+            svc: svc.clone(),
+            session: None,
+            cursor: None,
+            source: Some((v6(1, 1), unreadable.clone())),
+        };
+        channel_open_session(&mut phone_ch, &bundle, &phone)
+            .expect("initial paired session open failed");
+        drop(phone_ch);
+
+        // Attacker rotates across 200 distinct addresses in the same /64.
+        let mut worked = 0usize;
+        let mut rate_limited = 0usize;
+        for n in 100..300u16 {
+            let mut ch = super::Channel {
+                host: host.clone(),
+                svc: svc.clone(),
+                session: None,
+                cursor: None,
+                source: Some((v6(1, n), unreadable.clone())),
+            };
+            let reply = ch.packet(&[2, 0, 0, 0, 0, 0, 0, 0, 0], None);
+            assert_eq!(reply[0], 255);
+            let code = std::str::from_utf8(&reply[1..]).unwrap();
+            if code == codes::RATE_LIMITED {
+                rate_limited += 1;
+            } else {
+                assert_eq!(code, codes::NOISE_HANDSHAKE);
+                worked += 1;
+            }
+        }
+        assert!(
+            worked == UNREADABLE_PREFIX_PER_MINUTE
+                && rate_limited == 200 - UNREADABLE_PREFIX_PER_MINUTE,
+            "rotating /64 flood was not stopped at Tier 2 cap: worked={worked}, rate_limited={rate_limited}"
+        );
+        assert!(
+            unreadable.tracked_addresses() <= UNREADABLE_PREFIX_PER_MINUTE,
+            "rotating /64 consumed {} Tier 1 slots",
+            unreadable.tracked_addresses()
+        );
+
+        // A brand-new rotating address in the flooded /64 is refused unread.
+        let mut fresh_stranger = super::Channel {
+            host: host.clone(),
+            svc: svc.clone(),
+            session: None,
+            cursor: None,
+            source: Some((v6(1, 999), unreadable.clone())),
+        };
+        let reply = fresh_stranger.packet(&[2, 0, 0, 0, 0, 0, 0, 0, 0], None);
+        assert_eq!(reply[0], 255);
+        assert_eq!(
+            std::str::from_utf8(&reply[1..]).unwrap(),
+            codes::RATE_LIMITED
+        );
+
+        // The previously-authenticated paired phone at fd00:0:0:1::1 still gets through.
+        let mut phone_reconnect = super::Channel {
+            host: host.clone(),
+            svc: svc.clone(),
+            session: None,
+            cursor: None,
+            source: Some((v6(1, 1), unreadable.clone())),
+        };
+        channel_open_session(&mut phone_reconnect, &bundle, &phone)
+            .expect("a rotating-address /64 flood locked out a previously-authenticated phone");
+
+        // Yet if that IP itself sends 30 garbage packets, Tier 1 still cuts it off.
+        for _ in 0..UNREADABLE_PER_MINUTE {
+            let reply = phone_reconnect.packet(&[2, 0, 0, 0, 0, 0, 0, 0, 0], None);
+            assert_eq!(
+                std::str::from_utf8(&reply[1..]).unwrap(),
+                codes::NOISE_HANDSHAKE
+            );
+        }
+        let reply = phone_reconnect.packet(&[2, 0, 0, 0, 0, 0, 0, 0, 0], None);
+        assert_eq!(
+            std::str::from_utf8(&reply[1..]).unwrap(),
+            codes::RATE_LIMITED,
+            "a recently-authenticated IP bypassed its own Tier 1 per-address limit"
         );
     }
 
