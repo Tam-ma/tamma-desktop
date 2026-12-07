@@ -187,12 +187,21 @@ fn inline_code_option(program: &str, option: &str) -> bool {
         || (program == "node" && matches!(option, "-p" | "--print"))
 }
 
-/// An interpreter told to read its program from stdin (`python -`, `node -`). The map's
-/// `*.stdin` forms set [`crate::matrix::PartDecision::inline_code`], but `python -` matches
-/// `python.script` first (a `-` reads as its script path).
+/// An interpreter told to read its program from stdin (`python -`, `node -`), or handed code
+/// through `uv run python` / `poetry run python` (`-c`, `-`). The map's `*.stdin` forms set
+/// [`crate::matrix::PartDecision::inline_code`] and its script forms never take a `-` word as
+/// a path; this is the second check. Any `-` counts, since the words carry `--opt=value`
+/// values ahead of the real positionals (`node --input-type=module - a`).
 fn reads_code_from_stdin(program: &str, positionals: &[String]) -> bool {
-    matches!(program, "node" | "python" | "python3" | "perl")
-        && positionals.first().is_some_and(|w| w == "-")
+    match program {
+        "node" | "python" | "python3" | "perl" => positionals.iter().any(|w| w == "-"),
+        "uv" | "poetry" => positionals
+            .iter()
+            .position(|w| w == "python" || w == "python3")
+            .and_then(|i| positionals.get(i + 1))
+            .is_some_and(|w| w.starts_with('-')),
+        _ => false,
+    }
 }
 
 /// What the command map writes for an option it could not read safely.

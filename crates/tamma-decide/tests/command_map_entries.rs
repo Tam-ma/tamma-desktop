@@ -643,3 +643,47 @@ fn every_map_rejection_reason_names_itself_as_it_serializes() {
         );
     }
 }
+
+/// Review 5 of #581: a word that starts with `-` is never a project file, so a script form
+/// (`uv.run.python`, `node.script`, …) never takes `-` (stdin) or `-c` (inline code) as its
+/// script path. A script that is a project file still matches.
+#[test]
+fn a_dash_word_is_never_a_script_path() {
+    let matrix = shipped_matrix();
+    let map = CommandMap::builtin_ref();
+    let (_tmp, _home, _state, _repo, ctx) = make_repo("dash-script", false);
+    let script_forms = [
+        "uv.run.python",
+        "poetry.run.python",
+        "node.script",
+        "python.script",
+        "python3.script",
+    ];
+    for command in [
+        "uv run python -",
+        "uv run python -c x",
+        "uv run python3 -c x",
+        "poetry run python -",
+        "poetry run python -c x",
+        "node --input-type=module - a",
+        "node --input-type=commonjs - a",
+        "node -",
+        "python -",
+        "python3 - a",
+    ] {
+        let got = check_shell_command(matrix, map, &ctx, command);
+        let form = got.matched_form_id.as_deref();
+        assert!(
+            !form.is_some_and(|f| script_forms.contains(&f)),
+            "`{command}` matched the script form {form:?}"
+        );
+    }
+    for (command, form) in [
+        ("uv run python src/main.rs", "uv.run.python"),
+        ("poetry run python src/main.rs", "poetry.run.python"),
+        ("node src/main.rs", "node.script"),
+    ] {
+        let got = check_shell_command(matrix, map, &ctx, command);
+        assert_eq!(got.matched_form_id.as_deref(), Some(form), "{command}");
+    }
+}

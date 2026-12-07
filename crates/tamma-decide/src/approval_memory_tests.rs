@@ -280,6 +280,26 @@ fn inline_code_is_never_remembered() {
             "{command} -"
         );
     }
+    // Review 5: a `--opt=value` value comes ahead of the `-`, and `uv`/`poetry` hand
+    // `python` its code with `-c` or `-`; a script through them is still remembered.
+    assert_eq!(
+        refused_because(&program("node", &["module", "-", "arg1"])),
+        NotRememberable::InlineCode
+    );
+    ok(&program("uv", &["python", "scripts/seed.py", "--small"]));
+    ok(&program("poetry", &["python3", "scripts/seed.py"]));
+    for (command, words) in [
+        ("uv", ["python", "-c"]),
+        ("uv", ["python3", "-"]),
+        ("poetry", ["python", "-c"]),
+        ("poetry", ["python", "-"]),
+    ] {
+        assert_eq!(
+            refused_because(&program(command, &words)),
+            NotRememberable::InlineCode,
+            "{command} {words:?}"
+        );
+    }
 }
 
 /// `npm test` in `sub` reads `sub/package.json`: each working folder is its own key.

@@ -6237,12 +6237,39 @@ mod tests {
             "echo 'console.log(1)' | node -",
             "printf 'print(1)' | python -",
             "node --input-type=module < a.js",
+            // Review 5: `uv run python` and `poetry run python` read `-c` and `-` as a
+            // script path, and `node --input-type=… -` puts the type ahead of the `-`.
+            "uv run python -c 'print(1)'",
+            "uv run python3 -c 'print(1)'",
+            "poetry run python -c 'print(1)'",
+            "echo 'print(1)' | uv run python -",
+            "echo 'print(1)' | poetry run python -",
+            "echo 'console.log(1)' | node --input-type=module - arg1",
+            "echo 'console.log(1)' | node --input-type=commonjs - arg1",
         ] {
             if let Ok(k) = &review_r2_keys(&[(command, None)])[0] {
                 remembered.push(format!("`{command}` keys as `{}`", k.shape));
             }
         }
         assert!(remembered.is_empty(), "{remembered:#?}");
+    }
+
+    /// Review 5: a script run through `uv`/`poetry` is still remembered, and never by the
+    /// key `uv run python -` would have had.
+    #[test]
+    fn review581r5_a_script_through_uv_or_poetry_is_still_remembered() {
+        for command in [
+            "uv run python scripts/seed.py",
+            "poetry run python scripts/seed.py",
+            "node scripts/lint.mjs",
+        ] {
+            let k = review_r2_keys(&[(command, None)]);
+            assert!(
+                k[0].is_ok(),
+                "control: `{command}` is rememberable: {:?}",
+                k[0]
+            );
+        }
     }
 
     /// Round 2, finding 1, the part the shape can't see: a folder named as an argument is

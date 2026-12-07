@@ -12345,7 +12345,9 @@ impl MatcherFormHost<'_> {
         allow_repo_git_config: bool,
         allow_read_roots: bool,
     ) -> bool {
-        if value.is_empty() || self.eff_ctx.is_path_budget_exceeded() {
+        // A word that starts with `-` is an option, or stdin (`-`), never a project file: the
+        // load-time `lexical_path_ok` refuses it too. A file named `-x` is written `./-x`.
+        if value.is_empty() || value.starts_with('-') || self.eff_ctx.is_path_budget_exceeded() {
             return false;
         }
         let cwd = self
