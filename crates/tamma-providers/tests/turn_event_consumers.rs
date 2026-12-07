@@ -187,7 +187,7 @@ fn diagnostic_and_reviewer_codes_keep_their_wire_spellings() {
     }
     check_codes!(IdentBackend, as_str, Libproc => "libproc", Procfs => "procfs", Lsof => "lsof", TcpTable => "tcp_table", None => "none");
     check_codes!(IdentResult, as_str, Ok => "ok", Timeout => "timeout", Denied => "denied", NoListener => "no_listener", Error => "error");
-    check_codes!(ReviewerIndependence, wire, CrossProvider => "cross_provider", CrossModel => "cross_model", FreshSession => "fresh_session");
+    check_codes!(ReviewerIndependence, wire, CrossProvider => "cross_provider", CrossModel => "cross_model", FreshSession => "fresh_session", WeakFallback => "weak_fallback");
     check_codes!(Blocked, code, SecretStaged(1) => "secret_staged", SecretPushed(2) => "secret_pushed", Unreadable => "unreadable", CheckFailed => "check_failed");
 }
 

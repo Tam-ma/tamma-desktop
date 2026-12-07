@@ -158,9 +158,19 @@ impl ServerState {
         shutdown: CancellationToken,
         hello_timeout: Duration,
     ) -> Self {
-        let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(
-            super::provider_event_sink(store.clone()),
-        ));
+        // Answered approvals are journaled under the state root before the answer, so a
+        // process kill loses none; the next start writes what the store never took.
+        let journal = state_root
+            .path()
+            .join("journal")
+            .join("approval-records.jsonl");
+        let turns = Arc::new(
+            tamma_providers::turns::ActiveTurnRegistry::recording_after_answers(
+                super::provider_store_append(store.clone()),
+                Some(&journal),
+                tamma_providers::turns::store_writer::Retry::default(),
+            ),
+        );
         let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
         // The environment access floor reads the person's labels from this root.
         tamma_decide::env_floor::set_state_root(state_root.path());

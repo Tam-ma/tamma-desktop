@@ -403,6 +403,76 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
     );
 }
 
+/// A read-only step must not change the run's worktree, but a local run the Orchestrator
+/// allowed can (until the sandbox mounts the run folder read-only). Tamma diffs the worktree
+/// around each read-only step, records what changed as an event, and tells verify and
+/// self-review so they report it. Steps that may edit record nothing.
+#[test]
+fn a_read_only_step_that_changes_the_worktree_is_recorded_and_verify_and_self_review_are_told() {
+    let f = fx();
+    let wf = f.open();
+    // Design is read-only. Its local runs, which the Orchestrator allows, left `x.txt` in the
+    // run's worktree and emptied the tracked README.md, as an allowed
+    // `node -e "require('fs').writeFileSync('README.md','')"` does.
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi; errors are logged once.", "checks": ok_checks_coding(coding::DESIGN)}),
+        &[("x.txt", "left by a local run\n"), ("README.md", "")],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "fail_reason": "assertion",
+            "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let changed = f.h.events_of(tamma_workflows::read_only_watch::EVENT);
+    assert_eq!(
+        changed.len(),
+        1,
+        "only the read-only step's change: {changed:?}"
+    );
+    let e = &changed[0];
+    assert_eq!(e["stage"], "design", "{e}");
+    assert_eq!(e["paths"], json!(["README.md", "x.txt"]), "{e}");
+    assert_eq!(e["pathCount"], 2, "{e}");
+    assert_eq!(e["headMoved"], false, "{e}");
+    assert_eq!(e["projectId"], "proj", "{e}");
+    for stage in [coding::VERIFY, coding::SELF_REVIEW] {
+        let call = f
+            .agent
+            .calls()
+            .into_iter()
+            .find(|c| c.stage == stage)
+            .unwrap();
+        assert!(
+            call.prompt
+                .contains(tamma_workflows::read_only_watch::NOTE_HEADING)
+                && call.prompt.contains("- design: \"README.md\"; \"x.txt\""),
+            "{stage} is not told what the read-only step changed:\n{}",
+            call.prompt
+        );
+    }
+    // Steps that may edit, and read-only steps that changed nothing, are not told.
+    for call in f.agent.calls() {
+        if call.stage != coding::VERIFY && call.stage != coding::SELF_REVIEW {
+            assert!(
+                !call
+                    .prompt
+                    .contains(tamma_workflows::read_only_watch::NOTE_HEADING),
+                "{}",
+                call.stage
+            );
+        }
+    }
+}
+
 /// The coding run's steps get the accepted plan and test spec whole, as every other stage does
 /// (#509): a plan over the old 32 KiB fence lost its first tasks in the failing-tests step.
 #[test]
@@ -2972,6 +3042,65 @@ fn the_person_runs_a_held_step_again_after_checking_the_workspace() {
         .unwrap_err();
     assert!(again.message.contains("not holding"), "{}", again.message);
     assert_eq!(design_prompts(&f.agent).len(), 2);
+}
+
+/// Only a much weaker model is left for a coding step (#540): the step holds with that reason
+/// (never an empty reply or a spent attempt) until the person runs it again.
+#[test]
+fn a_step_left_with_only_a_weaker_model_holds_until_the_person_runs_it_again() {
+    holds_until_run_again(
+        tamma_workflows::ports::WEAKER_MODEL_ONLY,
+        "Only a much weaker model is left.",
+    );
+}
+
+/// A coding step whose prompt fits no available model's window (#540) holds the same way,
+/// with the hub's words, instead of being read as an empty reply.
+#[test]
+fn a_step_too_big_for_every_window_holds_until_the_person_runs_it_again() {
+    holds_until_run_again(
+        tamma_workflows::ports::CONTEXT_TOO_SMALL,
+        "The prompt needs about 20000 tokens but the largest available model holds 8192.",
+    );
+}
+
+fn holds_until_run_again(code: &str, message: &str) {
+    let f = fx();
+    let wf = f.open();
+    let weaker = tamma_workflows::ports::PortError {
+        reason: Some(code.into()),
+        ..tamma_workflows::ports::PortError::fatal(message)
+    };
+    f.agent.fail(Kind::Coding, coding::DESIGN, weaker);
+    design_ok(&f.agent);
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause at red"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    let held = get(&wf, &id);
+    assert_eq!(held["status"], "active", "{held}");
+    assert_eq!(held["last_error_code"], code, "{held}");
+    assert_eq!(held["last_error"], message, "{held}");
+    assert_eq!(
+        held["stage"],
+        coding::DESIGN,
+        "no attempt was spent: {held}"
+    );
+    // Further drives and a restart do not run it again.
+    wf.devrun_drive(&id).unwrap();
+    drop(wf);
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    assert_eq!(get(&wf, &id)["last_error_code"], code);
+
+    wf.devruns_retry(json!({"run_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(design_prompts(&f.agent).len(), 2, "the step ran again");
+    assert_eq!(get(&wf, &id)["stage"], coding::RED);
 }
 
 /// A held run the person cancelled is over: running its step again is refused and starts no
