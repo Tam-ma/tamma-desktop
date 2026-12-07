@@ -3012,7 +3012,12 @@ impl ShareBackend for SystemShareBackend {
         }
         #[cfg(target_os = "linux")]
         {
-            use nix::sys::statfs::{statfs, BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC};
+            use nix::sys::statfs::{statfs, FsType, BTRFS_SUPER_MAGIC};
+            // nix has no `XFS_SUPER_MAGIC` on musl (the static `tamma-shell-reader` build), and
+            // `FsType`'s inner type differs by libc: compare the magic number as a `u64`.
+            const XFS_MAGIC: u64 = 0x5846_5342;
+            #[allow(clippy::unnecessary_cast)]
+            let is_xfs = |t: FsType| t.0 as u64 == XFS_MAGIC;
             use std::os::unix::fs::MetadataExt as _;
             let (Ok(sm), Ok(dm)) = (std::fs::metadata(src), std::fs::metadata(dst_parent)) else {
                 return CowSupport::Unsupported;
@@ -3023,7 +3028,7 @@ impl ShareBackend for SystemShareBackend {
             let (Ok(sfs), Ok(dfs)) = (statfs(src), statfs(dst_parent)) else {
                 return CowSupport::Unsupported;
             };
-            let ok = |t| t == BTRFS_SUPER_MAGIC || t == XFS_SUPER_MAGIC;
+            let ok = |t: FsType| t == BTRFS_SUPER_MAGIC || is_xfs(t);
             if ok(sfs.filesystem_type()) && ok(dfs.filesystem_type()) {
                 return CowSupport::Reflink;
             }

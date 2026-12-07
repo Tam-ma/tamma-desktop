@@ -286,9 +286,80 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The SaaS reads agents' shell calls with the desktop's own engine (`tamma-shell-reader/1`,
+  # crates/tamma-shell-reader). One static musl binary; its `shell-reader.lock` pins the SHA-256
+  # of both the archive and the binary inside it.
+  build-shell-reader:
+    name: Shell Reader (linux-x64, static musl)
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the workspace version (#218)
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          want="${TAG#v}"
+          ws=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p;}' Cargo.toml)
+          if [ "$ws" != "$want" ]; then
+            echo "::error::Version $ws does not match tag $TAG"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: shell-reader-musl
+
+      - name: Build the static reader
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p tamma-shell-reader
+          bin=target/x86_64-unknown-linux-musl/release/tamma-shell-reader
+          file "$bin"
+          file "$bin" | grep -Eq 'static(ally|-pie) linked'
+          if ldd "$bin" 2>&1 | grep -q '=>'; then
+            echo "::error::tamma-shell-reader links shared libraries"
+            exit 1
+          fi
+
+      - name: Contract tests against the static binary
+        env:
+          TAMMA_SHELL_READER_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/tamma-shell-reader
+        run: cargo test --locked -p tamma-shell-reader --test serve
+
+      - name: Package the reader and its SHA-256s
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          name="tamma-shell-reader-${version}-linux-x64"
+          mkdir -p dist/shell-reader stage-reader
+          cp target/x86_64-unknown-linux-musl/release/tamma-shell-reader stage-reader/
+          tar -C stage-reader --owner=0 --group=0 --numeric-owner -czf "dist/shell-reader/${name}.tar.gz" tamma-shell-reader
+          (cd dist/shell-reader && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
+          (cd stage-reader && sha256sum tamma-shell-reader) > "dist/shell-reader/${name}.bin.sha256"
+          cat dist/shell-reader/*.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shell-reader-linux-x64
+          path: dist/shell-reader/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-cli, build-desktop]
+    needs: [build-cli, build-desktop, build-shell-reader]
     permissions:
       contents: write
     runs-on: ubuntu-latest

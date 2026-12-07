@@ -1,7 +1,6 @@
 //! What a shell call the engine could not read whole runs, as far as the router can tell from
 //! its text: the commands between its separators, with the wrappers in front of them taken off
 //! (`env`, `nohup`, `xargs`, `bash -c`, ...), and whether it raises privilege anywhere.
-use crate::driver::ApprovalRequest;
 use std::collections::BTreeSet;
 
 /// The programs whose job is to change the user or the privileges a command runs with.
@@ -59,9 +58,9 @@ fn program(word: &str) -> &str {
 /// words: quotes and backslashes joined away (`s""udo`, `s\udo`), or a backslash read as a
 /// Windows folder separator; by path; at any position. AppleScript's `with administrator
 /// privileges` counts too, however it is run.
-pub(crate) fn elevates(req: &ApprovalRequest) -> bool {
+pub fn elevates(input: &serde_json::Value) -> bool {
     let split = |c: char| c.is_whitespace() || ";|&(){}<>`:".contains(c);
-    run_strings(&req.input).iter().any(|s| {
+    run_strings(input).iter().any(|s| {
         let joined = s.replace(['\'', '"', '\\'], "");
         let windows = s.replace(['\'', '"'], "");
         let words = joined
@@ -83,7 +82,7 @@ pub(crate) fn elevates(req: &ApprovalRequest) -> bool {
 
 /// One command between the call's separators.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Segment {
+pub enum Segment {
     /// The command as written, and each command it runs once a wrapper in front is off
     /// (`env -i ssh host ls`, then `ssh host ls`).
     Runs(Vec<String>),
@@ -96,11 +95,11 @@ pub(crate) enum Segment {
 /// leading keywords (`if`, `then`, `do`, ...) off, each with its wrappers peeled. The `&` of
 /// a redirection (`2>&1`, `<&3`, `&>out`) is not a separator, and the redirection is kept as
 /// written: what follows it is its target, never a command.
-pub(crate) fn segments(req: &ApprovalRequest) -> BTreeSet<Segment> {
+pub fn segments(input: &serde_json::Value) -> BTreeSet<Segment> {
     const KEYWORDS: &[&str] = &[
         "if", "then", "elif", "else", "do", "while", "until", "time", "!", "{",
     ];
-    run_strings(&req.input)
+    run_strings(input)
         .iter()
         .flat_map(|s| split_commands(s))
         .filter_map(|seg| {
@@ -119,7 +118,7 @@ pub(crate) fn segments(req: &ApprovalRequest) -> BTreeSet<Segment> {
 /// in it (`for y do ssh host ls` holds its body). A command substitution in a header is split
 /// off as a command of its own; backquotes are not, so in a call with a backquote nothing
 /// counts.
-pub(crate) fn grammar_piece(command: &str, backquoted: bool) -> bool {
+pub fn grammar_piece(command: &str, backquoted: bool) -> bool {
     let words = command.split_whitespace().collect::<Vec<_>>();
     !backquoted
         && match words.as_slice() {
@@ -130,8 +129,8 @@ pub(crate) fn grammar_piece(command: &str, backquoted: bool) -> bool {
 }
 
 /// Whether any string the call runs holds a backquote.
-pub(crate) fn backquoted(req: &ApprovalRequest) -> bool {
-    run_strings(&req.input).iter().any(|s| s.contains('`'))
+pub fn backquoted(input: &serde_json::Value) -> bool {
+    run_strings(input).iter().any(|s| s.contains('`'))
 }
 
 /// `s` cut at `;|&()`, newlines and braces, but not at a redirection's `&`: one after `>` or
@@ -177,7 +176,7 @@ fn flag_width(w: &str, plain: &[&str], valued: &[&str]) -> Option<usize> {
 }
 
 /// Whether `w` assigns a variable (`NAME=value`): a prefix the shell takes off before the
-/// program. What it assigns is the judge's to check ([`crate::orchestrator_judge`]).
+/// program. What it assigns is the judge's to check ([`crate::orchestrator::judge`]).
 fn assigns(w: &str) -> bool {
     w.split_once('=').is_some_and(|(name, _)| {
         name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -358,15 +357,8 @@ fn skip_flags(
 mod tests {
     use super::*;
 
-    fn bash(command: &str) -> ApprovalRequest {
-        ApprovalRequest {
-            request_id: "r".into(),
-            tool_name: "Bash".into(),
-            input: serde_json::json!({ "command": command }),
-            tool_use_id: None,
-            suggestions: None,
-            tool_set: Some(crate::tool_actions::ToolSet::Claude),
-        }
+    fn bash(command: &str) -> serde_json::Value {
+        serde_json::json!({ "command": command })
     }
 
     fn runs(command: &str) -> Vec<String> {

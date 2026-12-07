@@ -948,7 +948,7 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
 /// consistently with `walk_kernel_steps_with_hooks` and `normalize_lexical_path`.
 fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let norm = normalize_lexical_path(path);
-    if let Ok(canon) = tamma_core::paths::canonicalize(&norm) {
+    if let Ok(canon) = super::host_disk::canonicalize(&norm) {
         return canon;
     }
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -957,7 +957,7 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
         if let Some(name) = cur.file_name() {
             tail.push(name.to_os_string());
         }
-        if let Ok(mut canon) = tamma_core::paths::canonicalize(parent) {
+        if let Ok(mut canon) = super::host_disk::canonicalize(parent) {
             for seg in tail.into_iter().rev() {
                 canon.push(seg);
             }
@@ -1005,7 +1005,8 @@ fn is_strict_managed_subdir_under_state_root(
         let mut probe = base.to_path_buf();
         for seg in &segs {
             probe.push(seg);
-            if std::fs::symlink_metadata(&probe).is_ok_and(|m| m.file_type().is_symlink()) {
+            if super::host_disk::symlink_metadata(&probe).is_ok_and(|m| m.file_type().is_symlink())
+            {
                 return false;
             }
         }
@@ -1013,11 +1014,11 @@ fn is_strict_managed_subdir_under_state_root(
     // When `candidate` exists on disk, require it to be an actual directory (never a regular file
     // or symlink) and require canonicalization to land on the exact expected path under `canon_sr`
     // (catches symlinked parents or aliasing).
-    if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+    if let Ok(meta) = super::host_disk::symlink_metadata(candidate) {
         if !meta.is_dir() {
             return false;
         }
-        let Ok(canon_cand) = tamma_core::paths::canonicalize(candidate) else {
+        let Ok(canon_cand) = super::host_disk::canonicalize(candidate) else {
             return false;
         };
         if !super::plat_path::same(&canon_cand, &canon_sr.join(rel)) {
@@ -1035,14 +1036,14 @@ fn is_plain_managed_segment(seg: &std::ffi::OsStr) -> bool {
 fn has_nested_git_checkout_child(candidate: &Path) -> bool {
     // A real worktree always owns its own `.git` entry; if `.git` is present directly under
     // `candidate`, treat it as a worktree, not a container holding nested checkouts.
-    if std::fs::symlink_metadata(candidate.join(".git")).is_ok() {
+    if super::host_disk::symlink_metadata(candidate.join(".git")).is_ok() {
         return false;
     }
-    if let Ok(entries) = std::fs::read_dir(candidate) {
+    if let Ok(entries) = super::host_disk::read_dir(candidate) {
         for entry in entries.flatten() {
             let child = entry.path();
             if entry.file_type().is_ok_and(|ft| ft.is_dir())
-                && std::fs::symlink_metadata(child.join(".git")).is_ok()
+                && super::host_disk::symlink_metadata(child.join(".git")).is_ok()
             {
                 return true;
             }
@@ -1052,7 +1053,7 @@ fn has_nested_git_checkout_child(candidate: &Path) -> bool {
 }
 
 fn looks_like_repo_parent_dir(candidate: &Path, first_id: &str) -> bool {
-    if std::fs::symlink_metadata(candidate.join(".git")).is_ok() {
+    if super::host_disk::symlink_metadata(candidate.join(".git")).is_ok() {
         return false;
     }
     // Production `tamma-git::repo_lock::repo_id_for` names repo parent directories with a 16-char
@@ -1179,7 +1180,7 @@ fn walk_kernel_steps_with_hooks(
                 if matches!(cur_steps.last(), Some(PathStep::Normal(_))) {
                     cur_steps.pop();
                     let cur_path = steps_to_path(&cur_steps);
-                    if let Ok(canon) = tamma_core::paths::canonicalize(&cur_path) {
+                    if let Ok(canon) = super::host_disk::canonicalize(&cur_path) {
                         cur_steps = decompose_path_steps(&canon);
                     }
                 } else if !cur_steps
@@ -1229,7 +1230,7 @@ fn walk_kernel_steps_with_hooks(
                         cur_steps = resolved_steps;
                     }
                     Some(false) => {
-                        if let Ok(canon) = tamma_core::paths::canonicalize(&cur_path) {
+                        if let Ok(canon) = super::host_disk::canonicalize(&cur_path) {
                             cur_steps = decompose_path_steps(&canon);
                         }
                     }
@@ -1292,7 +1293,7 @@ pub fn classify_unix_socket(
         home_dir,
         tamma,
         verified_run_owned,
-        &|p| std::fs::read_link(p),
+        &|p| super::host_disk::read_link(p),
     )
 }
 
@@ -1328,7 +1329,7 @@ fn classify_unix_socket_with_reader(
     let resolved = resolve_unix_socket_steps_with_hooks(
         &raw_steps,
         &|p| {
-            std::fs::symlink_metadata(p)
+            super::host_disk::symlink_metadata(p)
                 .ok()
                 .map(|m| m.file_type().is_symlink())
         },
@@ -1392,7 +1393,7 @@ fn classify_unix_socket_with_reader(
 
     // Check control sockets on lexical, kernel-resolved, and every intermediate symlink target
     // (catches symlinks, `<symlink>/../docker.sock` traversals, and loops through control sockets).
-    let canon_home = home_dir.and_then(|h| tamma_core::paths::canonicalize(h).ok());
+    let canon_home = home_dir.and_then(|h| super::host_disk::canonicalize(h).ok());
     let check_control = |p: &Path| {
         match_control_socket(p, home_dir).or_else(|| {
             canon_home

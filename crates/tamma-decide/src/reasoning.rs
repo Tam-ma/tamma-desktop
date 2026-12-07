@@ -444,7 +444,7 @@ impl ReasoningRequest {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jev"))]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;

@@ -44,7 +44,7 @@ const GIT_ENV_HARMLESS: &[&str] = &[
 
 /// Whether a `GIT_…` variable not in [`GIT_ENV_HARMLESS`] is set in this process.
 fn git_env_set() -> bool {
-    std::env::vars_os().any(|(k, _)| {
+    super::host_disk::vars_os().into_iter().any(|(k, _)| {
         let k = k.to_string_lossy();
         k.starts_with("GIT_") && !GIT_ENV_HARMLESS.contains(&k.as_ref())
     })
@@ -72,7 +72,7 @@ pub(crate) fn tracked_files(cwd: &Path) -> Option<Vec<String>> {
     let (root, gitdir) = discover(cwd)?;
     // A `commondir` there that can't be read as one (a link, too long) is not passed over.
     let commondir = gitdir.join("commondir");
-    let common = match std::fs::symlink_metadata(&commondir)
+    let common = match super::host_disk::symlink_metadata(&commondir)
         .ok()
         .map(|_| read_small(&commondir, 4096))
     {
@@ -90,15 +90,15 @@ pub(crate) fn tracked_files(cwd: &Path) -> Option<Vec<String>> {
     // The repository's config must be readable and set nothing that moves the work tree.
     config_ok(&read_small(&common.join("config"), MAX_CONFIG_BYTES)?).then_some(())?;
     let worktree_config = gitdir.join("config.worktree");
-    if std::fs::symlink_metadata(&worktree_config).is_ok() {
+    if super::host_disk::symlink_metadata(&worktree_config).is_ok() {
         config_ok(&read_small(&worktree_config, MAX_CONFIG_BYTES)?).then_some(())?;
     }
     let index_path = gitdir.join("index");
-    let meta = std::fs::symlink_metadata(&index_path).ok()?;
+    let meta = super::host_disk::symlink_metadata(&index_path).ok()?;
     if !meta.is_file() || meta.len() > MAX_INDEX_BYTES {
         return None;
     }
-    let index = std::fs::read(&index_path).ok()?;
+    let index = super::host_disk::read(&index_path).ok()?;
     let entries = parse_index(&index)?;
     let prefix = relative_prefix(cwd, &root)?;
     let mut names: Vec<String> = Vec::new();
@@ -131,7 +131,7 @@ pub(crate) fn tracked_files(cwd: &Path) -> Option<Vec<String>> {
 fn discover(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
     for dir in cwd.ancestors() {
         let dot = dir.join(".git");
-        let Ok(meta) = std::fs::symlink_metadata(&dot) else {
+        let Ok(meta) = super::host_disk::symlink_metadata(&dot) else {
             continue;
         };
         if meta.is_dir() {
@@ -157,11 +157,11 @@ fn discover(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
 
 /// A whole file of at most `limit` bytes, as text.
 fn read_small(path: &Path, limit: u64) -> Option<String> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+    let meta = super::host_disk::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > limit {
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    super::host_disk::read_to_string(path).ok()
 }
 
 /// Whether a git config file leaves the work tree where the `.git` entry is: no
@@ -271,7 +271,7 @@ fn parse_index(data: &[u8]) -> Option<Vec<(String, u32)>> {
 /// no link: `cd LINK` names a folder lexically that git reads where the link leads.
 fn relative_prefix(cwd: &Path, root: &Path) -> Option<String> {
     let rel = cwd.strip_prefix(root).ok()?;
-    let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let real_dir = |p: &Path| super::host_disk::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     if !real_dir(root) {
         return None;
     }
@@ -311,7 +311,7 @@ fn regular_file_under(dir: &Path, rel: &str) -> bool {
     let mut parts = rel.split('/').peekable();
     while let Some(part) = parts.next() {
         at.push(part);
-        let Ok(meta) = std::fs::symlink_metadata(&at) else {
+        let Ok(meta) = super::host_disk::symlink_metadata(&at) else {
             return false;
         };
         let ok = if parts.peek().is_some() {

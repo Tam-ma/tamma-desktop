@@ -51,12 +51,12 @@ pub(super) fn read_dir(path: &Path) -> std::io::Result<std::fs::ReadDir> {
             r.dirs_listed += 1;
         }
     });
-    std::fs::read_dir(path)
+    super::host_disk::read_dir(path)
 }
 
 /// `std::fs::read_to_string`, recorded while a test measures.
 pub(super) fn read_to_string(path: &Path) -> std::io::Result<String> {
-    let content = std::fs::read_to_string(path)?;
+    let content = super::host_disk::read_to_string(path)?;
     #[cfg(any(test, feature = "test-fixtures"))]
     METER.with(|m| {
         if let Some(r) = m.borrow_mut().as_mut() {
