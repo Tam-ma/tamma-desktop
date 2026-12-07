@@ -3401,11 +3401,11 @@ impl Workflows {
             wake,
             turn_key: Some(format!("{}:wake:{message_id}", chat_route(project_id))),
             // Only the initial attempt writes an `orc.unavailable` chat note; retries stay quiet
-            // until a model actually answers or retries are exhausted.
+            // while retrying and if exhausted.
             suppress_unavailable_message: retry_count > 0,
         });
         // A wake-up whose turn could not reach a model backs off and retries up to
-        // `MAX_WAKE_RETRIES` times before becoming terminal `failed`.
+        // `MAX_WAKE_RETRIES` total failed attempts before becoming terminal `failed`.
         let unanswered = out.as_ref().ok().is_some_and(|v| v["unavailable"] == true);
         let retry_now_ms = self.now_ms();
         let state = match (&out, unanswered) {
@@ -3485,13 +3485,15 @@ struct OrcTurn<'a> {
     suppress_unavailable_message: bool,
 }
 
-/// Maximum failed attempts before a wake-up stops retrying and moves to terminal `failed`.
+/// Maximum failed attempts (initial attempt plus retries) before a wake-up stops retrying and
+/// moves to terminal `failed`.
 pub const MAX_WAKE_RETRIES: u32 = 5;
 
-/// Exponential backoff before the `attempt`-th retry (1-indexed: 30s, 60s, 120s, 240s, 480s;
+/// Exponential backoff before the next retry after `failed_attempts` failures (1-indexed:
+/// 30s, 60s, 120s, 240s for retries 1..4 before the 5th failure moves the wake-up to `failed`;
 /// capped at 15 minutes).
-fn wake_retry_backoff_ms(attempt: u32) -> i64 {
-    let shift = attempt.saturating_sub(1).min(5);
+fn wake_retry_backoff_ms(failed_attempts: u32) -> i64 {
+    let shift = failed_attempts.saturating_sub(1).min(5);
     (30_000_i64 << shift).min(900_000)
 }
 

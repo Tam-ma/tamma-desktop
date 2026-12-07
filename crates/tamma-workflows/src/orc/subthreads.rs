@@ -422,23 +422,46 @@ pub(crate) fn side_quests(conn: &Connection, project: &str, limit: i64) -> Resul
     Ok(out)
 }
 
-fn quest_event(conn: &Connection, event_type: &str, id: &str) -> Result<Option<Value>> {
+#[derive(Clone, Copy)]
+enum QuestEventKind {
+    Started,
+    Finished,
+}
+
+/// Literal `event_type` predicates so SQLite matches the partial index `outbox_side_quests`
+/// (a bound parameter on `event_type` prevents SQLite from proving partial-index implication).
+const QUEST_STARTED_SQL: &str = "SELECT payload FROM outbox
+     WHERE event_type = 'ORC.SIDE_QUEST.STARTED'
+       AND json_extract(payload, '$.sideQuestId') = ?2
+       AND EXISTS (SELECT 1 FROM json_each(outbox.tags) t
+                   WHERE json_extract(t.value, '$[0]') = ?1 AND json_extract(t.value, '$[1]') = ?2)
+     ORDER BY id DESC LIMIT 1";
+
+const QUEST_FINISHED_SQL: &str = "SELECT payload FROM outbox
+     WHERE event_type = 'ORC.SIDE_QUEST.FINISHED'
+       AND json_extract(payload, '$.sideQuestId') = ?2
+       AND EXISTS (SELECT 1 FROM json_each(outbox.tags) t
+                   WHERE json_extract(t.value, '$[0]') = ?1 AND json_extract(t.value, '$[1]') = ?2)
+     ORDER BY id DESC LIMIT 1";
+
+fn quest_event_sql(kind: QuestEventKind) -> &'static str {
+    match kind {
+        QuestEventKind::Started => QUEST_STARTED_SQL,
+        QuestEventKind::Finished => QUEST_FINISHED_SQL,
+    }
+}
+
+fn quest_event(conn: &Connection, kind: QuestEventKind, id: &str) -> Result<Option<Value>> {
     let payload: Option<String> = conn
-        .query_row(
-            "SELECT payload FROM outbox WHERE event_type = ?1
-               AND json_extract(payload, '$.sideQuestId') = ?3
-               AND EXISTS (SELECT 1 FROM json_each(outbox.tags) t
-                           WHERE json_extract(t.value, '$[0]') = ?2 AND json_extract(t.value, '$[1]') = ?3)
-             ORDER BY id DESC LIMIT 1",
-            params![event_type, SIDE_QUEST_TAG, id],
-            |r| r.get(0),
-        )
+        .query_row(quest_event_sql(kind), params![SIDE_QUEST_TAG, id], |r| {
+            r.get(0)
+        })
         .optional()?;
     Ok(payload.and_then(|p| serde_json::from_str(&p).ok()))
 }
 
 fn finished(conn: &Connection, id: &str) -> Result<Option<Value>> {
-    quest_event(conn, SIDE_QUEST_FINISHED, id)
+    quest_event(conn, QuestEventKind::Finished, id)
 }
 
 /// Most finished background threads listed individually in one coalesced wake-up message;
@@ -551,15 +574,15 @@ fn finish_side_quest(tx: &Connection, q: FinishQuest<'_>) -> Result<Option<Strin
 /// answer that says so.
 pub const MAX_LIVE_SIDE_QUESTS: usize = 4;
 
+const LIVE_SIDE_QUESTS_SQL: &str = "SELECT json_extract(payload, '$.sideQuestId') FROM outbox
+     WHERE event_type = 'ORC.SIDE_QUEST.STARTED'
+       AND json_extract(payload, '$.projectId') = ?1
+       AND NOT EXISTS (SELECT 1 FROM outbox f WHERE f.event_type = 'ORC.SIDE_QUEST.FINISHED'
+           AND json_extract(f.payload, '$.sideQuestId') = json_extract(outbox.payload, '$.sideQuestId'))";
+
 /// The ids of `project`'s background threads that started and have not finished.
 fn live_side_quests(conn: &Connection, project: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT json_extract(payload, '$.sideQuestId') FROM outbox
-         WHERE event_type = '{SIDE_QUEST_STARTED}'
-           AND json_extract(payload, '$.projectId') = ?1
-           AND NOT EXISTS (SELECT 1 FROM outbox f WHERE f.event_type = '{SIDE_QUEST_FINISHED}'
-               AND json_extract(f.payload, '$.sideQuestId') = json_extract(outbox.payload, '$.sideQuestId'))"
-    ))?;
+    let mut stmt = conn.prepare(LIVE_SIDE_QUESTS_SQL)?;
     let ids = stmt
         .query_map([project], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<_>>()?;
@@ -731,7 +754,7 @@ impl Workflows {
     /// Orchestrator with it.
     pub fn run_side_quest(&self, project: &str, id: &str) -> Result<Value> {
         let started = self
-            .read(|c| quest_event(c, SIDE_QUEST_STARTED, id))?
+            .read(|c| quest_event(c, QuestEventKind::Started, id))?
             .filter(|s| s["projectId"] == project)
             .ok_or_else(|| WorkflowError::not_found("No background thread with that id."))?;
         if self.read(|c| finished(c, id))?.is_some() {
@@ -884,7 +907,7 @@ impl Workflows {
             let mut n = 0;
             for project in projects {
                 for id in live_side_quests(tx, &project)? {
-                    let orc_id = quest_event(tx, SIDE_QUEST_STARTED, &id)?
+                    let orc_id = quest_event(tx, QuestEventKind::Started, &id)?
                         .and_then(|s| s["orcId"].as_str().map(str::to_owned))
                         .unwrap_or_default();
                     ev(
@@ -1054,6 +1077,45 @@ mod tests {
                 kept.matches("<untrusted_issue_data>").count(),
                 kept.matches("</untrusted_issue_data>").count(),
                 "budget {budget}: {kept}"
+            );
+        }
+    }
+
+    #[test]
+    fn side_quest_queries_use_partial_outbox_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn =
+            crate::db::open(&dir.path().join("workflows.sqlite"), "2026-12-01T00:00:00Z").unwrap();
+        let live_plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LIVE_SIDE_QUESTS_SQL}"))
+            .unwrap()
+            .query_map(["proj"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            live_plan.contains("outbox_side_quests_by_project (")
+                && live_plan.contains("outbox_side_quests (")
+                && !live_plan.contains("SCAN outbox")
+                && !live_plan.contains("SCAN f"),
+            "live_side_quests must use both partial indexes without table scans:\n{live_plan}"
+        );
+        for (label, kind) in [
+            ("started", QuestEventKind::Started),
+            ("finished", QuestEventKind::Finished),
+        ] {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", quest_event_sql(kind)))
+                .unwrap()
+                .query_map(params![SIDE_QUEST_TAG, "sq-1"], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                plan.contains("outbox_side_quests (") && !plan.contains("SCAN outbox"),
+                "quest_event({label}) must use outbox_side_quests without scanning outbox:\n{plan}"
             );
         }
     }

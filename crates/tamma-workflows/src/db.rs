@@ -34,7 +34,7 @@ CREATE INDEX IF NOT EXISTS outbox_steers ON outbox(json_extract(payload, '$.proj
     WHERE event_type = 'SUBTHREAD.STEER.SUBMITTED';
 CREATE INDEX IF NOT EXISTS outbox_side_quests
     ON outbox(json_extract(payload, '$.sideQuestId'), event_type, id)
-    WHERE event_type IN ('ORC.SIDE_QUEST.STARTED', 'ORC.SIDE_QUEST.FINISHED');
+    WHERE event_type = 'ORC.SIDE_QUEST.STARTED' OR event_type = 'ORC.SIDE_QUEST.FINISHED';
 CREATE INDEX IF NOT EXISTS outbox_side_quests_by_project
     ON outbox(json_extract(payload, '$.projectId'), id)
     WHERE event_type = 'ORC.SIDE_QUEST.STARTED';
@@ -696,7 +696,7 @@ fn migrate_16(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS outbox_side_quests
             ON outbox(json_extract(payload, '$.sideQuestId'), event_type, id)
-            WHERE event_type IN ('ORC.SIDE_QUEST.STARTED', 'ORC.SIDE_QUEST.FINISHED');
+            WHERE event_type = 'ORC.SIDE_QUEST.STARTED' OR event_type = 'ORC.SIDE_QUEST.FINISHED';
          CREATE INDEX IF NOT EXISTS outbox_side_quests_by_project
             ON outbox(json_extract(payload, '$.projectId'), id)
             WHERE event_type = 'ORC.SIDE_QUEST.STARTED';",
@@ -967,28 +967,47 @@ mod tests {
                 .unwrap();
             assert!(exists, "missing partial index {index}");
         }
-        let plan: Vec<String> = conn
-            .prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT json_extract(payload, '$.sideQuestId') FROM outbox
-                 WHERE event_type = 'ORC.SIDE_QUEST.STARTED'
-                   AND json_extract(payload, '$.projectId') = 'proj'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM outbox f
-                       WHERE f.event_type = 'ORC.SIDE_QUEST.FINISHED'
-                         AND json_extract(f.payload, '$.sideQuestId') = json_extract(outbox.payload, '$.sideQuestId')
-                   )",
-            )
-            .unwrap()
-            .query_map([], |r| r.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        let joined = plan.join("\n");
-        assert!(
-            joined.contains("outbox_side_quests_by_project")
-                && joined.contains("outbox_side_quests"),
-            "expected partial indexes in query plan:\n{joined}"
+        let explain = |sql: &str| -> String {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n")
+        };
+        let live_plan = explain(
+            "SELECT json_extract(payload, '$.sideQuestId') FROM outbox
+             WHERE event_type = 'ORC.SIDE_QUEST.STARTED'
+               AND json_extract(payload, '$.projectId') = 'proj'
+               AND NOT EXISTS (
+                   SELECT 1 FROM outbox f
+                   WHERE f.event_type = 'ORC.SIDE_QUEST.FINISHED'
+                     AND json_extract(f.payload, '$.sideQuestId') = json_extract(outbox.payload, '$.sideQuestId')
+               )",
         );
+        assert!(
+            live_plan.contains("outbox_side_quests_by_project (")
+                && live_plan.contains("outbox_side_quests (")
+                && !live_plan.contains("SCAN outbox")
+                && !live_plan.contains("SCAN f"),
+            "expected both partial indexes with no table scan in live_side_quests plan:\n{live_plan}"
+        );
+        for event_type in ["ORC.SIDE_QUEST.STARTED", "ORC.SIDE_QUEST.FINISHED"] {
+            let lookup_plan = explain(&format!(
+                "SELECT payload FROM outbox
+                 WHERE event_type = '{event_type}'
+                   AND json_extract(payload, '$.sideQuestId') = 'sq-1'
+                   AND EXISTS (SELECT 1 FROM json_each(outbox.tags) t
+                               WHERE json_extract(t.value, '$[0]') = 'sideQuestId'
+                                 AND json_extract(t.value, '$[1]') = 'sq-1')
+                 ORDER BY id DESC LIMIT 1"
+            ));
+            assert!(
+                lookup_plan.contains("outbox_side_quests (")
+                    && !lookup_plan.contains("SCAN outbox"),
+                "expected outbox_side_quests partial index with no table scan for {event_type}:\n{lookup_plan}"
+            );
+        }
     }
 }
