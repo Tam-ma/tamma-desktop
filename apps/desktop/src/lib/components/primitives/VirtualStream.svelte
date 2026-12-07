@@ -297,11 +297,14 @@
   function scrollToRow(index: number): void {
     const el = scrollEl;
     const v0 = untrack(() => $virtualizer);
+    // `getTotalSize()` first: it rebuilds `measurementsCache` for rows added or removed in this
+    // flush (`setOptions` only records the new count), so the start read next is current.
+    const totalSize = v0.getTotalSize();
     // The row's own start: `getOffsetForIndex` clamps to the DOM's current (possibly stale)
     // height, which would make a row far below look already in place.
     const start = v0.measurementsCache[index]?.start;
     if (el && hasLayout(el) && start !== undefined) {
-      const maxTop = Math.max(0, Math.max(v0.getTotalSize(), el.scrollHeight) - el.clientHeight);
+      const maxTop = Math.max(0, Math.max(totalSize, el.scrollHeight) - el.clientHeight);
       const target = Math.min(maxTop, Math.max(0, start));
       if (Math.abs(target - el.scrollTop) <= 1) {
         // The row is already where the scroll would put it (a short thread, or a row near the

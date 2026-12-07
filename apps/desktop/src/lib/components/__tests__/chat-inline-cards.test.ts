@@ -35,9 +35,10 @@ function approval(requestId: string, requestedAt: number) {
 const rowIds = () => [...screen.getByTestId("orc-stream").querySelectorAll<HTMLElement>("[data-row-id]")].map((r) => r.dataset["rowId"]);
 
 // jsdom has no layout: read the virtualizer's real spacer height and apply its requested offsets.
-function mockLayout(scrollEvents = false, viewport = 0) {
-  // The stream's own height (jsdom has none): a viewport taller than the thread makes it short.
-  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+function mockLayout(scrollEvents = false, viewport = 600) {
+  // The stream's own height. `src/test/setup.ts` defines it on HTMLElement.prototype (600 px),
+  // so the spy goes there too, or it would be shadowed. Taller than the thread makes it short.
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
     return this.hasAttribute("data-virtual-scroller") ? viewport : 0;
   });
   vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
