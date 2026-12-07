@@ -724,7 +724,13 @@ fn f9_a_persons_answer_is_journaled_before_it_is_delivered() {
         std::thread::sleep(Duration::from_millis(5));
     }
     registry
-        .respond(&turn.turn_id, "ask-1", ApprovalChoice::AllowOnce, None)
+        .respond(
+            &turn.turn_id,
+            "ask-1",
+            ApprovalChoice::AllowOnce,
+            None,
+            "desktop",
+        )
         .unwrap();
     answer.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(
@@ -984,7 +990,13 @@ fn a_call_a_person_allows_may_change_something() {
         std::thread::sleep(Duration::from_millis(5));
     }
     registry
-        .respond(&turn.turn_id, "ask-1", ApprovalChoice::AllowOnce, None)
+        .respond(
+            &turn.turn_id,
+            "ask-1",
+            ApprovalChoice::AllowOnce,
+            None,
+            "desktop",
+        )
         .unwrap();
     assert_eq!(
         answer.recv_timeout(Duration::from_secs(5)).unwrap(),

@@ -42,6 +42,10 @@ export type DaemonOp =
   | { op: "governance_hosts_grant"; project_id: string; host: string; kind?: "secret" | "lan"; port?: number; source_request_id?: string }
   | { op: "governance_hosts_revoke"; project_id: string; entry_id: string }
   | { op: "governance_hosts_clear"; project_id: string; entry_id: string }
+  // Remembered approval decisions, per project (omit project_id for every project), and
+  // removing one so Tamma asks again for that shape. Desktop only.
+  | { op: "governance_memory_list"; project_id?: string }
+  | { op: "governance_memory_remove"; entry_id: string }
   // Settings → Agents → Juice budget: US dollars the designer may spend per project, per
   // calendar month (UTC), without asking. 0 turns it off. Only the person sets it.
   | { op: "governance_design_budget_get"; project_id: string }
@@ -358,7 +362,11 @@ export type DaemonOp =
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 
-export type ApprovalDecisionWire = "allow_once" | "deny";
+/**
+ * `allow_always` / `deny_always` remember the decision for the request's command shape in its
+ * project; only a request that carries `remember` may be answered with them.
+ */
+export type ApprovalDecisionWire = "allow_once" | "deny" | "allow_always" | "deny_always";
 
 /** Where a prompt edit is kept: your edit on this computer, or one project's (in Tamma's settings). */
 export type PromptScope = "user" | "project";

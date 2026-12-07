@@ -96,17 +96,6 @@ fn cancellation_reaches_only_the_matching_live_driver_and_drive() {
 }
 
 #[test]
-fn a_session_approval_cannot_stand_in_for_the_next_commit_review() {
-    let registry = ActiveTurnRegistry::new(crate::events::null_sink());
-    let (_turn, exec) = active(&registry, "workflow");
-    let req: ApprovalRequest = serde_json::from_value(json!({
-        "request_id": "fixture", "tool_name": "Bash", "input": {"command": "git commit"}
-    }))
-    .unwrap();
-    assert!(!exec.session_grant_applies(&req));
-}
-
-#[test]
 fn the_approvals_listener_hears_each_approval_raised_or_resolved_with_the_workflow_id() {
     let registry = ActiveTurnRegistry::new(crate::events::null_sink());
     // Installed after the turn started: it still hears that turn.

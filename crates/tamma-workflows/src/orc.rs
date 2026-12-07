@@ -1769,6 +1769,7 @@ impl Workflows {
         repos.extend(root.map(|(_, path)| std::path::PathBuf::from(path)));
         let own_scope = Some(tamma_providers::own_scope::OwnScope { repos });
         let net = self.net_hosts_for(project);
+        let memory = self.approval_memory_for(project);
         let jev_description = (configured[JEV_REASONING_KEY] == true).then(|| {
             // The mode `jev.decide` enforces for this run (`orc_jev_decide`).
             match self.cfg.ports.decisions.context_mode(run_id) {
@@ -1836,7 +1837,7 @@ impl Workflows {
             out.push_str(&reading.text);
             out.push_str(&format!("{speaker}: {text}\n"));
             let commands = serde_json::from_value(configured["confirmed_commands"].clone()).unwrap_or_default();
-            Ok(OrcPrompt { text: out, policy: tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false, own_scope, net, ..Default::default() }, reading, context_chars })
+            Ok(OrcPrompt { text: out, policy: tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false, own_scope, net, memory, ..Default::default() }, reading, context_chars })
         })
     }
 

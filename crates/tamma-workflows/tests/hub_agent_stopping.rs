@@ -56,6 +56,20 @@ fn rig() -> Rig {
         "instance_id": "b", "driver": "codex", "models": ["m"],
     })))
     .unwrap();
+    // Registering starts each account's model discovery on its own thread. Wait for both, so
+    // what a turn may route to (an account's listed models, or its built-in catalog once
+    // discovery finds no live one) does not depend on how fast the first turn ran.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while hub.list(false)["accounts"]
+        .as_array()
+        .is_none_or(|a| a.len() != 2 || a.iter().any(|row| row["discovered_at_ms"].is_null()))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "model discovery did not finish"
+        );
+        std::thread::yield_now();
+    }
     for role in ["implementer", "planner", "reviewer"] {
         hub.set_chain(spec(json!({"chain": {
             "id": role, "scope": {"role": role},

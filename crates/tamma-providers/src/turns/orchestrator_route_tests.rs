@@ -977,7 +977,13 @@ fn f12_the_persons_answer_to_an_agent_question_carries_its_routing() {
         .on_event(TurnEvent::ApprovalRequested(ask_person_request()));
     assert!(carded(&turn, "ask-person"));
     run.registry
-        .respond(&turn.turn_id, "ask-person", ApprovalChoice::AllowOnce, None)
+        .respond(
+            &turn.turn_id,
+            "ask-person",
+            ApprovalChoice::AllowOnce,
+            None,
+            "desktop",
+        )
         .unwrap();
     let answers: Vec<Value> = run
         .audits()

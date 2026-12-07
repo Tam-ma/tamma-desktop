@@ -94,7 +94,12 @@ fn requests_report_the_service_that_could_not_start_after_runtime_shutdown() {
         ),
         (
             "usage task failed",
-            Box::pin(providers::dispatch(&state, "provider.usage.totals", None)),
+            Box::pin(providers::dispatch(
+                &state,
+                "test",
+                "provider.usage.totals",
+                None,
+            )),
         ),
         (
             "decision record task failed",

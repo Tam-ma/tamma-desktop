@@ -692,6 +692,9 @@ fn unreadable_opaque(
         arg_kinds: Vec::new(),
         opaque_cause: opaque.map(|(cause, _)| cause),
         text: opaque.and_then(|(_, text)| text).map(str::to_owned),
+        prefixed: false,
+        positionals: Vec::new(),
+        inline_code: false,
     }];
     cls
 }
@@ -745,6 +748,24 @@ pub struct PartDecision {
     /// a value, path or URL, which nothing recorded or sent may.
     #[serde(skip)]
     pub text: Option<String>,
+    /// A variable, wrapper or folder change stood in front of the program (`FOO=1 ls`,
+    /// `env PATH=/tmp ls`, `nohup ls`, `sudo ls`, `env -C dir ls`). Its value is not in the shape
+    /// and can change what runs, so such a part is never remembered
+    /// ([`crate::approval_memory::shape_key`]). Never serialized, so events stay as they were.
+    #[serde(skip)]
+    pub prefixed: bool,
+    /// The part's positional words as written (after the program and subcommand; an option's
+    /// value counts too). Values, so kept in memory only for the remembered-decision guard,
+    /// which refuses a wildcard, `.`, `..` or a folder ([`crate::approval_memory`]); never
+    /// serialized.
+    #[serde(skip)]
+    pub positionals: Vec<String>,
+    /// The part runs code given inline or on stdin, not from a file: a command-map `*.eval`
+    /// form (`node -e`, `node -p`, `python3 -c`, `perl -e`) or `*.stdin` form
+    /// (`echo … | python3 -`, `… | node`). The code is a value the shape can't see, so such a
+    /// part is never remembered ([`crate::approval_memory::shape_key`]). Never serialized.
+    #[serde(skip)]
+    pub inline_code: bool,
 }
 
 impl std::fmt::Debug for PartDecision {
@@ -761,6 +782,9 @@ impl std::fmt::Debug for PartDecision {
             arg_kinds,
             opaque_cause,
             text,
+            prefixed,
+            positionals,
+            inline_code,
         } = self;
         f.debug_struct("PartDecision")
             .field("command", command)
@@ -774,6 +798,10 @@ impl std::fmt::Debug for PartDecision {
             .field("arg_kinds", arg_kinds)
             .field("opaque_cause", opaque_cause)
             .field("has_text", &text.is_some())
+            .field("prefixed", prefixed)
+            // Values: only how many.
+            .field("positionals", &positionals.len())
+            .field("inline_code", inline_code)
             .finish()
     }
 }
@@ -5539,6 +5567,9 @@ fn classify_bash(
                 arg_kinds: Vec::new(),
                 opaque_cause: None,
                 text: None,
+                prefixed: false,
+                positionals: Vec::new(),
+                inline_code: false,
             }];
             return cls;
         }
@@ -5681,6 +5712,9 @@ fn classify_bash(
                             arg_kinds: Vec::new(),
                             opaque_cause: None,
                             text: None,
+                            prefixed: false,
+                            positionals: Vec::new(),
+                            inline_code: false,
                         });
                     }
                     continue;
@@ -5811,6 +5845,9 @@ fn classify_bash(
             arg_kinds: Vec::new(),
             opaque_cause: None,
             text: None,
+            prefixed: false,
+            positionals: Vec::new(),
+            inline_code: false,
         });
     }
     for p in parts.iter_mut().filter(|p| p.action_id == SHELL_OPAQUE) {
@@ -6355,6 +6392,9 @@ fn redirect_parts(
             arg_kinds: Vec::new(),
             opaque_cause: None,
             text: None,
+            prefixed: false,
+            positionals: Vec::new(),
+            inline_code: false,
         });
     }
 }
@@ -6486,6 +6526,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
             cls.level,
         )
     });
+    let shape_subcommand_given = shape.subcommand.is_some();
     let fallback = matches!(cls.matched_by, MatchedBy::Fallback)
         && (is_r3_fallback_action(&cls.action_id) || cls.action_id == "unknown");
     // An env prefix or an elevated wrapper disqualifies the map but is not opaque: it keeps the
@@ -6552,7 +6593,43 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         arg_kinds: shape.arg_kinds,
         opaque_cause,
         text: Some(text.to_owned()),
+        prefixed: !stripped.env_assignments.is_empty()
+            || stripped.saw_nohup
+            || stripped.stripped_wrapper
+            || stripped.elevated
+            || stripped.chdir_override.is_some(),
+        positionals: positional_words(&stripped.argv, shape_subcommand_given),
+        inline_code: cls.matched_form_id.as_deref().is_some_and(runs_inline_code),
     }
+}
+
+/// A command-map form whose program text is inline or piped in: `*.eval` (`node -e`/`-p`,
+/// `python3 -c`, `perl -e`) or `*.stdin` (`… | python3 -`, `… | node`).
+fn runs_inline_code(form_id: &str) -> bool {
+    form_id.ends_with(".eval") || form_id.ends_with(".stdin")
+}
+
+/// The words [`build_command_shape`] counts as `positional`, as written: after the program
+/// (and its subcommand, when the shape names one), every word that is not an option, every
+/// word after `--`, and the value of a `--name=value` option.
+fn positional_words(argv: &[String], has_subcommand: bool) -> Vec<String> {
+    let mut after_dd = false;
+    argv.iter()
+        .skip(if has_subcommand { 2 } else { 1 })
+        .filter_map(|tok| {
+            if !after_dd && tok == "--" {
+                after_dd = true;
+                return None;
+            }
+            if after_dd || !tok.starts_with('-') || tok == "-" {
+                return Some(tok.clone());
+            }
+            // A value after `=` (`--target-dir=sub`) is an argument too.
+            tok.strip_prefix("--")
+                .and_then(|t| t.split_once('='))
+                .map(|(_, v)| v.to_owned())
+        })
+        .collect()
 }
 
 /// Evaluates env assignments (prefix `VAR=val cmd`, `env VAR=val cmd`, `export VAR=val`) against
@@ -12694,7 +12771,9 @@ impl MatcherFormHost<'_> {
         allow_repo_git_config: bool,
         allow_read_roots: bool,
     ) -> bool {
-        if value.is_empty() || self.eff_ctx.is_path_budget_exceeded() {
+        // A word that starts with `-` is an option, or stdin (`-`), never a project file: the
+        // load-time `lexical_path_ok` refuses it too. A file named `-x` is written `./-x`.
+        if value.is_empty() || value.starts_with('-') || self.eff_ctx.is_path_budget_exceeded() {
             return false;
         }
         let cwd = self
@@ -20956,6 +21035,7 @@ mod tests {
             assert!(!is_in_simple_subset(c), "{c}");
         }
     }
+
 }
 
 #[cfg(test)]

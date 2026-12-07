@@ -9,7 +9,7 @@
 use serde_json::json;
 use tamma_core::act_events as act;
 use tamma_providers::approvals::{
-    disables_sandbox, session_grant_key, without_sandbox_escape, ReadPolicy, SANDBOX_OFF_ACTION,
+    disables_sandbox, without_sandbox_escape, ReadPolicy, SANDBOX_OFF_ACTION,
 };
 use tamma_providers::driver::{ApprovalRequest, TurnEvent};
 use tamma_providers::turns::replay_turn;
@@ -143,8 +143,20 @@ fn flagged_and_plain_commands_produce_the_same_decision_and_audit_across_dials()
             "dial {dial}"
         );
     }
-    // Because the flag is stripped before execution, both share the same session grant key.
-    assert_eq!(session_grant_key(&flagged), session_grant_key(&plain));
+    // Because the flag is stripped before execution, a remembered decision for the command
+    // answers it with or without the flag: both have the same key.
+    let key = |r: &ApprovalRequest| {
+        let p = policy(0, true);
+        p.memory_key(
+            Some(root.path()),
+            r,
+            &p.classify_decision("", "", Some(root.path()), r),
+        )
+        .ok()
+        .map(|k| k.key)
+    };
+    assert!(key(&plain).is_some());
+    assert_eq!(key(&flagged), key(&plain));
 }
 
 #[test]

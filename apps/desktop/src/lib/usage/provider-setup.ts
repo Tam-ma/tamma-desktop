@@ -192,6 +192,11 @@ export interface PendingApproval {
   /** The Orchestrator passed this agent's ask to the person: who asked and why. */
   routing?: ApprovalRouting;
   hint?: { run: number; ask: number; refuse: number };
+  /**
+   * The request can be remembered for its project: `shape` is the value-free command shape
+   * "Always allow" / "Always refuse" would remember. Absent: the request can never be remembered.
+   */
+  remember?: { shape: string };
   /** Hosts the person may approve for the project with "Allow and remember" (H6). */
   netGrant?: NetGrantHost[];
   /** What the project check in this request runs that changed since it was pinned. */
@@ -355,8 +360,9 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const hint = approvalHint(p["hint"]);
       const changes = checkChanges(p["check_changes"]);
       const grant = netGrant(p["net_grant"]);
+      const shape = s(obj(p["remember"])["shape"]).trim();
       const routing = approvalRouting(p["routing"]);
-      return [{ ...(routing ? { routing } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      return [{ ...(routing ? { routing } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(shape ? { remember: { shape } } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }
