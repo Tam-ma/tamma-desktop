@@ -749,10 +749,11 @@ fn env_runs_nothing<S: AsRef<str>>(args: &[S]) -> bool {
             continue;
         }
         if a == "--split-string" {
-            return !cleared && split_runs_nothing("", &args[i..]);
+            return !cleared && split_runs_nothing(None, &args[i..]);
         }
         if let Some(payload) = a.strip_prefix("--split-string=") {
-            return !cleared && split_runs_nothing(payload, &args[i..]);
+            // `--split-string=` splits an empty string; the next word is not its string.
+            return !cleared && split_runs_nothing(Some(payload), &args[i..]);
         }
         match a {
             "--unset" | "--chdir" => i += 1,
@@ -772,7 +773,8 @@ fn env_runs_nothing<S: AsRef<str>>(args: &[S]) -> bool {
                             break;
                         }
                         'S' => {
-                            return !cleared && split_runs_nothing(after, &args[i..]);
+                            let attached = (!after.is_empty()).then_some(after);
+                            return !cleared && split_runs_nothing(attached, &args[i..]);
                         }
                         _ => {}
                     }
@@ -794,21 +796,22 @@ fn env_runs_nothing<S: AsRef<str>>(args: &[S]) -> bool {
     !cleared
 }
 
-/// `env -S STRING`: `attached` is what follows `-S` in the same word (empty when the string
-/// is the next word); `rest` the words after. The shell's quotes come off first, then `env`
+/// `env -S STRING`: `attached` is what follows the option in the same word (`-S'…'`,
+/// `--split-string=…`; `None` when the string is the next word); `rest` the words after. The shell's quotes come off first, then `env`
 /// splits the string itself (its own quotes, `\` escapes, and `#` comments), and the words
 /// it makes act as more `env` arguments.
-fn split_runs_nothing<S: AsRef<str>>(attached: &str, rest: &[S]) -> bool {
-    let raw = std::iter::once(attached)
-        .chain(rest.iter().map(AsRef::as_ref))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut outer = shell_words(&raw, false);
-    // `env -S` with nothing after it splits an empty string.
-    let payload = if outer.is_empty() {
-        String::new()
-    } else {
-        outer.remove(0)
+fn split_runs_nothing<S: AsRef<str>>(attached: Option<&str>, rest: &[S]) -> bool {
+    let rest_raw = rest.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(" ");
+    let (payload, outer) = match attached {
+        // An empty attached string (`--split-string=`): the words after are not part of it.
+        Some("") => (String::new(), shell_words(&rest_raw, false)),
+        _ => {
+            // Attached text may run on into the next words (`-S'-u FOO'`): the string is the
+            // first word once the shell's quotes come off. `env -S` alone splits "".
+            let raw = attached.map_or(rest_raw.clone(), |t| format!("{t} {rest_raw}"));
+            let mut words = shell_words(&raw, false).into_iter();
+            (words.next().unwrap_or_default(), words.collect())
+        }
     };
     let mut words = shell_words(&payload, true);
     words.extend(outer);
@@ -816,7 +819,8 @@ fn split_runs_nothing<S: AsRef<str>>(attached: &str, rest: &[S]) -> bool {
 }
 
 /// Splits `text` into words the way a shell would: whitespace separates, `'…'` is literal,
-/// `"…"` and a bare `\` escape. With `comments`, an unquoted word starting with `#` ends it.
+/// a bare `\` escapes any character, and inside `"…"` only before `"`, `\`, `$`, `` ` `` or
+/// a newline (elsewhere it stays, as in `"hello\ world"`). With `comments`, an unquoted word starting with `#` ends it.
 /// An empty quoted word (`""`) is kept.
 fn shell_words(text: &str, comments: bool) -> Vec<String> {
     let mut words = Vec::new();
@@ -846,11 +850,14 @@ fn shell_words(text: &str, comments: bool) -> Vec<String> {
                 while let Some(q) = chars.next() {
                     match q {
                         '"' => break,
-                        '\\' => {
-                            if let Some(e) = chars.next() {
+                        '\\' => match chars.next() {
+                            Some(e @ ('"' | '\\' | '$' | '`' | '\n')) => word.push(e),
+                            Some(e) => {
+                                word.push('\\');
                                 word.push(e);
                             }
-                        }
+                            None => word.push('\\'),
+                        },
                         _ => word.push(q),
                     }
                 }
@@ -1338,6 +1345,11 @@ mod tests {
             "env -S 'printenv'",
             "env -S 'env -u FOO'",
             "env -S",
+            // Inside "…" a backslash stays unless it escapes `"`, `\\`, `$` or a backquote.
+            "env -S \"FOO=hello\\ world\"",
+            // `--split-string=` splits an empty string; the next word is an assignment.
+            "env --split-string= 'FOO=1 cargo'",
+            "env --split-string= FOO=1",
         ] {
             assert!(reads_secret_env(c), "{c}");
         }
@@ -1351,6 +1363,8 @@ mod tests {
             "env -S 'FOO=\"a b\" cargo test'",
             "env -S 'cargo test # with a comment'",
             "env -S 'env cargo test'",
+            "env --split-string= cargo test",
+            "env -S \"FOO=a\\ b cargo test\"",
             "pwsh -c 'echo ${env:TEMP}'",
             "pwsh -c 'echo ${env:APP-HOME}'",
             "pwsh -c 'echo $env:TEMP'",

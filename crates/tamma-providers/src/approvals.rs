@@ -5586,11 +5586,17 @@ pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
     })
 }
 
-/// `command` without its shell comments: from an unquoted `#` that starts a word to the end
-/// of that line. Quotes (`'…'`, `"…"`) and `\` escapes are respected, so `echo "a #b"` and
-/// `echo a\#b` keep their text.
+/// `command` without its shell comments: from an unquoted `#` that starts a word (after
+/// whitespace or `;`, `|`, `&`) to the end of that line. Quotes (`'…'`, `"…"`) and `\` escapes
+/// are respected, so `echo "a #b"` and `echo a\#b` keep their text. Anything whose quoting
+/// this can't follow exactly (`$'…'`, heredocs, backquotes, `$(…)` or `${…}` inside `"…"`)
+/// is left whole: nothing is dropped that might run.
 fn without_shell_comments(command: &str) -> std::borrow::Cow<'_, str> {
-    if !command.contains('#') {
+    if !command.contains('#')
+        || command.contains("$'")
+        || command.contains("<<")
+        || command.contains('`')
+    {
         return std::borrow::Cow::Borrowed(command);
     }
     let mut out = String::with_capacity(command.len());
@@ -5604,6 +5610,10 @@ fn without_shell_comments(command: &str) -> std::borrow::Cow<'_, str> {
         } else if double {
             match c {
                 '"' => double = false,
+                '$' if matches!(chars.peek(), Some('(' | '{')) => {
+                    // Nested quoting inside the string: don't guess.
+                    return std::borrow::Cow::Borrowed(command);
+                }
                 '\\' => {
                     out.push(c);
                     if let Some(e) = chars.next() {
@@ -5637,7 +5647,7 @@ fn without_shell_comments(command: &str) -> std::borrow::Cow<'_, str> {
             }
         }
         out.push(c);
-        word_start = !single && !double && (c.is_whitespace() || ";|&()".contains(c));
+        word_start = !single && !double && (c.is_whitespace() || ";|&".contains(c));
     }
     std::borrow::Cow::Owned(out)
 }
@@ -7188,6 +7198,19 @@ mod tests {
             // A comment never hides a real read before it.
             ("Bash", json!({"command": "cat .env # just looking"})),
             ("Bash", json!({"command": "echo '#' && cat .env"})),
+            // A `#` right after `)` is not a comment; nested or ANSI-C quoting is left whole.
+            ("Bash", json!({"command": "echo $(echo a)# && cat .env"})),
+            ("Bash", json!({"command": "echo $((1))# && cat .env"})),
+            (
+                "Bash",
+                json!({"command": "echo \"$(echo \" # \")\" && cat .env"}),
+            ),
+            (
+                "Bash",
+                json!({"command": "echo \"${x:-\" # \"}\" && cat .env"}),
+            ),
+            ("Bash", json!({"command": "echo $'\\'' ' # ' && cat .env"})),
+            ("Bash", json!({"command": "echo `echo #` && cat .env"})),
         ] {
             let r = req(tool, &input);
             assert!(reads_secret_file(&r), "{input}");
