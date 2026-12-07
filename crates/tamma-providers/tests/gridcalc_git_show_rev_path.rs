@@ -82,6 +82,7 @@ static RUN: LazyLock<Run> = LazyLock::new(|| {
     std::fs::write(project.join(".env"), "TOKEN=1\n").unwrap();
     std::fs::write(project.join("subdir/.env.local"), "TOKEN=1\n").unwrap();
     std::fs::write(project.join("SPEC.md"), "# Spec\n\nMore.\n").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(HOME.join("outside"), project.join("symlink_out")).unwrap();
     git(&project, &["add", "-A"]);
     git(&project, &["commit", "-qm", "base"]);
@@ -234,13 +235,19 @@ fn rev_path_outside_the_run_or_the_checkout_asks() {
         "git show {BASE7}:/etc/passwd",
         "git show :0:SPEC.md",
         "git show :/secret",
-        "git show {BASE7}:symlink_out",
-        "git show {BASE7}:symlink_out/x",
         "git show {BASE7}:SPEC.md -- SPEC.md",
         "git show {BASE7}:SPEC.md HEAD:SPEC.md",
         "git show main:SPEC.md",
         "git show HEAD@{1}:SPEC.md",
         "git show {BASE7}:SPEC.md:x",
+    ] {
+        RUN.asks(line);
+    }
+    // A symlink in the checkout, even one git's commit holds as a link, is not followed.
+    #[cfg(unix)]
+    for line in [
+        "git show {BASE7}:symlink_out",
+        "git show {BASE7}:symlink_out/x",
     ] {
         RUN.asks(line);
     }
