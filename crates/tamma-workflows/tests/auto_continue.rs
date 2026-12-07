@@ -33,12 +33,9 @@ fn recording_waker(wf: &Workflows) -> Woken {
     woken
 }
 
-/// The benchmark's failure: the reviewer's provider answered "Model is unavailable".
-fn model_unavailable() -> Scripted {
-    fail(
-        Some("unknown"),
-        "Upstream request failed: Model is unavailable.",
-    )
+/// A provider failure Tamma could not put a kind on.
+fn provider_error() -> Scripted {
+    fail(Some("unknown"), "Upstream request failed: internal error.")
 }
 
 /// A provider turn that failed with `reason` (`None`: a provider failure with no kind).
@@ -119,7 +116,7 @@ fn a_run_that_fails_once_for_a_provider_error_continues_by_itself_to_the_end() {
         let wf = opened(&h);
         h.agent.push(
             DocumentTypeKey::Review,
-            fail(reason, "Upstream request failed: Model is unavailable"),
+            fail(reason, "Upstream request failed: internal error"),
         );
 
         let run = start(&wf, &repo);
@@ -143,6 +140,36 @@ fn a_run_that_fails_once_for_a_provider_error_continues_by_itself_to_the_end() {
 }
 
 #[test]
+fn a_model_the_account_cannot_use_is_not_asked_for_again() {
+    // The hub already moved past every account that could not use the model; running the
+    // step again would ask the same account for the same model.
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    let woken = recording_waker(&wf);
+    project_folder(&wf, &repo);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.agent.push(
+        DocumentTypeKey::Review,
+        fail(
+            Some("model_unavailable"),
+            "Upstream request failed: Model is unavailable.",
+        ),
+    );
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(h.events_of("WORKFLOW.RUN.RESUMED").is_empty());
+    assert!(notes(&h, "run.auto_continued").is_empty());
+    assert_eq!(
+        woken.lock().unwrap().len(),
+        1,
+        "the Orchestrator is woken to fix the cause"
+    );
+}
+
+#[test]
 fn a_step_that_keeps_failing_stops_at_the_cap_and_says_why() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
@@ -151,7 +178,7 @@ fn a_step_that_keeps_failing_stops_at_the_cap_and_says_why() {
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     for _ in 0..=AUTO_CONTINUE_LIMIT {
-        h.agent.push(DocumentTypeKey::Review, model_unavailable());
+        h.agent.push(DocumentTypeKey::Review, provider_error());
     }
 
     let run = start(&wf, &repo);
@@ -208,6 +235,84 @@ fn no_account_for_the_step_stops_at_once_and_says_why() {
     let stopped = notes(&h, "run.stopped");
     assert_eq!(stopped.len(), 1, "{stopped:?}");
     assert!(stopped[0].contains("No account can run"), "{}", stopped[0]);
+    assert_eq!(failed_wakes(&h)[0]["must_ask"], true);
+}
+
+/// Only a much weaker model is left for the step (#540): the run stops at once and the person
+/// is asked. Tamma never continues it by itself, and the Orchestrator may not resume it.
+#[test]
+fn only_a_weaker_model_left_stops_at_once_and_asks_the_person() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = opened(&h);
+    let woken = recording_waker(&wf);
+    h.agent.push(
+        DocumentTypeKey::Review,
+        fail(
+            Some(tamma_workflows::ports::WEAKER_MODEL_ONLY),
+            "Only a much weaker model is left in chain `c`.",
+        ),
+    );
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(resumed_by(&h).is_empty());
+    assert!(notes(&h, "run.auto_continued").is_empty());
+    let stopped = notes(&h, "run.stopped");
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert!(
+        stopped[0].contains("Only a much weaker model is left for the"),
+        "{}",
+        stopped[0]
+    );
+    let wakes = failed_wakes(&h);
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0]["must_ask"], true, "{}", wakes[0]);
+    // The Orchestrator's wake-up turn may not resume the run: the person decides.
+    let wake = woken.lock().unwrap()[0].1.clone();
+    h.chat.push(reply(
+        "Resuming it.",
+        &[(
+            "workflow.resume",
+            json!({"workflow_id": run["workflow_id"]}),
+        )],
+    ));
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "denied", "{out}");
+    assert!(h.events_of("WORKFLOW.RUN.RESUMED").is_empty());
+}
+
+/// The step's prompt fits no available model's window (#540): the run stops at once with the
+/// hub's words (tokens needed, the largest window, what to do), never continued by Tamma and
+/// never with reset-credit advice.
+#[test]
+fn a_prompt_too_big_for_every_model_stops_at_once_with_the_hub_words() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = opened(&h);
+    let words = "The prompt needs about 20000 tokens but the largest available model in chain `c` holds 8192: shorten the prompt or rank a larger-window model by name in Settings → Agents → Roles. `ollama` (needs about 20000 tokens; window 8192).";
+    h.agent.push(
+        DocumentTypeKey::Review,
+        fail(Some(tamma_workflows::ports::CONTEXT_TOO_SMALL), words),
+    );
+
+    let run = start(&wf, &repo);
+
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(resumed_by(&h).is_empty());
+    assert!(notes(&h, "run.auto_continued").is_empty());
+    let stopped = notes(&h, "run.stopped");
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert!(
+        stopped[0].contains("Tamma stopped the run at the"),
+        "{}",
+        stopped[0]
+    );
+    assert!(
+        stopped[0].contains("needs about 20000 tokens"),
+        "{}",
+        stopped[0]
+    );
+    assert!(!stopped[0].contains("Redeem"), "{}", stopped[0]);
     assert_eq!(failed_wakes(&h)[0]["must_ask"], true);
 }
 
@@ -298,7 +403,7 @@ fn before_the_tutorial_is_finished_the_run_is_not_continued() {
     recording_waker(&wf);
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
-    h.agent.push(DocumentTypeKey::Findings, model_unavailable());
+    h.agent.push(DocumentTypeKey::Findings, provider_error());
 
     // Until then Tamma asks before every step: the person allows each one.
     let mut run = start(&wf, &repo);
@@ -318,7 +423,7 @@ fn before_the_tutorial_is_finished_the_run_is_not_continued() {
 /// The daemon stops after the failure is recorded and before Tamma resumes the run.
 fn stopped_before_the_resume(h: &Harness, repo: &std::path::Path) -> String {
     let wf = opened(h);
-    h.agent.push(DocumentTypeKey::Review, model_unavailable());
+    h.agent.push(DocumentTypeKey::Review, provider_error());
     h.faults.arm("workflow.auto_continue.before_resume", 1);
     let err = wf
         .workflow_start(
@@ -383,7 +488,7 @@ fn a_persons_resume_before_tamma_resumes_the_run_is_the_only_resume() {
 fn a_cleanup_that_fails_still_continues_the_run() {
     let (h, repo) = Harness::new().with_git();
     let wf = opened(&h);
-    h.agent.push(DocumentTypeKey::Review, model_unavailable());
+    h.agent.push(DocumentTypeKey::Review, provider_error());
     h.faults.arm("workflow.failed.remove", 1);
 
     let run = start(&wf, &repo);
@@ -403,7 +508,7 @@ fn a_resume_that_fails_stops_the_run_out_loud() {
     let woken = recording_waker(&wf);
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
-    h.agent.push(DocumentTypeKey::Review, model_unavailable());
+    h.agent.push(DocumentTypeKey::Review, provider_error());
     h.faults.arm("workflow.auto_continue.resume", 1);
 
     let run = start(&wf, &repo);
@@ -443,7 +548,7 @@ fn project_folder(wf: &Workflows, repo: &std::path::Path) {
 
 fn reply(text: &str, calls: &[(&str, Value)]) -> ChatReply {
     ChatReply {
-        model: None,
+        models: Default::default(),
         text: text.into(),
         tool_calls: calls
             .iter()

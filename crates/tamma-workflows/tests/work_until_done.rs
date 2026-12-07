@@ -5,7 +5,8 @@
 //! - Unconfirmed test commands are NEVER executed (even when `person: false` or declined),
 //!   yet runs still proceed to completion instead of rejecting at `implement`.
 //! - Coding/debug devruns exceed old retry/debug/step caps and keep working until green;
-//!   debug handoff retries instead of aborting; devrun `blocked` never falsely claims
+//!   a debug hand-off that confirms a root cause retries green (one that ends without one
+//!   escalates the coding run: see `roombook_v0151_devruns.rs`); devrun `blocked` never falsely claims
 //!   "ended without a change" or rejects the parent workflow.
 //! - Requirements `Verdict::Escalate` / `needsPerson` never cancels parent work; stale
 //!   `earlier.open_points` are not re-injected when settled; `WRITE` prompt forbids placing
@@ -128,7 +129,7 @@ impl ScriptedReqModel {
             "write" => json!({
                 "issueId": "local",
                 "summary": "Clear summary.",
-                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Feature works."}],
+                "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Feature works.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
                 "outOfScope": [],
                 "assumptions": [],
                 "openPoints": []
@@ -303,7 +304,7 @@ fn coding_and_debug_devruns_exceed_old_retry_and_debug_caps_until_green() {
             {"id": "run", "status": "done", "evidence": "ran calc"},
             {"id": "logs", "status": "done", "evidence": "clean logs"},
             {"id": "traces", "status": "n/a", "evidence": "no tracing"},
-            {"id": "data", "status": "n/a", "evidence": "no data"}
+            {"id": "data", "status": "n/a", "evidence": "no data", "na": {"kind": "no_write_or_fail_path"}}
         ]}),
     );
     dev_agent.on(
@@ -813,7 +814,7 @@ fn requirements_write_does_not_reinject_stale_earlier_open_points_when_settled()
         json!({
             "issueId": "local",
             "summary": "Multi-currency with settled rounding and audit rules.",
-            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Multi-currency works."}],
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Multi-currency works.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
             "outOfScope": [],
             "assumptions": [],
             "openPoints": []
@@ -1390,7 +1391,7 @@ fn requirements_default_max_rounds_caps_questions_to_one_round() {
         json!({
             "issueId": "local",
             "summary": "Sort grid rows with empty cells last.",
-            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Empty cells sort last."}],
+            "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Empty cells sort last.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
             "outOfScope": [],
             "assumptions": ["Use standard Unicode code-point string comparison."],
             "openPoints": []
@@ -1582,7 +1583,7 @@ fn revised_start_proposal_supersedes_earlier_pending_proposal() {
 
     let push_proposal = |brief: &str| {
         h.chat.push(ChatReply {
-            model: None,
+            models: Default::default(),
             text: format!("Proposing: {brief}"),
             tool_calls: vec![ToolCall {
                 tool: "workflow.start".into(),

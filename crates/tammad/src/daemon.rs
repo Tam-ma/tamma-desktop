@@ -943,6 +943,14 @@ async fn cleanup_failed_start(
         let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
     }
     close_act_sink(act_sink).await;
+    close_store(&state).await;
+}
+
+/// Closes the store, after the answered approvals' records still queued are written to it
+/// (what it refuses stays in the journal for the next start).
+async fn close_store(state: &Arc<ServerState>) {
+    let turns = state.turns.clone();
+    let _ = tokio::task::spawn_blocking(move || turns.close_store()).await;
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
 }
@@ -1274,7 +1282,18 @@ async fn open_workflows(
                 hub.clone(),
                 turns.clone(),
             ));
-            cfg.ports.chat = Arc::new(tamma_workflows::ports::HubChat::new(hub.clone(), turns));
+            let chat: Arc<dyn tamma_workflows::ports::ChatModel> = Arc::new(
+                tamma_workflows::ports::HubChat::new(hub.clone(), turns.clone()),
+            );
+            // Unclear agent asks go to the Orchestrator's model, each on its own turn key.
+            turns.set_approval_judge(
+                Arc::new(tamma_workflows::ports::ChatJudge::new(
+                    chat.clone(),
+                    turns.clone(),
+                )),
+                tamma_providers::orchestrator_judge::JUDGE_DEADLINE,
+            );
+            cfg.ports.chat = chat;
         }
     }
     cfg.ports.agent_pids = agent_pids;
@@ -1342,6 +1361,20 @@ async fn open_workflows(
                     if let Some(wf) = weak.upgrade() {
                         if let Err(e) = wf.orc_wake(&project_id, &message_id) {
                             tracing::warn!(error = %e, "wake-up failed");
+                        }
+                    }
+                });
+            }));
+            // The Orchestrator's side tasks run on background threads of their own, so its
+            // turn never waits for one and a switch or the next message is never held.
+            let quest_handle = tokio::runtime::Handle::current();
+            let quest_weak = Arc::downgrade(&wf);
+            wf.set_side_quest_runner(Arc::new(move |project_id: String, quest_id: String| {
+                let weak = quest_weak.clone();
+                quest_handle.spawn_blocking(move || {
+                    if let Some(wf) = weak.upgrade() {
+                        if let Err(e) = wf.run_side_quest(&project_id, &quest_id) {
+                            tracing::warn!(project_id, quest_id, error = %e, "background thread failed");
                         }
                     }
                 });
@@ -1908,8 +1941,7 @@ async fn serve(
         let _ = tokio::task::spawn_blocking(move || context.shutdown()).await;
     }
     close_act_sink(act_sink).await;
-    let store = state.store.clone();
-    let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
+    close_store(&state).await;
     listener.cleanup();
     tracing::info!("tammad stopped");
     if config.hold_lock_after_drain {

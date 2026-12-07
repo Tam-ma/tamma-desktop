@@ -20,18 +20,20 @@
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tamma_core::loopback_requests::{RefusalLog, RequestHead, RequestHeads};
 use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tamma_computer_use::browser::{
-    backend::origin_of, BackendKind, BrowserBroker, HeadlessChromiumBackend, PageVisualAudit,
+    backend::origin_of, BackendKind, BrowserBroker, HeadlessChromiumBackend, OriginSecret,
+    PageVisualAudit,
 };
 use tamma_computer_use::redact::{scrub_text, strip_url_credentials};
 use tamma_decide::StageKind;
@@ -73,8 +75,13 @@ const PREVIEW_START_TIMEOUT: Duration = Duration::from_secs(15);
 /// verbatim in approval prompts. Commands beyond this limit are refused outright in plain words
 /// so no middle or trailing payload can ever be hidden.
 pub const MAX_PREVIEW_COMMAND_LEN: usize = 512;
-/// Maximum concurrent worker threads serving requests on the local loopback static preview server.
-const MAX_STATIC_SERVER_WORKERS: usize = 16;
+/// How long a connection to the static preview server may take to send its request head.
+const PREVIEW_REQUEST_WINDOW: Duration = Duration::from_secs(2);
+/// Connections the static preview server holds while their heads arrive; past this the oldest
+/// are closed first ([`RequestHeads`]).
+const MAX_PREVIEW_PENDING: usize = 64;
+/// At most one log line per this long for requests the preview server refused.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Per-project activation mode for visual UI testing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1009,16 +1016,29 @@ pub enum AppUnderTest {
     PreviewProcess(PreviewProcessGuard),
     StaticServer {
         stop: Arc<AtomicBool>,
-        addr: std::net::SocketAddr,
         handle: Option<std::thread::JoinHandle<()>>,
+        /// The header only the screen check's browser sends it.
+        secret: OriginSecret,
+        /// Tamma's own port while it serves: a turn starting meanwhile keeps commands off it.
+        _registered: tamma_core::tamma_ports::TammaPortGuard,
     },
+}
+
+impl AppUnderTest {
+    /// The header the screen check's browser must add to every request to this app (the static
+    /// preview server's secret); `None` when the app takes none.
+    pub fn origin_secret(&self) -> Option<OriginSecret> {
+        match self {
+            AppUnderTest::StaticServer { secret, .. } => Some(secret.clone()),
+            AppUnderTest::ExternalUrl | AppUnderTest::PreviewProcess(_) => None,
+        }
+    }
 }
 
 impl Drop for AppUnderTest {
     fn drop(&mut self) {
-        if let AppUnderTest::StaticServer { stop, addr, handle } = self {
+        if let AppUnderTest::StaticServer { stop, handle, .. } = self {
             stop.store(true, Ordering::SeqCst);
-            let _ = TcpStream::connect_timeout(addr, Duration::from_millis(100));
             if let Some(h) = handle.take() {
                 let _ = h.join();
             }
@@ -1113,7 +1133,7 @@ fn scrub_arg_for_prompt(arg: &str) -> String {
 ///   (`U+2066..=U+2069`), zero-width/BOM markers, and Unicode tag characters;
 /// - Invisible filler / default-ignorable characters (`U+034F`, Hangul fillers `U+115F..=U+1160`,
 ///   `U+3164`, `U+FFA0`, Khmer vowel inherents, Braille blank `U+2800`, variation selectors).
-fn is_unsafe_prompt_unicode(c: char) -> bool {
+pub(crate) fn is_unsafe_prompt_unicode(c: char) -> bool {
     c.is_control()
         || (c.is_whitespace() && c != ' ')
         || matches!(
@@ -1213,16 +1233,19 @@ pub fn is_loopback_url(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+/// The project's folder of built pages, as its real path, never one outside the project (a
+/// `dist` linked elsewhere is skipped): a command of the turn can reach the preview server.
 fn find_static_index_dir(inspect_root: Option<&Path>) -> Option<PathBuf> {
-    let root = inspect_root?;
+    let root = std::fs::canonicalize(inspect_root?).ok()?;
     [
-        root.to_path_buf(),
+        root.clone(),
         root.join("dist"),
         root.join("build"),
         root.join("public"),
     ]
     .into_iter()
-    .find(|candidate| candidate.join("index.html").is_file())
+    .filter_map(|candidate| std::fs::canonicalize(candidate).ok())
+    .find(|candidate| candidate.starts_with(&root) && candidate.join("index.html").is_file())
 }
 
 fn describe_interactions_for_gate(interactions: &[VisualInteraction]) -> String {
@@ -1783,7 +1806,7 @@ impl Workflows {
         )?;
 
         // Start or locate the app under test.
-        let (target_url, _app_guard) = match resolve_app_under_test(
+        let (target_url, app_guard) = match resolve_app_under_test(
             preview_url,
             preview_command,
             inspect_root,
@@ -1813,7 +1836,9 @@ impl Workflows {
             &artifacts_dir,
             stage_approved_by_user,
             has_preview_command,
+            app_guard.origin_secret(),
         )?;
+        drop(app_guard);
         self.finish_visual_verify(wf, stage_id, result)
     }
 
@@ -1830,6 +1855,7 @@ impl Workflows {
         artifacts_dir: &Path,
         stage_approved_by_user: bool,
         has_preview_command: bool,
+        origin_secret: Option<OriginSecret>,
     ) -> Result<VisualVerifyResult> {
         let mut governed_actions = vec![ACTION_VISUAL_VERIFY.to_owned()];
         if has_preview_command {
@@ -1841,7 +1867,11 @@ impl Workflows {
         governed_actions.push(ACTION_BROWSER_OPEN.to_owned());
 
         let thread_id = format!("{}:{stage_id}", wf.workflow_id);
-        let session = match broker.open_headless_session(&thread_id, Some(target_url.to_owned())) {
+        let session = match broker.open_headless_session_with_secret(
+            &thread_id,
+            Some(target_url.to_owned()),
+            origin_secret,
+        ) {
             Ok(s) => s,
             Err(e) => {
                 if e.message.contains("no Chromium-based browser binary") {
@@ -1856,7 +1886,7 @@ impl Workflows {
                     .as_ref()
                     .and_then(|d| d["browser_launch_failed"].as_bool())
                     == Some(true)
-                    || e.message.contains("DevToolsActivePort")
+                    || e.message.contains("DevTools pipe")
                     || e.message.contains("exited before opening CDP")
                     || e.message.contains("failed to launch headless browser");
                 if launch_failed {
@@ -2721,70 +2751,157 @@ fn probe_loopback_ready(url: &str) -> bool {
 }
 
 fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTest), String> {
-    let listener = TcpListener::bind("127.0.0.1:0")
+    // Fixed now: a folder swapped for a link later can't move what is served.
+    let root = std::fs::canonicalize(&root)
+        .map_err(|e| format!("static preview folder unavailable: {e}"))?;
+    let listener = tamma_core::loopback_requests::bind_loopback()
         .map_err(|e| format!("failed to bind static preview server: {e}"))?;
     let addr = listener
         .local_addr()
         .map_err(|e| format!("static preview local_addr: {e}"))?;
+    // Tamma's own port from now on: a turn's next command is denied it.
+    let registered = tamma_core::tamma_ports::register_tamma_port(addr.port());
+    // Only the screen check's browser sends this; a command that reaches the port anyway (one
+    // that started before it opened) gets nothing.
+    let access = PreviewAccess::new();
+    let secret = OriginSecret {
+        origin: format!("http://127.0.0.1:{}", addr.port()),
+        header: PREVIEW_HEADER.to_owned(),
+        value: access.token.clone(),
+    };
+    let browser_url = format!("{}/", secret.origin);
+    // Every connection's request head is read without blocking, so connections that say
+    // nothing or a byte at a time (anything on this computer may connect) never hold up the
+    // browser's, and a flood of them never drops a request that has arrived.
+    let mut pending = RequestHeads::new(listener, PREVIEW_REQUEST_WINDOW, MAX_PREVIEW_PENDING)
+        .map_err(|e| format!("static preview server: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
-    let active_workers = Arc::new(AtomicUsize::new(0));
-    let handle = std::thread::spawn(move || {
-        struct WorkerSlot(Arc<AtomicUsize>);
-        impl Drop for WorkerSlot {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        for stream in listener.incoming().flatten() {
-            if stop_flag.load(Ordering::SeqCst) {
-                break;
-            }
-            let prev = active_workers.fetch_add(1, Ordering::SeqCst);
-            if prev < MAX_STATIC_SERVER_WORKERS {
-                let root = root.clone();
-                let slot = WorkerSlot(active_workers.clone());
-                std::thread::spawn(move || {
-                    let _slot = slot;
-                    serve_static_request(stream, &root);
-                });
-            } else {
-                active_workers.fetch_sub(1, Ordering::SeqCst);
-                serve_static_request(stream, &root);
-            }
-        }
-    });
+    // The server logs where whoever started it logs.
+    let logger = tracing::dispatcher::get_default(Clone::clone);
+    let handle = std::thread::Builder::new()
+        .name("preview-server".into())
+        .spawn(move || {
+            tracing::dispatcher::with_default(&logger, || {
+                let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
+                while !stop_flag.load(Ordering::SeqCst) {
+                    let pass = pending.pass();
+                    for request in pass.heads {
+                        answer_static_request(request, &root, &access, &refusals, own_thread);
+                    }
+                    if !pass.busy {
+                        pending.wait(Duration::from_millis(5));
+                    }
+                }
+                log_refusals(refusals.take_unlogged());
+            });
+        })
+        .map_err(|e| format!("static preview server thread: {e}"))?;
     Ok((
-        format!("http://127.0.0.1:{}/", addr.port()),
+        browser_url,
         AppUnderTest::StaticServer {
             stop,
-            addr,
             handle: Some(handle),
+            secret,
+            _registered: registered,
         },
     ))
 }
 
-fn serve_static_request(mut stream: TcpStream, root: &Path) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let mut buf = Vec::with_capacity(512);
-    let mut chunk = [0u8; 1024];
-    while buf.len() < 8192 {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            Err(_) => break,
+/// The preview server's per-session secret, which the screen check's browser adds to every
+/// request it sends to this server's origin as the `X-Tamma-Preview` header ([`OriginSecret`]).
+/// It is never in a URL or a cookie, so the page under test (the agent's own code) can't read it
+/// or hand it to a command. A request without it gets 403 and nothing else.
+#[derive(Clone)]
+struct PreviewAccess {
+    token: String,
+}
+
+const PREVIEW_HEADER: &str = "X-Tamma-Preview";
+
+impl PreviewAccess {
+    fn new() -> Self {
+        Self {
+            token: format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            ),
         }
     }
-    if buf.is_empty() {
+
+    fn matches(&self, value: &str) -> bool {
+        // Same time for every wrong value of the right length.
+        value.len() == self.token.len()
+            && value
+                .bytes()
+                .zip(self.token.bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0
+    }
+
+    /// Whether the request head carries the token in its header.
+    fn allows(&self, head: &str) -> bool {
+        head.lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .any(|(name, value)| {
+                name.trim().eq_ignore_ascii_case(PREVIEW_HEADER) && self.matches(value.trim())
+            })
+    }
+}
+
+/// Starts a job on a thread of its own: an error, and the job dropped, if the system refuses one.
+type Spawn = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+fn own_thread(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("preview-request".into())
+        .spawn(job)
+        .map(drop)
+}
+
+/// Refuses a request without the token at once; serves the browser's on a thread `spawn` starts.
+/// If the system refuses the thread, the connection is closed unanswered and the server goes on.
+fn answer_static_request(
+    request: RequestHead,
+    root: &Path,
+    access: &PreviewAccess,
+    refusals: &RefusalLog,
+    spawn: Spawn,
+) {
+    let RequestHead { mut stream, head } = request;
+    if head.is_empty() {
         return;
     }
-    let req = String::from_utf8_lossy(&buf);
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(PREVIEW_REQUEST_WINDOW));
+    let head = String::from_utf8_lossy(&head).into_owned();
+    if !access.allows(&head) {
+        if let Some(refused) = refusals.refused(Instant::now()) {
+            log_refusals(refused);
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let root = root.to_owned();
+    if let Err(error) = spawn(Box::new(move || serve_static_request(stream, &head, &root))) {
+        tracing::warn!(%error, "screen-check preview server could not start a thread for a request; closed it");
+    }
+}
+
+/// One line for many refusals, so a flood of them can't grow the log without bound.
+fn log_refusals(refused: u64) {
+    if refused > 0 {
+        tracing::warn!(
+            refused,
+            "screen-check preview server refused requests without its token"
+        );
+    }
+}
+
+fn serve_static_request(mut stream: TcpStream, req: &str, root: &Path) {
     let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
@@ -2794,13 +2911,10 @@ fn serve_static_request(mut stream: TcpStream, root: &Path) {
     } else {
         path_only.trim_start_matches('/')
     };
-    let candidate = root.join(rel);
-    let canon_root = std::fs::canonicalize(root).ok();
-    let canon_file = std::fs::canonicalize(&candidate).ok();
-    let allowed = match (canon_root, canon_file) {
-        (Some(r), Some(f)) if f.starts_with(&r) && f.is_file() => Some(f),
-        _ => None,
-    };
+    // `root` is the served folder's real path, taken when the server started.
+    let allowed = std::fs::canonicalize(root.join(rel))
+        .ok()
+        .filter(|f| f.starts_with(root) && f.is_file());
     let (status, ct, body) = match allowed.and_then(|f| std::fs::read(&f).ok().map(|b| (f, b))) {
         Some((f, bytes)) => ("200 OK", content_type_for(&f), bytes),
         None if rel == "favicon.ico" => ("204 No Content", "image/x-icon", Vec::new()),
@@ -2844,6 +2958,162 @@ fn content_type_for(path: &Path) -> &'static str {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn the_static_preview_server_is_tammas_own_port_while_it_serves() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let port: u16 = url
+            .trim_start_matches("http://127.0.0.1:")
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(tamma_core::tamma_ports::registered_tamma_ports().contains(&port));
+        drop(app);
+        assert!(!tamma_core::tamma_ports::registered_tamma_ports().contains(&port));
+    }
+
+    fn raw(addr: &str, request: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        let _ = s.read_to_string(&mut answer);
+        answer
+    }
+
+    /// Past `MAX_PREVIEW_PENDING` idle connections the oldest is dropped; a connection that says
+    /// nothing is closed with nothing said once its window passes; a head that never ends is
+    /// refused. The browser's request is still answered.
+    #[test]
+    fn idle_silent_and_endless_connections_never_keep_the_browser_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        let token = app.origin_secret().unwrap().value;
+        let idle: Vec<TcpStream> = (0..MAX_PREVIEW_PENDING + 36)
+            .map(|_| TcpStream::connect(addr).unwrap())
+            .collect();
+        let page = raw(
+            addr,
+            &format!("GET / HTTP/1.1\r\nX-Tamma-Preview: {token}\r\n\r\n"),
+        );
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        drop(idle);
+
+        let mut silent = TcpStream::connect(addr).unwrap();
+        silent
+            .set_read_timeout(Some(PREVIEW_REQUEST_WINDOW * 3))
+            .unwrap();
+        let started = Instant::now();
+        let mut answer = Vec::new();
+        let _ = silent.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "{answer:?}");
+        assert!(started.elapsed() < PREVIEW_REQUEST_WINDOW * 2);
+
+        // One that closes without a word gets none back.
+        let mut closed = TcpStream::connect(addr).unwrap();
+        closed.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = Vec::new();
+        let _ = closed.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "{answer:?}");
+
+        let endless = raw(addr, &"a".repeat(8192));
+        assert_eq!(
+            endless,
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        drop(app);
+    }
+
+    /// Only the screen check's browser holds the preview server's token, as a header its
+    /// requests carry. The URL it opens holds no secret. Without the header, or with a wrong
+    /// one, in the query, a cookie or another header, the answer is 403 with nothing in it.
+    #[test]
+    fn the_preview_server_answers_only_with_its_token_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        std::fs::create_dir(tmp.path().join("assets")).unwrap();
+        std::fs::write(tmp.path().join("assets/app.js"), "built()").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let secret = app.origin_secret().unwrap();
+        let token = secret.value.clone();
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        assert_eq!(url, format!("{}/", secret.origin));
+        assert_eq!(secret.header, "X-Tamma-Preview");
+        assert!(!url.contains(&token));
+        let get = |path: &str, extra: &str| {
+            raw(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: x\r\n{extra}\r\n"),
+            )
+        };
+        // Each try is named by what it is, never by its text: that holds the token, which no
+        // failure message may print.
+        for (what, path, extra) in [
+            ("no token", "/".to_owned(), String::new()),
+            (
+                "no token, a file",
+                "/assets/app.js".to_owned(),
+                String::new(),
+            ),
+            (
+                "the token in the query",
+                format!("/?tamma_preview={token}"),
+                String::new(),
+            ),
+            (
+                "the token in a cookie",
+                "/".to_owned(),
+                format!("Cookie: X-Tamma-Preview={token}\r\n"),
+            ),
+            (
+                "a wrong token",
+                "/".to_owned(),
+                "X-Tamma-Preview: wrong\r\n".to_owned(),
+            ),
+            (
+                "the token and more",
+                "/".to_owned(),
+                format!("X-Tamma-Preview: {token}x\r\n"),
+            ),
+            (
+                "the token in another header",
+                "/".to_owned(),
+                format!("X-Tamma-Preview-Other: {token}\r\n"),
+            ),
+            (
+                "the header inside another header",
+                "/".to_owned(),
+                format!("X-Original: X-Tamma-Preview: {token}\r\n"),
+            ),
+        ] {
+            let answer = get(&path, &extra);
+            assert_eq!(
+                answer, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "{what}"
+            );
+        }
+        let header = format!("x-tamma-preview:  {token} \r\n");
+        let first = get("/", &header);
+        assert!(
+            first.starts_with("HTTP/1.1 200") && first.contains("<p>built</p>"),
+            "{first}"
+        );
+        assert!(!first.contains(&token) && !first.contains("Set-Cookie"));
+        let asset = get(
+            "/assets/app.js",
+            &format!("Accept: */*\r\nX-Tamma-Preview: {token}\r\n"),
+        );
+        assert!(
+            asset.starts_with("HTTP/1.1 200") && asset.ends_with("built()"),
+            "{asset}"
+        );
+        drop(app);
+    }
 
     #[test]
     fn detects_web_and_desktop_ui_projects() {
@@ -3191,7 +3461,7 @@ mod tests {
         // Bind a free port for a tiny listener or spawn a Python/shell server + background sleep child.
         // We use `sh -c` which spawns a grandchild `sleep 60` in the same process group, prints a
         // loopback URL served by a local TcpListener in this test, and waits.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let script = format!(
             "sleep 60 & echo $! > '{}'; echo 'http://127.0.0.1:{port}/'; wait",
@@ -3256,5 +3526,584 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rev580 {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// `path`, with the preview server's token header the way the screen check's browser sends it.
+    fn get(app: &AppUnderTest, path: &str) -> String {
+        let secret = app.origin_secret().unwrap();
+        let addr = secret.origin.trim_start_matches("http://");
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: x\r\n{}: {}\r\n\r\n",
+                secret.header, secret.value
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut body = String::new();
+        let _ = s.read_to_string(&mut body);
+        body
+    }
+
+    #[test]
+    /// A project whose `dist` is a link (any command may make one, on every platform) to a folder
+    /// outside the project that has an `index.html`: the screen-check preview server must not
+    /// serve what is outside the project, since a command of the turn can now reach its port.
+    fn a_linked_dist_outside_the_project_is_never_served() {
+        let base = tempfile::tempdir().unwrap();
+        let project = base.path().join("project");
+        let other = base.path().join("other-project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("index.html"), "<p>hi</p>").unwrap();
+        std::fs::write(other.join(".env"), "SECRET=1").unwrap();
+        std::os::unix::fs::symlink(&other, project.join("dist")).unwrap();
+        assert_eq!(find_static_index_dir(Some(&project)), None);
+
+        // A real `dist` swapped for that link after the server started.
+        std::fs::remove_file(project.join("dist")).unwrap();
+        std::fs::create_dir(project.join("dist")).unwrap();
+        std::fs::write(project.join("dist/index.html"), "<p>own</p>").unwrap();
+        let dir = find_static_index_dir(Some(&project)).unwrap();
+        let (_url, app) = start_static_server(dir).unwrap();
+        assert!(get(&app, "/").contains("<p>own</p>"));
+        std::fs::remove_dir_all(project.join("dist")).unwrap();
+        std::os::unix::fs::symlink(&other, project.join("dist")).unwrap();
+        let body = get(&app, "/.env");
+        drop(app);
+        assert!(
+            !body.contains("SECRET=1"),
+            "served outside the project: {body}"
+        );
+        assert!(body.starts_with("HTTP/1.1 404"), "{body}");
+    }
+}
+
+/// Review of #580 (round 4): what the preview server's token still gives away or lets through.
+#[cfg(all(test, unix))]
+mod rev580r4 {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn token_of(app: &AppUnderTest) -> String {
+        app.origin_secret().unwrap().value
+    }
+
+    fn raw(addr: &str, request: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        let _ = s.read_to_string(&mut answer);
+        answer
+    }
+
+    /// The first URL (with the token) is what the screen check hands the browser, and
+    /// `strip_url_credentials(target_url)` is what the check's result stores as `url` and what
+    /// the broker's navigate audit records as `target`. The token is the secret that keeps a
+    /// command out of the preview server, so it must not be recorded.
+    #[test]
+    fn the_preview_token_is_not_recorded_with_the_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>x</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let token = token_of(&app);
+        let recorded = strip_url_credentials(&url);
+        drop(app);
+        assert!(
+            !recorded.contains(&token),
+            "the recorded url holds the preview token: {recorded}"
+        );
+    }
+
+    /// Probes of the token check that must all be refused (these pass: no bypass found).
+    #[test]
+    fn nothing_but_the_exact_token_in_the_query_or_the_port_cookie_is_answered() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let token = token_of(&app);
+        let addr = url
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap()
+            .to_owned();
+        let port = addr.rsplit(':').next().unwrap().to_owned();
+        let refused = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let t = &token;
+        // Each probe is named by what it is, never by its text: 8 of them hold the token, which
+        // no failure message may print.
+        for (what, request) in [
+            ("HEAD", "HEAD / HTTP/1.1\r\nHost: x\r\n\r\n".to_owned()),
+            (
+                "OPTIONS",
+                "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
+            ),
+            (
+                "POST",
+                "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n".to_owned(),
+            ),
+            (
+                "a path above the folder",
+                "GET /../ HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
+            ),
+            (
+                "an encoded path above the folder",
+                "GET /%2e%2e/ HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
+            ),
+            (
+                "a doubled slash",
+                "GET //index.html HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(),
+            ),
+            (
+                "the token in a fragment",
+                format!("GET /#tamma_preview={t} HTTP/1.1\r\nHost: x\r\n\r\n"),
+            ),
+            (
+                "the query name in capitals",
+                format!("GET /?TAMMA_PREVIEW={t} HTTP/1.1\r\nHost: x\r\n\r\n"),
+            ),
+            (
+                "the token in capitals",
+                format!(
+                    "GET /?tamma_preview={} HTTP/1.1\r\nHost: x\r\n\r\n",
+                    t.to_uppercase()
+                ),
+            ),
+            (
+                "the token short of a character",
+                format!(
+                    "GET /?tamma_preview={}  HTTP/1.1\r\nHost: x\r\n\r\n",
+                    &t[..63]
+                ),
+            ),
+            (
+                "the token after a semicolon",
+                format!("GET /?x=1;tamma_preview={t} HTTP/1.1\r\nHost: x\r\n\r\n"),
+            ),
+            (
+                "the token in a cookie",
+                format!("GET / HTTP/1.1\r\nHost: x\r\nCookie: Tamma_Preview_{port}={t}\r\n\r\n"),
+            ),
+            (
+                "the token in the referrer",
+                format!(
+                    "GET / HTTP/1.1\r\nHost: x\r\nReferer: http://x/?tamma_preview={t}\r\n\r\n"
+                ),
+            ),
+            (
+                "the token in a rewritten URL",
+                format!("GET / HTTP/1.1\r\nHost: x\r\nX-Original-URL: /?tamma_preview={t}\r\n\r\n"),
+            ),
+        ] {
+            let answer = raw(&addr, &request);
+            assert_eq!(answer, refused, "{what}");
+        }
+        // The token in the query (where the first URL used to carry it) no longer opens it.
+        assert_eq!(
+            raw(
+                &addr,
+                &format!("GET /?tamma_preview={t} HTTP/1.1\r\nHost: x\r\n\r\n")
+            ),
+            refused
+        );
+        // Control: the token itself, in its header, opens it.
+        assert!(raw(
+            &addr,
+            &format!("GET / HTTP/1.1\r\nHost: x\r\nX-Tamma-Preview: {t}\r\n\r\n")
+        )
+        .starts_with("HTTP/1.1 200"));
+        drop(app);
+    }
+
+    /// The server answers a request without its token only after it has read the request, so a
+    /// command that opens many connections and says nothing keeps the browser waiting: past 16
+    /// workers each such connection is served inline by the accept loop, 2 s at a time.
+    #[test]
+    fn idle_connections_do_not_hold_up_the_browsers_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let (addr, _) = url.trim_start_matches("http://").split_once('/').unwrap();
+        let token = token_of(&app);
+        let idle: Vec<TcpStream> = (0..60).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(
+            format!("GET / HTTP/1.1\r\nHost: x\r\nX-Tamma-Preview: {token}\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        let mut body = String::new();
+        let _ = s.read_to_string(&mut body);
+        drop(idle);
+        drop(app);
+        assert!(
+            body.starts_with("HTTP/1.1 200"),
+            "the browser's page was not answered within 3 s behind 60 idle connections: {body:?}"
+        );
+    }
+}
+
+/// Review of #580 (round 5): what a flood of connections does to the preview server's one loop.
+#[cfg(all(test, unix))]
+mod rev580r5 {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// One flood or burst at a time (this module's and `rev580r6`'s): two at once run the
+    /// computer out of ports for the client side.
+    /// A connection from the test that resets when dropped, so a flood leaves no port of this
+    /// computer waiting out TIME_WAIT for the tests that run after it.
+    pub(super) fn burst_connect<A: std::net::ToSocketAddrs>(addr: A) -> std::io::Result<TcpStream> {
+        let s = TcpStream::connect(addr)?;
+        socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO))?;
+        Ok(s)
+    }
+
+    pub(super) static FLOODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serve() -> (tempfile::TempDir, String, String, AppUnderTest) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let addr = url
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned();
+        let token = app.origin_secret().unwrap().value;
+        (tmp, addr, token, app)
+    }
+
+    /// Connections opened and closed as fast as `threads` threads can.
+    fn flood(
+        addr: &str,
+        threads: usize,
+        stop: &Arc<AtomicBool>,
+    ) -> Vec<std::thread::JoinHandle<()>> {
+        (0..threads)
+            .map(|_| {
+                let (addr, stop) = (addr.to_owned(), stop.clone());
+                std::thread::spawn(move || {
+                    // Bounded, so the computer's ports last the test.
+                    for _ in 0..250 {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let _ = burst_connect(&addr);
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// The accept loop only looks at its stop flag between rounds of accepting, and a round
+    /// ends when no connection is waiting. Connections that keep arriving (any command can open
+    /// them) keep the round from ever ending, so the screen check's end (which joins this
+    /// thread) never returns.
+    #[test]
+    fn rev580r5_a_flood_of_connections_does_not_keep_the_server_from_stopping() {
+        let _one = FLOODING.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, addr, _token, app) = serve();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flooders = flood(&addr, 32, &stop);
+        std::thread::sleep(Duration::from_millis(300));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stopper = std::thread::spawn(move || {
+            drop(app);
+            let _ = tx.send(());
+        });
+        let stopped = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        stop.store(true, Ordering::SeqCst);
+        for f in flooders {
+            f.join().unwrap();
+        }
+        stopper.join().unwrap();
+        assert!(
+            stopped,
+            "dropping the preview server did not return within 5 s of a flood of connections"
+        );
+    }
+}
+
+/// Review of #580 (round 6).
+#[cfg(all(test, unix))]
+mod rev580r6 {
+    #![allow(clippy::unwrap_used)]
+    use super::rev580r5::burst_connect;
+    use super::*;
+
+    /// 64 connections that each sent a byte and stalled fill the server's held connections; the
+    /// browser's connection is silent between connecting and sending, which is when it is held,
+    /// so "silent ones go first" closes it. It sends its request whole 30 ms after connecting.
+    #[test]
+    fn rev580r6_slow_connections_do_not_close_the_browsers_before_it_sends() {
+        let _one = super::rev580r5::FLOODING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        let token = app.origin_secret().unwrap().value;
+        let slow: Vec<TcpStream> = (0..MAX_PREVIEW_PENDING)
+            .map(|_| {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.write_all(b"G").unwrap();
+                s
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut real = TcpStream::connect(addr).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = real.write_all(
+            format!("GET / HTTP/1.1\r\nHost: x\r\nX-Tamma-Preview: {token}\r\n\r\n").as_bytes(),
+        );
+        real.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut answer = String::new();
+        let _ = real.read_to_string(&mut answer);
+        drop(slow);
+        drop(app);
+        assert!(
+            answer.starts_with("HTTP/1.1 200"),
+            "the browser's connection was closed before it sent its request: {} bytes back",
+            answer.len()
+        );
+    }
+
+    /// The round-5 flood tests above end their flood (4000 connections, a few tens of ms) before
+    /// their requests start, and pass on round 4's code in most runs. This is the case they were
+    /// written for, without timing luck: the browser's request, then a burst of connections that
+    /// waits behind it in the same moment, so one round of accepting holds all of them.
+    #[test]
+    fn rev580r6_a_burst_after_the_browsers_request_does_not_drop_it() {
+        let _one = super::rev580r5::FLOODING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        let token = app.origin_secret().unwrap().value;
+        let mut unanswered = 0;
+        for _ in 0..30 {
+            // The last round's burst may still fill the backlog: connect as a browser does after a reset.
+            let started = Instant::now();
+            let mut real = loop {
+                match TcpStream::connect(addr) {
+                    Ok(s) => break s,
+                    Err(_) if started.elapsed() < Duration::from_secs(3) => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            real.write_all(
+                format!("GET / HTTP/1.1\r\nHost: x\r\nX-Tamma-Preview: {token}\r\n\r\n").as_bytes(),
+            )
+            .unwrap();
+            let burst: Vec<TcpStream> = (0..MAX_PREVIEW_PENDING + 36)
+                .filter_map(|_| burst_connect(addr).ok())
+                .collect();
+            let _ = real.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut answer = String::new();
+            let _ = real.read_to_string(&mut answer);
+            if !answer.starts_with("HTTP/1.1 200") {
+                unanswered += 1;
+            }
+            drop(burst);
+        }
+        drop(app);
+        assert_eq!(
+            unanswered, 0,
+            "{unanswered} of 30 requests were not answered"
+        );
+    }
+
+    /// A flood timed to the loop's sleep between passes: the server sleeps 5 ms whenever a pass
+    /// found less than 16 waiting, and what waits meanwhile is bounded by the listener's backlog,
+    /// so a burst bigger than it (300 connections, a tenth of a millisecond of a command's time)
+    /// leaves the browser's own connect refused (reset on macOS, dropped and retried a second
+    /// later on Linux) if it comes right behind. Round 5's cap of 16 a pass does not change that.
+    #[test]
+    fn rev580r6_a_burst_between_passes_does_not_refuse_the_browsers_connect() {
+        let _one = super::rev580r5::FLOODING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = start_static_server(tmp.path().to_owned()).unwrap();
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        let token = app.origin_secret().unwrap().value;
+        let mut failed = Vec::new();
+        for round in 0..30 {
+            let burst: Vec<TcpStream> = (0..300).filter_map(|_| burst_connect(addr).ok()).collect();
+            match TcpStream::connect(addr) {
+                Ok(mut real) => {
+                    let _ = real.write_all(
+                        format!("GET / HTTP/1.1\r\nHost: x\r\nX-Tamma-Preview: {token}\r\n\r\n")
+                            .as_bytes(),
+                    );
+                    let _ = real.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut answer = String::new();
+                    let _ = real.read_to_string(&mut answer);
+                    if !answer.starts_with("HTTP/1.1 200") {
+                        failed.push((round, "no answer".to_owned()));
+                    }
+                }
+                Err(e) => failed.push((round, format!("{:?}", e.kind()))),
+            }
+            drop(burst);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(app);
+        assert!(
+            failed.is_empty(),
+            "the browser's connect failed in {} of 30 rounds: {:?}",
+            failed.len(),
+            &failed[..failed.len().min(3)]
+        );
+    }
+
+    /// Makes every log call site interesting for good, process-wide, so a test's own logger sees its
+    /// events however other tests' threads met the call site first. It drops what it is sent.
+    fn every_call_site_logs() {
+        struct Accepting;
+        impl tracing::Subscriber for Accepting {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(Accepting);
+            tracing::callsite::rebuild_interest_cache();
+        });
+    }
+
+    /// The `refused` counts of the log lines written while it is the default logger.
+    #[derive(Clone, Default)]
+    struct RefusedLines(Arc<std::sync::Mutex<Vec<u64>>>);
+
+    impl tracing::Subscriber for RefusedLines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Count(Option<u64>);
+            impl tracing::field::Visit for Count {
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    if field.name() == "refused" {
+                        self.0 = Some(value);
+                    }
+                }
+                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+            }
+            let mut count = Count(None);
+            event.record(&mut count);
+            if let Some(n) = count.0 {
+                self.0.lock().unwrap().push(n);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The preview server's refusals are one line at once and then one line per interval, and
+    /// the count not yet logged is written when the server stops. Six requests without the
+    /// token: a line for the first (1) and one when the server stops (5).
+    #[test]
+    fn refusals_are_one_line_at_once_and_a_last_line_when_the_server_stops() {
+        every_call_site_logs();
+        let lines = RefusedLines::default();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let (url, app) = tracing::subscriber::with_default(lines.clone(), || {
+            start_static_server(tmp.path().to_owned()).unwrap()
+        });
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        for _ in 0..6 {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            let _ = s.read_to_string(&mut answer);
+            assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        }
+        assert_eq!(*lines.0.lock().unwrap(), vec![1]);
+        drop(app);
+        assert_eq!(*lines.0.lock().unwrap(), vec![1, 5]);
+    }
+
+    /// When the system refuses a thread for the browser's request, the connection is closed
+    /// unanswered and the server goes on (no panic), and the next request is served.
+    #[test]
+    fn a_request_the_system_refuses_a_thread_for_is_closed_and_the_server_goes_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        let access = PreviewAccess::new();
+        let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let head = format!(
+            "GET / HTTP/1.1\r\nHost: x\r\n{PREVIEW_HEADER}: {}\r\n\r\n",
+            access.token
+        );
+        let answer = |spawn: Spawn| {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let request = RequestHead {
+                stream,
+                head: head.clone().into_bytes(),
+            };
+            answer_static_request(request, tmp.path(), &access, &refusals, spawn);
+            let mut got = String::new();
+            client.read_to_string(&mut got).unwrap();
+            got
+        };
+        assert_eq!(
+            answer(|_| Err(std::io::Error::other("no threads"))),
+            "",
+            "a request with no thread to serve it was answered, or left open"
+        );
+        let served = answer(own_thread);
+        assert!(served.starts_with("HTTP/1.1 200"), "{served}");
+    }
+
+    /// CodeQL alert 129 was a test's failure message printing the preview token. The same kind of
+    /// message is in `nothing_but_the_exact_token_in_the_query_or_the_port_cookie_is_answered`:
+    /// 8 of its 14 requests hold the token, and its message prints each request in full. (A
+    /// source scan, as the message is only built when the test fails.)
+    #[test]
+    fn rev580r6_no_failure_message_prints_a_request_that_holds_the_token() {
+        let source = include_str!("visual_verify.rs");
+        let printing_a_request = concat!("\"probe {i}: ", "{request:?}\"");
+        assert!(
+            !source.contains(printing_a_request),
+            "an assert message prints each request in full, and 8 of them hold the preview token"
+        );
     }
 }

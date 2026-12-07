@@ -11,10 +11,15 @@ pub mod git_write;
 pub mod local_hosts;
 mod matcher;
 mod normalize;
+pub(crate) use normalize::inline_code_flag;
 mod plat_path;
+mod read_meter;
 pub mod risky_services;
+mod tracked;
 
 pub use normalize::{DataHeredocs, PlainStage};
+#[cfg(any(test, feature = "test-fixtures"))]
+pub use read_meter::{measure_reads, Reads};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
@@ -44,11 +49,11 @@ pub use local_hosts::RunListenerTarget;
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_harmless_env_var,
-    is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shell_flat_text,
-    shell_git_writes, shell_net_parts, shell_part_argvs, shell_parts, shell_plain_list,
-    shell_without_data_heredocs, strip_shell_wrappers, Classification, FactSet, MatchContext,
-    PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers, ToolCall, ACTION_MISSING,
-    SHELL_OPAQUE,
+    is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shape_key,
+    shell_flat_text, shell_git_writes, shell_net_parts, shell_part_argvs, shell_parts,
+    shell_plain_list, shell_without_data_heredocs, strip_shell_wrappers, Classification, FactSet,
+    MatchContext, OpaqueCause, PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers,
+    ToolCall, ACTION_MISSING, SHELL_OPAQUE,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
 pub use risky_services::{
@@ -958,12 +963,14 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 330);
+        assert_eq!(m.actions.len(), 332);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        assert_eq!(always_ask_count, 58);
+        // 61: #584's shell.invalid and shell.oversize, and #587's shell.run.elevated
+        // (supervisor's ruling).
+        assert_eq!(always_ask_count, 61);
 
         let locked: Vec<&str> = m
             .actions
@@ -976,26 +983,28 @@ mod tests {
             vec![
                 "net.request.local.tamma",
                 "net.request.tamma_token",
+                "shell.invalid",
+                "shell.oversize",
+                "shell.run.elevated",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
-                "shell.run.unsandboxed",
                 "governance.change",
             ]
         );
     }
 
-    /// A shell request that asks to turn the sandbox off is its own action: always asks, can
-    /// never be overridden, and is at least as strict as every other sandbox escape or
-    /// administrator command in the table.
+    /// `shell.run.unsandboxed` stays in the shipped matrix at level 101 for the
+    /// `ACT.SANDBOX.BYPASSED` record (`honored: false`) and Codex permission-widening asks,
+    /// without appearing in the tutorial's locked-action list (TAM-96).
     #[test]
-    fn running_a_command_without_the_sandbox_is_its_own_locked_always_ask_action() {
+    fn shell_run_unsandboxed_stays_in_matrix_without_being_locked() {
         let m = shipped_matrix();
         let a = m
             .action_by_id("shell.run.unsandboxed")
             .expect("shell.run.unsandboxed is in the shipped matrix");
         assert_eq!(a.level, ALWAYS_HUMAN);
-        assert!(a.locked, "no account override may lower it");
-        assert!(m
+        assert!(!a.locked);
+        assert!(!m
             .overrides
             .locked
             .iter()
@@ -1051,7 +1060,7 @@ mod tests {
             "fs.write.agent_permissions",
             "account.credentials.change",
             "net.request.local.tamma",
-            "shell.run.unsandboxed",
+            "net.request.tamma_token",
         ] {
             assert_eq!(
                 m.effective_level_with(locked, &LooseResolver),

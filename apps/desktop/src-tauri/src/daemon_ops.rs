@@ -65,11 +65,15 @@ pub struct TutorialTick {
 }
 
 /// An operator's answer to an interactive tool approval (decision 15: no session-wide allow).
+/// `AllowAlways` / `DenyAlways` remember the decision for the request's command shape in its
+/// project; tammad refuses them for a request it cannot remember.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionChoice {
     AllowOnce,
     Deny,
+    AllowAlways,
+    DenyAlways,
 }
 
 impl ApprovalDecisionChoice {
@@ -77,6 +81,8 @@ impl ApprovalDecisionChoice {
         match self {
             ApprovalDecisionChoice::AllowOnce => "allow_once",
             ApprovalDecisionChoice::Deny => "deny",
+            ApprovalDecisionChoice::AllowAlways => "allow_always",
+            ApprovalDecisionChoice::DenyAlways => "deny_always",
         }
     }
 }
@@ -249,6 +255,12 @@ pub enum DaemonOp {
     OrcApproveStart {
         project_id: String,
         proposal_id: String,
+        /// The test command as the person left or edited it on the start card.
+        #[serde(default)]
+        test_command: Option<String>,
+        /// The lint command as the person left or edited it on the start card (empty: declined).
+        #[serde(default)]
+        lint_command: Option<String>,
     },
     OrcDismissStart {
         project_id: String,
@@ -524,6 +536,9 @@ pub enum DaemonOp {
         models: Option<Vec<String>>,
         #[serde(default)]
         default_model: Option<String>,
+        /// The context window Tamma assumes for this account's models; 0 clears it.
+        #[serde(default)]
+        context_tokens: Option<u64>,
     },
     ProviderAcpVerify {
         instance_id: String,
@@ -739,6 +754,24 @@ pub enum DaemonOp {
         project_id: String,
         entry_id: String,
     },
+    /// Remembered approval decisions (a project's, or every project's). Desktop only.
+    GovernanceMemoryList {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    /// The person removes a remembered decision; Tamma asks again for that shape.
+    GovernanceMemoryRemove {
+        entry_id: String,
+    },
+    /// Settings → Agents → Juice budget: the project's monthly budget, used and remaining.
+    GovernanceDesignBudgetGet {
+        project_id: String,
+    },
+    /// The person sets the project's monthly Juice budget in US dollars; 0 turns it off.
+    GovernanceDesignBudgetSet {
+        project_id: String,
+        usd: f64,
+    },
     /// Settings → Storage: the last measured sizes (measured in the background).
     StorageReport,
     /// Measure the sizes again, in the background.
@@ -801,10 +834,10 @@ pub enum DaemonOp {
         #[serde(default)]
         expected_revision: Option<u64>,
     },
-    /// Whether a confirmed test command may run a local test server, and what this computer's
-    /// sandbox can give it.
+    /// Whether agent commands may run local servers (on by default, never asked), and what this
+    /// computer's sandbox gives them.
     SandboxLocalServerGet,
-    /// The person turns local test servers on or off (off restores the plain sandbox).
+    /// The person turns local servers on or off (off restores the plain sandbox).
     SandboxLocalServerSet {
         enabled: bool,
     },
@@ -2058,9 +2091,19 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::OrcApproveStart {
             project_id,
             proposal_id,
+            test_command,
+            lint_command,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
+            for (key, command) in [
+                ("test_command", test_command),
+                ("lint_command", lint_command),
+            ] {
+                if let Some(command) = command {
+                    m.insert(key.into(), json!(text(key, command, MAX_BODY)?));
+                }
+            }
             "orc.approve_start"
         }
         DaemonOp::OrcDismissStart {
@@ -2568,7 +2611,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             binary,
             models,
             default_model,
+            context_tokens,
         } => {
+            if context_tokens.is_some_and(|w| w > 10_000_000) {
+                return Err(bad("context_tokens must be at most 10000000"));
+            }
+            put(&mut m, "context_tokens", *context_tokens);
             if let Some(mode) = account_home {
                 m.insert("account_home".into(), json!(mode));
             }
@@ -2997,6 +3045,26 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
             "governance.hosts.clear"
+        }
+        DaemonOp::GovernanceMemoryList { project_id } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            "governance.memory.list"
+        }
+        DaemonOp::GovernanceMemoryRemove { entry_id } => {
+            m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
+            "governance.memory.remove"
+        }
+        DaemonOp::GovernanceDesignBudgetGet { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "governance.design_budget.get"
+        }
+        DaemonOp::GovernanceDesignBudgetSet { project_id, usd } => {
+            if !(0.0..=10_000.0).contains(usd) {
+                return Err(bad("usd must be 0 to 10000"));
+            }
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("usd".into(), json!(usd));
+            "governance.design_budget.set"
         }
         DaemonOp::GovernanceDialSet { value, surface } => {
             if !(0..=100).contains(value) {
@@ -4851,6 +4919,14 @@ mod tests {
                 "governance.hosts.clear",
             ),
             (
+                json!({"op":"governance_design_budget_get","project_id":"p1"}),
+                "governance.design_budget.get",
+            ),
+            (
+                json!({"op":"governance_design_budget_set","project_id":"p1","usd":20.0}),
+                "governance.design_budget.set",
+            ),
+            (
                 json!({"op":"repo_hygiene_status","project_id":"p1"}),
                 "repo.hygiene.status",
             ),
@@ -5583,6 +5659,10 @@ mod tests {
             json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a.example", "kind": "any"}),
             json!({"op": "governance_hosts_grant", "project_id": "", "host": "a.example"}),
             json!({"op": "governance_hosts_revoke", "project_id": "p", "entry_id": ""}),
+            json!({"op": "governance_design_budget_set", "project_id": "p", "usd": 10_000.01}),
+            json!({"op": "governance_design_budget_set", "project_id": "p", "usd": -0.5}),
+            json!({"op": "governance_design_budget_set", "project_id": "", "usd": 5}),
+            json!({"op": "governance_design_budget_get", "project_id": ""}),
         ] {
             let o = op(bad_host.clone()).unwrap();
             assert!(plan(&o).is_err(), "{bad_host}");

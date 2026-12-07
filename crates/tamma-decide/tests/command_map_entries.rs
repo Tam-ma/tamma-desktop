@@ -342,6 +342,7 @@ fn s1_chain_flag_cannot_lower_a_shell_commit() {
         action_id: "git.commit".into(),
         min_level: None,
         allow_short_clusters: false,
+        guards_step_aside: false,
         short_numeric_flag: false,
         options_after_positionals: true,
         required_any_option: vec![],
@@ -367,6 +368,7 @@ fn s1_chain_flag_cannot_lower_a_shell_commit() {
         action_id: "git.commit".into(),
         min_level: None,
         allow_short_clusters: false,
+        guards_step_aside: false,
         short_numeric_flag: false,
         options_after_positionals: true,
         required_any_option: vec![],
@@ -548,13 +550,19 @@ fn command_shape_redacts_secrets_paths_cwd_and_nonconforming_options() {
         );
     }
 
-    // Grammar-rejected command records `<grammar_rejected>` with zero raw text.
+    // A command substitution is read part by part, and neither the shape nor any part record
+    // carries its text.
     let gram = check_shell_command(matrix, &map, &ctx, "echo $(echo secret-canary-999)");
-    let gshape = gram.command_shape.expect("grammar rejected emits shape");
-    assert_eq!(gshape.command, "<grammar_rejected>");
-    assert_eq!(gshape.rejection_reason, MapRejectionReason::GrammarRejected);
-    let gser = serde_json::to_string(&gshape).expect("ser");
-    assert!(!gser.contains("secret-canary-999"));
+    let parts: Vec<&str> = gram
+        .classification
+        .part_decisions
+        .iter()
+        .map(|p| p.command.as_str())
+        .collect();
+    assert_eq!(parts, ["echo", "echo"]);
+    let gser = serde_json::to_string(&(&gram.command_shape, &gram.classification.part_decisions))
+        .expect("ser");
+    assert!(!gser.contains("secret-canary-999"), "{gser}");
 
     // Grammar-rejected command with an outside read inside `$()` still raises to 90 and leaks nothing.
     let gram_out = check_shell_command(matrix, &map, &ctx, "ls $(cat /home/alice/secret.txt)");
@@ -606,8 +614,10 @@ fn every_map_rejection_reason_names_itself_as_it_serializes() {
         R::PositionalCountMismatch,
         R::PositionalKindFailed,
         R::GuardFailed,
+        R::GuardSteppedAside,
         R::WhenFactFailed,
         R::S1WriteThenRead,
+        R::S1SandboxUnverified,
         R::StructuralDisqualifier,
         R::Raised,
     ];
@@ -626,8 +636,10 @@ fn every_map_rejection_reason_names_itself_as_it_serializes() {
             | R::PositionalCountMismatch
             | R::PositionalKindFailed
             | R::GuardFailed
+            | R::GuardSteppedAside
             | R::WhenFactFailed
             | R::S1WriteThenRead
+            | R::S1SandboxUnverified
             | R::StructuralDisqualifier
             | R::Raised => {}
         }
@@ -635,5 +647,49 @@ fn every_map_rejection_reason_names_itself_as_it_serializes() {
             serde_json::to_value(reason).unwrap(),
             serde_json::json!(reason.as_str())
         );
+    }
+}
+
+/// Review 5 of #581: a word that starts with `-` is never a project file, so a script form
+/// (`uv.run.python`, `node.script`, …) never takes `-` (stdin) or `-c` (inline code) as its
+/// script path. A script that is a project file still matches.
+#[test]
+fn a_dash_word_is_never_a_script_path() {
+    let matrix = shipped_matrix();
+    let map = CommandMap::builtin_ref();
+    let (_tmp, _home, _state, _repo, ctx) = make_repo("dash-script", false);
+    let script_forms = [
+        "uv.run.python",
+        "poetry.run.python",
+        "node.script",
+        "python.script",
+        "python3.script",
+    ];
+    for command in [
+        "uv run python -",
+        "uv run python -c x",
+        "uv run python3 -c x",
+        "poetry run python -",
+        "poetry run python -c x",
+        "node --input-type=module - a",
+        "node --input-type=commonjs - a",
+        "node -",
+        "python -",
+        "python3 - a",
+    ] {
+        let got = check_shell_command(matrix, map, &ctx, command);
+        let form = got.matched_form_id.as_deref();
+        assert!(
+            !form.is_some_and(|f| script_forms.contains(&f)),
+            "`{command}` matched the script form {form:?}"
+        );
+    }
+    for (command, form) in [
+        ("uv run python src/main.rs", "uv.run.python"),
+        ("poetry run python src/main.rs", "poetry.run.python"),
+        ("node src/main.rs", "node.script"),
+    ] {
+        let got = check_shell_command(matrix, map, &ctx, command);
+        assert_eq!(got.matched_form_id.as_deref(), Some(form), "{command}");
     }
 }

@@ -36,9 +36,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 #[derive(Default)]
 struct Delivery {
     change: Option<Value>,
-    authors: Vec<String>,
-    /// The model each of `authors` used (same order).
-    author_models: Vec<String>,
+    /// Who wrote the delivery's steps: each account and its turn's models by kind.
+    authors: Vec<tamma_providers::model_kinds::TurnAuthor>,
     verified: bool,
     approved: bool,
     check_output: Zeroizing<String>,
@@ -320,12 +319,19 @@ Return a JSON object with:
         }
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
+        let review_authors = if role == Role::Reviewer {
+            tamma_providers::model_kinds::author_lists(&delivery.authors)
+        } else {
+            Default::default()
+        };
         let spec = TurnSpec {
             stage_id: None,
+            place: Default::default(),
             required_session: None,
+            // A step's agent never puts itself to sleep, as the approvals below hold too.
             approval_policy: tamma_providers::approvals::ReadPolicy {
-                scratch_dir: access.scratch_dir.clone(),
-                ..Default::default()
+                workflow_step: true,
+                ..permissions.turn_policy(access.scratch_dir.clone())
             },
             cwd: Some(cwd),
             workflow_id,
@@ -347,16 +353,9 @@ Return a JSON object with:
             estimated_input_tokens: None,
             max_output_tokens: None,
             checkpoint_id: None,
-            review_authors: if role == Role::Reviewer {
-                delivery.authors.clone()
-            } else {
-                Vec::new()
-            },
-            review_author_models: if role == Role::Reviewer {
-                delivery.author_models.clone()
-            } else {
-                Vec::new()
-            },
+            review_authors: review_authors.0,
+            review_author_models: review_authors.1,
+            review_author_reported_models: review_authors.2,
             start_at: None,
             ephemeral: true,
             fresh_session: false,
@@ -376,6 +375,8 @@ Return a JSON object with:
             // tool argument against the same path and command rules as local implementation.
             worktree_edits: permissions.write,
             commands,
+            // A step's agent never puts itself to sleep.
+            workflow_step: true,
             // The secret scan's approved hosts, caller-info lists and this computer's HMACs.
             net: match (self.workflows.upgrade(), &self.workflow) {
                 (Some(wf), Some(row)) => wf.net_hosts_for(&row.project_id),
@@ -389,6 +390,9 @@ Return a JSON object with:
         let cancel = ctx.cancel.clone();
         let execution = tamma_providers::driver::TurnExecutionContext::default()
             .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
+                if policy.sleep_refused(request) {
+                    return ApprovalDecision::deny(tamma_providers::turns::WORKFLOW_SLEEP_REFUSAL);
+                }
                 if cancel.is_cancelled() || !within_bounds(&policy, scope.as_deref(), request) {
                     return ApprovalDecision::deny(
                         "Outside the approved project worktree or commands.",
@@ -443,16 +447,12 @@ Return a JSON object with:
                     // author: a later review must not be one of them, nor resume their session.
                     if role != Role::Reviewer {
                         if let Some(author) = &provider {
-                            let model = v
-                                .get("model_used")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned();
                             record_author(
                                 &mut delivery.authors,
-                                &mut delivery.author_models,
-                                author,
-                                model,
+                                tamma_providers::model_kinds::TurnAuthor {
+                                    provider_instance_id: author.clone(),
+                                    models: tamma_providers::model_kinds::TurnModels::read(&v),
+                                },
                             );
                         }
                     }
@@ -1023,6 +1023,17 @@ struct TurnPermissions {
 }
 
 impl TurnPermissions {
+    /// The policy the hub routes the turn by: it may edit the worktree exactly when its
+    /// tools may (as the approvals that check each call say), so a step that may write is
+    /// never taken for a read-only review and handed to another account mid-change.
+    fn turn_policy(&self, scratch_dir: Option<PathBuf>) -> tamma_providers::approvals::ReadPolicy {
+        tamma_providers::approvals::ReadPolicy {
+            scratch_dir,
+            worktree_edits: self.write,
+            ..Default::default()
+        }
+    }
+
     fn has_read(&self) -> bool {
         self.tools
             .iter()
@@ -1741,21 +1752,14 @@ fn read_access(
     }
 }
 
-/// Adds `(account, model)` to the authors unless that exact pair is already there: one account
-/// that wrote with two models is two authors (each model is excluded from reviewing).
+/// Adds `author` unless that exact account and models are already there: one account that
+/// wrote with two models is two authors (each model is excluded from reviewing).
 fn record_author(
-    authors: &mut Vec<String>,
-    models: &mut Vec<String>,
-    account: &str,
-    model: String,
+    authors: &mut Vec<tamma_providers::model_kinds::TurnAuthor>,
+    author: tamma_providers::model_kinds::TurnAuthor,
 ) {
-    let known = authors
-        .iter()
-        .zip(models.iter())
-        .any(|(a, m)| a.eq_ignore_ascii_case(account) && *m == model);
-    if !known {
-        authors.push(account.to_owned());
-        models.push(model);
+    if !authors.iter().any(|a| a.same(&author)) {
+        authors.push(author);
     }
 }
 
@@ -1764,12 +1768,22 @@ mod tests {
 
     #[test]
     fn an_account_that_wrote_with_two_models_is_two_authors() {
-        let (mut authors, mut models) = (Vec::new(), Vec::new());
-        super::record_author(&mut authors, &mut models, "claude-1", "sonnet".into());
-        super::record_author(&mut authors, &mut models, "claude-1", "opus".into());
-        super::record_author(&mut authors, &mut models, "CLAUDE-1", "sonnet".into());
-        assert_eq!(authors, ["claude-1", "claude-1"]);
-        assert_eq!(models, ["sonnet", "opus"]);
+        use tamma_providers::model_kinds::{author_lists, TurnAuthor, TurnModels};
+        let author = |id: &str, resolved: &str, reported: Option<&str>| TurnAuthor {
+            provider_instance_id: id.into(),
+            models: TurnModels::new(None, Some(resolved), reported),
+        };
+        let mut authors = Vec::new();
+        super::record_author(&mut authors, author("claude-1", "sonnet", None));
+        super::record_author(
+            &mut authors,
+            author("claude-1", "opus", Some("claude-opus-4-1")),
+        );
+        super::record_author(&mut authors, author("CLAUDE-1", "sonnet", None));
+        let (ids, resolved, reported) = author_lists(&authors);
+        assert_eq!(ids, ["claude-1", "claude-1"]);
+        assert_eq!(resolved, ["sonnet", "opus"]);
+        assert_eq!(reported, ["", "claude-opus-4-1"]);
     }
     use super::*;
 
@@ -2021,6 +2035,25 @@ mod tests {
         // Well-formed restrictions pass on to the hub, which enforces them by routing.
         assert_eq!(turn_restriction_gap(&read, 4), None);
         assert_eq!(turn_restriction_gap(&[], 1), None);
+    }
+
+    /// Tabby v0.1.48 round 2: a reviewer step given a write tool may edit the worktree, so the
+    /// hub must not treat it as a read-only review (which fails over even when its outcome is
+    /// unknown). The policy the hub routes by says so, as the approvals do.
+    #[test]
+    fn a_reviewer_step_that_may_write_is_never_a_read_only_turn() {
+        let scratch = Some(PathBuf::from("scratch"));
+        for (tools, write) in [
+            (vec!["read".to_owned()], false),
+            (vec!["read".to_owned(), "run_tests".to_owned()], false),
+            (vec!["read".to_owned(), "edit_file".to_owned()], true),
+            (vec!["Write".to_owned()], true),
+        ] {
+            let p = TurnPermissions::for_call(Role::Reviewer, &tools).unwrap();
+            let policy = p.turn_policy(scratch.clone());
+            assert_eq!(policy.worktree_edits, write, "{tools:?}");
+            assert_eq!(policy.scratch_dir, scratch, "{tools:?}");
+        }
     }
 
     #[test]

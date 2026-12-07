@@ -103,6 +103,17 @@ jobs:
           python3 scripts/test-sync-saas-prompts.py
           python3 scripts/sync-saas-prompts.py check --upstream
 
+  unread-shell-query:
+    name: Unread Shell Watch Query
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # The query a release check runs over a run's event store to list the shell commands
+      # Tamma could not read (scripts/unread-shell.py).
+      - name: Watch query tests
+        run: python3 -I scripts/test-unread-shell.py
+
   docs-link-audit:
     name: Docs Relative Link Audit
     runs-on: ubuntu-latest
@@ -277,8 +288,17 @@ jobs:
           TAMMA_SANDBOX_REQUIRE=reduced cargo test -p tamma-sandbox --test linux
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap
+          # Ubuntu 24.04's default first (AppArmor restricting unprivileged user namespaces to
+          # bwrap): the full level, the turn's own network (a holder bwrap makes, joined with
+          # setns) and the agent's commands through the real launcher must work as they come.
+          echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+          TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
+          # The agent's commands through the real launcher under bubblewrap, including local
+          # servers and local connections across a turn's commands.
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
 
   connectors-windows:
     name: Connector HTTPS (Windows)
@@ -294,6 +314,10 @@ jobs:
       - run: cargo test --locked -p tamma-connectors --lib http::https
       - run: cargo test --locked -p tamma-connectors --lib vault::windows_acl
       - run: cargo test --locked -p tamma-decide --test replay
+      # The sandboxed check-redirect relaxation of S1 is off here: the floor stays. A `/` after
+      # the verbatim scratch path can't be placed and is never Tamma's own state.
+      - run: cargo test --locked -p tamma-decide --test run_private_temp -- a_sandboxed_check_redirect_then_read_stays_in_the_run a_check_redirect_typed_with_a_slash_after_the_scratch_path_is_not_tammas_state a_check_that_runs_what_the_line_writes_after_it_still_floors_the_read an_unverified_sandbox_floors_the_check_redirect_and_says_so
+      - run: cargo test --locked -p tamma-decide --lib -- an_unplaceable_path_is_not_in_the_state_root_by_its_rebuilt_spelling a_slash_after_a_verbatim_prefix_is_part_of_the_name a_verbatim_path_that_cannot_be_parsed_is_kept_as_typed a_verbatim_path_is_recognised_on_every_os
 
   daemon-windows:
     name: Daemon & Core (Windows)
@@ -301,7 +325,7 @@ jobs:
     # Windows on PRs only when Rust (platform) code changed; always on main.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -317,6 +341,8 @@ jobs:
       - run: cargo test --locked -p tammad --test context_store
       # Windows tool lookup: install folders, PATHEXT, .cmd shims and their argument escaping.
       - run: cargo test --locked -p tamma-providers --lib detect::tests::windows
+      # Every approval ask names why, including a generic shell that is not POSIX on Windows.
+      - run: cargo test --locked -p tamma-providers --lib approvals::ask_reasons
       # ACP model lists: the Kimi Code replays and session catalogs, and the reason an account
       # shows when its list is missing (never the agent's own words, in the log or the reason).
       - run: cargo test --locked -p tamma-providers --test codex_and_acp acp_models
@@ -339,6 +365,27 @@ jobs:
       - run: cargo test --locked -p tamma-sandbox -- --nocapture
         env:
           TAMMA_SANDBOX_TEST_PROFILES: "1"
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
+      # Headless Chrome over its DevTools pipe, never a port: the handle-list spawner (in the
+      # tamma-sandbox tests above), the CDP client, and the runner's real Chrome answering on
+      # `--remote-debugging-io-pipes` with no DevToolsActivePort written.
+      - run: cargo clippy --locked -p tamma-computer-use --all-targets -- -D warnings
+      - run: "cargo test --locked -p tamma-computer-use --lib browser::"
+      - run: cargo test --locked -p tamma-computer-use --test headless_pipe
+        env:
+          TAMMA_REQUIRE_HEADLESS_CHROME: "1"
+      # Tamma's own services refuse a caller without their secret on Windows, where agent
+      # commands run without an OS sandbox: the daemon's per-launch Desktop capability (none, or
+      # a wrong one), the gateway's pairing invitations and device keys, the sign-in callback's
+      # state, and the GitHub link ticket.
+      - run: cargo test --locked -p tammad --test governance_access
+      - run: cargo test --locked -p tamma-saqr --test lifecycle
+      - run: cargo test --locked -p tamma-connectors --lib juice::oauth
+      - run: cargo test --locked -p tamma-brain-client --test github_app
+      # No OS sandbox for agent commands on Windows: the shell suite asserts it (local servers
+      # unsupported, no verified turn, no launcher) rather than skipping.
+      - run: cargo test --locked -p tamma-providers --test agent_shell_commands
+        env:
           TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
 
   sandbox-macos:

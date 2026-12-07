@@ -885,7 +885,7 @@ async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
     use tamma_workflows::ports::{ChatReply, ToolCall};
     let (_home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
     model.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(), provider_instance_id: None, output_tokens: 1,
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -992,7 +992,7 @@ async fn propose(
     // An unconfirmed check requests a start card under every supported dial.
     args["test_command"] = json!(["cargo", "test"]);
     model.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         provider_instance_id: None,
         output_tokens: 1,
@@ -1062,7 +1062,7 @@ async fn cloud_dry_run_never_starts_remote_work() {
         .await
         .unwrap();
     model.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         provider_instance_id: None,
         output_tokens: 1,

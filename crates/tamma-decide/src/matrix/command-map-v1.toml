@@ -148,8 +148,8 @@ where = ["in"]
 options = [
   { names = ["-n", "-e", "-E"], arity = "flag" },
 ]
-positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["echo ok", "echo -n done", "echo ----"], not_match = ["echo --help"] }
+positionals = { any = [{ kind = { kind = "text" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["echo ok", "echo -n done", "echo ----", "echo ''"], not_match = ["echo --help"] }
 
 [[form]]
 id = "printf.read"
@@ -157,8 +157,8 @@ command = "printf"
 action_id = "fs.read"
 verb = ["read"]
 where = ["in"]
-positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
-examples = { match = ["printf '%s' x"] }
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "text" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["printf '%s' x", "printf '%s\\n' '' 'a b' ''"], not_match = ["printf ''", "printf -v PATH x"] }
 
 [[form]]
 id = "true.noop"
@@ -401,6 +401,23 @@ options = [
 positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
 guards = ["requires_same_repo"]
 examples = { match = ["git diff --stat"] }
+
+[[form]]
+id = "git.diff.patch"
+command = "git"
+subcommand = ["diff"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+options = [
+  { names = ["--cached", "--staged", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-w", "-b", "--ignore-space-change", "--ignore-all-space", "--ignore-blank-lines", "--merge-base", "--minimal", "--patience", "--histogram", "-p", "--patch", "-q", "--quiet", "--exit-code"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "one_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo", "requires_clean_index", "requires_no_diff_program"]
+# Before this form a revision with paths matched no `git diff` form, and #315's read check
+# admitted the run's own commits; a failed guard leaves the line to that check as before.
+guards_step_aside = true
+examples = { match = ["git diff HEAD~1 -- src/app.js"], not_match = ["git diff --ext-diff HEAD~1", "git diff --textconv HEAD~1", "git diff --output=x HEAD~1"] }
 
 [[form]]
 id = "git.diff.worktree"
@@ -1180,6 +1197,21 @@ guards = ["requires_same_repo"]
 examples = { match = ["git rm src/old.js"] }
 
 [[form]]
+id = "git.mv"
+command = "git"
+subcommand = ["mv"]
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-f", "--force", "-k", "-n", "--dry-run", "-v", "--verbose"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git mv src/a.js src/b.js", "git mv -f test/a.test.js scripts/a.js"], not_match = ["git mv src/a.js /etc/passwd", "git mv src/a.js"] }
+
+[[form]]
 id = "sleep.wait"
 command = "sleep"
 action_id = "fs.read"
@@ -1376,6 +1408,20 @@ positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "e
 examples = { match = ["diff -u a.txt b.txt", "diff -r src lib"] }
 
 [[form]]
+id = "comm.read"
+command = "comm"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-1", "-2", "-3", "-z", "--zero-terminated", "--check-order", "--nocheck-order", "--total"], arity = "flag" },
+  { names = ["--output-delimiter"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "exact", count = 2 } }] }
+examples = { match = ["comm -13 a.txt b.txt", "comm -3 - b.txt"], not_match = ["comm a.txt"] }
+
+[[form]]
 id = "awk.read"
 command = "awk"
 action_id = "fs.read"
@@ -1387,7 +1433,7 @@ options = [
   { names = ["-v"], arity = "separate_or_attached", value_kind = { kind = "awk_var_assign" } },
 ]
 positionals = { any = [{ kind = { kind = "awk_program" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "awk_file_operand" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["awk '{print $1}' data.csv", "awk -F, 'NR<=2' data.csv", "awk -v x=1 '{print x}' data.csv", "awk -v f=src/app.js 'length($0)>100 {print f\":\"NR\": \"$0}' src/app.js", "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/app.js", "awk '/^ERROR/{f=1} f' data.csv", "awk '{print $1}' ./foo=bar", "awk '{print $1}' ./*"], not_match = ["awk '{system(\"ls\")}'", "awk '{print > \"out\"}'", "awk '{print >> \"out\"}'", "awk '{print $1 | \"sh\"}'", "awk '{getline}' data.csv", "awk 'BEGIN { ARGV[1] = \"..\" } { print }' data.csv", "awk 'BEGIN { print ENVIRON[\"HOME\"] }' data.csv", "awk 'BEGIN { print PROCINFO[\"pid\"] }' data.csv", "awk '/[/]/ { print $1 > $1 }' data.csv", "awk -v ENVIRON=1 '{print}' data.csv", "awk -v f=/etc/passwd '{print f}' data.csv", "awk '{print}' FS=: data.csv", "awk '{print}' ARGC=0", "awk '{print}' ENVIRON=1 data.csv", "awk '{print}' awk::FS=: data.csv", "awk '{print}' ns::var=1 data.csv", "awk '{print}' *", "awk '{print}' foo*", "awk -f script.awk data.csv", "awk -i inplace '{print}' data.csv", "awk -l filefuncs '{print}' data.csv"] }
+examples = { match = ["awk '{print $1}' data.csv", "awk -F, 'NR<=2' data.csv", "awk -v x=1 '{print x}' data.csv", "awk -v f=src/app.js 'length($0)>100 {print f\":\"NR\": \"$0}' src/app.js", "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/app.js", "awk '/^ERROR/{f=1} f' data.csv", "awk '{print $1}' ./foo=bar", "awk '{print $1}' ./*", "awk '!seen[$0]++'", "awk '{n[$1]++} END {print n[\"a\"]}' data.csv"], not_match = ["awk '{a[$0] > \"/tmp/x\"}'", "awk '{print a[$0] > \"/tmp/x\"}'", "awk '{ARGV[1]=\"..\"}' data.csv", "awk '{delete a[$0]}'", "awk '{print a[system(\"id\")]}'", "awk '(k in seen)'", "awk '{system(\"ls\")}'", "awk '{print > \"out\"}'", "awk '{print >> \"out\"}'", "awk '{print $1 | \"sh\"}'", "awk '{getline}' data.csv", "awk 'BEGIN { ARGV[1] = \"..\" } { print }' data.csv", "awk 'BEGIN { print ENVIRON[\"HOME\"] }' data.csv", "awk 'BEGIN { print PROCINFO[\"pid\"] }' data.csv", "awk '/[/]/ { print $1 > $1 }' data.csv", "awk -v ENVIRON=1 '{print}' data.csv", "awk -v f=/etc/passwd '{print f}' data.csv", "awk '{print}' FS=: data.csv", "awk '{print}' ARGC=0", "awk '{print}' ENVIRON=1 data.csv", "awk '{print}' awk::FS=: data.csv", "awk '{print}' ns::var=1 data.csv", "awk '{print}' *", "awk '{print}' foo*", "awk -f script.awk data.csv", "awk -i inplace '{print}' data.csv", "awk -l filefuncs '{print}' data.csv"] }
 
 [[form]]
 id = "sed.read"
@@ -1721,11 +1767,34 @@ required_any_option = ["-e", "-E"]
 options = [
   { names = ["-n", "-p", "-l", "-a", "-w"], arity = "flag" },
   { names = ["-e", "-E"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
-  { names = ["-F"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-F"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
 ]
 positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["perl -e 'print 1'", "perl -ne 'print' a.txt"], not_match = ["perl -i -pe 's/a/b/' a.txt"] }
+examples = { match = ["perl -e 'print 1'", "perl -ne 'print' a.txt", "perl -F, -lane 'print' a.txt"], not_match = ["perl -i -pe 's/a/b/' a.txt", "perl -F -MPOSIX -e 'print' a.txt"] }
+
+# `perl -pi -e CODE FILE…` (`.eval`: never remembered by shape): the inline code `perl.eval` runs, editing files of the checkout in
+# place. Every file must be a path in the project (never outside, a secret or `.git`), and
+# `-i` stands alone or ends its cluster (`-pi`): in `-pie` perl reads `e` as the backup suffix,
+# so the matcher keeps any other spelling at `shell.run` (85).
+[[form]]
+id = "perl.inplace.eval"
+command = "perl"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+allow_short_clusters = true
+options_after_positionals = false
+required_all_options = ["-i"]
+required_any_option = ["-e", "-E"]
+options = [
+  { names = ["-i", "-n", "-p", "-l", "-a", "-w"], arity = "flag" },
+  { names = ["-e", "-E"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["-F"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["perl -pi -e 's/a/b/' src/app.js", "perl -i -pe 's/a/b/' a.txt b.txt"], not_match = ["perl -pi -e 's/a/b/'", "perl -pi -e 's/a/b/' /etc/hosts", "perl -pi -e 's/a/b/' -", "perl -i.bak -pe 's/a/b/' a.txt", "perl -pe 's/a/b/' a.txt", "perl -pi -F -i.bak -e 's/a/b/' a.txt", "perl -pi -F -MPOSIX -e 's/a/b/' a.txt", "perl -pi -F -I/tmp -e 's/a/b/' a.txt"] }
 
 [[form]]
 id = "npm.test"
@@ -1796,6 +1865,42 @@ options = [
 ]
 guards = ["requires_cwd_in_run"]
 examples = { match = ["npm install --no-audit"], not_match = ["npm install left-pad"] }
+
+# A package or CLI the run needs, from the registry, installed into the run folder's own
+# node_modules. Never globally: every spelling of a global install (`-g` anywhere, `--global`,
+# `--location=global`, `npm_config_global=…`) is `system.package.install` (90, see the matcher's
+# `installs_globally`). A URL, git, file or folder spec is not a plain add: it falls back to
+# `shell.run` and asks. `--no-save` keeps package.json and the lockfile unchanged. It reaches the
+# network, so it is raised to 85 and asks the person, like every other add.
+[[form]]
+id = "npm.install.package"
+command = "npm"
+subcommand = ["install"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--no-save", "--no-package-lock", "-D", "--save-dev", "-E", "--save-exact", "--silent", "--no-audit", "--no-fund", "--prefer-offline", "--ignore-scripts"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "npm_package_spec" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["npm install --no-save wrangler@4", "npm install -D wrangler", "npm install --no-save @cloudflare/workers-types@^4"], not_match = ["npm install -g wrangler", "npm install --no-save https://example.invalid/w.tgz", "npm install --no-save git+https://example.invalid/w.git", "npm install --no-save ../wrangler", "npm install --no-save file:../w", "npm install --no-save evil.tgz"] }
+
+[[form]]
+id = "npm.i.package"
+command = "npm"
+subcommand = ["i"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--no-save", "--no-package-lock", "-D", "--save-dev", "-E", "--save-exact", "--silent", "--no-audit", "--no-fund", "--prefer-offline", "--ignore-scripts"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "npm_package_spec" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["npm i --no-save wrangler@4"], not_match = ["npm i -g wrangler", "npm i --no-save github:cloudflare/wrangler", "npm i --no-save x@y.tar", "npm i --no-save x@y.TGZ"] }
 
 [[form]]
 id = "curl.local"

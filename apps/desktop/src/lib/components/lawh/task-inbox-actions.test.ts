@@ -25,6 +25,7 @@ const subjects = {
   reviewer: {},
   help: { options: [{ id: "option_1", label: "Use metric", recommended: true }] },
   test_command: { candidates: ["pnpm test"] },
+  asked_drop: { item: "ASK-3", source: "msg-1" },
 } satisfies Record<Kind, Record<string, unknown>>;
 
 function task(kind: Kind, id: string = kind) {
@@ -75,6 +76,7 @@ const buttons = {
   peer_message: ["accept", "reject"],
   reviewer: ["accept", "retry", "reject"], help: ["option_1", "request_revision", "reject"],
   test_command: ["command", "reject"],
+  asked_drop: ["accept", "reject"],
 } satisfies Record<Kind, string[]>;
 
 for (const kind of Object.keys(buttons) as Kind[]) {
@@ -158,6 +160,35 @@ it("preserves an escalation's offered approval on a cold inbox read", async () =
   const { decisions } = await load({ ...task("escalation"), subject: { stage_id: "plan" } });
   render(DecisionCard, { decision: decisions[0]! });
   expect(screen.queryByRole("button", { name: "Approve and continue" })).toBeInTheDocument();
+});
+
+it("offers approval of a step that ran out of repairs only when it kept a well-formed draft", async () => {
+  const exhausted = (id: string, evidence: Record<string, unknown>) => ({
+    ...task("escalation", id), severity: "normal", summary: "Stage test_spec could not produce a valid test plan.",
+    options: undefined, reason: "ValidationExhausted",
+    subject: { kind: "lifecycle", id: "run", document_id: evidence["acceptable_document_id"] ?? null, evidence },
+  });
+  const { decisions } = await load(
+    exhausted("kept", { can_accept: true, acceptable_document_id: "doc-1", violations: [] }),
+    exhausted("malformed", { can_accept: false, violations: [] }),
+    exhausted("older", { violations: [] }),
+  );
+  const labels = (d: LawhDecision) => {
+    cleanup();
+    render(DecisionCard, { decision: d });
+    return within(screen.getByTestId("decision-actions")).getAllByRole("button").map(b => b.textContent?.trim());
+  };
+  expect(decisions.map(d => d.options.map(o => o.id))).toEqual([
+    ["accept", "request_revision", "reject"],
+    ["request_revision", "reject"],
+    ["request_revision", "reject"],
+  ]);
+  expect(labels(decisions[0]!)).toContain("Approve and continue");
+  for (const d of decisions.slice(1)) {
+    const shown = labels(d);
+    expect(shown).not.toContain("Approve and continue");
+    expect(shown).toEqual(expect.arrayContaining(["Request revision", "Reject"]));
+  }
 });
 
 it("sends the explicit confirmation of changed run commands through the not-done gate", async () => {

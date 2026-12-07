@@ -213,6 +213,7 @@ fn saved_accounts_drive_launch_restrictions_and_context_continuity() {
                 checkpoint_id: None,
                 at_ms: 1,
                 handoff_id: None,
+                interrupted: None,
             },
             1,
             None,
@@ -291,6 +292,7 @@ fn check_switch(registry: &Registry, kind: &DriverKind) {
             from,
             from_tier: None,
             exhausted,
+            past_threshold: false,
         };
         let rows = evaluate(
             &ChainConfig::default(),

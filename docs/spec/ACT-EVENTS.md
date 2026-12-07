@@ -135,11 +135,11 @@ threads. Older events aren't retagged.
 | `actionId` | The action id (`action-matrix-v2.toml`). For a tool call, the one Tamma's gate uses: `ReadPolicy::classify_decision`, through `decision_meta`, the same function the approval uses. A tool the gate doesn't know is `tool:unknown`, as the gate records it. For repo-derived events, the act's own id (`git.commit`, `git.push`, `fs.write`, …); `toolActionId` keeps the tool call's. |
 | `level` | The action's effective autonomy level (101 = always ask). |
 | `decision` | `auto` (ran without asking a person), `asked` (a person allowed it), `denied` (refused by Tamma, a person, or a timeout). `pending` appears only on `ACT.TOOL.STARTED` when the harness reports the call before asking Tamma; `ACT.TOOL.COMPLETED` always carries the final answer. `unknown` when the turn dropped gate answers past its bound (256 unanswered), so a call with none on record may have had one. This holds for the rest of the turn: once any answer was dropped, every later call with no answer on record reads `unknown`, since the dropped one may have been its. |
-| `decidedBy` | `tamma` (Tamma's gate decided), `harness` (the provider ran it without asking Tamma: its own allowed tools), or `unknown` (with `decision: unknown`). |
+| `decidedBy` | `tamma` (Tamma's gate decided, or a person answered its card), `orchestrator` (an agent's ask the Orchestrator answered itself, bound by a rule: `decision` is `auto` when it allowed and `denied` when it refused; no person was asked, see [AGENT-ASKS.md](AGENT-ASKS.md)); a change a read-only step's run makes to the worktree is recorded as `STEP.WORKTREE.CHANGED`, see the same page, `harness` (the provider ran it without asking Tamma: its own allowed tools), or `unknown` (with `decision: unknown`). |
 
 | event | gate fields |
 |---|---|
-| `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED`, `ACT.SANDBOX.LOOSENED`, `ACT.STORAGE.CLEARED` | all four (the files on a completion's `changed` share the call's) |
+| `ACT.TOOL.STARTED`, `ACT.FILES.CHANGED`, `ACT.GIT.*`, `ACT.SANDBOX.BYPASSED`, `ACT.STORAGE.CLEARED` | all four (the files on a completion's `changed` share the call's) |
 | `ACT.TOOL.COMPLETED` | `decision` only (the final answer; the rest is on its start). A completion with no recorded start carries all four and `toolName`. |
 | turn-level facts (`ACT.SESSION.*`, `ACT.MCP.*`, `ACT.PLUGINS.LOADED`, `ACT.SANDBOX.CREATED`) | none |
 | Tamma's own acts (`ACT.PROCESS.STARTED`, `ACT.ACTS.DROPPED`) | `actionId` and `level`, with `decision` and `decidedBy` restored by `full` ([below](#tammas-own-acts)) |
@@ -228,18 +228,24 @@ a comment, a heredoc, a newline, an operator, `case` anywhere as a run of letter
 close of its own, so it runs to the end of the input. A heredoc's body ends only at a line that
 is exactly its delimiter (after leading tabs, for `<<-`), with or without an fd before it
 (`3<<EOF`, `10<<-EOF`; `0<<<word` is a here-string). In an unquoted delimiter's body a line
-ending in an odd number of `\` joins the next one (an even number is escaped backslashes), so such a body runs to the end of the input. Only a space or a tab separates words, so
+ending in an odd number of `\` joins the next one (an even number is escaped backslashes), so
+that next line doesn't end the body; a later delimiter line does. Lines that join into the
+delimiter (`EO\⏎F`) end the body in bash and zsh but not in dash, so such a body runs to the end
+of the input. Only a space or a tab separates words, so
 a delimiter followed by another blank (a non-breaking space) ends only at a line spelled so.
 Every other character, a control or BiDi character included, is part of its word as it is to the
 shell, and such a word is never shown: it neither joins two words nor splits one
 (`API_KEY=\x1bSECRET make` is `API_KEY=[REDACTED] make`, `echo\x0bSECRET` is `<arg>`). That
 includes a `\r`, so a heredoc opened by a `\n` line doesn't end at `EOF\r`, and two different
-control characters never spell the same delimiter. A line continuation (`\` then `\n` or
-`\r\n`) is removed before words and operators are read, inside an operator too (`<\⏎<EOF` is
-`<<EOF`).
+control characters never spell the same delimiter. A line continuation (`\` then `\n`) is
+removed before words and operators are read, inside an operator too (`<\⏎<EOF` is `<<EOF`). A
+`\` before a CRLF is none: it escapes the `\r` (bash, zsh and dash alike), so `<<EO\` CRLF opens
+a delimiter holding a backslash. Its author meant a continuation, though, so what the shell
+reads after it isn't what was meant (`curl -u \` CRLF `SECRET` runs `SECRET` as a program): no
+word after it is shown.
 ANSI-C quoting holding a backslash (`$'it\'s'`) runs to the end of the input, as does a
-heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or is written `$'EOF'` or
-`$"EOF"`. A
+heredoc whose delimiter holds a backslash (`<<\EOF`, `<<'E\OF'`) or a `$` (`<<$EOF`, `$'EOF'`,
+`$"EOF"`). A
 word holding a backslash is never shown, quoted or not: a backslash may be a Windows path's
 separator (`C:\Users\<name>\…`) rather than an escape. An assignment before the program needs a
 variable's name (`NAME=value`); any other word with `=` there is `<arg>`. After `--`, `find -exec`, a git
@@ -338,20 +344,40 @@ These carry `toolCallId: null` and no gate fields.
 
 | type | fields |
 |---|---|
-| `ACT.SESSION.STARTED` | `harnessSessionId` (the provider's session id), `role` |
+| `ACT.SESSION.STARTED` | `harnessSessionId` (the provider's session id), `role`, `cli`: the CLI the turn runs, by `kind`. `program`: `{kind, name, version, path}`, the program found as its driver finds it (the account's chosen program, else the driver's own on its PATH; on Windows the file an npm `.cmd` shim runs). `name` is the driver's name for it, never the file's. `version` is the kept `--version` reading, or `unknown` when none is kept, never empty: a turn never runs `--version`. Detection's reading is kept, and a missing, stale (5 minutes) or new-build reading is read again in the background for later turns. `path` is where it was found, the home folder shown as `~`, or `null` when it wasn't found. `bundled`: `{kind, name: "claude"}`, the Claude Agent SDK's own CLI, run when Tamma finds no `claude` to pass it; its version isn't read. `none`: `{kind}`, the account runs no CLI (an API account, or a local server such as Ollama or LM Studio). Absent on events written before it |
 | `ACT.SESSION.ENDED` | `status` (`completed`, `failed`, `cancelled`), `durationMs`, `toolCalls`, `observationsSkipped` (tool calls after the read budget), `sandboxRemoved: true` when the turn's sandbox was torn down, `unchanged` (see below), `checkout` when the turn's first read had nothing to compare with: `none` (no checkout at the turn's folder) or `unreadable` (git couldn't read it; see "Who emits them") |
 | `ACT.MCP.CONFIGURED` | `servers`: `[{name, program}]` Tamma gave the turn (the turn's own, then the hub's defaults), `more`, `hash` |
 | `ACT.MCP.STATUS` | `servers`: `[{name, status}]` as the provider reported them (`connected`, `failed`, `needs-auth`, …), `more`, `hash` |
 | `ACT.PLUGINS.LOADED` | `plugins`, `skills`, `slashCommands`, `agents`: each `{names, more}`, plus `tools` (a count), `hash` |
-| `ACT.SANDBOX.CREATED` | `sandbox`: `{backend, purpose, network, writes: ["run folder", "scratch folder"], extraReadRoots, writableFiles}`, `verified`, `hash` |
+| `ACT.SANDBOX.CREATED` | `sandbox`: `{backend, purpose, network, writes: ["run folder", "scratch folder"], extraReadRoots, writableFiles, localServers, localServersUnavailable?}`, `verified`, `hash`. `localServers` is what every command of the turn gets for local servers (`net.listen.local`, never asked): `host_loopback` (macOS: listen, and reach this computer's loopback and Unix sockets in the run and scratch folders), `private` (Linux: the turn's own network, shared by its commands), `unsupported` (the sandbox doesn't limit commands' network), or `off` (the person's setting). `localServersUnavailable` (only then, with `localServers: off`) is the closed code for why the turn's commands got the plain sandbox although the setting is on: the turn's own network could not start (Linux) |
 | `ACT.SANDBOX.BYPASSED` | (on a tool call) the call asked to run without the sandbox; `honored: false`, because Tamma never turns its sandbox off for one command; carries that call's gate fields |
-| `ACT.SANDBOX.LOOSENED` | (on a tool call, after its completion) Tamma gave the call an allowance beyond the turn's sandbox: `allowance: "local_server"` (the project's confirmed test command may listen and reach this computer's loopback, `net.listen.local`); `ticketSpent`: the launcher spent the call's one-use ticket. That does not say the allowance was given: a spent ticket gives it only to that exact command run from the run folder. Carries `net.listen.local`'s gate fields with the call's decision. The person's answer to the card is the call's own `ACT.TOOL.STARTED` gate (`actionId: net.listen.local`) |
 
 **Configuration is stored once per thread.** The four configuration events carry `hash`, a
 fingerprint of their body. When a later turn of the same thread has the same configuration, the
 event is not written again: that turn's `ACT.SESSION.ENDED` lists it in `unchanged`
 (`{"mcpStatus": "<hash>", …}`), which points back at the event that holds it. A change is written
 in full. Tamma remembers the last 4096 thread and kind pairs.
+
+### `DECISION.APPROVAL.REQUESTED`
+
+Written when a tool call's approval card is put to a person; it is not an `ACT.*` type but uses
+the same act fields and the same `sanitize`. It carries `requestId` (the key the answering
+`DECISION.AUDIT.MADE` records too; `h:` and a fingerprint when too long), `turnId`, `toolCallId`,
+`actionId`, `level`, `timeoutMs`, the act asked about exactly as `ACT.TOOL.STARTED` records it,
+and:
+
+| field | what |
+|---|---|
+| `reasonCode` | Why it asked, a closed code from the rule that fired: `dial`, `write_then_read`, `unknown_tool`, `always_asks`, `tool_input_unseen`, `no_checkout`, `outside_checkout`, `read_only_step`, `protected_dependency`, `shell_outside_checkout`, `git_outside_run`, `non_posix_shell`, `action_missing`, `extra_permissions`, `check_changed`, `access_floor`, `spend_over_limit`. Every ask has one (a test sweeps tools, commands, roots and dials). It names the guard even when the audit's level is within the dial. |
+| `shapeKey` | The request's normalised shape: per shell part its program, subcommand, option names (sorted; a count flag as `-<n>`), argument kinds (sorted) and action id, parts joined with ` \| `; otherwise the action id. `h:` and a fingerprint when long. Never a value, path or URL. One function in `tamma_decide::matrix::shape_key` builds it. A name that holds a credential or is a long hex string is `<other>`. It groups waits; it is not fine enough to remember a decision by: `rm -rf x`, `rm -fr x` and `rm -rv x` share a key (one-letter flags in a bundle are one `<other>` option). Remembered decisions need a finer key. |
+| `stageId`, `phase`, `stepId` | Where in the run it asked, as the turn's usage record names them. |
+| `role`, `workRole` | The role doing the step (the step's own role, else the turn's), and the work role the turn's routing role belongs to. |
+
+`requestId`, `actionId`, `level`, `turnId` and `reasonCode` are never removed: the 300-character
+filter skips them and the 4096-byte cap removes the act's target first. The person's answer is
+the `DECISION.AUDIT.MADE` with `decider: user` and the same `requestId`; its `shape.parts` are the
+request's. A reason typed with "Allow once" is kept on the turn's `approval_resolved` event,
+redacted and capped as a deny reason is; it never reaches the audit.
 
 ## Tamma's own acts
 
@@ -369,7 +395,9 @@ Call sites never record by hand; the shared helpers do:
   `process.rs`, `spawn_retry.rs` and test code. It resolves types, so an alias or a renamed
   import is caught too. `open::that`, `open::with`, `open::that_detached` and `open::with_detached`
   are refused the same way (clippy's `disallowed-methods`; the Desktop app opens links through
-  `external::open_recorded`, which records the act and then calls `open::that_detached`), and the site lint
+  `external::open_recorded`, which records the act and then calls `open::that_detached`, or on
+  macOS hands the link to LaunchServices in-process, so no program has the URL in its
+  arguments), and the site lint
   (`crates/tamma-store/tests/act_sites.rs`) still fails on any `Command::new` outside them,
   `tokio::process::Command`'s included.
 - The git runner (`tamma_git::Git::cmd`) builds every command on `Cmd`.
@@ -501,6 +529,50 @@ batch the store takes after that starts with one `ACT.ACTS.DROPPED` event (`plum
   dropped and records nothing: those sites go through `Cmd`, but their acts don't reach store A
   until those processes forward them to the daemon (a later change). [ACT-SITES.md](ACT-SITES.md)
   counts them separately.
+
+### Remembered approval decisions
+
+A project remembers an answer to a tool approval when the person picks "Always allow / Always
+refuse this in this project", or when the Orchestrator decides one
+(`tamma_decide::approval_memory`, the `approval_memory` table in the workflow database). These
+are governance events, written to the workflow outbox:
+
+| type | fields |
+|---|---|
+| `APPROVAL.MEMORY.REMEMBERED` | `project_id`, `entry_id` (`am-<n>`), `decision` (`allow`, `deny`), `source` (`person`, `orchestrator`), `action_id` |
+| `APPROVAL.MEMORY.REMOVED` | `project_id`, `entry_id`, `reason`: `removed` (the person removed it in Settings) or `replaced` (a newer decision for the same shape) |
+
+**Order and delay.** The gate (`LiveTurn::approval`) works in four stages:
+
+1. **The rules.** The gate classifies the action. Whatever the rules settle, a known action within the dial or a refusal, is answered at once, with no model call.
+2. **The Orchestrator's rule-bound cases** ([AGENT-ASKS.md](AGENT-ASKS.md)). For an ask, it answers a read-only step's below-dial ask itself, with no model call.
+3. **Memory.** An ask the Orchestrator passes to the person is answered from memory when an entry covers it, still with no model call. Memory is consulted only when the turn has one, and only then does the card offer "Always".
+4. **The person.** Only a request that is still an ask goes to the fast-decisions model, which can only tighten it, and then to the person.
+
+Memory answers only an ask the rules escalated for being above the dial (or a read-only step's out-of-scope command that the Orchestrator passes on). It never answers:
+
+- a guard that needs the person;
+- level 101;
+- an unknown or `ACTION.MISSING` action, or an opaque part (each opaque part is at level 101);
+- a request outside the project;
+- a request that reaches a host;
+- an option the shape can't read;
+- a part with a variable or wrapper in front of the program (`FOO=1 ls`, `timeout 5 ls`);
+- a part no command-map entry reads (a `map.*` reason);
+- an argument that stands for many files or a place the shape doesn't show: a wildcard or brace group (`*`, `a{1..9}`), `.`, any path through `..` (`../package.json`), a git magic pathspec (`:/`, `:(top)`), `~` or a `$` variable, or a folder on disk (`rm -r src`). The value of a `--name=value` option counts as an argument;
+- inline code for an interpreter (`python3 -c`, `node -e` or `-p`, `perl -e`), or code piped to its stdin (`echo … | python3 -`, `… | node`): the command map's `*.eval` and `*.stdin` forms.
+
+The key holds the action's level, each part's level, and the working folder relative to the run's folder, so an action whose level rises, or `npm test` run in `sub/`, no longer matches an entry made before.
+
+Every automated answer's `DECISION.AUDIT.MADE` carries `delayMs`, the time from the request reaching the gate to the decision. A per-turn read-only summary carries its slowest `delayMs`. An answer over the 100 ms budget also carries `delayReason: "slow_auto_approval"`. A person's answer carries neither field.
+
+The shape and the request id stay in the table. They never go into the events. A tool call that
+a remembered entry answered still records its `DECISION.AUDIT.MADE`, with reason code
+`remembered_decision`, `remembered: {entryId, decision, source}`, and `askReason`: why the gate
+would have asked had memory not answered (`dial`, `read_only_step`, …). The answer that created an
+entry carries `rememberedAs: "<entry id>"`. Clients can't submit `APPROVAL.MEMORY.*` events.
+`tamma watch-commands` lists the commands that can never be remembered (unknown, opaque or
+unmapped parts), by shape and count.
 
 ## Size
 

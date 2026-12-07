@@ -12,7 +12,7 @@ function session() {
   return (op: DaemonOp) => transport.request("daemon_call", { op });
 }
 
-const outcomes = { allow_once: false, deny: true } satisfies Record<ApprovalDecisionWire, boolean>;
+const outcomes = { allow_once: false, deny: true, allow_always: false, deny_always: true } satisfies Record<ApprovalDecisionWire, boolean>;
 it.each(Object.keys(outcomes) as ApprovalDecisionWire[])("commits %s against the request read from the pending page", async (decision) => {
   const call = session();
   const turn = obj(await call({ op: "provider_turn_start", workflow_id: "run", input: "Review changes" }));

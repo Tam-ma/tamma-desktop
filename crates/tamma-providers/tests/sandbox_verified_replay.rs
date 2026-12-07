@@ -308,28 +308,20 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
         assert!(!p75.allows(Some(&f.wt), &req), "{cmd}");
     }
 
-    // 4. Requesting `dangerouslyDisableSandbox: true` (or widening sandbox permissions) MUST
+    // 4. Widening sandbox permissions (`additionalPermissions`, `networkApprovalContext`) MUST
     //    disable sandbox trust on BOTH the main Bash classifier AND the floor — never emitting
     //    sandbox-only level 40 or `shell.run.sandboxed`.
     for input in [
         json!({
-            "command": "python3 - <<'EOF'\nprint(1)\nEOF",
-            "dangerouslyDisableSandbox": true,
-        }),
-        json!({
-            "command": r#"python3 -c "print(1)""#,
-            "dangerouslyDisableSandbox": true,
-        }),
-        json!({
-            "command": r#"node -e "console.log(1)""#,
-            "dangerouslyDisableSandbox": true,
-        }),
-        json!({
             "command": r#"node -e "console.log(1)""#,
             "additionalPermissions": { "network": true },
         }),
+        json!({
+            "command": r#"python3 -c "print(1)""#,
+            "networkApprovalContext": { "host": "example.com" },
+        }),
     ] {
-        let no_sandbox_req = ApprovalRequest {
+        let wide_req = ApprovalRequest {
             request_id: "r".into(),
             tool_name: "Bash".into(),
             input: input.clone(),
@@ -337,31 +329,54 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
             suggestions: None,
             tool_set: None,
         };
-        let d = p75.classify_decision("p", "r", Some(&f.wt), &no_sandbox_req);
+        let d = p75.classify_decision("p", "r", Some(&f.wt), &wide_req);
         assert_ne!(
             d.action.primary.action_id, "shell.run.sandboxed",
-            "must not emit shell.run.sandboxed when sandbox disabled: {input}"
+            "must not emit shell.run.sandboxed when permissions widened: {input}"
         );
-        if input.get("dangerouslyDisableSandbox").is_some() {
-            // Turning the sandbox off is its own locked, always-ask action.
+        assert_eq!(
+            d.action.primary.level,
+            Some(85),
+            "primary classifier must treat command as unsandboxed (85), not 40: {input} -> {:?}",
+            d.action
+        );
+        assert!(d.action.primary.force_human, "{input}");
+        assert_eq!(effective_level(&p75, &f.wt, &wide_req), ALWAYS_HUMAN);
+        assert!(!p75.allows(Some(&f.wt), &wide_req));
+        assert!(p75.floor_holds(Some(&f.wt), &wide_req));
+    }
+
+    // 4b. `dangerouslyDisableSandbox: true` is stripped unconditionally before execution
+    //     (`without_sandbox_escape`) and never honoured, so it classifies identically to the
+    //     unflagged command (sandboxed level 40 when `sandbox_verified`, unsandboxed otherwise).
+    for cmd in [
+        "python3 - <<'EOF'\nprint(1)\nEOF",
+        r#"python3 -c "print(1)""#,
+        r#"node -e "console.log(1)""#,
+    ] {
+        let plain = bash(cmd);
+        let flagged = ApprovalRequest {
+            input: json!({ "command": cmd, "dangerouslyDisableSandbox": true }),
+            ..plain.clone()
+        };
+        for policy in [&p75, &f.edit_policy(75, false)] {
+            let pd = policy.classify_decision("p", "r", Some(&f.wt), &plain);
+            let fd = policy.classify_decision("p", "r", Some(&f.wt), &flagged);
             assert_eq!(
-                d.action.primary.action_id, "shell.run.unsandboxed",
-                "{input} -> {:?}",
-                d.action
+                fd.action.primary.action_id, pd.action.primary.action_id,
+                "{cmd}"
             );
-            assert_eq!(d.action.primary.level, Some(ALWAYS_HUMAN), "{input}");
-        } else {
+            assert_eq!(fd.action.primary.level, pd.action.primary.level, "{cmd}");
             assert_eq!(
-                d.action.primary.level,
-                Some(85),
-                "primary classifier must treat command as unsandboxed (85), not 40: {input} -> {:?}",
-                d.action
+                fd.action.primary.force_human, pd.action.primary.force_human,
+                "{cmd}"
+            );
+            assert_eq!(
+                policy.allows(Some(&f.wt), &flagged),
+                policy.allows(Some(&f.wt), &plain),
+                "{cmd}"
             );
         }
-        assert!(d.action.primary.force_human, "{input}");
-        assert_eq!(effective_level(&p75, &f.wt, &no_sandbox_req), ALWAYS_HUMAN);
-        assert!(!p75.allows(Some(&f.wt), &no_sandbox_req));
-        assert!(p75.floor_holds(Some(&f.wt), &no_sandbox_req));
     }
 
     // 5. Read-only turn (`worktree_edits: false`) still blocks inline execution even when sandboxed.
@@ -457,7 +472,15 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
 /// Self-contained replay of the `tabby-currency` benchmark command shapes: verifies that
 /// `sandbox_verified: true` eliminates every spurious `shell_reach` `fs.read.outside` (101)
 /// floor override while keeping `sandbox_verified: false` behavior 100% unchanged and preserving
-/// all matcher-level guards (read-only turns, `/tmp` outside writes, S1 taint, opaque loops).
+/// the matcher-level guards (read-only turns, `/tmp` outside writes, opaque loops, S1).
+///
+/// S1 (write-then-read) is relaxed in exactly one case, none of which appears below: with the
+/// sandbox verified on macOS or Linux, the confirmed check (`test.run`) whose redirects all write
+/// inside the run or its scratch folder, and run nothing the line just wrote, does not floor the
+/// read after it (`docs/spec/SHELL-WRITE-THEN-READ.md`; tested in `run_private_temp`). Every S1
+/// row here is outside that case and still asks: inline code before a read (`python3 -`,
+/// `node -e`), and the check writing to `/tmp` without the private `/tmp`. These rows are as they
+/// were before the relaxation.
 #[test]
 fn tabby_currency_benchmark_shapes_replay() {
     let f = SandboxFixture::new("tabby-shapes");

@@ -48,7 +48,8 @@ const timing = {
     {
       index: 13, turn_id: "t13", phase: "plan", step: null, sub_thread: "Review", agent: "reviewer", role: "reviewer", work_role: "reviewer", routing_role: "reviewer_cross",
       inputs_role: "reviewer", role_flag: null, account: "claude", provider: "claude", requested_model: "sonnet", actual_model: "claude-sonnet-5-5",
-      model_source: "reported", resumed: false, fell_back: false, fallback_reason: null, tokens: { input: 2, cache_read: 13_500, cache_write: 46_600, output: 2_400 },
+      model_source: "reported", cli: { kind: "program", name: "claude", version: "2.1.337", path: "~/.local/bin/claude" },
+      resumed: false, fell_back: false, fallback_reason: null, tokens: { input: 2, cache_read: 13_500, cache_write: 46_600, output: 2_400 },
       cost_usd: "0.141507", started_at_ms: 0, ms: 51_000, repair: null,
     },
     {
@@ -62,6 +63,10 @@ const timing = {
     { kind: "acceptance", subject: "accept", phase: "research", answered_by: "rules", asked_at_ms: 0, wait_ms: 0 },
     { kind: "gate", subject: "merge", phase: "merge", answered_by: "orchestrator", asked_at_ms: 0, wait_ms: 4_000 },
     { kind: "card", subject: "test_command", phase: "implement", answered_by: "person", asked_at_ms: 0, wait_ms: 80_000 },
+  ],
+  mutations: [
+    { recorded_at_ms: 0, origin: "ASK-28", occurrence: 1, point: "first", caught: true, failed_tests: 1, ms: 4_000 },
+    { recorded_at_ms: 0, origin: "ASK-28", occurrence: 1, point: "inner", caught: false, failed_tests: 0, ms: 65_000 },
   ],
   notes: [
     { code: "no_tool_events", detail: "no ACT.TOOL events" },
@@ -186,6 +191,18 @@ describe("how the time went", () => {
     expect(answers.querySelector('[data-answer="orchestrator"]')!.textContent).toContain("Tamma");
     expect(answers.querySelector('[data-answer="person"]')!.textContent).toContain("You");
 
+    // Each run with one asked exact string changed, and what it cost.
+    const mutations = screen.getByTestId("run-timing-mutations");
+    const caught = mutations.querySelector('[data-caught="true"]')!;
+    expect(caught.textContent).toContain("ASK-28");
+    expect(caught.textContent).toContain("first character");
+    expect(caught.textContent).toContain("yes");
+    expect(caught.textContent).toContain("4s");
+    const uncaught = mutations.querySelector('[data-caught="false"]')!;
+    expect(uncaught.textContent).toContain("inner character");
+    expect(uncaught.textContent).toContain("no");
+    expect(uncaught.textContent).toContain("1m 05s");
+
     const notes = screen.getByTestId("run-timing-notes");
     expect(notes.textContent).toContain("tool time is counted in agent time");
     expect(notes.textContent).toContain("a note this build does not know");
@@ -239,6 +256,34 @@ describe("how the time went", () => {
       expect(within(row).getByTestId("run-timing-requested").textContent!.trim()).toBe(requested ?? "–");
     });
     expect(screen.getByTestId("run-timing-person-overlap").textContent).toContain("Waits can overlap");
+  });
+
+  it("names the CLI each turn ran, and unknown for a turn recorded without one", async () => {
+    const parsed = parseRunTiming(timing);
+    expect(parsed.turns[0]!.cli).toEqual({ kind: "program", name: "claude", version: "2.1.337", path: "~/.local/bin/claude" });
+    expect(parsed.turns[1]!.cli).toBeNull();
+    const turns = [
+      timing.turns[0],
+      { ...timing.turns[0], index: 2, turn_id: "u2", cli: { name: "codex", version: "unknown", path: null } },
+      { ...timing.turns[1], index: 3 },
+      { ...timing.turns[0], index: 5, turn_id: "u5", cli: { kind: "none" } },
+      { ...timing.turns[0], index: 6, turn_id: "u6", cli: { kind: "bundled", name: "claude" } },
+    ];
+    vi.spyOn(daemon, "request").mockResolvedValue({ ...timing, turns } as never);
+    render(RunTimingPanel, { props: { runId: "wf-42" } });
+    await userEvent.click(screen.getByText("How the time went"));
+    const table = await screen.findByTestId("run-timing-turns");
+    const cli = (i: number) => within(table.querySelector(`[data-turn="${i}"]`) as HTMLElement).getByTestId("run-timing-cli");
+    expect(cli(13).textContent!.trim()).toBe("claude 2.1.337");
+    expect(cli(13).getAttribute("title")).toBe("~/.local/bin/claude");
+    expect(cli(2).textContent!.trim()).toBe("codex unknown");
+    // An older run's turn has no CLI on record.
+    expect(cli(3).textContent!.trim()).toBe("unknown");
+    // No CLI ran (an API account, or a local server such as Ollama or LM Studio), or the Agent SDK's own: said plainly, not as unknown,
+    // in the same words `tamma timing` uses.
+    expect(cli(5).textContent!.trim()).toBe("no CLI");
+    expect(cli(5).querySelector(".text-warn")).toBeNull();
+    expect(cli(6).textContent!.replace(/\s+/g, " ").trim()).toBe("claude (Agent SDK's own)");
   });
 
   it("says so when the timing can't be read", async () => {

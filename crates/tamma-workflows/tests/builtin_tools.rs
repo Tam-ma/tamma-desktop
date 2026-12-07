@@ -1028,7 +1028,7 @@ fn tamma_calls_its_tools_from_chat_through_the_same_gateway() {
     // Dial 0 < tracker.read (level 3) so the first call asks for approval.
     dial(&wf, 0);
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "issue.read".into(),
@@ -1052,7 +1052,7 @@ fn tamma_calls_its_tools_from_chat_through_the_same_gateway() {
 
     dial(&wf, 100);
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "issue.read".into(),
@@ -1074,13 +1074,36 @@ fn tamma_calls_its_tools_from_chat_through_the_same_gateway() {
     assert!(followup
         .prompt
         .contains(tamma_workflows::issues::UNTRUSTED_NOTE));
-    let fenced = followup
-        .prompt
-        .split("<untrusted_issue_data>\n")
-        .nth(1)
-        .and_then(|rest| rest.split("</untrusted_issue_data>").next())
-        .unwrap();
-    assert!(fenced.contains("Crash when saving an empty file"));
+    // Strip every properly closed fenced block; issue title and body must appear inside fences
+    // and never outside them.
+    let (mut fenced, mut outside, mut rest) =
+        (String::new(), String::new(), followup.prompt.as_str());
+    while let Some(open) = rest.find("<untrusted_issue_data>") {
+        outside.push_str(&rest[..open]);
+        let after_open = &rest[open + "<untrusted_issue_data>".len()..];
+        let close = after_open
+            .find("</untrusted_issue_data>")
+            .expect("every untrusted fence is closed");
+        fenced.push_str(&after_open[..close]);
+        rest = &after_open[close + "</untrusted_issue_data>".len()..];
+    }
+    outside.push_str(rest);
+    assert!(
+        fenced.contains("Crash when saving an empty file"),
+        "issue title missing from fenced blocks: {fenced}"
+    );
+    assert!(
+        fenced.contains(BODY_CANARY),
+        "issue body missing from fenced blocks: {fenced}"
+    );
+    assert!(
+        !outside.contains("Crash when saving an empty file"),
+        "issue title appeared outside a fence: {outside}"
+    );
+    assert!(
+        !outside.contains(BODY_CANARY),
+        "issue body appeared outside a fence: {outside}"
+    );
     let tools = wf.orc_tools().unwrap();
     assert!(tools["tools"]
         .as_array()
@@ -1641,7 +1664,7 @@ fn providers_models_uses_the_callers_project_and_defaults_to_live_discovery() {
     assert_eq!(out["result"]["refreshed"], true);
 
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "providers.models".into(),
@@ -1760,7 +1783,7 @@ fn chat_history_is_project_scoped_paginated_and_redacted() {
         "Third message in proj-a",
     ] {
         h.chat.push(ChatReply {
-            model: None,
+            models: Default::default(),
             text: format!("Reply to: {msg}"),
             tool_calls: Vec::new(),
             provider_instance_id: Some("scripted".into()),
@@ -1790,7 +1813,7 @@ fn chat_history_is_project_scoped_paginated_and_redacted() {
         .unwrap();
     }
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Reply in proj-b".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),

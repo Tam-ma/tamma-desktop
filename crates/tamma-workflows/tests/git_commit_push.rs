@@ -1637,7 +1637,8 @@ fn set_hooks_level(h: &Harness, min: u8) {
 }
 
 /// Hooks at 101 (shell Tamma can't read) ask a person even when the hooks action is set to
-/// run by itself at every dial (H2). Hooks below 101 follow that level.
+/// run by itself at every dial (H2). Hooks below 101 follow that level. The hook runs text
+/// it builds as it runs (`eval "$(…)"`), which no reader can see before it runs.
 #[cfg(unix)]
 #[test]
 fn an_always_human_hook_asks_whatever_the_actions_level() {
@@ -1646,7 +1647,7 @@ fn an_always_human_hook_asks_whatever_the_actions_level() {
     hook(
         &repo,
         "pre-commit",
-        "case x in\n  *) echo hi > hook-ran ;;\nesac",
+        "eval \"$(printf 'echo hi > hook-ran')\"",
     );
     let wf = h.open();
     dial(&wf, 100);

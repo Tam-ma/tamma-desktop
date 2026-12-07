@@ -1426,6 +1426,11 @@ impl Resolver<'_> {
         let Some(&(_, dynamic)) = words.first() else {
             return (self.command(hook, via, &part.text, cwd), part.text.clone());
         };
+        // A command whose program, or whose `eval`ed text, is a value not known here runs
+        // code no reader sees before it runs.
+        if dynamic || (words[0].0 == "eval" && words[1..].iter().any(|&(_, d)| d)) {
+            self.opaque(hook, via, Opaque::Dynamic);
+        }
         if !project {
             match self.launched(hook, via, part, words, cwd) {
                 Launch::NotLauncher => {}

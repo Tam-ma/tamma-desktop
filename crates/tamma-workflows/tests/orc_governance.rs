@@ -79,7 +79,7 @@ fn each_project_has_its_own_agent_history_and_counters() {
     let wf = h.open();
     wf.recover().unwrap();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Alpha reply".into(),
         tool_calls: vec![],
         provider_instance_id: Some("acct-alpha".into()),
@@ -92,7 +92,7 @@ fn each_project_has_its_own_agent_history_and_counters() {
         )
         .unwrap();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Beta reply".into(),
         tool_calls: vec![],
         provider_instance_id: Some("acct-beta".into()),
@@ -189,7 +189,7 @@ fn orc_chat_uses_only_the_governed_toolset() {
     let h = Harness::new();
     let wf = h.open();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting a triage and checking the inbox.".into(),
         tool_calls: vec![
             ToolCall {
@@ -294,7 +294,7 @@ fn orc_cannot_choose_commands_or_paths_for_a_workflow() {
     let h = Harness::new();
     let wf = h.open();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Running the implementation.".into(),
         tool_calls: vec![
             ToolCall {
@@ -345,7 +345,7 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
     let h = Harness::new();
     let wf = h.open();
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting a triage.".into(),
         tool_calls: vec![
             ToolCall {
@@ -381,7 +381,7 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
     // A lint command inside `input` is lifted, checked like a top-level one, and an
     // unconfirmed one goes to the person as a proposal instead of running.
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting with a lint check.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -421,7 +421,7 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
         "Triage ISSUE-9 with lint"
     );
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -443,7 +443,7 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
     );
 
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -491,7 +491,7 @@ fn a_start_input_key_tamma_cannot_take_is_refused_by_name_not_dropped() {
         ],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
@@ -542,7 +542,7 @@ fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
         }],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
@@ -768,7 +768,7 @@ fn tamma_cancels_and_runs_only_its_own_projects_runs_and_schedules() {
     .unwrap();
     let call = |project: &str, tool: &str, args: serde_json::Value| {
         h.chat.push(ChatReply {
-            model: None,
+            models: Default::default(),
             text: "ok".into(),
             tool_calls: vec![ToolCall {
                 tool: tool.into(),
@@ -804,7 +804,8 @@ fn tamma_cancels_and_runs_only_its_own_projects_runs_and_schedules() {
 /// The start tool tells the Orchestrator where the checks go, and a start refused for the
 /// shape of `context` says which field and how to fix it. (A benchmark Orchestrator sent its
 /// proposed checks as an object inside `context.work_state`, since the tool named only the
-/// context fields, and got back only "invalid type: map, expected a string".)
+/// context fields, and got back only "invalid type: map, expected a string".) Checks there are
+/// now moved to the top level; one that differs from the top-level check is still refused.
 #[test]
 fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix() {
     let h = Harness::new();
@@ -814,12 +815,13 @@ fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix()
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
             args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9",
+                "test_command": ["npm", "test"],
                 "context": {"summary": "Move a booking.",
                     "work_state": {"test_command": ["npm", "run", "test"], "lint_command": ["npm", "run", "lint"]}}}),
         }],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
@@ -839,7 +841,12 @@ fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix()
             && start.contains("never inside context"),
         "{start}"
     );
-    assert!(start.contains("work_state as plain text"), "{start}");
+    assert!(
+        start.contains(
+            "work_state each as one plain-text string (an object work_state is read as text"
+        ),
+        "{start}"
+    );
     assert!(!prompt.contains("as argument arrays"), "{prompt}");
     let result = &r["tool_results"][0];
     assert_eq!(result["status"], "failed", "{r}");
@@ -852,6 +859,52 @@ fn the_start_tool_says_where_the_checks_go_and_a_refused_context_names_the_fix()
     assert_eq!(result["code"], "ORC.START.BAD_ARGUMENTS", "{r}");
     let failed = h.events_of("ORC.TOOL.FAILED");
     assert_eq!(failed.last().unwrap()["code"], "ORC.START.BAD_ARGUMENTS");
+}
+
+/// The v0.1.44 gridcalc-sort benchmark's first start, exactly as the Orchestrator sent it
+/// (wf-01a24a21): its proposed checks in `context.work_state` as an object. It used to fail
+/// with "invalid params: invalid type: map, expected a string" and cost a turn to resend; it
+/// now starts on the first call, with the checks at the top level.
+#[test]
+fn the_benchmark_start_with_checks_inside_work_state_succeeds_first_time() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Here's the request.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-11", "context": {
+                "summary": "GRID-112: Add Sort A-Z / Z-A for the selected range.",
+                "work_state": {
+                    "proposed_test_command": ["npm", "run", "test"],
+                    "proposed_lint_command": ["npm", "run", "lint"]}}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        models: Default::default(),
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-11 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let result = &r["tool_results"][0];
+    // Not refused: an unconfirmed lint check waits for the person's OK, as at the top level.
+    assert_eq!(result["status"], "approval_required", "{r}");
+    assert!(h.events_of("ORC.TOOL.FAILED").is_empty(), "{r}");
+    let details = wf
+        .orc_start_proposal(json!({"project_id": "proj", "proposal_id": result["proposal_id"]}))
+        .unwrap();
+    assert_eq!(
+        details["lint_command"],
+        json!(["npm", "run", "lint"]),
+        "{details}"
+    );
+    assert!(
+        !details.to_string().contains("proposed_"),
+        "nothing is left inside work_state: {details}"
+    );
 }
 
 /// A refused `context` names the field that is wrong, never its value, and blames the checks
@@ -876,7 +929,7 @@ fn a_refused_context_names_the_bad_field() {
         ],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
@@ -936,7 +989,7 @@ fn a_start_without_a_folder_has_its_own_code() {
         }],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(
@@ -982,7 +1035,7 @@ fn every_bad_start_argument_is_named_and_the_list_is_capped() {
         ],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
-        model: None,
+        models: Default::default(),
     });
     let r = wf
         .orc_chat(

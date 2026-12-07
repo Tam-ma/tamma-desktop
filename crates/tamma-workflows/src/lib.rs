@@ -17,6 +17,8 @@
 //! outbox into `tamma-store`.
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 
+pub mod approval_memory;
+pub mod asked;
 pub mod canonical;
 mod check_pin;
 pub mod cloud_inputs;
@@ -24,6 +26,7 @@ pub mod completion;
 pub mod db;
 pub mod decision;
 pub mod deps;
+pub mod design_budget;
 pub(crate) mod design_snapshot;
 pub mod design_tools;
 pub mod devruns;
@@ -34,6 +37,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod evidence;
+pub(crate) mod exact_proof;
 pub mod git_commit_push;
 pub mod governance;
 pub mod handoff;
@@ -48,6 +52,7 @@ pub mod open_points;
 pub mod orc;
 pub mod policy;
 pub mod ports;
+pub mod read_only_watch;
 pub(crate) mod remote_cancel;
 pub mod repo_hygiene;
 pub mod requirements;

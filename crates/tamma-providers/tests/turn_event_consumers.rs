@@ -68,9 +68,8 @@ fn combining_supplied_context_keeps_each_distinct_source_in_the_next_prompt() {
 }
 
 #[test]
-fn shell_session_decisions_reach_each_wire_as_one_time_permission() {
+fn every_decision_reaches_each_wire_as_a_one_time_permission() {
     use serde_json::json;
-    use tamma_providers::approvals::narrow_session_grant;
     use tamma_providers::driver::{ApprovalDecision, ApprovalRequest};
     use tamma_providers::drivers::{acp::acp_permission_outcome, codex::codex_decision};
     let options = json!([
@@ -87,22 +86,17 @@ fn shell_session_decisions_reach_each_wire_as_one_time_permission() {
         let req: ApprovalRequest =
             serde_json::from_value(json!({"request_id":"fixture","tool_name":tool,"input":input}))
                 .unwrap();
-        for decision in [
-            ApprovalDecision::AllowOnce,
-            ApprovalDecision::AllowSession,
-            ApprovalDecision::deny("fixture"),
+        assert_eq!(req.tool_name, tool);
+        // Tamma remembers per project itself: a harness never hears "always".
+        for (decision, acp, codex) in [
+            (ApprovalDecision::AllowOnce, "one", "accept"),
+            (ApprovalDecision::deny("fixture"), "no", "decline"),
         ] {
-            let (acp, codex) = match &decision {
-                ApprovalDecision::Deny { .. } => ("no", "decline"),
-                ApprovalDecision::AllowSession if tool == "Read" => ("many", "acceptForSession"),
-                ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => ("one", "accept"),
-            };
-            let outbound = narrow_session_grant(&req, decision);
             assert_eq!(
-                acp_permission_outcome(&options, &outbound)["outcome"]["optionId"],
+                acp_permission_outcome(&options, &decision)["outcome"]["optionId"],
                 acp
             );
-            assert_eq!(codex_decision(&outbound), codex);
+            assert_eq!(codex_decision(&decision), codex);
         }
     }
 }
@@ -187,7 +181,7 @@ fn diagnostic_and_reviewer_codes_keep_their_wire_spellings() {
     }
     check_codes!(IdentBackend, as_str, Libproc => "libproc", Procfs => "procfs", Lsof => "lsof", TcpTable => "tcp_table", None => "none");
     check_codes!(IdentResult, as_str, Ok => "ok", Timeout => "timeout", Denied => "denied", NoListener => "no_listener", Error => "error");
-    check_codes!(ReviewerIndependence, wire, CrossProvider => "cross_provider", CrossModel => "cross_model", FreshSession => "fresh_session");
+    check_codes!(ReviewerIndependence, wire, CrossProvider => "cross_provider", CrossModel => "cross_model", FreshSession => "fresh_session", WeakFallback => "weak_fallback");
     check_codes!(Blocked, code, SecretStaged(1) => "secret_staged", SecretPushed(2) => "secret_pushed", Unreadable => "unreadable", CheckFailed => "check_failed");
 }
 

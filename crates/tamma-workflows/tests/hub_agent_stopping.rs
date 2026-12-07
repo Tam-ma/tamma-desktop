@@ -56,6 +56,20 @@ fn rig() -> Rig {
         "instance_id": "b", "driver": "codex", "models": ["m"],
     })))
     .unwrap();
+    // Registering starts each account's model discovery on its own thread. Wait for both, so
+    // what a turn may route to (an account's listed models, or its built-in catalog once
+    // discovery finds no live one) does not depend on how fast the first turn ran.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while hub.list(false)["accounts"]
+        .as_array()
+        .is_none_or(|a| a.len() != 2 || a.iter().any(|row| row["discovered_at_ms"].is_null()))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "model discovery did not finish"
+        );
+        std::thread::yield_now();
+    }
     for role in ["implementer", "planner", "reviewer"] {
         hub.set_chain(spec(json!({"chain": {
             "id": role, "scope": {"role": role},
@@ -97,6 +111,7 @@ fn request() -> AgentRequest {
         cwd: None,
         review_authors: Vec::new(),
         review_author_models: Vec::new(),
+        review_author_reported_models: Vec::new(),
         sub_thread_id: "wf-1:plan".into(),
         op_id: "plan-op".into(),
         workflow_id: "wf-1".into(),
@@ -108,6 +123,7 @@ fn request() -> AgentRequest {
         brief: "Plan the work.".into(),
         inputs: Vec::new(),
         previous: None,
+        previous_cut: false,
         violations: Vec::new(),
         review_notes: Vec::new(),
         subject: None,
@@ -231,6 +247,7 @@ fn a_requirements_turn_after_shutdown_uses_the_parked_step_code() {
             workflow_id: "wf-1".into(),
             project_id: "proj".into(),
             cwd: None,
+            approval_policy: Default::default(),
             stage: "assess".into(),
             action: "assess".into(),
             prompt: "Assess the requirements.".into(),
@@ -265,6 +282,12 @@ fn a_review_turn_says_whether_its_model_is_one_tamma_suggests() {
     req.workflow_id = "wf-2".into();
     req.sub_thread_id = "wf-2:plan:review:1".into();
     let output = r.agent.run(&req).unwrap();
-    assert_eq!(output.model.as_deref(), Some("gpt-6.2-sol"), "{output:?}");
+    assert_eq!(
+        output.models.resolved.as_deref(),
+        Some("gpt-6.2-sol"),
+        "{output:?}"
+    );
+    // The scripted tool reports nothing: the model that ran is unknown, not the resolved one.
+    assert_eq!(output.models.reported, None, "{output:?}");
     assert_eq!(output.reviewer_model_listed, Some(true), "{output:?}");
 }

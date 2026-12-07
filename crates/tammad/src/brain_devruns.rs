@@ -77,12 +77,21 @@ impl BrainDev {
 ///
 /// Both types are in this build: every field and enum variant of `tamma_workflows`'
 /// `StepReceipt` has a field or variant of the same name and type in the Brain client's, except
-/// `turn_stopped`, which is cleared first (it is never serialized when false), so the conversion
-/// cannot fail. `every_receipt_field_fits_the_cell` fills every field to keep it so.
+/// `turn_stopped` and the coding receipt's `already_passing`, which are cleared first (neither is
+/// serialized when cleared), so the conversion cannot fail. `every_receipt_field_fits_the_cell`
+/// fills every field to keep it so.
 pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
-    // Whether the turn was stopped is the local policy's business, not the cell's.
+    // Whether the turn was stopped is the local policy's business, not the cell's; the names of
+    // the new tests that already pass are the project's, and stay on this computer.
     let r = StepReceipt {
         turn_stopped: false,
+        coding: r
+            .coding
+            .clone()
+            .map(|c| tamma_workflows::devruns::receipt::CodingReceipt {
+                already_passing: None,
+                ..c
+            }),
         ..r.clone()
     };
     serde_json::to_value(&r)
@@ -437,6 +446,7 @@ mod tests {
             fail_reason: Some("none".into()),
             red_tests_sha256: Some("b".repeat(64)),
             red_change_reason: Some("spec_changed".into()),
+            already_passing: Some(vec!["test/sort.test.js > ac3 sorts".into()]),
         };
         let kinds = [
             DocKind::Plan,
@@ -468,8 +478,21 @@ mod tests {
                 debug: Some(debug.clone()),
                 coding: Some(coding.clone()),
                 turn_stopped: i % 2 == 0,
+                // A missing program's name and reason stay on this computer.
+                missing_tool: Some(tamma_workflows::devruns::receipt::MissingTool {
+                    tool: "wrangler".into(),
+                    why: "offline".into(),
+                }),
             };
             let wire = wire_receipt(&r);
+            assert!(serde_json::to_value(&wire)
+                .unwrap()
+                .get("missing_tool")
+                .is_none());
+            // The names of new tests that already pass stay on this computer.
+            let wire_json = serde_json::to_value(&wire).unwrap().to_string();
+            assert!(!wire_json.contains("already_passing"), "{wire_json}");
+            assert!(!wire_json.contains("ac3 sorts"), "{wire_json}");
             assert_eq!(wire.documents.len(), kinds.len());
             assert_eq!(wire.debug.as_ref().unwrap().sections, debug.sections);
             assert_eq!(
@@ -707,8 +730,17 @@ mod tests {
             origin: "chat".into(),
         };
         let run = coding
-            .start("coding-project", &ctx, &StartSpec { labels: vec![] }, 0)
+            .start("coding-project", &ctx, &StartSpec::default(), 0)
             .unwrap();
+        // The server's policy keeps its own answers about missing programs: none are handed
+        // over, and the run's token is left as it is.
+        let token = run.token.clone();
+        assert_eq!(coding.answered_tools(&token), Default::default());
+        let answered = tamma_workflows::devruns::missing_tool::Answered {
+            asked: vec!["wrangler".into()],
+            skipped: vec!["wrangler".into()],
+        };
+        assert_eq!(coding.add_answered_tools(&token, &answered).unwrap(), token);
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             coding.block(async { std::panic::panic_any(37_u32) })
         }))
@@ -820,12 +852,7 @@ mod tests {
                 origin: "chat".into(),
             };
             let run = backend
-                .start(
-                    &format!("run-{choice}"),
-                    &ctx,
-                    &StartSpec { labels: vec![] },
-                    0,
-                )
+                .start(&format!("run-{choice}"), &ctx, &StartSpec::default(), 0)
                 .unwrap();
             let mut receipt = StepReceipt::succeeded();
             receipt.action_outcome = Some(ActionOutcome::NeedsApproval);

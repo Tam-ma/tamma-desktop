@@ -202,10 +202,11 @@ export class DemoProviders {
         const i = t.pending.findIndex((p) => p.request["request_id"] === op.request_id);
         if (i < 0) throw new TransportError("DAEMON.NOT_FOUND", "no pending approval with that request_id (it may have timed out)");
         t.pending.splice(i, 1);
-        const decision = op.decision === "deny" ? { decision: "deny", reason: op.reason ?? "denied by the operator" } : { decision: op.decision };
+        const denied = op.decision === "deny" || op.decision === "deny_always";
+        const decision = denied ? { decision: op.decision, reason: op.reason ?? "denied by the operator" } : { decision: op.decision };
         this.push(t, { type: "approval_resolved", request_id: op.request_id, decision, cause: "operator" });
-        this.push(t, { type: "tool_call_completed", call_id: "demo-call", output: op.decision === "deny" ? "denied" : "ok", is_error: op.decision === "deny" });
-        this.push(t, { type: "text_delta", text: op.decision === "deny" ? " Skipped the tool." : " Ran the tool." });
+        this.push(t, { type: "tool_call_completed", call_id: "demo-call", output: denied ? "denied" : "ok", is_error: denied });
+        this.push(t, { type: "text_delta", text: denied ? " Skipped the tool." : " Ran the tool." });
         this.finish(t, "completed");
         return { turn_id: t.turn_id, request_id: op.request_id, decision };
       }

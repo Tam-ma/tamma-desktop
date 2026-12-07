@@ -444,6 +444,7 @@ fn requirements_turns_report_shutdown_before_contacting_a_provider() {
             workflow_id: "wf".into(),
             project_id: "proj".into(),
             cwd: None,
+            approval_policy: Default::default(),
             stage: "assess".into(),
             action: "assess".into(),
             prompt: "Assess readiness.".into(),
@@ -591,7 +592,7 @@ fn orchestrator_commands_read_the_records_the_workflow_services_persist() {
                 tool: name.into(),
                 args,
             }],
-            model: None,
+            models: Default::default(),
             provider_instance_id: None,
             output_tokens: 1,
         });

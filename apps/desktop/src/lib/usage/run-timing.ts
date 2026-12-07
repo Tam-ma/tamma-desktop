@@ -2,8 +2,8 @@
  * Run timing (`workflow.timing`): where one run's wall time went, read by tammad
  * from its event store. Every millisecond of the run is in exactly one bucket
  * (agent, tools, person, repair, Tamma's own steps, unexplained), per phase and
- * step; delays name their cause, and each turn names its agent, account and
- * model. Untrusted JSON: every field is checked.
+ * step; delays name their cause, and each turn names its agent, account, CLI
+ * and model. Untrusted JSON: every field is checked.
  */
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
 import type { MessageKey } from "../i18n/catalog.en";
@@ -65,6 +65,8 @@ export interface TimingTurn {
   /** The model the tool reported running, or `null` (unknown); never a guess. */
   actualModel: string | null;
   modelSource: string | null;
+  /** The provider CLI the turn ran; `null` for a turn recorded before session starts named it. */
+  cli: TimingCli | null;
   resumed: boolean | null;
   fellBack: boolean | null;
   fallbackReason: string | null;
@@ -72,6 +74,16 @@ export interface TimingTurn {
   costUsd: string | null;
   ms: number;
   repair: string | null;
+}
+
+export interface TimingCli {
+  /** `program`, `bundled` (the Agent SDK's own CLI) or `none` (the account runs no CLI). */
+  kind: string | null;
+  name: string | null;
+  /** `unknown` when the CLI's version couldn't be read. */
+  version: string | null;
+  /** Where it was found, the home folder shown as `~`. */
+  path: string | null;
 }
 
 export interface TimingAnswer {
@@ -86,6 +98,17 @@ export interface TimingAnswer {
 export interface TimingNote {
   code: string;
   detail: string;
+}
+
+/** One test run with one point of an asked exact string changed (its runtime evidence). */
+export interface TimingMutation {
+  recordedAtMs: number;
+  origin: string;
+  occurrence: number;
+  point: string;
+  caught: boolean;
+  failedTests: number;
+  ms: number;
 }
 
 export interface RunTiming {
@@ -108,6 +131,7 @@ export interface RunTiming {
   delays: TimingDelay[];
   turns: TimingTurn[];
   answers: TimingAnswer[];
+  mutations: TimingMutation[];
   notes: TimingNote[];
 }
 
@@ -126,6 +150,12 @@ function buckets(raw: unknown): TimingBuckets {
 const boolOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
 
 /** Parses a `workflow.timing` result. */
+function cli(raw: unknown): TimingCli | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const c = obj(raw);
+  return { kind: sOrNull(c["kind"]), name: sOrNull(c["name"]), version: sOrNull(c["version"]), path: sOrNull(c["path"]) };
+}
+
 export function parseRunTiming(raw: unknown): RunTiming {
   const o = obj(raw);
   const p = obj(o["person"]);
@@ -194,6 +224,7 @@ export function parseRunTiming(raw: unknown): RunTiming {
         requestedModel: sOrNull(t["requested_model"]),
         actualModel: sOrNull(t["actual_model"]),
         modelSource: sOrNull(t["model_source"]),
+        cli: cli(t["cli"]),
         resumed: boolOrNull(t["resumed"]),
         fellBack: boolOrNull(t["fell_back"]),
         fallbackReason: sOrNull(t["fallback_reason"]),
@@ -217,6 +248,18 @@ export function parseRunTiming(raw: unknown): RunTiming {
         answeredBy: s(a["answered_by"]),
         askedAtMs: n(a["asked_at_ms"]),
         waitMs: n(a["wait_ms"]),
+      };
+    }),
+    mutations: arr(o["mutations"]).map((raw) => {
+      const m = obj(raw);
+      return {
+        recordedAtMs: n(m["recorded_at_ms"]),
+        origin: s(m["origin"]),
+        occurrence: n(m["occurrence"]),
+        point: s(m["point"]),
+        caught: b(m["caught"]),
+        failedTests: n(m["failed_tests"]),
+        ms: n(m["ms"]),
       };
     }),
     notes: arr(o["notes"]).map((raw) => {
@@ -320,6 +363,18 @@ const ANSWER_KEYS: Record<string, MessageKey> = {
   orchestrator: "runTiming.by.orchestrator",
   rules: "runTiming.by.rules",
 };
+
+const POINT_KEYS: Record<string, MessageKey> = {
+  first: "runTiming.point.first",
+  last: "runTiming.point.last",
+  inner: "runTiming.point.inner",
+};
+
+/** Which character of an asked exact string a mutation run changed; an unknown one shows as sent. */
+export function mutationPointLabel(point: string, t: (key: MessageKey) => string): string {
+  const key = POINT_KEYS[point];
+  return key ? t(key) : point;
+}
 
 /** Who answered, in words; an unknown answerer shows as sent. */
 export function answeredByLabel(by: string, t: (key: MessageKey) => string): string {

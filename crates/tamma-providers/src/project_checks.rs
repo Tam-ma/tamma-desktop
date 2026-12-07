@@ -1172,6 +1172,129 @@ pub fn worktree_clean_at_base(
     live == *expected
 }
 
+/// The answer to "is the checkout clean at its pinned commit" ([`worktree_clean_at_base`] or
+/// [`ReviewedCheckout::matches`]) for the approval being decided. That check starts `git` four
+/// times, and one approval asks it from every place that needs the turn's test commands, in its
+/// approval event and again in its decision. Each approval checks once; the next one checks
+/// again, so an edit made between them, by anything, is seen. Within the approval it is checked
+/// again after a tool call that may write started or ended (a call running alongside), and
+/// nothing is kept while one runs. A read (`Read`, `Grep`, `Glob` ...) leaves it as it was.
+/// Asked outside an approval, it is always checked.
+///
+/// Clones share the answer (a turn's effective policies are clones of its policy). It is never
+/// serialized, and it is no part of a policy's equality.
+#[derive(Debug, Clone, Default)]
+pub struct CheckoutMemo(std::sync::Arc<std::sync::Mutex<MemoState>>);
+
+#[derive(Debug, Default)]
+struct MemoState {
+    last: Option<Remembered>,
+    /// Tool calls that may write and have not ended.
+    writing: std::collections::BTreeSet<String>,
+    /// Moves on each change, so an answer checked across one is not kept.
+    generation: u64,
+    /// The approval request being decided ([`CheckoutMemo::asking`]).
+    asking: Option<String>,
+}
+
+#[derive(Debug)]
+struct Remembered {
+    request: String,
+    root: std::path::PathBuf,
+    base_oid: String,
+    baseline: Option<BTreeMap<String, String>>,
+    reviewed: Option<ReviewedCheckout>,
+    clean: bool,
+}
+
+impl PartialEq for CheckoutMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CheckoutMemo {}
+
+impl CheckoutMemo {
+    fn state(&self) -> std::sync::MutexGuard<'_, MemoState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn forget(state: &mut MemoState) {
+        state.last = None;
+        state.generation += 1;
+    }
+
+    /// The turn starts deciding approval request `request_id`.
+    pub fn asking(&self, request_id: &str) {
+        self.state().asking = Some(request_id.to_owned());
+    }
+
+    /// A tool call started: one that may write is checked again after.
+    pub fn tool_started(&self, call_id: &str, name: &str) {
+        let name = name.to_ascii_lowercase();
+        if crate::env_access::READ_TOOLS.contains(&name.as_str()) {
+            return;
+        }
+        let mut state = self.state();
+        state.writing.insert(call_id.to_owned());
+        Self::forget(&mut state);
+    }
+
+    /// A tool call ended.
+    pub fn tool_completed(&self, call_id: &str) {
+        let mut state = self.state();
+        if state.writing.remove(call_id) {
+            Self::forget(&mut state);
+        }
+    }
+
+    /// Whether `root` is clean at `base_oid`: as checked for this approval, or checked now
+    /// with `check`.
+    pub fn clean(
+        &self,
+        root: &Path,
+        base_oid: &str,
+        baseline: Option<&BTreeMap<String, String>>,
+        reviewed: Option<&ReviewedCheckout>,
+        check: impl FnOnce() -> bool,
+    ) -> bool {
+        let generation = {
+            let state = self.state();
+            if let (Some(last), Some(asking)) = (state.last.as_ref(), state.asking.as_ref()) {
+                if last.request == *asking
+                    && last.root == root
+                    && last.base_oid == base_oid
+                    && last.baseline.as_ref() == baseline
+                    && last.reviewed.as_ref() == reviewed
+                {
+                    return last.clean;
+                }
+            }
+            state.generation
+        };
+        let clean = check();
+        let mut state = self.state();
+        if let Some(request) = state
+            .asking
+            .clone()
+            .filter(|_| state.writing.is_empty() && state.generation == generation)
+        {
+            state.last = Some(Remembered {
+                request,
+                root: root.to_path_buf(),
+                base_oid: base_oid.to_owned(),
+                baseline: baseline.cloned(),
+                reviewed: reviewed.cloned(),
+                clean,
+            });
+        }
+        clean
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1610,5 +1733,129 @@ mod tests {
         assert!(reviewed.matches(root));
         write(root, "ignored_dir/cache.txt", "v2\n");
         assert!(!reviewed.matches(root));
+    }
+
+    /// Asks `memo` whether `root` is clean, and says whether it had to check.
+    fn checks(
+        memo: &CheckoutMemo,
+        root: &Path,
+        base: &str,
+        baseline: Option<&BTreeMap<String, String>>,
+        reviewed: Option<&ReviewedCheckout>,
+    ) -> bool {
+        let mut checked = false;
+        assert!(memo.clean(root, base, baseline, reviewed, || {
+            checked = true;
+            true
+        }));
+        checked
+    }
+
+    fn repo(tmp: &tempfile::TempDir) -> (std::path::PathBuf, String) {
+        let root = tmp.path().join("repo");
+        write(&root, "a.txt", "a\n");
+        let base = init_git_repo(&root);
+        (root, base)
+    }
+
+    #[test]
+    fn an_answer_is_kept_for_the_same_question_in_the_same_approval_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, base) = repo(&tmp);
+        let baseline = BTreeMap::from([("dist".to_owned(), "x".to_owned())]);
+        let other_baseline = BTreeMap::new();
+        let memo = CheckoutMemo::default();
+        let ask = |base: &str, baseline, reviewed| checks(&memo, &root, base, baseline, reviewed);
+        memo.asking("r1");
+        assert!(ask(&base, Some(&baseline), None));
+        assert!(!ask(&base, Some(&baseline), None), "the same question");
+        assert!(
+            ask(&"0".repeat(40), Some(&baseline), None),
+            "another commit"
+        );
+        assert!(ask(&base, Some(&baseline), None));
+        assert!(ask(&base, Some(&other_baseline), None), "another baseline");
+        let reviewed = ReviewedCheckout {
+            commit: base.clone(),
+            head: base.clone(),
+            index_tree: base.clone(),
+            ignored: BTreeMap::new(),
+        };
+        assert!(
+            ask(&base, Some(&other_baseline), Some(&reviewed)),
+            "a sealed checkout"
+        );
+        assert!(!ask(&base, Some(&other_baseline), Some(&reviewed)));
+        memo.asking("r2");
+        assert!(
+            ask(&base, Some(&other_baseline), Some(&reviewed)),
+            "the next approval"
+        );
+    }
+
+    #[test]
+    fn an_answer_is_kept_for_its_own_folder_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, base) = repo(&tmp);
+        let other = tmp.path().join("other");
+        write(&other, "a.txt", "a\n");
+        init_git_repo(&other);
+        let memo = CheckoutMemo::default();
+        memo.asking("r1");
+        assert!(checks(&memo, &root, &base, None, None));
+        assert!(checks(&memo, &other, &base, None, None));
+    }
+
+    #[test]
+    fn asked_outside_an_approval_it_is_always_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, base) = repo(&tmp);
+        let memo = CheckoutMemo::default();
+        assert!(checks(&memo, &root, &base, None, None));
+        assert!(checks(&memo, &root, &base, None, None));
+    }
+
+    #[test]
+    fn a_call_that_may_write_is_checked_again_after_and_nothing_is_kept_while_it_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, base) = repo(&tmp);
+        let memo = CheckoutMemo::default();
+        memo.asking("r1");
+        assert!(checks(&memo, &root, &base, None, None));
+        memo.tool_started("bash-1", "Bash");
+        assert!(checks(&memo, &root, &base, None, None));
+        assert!(checks(&memo, &root, &base, None, None), "still running");
+        memo.tool_completed("bash-1");
+        assert!(checks(&memo, &root, &base, None, None), "it ended");
+        assert!(!checks(&memo, &root, &base, None, None));
+        memo.tool_started("read-1", "Read");
+        memo.tool_completed("read-1");
+        assert!(
+            !checks(&memo, &root, &base, None, None),
+            "a read writes nothing"
+        );
+    }
+
+    #[test]
+    fn an_answer_checked_across_a_change_is_not_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, base) = repo(&tmp);
+        let memo = CheckoutMemo::default();
+        memo.asking("r1");
+        // A call that may write starts and ends while the check runs.
+        assert!(memo.clean(&root, &base, None, None, || {
+            memo.tool_started("bash-1", "Bash");
+            memo.tool_completed("bash-1");
+            true
+        }));
+        assert!(checks(&memo, &root, &base, None, None));
+        assert!(!checks(&memo, &root, &base, None, None));
+        // One that was running when the check started ends during it.
+        memo.tool_started("bash-2", "Bash");
+        assert!(memo.clean(&root, &base, None, None, || {
+            memo.tool_completed("bash-2");
+            true
+        }));
+        assert!(checks(&memo, &root, &base, None, None));
     }
 }

@@ -72,6 +72,11 @@ fn suspended_routes_explain_each_exclusion_and_only_watch_accounts_that_can_reco
         CannotRun {
             code: "fixture".into(),
         },
+        ContextTooSmall {
+            needed_tokens: 50_000,
+            window_tokens: 8_192,
+        },
+        ModelUnavailable { until_ms: 9000 },
     ];
     let mut watched = Vec::new();
     let decisions = exclusions
@@ -120,6 +125,8 @@ fn suspended_routes_explain_each_exclusion_and_only_watch_accounts_that_can_reco
             ActiveSubscriptionHasQuota { .. } => "the active fixture subscription",
             RestrictionsUnenforced => "cannot enforce",
             CannotRun { .. } => "cannot_run",
+            ContextTooSmall { .. } => "the prompt needs about 50000 tokens; its context holds 8192",
+            ModelUnavailable { .. } => "model unavailable until",
         };
         assert!(
             suspended
@@ -284,5 +291,195 @@ fn routing_request_carries_the_default_chat_role_and_work_id() {
         assert_eq!(req.work_id.as_deref(), Some("workflow"));
         assert_eq!(req.project.as_deref(), Some("project"));
         assert_eq!(req.role.as_deref(), Some(expected));
+    }
+}
+
+/// P0 #1: every shape of a reply with nothing to read is empty (#540, round 3), and a reply
+/// with anything to read is not.
+#[test]
+fn a_reply_with_nothing_to_read_is_contentless_in_every_shape() {
+    for empty in [
+        "",
+        " \n\t ",
+        "{}",
+        "[]",
+        "null",
+        "```",
+        "```\n```",
+        "```text\n```",
+        "\u{200B}",
+        "\u{FEFF}",
+        "\u{200B}\u{200C}\u{200D}\u{2060}",
+        "[\"\"]",
+        "[null]",
+        "{\"result\":\"\"}",
+        "{\"text\":\"\"}",
+        "[{\"type\":\"text\",\"text\":\"\"}]",
+        "<think></think>",
+        "<think> \n </think>\n```\n```",
+        "```json\n{\"result\": \"  \"}\n```",
+        "{\"content\":[{\"type\":\"text\",\"text\":\"\"}]}",
+        // A fenced block of only whitespace: the fences are all it says.
+        "```\n   \n```",
+        "~~~\n~~~",
+        "~~~python\n~~~",
+        "<THINK></THINK>",
+        "<thinking>\n</thinking>",
+        "<Thinking> </Thinking><think></think>",
+        "\u{200E}\u{00AD}\u{180E}",
+        "\u{200F}\u{061C}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}",
+        "\u{2066}\u{2067}\u{2068}\u{2069}\u{2061}\u{2062}\u{2063}\u{2064}",
+        "\u{034F}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{2800}",
+        // Text holders with no text in them.
+        "{\"content\":[]}",
+        "[{\"content\":[]}]",
+        "{\"result\":{\"content\":[]}}",
+        "{\"text\":null}",
+        "{\"result\":null}",
+        "{\"content\":null,\"type\":\"text\"}",
+        "{\"type\":\"text\"}",
+        "{\"content\":{}}",
+        // Terminal escapes and control characters.
+        "\u{1b}[0m",
+        "\u{1b}[1;32m\u{1b}[0m\n",
+        "\u{0}",
+        "\u{1b}\u{7}\u{7f}",
+        // A window title (OSC) and a charset reset.
+        "\u{1b}]0;window title\u{7}",
+        "\u{1b}]2;title\u{1b}\\\u{1b}[0m",
+        "\u{1b}(B\u{1b}[m",
+        // Nested empty think blocks.
+        "<think><think> </think></think>",
+        "<thinking><think></think>\n</thinking>",
+        "{\"result\":{\"text\":\" \"}}",
+    ] {
+        assert!(contentless(empty), "{empty:?} has nothing to read");
+    }
+    for real in [
+        "Done.",
+        "0",
+        "false",
+        "{\"result\":\"ok\"}",
+        "[{\"type\":\"text\",\"text\":\"Fixed it.\"}]",
+        "```rust\nfn main() {}\n```",
+        "<think>plan</think>",
+        "<think></think>Done.",
+        "<think>unclosed",
+        "\u{200B}ok",
+        // A structured answer of "none" is read by the caller (a panel member's review).
+        "{\"verdict\":null,\"findings\":[]}",
+        "{\"verdict\":null}",
+        "{\"findings\":[]}",
+        // `{}` in a named field is an answer, as `[]` is.
+        "{\"issues\":{}}",
+        "{\"issues\":[]}",
+        "\u{1b}[1mDone\u{1b}[0m",
+        // A CSI cut short keeps the text after it.
+        "\u{1b}[日本語",
+        "\u{1b}[ ご確認ください",
+        "\u{1b}[12\n中文回复",
+        "\u{1b}[日",
+        // A charset designation ends in an ASCII byte; other text after `ESC (` is kept.
+        "\u{1b}(日",
+        "\u{1b}(😀",
+        "\u{1b})日本語",
+        // An OSC with no end on its line is text.
+        "\u{1b}]0;not a title",
+        "<think><think>plan</think></think>",
+        // A `type` field alone is something to read; only a text part's tag is not.
+        "{\"type\":\"bug\"}",
+        // A fence with code on the same line is content.
+        "```ls -la```",
+        "```json {\"a\":1}```",
+        "~~~ls~~~",
+        "<think> </think>Done.",
+        "<thinking>why</thinking>",
+    ] {
+        assert!(!contentless(real), "{real:?} has something to read");
+    }
+}
+
+/// The prompt estimate rounds up: four ASCII characters a token, and a token for every other
+/// character, so CJK text is never under-counted.
+#[test]
+fn the_prompt_estimate_rounds_toward_more_tokens() {
+    assert_eq!(estimate_tokens(""), 1);
+    assert_eq!(estimate_tokens("abcd"), 1);
+    assert_eq!(estimate_tokens("abcde"), 2);
+    assert_eq!(estimate_tokens("你好世界"), 4);
+    assert_eq!(estimate_tokens("ab你好"), 3);
+    assert_eq!(estimate_tokens(&"x".repeat(40_000)), 10_000);
+}
+
+/// Every format character, control character (other than whitespace) and blank character is
+/// invisible, alone or around whitespace; a visible character next to one is still read.
+#[test]
+fn every_invisible_character_is_taken_out() {
+    let mut all: Vec<char> = FORMAT_CHARS
+        .iter()
+        .flat_map(|(lo, hi)| *lo..=*hi)
+        .chain(BLANK_CHARS.iter().copied())
+        .collect();
+    all.extend(
+        (0u32..0x20)
+            .chain(0x7f..0xa0)
+            .filter_map(char::from_u32)
+            .filter(|c| !c.is_whitespace()),
+    );
+    assert!(all.len() > 150, "{}", all.len());
+    for c in all {
+        assert!(contentless(&c.to_string()), "U+{:04X}", c as u32);
+        assert!(contentless(&format!(" {c}\n{c} ")), "U+{:04X}", c as u32);
+        assert!(!contentless(&format!("{c}ok")), "U+{:04X}", c as u32);
+    }
+}
+
+/// Stripping is one pass: tens of thousands of think blocks or escapes, as a looping model
+/// can produce, are read in well under a second each.
+#[test]
+fn stripping_a_looping_reply_is_linear() {
+    let n = 20_000;
+    let cases = [
+        ("<think></think>".repeat(n), true),
+        (format!("{}</think>", "<think>".repeat(n)), false),
+        (format!("{}x", "</think>".repeat(n)), false),
+        ("\u{1b}]0;".repeat(n), false),
+        ("\u{1b}[".repeat(n), true),
+        (
+            format!("{}{}", "<think>".repeat(n), "</think>".repeat(n)),
+            true,
+        ),
+        // Terminated OSCs on one line, each ended by BEL or by `ESC \`.
+        ("\u{1b}]0;x\u{7}".repeat(50_000), true),
+        ("\u{1b}]0;x\u{1b}\\".repeat(50_000), true),
+    ];
+    for (text, empty) in cases {
+        let started = std::time::Instant::now();
+        assert_eq!(contentless(&text), empty, "{}", &text[..20]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{} took {:?}",
+            &text[..20],
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn a_charset_designation_ends_in_an_ascii_byte() {
+    let visible = |text: &str| -> String {
+        super::without_ansi_escapes(text)
+            .chars()
+            .filter(|c| !super::invisible(*c))
+            .collect()
+    };
+    assert_eq!(visible("\u{1b}(B\u{1b})0done"), "done");
+    for (text, kept) in [
+        ("\u{1b}(日", "(日"),
+        ("\u{1b}(😀", "(😀"),
+        ("\u{1b})日本語", ")日本語"),
+        ("\u{1b}[日", "日"),
+    ] {
+        assert_eq!(visible(text), kept, "{text:?}");
     }
 }

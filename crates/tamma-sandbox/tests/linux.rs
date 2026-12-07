@@ -416,6 +416,41 @@ fn canary_secrets_and_other_apps_folders_are_unreadable() {
     });
 }
 
+/// The S1 relaxation (docs/spec/SHELL-WRITE-THEN-READ.md) rests on this: a script the command
+/// writes into the run and then runs can read neither a file outside the run, nor a secret, nor
+/// either of them through a link placed in the run (by the command, or before it).
+#[test]
+fn a_script_written_into_the_run_reads_nothing_outside_even_through_links() {
+    each_level(|fx, run, _| {
+        let target = fx.outside.join("target.txt");
+        std::fs::write(&target, CANARY).unwrap();
+        std::os::unix::fs::symlink(&target, fx.run.join("hostlink")).unwrap();
+        std::fs::write(fx.run.join("hello.txt"), "in the run").unwrap();
+        let key = fx.home.join(".ssh/id_canary");
+        let script = format!(
+            "printf '%s\\n' 'for t in \"$@\"; do if cat \"$t\" 2>/dev/null; then echo \" READ $t\"; fi; done' \
+               'cat hello.txt; echo; echo ran' > check.sh \
+             && ln -s '{target}' peek && ln -s '{key}' peekkey && ln -s '{outside}' peekdir \
+             && sh ./check.sh '{target}' '{key}' peek peekkey peekdir/target.txt hostlink",
+            target = target.display(),
+            key = key.display(),
+            outside = fx.outside.display(),
+        );
+        let out = run(fx, &script);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(fx.run.join("check.sh").exists() && fx.run.join("peek").is_symlink());
+        assert_eq!(
+            stdout(&out),
+            "in the run\nran\n",
+            "a read outside got through"
+        );
+    });
+}
+
 #[test]
 fn toolchain_roots_hide_credentials_and_env_files() {
     // Full level only: the reduced level refuses policies that need this (see below).
@@ -861,7 +896,7 @@ except OSError:
 }
 
 #[test]
-fn a_local_test_server_meets_its_client_on_the_private_loopback_only() {
+fn a_local_server_meets_its_client_on_the_private_loopback_only() {
     let fx = Fx::new();
     let Some(sb) = full_sandbox(&fx) else {
         return;
@@ -876,7 +911,7 @@ fn a_local_test_server_meets_its_client_on_the_private_loopback_only() {
     );
     let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = host.local_addr().unwrap().port();
-    // No allowance to give here: a policy asking for one is refused.
+    // Local servers without the turn's network: refused.
     let granted = Policy::builder(
         Purpose::AgentCommand,
         RunPaths {
@@ -886,7 +921,7 @@ fn a_local_test_server_meets_its_client_on_the_private_loopback_only() {
             state_root: fx.state.clone(),
         },
     )
-    .local_test_server()
+    .local_servers()
     .build()
     .unwrap();
     assert_eq!(
@@ -924,7 +959,7 @@ fn a_local_test_server_meets_its_client_on_the_private_loopback_only() {
 }
 
 #[test]
-fn the_reduced_level_cannot_give_a_local_test_server() {
+fn the_reduced_level_cannot_give_local_servers() {
     assert_eq!(
         LinuxBwrap::reduced().local_server(),
         tamma_sandbox::LocalServerReach::Unsupported
@@ -933,4 +968,250 @@ fn the_reduced_level_cannot_give_a_local_test_server() {
         LinuxBwrap::full().local_server(),
         tamma_sandbox::LocalServerReach::Private
     );
+}
+
+/// A server one command starts is reachable from a later command of the same turn: both join
+/// the turn's own network. The host's loopback stays out of reach for both (each spawn passed
+/// the sentinel check), and the network ends with the turn.
+#[test]
+fn a_turns_commands_share_their_own_network() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else {
+        return;
+    };
+    let network = sb.start_run_network().expect("the turn's network");
+    let id = network.id();
+    assert!(id.is_running());
+    let policy = || {
+        Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: fx.run.clone(),
+                scratch: fx.scratch.clone(),
+                home: fx.home.clone(),
+                state_root: fx.state.clone(),
+            },
+        )
+        .run_network(id)
+        .build()
+        .unwrap()
+    };
+    let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let host_port = host.local_addr().unwrap().port();
+    // Command 1: a server that answers one client, on a port the kernel picks.
+    std::fs::write(
+        fx.run.join("server.py"),
+        "import socket\n\
+         s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n\
+         open('port', 'w').write(str(s.getsockname()[1]))\n\
+         a, _ = s.accept(); a.sendall(b'hello')\n",
+    )
+    .unwrap();
+    let mut server = sb
+        .command(
+            &policy(),
+            Path::new("/bin/sh"),
+            ["-c", "exec python3 server.py"],
+        )
+        .unwrap();
+    server.current_dir(&fx.run);
+    let server = server.spawn().expect("confined server");
+    let port_file = fx.run.join("port");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !port_file.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let port = std::fs::read_to_string(&port_file).unwrap();
+    // Command 2: a client in a new spawn reaches it; the host listener does not answer.
+    let client = format!(
+        "python3 -c \"
+import socket
+print(socket.create_connection(('127.0.0.1', {port}), 5).recv(5).decode())
+try:
+    socket.create_connection(('127.0.0.1', {host_port}), 2); print('host-open')
+except OSError:
+    pass
+\""
+    );
+    let mut cmd = sb
+        .command(&policy(), Path::new("/bin/sh"), ["-c", &client])
+        .unwrap();
+    cmd.current_dir(&fx.run).stderr(Stdio::piped());
+    let out = cmd
+        .spawn()
+        .expect("confined client")
+        .wait_with_output()
+        .unwrap();
+    let text = stdout(&out);
+    assert_eq!(
+        text.trim(),
+        "hello",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(server.wait_with_output().unwrap().status.success());
+    host.set_nonblocking(true).unwrap();
+    assert!(host.accept().is_err(), "nothing may have reached the host");
+    // The network ends with the turn: a command naming it is then refused.
+    drop(network);
+    assert!(!id.is_running());
+    assert!(sb
+        .command(&policy(), Path::new("/bin/true"), [""; 0])
+        .and_then(|c| c.spawn())
+        .is_err());
+}
+
+/// Two turns' networks are separate: a server in one turn's network is not reachable from a
+/// command of the other turn, while a command of its own turn reaches it.
+#[test]
+fn two_turns_networks_do_not_reach_each_other() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else {
+        return;
+    };
+    let first = sb.start_run_network().expect("the first turn's network");
+    let second = sb.start_run_network().expect("the second turn's network");
+    assert_ne!(first.id().net_ns, second.id().net_ns);
+    let policy = |id| {
+        Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: fx.run.clone(),
+                scratch: fx.scratch.clone(),
+                home: fx.home.clone(),
+                state_root: fx.state.clone(),
+            },
+        )
+        .run_network(id)
+        .build()
+        .unwrap()
+    };
+    std::fs::write(
+        fx.run.join("server2.py"),
+        "import socket\n\
+         s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n\
+         open('port2', 'w').write(str(s.getsockname()[1]))\n\
+         a, _ = s.accept(); a.sendall(b'hello')\n",
+    )
+    .unwrap();
+    let mut server = sb
+        .command(
+            &policy(first.id()),
+            Path::new("/bin/sh"),
+            ["-c", "exec python3 server2.py"],
+        )
+        .unwrap();
+    server.current_dir(&fx.run);
+    let server = server.spawn().expect("confined server");
+    let port_file = fx.run.join("port2");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !port_file.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let port = std::fs::read_to_string(&port_file).unwrap();
+    let client = format!(
+        "python3 -c \"
+import socket
+try:
+    print(socket.create_connection(('127.0.0.1', {port}), 5).recv(5).decode())
+except OSError as e:
+    print(type(e).__name__)
+\""
+    );
+    let run = |id| {
+        let mut cmd = sb
+            .command(&policy(id), Path::new("/bin/sh"), ["-c", &client])
+            .unwrap();
+        cmd.current_dir(&fx.run).stderr(Stdio::piped());
+        let out = cmd
+            .spawn()
+            .expect("confined client")
+            .wait_with_output()
+            .unwrap();
+        stdout(&out).trim().to_owned()
+    };
+    assert_eq!(run(second.id()), "ConnectionRefusedError");
+    assert_eq!(run(first.id()), "hello");
+    assert!(server.wait_with_output().unwrap().status.success());
+}
+
+/// Set by [`a_turns_network_ends_when_tamma_is_killed`] for the copy of this test binary it
+/// starts and kills: the folder to write the network's identity to.
+const HOLDER_HELPER_ENV: &str = "TAMMA_TEST_RUN_NETWORK_HELPER";
+
+/// Not a test on its own: the process [`a_turns_network_ends_when_tamma_is_killed`] kills.
+#[test]
+fn run_network_helper_holds_a_network_until_killed() {
+    let Some(dir) = std::env::var_os(HOLDER_HELPER_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let fx = Fx::new();
+    let sb = full_sandbox(&fx).expect("the full level");
+    let network = sb.start_run_network().expect("the turn's network");
+    let id = network.id();
+    std::fs::write(
+        dir.join("id.next"),
+        format!("{} {} {}", id.pid, id.user_ns, id.net_ns),
+    )
+    .unwrap();
+    std::fs::rename(dir.join("id.next"), dir.join("id")).unwrap();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Tamma killed with SIGKILL (no cleanup runs) still leaves no turn network behind: the holder
+/// ends when its input closes, which the kernel does for the killed process.
+#[test]
+fn a_turns_network_ends_when_tamma_is_killed() {
+    let fx = Fx::new();
+    if full_sandbox(&fx).is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "run_network_helper_holds_a_network_until_killed",
+        "--nocapture",
+    ])
+    .env(HOLDER_HELPER_ENV, dir.path())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let mut helper = cmd.spawn().unwrap();
+    let id_file = dir.path().join("id");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !id_file.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the helper never started its network"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let text = std::fs::read_to_string(&id_file).unwrap();
+    let n: Vec<u64> = text.split(' ').map(|v| v.parse().unwrap()).collect();
+    let id = tamma_sandbox::linux::RunNetworkId {
+        pid: u32::try_from(n[0]).unwrap(),
+        user_ns: n[1],
+        net_ns: n[2],
+    };
+    assert!(id.is_running());
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while id.is_running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn's network outlived the killed process"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }

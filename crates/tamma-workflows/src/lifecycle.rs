@@ -36,7 +36,7 @@ use crate::documents::{
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::Decision;
-use crate::ports::{AgentInput, AgentOutput, AgentRequest, Subject};
+use crate::ports::{AgentInput, AgentOutput, AgentRequest, Subject, TurnModels};
 use crate::service::{new_id, Workflows};
 use crate::tasks::{consume_bookmark, create_task, get_bookmark, open_bookmark, Gate, NewTask};
 
@@ -88,8 +88,11 @@ pub(crate) struct StageCtx {
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub cwd: Option<std::path::PathBuf>,
     pub review_authors: Vec<String>,
-    /// The model each of `review_authors` used (same order).
+    /// The model Tamma asked each of `review_authors`' tools for (same order; resolved).
     pub review_author_models: Vec<String>,
+    /// The model each of `review_authors`' providers reported running (same order; empty = not
+    /// reported).
+    pub review_author_reported_models: Vec<String>,
     /// The person chose "Review it myself": their accept / reject replaces the AI review.
     pub user_reviews: bool,
     pub workflow_id: String,
@@ -208,6 +211,9 @@ impl Phase {
 struct RunContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous: Option<Value>,
+    /// `previous` is a reply that is not JSON, cut to [`MAX_PREVIOUS_REPLY`] bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    previous_cut: bool,
     #[serde(default)]
     violations: Vec<Violation>,
     #[serde(default)]
@@ -256,6 +262,19 @@ fn is_person_note(note: &str) -> bool {
 }
 
 impl RunContext {
+    /// Shows a rejected reply to its repair turn; `cut`: a reply that is not JSON, cut to
+    /// [`MAX_PREVIOUS_REPLY`] bytes.
+    fn show_reply(&mut self, previous: Option<Value>, cut: bool) {
+        self.previous = previous;
+        self.previous_cut = cut;
+    }
+
+    /// Shows a document (or nothing) as the next turn's previous output: never a cut reply.
+    fn show_document(&mut self, previous: Option<Value>) {
+        self.previous = previous;
+        self.previous_cut = false;
+    }
+
     fn person_notes(&self) -> Vec<String> {
         self.notes
             .iter()
@@ -410,18 +429,68 @@ fn op_output(conn: &Connection, op_id: &str) -> Result<Option<Value>> {
     })
 }
 
-fn op_dispatch(conn: &Connection, op_id: &str, run_id: &str, kind: &str, now: &str) -> Result<()> {
+/// What was on record for an op when it was dispatched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prior {
+    /// Never dispatched.
+    New,
+    /// Dispatched and then parked on account limits: the same turn goes on after blocked time.
+    WaitedForLimits,
+    /// Dispatched and never finished (it failed, was cancelled, or the daemon stopped).
+    Unfinished,
+}
+
+/// Why a producer turn runs the stage's step again, as a closed code: `failure_retry` (the
+/// same turn again, retried once after a provider failure), `resumed` (the same turn again,
+/// after it failed, was cancelled or the daemon stopped, and the run was resumed), `repair` (a
+/// new attempt for an invalid document), `revision_requested` (a new round after a review
+/// asked for changes). `None` for a stage's first turn, and for a turn that goes on after a
+/// wait on account limits: that wait is blocked time, not a run again.
+fn rerun_reason(prior: Prior, retried: bool, round: u32, attempt: u32) -> Option<&'static str> {
+    match prior {
+        _ if retried => Some("failure_retry"),
+        Prior::WaitedForLimits => None,
+        Prior::Unfinished => Some("resumed"),
+        Prior::New if attempt > 0 => Some("repair"),
+        Prior::New if round > 0 => Some("revision_requested"),
+        Prior::New => None,
+    }
+}
+
+/// Records a turn's dispatch, and what was on record for it before.
+fn op_dispatch(
+    conn: &Connection,
+    op_id: &str,
+    run_id: &str,
+    kind: &str,
+    now: &str,
+) -> Result<Prior> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM lifecycle_ops WHERE op_id = ?1",
+            [op_id],
+            |r| r.get(0),
+        )
+        .optional()?;
     conn.execute(
         "INSERT INTO lifecycle_ops (op_id, run_id, kind, status, created_at, updated_at)
          VALUES (?1, ?2, ?3, 'dispatched', ?4, ?4)
-         ON CONFLICT (op_id) DO UPDATE SET updated_at = excluded.updated_at",
+         ON CONFLICT (op_id) DO UPDATE SET status = 'dispatched', updated_at = excluded.updated_at",
         params![op_id, run_id, kind, now],
     )?;
-    Ok(())
+    Ok(match status.as_deref() {
+        None => Prior::New,
+        Some(WAITING_LIMITS) => Prior::WaitedForLimits,
+        Some(_) => Prior::Unfinished,
+    })
 }
 
-/// The finished review's title in the sub-agent panel: who reviewed, and, when no model Tamma
-/// suggests could review, the model that did and that it is not one Tamma suggests.
+/// An op's status while its turn is parked on account limits.
+const WAITING_LIMITS: &str = "waiting_limits";
+
+/// The finished review's title in the sub-agent panel: who reviewed; when no model Tamma
+/// suggests could review, the model that did and that it is not one Tamma suggests; and an
+/// independence failure, certain only on a `reported` basis.
 fn review_title(output: &AgentOutput) -> String {
     let by = match output.provider.as_deref() {
         Some("codex") => "Review by Codex".to_owned(),
@@ -429,14 +498,29 @@ fn review_title(output: &AgentOutput) -> String {
         Some(name) => format!("Review by {name}"),
         None => "Review".to_owned(),
     };
-    match (output.reviewer_model_listed, output.model.as_deref()) {
+    // "On" a model only when the provider reported it: only that is the model that ran.
+    let by = match (
+        output.reviewer_model_listed,
+        output.models.reported.as_deref(),
+    ) {
         (Some(false), Some(model)) => format!("{by} on {model}, not a model Tamma suggests"),
         (Some(false), None) => format!("{by}, not on a model Tamma suggests"),
         _ => by,
+    };
+    // A failure is certain only when both sides reported; with a resolved model on either
+    // side it is only possible.
+    match (
+        output.reviewer_independence_failed,
+        output.reviewer_independence_basis.as_deref(),
+    ) {
+        (false, _) => by,
+        (true, Some("reported")) => format!("{by}, which ran on the author's model"),
+        (true, _) => format!("{by}, which may have run on the author's model"),
     }
 }
 
 fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) -> Result<Value> {
+    let not_json_reply = output.body.is_none().then(|| bounded_reply(&output.raw));
     let stored = json!({
         "body": output.body,
         "raw_len": output.raw.len(),
@@ -445,9 +529,18 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
         "provider_instance_id": output.provider_instance_id,
         "native_thread_id": output.native_thread_id,
         "output_tokens": output.output_tokens,
-        "model": output.model,
+        "model_requested": output.models.requested,
+        "model_resolved": output.models.resolved,
+        "model_reported": output.models.reported,
         "reviewer_independence": output.reviewer_independence,
+        "reviewer_independence_basis": output.reviewer_independence_basis,
+        "reviewer_independence_failed": output.reviewer_independence_failed,
         "reviewer_model_listed": output.reviewer_model_listed,
+        // What was wrong with a reply that is not JSON, and the reply itself (bounded), for the
+        // repair turn: a fresh session, which repairs only a reply its prompt shows.
+        "not_json": output.body.is_none().then(|| crate::ports::json_reply_problem(&output.raw)),
+        "not_json_reply": not_json_reply.as_ref().map(|(reply, _)| reply),
+        "not_json_reply_cut": not_json_reply.as_ref().is_some_and(|(_, cut)| *cut),
     });
     conn.execute(
         "UPDATE lifecycle_ops SET status = 'done', output = ?2, provider = ?3, updated_at = ?4
@@ -460,6 +553,94 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
         ],
     )?;
     Ok(stored)
+}
+
+/// Whether the person may approve an escalated document as it is: a plan whose review rounds
+/// ran out, or the well-formed draft a validation exhaustion kept (named on its bookmark, so an
+/// earlier round's document is never the one approved). Only a person approves either.
+fn escalated_acceptable(
+    bm: &crate::tasks::Bookmark,
+    document_type: DocumentTypeKey,
+    document_id: &str,
+) -> bool {
+    if !bm
+        .consumed_by
+        .as_deref()
+        .is_some_and(crate::done_gates::by_person)
+    {
+        return false;
+    }
+    let outcome = &bm.request["outcome"];
+    (document_type == DocumentTypeKey::Plan
+        && outcome == LifecycleOutcome::RoundsExhausted.as_str())
+        || (outcome == LifecycleOutcome::ValidationExhausted.as_str()
+            && bm.request["evidence"]["acceptable_document_id"].as_str() == Some(document_id))
+}
+
+/// Stores a stage's produced document as a draft (`DOCUMENT.PRODUCE.RECORDED`). Its inputs are
+/// the stage inputs, the run's previous document and the review that asked for this revision.
+#[allow(clippy::too_many_arguments)]
+fn record_draft(
+    tx: &Connection,
+    ctx: &StageCtx,
+    spec: &StageSpec,
+    run: &Run,
+    body: Value,
+    op_id: &str,
+    now: &str,
+) -> Result<crate::documents::DocumentEnvelope> {
+    let mut input_ids: Vec<String> = ctx
+        .inputs
+        .iter()
+        .map(|d| d.envelope.document_id.clone())
+        .collect();
+    if let Some(prev) = &run.current_document_id {
+        if !input_ids.contains(prev) {
+            input_ids.push(prev.clone());
+        }
+    }
+    if let Some(review) = &run.last_review_id {
+        if !input_ids.contains(review) {
+            input_ids.push(review.clone());
+        }
+    }
+    let doc = NewDocument {
+        document_type: spec.document_type,
+        body,
+        workflow_id: ctx.workflow_id.clone(),
+        issue_id: ctx.issue_id.clone(),
+        repo_id: ctx.repo_id.clone(),
+        producer: Producer {
+            role: spec.role.clone(),
+            action: spec.action.clone(),
+        },
+        input_ids,
+    };
+    let revision = next_revision(tx, &run.lineage_id)?;
+    let env = mint_envelope(
+        &doc,
+        new_id(),
+        run.lineage_id.clone(),
+        revision,
+        now.to_owned(),
+    );
+    insert_document(
+        tx,
+        &env,
+        &ctx.issue_id,
+        &ctx.correlation_id,
+        DocumentState::Draft,
+        None,
+        now,
+    )?;
+    emit_doc(
+        tx,
+        "DOCUMENT.PRODUCE.RECORDED",
+        &env,
+        DocumentState::Draft,
+        json!({"op_id": op_id, "round": run.round, "projectId": ctx.project_id}),
+    )?;
+    Ok(env)
 }
 
 fn op_annotate(
@@ -475,11 +656,29 @@ fn op_annotate(
     Ok(())
 }
 
-fn output_violation() -> Violation {
+/// The largest previous reply a repair turn is shown, in bytes.
+const MAX_PREVIOUS_REPLY: usize = 65_536;
+
+/// `raw` cut to [`MAX_PREVIOUS_REPLY`] bytes at a character boundary, and whether it was cut.
+/// The flag travels beside the text, so a reply that itself ends like a cut is not taken for one.
+fn bounded_reply(raw: &str) -> (String, bool) {
+    if raw.len() <= MAX_PREVIOUS_REPLY {
+        return (raw.to_owned(), false);
+    }
+    let mut cut = MAX_PREVIOUS_REPLY;
+    while !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (raw[..cut].to_owned(), true)
+}
+
+/// `problem`: what [`crate::ports::json_reply_problem`] found in the reply, kept with the op;
+/// an op stored before that was kept says only that there was no JSON object.
+fn output_violation(problem: Option<&str>) -> Violation {
     Violation::new(
         "OUTPUT.NOT_JSON",
         String::new(),
-        "the producer reply did not contain a JSON object",
+        problem.unwrap_or("the producer reply did not contain a JSON object"),
         true,
     )
 }
@@ -687,11 +886,13 @@ pub(crate) fn route_of(output: &Value) -> Option<tamma_providers::hub::ModelPin>
     let instance_id = output["provider_instance_id"]
         .as_str()
         .filter(|s| !s.is_empty())?;
-    // A vote is pinned to an account and model: without a recorded model, no route.
-    let model = output["model"].as_str().filter(|s| !s.is_empty())?;
+    // A vote is pinned to an account and model (the reported one, else the one asked for):
+    // without a recorded model, no route. A turn stored before the kinds of model were named
+    // has none.
+    let model = TurnModels::read(output).route()?.to_owned();
     Some(tamma_providers::hub::ModelPin {
         instance_id: instance_id.to_owned(),
-        model: model.to_owned(),
+        model,
     })
 }
 
@@ -728,17 +929,51 @@ pub(crate) fn diff_reviewer_route(
 struct SettleTurn {
     text: String,
     instance_id: Option<String>,
-    model: Option<String>,
+    models: TurnModels,
 }
 
 impl SettleTurn {
-    /// Answered on exactly `pin`'s account and model.
-    fn answered_on(&self, pin: &tamma_providers::hub::ModelPin) -> bool {
-        self.instance_id
+    /// Why this turn is not `pin`'s vote, if it is not: it must be answered on exactly `pin`'s
+    /// account and model (the reported model when the provider reported one, else the one Tamma
+    /// asked for). A vote stored before the kinds of model were named has no known model.
+    fn not_answered_on(&self, pin: &tamma_providers::hub::ModelPin) -> Option<&'static str> {
+        let account = self
+            .instance_id
             .as_deref()
-            .is_some_and(|i| i.eq_ignore_ascii_case(&pin.instance_id))
-            && self.model.as_deref() == Some(pin.model.as_str())
+            .is_some_and(|i| i.eq_ignore_ascii_case(&pin.instance_id));
+        match self.models.route() {
+            _ if !account => Some("Another account or model answered this vote."),
+            None => Some("The model that answered this vote is not known."),
+            Some(model) if model != pin.model => {
+                Some("Another account or model answered this vote.")
+            }
+            Some(_) => None,
+        }
     }
+}
+
+/// The least independent of a panel's reviewers, most independent first: another company,
+/// another model, a fresh session, then a weak model (which never counts as independent). A
+/// class this list does not know claims no independence, so it ranks last of all.
+fn least_independent<'a>(classes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    const ORDER: [&str; 4] = [
+        "cross_provider",
+        "cross_model",
+        "fresh_session",
+        "weak_fallback",
+    ];
+    classes.max_by_key(|c| ORDER.iter().position(|x| x == c).unwrap_or(ORDER.len()))
+}
+
+/// A review panel's independence basis: `reported` or `resolved` when every reviewer's check
+/// used that kind, `mixed` when they differ or one was mixed.
+fn panel_basis<'a>(mut bases: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let first = bases.next()?;
+    Some(if bases.all(|b| b == first) {
+        first
+    } else {
+        "mixed"
+    })
 }
 
 fn team_routes(
@@ -1141,6 +1376,35 @@ fn lifecycle_event(
         .emit(conn)
 }
 
+/// The end of a repair round: the turn it asked for passed (`repaired`), failed validation
+/// again (`failed_again`, or `exhausted` with no rounds left), stopped with a question for the
+/// person (`needs_person`), or did not finish (`failed`, `cancelled`). Nothing for a first
+/// production, which is not a repair. Its start is the `REPAIR_REQUESTED` of the same run with
+/// `repair_attempt - 1`; `step_id` is the repair turn's.
+fn repair_ended(
+    conn: &Connection,
+    ctx: &StageCtx,
+    run: &Run,
+    op_id: &str,
+    outcome: &str,
+    status: &str,
+) -> Result<()> {
+    if run.repair_attempt == 0 {
+        return Ok(());
+    }
+    lifecycle_event(
+        conn,
+        "WORKFLOW.LIFECYCLE.REPAIR_ENDED",
+        ctx,
+        run,
+        status,
+        json!({
+            "outcome": outcome,
+            "step_id": crate::ports::lifecycle_step(op_id, &ctx.workflow_id),
+        }),
+    )
+}
+
 /// Aggregated panel verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
@@ -1328,18 +1592,24 @@ impl Workflows {
         })
     }
 
+    /// One agent turn: a producer's (`producer` names its stage and run) or a review's.
     fn call_agent(
         &self,
         op_id: &str,
         run_id: &str,
-        kind: &str,
         mut req: AgentRequest,
         integrity: Option<&dyn TurnIntegrity>,
         inputs: Option<(
             &crate::inputs::InputSet,
             &BTreeSet<crate::inputs::InputKind>,
         )>,
+        producer: Option<(&StageCtx, &Run)>,
     ) -> Result<Value> {
+        let kind = if producer.is_some() {
+            "produce"
+        } else {
+            "review"
+        };
         if let Some(out) = self.read(|c| op_output(c, op_id))? {
             return Ok(out);
         }
@@ -1366,6 +1636,7 @@ impl Workflows {
             let reserved: Option<String> = tx.query_row(
                 "SELECT response FROM receipts WHERE scope='workflow.failure.triage' AND command_id=?1",
                 [op_id], |r| r.get(0)).optional()?;
+            let retried = reserved.is_some();
             if let Some(reserved) = reserved {
                 let (digest, prior) = crate::service::receipt_lookup(tx,"workflow.failure.dispatch",op_id,&json!(op_id))?;
                 if prior.is_some() {
@@ -1374,7 +1645,23 @@ impl Workflows {
                 }
                 crate::service::receipt_store(tx,"workflow.failure.dispatch",op_id,&digest,&json!(true))?;
             }
-            op_dispatch(tx, op_id, run_id, kind, &now)?;
+            let prior = op_dispatch(tx, op_id, run_id, kind, &now)?;
+            // A producer turn that runs the step again says why.
+            if let Some((ctx, run)) = producer {
+                if let Some(reason) = rerun_reason(prior, retried, req.round, req.attempt) {
+                    lifecycle_event(
+                        tx,
+                        "WORKFLOW.LIFECYCLE.STEP_RERUN",
+                        ctx,
+                        run,
+                        "running",
+                        json!({
+                            "reason": reason,
+                            "step_id": crate::ports::lifecycle_step(op_id, &req.workflow_id),
+                        }),
+                    )?;
+                }
+            }
             if let Some((set, _)) = inputs {
                 crate::inputs::record(
                     tx,
@@ -1389,7 +1676,34 @@ impl Workflows {
             }
             review_status(tx, "running", "Review", None)
         })?;
-        let output = self.cfg.ports.agent.run(&req).map_err(|e| {
+        // A read-only step must leave the run folder as it found it: diff it around the turn.
+        let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
+        let watched = match (&git, &req.cwd) {
+            (Some(g), Some(cwd)) if !req.approval_policy.worktree_edits => {
+                crate::read_only_watch::Snapshot::take(g, cwd).map(|before| (g, before))
+            }
+            _ => None,
+        };
+        let output = self.cfg.ports.agent.run(&req);
+        if let Some((g, before)) = watched {
+            let change = before.change_now(g);
+            if let Some(change) = change {
+                let stage = req.stage_id.as_deref().unwrap_or(&req.role);
+                self.tx(|tx| {
+                    crate::read_only_watch::record(
+                        tx,
+                        crate::read_only_watch::Step {
+                            workflow_id: &req.workflow_id,
+                            project_id: &req.project_id,
+                            stage,
+                            dev_run_id: None,
+                        },
+                        &change,
+                    )
+                })?;
+            }
+        }
+        let output = output.map_err(|e| {
             let code = e.reason.as_deref().unwrap_or("LIFECYCLE.PROVIDER.FAILED");
             WorkflowError::coded(
                 tamma_core::ErrorCode::Internal,
@@ -1403,8 +1717,16 @@ impl Workflows {
         }
         let output = match output {
             Ok(output) => output,
-            // Waiting on account limits is not an error: the run says "waiting" instead.
+            // Waiting on account limits is not an error: the run says "waiting" instead. The op
+            // is marked, so the same turn going on later is not counted as a run again.
             Err(error) if error.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
+                self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE lifecycle_ops SET status = ?2 WHERE op_id = ?1 AND status = 'dispatched'",
+                        params![op_id, WAITING_LIMITS],
+                    )?;
+                    Ok(())
+                })?;
                 return Err(error);
             }
             Err(error) => {
@@ -1451,10 +1773,47 @@ impl Workflows {
             native_thread_id: None,
             account_label: None,
             output_tokens: 0,
-            model: None,
+            models: Default::default(),
             reviewer_independence: None,
+            reviewer_independence_basis: None,
+            reviewer_independence_failed: false,
             reviewer_model_listed: None,
         }))
+    }
+
+    /// A producer turn. A repair turn that fails or is cancelled ends its repair round there,
+    /// so the round's span never stretches over the failure and the wait for a resume (the
+    /// resumed turn opens again with a `STEP_RERUN` of reason `resumed` or `failure_retry`).
+    /// A wait on account limits is not an end: the same turn runs again when the limits reset.
+    fn produce_turn(
+        &self,
+        ctx: &StageCtx,
+        run: &Run,
+        op_id: &str,
+        req: AgentRequest,
+        inputs: (
+            &crate::inputs::InputSet,
+            &BTreeSet<crate::inputs::InputKind>,
+        ),
+    ) -> Result<Value> {
+        let integrity = ctx.turn_integrity.as_deref();
+        let result = self.call_agent(
+            op_id,
+            &run.run_id,
+            req,
+            integrity,
+            Some(inputs),
+            Some((ctx, run)),
+        );
+        if let Err(error) = &result {
+            let (outcome, status) = match error.stable_code() {
+                Some(crate::ports::WAITING_FOR_LIMITS) => return result,
+                Some(crate::ports::TURN_CANCELLED) => ("cancelled", "repairing"),
+                _ => ("failed", "failed"),
+            };
+            self.tx(|tx| repair_ended(tx, ctx, run, op_id, outcome, status))?;
+        }
+        result
     }
 
     fn step_produce(
@@ -1472,6 +1831,14 @@ impl Workflows {
             brief.push('\n');
             brief.push_str(line);
         }
+        // The design the person allowed on the design step's card runs once, before the
+        // turn that follows the answer, and the designer is told it was made.
+        if spec.role == crate::ux_design::ROLE {
+            if let Some(note) = self.run_allowed_design(&ctx.workflow_id)? {
+                brief.push('\n');
+                brief.push_str(&note);
+            }
+        }
         let review = run
             .last_review_id
             .as_deref()
@@ -1486,6 +1853,7 @@ impl Workflows {
             cwd: ctx.cwd.clone(),
             review_authors: ctx.review_authors.clone(),
             review_author_models: ctx.review_author_models.clone(),
+            review_author_reported_models: ctx.review_author_reported_models.clone(),
             sub_thread_id: format!("{}:{}", ctx.workflow_id, spec.stage_id),
             op_id: op_id.clone(),
             workflow_id: ctx.workflow_id.clone(),
@@ -1497,6 +1865,7 @@ impl Workflows {
             brief,
             inputs: stage_inputs(ctx),
             previous: run.context.previous.clone(),
+            previous_cut: run.context.previous_cut,
             violations: run.context.violations.clone(),
             review_notes,
             subject: spec.subject.clone(),
@@ -1538,24 +1907,10 @@ impl Workflows {
                     op_complete(tx, &op_id, &output, &now)
                 })?
             } else {
-                self.call_agent(
-                    &op_id,
-                    &run.run_id,
-                    "produce",
-                    req,
-                    ctx.turn_integrity.as_deref(),
-                    Some((&inputs, &available)),
-                )?
+                self.produce_turn(ctx, &run, &op_id, req, (&inputs, &available))?
             }
         } else {
-            self.call_agent(
-                &op_id,
-                &run.run_id,
-                "produce",
-                req,
-                ctx.turn_integrity.as_deref(),
-                Some((&inputs, &available)),
-            )?
+            self.produce_turn(ctx, &run, &op_id, req, (&inputs, &available))?
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
         let body = output.get("body").filter(|b| b.is_object()).cloned();
@@ -1569,24 +1924,33 @@ impl Workflows {
         let escalated = self.tx(|tx| {
             // A stop reply ("the inputs are not enough" / "a person has to decide") is a
             // question for the person, not an invalid document: no repair round.
-            if let Some(question) =
-                design_stop.or_else(|| body.as_ref().and_then(crate::ports::needs_person))
+            if let Some(evidence) = design_stop
+                .as_ref()
+                .map(crate::design_tools::DesignStop::evidence)
+                .or_else(|| {
+                    body.as_ref()
+                        .and_then(crate::ports::needs_person)
+                        .map(|question| json!({"question": question}))
+                })
             {
                 op_annotate(tx, &op_id, &[], None)?;
+                repair_ended(tx, ctx, &run, &op_id, "needs_person", "waiting")?;
                 self.escalate(
                     tx,
                     ctx,
                     spec,
                     &mut run,
                     LifecycleOutcome::NeedsPerson,
-                    json!({"question": question}),
+                    evidence,
                     &now,
                 )?;
                 return Ok(true);
             }
             let report = match &body {
                 Some(b) => validate_body(spec.document_type, b, &spec.refs),
-                None => ValidationReport::from_violations(vec![output_violation()]),
+                None => ValidationReport::from_violations(vec![output_violation(
+                    output["not_json"].as_str(),
+                )]),
             };
             let mut report = match &body {
                 Some(b) => crate::documents::with_prompt_budget(report, spec.document_type, b),
@@ -1612,6 +1976,9 @@ impl Workflows {
                     }
                 }
             }
+            // The draft is a well-formed document of its type (it failed only the checks
+            // below, on what it says): the person may approve it as it is once repairs run out.
+            let schema_ok = report.ok && body.is_some();
             // A plan revision answers each blocking or major issue of the review that asked
             // for it, so the next review can check them instead of finding them again.
             if report.ok && spec.document_type == DocumentTypeKey::Plan && run.round > 0 {
@@ -1629,32 +1996,81 @@ impl Workflows {
             }
             // Every acceptance criterion of the approved requirements has a planned test named
             // with its id: the implementation writes it and the done check looks for it.
-            if report.ok && spec.document_type == DocumentTypeKey::Plan {
-                if let (Some(b), Some(doc)) = (
-                    &body,
-                    ctx.requirements.as_ref().and_then(|r| r.body.as_str()),
-                ) {
-                    let missing = crate::done_gates::plan_acceptance_violations(doc, b);
-                    if !missing.is_empty() {
-                        report = ValidationReport::from_violations(missing);
+            // The plan, the test specification and the design brief also keep what the person
+            // asked for: none leaves an asked item out or calls it out of scope or not
+            // supported (see `crate::asked`). Only the person drops one. Both are reported
+            // together, so one repair round fixes both.
+            if report.ok {
+                if let Some(b) = &body {
+                    let requirements = ctx.requirements.as_ref().and_then(|r| r.body.as_str());
+                    let mut problems = Vec::new();
+                    if spec.document_type == DocumentTypeKey::Plan {
+                        if let Some(doc) = requirements {
+                            problems.extend(crate::done_gates::plan_acceptance_violations(doc, b));
+                        }
+                    }
+                    if let Some(ledger) = crate::asked::load(tx, &ctx.workflow_id)? {
+                        problems.extend(crate::asked::document_violations(
+                            &ledger,
+                            spec.document_type,
+                            b,
+                            requirements,
+                        ));
+                    }
+                    if !problems.is_empty() {
+                        report = ValidationReport::from_violations(problems);
                     }
                 }
             }
+            // The end of a repair round: the turn it asked for (this one) passed, failed
+            // again (another round follows), or failed with no rounds left.
+            let outcome = if report.ok {
+                "repaired"
+            } else if run.repair_attempt >= self.cfg.limits.max_repairs {
+                "exhausted"
+            } else {
+                "failed_again"
+            };
+            let status = if report.ok { "running" } else { "repairing" };
+            repair_ended(tx, ctx, &run, &op_id, outcome, status)?;
             if !report.ok {
-                op_annotate(tx, &op_id, &report.violations, None)?;
                 if run.repair_attempt >= self.cfg.limits.max_repairs {
                     report.violations.truncate(25);
+                    // A well-formed draft is kept, so "Approve and continue" accepts exactly
+                    // it. A malformed one is not a document: the card offers no approval, and
+                    // an earlier round's document (still `current_document_id`) is never the
+                    // one approved, since only `acceptable_document_id` can be.
+                    let kept = match &body {
+                        Some(b) if schema_ok && spec.document_type != DocumentTypeKey::Review => {
+                            let env = record_draft(tx, ctx, spec, &run, b.clone(), &op_id, &now)?;
+                            Some(env.document_id)
+                        }
+                        _ => None,
+                    };
+                    op_annotate(tx, &op_id, &report.violations, kept.as_deref())?;
+                    let evidence = match &kept {
+                        Some(id) => {
+                            run.current_document_id = Some(id.clone());
+                            json!({
+                                "violations": report.violations,
+                                "acceptable_document_id": id,
+                                "can_accept": true,
+                            })
+                        }
+                        None => json!({"violations": report.violations, "can_accept": false}),
+                    };
                     self.escalate(
                         tx,
                         ctx,
                         spec,
                         &mut run,
                         LifecycleOutcome::ValidationExhausted,
-                        json!({"violations": report.violations}),
+                        evidence,
                         &now,
                     )?;
                     return Ok(true);
                 }
+                op_annotate(tx, &op_id, &report.violations, None)?;
                 let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();
                 lifecycle_event(
                     tx,
@@ -1668,68 +2084,26 @@ impl Workflows {
                     }),
                 )?;
                 run.repair_attempt += 1;
-                // Keep only the single latest invalid draft (bounded at 64 KiB) and at most 25
-                // violations so repeated repair attempts never accumulate unbounded state.
-                run.context.previous = body.clone().filter(|b| {
-                    serde_json::to_string(b).is_ok_and(|s| s.len() <= 65_536)
-                });
+                // Keep only the single latest invalid draft (bounded at 64 KiB; a reply that is
+                // not JSON as text) and at most 25 violations so repeated repair attempts never
+                // accumulate unbounded state.
+                let previous = match &body {
+                    Some(b) => Some(b.clone()).filter(|b| {
+                        serde_json::to_string(b).is_ok_and(|s| s.len() <= MAX_PREVIOUS_REPLY)
+                    }),
+                    None => output["not_json_reply"]
+                        .as_str()
+                        .map(|reply| Value::String(reply.to_owned())),
+                };
+                let cut = output["not_json_reply_cut"] == true;
+                run.context.show_reply(previous, cut);
                 report.violations.truncate(25);
                 run.context.violations = report.violations;
                 save_run(tx, &run, None, &now)?;
                 return Ok(false);
             }
             let body = body.clone().unwrap_or(Value::Null);
-            let mut input_ids: Vec<String> = ctx
-                .inputs
-                .iter()
-                .map(|d| d.envelope.document_id.clone())
-                .collect();
-            if let Some(prev) = &run.current_document_id {
-                if !input_ids.contains(prev) {
-                    input_ids.push(prev.clone());
-                }
-            }
-            if let Some(review) = &run.last_review_id {
-                if !input_ids.contains(review) {
-                    input_ids.push(review.clone());
-                }
-            }
-            let doc = NewDocument {
-                document_type: spec.document_type,
-                body: body.clone(),
-                workflow_id: ctx.workflow_id.clone(),
-                issue_id: ctx.issue_id.clone(),
-                repo_id: ctx.repo_id.clone(),
-                producer: Producer {
-                    role: spec.role.clone(),
-                    action: spec.action.clone(),
-                },
-                input_ids,
-            };
-            let revision = next_revision(tx, &run.lineage_id)?;
-            let env = mint_envelope(
-                &doc,
-                new_id(),
-                run.lineage_id.clone(),
-                revision,
-                now.clone(),
-            );
-            insert_document(
-                tx,
-                &env,
-                &ctx.issue_id,
-                &ctx.correlation_id,
-                DocumentState::Draft,
-                None,
-                &now,
-            )?;
-            emit_doc(
-                tx,
-                "DOCUMENT.PRODUCE.RECORDED",
-                &env,
-                DocumentState::Draft,
-                json!({"op_id": op_id, "round": run.round, "projectId":ctx.project_id}),
-            )?;
+            let env = record_draft(tx, ctx, spec, &run, body.clone(), &op_id, &now)?;
             set_state(
                 tx,
                 &env.document_id,
@@ -1743,12 +2117,14 @@ impl Workflows {
                 "DOCUMENT.VALIDATE.PASSED",
                 &env,
                 DocumentState::Validated,
-                json!({"repair_attempts": run.repair_attempt}),
+                // The run and round tie this pass to the run's repair turns and to an
+                // earlier exhaustion the person retried (scripts/queries/document-first-try.sql).
+                json!({"repair_attempts": run.repair_attempt, "run_id": run.run_id, "round": run.round}),
             )?;
             op_annotate(tx, &op_id, &[], Some(&env.document_id))?;
             run.current_document_id = Some(env.document_id.clone());
             run.repair_attempt = 0;
-            run.context.previous = None;
+            run.context.show_document(None);
             run.context.violations.clear();
             if spec.document_type == DocumentTypeKey::AmbiguityAssessment {
                 match body["recommendation"].as_str() {
@@ -1821,13 +2197,19 @@ impl Workflows {
             return Ok(None);
         }
         let doc = self.read(|c| require_document(c, &doc_id))?;
+        // The author's account and its turn's models (unknown for a turn stored before the
+        // kinds of model were named).
         let author: Option<(Option<String>, Option<String>)> = self.read(|conn| {
             Ok(conn.query_row(
-            "SELECT provider, json_extract(output, '$.model') FROM lifecycle_ops WHERE document_id = ?1 AND kind = 'produce'",
+            "SELECT provider, output FROM lifecycle_ops WHERE document_id = ?1 AND kind = 'produce'",
             [&doc_id], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?)
         })?;
-        let (review_author, review_author_model) = author.unwrap_or_default();
+        let (review_author, author_output) = author.unwrap_or_default();
+        let author_models = author_output
+            .and_then(|o| serde_json::from_str::<Value>(&o).ok())
+            .map(|o| TurnModels::read(&o))
+            .unwrap_or_default();
         let subject = Subject {
             kind: "document".into(),
             id: doc_id.clone(),
@@ -1934,7 +2316,11 @@ impl Workflows {
                 review_authors: review_author.iter().cloned().collect(),
                 review_author_models: review_author
                     .iter()
-                    .map(|_| review_author_model.clone().unwrap_or_default())
+                    .map(|_| author_models.resolved.clone().unwrap_or_default())
+                    .collect(),
+                review_author_reported_models: review_author
+                    .iter()
+                    .map(|_| author_models.reported.clone().unwrap_or_default())
                     .collect(),
                 sub_thread_id: format!("{}:{}:review:{}", ctx.workflow_id, spec.stage_id, i + 1),
                 op_id: op_id.clone(),
@@ -1951,6 +2337,7 @@ impl Workflows {
                 brief,
                 inputs: inputs.clone(),
                 previous: None,
+                previous_cut: false,
                 violations: Vec::new(),
                 review_notes: person_notes.clone(),
                 subject: Some(subject.clone()),
@@ -1996,10 +2383,10 @@ impl Workflows {
             let mut out = match self.call_agent(
                 &op_id,
                 &run.run_id,
-                "review",
                 req,
                 None,
                 Some((&turn_set, &turn_available)),
+                None,
             ) {
                 Ok(o) => o,
                 Err(e) if is_empty_output_review_err(&e) => json!({}),
@@ -2044,10 +2431,10 @@ impl Workflows {
                 let repaired = match self.call_agent(
                     &again.op_id.clone(),
                     &run.run_id,
-                    "review",
                     again,
                     None,
                     Some((&turn_set, &turn_available)),
+                    None,
                 ) {
                     Ok(o) => o,
                     Err(e) if is_empty_output_review_err(&e) => json!({}),
@@ -2072,10 +2459,10 @@ impl Workflows {
                     let repaired = self.call_agent(
                         &again.op_id.clone(),
                         &run.run_id,
-                        "review",
                         again,
                         None,
                         Some((&turn_set, &turn_available)),
+                        None,
                     )?;
                     if let Some(b) = valid_body(&repaired) {
                         body = Some(b);
@@ -2088,8 +2475,12 @@ impl Workflows {
                 "role": role,
                 "account_id": out["provider_instance_id"],
                 "provider": out["provider"],
-                "model": out["model"],
+                "model_requested": out["model_requested"],
+                "model_resolved": out["model_resolved"],
+                "model_reported": out["model_reported"],
                 "reviewer_independence": out["reviewer_independence"],
+                "reviewer_independence_basis": out["reviewer_independence_basis"],
+                "reviewer_independence_failed": out["reviewer_independence_failed"],
                 "reviewer_model_listed": out["reviewer_model_listed"],
             }));
             match body {
@@ -2274,12 +2665,28 @@ impl Workflows {
             let mut review_event =
                 json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers, "projectId": ctx.project_id, "reviewer_routes": reviewer_routes});
             // The least independent reviewer used (metadata only).
-            if let Some(weakest) = reviewer_routes
-                .iter()
-                .filter_map(|r| r["reviewer_independence"].as_str())
-                .max_by_key(|c| ["cross_provider", "cross_model", "fresh_session"].iter().position(|x| x == c))
-            {
+            if let Some(weakest) = least_independent(
+                reviewer_routes
+                    .iter()
+                    .filter_map(|r| r["reviewer_independence"].as_str()),
+            ) {
                 review_event["reviewer_independence"] = json!(weakest);
+            }
+            // Which kind of model the checks compared (metadata only).
+            if let Some(basis) = panel_basis(
+                reviewer_routes
+                    .iter()
+                    .filter_map(|r| r["reviewer_independence_basis"].as_str()),
+            ) {
+                review_event["reviewer_independence_basis"] = json!(basis);
+            }
+            // A reviewer that ran, or may have run, on an author's model: an independence
+            // failure, surfaced on the review.
+            if reviewer_routes
+                .iter()
+                .any(|r| r["reviewer_independence_failed"] == true)
+            {
+                review_event["reviewer_independence_failed"] = json!(true);
             }
             // False when any reviewer ran on a model Tamma does not suggest (metadata only).
             if let Some(listed) = reviewer_routes
@@ -2353,7 +2760,7 @@ impl Workflows {
                         );
                     }
                     run.round += 1;
-                    run.context.previous = Some(doc.envelope.body.clone());
+                    run.context.show_document(Some(doc.envelope.body.clone()));
                     run.context.notes = review_issue_notes(&review_body);
                     if run.context.notes.is_empty() {
                         run.context.notes.push(String::new());
@@ -2522,7 +2929,7 @@ impl Workflows {
                 settle::Choice::Revise if !needs_person => {
                     run.context.settle_rounds += 1;
                     run.round += 1;
-                    run.context.previous = Some(doc.envelope.body.clone());
+                    run.context.show_document(Some(doc.envelope.body.clone()));
                     run.context.notes = review_issue_notes(&review);
                     if run.context.notes.is_empty() {
                         run.context.notes.push(String::new());
@@ -2638,7 +3045,7 @@ impl Workflows {
             return Ok(Some(SettleTurn {
                 text: out["text"].as_str().unwrap_or_default().to_owned(),
                 instance_id: out["instance_id"].as_str().map(str::to_owned),
-                model: out["model"].as_str().map(str::to_owned),
+                models: TurnModels::read(&out),
             }));
         }
         let now = self.now();
@@ -2684,7 +3091,9 @@ impl Workflows {
                     serde_json::to_string(&json!({
                         "text": reply.text,
                         "instance_id": reply.provider_instance_id,
-                        "model": reply.model,
+                        "model_requested": reply.models.requested,
+                        "model_resolved": reply.models.resolved,
+                        "model_reported": reply.models.reported,
                     }))?,
                     reply.provider_instance_id,
                     now
@@ -2695,7 +3104,7 @@ impl Workflows {
         Ok(Some(SettleTurn {
             text: reply.text,
             instance_id: reply.provider_instance_id,
-            model: reply.model,
+            models: reply.models,
         }))
     }
 
@@ -2740,16 +3149,17 @@ impl Workflows {
             )?;
             votes.push(match turn {
                 None => settle::Vote::invalid(slot, "The vote turn failed."),
-                // A pinned member's vote answered by another account or model is not its vote.
-                Some(t) if expected.as_ref().is_some_and(|p| !t.answered_on(p)) => {
-                    settle::Vote::invalid(slot, "Another account or model answered this vote.")
-                }
-                Some(t) => {
-                    let mut vote = settle::read_vote(slot, &t.text, input.options, &open);
-                    // Who answered: seats of one account and model are one voter.
-                    vote.identity = t.instance_id.zip(t.model);
-                    vote
-                }
+                // A pinned member's vote answered by another account or model, or by a model
+                // not known, is not its vote.
+                Some(t) => match expected.as_ref().and_then(|p| t.not_answered_on(p)) {
+                    Some(why) => settle::Vote::invalid(slot, why),
+                    None => {
+                        let mut vote = settle::read_vote(slot, &t.text, input.options, &open);
+                        // Who answered: seats of one account and model are one voter.
+                        vote.identity = t.instance_id.zip(t.models.route().map(str::to_owned));
+                        vote
+                    }
+                },
             });
         }
         let (flag_slots, flag_ids) = settle::red_flags(&open, &votes);
@@ -3116,6 +3526,7 @@ impl Workflows {
                 consume_bookmark(tx, bookmark_id, &principal, &json!({
                     "decision": "accept",
                     "by": principal,
+                    "decider": audit.decider,
                     "action": action_key,
                     "dial": resolved.dial,
                     "threshold": resolved.min_autonomy,
@@ -3190,6 +3601,20 @@ impl Workflows {
         self.tx(|tx| {
             run.context.bookmark_id = None;
             run.context.gate = None;
+            // Allow on a held Juice design's card approves exactly that create, once: the step
+            // runs it before its next turn. A card always names its ask; an escalation without
+            // a Juice card names none.
+            if gate == "escalation" && decision == "accept" {
+                let card = bm.request["evidence"]["designBudget"]["decision_id"].as_str();
+                if let (Some(person), Some(card)) = (
+                    bm.consumed_by
+                        .as_deref()
+                        .filter(|by| crate::done_gates::by_person(by)),
+                    card,
+                ) {
+                    crate::design_budget::allow_held(tx, &ctx.workflow_id, card, person)?;
+                }
+            }
             let doc = match &run.current_document_id {
                 Some(id) => get_document(tx, id)?,
                 None => None,
@@ -3250,7 +3675,7 @@ impl Workflows {
                         && bm.request["evidence"]["settle"]["action"] == settle::REVISE
                     {
                         if let Some(doc) = &doc {
-                            run.context.previous = Some(doc.envelope.body.clone());
+                            run.context.show_document(Some(doc.envelope.body.clone()));
                         }
                         run.round += 1;
                         run.repair_attempt = 0;
@@ -3272,9 +3697,7 @@ impl Workflows {
                         .as_ref()
                         .filter(|d| d.state.can_transition(DocumentState::Accepted)
                             && (d.state != DocumentState::Escalated
-                                || (spec.document_type == DocumentTypeKey::Plan
-                                    && bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()
-                                    && bm.consumed_by.as_deref().is_some_and(crate::done_gates::by_person))))
+                                || escalated_acceptable(&bm, spec.document_type, &d.envelope.document_id)))
                     {
                         set_state(
                             tx,
@@ -3293,6 +3716,8 @@ impl Workflows {
                                 "accepted_by": bm.consumed_by, "bookmark_id": bookmark_id,
                             }),
                         )?;
+                        run.repair_attempt = 0;
+                        run.context.violations.clear();
                         if bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str() {
                             if let Some(review_id) = &run.last_review_id {
                                 run.context.settled = Some(json!({
@@ -3303,7 +3728,7 @@ impl Workflows {
                         run.phase = Phase::Done;
                     } else {
                         if let Some(doc) = &doc {
-                            run.context.previous = Some(doc.envelope.body.clone());
+                            run.context.show_document(Some(doc.envelope.body.clone()));
                         }
                         run.round += 1;
                         run.repair_attempt = 0;
@@ -3379,7 +3804,7 @@ impl Workflows {
                 }
                 (_, "request_revision") => {
                     if let Some(doc) = &doc {
-                        run.context.previous = Some(doc.envelope.body.clone());
+                        run.context.show_document(Some(doc.envelope.body.clone()));
                         emit_doc(
                             tx,
                             "DOCUMENT.REVISION.REQUESTED",
@@ -3662,6 +4087,11 @@ impl Workflows {
                 "Stage {} still has open review items after multiple rounds. Request a revision or reject.",
                 spec.stage_id
             ),
+            LifecycleOutcome::ValidationExhausted if evidence["can_accept"] == true => format!(
+                "Stage {} could not produce a {} that passes every check. Approve its latest draft as it is, request a revision or reject.",
+                spec.stage_id,
+                plain_document_subject(spec.document_type)
+            ),
             LifecycleOutcome::ValidationExhausted => format!(
                 "Stage {} could not produce a valid {}. Request a revision or reject.",
                 spec.stage_id,
@@ -3857,8 +4287,60 @@ fn acceptance_summary(key: DocumentTypeKey, body: &Value) -> String {
 mod tests {
     use super::*;
 
+    /// A reply that is not JSON is kept for its repair whole up to 64 KiB, and past that cut at
+    /// a character boundary and flagged as cut.
+    #[test]
+    fn a_reply_that_is_not_json_is_kept_bounded() {
+        assert_eq!(bounded_reply("not json"), ("not json".to_owned(), false));
+        let exact = "a".repeat(MAX_PREVIOUS_REPLY);
+        assert_eq!(bounded_reply(&exact), (exact, false));
+        // `é` is two bytes and straddles the limit: the cut falls before it.
+        let long = format!("{}é tail", "a".repeat(MAX_PREVIOUS_REPLY - 1));
+        assert_eq!(
+            bounded_reply(&long),
+            ("a".repeat(MAX_PREVIOUS_REPLY - 1), true)
+        );
+        // A short reply that ends like a cut is not flagged as one.
+        let marked = format!("in full{}", crate::ports::REPLY_CUT_MARK);
+        assert_eq!(bounded_reply(&marked), (marked.clone(), false));
+    }
+
+    /// A document shown after a cut reply is not shown as cut.
+    #[test]
+    fn a_document_shown_after_a_cut_reply_is_not_cut() {
+        let mut context = RunContext::default();
+        context.show_reply(Some(Value::String("start".into())), true);
+        assert!(context.previous_cut);
+        context.show_document(Some(Value::String("the document".into())));
+        assert!(!context.previous_cut);
+        context.show_reply(Some(Value::String("start".into())), true);
+        context.show_document(None);
+        assert_eq!((context.previous, context.previous_cut), (None, false));
+    }
+
+    #[test]
+    fn a_step_run_again_says_why() {
+        assert_eq!(rerun_reason(Prior::New, false, 0, 0), None, "a first turn");
+        assert_eq!(rerun_reason(Prior::New, false, 0, 1), Some("repair"));
+        assert_eq!(
+            rerun_reason(Prior::New, false, 1, 0),
+            Some("revision_requested")
+        );
+        assert_eq!(rerun_reason(Prior::New, false, 1, 2), Some("repair"));
+        assert_eq!(
+            rerun_reason(Prior::Unfinished, false, 0, 0),
+            Some("resumed")
+        );
+        assert_eq!(rerun_reason(Prior::WaitedForLimits, false, 0, 0), None);
+        assert_eq!(
+            rerun_reason(Prior::Unfinished, true, 0, 1),
+            Some("failure_retry")
+        );
+    }
+
     #[test]
     fn a_review_title_names_a_model_tamma_does_not_suggest() {
+        // `model` is the reported model: only that is named as the model the review ran on.
         let out = |provider: Option<&str>, model: Option<&str>, listed: Option<bool>| AgentOutput {
             provider: provider.map(str::to_owned),
             body: None,
@@ -3867,8 +4349,10 @@ mod tests {
             native_thread_id: None,
             account_label: None,
             output_tokens: 0,
-            model: model.map(str::to_owned),
+            models: TurnModels::new(None, Some("resolved-model"), model),
             reviewer_independence: None,
+            reviewer_independence_basis: None,
+            reviewer_independence_failed: false,
             reviewer_model_listed: listed,
         };
         assert_eq!(
@@ -3887,6 +4371,110 @@ mod tests {
         assert_eq!(
             review_title(&out(Some("codex"), None, Some(false))),
             "Review by Codex, not on a model Tamma suggests"
+        );
+        // An independence failure both sides' reports showed is certain.
+        let failed = AgentOutput {
+            reviewer_independence_failed: true,
+            reviewer_independence_basis: Some("reported".into()),
+            ..out(Some("claude"), Some("claude-opus-4-1"), Some(true))
+        };
+        assert_eq!(
+            review_title(&failed),
+            "Review by Claude, which ran on the author's model"
+        );
+        // (a) The author reported claude-sonnet-4-5; the reviewer resolved sonnet and reported
+        // nothing: a mixed basis, so the collision is only possible.
+        let reviewer_unreported = AgentOutput {
+            models: TurnModels::new(None, Some("sonnet"), None),
+            reviewer_independence_failed: true,
+            reviewer_independence_basis: Some("mixed".into()),
+            ..out(Some("claude"), None, Some(true))
+        };
+        assert_eq!(
+            review_title(&reviewer_unreported),
+            "Review by Claude, which may have run on the author's model"
+        );
+        // (b) The mirror: the reviewer reported claude-opus-4-1; the author only resolved opus.
+        let author_unreported = AgentOutput {
+            reviewer_independence_failed: true,
+            reviewer_independence_basis: Some("mixed".into()),
+            ..out(Some("claude"), Some("claude-opus-4-1"), Some(true))
+        };
+        assert_eq!(
+            review_title(&author_unreported),
+            "Review by Claude, which may have run on the author's model"
+        );
+    }
+
+    #[test]
+    fn a_weak_fallback_is_a_panels_least_independent_reviewer() {
+        assert_eq!(
+            least_independent(["weak_fallback", "cross_provider", "fresh_session"].into_iter()),
+            Some("weak_fallback")
+        );
+        assert_eq!(
+            least_independent(["cross_provider", "cross_model"].into_iter()),
+            Some("cross_model")
+        );
+        assert_eq!(least_independent(std::iter::empty()), None);
+    }
+
+    // A class this build does not know cannot be shown more independent than a known one: it
+    // ranks last (least independent), so a panel never reports better than its worst reviewer.
+    #[test]
+    fn r20_an_unknown_independence_class_ranks_as_the_least_independent() {
+        assert_eq!(
+            least_independent(["cross_provider", "from_a_newer_build"].into_iter()),
+            Some("from_a_newer_build")
+        );
+    }
+
+    #[test]
+    fn a_panel_basis_is_mixed_unless_every_reviewer_used_one_kind() {
+        assert_eq!(
+            panel_basis(["reported", "reported"].into_iter()),
+            Some("reported")
+        );
+        assert_eq!(panel_basis(["resolved"].into_iter()), Some("resolved"));
+        assert_eq!(
+            panel_basis(["reported", "resolved"].into_iter()),
+            Some("mixed")
+        );
+        assert_eq!(
+            panel_basis(["resolved", "reported"].into_iter()),
+            Some("mixed")
+        );
+        assert_eq!(panel_basis(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_vote_is_its_members_only_on_the_pinned_account_and_a_known_model() {
+        let pin = tamma_providers::hub::ModelPin {
+            instance_id: "acct".into(),
+            model: "m".into(),
+        };
+        let turn = |id: &str, models: TurnModels| SettleTurn {
+            text: String::new(),
+            instance_id: Some(id.into()),
+            models,
+        };
+        let other = "Another account or model answered this vote.";
+        assert_eq!(
+            turn("ACCT", TurnModels::new(None, Some("m"), None)).not_answered_on(&pin),
+            None
+        );
+        // The reported model decides when there is one.
+        assert_eq!(
+            turn("acct", TurnModels::new(None, Some("m"), Some("m2"))).not_answered_on(&pin),
+            Some(other)
+        );
+        assert_eq!(
+            turn("b", TurnModels::new(None, Some("m"), None)).not_answered_on(&pin),
+            Some(other)
+        );
+        assert_eq!(
+            turn("acct", TurnModels::default()).not_answered_on(&pin),
+            Some("The model that answered this vote is not known.")
         );
     }
 
@@ -3975,7 +4563,7 @@ mod tests {
                    "issues": [{"id": "A", "severity": "major", "category": "correctness",
                                "description": "d", "proposedAction": "p"}]})
         };
-        let out = |instance: &str, body: Value| json!({"provider_instance_id": instance, "model": "m", "body": body});
+        let out = |instance: &str, body: Value| json!({"provider_instance_id": instance, "model_resolved": "m", "body": body});
         op(
             "run:produce:a",
             "produce",
@@ -4112,14 +4700,14 @@ mod tests {
             "run-1",
             "done",
             None,
-            json!({"provider_instance_id": "bad", "model": "m", "body": {"not": "valid"}}),
+            json!({"provider_instance_id": "bad", "model_resolved": "m", "body": {"not": "valid"}}),
         );
         insert(
             "op-good",
             "run-1",
             "done",
             Some("doc-1"),
-            json!({"provider_instance_id": "rev-good", "model": "rev-m", "body": valid_body(subject.clone())}),
+            json!({"provider_instance_id": "rev-good", "model_resolved": "rev-m", "body": valid_body(subject.clone())}),
         );
         let pin = diff_reviewer_route(&conn, "run-1", "doc-1", &subject)
             .unwrap()
@@ -4153,7 +4741,7 @@ mod tests {
             "run-3",
             "dispatched",
             Some("doc-3"),
-            json!({"provider_instance_id": "rev-disp", "model": "m", "body": valid_body(subject.clone())}),
+            json!({"provider_instance_id": "rev-disp", "model_resolved": "m", "body": valid_body(subject.clone())}),
         );
         assert!(diff_reviewer_route(&conn, "run-3", "doc-3", &subject)
             .unwrap()

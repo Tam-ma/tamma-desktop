@@ -151,6 +151,9 @@ pub enum ArgKind {
     SafePattern,
     /// Non-empty plain text value (never treated as a filesystem path).
     NonEmptyText,
+    /// Plain text a program only prints, the empty string included (`printf '%s\n' '' x`,
+    /// `echo ''`); never treated as a filesystem path.
+    Text,
     /// A `sed` script with no command that writes or reads a file or runs a command
     /// (`w`, `W`, `r`, `R`, `e`, and the `w`/`e` flags of `s`). See [`sed_script_is_safe`].
     SedScript,
@@ -163,6 +166,9 @@ pub enum ArgKind {
     AwkVarAssign,
     /// A plain name with no `/` (a program or file-name template), never `.` or `..`.
     BareName,
+    /// A registry package (`left-pad`, `@scope/name`, `wrangler@4`), never a URL, git, file,
+    /// alias or folder spec. See [`npm_package_spec_ok`].
+    NpmPackageSpec,
     /// `-` (standard input or output), `/dev/null`, or a `PathInProject`.
     PathOrStdio,
     /// `PathOrStdio` for AWK file operands: rejects POSIX AWK `name=value` variable assignment
@@ -214,6 +220,10 @@ pub enum FormGuard {
     /// The command starts inside the run folder or its scratch folder. For programs that run
     /// code or tooling against the folder they start in (`node -e`, `python3 -`, `npm test`).
     RequiresCwdInRun,
+    /// Git in the run's repository starts no program for this read: the caller found no
+    /// external diff or text conversion program in its settings (or the command turns them off
+    /// with `--no-ext-diff --no-textconv`), and no clean filter or fsmonitor hook.
+    RequiresNoDiffProgram,
     /// The run folder is a linked worktree (its git dir differs from the common dir), so moving
     /// its HEAD never moves the person's own checkout.
     RequiresLinkedWorktree,
@@ -298,6 +308,11 @@ pub struct CommandFormSpec {
     pub min_level: Option<u8>,
     #[serde(default)]
     pub allow_short_clusters: bool,
+    /// When one of the form's guards fails, the form steps aside: the segment is rejected as if
+    /// this form did not exist, so another form's rejection (and whatever reads the segment
+    /// after the map) decides it. For a form added over a shape the map left unplaced.
+    #[serde(default)]
+    pub guards_step_aside: bool,
     /// Allows short numeric flags like `-5`, `-20` (and, when `allow_short_clusters` is true,
     /// allowed short `Flag` letters followed by digits such as `git reflog -s5`).
     #[serde(default)]
@@ -376,6 +391,7 @@ pub(crate) struct CompiledForm {
     pub read_only: bool,
     pub min_level: Option<u8>,
     pub allow_short_clusters: bool,
+    pub guards_step_aside: bool,
     pub short_numeric_flag: bool,
     pub options_after_positionals: bool,
     pub required_any_option: Vec<String>,
@@ -425,8 +441,14 @@ pub enum MapRejectionReason {
     PositionalCountMismatch,
     PositionalKindFailed,
     GuardFailed,
+    /// A guard of a `guards_step_aside` form failed: ranked below every other rejection.
+    GuardSteppedAside,
     WhenFactFailed,
     S1WriteThenRead,
+    /// The write-then-read floor stands only because the sandbox is not verified: every earlier
+    /// change was the confirmed check with its redirects in the run, which inside the verified
+    /// sandbox would not floor (docs/spec/SHELL-WRITE-THEN-READ.md).
+    S1SandboxUnverified,
     StructuralDisqualifier,
     Raised,
 }
@@ -447,8 +469,10 @@ impl MapRejectionReason {
             Self::PositionalCountMismatch => "positional_count_mismatch",
             Self::PositionalKindFailed => "positional_kind_failed",
             Self::GuardFailed => "guard_failed",
+            Self::GuardSteppedAside => "guard_stepped_aside",
             Self::WhenFactFailed => "when_fact_failed",
             Self::S1WriteThenRead => "s1_write_then_read",
+            Self::S1SandboxUnverified => "s1_sandbox_unverified",
             Self::StructuralDisqualifier => "structural_disqualifier",
             Self::Raised => "raised",
         }
@@ -591,17 +615,25 @@ pub fn is_safe_shape_option_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
+/// Whether a name word (program, subcommand, long option) may be shown in a shape: never one
+/// holding a credential, nor a long hex string (a key, a hash: a value, not a name).
+fn shape_name_shown(word: &str) -> bool {
+    let hex = word.len() >= 16 && word.bytes().all(|b| b.is_ascii_hexdigit());
+    !hex && !tamma_core::redact::contains_known_token(word)
+}
+
 /// Redacts one raw option token for [`CommandShape`].
 ///
 /// - Strips any `=...` value before checking `--name`.
 /// - For single-dash tokens (`-x`), keeps exact single-char `-x` or pure numeric `-123`; any
 ///   longer single-dash token (`-pSuperSecret`, `-lahtr`) becomes `"<other>"` so attached values
 ///   can never leak secrets.
-/// - Any option failing `^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$` becomes `"<other>"`.
+/// - Any option failing `^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$`, or whose name holds a credential
+///   or is a long hex string, becomes `"<other>"`.
 pub fn redact_option_for_shape(raw: &str) -> String {
     if raw.starts_with("--") {
         let name = raw.split_once('=').map_or(raw, |(k, _)| k);
-        if is_safe_shape_option_name(name) {
+        if is_safe_shape_option_name(name) && shape_name_shown(name) {
             name.to_owned()
         } else {
             "<other>".to_owned()
@@ -648,14 +680,14 @@ pub fn build_command_shape(
             "<untrusted_path>".to_owned()
         } else {
             let base = raw_argv0_full.rsplit(['/', '\\']).next().unwrap_or("");
-            if is_valid_command_name(base) && base.len() <= 40 {
+            if is_valid_command_name(base) && base.len() <= 40 && shape_name_shown(base) {
                 base.to_owned()
             } else {
                 "<other>".to_owned()
             }
         }
     } else if let Some(first) = argv.first() {
-        if is_valid_command_name(first) && first.len() <= 40 {
+        if is_valid_command_name(first) && first.len() <= 40 && shape_name_shown(first) {
             first.clone()
         } else {
             "<other>".to_owned()
@@ -667,7 +699,7 @@ pub fn build_command_shape(
     let mut start_idx = 1usize;
     let subcommand = if KNOWN_SUBCOMMAND_CLIS.contains(&command.as_str()) {
         argv.get(1)
-            .filter(|tok| is_valid_subcommand_token(tok))
+            .filter(|tok| is_valid_subcommand_token(tok) && shape_name_shown(tok))
             .map(|tok| {
                 start_idx = 2;
                 tok.clone()
@@ -771,6 +803,7 @@ impl FormValidationHost for LexicalHost {
             ArgKind::AwkProgram => awk_program_is_safe(value),
             ArgKind::AwkVarAssign => awk_var_assign_lexical_ok(value),
             ArgKind::BareName => bare_name_ok(value),
+            ArgKind::NpmPackageSpec => npm_package_spec_ok(value),
             ArgKind::LoopbackUrlRunPort | ArgKind::LoopbackHttpUrl => {
                 loopback_http_port(value).is_some()
             }
@@ -779,7 +812,7 @@ impl FormValidationHost for LexicalHost {
             ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
-            ArgKind::SafePattern => true,
+            ArgKind::SafePattern | ArgKind::Text => true,
             _ => !value.is_empty(),
         }
     }
@@ -846,6 +879,46 @@ pub(crate) fn bare_name_ok(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-:+@".contains(&b))
+}
+
+/// Whether an npm install argument names a package from the registry: an optional `@scope/`,
+/// a lowercase name and an optional `@version` or tag. A URL, `git+…`, `github:`, `file:`,
+/// `npm:` alias, tarball (`pkg.tgz`, `pkg@1.TAR`) or folder (`../pkg`, `./pkg`) is not one:
+/// installing those reaches what the registry does not review, so they are never a run
+/// folder's plain add.
+pub(crate) fn npm_package_spec_ok(value: &str) -> bool {
+    // npm reads a spec ending like a tarball (any case) as a local file, with or without a name.
+    let lower = value.to_ascii_lowercase();
+    if [".tgz", ".tar.gz", ".tar"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return false;
+    }
+    let part = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with(['.', '_', '-'])
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._~".contains(&b))
+    };
+    let (scope, rest) = match value.strip_prefix('@') {
+        Some(scoped) => match scoped.split_once('/') {
+            Some((scope, rest)) => (Some(scope), rest),
+            None => return false,
+        },
+        None => (None, value),
+    };
+    let (name, version) = match rest.split_once('@') {
+        Some((name, version)) => (name, Some(version)),
+        None => (rest, None),
+    };
+    scope.is_none_or(part)
+        && part(name)
+        && version.is_none_or(|v| {
+            !v.is_empty()
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~^<>=|*+".contains(&b))
+        })
 }
 
 /// Whether a `sed` script only prints, deletes, substitutes and moves between lines: no command
@@ -1273,6 +1346,9 @@ enum AwkTok {
     Close,
     LParen,
     RParen,
+    /// `[` and `]` around the subscript of a user array element (`seen[$0]`).
+    LBracket,
+    RBracket,
 }
 
 /// The tokens of a read-only awk program, or `None` when any character or identifier falls outside it.
@@ -1293,6 +1369,7 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
                     | AwkTok::Length
                     | AwkTok::Regex
                     | AwkTok::RParen
+                    | AwkTok::RBracket
                     | AwkTok::IncDec
             )
         );
@@ -1390,6 +1467,10 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
             '}' => AwkTok::Close,
             '(' => AwkTok::LParen,
             ')' => AwkTok::RParen,
+            // Only after a safe user variable: an element of the script's own array. The
+            // tokens before it can only be such a variable for the parser to take it.
+            '[' if out.last() == Some(&AwkTok::Var) => AwkTok::LBracket,
+            ']' => AwkTok::RBracket,
             _ if c.is_ascii_digit() => {
                 while b
                     .get(i + 1)
@@ -1461,9 +1542,34 @@ impl AwkParser {
         }
     }
 
-    fn operand(&mut self) -> bool {
-        if self.eat(&AwkTok::Field) || self.eat(&AwkTok::Value) || self.eat(&AwkTok::Var) {
+    /// A safe user variable, or an element of a safe user array: `seen[$0]`, `c[$1, $2]`. The
+    /// subscript is pure operands (fields, values, variables, pure functions) separated by
+    /// commas, so it reads nothing and changes nothing. The names awk gives meaning to
+    /// (`ARGV`, `ENVIRON`, `PROCINFO`, `SYMTAB`, …) never tokenize as a variable.
+    fn lvalue(&mut self) -> bool {
+        if !self.eat(&AwkTok::Var) {
+            return false;
+        }
+        if !self.eat(&AwkTok::LBracket) {
             return true;
+        }
+        self.nested(|p| loop {
+            if !p.operand() {
+                return false;
+            }
+            if p.eat(&AwkTok::Comma) {
+                continue;
+            }
+            return p.eat(&AwkTok::RBracket);
+        })
+    }
+
+    fn operand(&mut self) -> bool {
+        if self.eat(&AwkTok::Field) || self.eat(&AwkTok::Value) {
+            return true;
+        }
+        if self.peek() == Some(&AwkTok::Var) {
+            return self.lvalue();
         }
         if self.eat(&AwkTok::Length) {
             if !self.eat(&AwkTok::LParen) {
@@ -1505,7 +1611,13 @@ impl AwkParser {
         if self.eat(&AwkTok::Regex) {
             return true;
         }
-        if !self.operand() {
+        if self.peek() == Some(&AwkTok::Var) {
+            if !self.lvalue() {
+                return false;
+            }
+            // `!seen[$0]++`: a post-increment of the script's own variable or element.
+            self.eat(&AwkTok::IncDec);
+        } else if !self.operand() {
             return false;
         }
         if self.eat(&AwkTok::Compare) {
@@ -1541,7 +1653,10 @@ impl AwkParser {
         if self.eat(&AwkTok::Next) {
             return true;
         }
-        if self.eat(&AwkTok::Var) {
+        if self.peek() == Some(&AwkTok::Var) {
+            if !self.lvalue() {
+                return false;
+            }
             if self.eat(&AwkTok::Assign) || self.eat(&AwkTok::CompoundAssign) {
                 return self.operand();
             }
@@ -1612,11 +1727,13 @@ impl AwkParser {
 /// Whether an `awk` program is strictly read-only: patterns (`NR<=2`, `length($0)>100`,
 /// `$3 == "x"`, `/re/`, `f`, `!`, `&&`, `||`, a range `p1, p2`) with optional actions that only
 /// `print`/`printf` operands (fields, `NR`/`NF`/`FNR`/`FILENAME`, numbers, strings, safe user
-/// scalar vars, pure string/int functions `length`/`substr`/`index`/`tolower`/`toupper`/`int`),
-/// update safe user scalar state variables (`{f=1}`, `{c++}`, `{c+=1}`), `next`, or `if (expr)`
-/// guarding one such statement. Anything else (`system`, `getline`, `ARGV`, `ENVIRON`, `PROCINFO`,
-/// `SYMTAB`, pipes `|`/`|&`, output redirections `>`/`>>`, arrays `[...]`, user functions,
-/// `#`/`@`, escapes in regexes) is refused.
+/// scalar vars and elements of safe user arrays, pure string/int functions
+/// `length`/`substr`/`index`/`tolower`/`toupper`/`int`), update safe user state variables or
+/// array elements (`{f=1}`, `{c++}`, `{c+=1}`, `{n[$1]++}`, and `!seen[$0]++` in a pattern),
+/// `next`, or `if (expr)` guarding one such statement. Anything else (`system`, `getline`,
+/// `ARGV`, `ENVIRON`, `PROCINFO`, `SYMTAB`, any element of a built-in array, `delete`, `in`,
+/// pipes `|`/`|&`, output redirections `>`/`>>`, user functions, `#`/`@`, escapes in regexes) is
+/// refused.
 pub fn awk_program_is_safe(prog: &str) -> bool {
     // A `#` (a comment to one reader, text to another) or `@` (`@include`, `@load`) refuses
     // the program wherever it sits, strings included (#320, third review H2).
@@ -1835,6 +1952,7 @@ fn validate_and_compile_form(
         read_only,
         min_level: spec.min_level,
         allow_short_clusters: spec.allow_short_clusters,
+        guards_step_aside: spec.guards_step_aside,
         short_numeric_flag: spec.short_numeric_flag,
         options_after_positionals: spec.options_after_positionals,
         required_any_option: spec.required_any_option,
@@ -2443,7 +2561,11 @@ fn match_compiled_form(
     // 5. Evaluate form guards (static + option-added).
     for guard in form.guards.iter().chain(dynamic_guards.iter()) {
         if !host.check_guard(*guard, argv, &all_pos, form.read_only) {
-            return Err(MapRejectionReason::GuardFailed);
+            return Err(if form.guards_step_aside {
+                MapRejectionReason::GuardSteppedAside
+            } else {
+                MapRejectionReason::GuardFailed
+            });
         }
     }
 

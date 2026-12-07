@@ -185,7 +185,7 @@ fn start_call(test_command: bool) -> ChatReply {
         args["test_command"] = json!(["true"]);
     }
     ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Starting it again with the cause fixed.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -335,7 +335,7 @@ fn a_restarted_run_keeps_the_persons_request() {
         triggers(&h).last().unwrap().0.clone()
     };
     h.chat.push(ChatReply {
-        model: None,
+        models: Default::default(),
         text: "Triaging it first.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -361,4 +361,165 @@ fn a_restarted_run_keeps_the_persons_request() {
         assert!(prompt.contains(request), "{prompt}");
         assert!(!prompt.contains("stopped before it finished"), "{prompt}");
     }
+}
+
+/// A run started again after a failure keeps the failed run's asked items: what the person
+/// added on a card, and what they dropped (which stays dropped).
+#[test]
+fn rev_a_run_started_again_has_no_asked_items() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    recording_waker(&wf);
+    project_folder(&wf, &repo);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let request = "Fix the duration parser so 1h30m reads as ninety minutes";
+    let failed = failing_run(
+        &wf,
+        &repo,
+        "orc:proj:orc-test",
+        json!({"input": {"original_request": request}}),
+    );
+    let failed = failed["workflow_id"].as_str().unwrap().to_owned();
+    let ledger = json!({"items": [
+        {"id": "ASK-1", "source": "m1", "kind": "message", "quote": request},
+        {"id": "ASK-2", "source": "task-9", "kind": "reply", "quote": "Also accept 90m."},
+        {"id": "ASK-3", "source": "m1", "kind": "message", "quote": "Rewrite the parser in Go.",
+         "decision": {"outcome": "dropped", "by": "local:test", "card": "bm-1", "at": "2026-01-01T00:00:00Z"}},
+    ]});
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+         VALUES ('inputs.kept.requirements.asked', ?1, 'kept', ?2, '2026-01-01T00:00:00Z')",
+        rusqlite::params![failed, ledger.to_string()],
+    )
+    .unwrap();
+    let wake = triggers(&h).last().unwrap().0.clone();
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Triaging it first.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-1"}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+    });
+    let out = wf.orc_wake("proj", &wake).unwrap();
+    common::assert_ended(&out["tool_results"][0]);
+    let (id, _, _) = runs(&h).last().cloned().unwrap();
+    assert_ne!(id, failed);
+    let kept: String = db
+        .query_row(
+            "SELECT response FROM receipts WHERE scope = 'inputs.kept.requirements.asked' AND command_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .expect("the run started again has the asked items");
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept["items"], ledger["items"], "{kept}");
+    wf.drive(&id).unwrap();
+    let checks: Vec<String> = h
+        .chat
+        .calls()
+        .into_iter()
+        .filter(|c| c.text == "Completion check" && c.run_id.as_deref() == Some(id.as_str()))
+        .map(|c| c.prompt)
+        .collect();
+    assert!(!checks.is_empty(), "the restarted run was checked");
+    for prompt in checks {
+        assert!(prompt.contains("Asked item ASK-2"), "{prompt}");
+        assert!(!prompt.contains("Rewrite the parser in Go."), "{prompt}");
+    }
+}
+
+/// A start that is not a restart cannot take another run's asked items.
+#[test]
+fn a_start_cannot_name_another_runs_asked_items() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    project_folder(&wf, &repo);
+    let failed = failing_run(
+        &wf,
+        &repo,
+        "local:test",
+        json!({"input": {"original_request": "A"}}),
+    );
+    let failed = failed["workflow_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+         VALUES ('inputs.kept.requirements.asked', ?1, 'kept', ?2, '2026-01-01T00:00:00Z')",
+        rusqlite::params![
+            failed,
+            json!({"items": [{"id": "ASK-1", "source": "m1", "kind": "message", "quote": "A"}]})
+                .to_string()
+        ],
+    )
+    .unwrap();
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Starting.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-2", "input": {"asked_from": failed}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+    });
+    wf.orc_chat(
+        json!({"text": "Triage it.", "project_id": "proj"}),
+        "local:test",
+    )
+    .unwrap();
+    let (id, _, params) = runs(&h).last().cloned().unwrap();
+    assert_ne!(id, failed);
+    assert!(params["input"].get("asked_from").is_none(), "{params}");
+    let kept: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM receipts WHERE scope = 'inputs.kept.requirements.asked' AND command_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 0);
+}
+
+/// A run started with another project's run as `asked_from` does not take its asked items.
+#[test]
+fn a_run_does_not_take_another_projects_asked_items() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    let other = wf
+        .workflow_start(
+            json!({"definition_id": "adl.triage", "project_id": "other", "issue_id": "O-1", "dry_run": true}),
+            "local:test",
+        )
+        .unwrap();
+    let other = other["workflow_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+         VALUES ('inputs.kept.requirements.asked', ?1, 'kept', ?2, '2026-01-01T00:00:00Z')",
+        rusqlite::params![
+            other,
+            json!({"items": [{"id": "ASK-1", "source": "m1", "kind": "message", "quote": "A"}]})
+                .to_string()
+        ],
+    )
+    .unwrap();
+    let mine = failing_run(
+        &wf,
+        &repo,
+        "local:test",
+        json!({"input": {"original_request": "B", "asked_from": other}}),
+    );
+    let kept: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM receipts WHERE scope = 'inputs.kept.requirements.asked' AND command_id = ?1",
+            [mine["workflow_id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 0);
 }

@@ -30,9 +30,10 @@ async fn a_persons_answer_reaches_the_waiting_driver() {
             .await
             .unwrap();
         events_until(&mut c, id, &mut after, |e| e["type"] == "turn_finished").await;
-        expected.push(match choice {
-            ApprovalChoice::AllowOnce => ApprovalDecision::AllowOnce,
-            ApprovalChoice::Deny => ApprovalDecision::deny(reason),
+        expected.push(if choice == ApprovalChoice::AllowOnce {
+            ApprovalDecision::AllowOnce
+        } else {
+            ApprovalDecision::deny(reason)
         });
         assert_eq!(account.decisions(), expected);
     }

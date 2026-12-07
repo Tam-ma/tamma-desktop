@@ -35,9 +35,14 @@
   const docs = $derived(detail ? keyDocuments(detail) : NO_DOCUMENTS);
   const approval = $derived(run.outcomeCode === "action_needs_approval" || run.outcomeCode === "action_denied" ? run.outcomeCode : null);
   const handoffs = $derived(detail?.children ?? []);
-  /** The last turn's outcome is unknown and it may have changed the workspace: Tamma holds the
-   * step until the person has checked the workspace and runs it again. It never retries alone. */
-  const held = $derived(active && run.lastErrorCode === "DEVRUN.AGENT.RECONCILE_REQUIRED");
+  /** Only a much weaker model was left for the step: Tamma holds it rather than hand it over. */
+  const weaker = $derived(active && run.lastErrorCode === "weaker_model_only");
+  /** The step's prompt fits no available model's context window: no wait makes it fit. */
+  const tooBig = $derived(active && run.lastErrorCode === "context_too_small");
+  /** The last turn's outcome is unknown and it may have changed the workspace, only a weaker
+   * model was left, or the prompt fits no window: Tamma holds the step until the person runs it
+   * again. It never retries alone. */
+  const held = $derived(weaker || tooBig || (active && run.lastErrorCode === "DEVRUN.AGENT.RECONCILE_REQUIRED"));
   let section = $state<HTMLElement | null>(null);
 
   let answers = $state<Record<string, string>>({});
@@ -112,7 +117,7 @@
     if (wait) {
       const reason = wait.reasonCode;
       if (reason === "not_reproduced" || reason === "no_root_cause") return i18n.t(`devruns.status.${reason}` as MessageKey);
-      if (reason === "repeating" || reason === "cannot_run_commands") return i18n.t(`devruns.status.${reason}` as MessageKey, { name });
+      if (reason === "repeating" || reason === "cannot_run_commands" || reason === "missing_tool") return i18n.t(`devruns.status.${reason}` as MessageKey, { name });
       return i18n.t("devruns.status.questions", { name });
     }
     return i18n.t("devruns.status.working", { name, stage: stageName(run.stage) });
@@ -182,8 +187,9 @@
   </div>
   {#if held}
     <div class="mt-2 rounded-control border border-warn/60 px-2 py-1.5" role="group" aria-labelledby="{uid}-held" data-testid="devrun-held">
-      <p id="{uid}-held" class="font-medium">{i18n.t("devruns.held.title")}</p>
-      <p class="mt-1 text-muted">{i18n.t("devruns.held.body")}</p>
+      <p id="{uid}-held" class="font-medium">{i18n.t(weaker ? "devruns.weaker.title" : tooBig ? "devruns.contextTooSmall.title" : "devruns.held.title")}</p>
+      <p class="mt-1 text-muted">{i18n.t(weaker ? "devruns.weaker.body" : tooBig ? "devruns.contextTooSmall.body" : "devruns.held.body")}</p>
+      {#if tooBig && run.lastError}<p class="mt-1 text-2xs text-faint break-words" data-testid="devrun-held-detail">{run.lastError}</p>{/if}
       <button type="button" class="btn btn-sm mt-1.5" disabled={sending !== null} onclick={() => void runAgain()} data-testid="devrun-run-again">{i18n.t("devruns.held.runAgain")}</button>
     </div>
   {:else if run.lastError && active}

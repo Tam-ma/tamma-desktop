@@ -202,17 +202,28 @@ fn h1_to_h5_and_a_prime_simple_subset_gate() {
         "A' simple-subset gate floors non-simple constructs at 85",
         85,
         &[
-            "echo hi |& cat",
-            "echo ${HOME}",
-            "echo $((1+1))",
             "echo $\"a\"",
             "ls src/*/x",
             "ls .?",
             "ls .*",
             "ls -d */",
             "echo x >| src/out.txt",
-            "cat <<< hi",
             "echo x 3>src/out.txt",
+        ],
+    );
+}
+
+#[test]
+fn constructs_the_reader_reads_are_decided_by_what_runs() {
+    // `|&`, `${NAME}`, `$((…))` and here-strings were floored at 85 while the reader could not
+    // read them. It reads each now, and nothing here writes or runs anything else.
+    table(
+        "read constructs follow their parts",
+        &[
+            ("echo hi |& cat", "fs.read", 1),
+            ("echo ${HOME}", "fs.read", 1),
+            ("echo $((1+1))", "fs.read", 1),
+            ("cat <<< hi", "fs.read", 1),
         ],
     );
 }

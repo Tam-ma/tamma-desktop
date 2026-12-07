@@ -13,9 +13,9 @@
 //! 5. [`Policy::write_files`] are writable (single files, such as a hook's message file).
 //! 6. [`Policy::deny_write`] is not writable, even inside the run folder (its `.git`).
 //! 7. Network: outbound only to loopback on [`Network::loopback_ports`] and the proxy port.
-//!    With [`Network::local_server`] (a granted `net.listen.local`, for the project's confirmed
-//!    test command only) the command may also run a local test server: see
-//!    [`crate::LocalServerReach`] for what that reaches on each backend.
+//!    With [`Network::local_server`] (`net.listen.local`: every agent command of a turn, while
+//!    the person's local-servers setting is on) the command may also run local servers and
+//!    reach them: see [`crate::LocalServerReach`] for what that reaches on each backend.
 //!
 //! A backend that cannot express a rule must refuse the policy
 //! ([`crate::Unavailable::PolicyNotExpressible`]), never drop the rule.
@@ -92,11 +92,21 @@ pub struct Network {
     pub loopback_ports: Vec<u16>,
     /// The proxy, if the command may use one.
     pub proxy: Option<Proxy>,
-    /// The command may run a local test server: listen on a port the kernel picks (`listen(0)`)
-    /// and connect to it. Only for the project's confirmed test command, once the person
-    /// allowed `net.listen.local` for the run. What it reaches depends on the backend
-    /// ([`crate::Backend::local_server`]).
+    /// The command may run local servers and reach them (`net.listen.local`): listen on any
+    /// port, including one the kernel picks (`listen(0)`), and connect to it, over TCP and
+    /// UDP, and use Unix sockets in the run and scratch folders. What it reaches depends on the
+    /// backend ([`crate::Backend::local_server`]). Outbound past this computer is unchanged.
     pub local_server: bool,
+    /// Loopback ports Tamma itself listens on (its gateway, sign-in callbacks, previews:
+    /// `register_tamma_port`), read when the turn starts. A command never connects to them, even
+    /// with [`Network::local_server`]: opening local servers for the app being built must not
+    /// open Tamma itself to the agent.
+    pub tamma_ports: Vec<u16>,
+    /// The turn's own network that the command joins (Linux bwrap,
+    /// [`crate::LocalServerReach::Private`]), so a server one command starts is reachable from
+    /// the next. Set with [`PolicyBuilder::run_network`].
+    #[cfg(target_os = "linux")]
+    pub run_network: Option<crate::linux::RunNetworkId>,
 }
 
 impl Network {
@@ -280,9 +290,26 @@ impl PolicyBuilder {
         self
     }
 
-    /// Lets the command run a local test server ([`Network::local_server`]).
-    pub fn local_test_server(mut self) -> Self {
+    /// Lets the command run local servers and reach them ([`Network::local_server`]), on a
+    /// backend that shares this computer's loopback (macOS Seatbelt).
+    pub fn local_servers(mut self) -> Self {
         self.network.local_server = true;
+        self
+    }
+
+    /// Loopback ports Tamma itself listens on, which the command never connects to
+    /// ([`Network::tamma_ports`]).
+    pub fn tamma_ports(mut self, ports: Vec<u16>) -> Self {
+        self.network.tamma_ports = ports;
+        self
+    }
+
+    /// Lets the command run local servers in the turn's own network and reach them there
+    /// ([`Network::run_network`], Linux bwrap).
+    #[cfg(target_os = "linux")]
+    pub fn run_network(mut self, network: crate::linux::RunNetworkId) -> Self {
+        self.network.local_server = true;
+        self.network.run_network = Some(network);
         self
     }
 

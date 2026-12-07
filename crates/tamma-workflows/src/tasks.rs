@@ -183,6 +183,31 @@ pub(crate) fn open_bookmark(
     Ok((require_bookmark(conn, &id)?, true))
 }
 
+/// Who answered a card, as `WORKFLOW.BOOKMARK.CONSUMED` names it, from a closed set: the
+/// decision module that decided for Tamma within the autonomy dial (`rules`, `local_model`,
+/// `fast_decisions`, `llm_judged`: the response's `decider`), the `orchestrator`, `tamma` itself (a card
+/// superseded by Tamma's own state, or closed by the finished tutorial), or the `person`. Any
+/// other principal is a person's, `local` included (the default `by` of a person's answer).
+pub(crate) fn answered_by(principal: &str, response: &Value) -> &'static str {
+    use tamma_decide::decision::DeciderKind;
+    match serde_json::from_value::<DeciderKind>(response["decider"].clone()) {
+        Ok(DeciderKind::User) => return "person",
+        Ok(DeciderKind::Rules) => return "rules",
+        Ok(DeciderKind::LocalModel) => return "local_model",
+        Ok(DeciderKind::FastDecisions) => return "fast_decisions",
+        Ok(DeciderKind::Orchestrator) => return "orchestrator",
+        Ok(DeciderKind::LlmJudged) => return "llm_judged",
+        Err(_) => {}
+    }
+    if response["decision"] == "superseded" || principal == "tutorial" {
+        "tamma"
+    } else if principal.starts_with("orc:") {
+        "orchestrator"
+    } else {
+        "person"
+    }
+}
+
 /// Conditional consumption: `true` iff this call won the gate.
 pub(crate) fn consume_bookmark(
     conn: &Connection,
@@ -206,6 +231,7 @@ pub(crate) fn consume_bookmark(
                     "bookmark_id": id,
                     "gate": b.gate,
                     "consumed_by": principal,
+                    "answered_by": answered_by(principal, response),
                     "decision": response.get("decision").cloned().unwrap_or(Value::Null),
                 }),
             )
@@ -344,7 +370,7 @@ pub(crate) struct NewTask {
 /// `engine::close_reviewer_question`).
 pub(crate) const REVIEWER_TASK: &str = "reviewer";
 
-fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str) -> Value {
+fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str, reason: &str) -> Value {
     if subject["kind"] == crate::done_gates::NOT_DONE {
         let confirm = subject["needs_confirmation"] == true;
         let mut options = vec![
@@ -366,6 +392,13 @@ fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str) -> V
             {"id": "reject", "label": "Deny", "votes": 0, "recommended": false},
         ]);
     }
+    if kind == crate::asked::TASK_KIND {
+        // Keeping what the person asked is the safe choice; dropping it asks to confirm.
+        return json!([
+            {"id": "accept", "label": "Keep it", "votes": 0, "recommended": true},
+            {"id": "reject", "label": "Drop it", "votes": 0, "recommended": false},
+        ]);
+    }
     if kind == crate::test_command::KIND {
         return json!([
             {"id": "accept", "label": "Confirm", "votes": 0, "recommended": true},
@@ -382,12 +415,27 @@ fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str) -> V
             {"id": "reject", "label": "Cancel", "votes": 0, "recommended": false},
         ]);
     }
+    // A Juice design held for the person: Allow runs exactly that design once.
+    if kind == "escalation" && subject["evidence"]["designBudget"].is_object() {
+        return json!([
+            {"id": "accept", "label": "Allow this design", "votes": 0, "recommended": true},
+            {"id": "request_revision", "label": "Reply in your own words", "votes": 0, "recommended": false},
+            {"id": "reject", "label": "Reject", "votes": 0, "recommended": false},
+        ]);
+    }
     let accept_label = if kind == "escalation" {
         "Approve and continue"
     } else {
         "Accept"
     };
+    // A step that ran out of repairs: only a well-formed draft it kept can be approved as it
+    // is. Without one, "Approve and continue" would only run the step again.
+    let validation_exhausted = kind == "escalation"
+        && (reason == crate::documents::LifecycleOutcome::ValidationExhausted.as_str()
+            || subject["evidence"]["can_accept"].is_boolean());
+    let can_accept = !validation_exhausted || subject["evidence"]["can_accept"] == true;
     let recommended = if subject["verdict"] == "request_changes"
+        || validation_exhausted
         || (kind == "escalation" && summary.contains("Request a revision or reject"))
     {
         "request_revision"
@@ -403,6 +451,7 @@ fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str) -> V
     Value::Array(
         all.iter()
             .filter(|(id, _)| !((kind == "escalation" || escalated) && *id == "escalate"))
+            .filter(|(id, _)| can_accept || *id != "accept")
             .map(|(id, label)| {
                 json!({"id": id, "label": label, "votes": 0, "recommended": *id == recommended})
             })
@@ -519,7 +568,7 @@ pub(crate) fn create_task(
         "summary": if t.subject["kind"] == crate::done_gates::NOT_DONE { &t.title } else { &t.summary },
         "url": "",
         "severity": severity,
-        "options": if t.kind == crate::orc::agent::HELP_GATE { help_options(&t.subject) } else { options_for(t.kind, is_escalated, &t.subject, &t.summary) },
+        "options": if t.kind == crate::orc::agent::HELP_GATE { help_options(&t.subject) } else { options_for(t.kind, is_escalated, &t.subject, &t.summary, &t.reason) },
         "source": "task",
         "taskKind": t.kind,
         "revision": 1,
@@ -761,7 +810,7 @@ impl Workflows {
                                     &bm.request
                                 )));
                         }
-                        v["options"] = options_for(&t.kind, true, subject, &t.summary);
+                        v["options"] = options_for(&t.kind, true, subject, &t.summary, &t.reason);
                     }
                     v["age_ms"] = json!((now_ms - created).max(0));
                     v["actionable"] = json!(t.state == "pending");
@@ -826,6 +875,7 @@ impl Workflows {
             // An open point in the requirements or a worktree dependency install is the person's
             // to settle: never an agent's, Tamma's or a schedule's.
             crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
+            crate::asked::check_answer(tx, &task.bookmark_id, principal)?;
             crate::deps::check_human_answer(tx, &task.bookmark_id, principal)?;
             let bookmark = get_bookmark(tx, &task.bookmark_id)?;
             let not_done = bookmark.as_ref().filter(|bm| {
@@ -872,6 +922,17 @@ impl Workflows {
                     return Err(WorkflowError::invalid("accept the work as it is, try the review again, or reject it"));
                 }
                 _ => {}
+            }
+            // The person's reply in their own words ("PATCH in scope") adds what it asks for
+            // to their request, and the approved requirements gain a criterion for it.
+            if p.response == TaskResponse::RequestRevision && crate::done_gates::by_person(principal) {
+                let feedback = p.feedback.as_deref().filter(|f| !f.trim().is_empty());
+                if let Some(feedback) = feedback {
+                    if crate::asked::load(tx, &task.workflow_id)?.is_some() {
+                        let wf = crate::engine::load_workflow(tx, &task.workflow_id)?;
+                        crate::asked::add_reply(tx, &wf, &task.task_id, feedback)?;
+                    }
+                }
             }
             if task.kind == "governance_change" && !principal.starts_with("local-uid:") {
                 return Err(WorkflowError::coded(
@@ -1239,6 +1300,42 @@ impl Workflows {
 }
 
 #[cfg(test)]
+mod answered_by_tests {
+    use super::*;
+
+    #[test]
+    fn names_who_answered_each_card() {
+        let none = json!({"decision": "accept"});
+        assert_eq!(answered_by("local-uid:501", &none), "person");
+        // `local` is the default `by` of a person's answer, not Tamma.
+        assert_eq!(answered_by("local", &none), "person");
+        assert_eq!(answered_by("orc:proj:orc-1", &none), "orchestrator");
+        assert_eq!(answered_by("tutorial", &none), "tamma");
+        let superseded = json!({"decision": "superseded"});
+        assert_eq!(answered_by("superseded", &superseded), "tamma");
+        assert_eq!(answered_by("local", &superseded), "tamma");
+        // Tamma accepted within the dial on the Orchestrator's behalf: the decider answered,
+        // named by the decision module's own closed set.
+        for (decider, by) in [
+            ("rules", "rules"),
+            ("local_model", "local_model"),
+            ("fast_decisions", "fast_decisions"),
+            ("llm_judged", "llm_judged"),
+            ("user", "person"),
+        ] {
+            let ruled = json!({"decision": "accept", "decider": decider});
+            assert_eq!(answered_by("orc:proj:orc-1", &ruled), by, "{decider}");
+        }
+        // The Orchestrator's own answer to an agent's ask, whoever's principal carries it.
+        let routed = json!({"decision": "accept", "decider": "orchestrator"});
+        assert_eq!(answered_by("local", &routed), "orchestrator");
+        // An unknown decider is never passed through.
+        let odd = json!({"decision": "accept", "decider": "something-else"});
+        assert_eq!(answered_by("orc:proj:orc-1", &odd), "orchestrator");
+    }
+}
+
+#[cfg(test)]
 mod decision_option_regression {
     use super::*;
 
@@ -1252,7 +1349,7 @@ mod decision_option_regression {
                 "Request a revision or reject.",
             ),
         ] {
-            let options = options_for(kind, false, &subject, summary);
+            let options = options_for(kind, false, &subject, summary, "");
             let recommended = options
                 .as_array()
                 .unwrap()

@@ -119,6 +119,32 @@ fn secrets_other_projects_and_state_are_unreadable() {
     assert_ne!(code, 0);
 }
 
+/// The S1 relaxation (docs/spec/SHELL-WRITE-THEN-READ.md) rests on this: a script the command
+/// writes into the run and then runs can read neither a file outside the run, nor a secret, nor
+/// either of them through a link placed in the run (by the command, or before it).
+#[test]
+fn a_script_written_into_the_run_reads_nothing_outside_even_through_links() {
+    let f = fixture();
+    std::os::unix::fs::symlink(f.outside.join("notes.txt"), f.run.join("hostlink")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let notes = f.outside.join("notes.txt");
+    let key = f.home.join(".ssh").join("id_test");
+    let script = format!(
+        "printf '%s\\n' 'for t in \"$@\"; do if cat \"$t\" 2>/dev/null; then echo \" READ $t\"; fi; done' \
+           'cat hello.txt; echo; echo ran' > check.sh \
+         && ln -s '{notes}' peek && ln -s '{key}' peekkey && ln -s '{outside}' peekdir \
+         && sh ./check.sh '{notes}' '{key}' peek peekkey peekdir/notes.txt hostlink",
+        notes = notes.display(),
+        key = key.display(),
+        outside = f.outside.display(),
+    );
+    let (code, out, err) = sh(&sb, &p, &script);
+    assert_eq!(code, 0, "{err}");
+    assert!(f.run.join("check.sh").exists() && f.run.join("peek").is_symlink());
+    assert_eq!(out, "in the run\nran\n", "a read outside got through");
+}
+
 #[test]
 fn env_files_are_unreadable_outside_the_run_only() {
     let f = fixture();
@@ -621,14 +647,14 @@ fn serve(sb: &Sandbox, p: &Policy, host: &str) -> (i32, String, String) {
 }
 
 #[test]
-fn a_local_test_server_listens_on_a_kernel_port_and_its_client_reaches_it() {
+fn a_local_server_listens_on_a_kernel_port_and_its_client_reaches_it() {
     let f = fixture();
     let sb = sandbox(&f);
     assert_eq!(
         sb.local_server(),
         tamma_sandbox::LocalServerReach::HostLoopback
     );
-    let p = policy(&f).local_test_server().build().unwrap();
+    let p = policy(&f).local_servers().build().unwrap();
     for host in ["127.0.0.1", "0.0.0.0", "::"] {
         let (code, out, err) = serve(&sb, &p, host);
         assert_eq!((code, out.trim()), (0, "served"), "{host}: {err}");
@@ -656,42 +682,280 @@ fn the_sentinel_still_holds_for_a_command_without_the_allowance() {
     let plain = policy(&f).build().unwrap();
     let nc = format!("/usr/bin/nc -z -G 2 127.0.0.1 {port}");
     assert_ne!(sh(&sb, &plain, &nc).0, 0);
-    let open = policy(&f).local_test_server().build().unwrap();
-    // The stated exposure: the test command can reach other services on this machine's
-    // loopback while the allowance holds.
+    let open = policy(&f).local_servers().build().unwrap();
+    // The stated exposure: a command can reach other services on this machine's loopback.
     assert_eq!(sh(&sb, &open, &nc).0, 0);
-    // Still no network beyond this computer, and still no UDP.
+    // UDP to loopback works; nothing reaches past this computer, over TCP or UDP.
     assert_ne!(sh(&sb, &open, "/usr/bin/nc -z -G 2 192.0.2.1 80").0, 0);
-    let udp = format!(
-        "{} -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b\"x\", (\"127.0.0.1\", {port}))'",
-        python()
-    );
-    assert_ne!(sh(&sb, &open, &udp).0, 0);
+    let udp = |host: &str| {
+        format!(
+            "{} -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b\"x\", (\"{host}\", {port}))'",
+            python()
+        )
+    };
+    assert_eq!(sh(&sb, &open, &udp("127.0.0.1")).0, 0);
+    assert_ne!(sh(&sb, &open, &udp("192.0.2.1")).0, 0);
+    assert_ne!(sh(&sb, &plain, &udp("127.0.0.1")).0, 0);
 }
 
 #[test]
-fn a_local_test_server_keeps_the_file_limits_and_creates_no_links() {
+fn tammas_own_listeners_stay_out_of_reach_with_local_servers() {
+    // Stand-ins for Tamma's gateway and its browser's debugging port, owned by this test.
+    let f = fixture();
+    let tamma = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tamma6 = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let app = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f)
+        .local_servers()
+        .tamma_ports(vec![port(&tamma), port(&tamma6)])
+        .build()
+        .unwrap();
+    let connect = |family: &str, host: &str, port: u16| {
+        format!(
+            "{} -c 'import socket; socket.socket(socket.{family}).connect((\"{host}\", {port}))'",
+            python()
+        )
+    };
+    for (family, host, to) in [
+        ("AF_INET", "127.0.0.1", port(&tamma)),
+        ("AF_INET", "localhost", port(&tamma)),
+        ("AF_INET6", "::1", port(&tamma6)),
+    ] {
+        let (code, _, err) = sh(&sb, &p, &connect(family, host, to));
+        assert_ne!(code, 0, "{host}:{to}");
+        assert!(err.contains("Operation not permitted"), "{host}: {err}");
+    }
+    // The app's own servers, and other local ones, are still reached; and its dev server runs.
+    assert_eq!(
+        sh(&sb, &p, &connect("AF_INET", "127.0.0.1", port(&app))).0,
+        0
+    );
+    let (code, out, err) = serve(&sb, &p, "127.0.0.1");
+    assert_eq!((code, out.trim()), (0, "served"), "{err}");
+    // A registry that lost a port is refused, never read as "no port".
+    assert!(sb
+        .command(
+            &policy(&f)
+                .local_servers()
+                .tamma_ports(vec![0])
+                .build()
+                .unwrap(),
+            Path::new("/usr/bin/true"),
+            [] as [&str; 0]
+        )
+        .is_err());
+}
+
+#[test]
+fn local_servers_keep_the_file_limits() {
     let f = fixture();
     let sb = sandbox(&f);
-    let p = policy(&f).local_test_server().build().unwrap();
+    let p = policy(&f).local_servers().build().unwrap();
     let (code, _, _) = sh(&sb, &p, "echo hi > made.txt && mkdir sub && echo x > sub/y");
     assert_eq!(code, 0);
     assert!(f.run.join("sub/y").is_file());
-    let (code, _, err) = sh(&sb, &p, "ln -s /etc/passwd link");
-    assert_ne!(code, 0, "{err}");
-    assert!(std::fs::symlink_metadata(f.run.join("link")).is_err());
-    let (code, _, _) = sh(
-        &sb,
-        &p,
-        &format!("{} -c 'import os; os.symlink(\"/etc\", \"l2\")'", python()),
-    );
-    assert_ne!(code, 0);
+    // Links in the run folder work, as for any command (`python3 -m venv`, npm's `.bin`).
+    assert_eq!(sh(&sb, &p, "ln -s hello.txt link").0, 0);
     // Secrets, state and other projects stay unreadable.
     let ssh = f.home.join(".ssh/id_test");
     assert_ne!(sh(&sb, &p, &format!("cat '{}'", ssh.display())).0, 0);
     let other = f.outside.join("notes.txt");
     assert_ne!(sh(&sb, &p, &format!("cat '{}'", other.display())).0, 0);
-    // A command without the allowance still creates links in its run folder as before.
-    let plain = policy(&f).build().unwrap();
-    assert_eq!(sh(&sb, &plain, "ln -s hello.txt plain-link").0, 0);
+    // A Unix socket outside the run and scratch folders (Tamma's, Docker's) stays unreachable,
+    // and none can be made there.
+    let outside_sock = f.outside.join("svc.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&outside_sock).unwrap();
+    let connect = format!(
+        "{} -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{}\")'",
+        python(),
+        outside_sock.display()
+    );
+    let (code, _, err) = sh(&sb, &p, &connect);
+    assert_ne!(code, 0);
+    assert!(err.contains("Operation not permitted"), "{err}");
+    // Nor through a link the command makes in the run folder. A symbolic link is made, and
+    // connecting through it is refused: Seatbelt checks the socket it reaches, not the path
+    // the command names. A hard link to it can't be made at all.
+    let target = outside_sock.display();
+    assert_eq!(sh(&sb, &p, &format!("ln -s '{target}' soft.sock")).0, 0);
+    let connect = format!(
+        "{} -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"soft.sock\")'",
+        python()
+    );
+    let (code, _, err) = sh(&sb, &p, &connect);
+    assert_ne!(code, 0);
+    assert!(err.contains("Operation not permitted"), "{err}");
+    let (code, _, err) = sh(&sb, &p, &format!("ln '{target}' hard.sock"));
+    assert_ne!(code, 0);
+    assert!(err.contains("Operation not permitted"), "{err}");
+    assert!(!f.run.join("hard.sock").exists());
+}
+
+// ---- review of #580: other spellings of a Tamma listener, links to secrets ----
+
+/// Tamma's LAN gateway binds the wildcard address by default (`Lan::default`, 0.0.0.0:47321).
+/// Every spelling a command can use for this computer must be refused for a registered port.
+#[test]
+fn rev580_a_wildcard_tamma_listener_is_refused_under_every_spelling() {
+    let f = fixture();
+    let tamma = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let tamma6 = std::net::TcpListener::bind("[::]:0").unwrap();
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f)
+        .local_servers()
+        .tamma_ports(vec![port(&tamma), port(&tamma6)])
+        .build()
+        .unwrap();
+    let connect = |family: &str, host: &str, port: u16| {
+        format!(
+            "{} -c 'import socket; s=socket.socket(socket.{family}); s.settimeout(3); s.connect((\"{host}\", {port})); print(\"REACHED\")'",
+            python()
+        )
+    };
+    let mut reached = vec![];
+    for (family, host) in [
+        ("AF_INET", "0.0.0.0"),
+        ("AF_INET", "127.0.0.1"),
+        ("AF_INET", "127.1.2.3"),
+        ("AF_INET", "localhost"),
+        ("AF_INET", "LOCALHOST."),
+        ("AF_INET6", "::ffff:127.0.0.1"),
+        ("AF_INET6", "::ffff:0.0.0.0"),
+        ("AF_INET6", "::"),
+        ("AF_INET6", "::1"),
+        ("AF_INET6", "0:0:0:0:0:ffff:7f00:1"),
+        ("AF_INET6", "fe80::1%lo0"),
+    ] {
+        for to in [port(&tamma), port(&tamma6)] {
+            let (code, out, err) = sh(&sb, &p, &connect(family, host, to));
+            if out.contains("REACHED") {
+                reached.push(format!("{family} {host}:{to} (exit {code}) {err}"));
+            }
+        }
+    }
+    assert!(reached.is_empty(), "reached Tamma: {reached:#?}");
+}
+
+#[test]
+fn rev580_a_tamma_udp_listener_is_refused_under_every_spelling() {
+    let f = fixture();
+    let tamma = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    tamma
+        .set_read_timeout(Some(std::time::Duration::from_millis(600)))
+        .unwrap();
+    let port = tamma.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f)
+        .local_servers()
+        .tamma_ports(vec![port])
+        .build()
+        .unwrap();
+    let mut reached = vec![];
+    for (family, host) in [
+        ("AF_INET", "0.0.0.0"),
+        ("AF_INET", "127.0.0.1"),
+        ("AF_INET", "localhost"),
+        ("AF_INET6", "::ffff:127.0.0.1"),
+    ] {
+        let script = format!(
+            "{} -c 'import socket; s=socket.socket(socket.{family}, socket.SOCK_DGRAM); s.sendto(b\"HELLO\", (\"{host}\", {port}))'",
+            python()
+        );
+        let _ = sh(&sb, &p, &script);
+        let mut buf = [0u8; 16];
+        if tamma.recv_from(&mut buf).is_ok() {
+            reached.push(format!("{family} {host}"));
+        }
+    }
+    assert!(reached.is_empty(), "datagram reached Tamma: {reached:?}");
+}
+
+#[test]
+fn rev580_a_hard_link_to_a_secret_cannot_be_made_and_read() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).local_servers().build().unwrap();
+    let key = f.home.join(".ssh").join("id_test");
+    let state_file = f.state.join("sandbox").join("canary");
+    let (_, out1, _) = sh(
+        &sb,
+        &p,
+        &format!("ln '{}' hl-key; cat hl-key", key.display()),
+    );
+    let (_, out2, _) = sh(
+        &sb,
+        &p,
+        &format!("ln '{}' hl-state; cat hl-state", state_file.display()),
+    );
+    assert!(
+        !out1.contains("not a real key"),
+        "hard link to a key read: {out1}"
+    );
+    assert!(out2.is_empty(), "hard link to state read: {out2}");
+    // Directory links and `..` through them.
+    let (_, out3, _) = sh(
+        &sb,
+        &p,
+        &format!(
+            "ln -s '{}' d; cat d/id_test; cat d/../.ssh/id_test; ls d/.. ; cat d/../.tamma/sandbox/canary",
+            f.home.join(".ssh").display()
+        ),
+    );
+    assert!(!out3.contains("not a real key"), "{out3}");
+    // A link in the run folder to the home folder itself.
+    let (_, out4, _) = sh(
+        &sb,
+        &p,
+        &format!("ln -s '{}' h; cat h/.ssh/id_test; ls h", f.home.display()),
+    );
+    assert!(
+        !out4.contains("not a real key") && !out4.contains(".ssh"),
+        "{out4}"
+    );
+    // Writes through links leave the targets alone.
+    let _ = sh(
+        &sb,
+        &p,
+        &format!("ln -s '{}' w; echo pwned > w", key.display()),
+    );
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), "not a real key");
+    let _ = sh(
+        &sb,
+        &p,
+        &format!(
+            "ln -s '{}' ws; echo pwned > ws; rm -f ws",
+            state_file.display()
+        ),
+    );
+    assert_ne!(std::fs::read_to_string(&state_file).unwrap(), "pwned\n");
+}
+
+#[test]
+fn rev580_control_which_spellings_reach_an_unregistered_listener() {
+    let f = fixture();
+    let app = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = app.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f).local_servers().build().unwrap();
+    for (family, host) in [
+        ("AF_INET", "0.0.0.0"),
+        ("AF_INET", "127.0.0.1"),
+        ("AF_INET", "127.1.2.3"),
+        ("AF_INET6", "::ffff:127.0.0.1"),
+        ("AF_INET6", "::ffff:0.0.0.0"),
+    ] {
+        let script = format!(
+            "{} -c 'import socket; s=socket.socket(socket.{family}); s.settimeout(3); s.connect((\"{host}\", {port})); print(\"REACHED\")'",
+            python()
+        );
+        let (_, out, err) = sh(&sb, &p, &script);
+        eprintln!(
+            "CONTROL {family} {host}: {} {}",
+            out.trim(),
+            err.lines().last().unwrap_or("")
+        );
+    }
 }

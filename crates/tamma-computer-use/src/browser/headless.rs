@@ -1,15 +1,17 @@
-//! Dedicated headless Chromium / Chrome backend over local loopback CDP.
+//! Dedicated headless Chromium / Chrome backend, driven over CDP on the browser's debugging
+//! pipe (`--remote-debugging-pipe`): the browser opens no debugging port, so nothing else on this
+//! computer, the agent's sandboxed commands included, can connect to it.
 //!
 //! Always launches with `--headless=new` and an ephemeral profile directory (never a visible
 //! window, never a hidden visible browser tab, never the user's persistent profile). Child
 //! browser processes are placed in their own process group and terminated as a whole group
 //! on every error path, on `close_tab`, and on `Drop`.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::process::ExitStatus;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tamma_core::process::Cmd;
 
@@ -114,10 +116,11 @@ pub fn find_chromium_binary() -> Option<PathBuf> {
 
 /// Builds the strictly headless, sandboxed Chromium launch arguments.
 ///
-/// Exposed for unit verification that `--headless=new`, loopback-only debugging, an isolated
-/// ephemeral `--user-data-dir`, and no `--no-sandbox` are always present by default.
+/// Exposed for unit verification that `--headless=new`, debugging over a pipe only Tamma holds
+/// (never a port), an isolated ephemeral `--user-data-dir`, and no `--no-sandbox` are always
+/// present by default.
 pub fn headless_launch_args(profile_dir: &Path, viewport: Viewport) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "--headless=new".to_owned(),
         "--disable-gpu".to_owned(),
         "--no-first-run".to_owned(),
@@ -134,12 +137,16 @@ pub fn headless_launch_args(profile_dir: &Path, viewport: Viewport) -> Vec<Strin
         "--metrics-recording-only".to_owned(),
         "--mute-audio".to_owned(),
         "--disable-dev-shm-usage".to_owned(),
-        "--remote-debugging-port=0".to_owned(),
-        "--remote-debugging-address=127.0.0.1".to_owned(),
+        "--remote-debugging-pipe".to_owned(),
         format!("--user-data-dir={}", profile_dir.display()),
         format!("--window-size={},{}", viewport.width, viewport.height),
-        "about:blank".to_owned(),
-    ]
+    ];
+    // Chrome on Windows logs nowhere unless asked; its log on stderr explains a failed start.
+    if cfg!(windows) {
+        args.push("--enable-logging=stderr".to_owned());
+    }
+    args.push("about:blank".to_owned());
+    args
 }
 
 /// Returns true when Chromium's captured stderr indicates a sandbox initialization failure
@@ -162,31 +169,74 @@ pub fn is_sandbox_launch_failure(stderr: &str) -> bool {
     mentions_sandbox && mentions_perm
 }
 
-static ACTIVE_CDP_PORTS: OnceLock<Mutex<BTreeMap<u16, usize>>> = OnceLock::new();
+/// Runs the browser with its debugging pipe on descriptors 3 (commands in) and 4 (messages out),
+/// where `--remote-debugging-pipe` expects it: the shell moves its piped stdin and stdout there,
+/// points stdin and stdout at `/dev/null`, and replaces itself with the browser (same process and
+/// group).
+#[cfg(unix)]
+const PIPE_EXEC: &str = r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#;
 
-fn active_cdp_map() -> &'static Mutex<BTreeMap<u16, usize>> {
-    ACTIVE_CDP_PORTS.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
+#[cfg(unix)]
+type ChromeChild = std::process::Child;
+#[cfg(windows)]
+type ChromeChild = tamma_sandbox::windows::PipedChild;
 
-fn register_cdp_port(port: u16) {
-    let mut map = lock(active_cdp_map());
-    *map.entry(port).or_insert(0) += 1;
-}
+/// The browser's standard error, read for its startup diagnostics.
+type ChromeStderr = Box<dyn std::io::Read + Send>;
 
-fn unregister_cdp_port(port: u16) {
-    let mut map = lock(active_cdp_map());
-    if let Some(count) = map.get_mut(&port) {
-        if *count <= 1 {
-            map.remove(&port);
-        } else {
-            *count -= 1;
-        }
+#[cfg(unix)]
+fn spawn_browser(
+    bin: &Path,
+    args: &[String],
+) -> std::io::Result<(ChromeChild, CdpClient, ChromeStderr)> {
+    use std::os::unix::fs::PermissionsExt as _;
+    // `sh` starts whether or not the browser is there; its `exec` would fail only later.
+    let meta = std::fs::metadata(bin)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not an executable file",
+        ));
     }
+    let (browser_reads, to_browser) = std::io::pipe()?;
+    let (from_browser, browser_writes) = std::io::pipe()?;
+    let (stderr, browser_stderr) = std::io::pipe()?;
+    let mut cmd = Cmd::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(PIPE_EXEC)
+        .arg(bin)
+        .args(args)
+        .records_as(&bin.to_string_lossy(), args)
+        .stdin(browser_reads)
+        .stdout(browser_writes)
+        .stderr(browser_stderr)
+        .process_group(0);
+    let child = cmd.spawn()?;
+    // The browser's ends, so its exit closes the pipes here.
+    drop(cmd);
+    Ok((
+        child,
+        CdpClient::over_pipe(from_browser, to_browser),
+        Box::new(stderr),
+    ))
 }
 
-/// Returns the loopback TCP ports of all currently running Tamma headless browser CDP instances.
-pub fn active_cdp_ports() -> Vec<u16> {
-    lock(active_cdp_map()).keys().copied().collect()
+/// Windows names the pipe ends by handle value: `--remote-debugging-io-pipes=<read>,<write>`.
+#[cfg(windows)]
+fn spawn_browser(
+    bin: &Path,
+    args: &[String],
+) -> std::io::Result<(ChromeChild, CdpClient, ChromeStderr)> {
+    let (child, ends) = Cmd::new(bin).args(args).spawn_std(|_| {
+        tamma_sandbox::windows::spawn_with_pipes(bin, args, |read, write| {
+            format!("--remote-debugging-io-pipes={read},{write}")
+        })
+    })?;
+    Ok((
+        child,
+        CdpClient::over_pipe(ends.from_child, ends.to_child),
+        Box::new(ends.stderr),
+    ))
 }
 
 /// RAII guard for a Chromium process spawned in its own process group.
@@ -195,66 +245,48 @@ pub fn active_cdp_ports() -> Vec<u16> {
 /// terminated and reaped on every error path, on normal close, and on drop.
 #[derive(Debug)]
 struct ChromeProcessGuard {
-    child: Child,
+    child: ChromeChild,
     pid: u32,
     stderr_buf: Arc<Mutex<String>>,
-    cdp_port: Option<u16>,
     // Housed on the per-tab process guard so `HeadlessTab` keeps its exact struct fields
     // compatible with concurrent test fixtures while tying tracker lifetime 1:1 to the tab.
     request_methods: RequestMethodTracker,
 }
 
 impl ChromeProcessGuard {
-    fn spawn(bin: &Path, args: &[String]) -> Result<Self> {
-        let mut cmd = Cmd::new(bin);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-        let mut child = cmd.spawn().map_err(|e| {
+    /// Starts the browser and returns it with the CDP client on its debugging pipe.
+    fn spawn(bin: &Path, args: &[String]) -> Result<(Self, CdpClient)> {
+        let (child, cdp, mut stderr) = spawn_browser(bin, args).map_err(|e| {
             CuError::unavailable(format!("failed to launch headless browser: {e}"))
                 .with_data(json!({"browser_launch_failed": true, "sandbox_failed": false}))
         })?;
         let pid = child.id();
         let stderr_buf = Arc::new(Mutex::new(String::new()));
-        if let Some(mut stderr) = child.stderr.take() {
-            let buf_clone = stderr_buf.clone();
-            std::thread::spawn(move || {
-                const MAX_STDERR_BYTES: usize = 16 * 1024;
-                let mut chunk = [0u8; 1024];
-                loop {
-                    match stderr.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let mut guard = lock(&buf_clone);
-                            if guard.len() < MAX_STDERR_BYTES {
-                                let room = MAX_STDERR_BYTES - guard.len();
-                                let text = String::from_utf8_lossy(&chunk[..n.min(room)]);
-                                guard.push_str(&text);
-                            }
+        let buf_clone = stderr_buf.clone();
+        std::thread::spawn(move || {
+            const MAX_STDERR_BYTES: usize = 16 * 1024;
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = lock(&buf_clone);
+                        if guard.len() < MAX_STDERR_BYTES {
+                            let room = MAX_STDERR_BYTES - guard.len();
+                            let text = String::from_utf8_lossy(&chunk[..n.min(room)]);
+                            guard.push_str(&text);
                         }
                     }
                 }
-            });
-        }
-        Ok(ChromeProcessGuard {
+            }
+        });
+        let guard = ChromeProcessGuard {
             child,
             pid,
             stderr_buf,
-            cdp_port: None,
             request_methods: RequestMethodTracker::default(),
-        })
-    }
-
-    fn set_cdp_port(&mut self, port: u16) {
-        if let Some(prev) = self.cdp_port.replace(port) {
-            unregister_cdp_port(prev);
-        }
-        register_cdp_port(port);
+        };
+        Ok((guard, cdp))
     }
 
     fn stderr_text(&self) -> String {
@@ -296,9 +328,9 @@ impl ChromeProcessGuard {
             let pid_s = self.pid.to_string();
             let _ = Cmd::new("taskkill")
                 .args(["/PID", pid_s.as_str(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .output();
         }
         let _ = self.child.kill();
@@ -308,9 +340,6 @@ impl ChromeProcessGuard {
 
 impl Drop for ChromeProcessGuard {
     fn drop(&mut self) {
-        if let Some(port) = self.cdp_port.take() {
-            unregister_cdp_port(port);
-        }
         self.terminate_group();
     }
 }
@@ -700,41 +729,37 @@ enum StartupFailure {
     TimedOut { stderr: String },
 }
 
+/// The end of the browser's stderr, scrubbed, for a startup error.
+fn stderr_tail(stderr: &str) -> String {
+    const TAIL_CHARS: usize = 2000;
+    let scrubbed = crate::redact::scrub_text(stderr.trim());
+    let skip = scrubbed.chars().count().saturating_sub(TAIL_CHARS);
+    scrubbed.chars().skip(skip).collect()
+}
+
 impl StartupFailure {
     fn into_error(self) -> CuError {
-        match self {
-            StartupFailure::Exited { status, stderr } => {
-                let sandbox_failed = is_sandbox_launch_failure(&stderr);
+        let (error, stderr) = match self {
+            StartupFailure::Exited { status, stderr } => (
                 CuError::unavailable(format!(
                     "headless browser exited before opening CDP ({status})"
-                ))
-                .with_data(json!({
-                    "browser_launch_failed": true,
-                    "sandbox_failed": sandbox_failed,
-                }))
-            }
-            StartupFailure::TimedOut { stderr } => {
-                let sandbox_failed = is_sandbox_launch_failure(&stderr);
-                let stderr_tail = crate::redact::scrub_text(stderr.trim());
-                let stderr_tail: String = stderr_tail
-                    .chars()
-                    .rev()
-                    .take(400)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                let mut data = json!({
-                    "browser_launch_failed": true,
-                    "sandbox_failed": sandbox_failed,
-                });
-                if !stderr_tail.is_empty() {
-                    data["stderr_tail"] = Value::String(stderr_tail);
-                }
-                CuError::unavailable("timed out waiting for headless browser DevToolsActivePort")
-                    .with_data(data)
-            }
+                )),
+                stderr,
+            ),
+            StartupFailure::TimedOut { stderr } => (
+                CuError::unavailable("timed out waiting for the headless browser's DevTools pipe"),
+                stderr,
+            ),
+        };
+        let mut data = json!({
+            "browser_launch_failed": true,
+            "sandbox_failed": is_sandbox_launch_failure(&stderr),
+        });
+        let tail = stderr_tail(&stderr);
+        if !tail.is_empty() {
+            data["stderr_tail"] = Value::String(tail);
         }
+        error.with_data(data)
     }
 }
 
@@ -744,9 +769,9 @@ fn spawn_and_wait_cdp(
     viewport: Viewport,
 ) -> Result<(ChromeProcessGuard, CdpClient)> {
     let args = headless_launch_args(profile_dir, viewport);
-    let mut guard = ChromeProcessGuard::spawn(bin, &args)?;
-    match wait_and_connect_cdp(profile_dir, &mut guard) {
-        Ok(cdp) => Ok((guard, cdp)),
+    let (mut guard, mut cdp) = ChromeProcessGuard::spawn(bin, &args)?;
+    match wait_until_cdp_answers(&mut guard, &mut cdp, STARTUP_TIMEOUT) {
+        Ok(()) => Ok((guard, cdp)),
         Err(first_failure) => {
             drop(guard);
             #[cfg(target_os = "linux")]
@@ -762,14 +787,14 @@ fn spawn_and_wait_cdp(
                         StartupFailure::Exited { stderr, .. } if is_sandbox_launch_failure(stderr)
                     );
                 if should_retry_no_sandbox {
-                    let _ = std::fs::remove_file(profile_dir.join("DevToolsActivePort"));
                     let mut fallback_args = headless_launch_args(profile_dir, viewport);
                     if let Some(last) = fallback_args.pop() {
                         fallback_args.push("--no-sandbox".to_owned());
                         fallback_args.push(last);
                     }
-                    let mut retry_guard = ChromeProcessGuard::spawn(bin, &fallback_args)?;
-                    let cdp = wait_and_connect_cdp(profile_dir, &mut retry_guard)
+                    let (mut retry_guard, mut cdp) =
+                        ChromeProcessGuard::spawn(bin, &fallback_args)?;
+                    wait_until_cdp_answers(&mut retry_guard, &mut cdp, STARTUP_TIMEOUT)
                         .map_err(StartupFailure::into_error)?;
                     return Ok((retry_guard, cdp));
                 }
@@ -779,32 +804,22 @@ fn spawn_and_wait_cdp(
     }
 }
 
-fn wait_and_connect_cdp(
-    profile_dir: &Path,
+/// Waits for the browser's first answer on its debugging pipe: it reads commands once DevTools
+/// is up, and its end of the pipe closes if it exits first.
+fn wait_until_cdp_answers(
     process: &mut ChromeProcessGuard,
-) -> std::result::Result<CdpClient, StartupFailure> {
-    let port_file = profile_dir.join("DevToolsActivePort");
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    cdp: &mut CdpClient,
+    timeout: Duration,
+) -> std::result::Result<(), StartupFailure> {
+    if cdp
+        .send_with_timeout(None, "Browser.getVersion", json!({}), timeout)
+        .is_ok()
+    {
+        return Ok(());
+    }
+    // A browser whose pipe closed exits within moments; one that is still running timed out.
+    let deadline = Instant::now() + Duration::from_millis(500);
     loop {
-        if let Ok(raw) = std::fs::read_to_string(&port_file) {
-            let mut lines = raw.lines();
-            if let (Some(port_s), Some(ws_path)) = (lines.next(), lines.next()) {
-                if let Ok(port) = port_s.trim().parse::<u16>() {
-                    let path = ws_path.trim();
-                    if port >= 1024 && path.starts_with('/') {
-                        let ws_url = format!("ws://127.0.0.1:{port}{path}");
-                        let remaining = deadline
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_secs(5))
-                            .max(Duration::from_millis(250));
-                        if let Ok(cdp) = CdpClient::connect(&ws_url, remaining) {
-                            process.set_cdp_port(port);
-                            return Ok(cdp);
-                        }
-                    }
-                }
-            }
-        }
         if let Ok(Some(status)) = process.try_wait() {
             // Brief grace for the stderr reader thread to flush Chromium's exit diagnostic.
             std::thread::sleep(Duration::from_millis(40));
@@ -818,7 +833,7 @@ fn wait_and_connect_cdp(
                 stderr: process.stderr_text(),
             });
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1048,6 +1063,14 @@ impl BrowserBackend for HeadlessChromiumBackend {
                 document_id: format!("{tab}#doc{}", t.document_seq),
                 origin: origin_of(&t.url),
             })
+        })
+    }
+
+    fn add_origin_header(&self, tab: &str, secret: &OriginSecret) -> Result<()> {
+        self.with_tab(tab, |t| {
+            let session_id = t.session_id.clone();
+            t.cdp
+                .add_origin_header(&session_id, &secret.origin, &secret.header, &secret.value)
         })
     }
 
@@ -1424,7 +1447,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_args_are_strictly_headless_loopback_ephemeral_and_sandboxed() {
+    fn launch_args_are_strictly_headless_pipe_only_ephemeral_and_sandboxed() {
         let profile = Path::new("/tmp/tamma-ephemeral-test");
         let args = headless_launch_args(profile, DEFAULT_VIEWPORT);
         assert!(
@@ -1432,13 +1455,13 @@ mod tests {
             "must launch with --headless=new (no visible window): {args:?}"
         );
         assert!(
-            args.iter()
-                .any(|a| a == "--remote-debugging-address=127.0.0.1"),
-            "must bind CDP to loopback only"
+            args.iter().any(|a| a == "--remote-debugging-pipe"),
+            "must speak CDP over the pipe Tamma holds: {args:?}"
         );
         assert!(
-            args.iter().any(|a| a == "--remote-debugging-port=0"),
-            "must use ephemeral port"
+            !args.iter().any(|a| a.starts_with("--remote-debugging-port")
+                || a.starts_with("--remote-debugging-address")),
+            "must never open a debugging port: {args:?}"
         );
         assert!(
             args.iter()
@@ -1559,121 +1582,48 @@ mod tests {
 
     #[test]
     fn in_flight_post_preserves_method_across_fragment_navigation() {
-        use std::io::Write as _;
-        use std::net::TcpListener;
-
-        fn read_ws_command(sock: &mut std::net::TcpStream) -> Option<Value> {
-            let mut header = [0u8; 2];
-            if sock.read_exact(&mut header).is_err() {
-                return None;
-            }
-            assert_eq!(header[0], 0x81);
-            let len = match header[1] & 0x7f {
-                126 => {
-                    let mut b = [0u8; 2];
-                    sock.read_exact(&mut b).ok()?;
-                    usize::from(u16::from_be_bytes(b))
-                }
-                127 => panic!("unexpected 64-bit test frame"),
-                n => usize::from(n),
-            };
-            let mut mask = [0u8; 4];
-            sock.read_exact(&mut mask).ok()?;
-            let mut body = vec![0u8; len];
-            sock.read_exact(&mut body).ok()?;
-            for (i, b) in body.iter_mut().enumerate() {
-                *b ^= mask[i % 4];
-            }
-            serde_json::from_slice(&body).ok()
-        }
-
-        fn send_ws_json(sock: &mut std::net::TcpStream, msg: &Value) {
-            let bytes = serde_json::to_vec(msg).unwrap();
-            let mut frame = vec![0x81];
-            if bytes.len() < 126 {
-                frame.push(bytes.len() as u8);
-            } else {
-                frame.push(126);
-                frame.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_be_bytes());
-            }
-            frame.extend_from_slice(&bytes);
-            sock.write_all(&frame).unwrap();
-            sock.flush().unwrap();
-        }
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (cdp, mut peer) = super::super::cdp::TestPeer::pair();
         let server = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut handshake = Vec::new();
-            let mut chunk = [0u8; 256];
-            while !handshake.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = sock.read(&mut chunk).unwrap();
-                assert!(n > 0);
-                handshake.extend_from_slice(&chunk[..n]);
-            }
-            sock.write_all(
-                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-            )
-            .unwrap();
-            sock.flush().unwrap();
-
-            while let Some(req) = read_ws_command(&mut sock) {
+            while let Some(req) = peer.command() {
                 let id = req["id"].as_u64().unwrap();
                 let method = req["method"].as_str().unwrap();
                 match method {
                     "Page.navigate" => {
                         // Same-document `#fragment` navigation omits `loaderId`.
-                        send_ws_json(&mut sock, &json!({"id": id, "result": {}}));
+                        peer.send(&json!({"id": id, "result": {}}));
                         // In-flight POST started before `navigate` finishes afterwards.
-                        send_ws_json(
-                            &mut sock,
-                            &json!({
-                                "method": "Network.responseReceived",
-                                "sessionId": "session",
-                                "params": {
-                                    "requestId": "inflight-save",
-                                    "type": "Fetch",
-                                    "response": {"url": "https://fixture.invalid/api/save", "status": 200}
-                                }
-                            }),
-                        );
-                        send_ws_json(
-                            &mut sock,
-                            &json!({
-                                "method": "Network.loadingFinished",
-                                "sessionId": "session",
-                                "params": {"requestId": "inflight-save"}
-                            }),
-                        );
+                        peer.send(&json!({
+                            "method": "Network.responseReceived",
+                            "sessionId": "session",
+                            "params": {
+                                "requestId": "inflight-save",
+                                "type": "Fetch",
+                                "response": {"url": "https://fixture.invalid/api/save", "status": 200}
+                            }
+                        }));
+                        peer.send(&json!({
+                            "method": "Network.loadingFinished",
+                            "sessionId": "session",
+                            "params": {"requestId": "inflight-save"}
+                        }));
                     }
                     "Runtime.evaluate" => {
-                        send_ws_json(
-                            &mut sock,
-                            &json!({
-                                "id": id,
-                                "result": {"result": {"value": "https://fixture.invalid/app#saved"}}
-                            }),
-                        );
+                        peer.send(&json!({
+                            "id": id,
+                            "result": {"result": {"value": "https://fixture.invalid/app#saved"}}
+                        }));
                     }
                     "Browser.close" => {
-                        send_ws_json(&mut sock, &json!({"id": id, "result": {}}));
+                        peer.send(&json!({"id": id, "result": {}}));
                         break;
                     }
-                    _ => {
-                        send_ws_json(&mut sock, &json!({"id": id, "result": {}}));
-                    }
+                    _ => peer.send(&json!({"id": id, "result": {}})),
                 }
             }
         });
 
-        let cdp = CdpClient::connect(
-            &format!("ws://127.0.0.1:{port}/devtools"),
-            Duration::from_secs(2),
-        )
-        .unwrap();
         let exe = std::env::current_exe().unwrap();
-        let process = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
+        let (process, _its_pipe) = ChromeProcessGuard::spawn(&exe, &["--list".to_owned()]).unwrap();
         let backend = HeadlessChromiumBackend::with_binary(None);
         // Construct `HeadlessTab` with its exact 10 fields (matching protocol test fixtures).
         let mut tab = HeadlessTab {
@@ -1794,7 +1744,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod protocol_tests;
 
 #[cfg(test)]
