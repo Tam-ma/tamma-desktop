@@ -5201,7 +5201,7 @@ traits   = { group = "authoring", scope = "account", undo = "none", affects = "u
 app      = "design"
 verb     = ["write"]
 where    = ["remote"]
-note     = "New with the Juice connector. Always asks a person: each call spends credits, up to four designs at once, so no automation level lets an agent spend them unasked."
+note     = "New with the Juice connector. Each call spends money, up to four separately billed designs at once, so no automation level lets an agent spend it unasked: a person answers, or the project's optional monthly Juice budget (Settings, in US dollars) answers while the whole create fits."
 
 [[action]]
 id       = "design.generation.delete"
