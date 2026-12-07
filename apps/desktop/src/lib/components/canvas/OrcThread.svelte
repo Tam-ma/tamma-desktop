@@ -4,29 +4,30 @@
   import { streamToOrcItems } from "../../stores/chat-stream";
   import { ui } from "../../stores/ui.svelte";
   import VirtualStream from "../primitives/VirtualStream.svelte";
-  import Approvals from "./Approvals.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
+  import ChatCard from "./ChatCard.svelte";
   import Composer from "./Composer.svelte";
   import OrcRow from "./OrcRow.svelte";
-  import RequirementsCard from "./RequirementsCard.svelte";
   import { requirements } from "../../requirements/requirements.svelte";
-  import DevRunCard from "./DevRunCard.svelte";
   import { devruns } from "../../devruns/devruns.svelte";
-  import { itemAwaitsPerson, orderForPerson } from "../../workflows/completion";
+  import { chatCardRows, placeCards, revealTarget, type ChatRow } from "../../workflows/chat-cards";
   const projectId = $derived(daemon.chatProjectId);
   const stream = $derived(projectId ? daemon.chatStreams[projectId] : null);
   const streamItems = $derived(projectId && stream ? streamToOrcItems(projectId, stream) : []);
-  const items = $derived(orderForPerson(daemon.activeThread, streamItems));
-  // Cards that wait on the person end the thread. The newest one's time: a card arriving or
-  // checked again raises it and scrolls back to the tail; a card that stops waiting never does.
-  const revealAt = $derived(
-    items.reduce(
-      (newest, item) => (itemAwaitsPerson(item) ? Math.max(newest, item.at) : newest),
-      -Infinity,
-    ),
+  // Every live card of the project is a row of the thread, where it happened.
+  const cards = $derived(
+    chatCardRows({
+      requirements: requirements.inProject(projectId),
+      devruns: devruns.inProject(projectId),
+      approvals: daemon.approvals.filter((a) => a.projectId === projectId),
+      callerInfo: daemon.callerInfo.filter((n) => n.projectId === projectId),
+    }),
   );
-  const gathering = $derived(requirements.inProject(projectId));
-  const hunting = $derived(devruns.inProject(projectId));
+  const items = $derived<ChatRow[]>(placeCards([...daemon.activeThread, ...streamItems], cards));
+  // The row that most recently started to wait on the person. When that time grows (a card
+  // arrives, or a run stops to ask) the chat brings that row into view; a card that stops
+  // waiting never moves the view.
+  const reveal = $derived(revealTarget(items));
   const DEFAULT_COMPOSER_HEIGHT = 96;
   let composerWrap = $state<HTMLDivElement | null>(null);
   let composerHeight = $state(DEFAULT_COMPOSER_HEIGHT);
@@ -60,9 +61,19 @@
   $effect(() => {
     if (projectId && devruns.instance) void devruns.resume(projectId);
   });
+  // The sidebar opens a run: scroll its row into view so the card (mounted only while near the
+  // view) can bring itself into focus.
+  let focusedRow: string | null = null;
+  $effect(() => {
+    const id = requirements.focusRun ? `card:requirements:${requirements.focusRun}` : devruns.focusRun ? `card:devrun:${devruns.focusRun}` : null;
+    if (id === focusedRow) return;
+    if (id && !items.some((row) => row.id === id)) return;
+    focusedRow = id;
+    if (id) ui.jumpTarget = id;
+  });
 </script>
 
-<div class="flex h-full min-h-0 flex-col">
+<div class="flex h-full min-h-0 flex-col" data-chat-thread>
   {#if items.length === 0}
     <div class="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 text-center" data-testid="thread-empty">
       {#if daemon.connection.phase === "connecting"}
@@ -80,25 +91,21 @@
         estimateSize={52}
         bottomPadding={composerHeight}
         resetScrollKey={daemon.projectSelectSeq}
-        {revealAt}
+        revealAt={reveal.at}
+        revealId={reveal.id}
         scrollToId={ui.jumpTarget}
         onScrolled={() => (ui.jumpTarget = null)}
       >
         {#snippet row(item)}
-          <OrcRow {item} />
+          {#if item.kind === "chat_card"}
+            <ChatCard row={item} />
+          {:else}
+            <OrcRow {item} />
+          {/if}
         {/snippet}
       </VirtualStream>
     {/key}
   {/if}
-  <div class="thread-col max-h-[45%] shrink-0 overflow-auto" data-chat-approvals>
-    {#each gathering as run (run.runId)}
-      <RequirementsCard {run} />
-    {/each}
-    {#each hunting as run (run.runId)}
-      <DevRunCard {run} />
-    {/each}
-    <Approvals projectId={daemon.chatProjectId} />
-  </div>
   <div bind:this={composerWrap} class="shrink-0" data-testid="composer-container">
     <Composer />
   </div>

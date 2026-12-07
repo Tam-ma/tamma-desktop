@@ -27,8 +27,13 @@
     onScrolled?: () => void;
     /** Incrementing key to re-pin scroll to the bottom (e.g. re-selecting a project). */
     resetScrollKey?: number;
-    /** Time of the newest row that needs the person: when it grows, follow the tail again so that row is in view. */
+    /** Time of the newest row that needs the person: when it grows, that row is brought into view. */
     revealAt?: number;
+    /**
+     * The row `revealAt` belongs to. The last row: follow the tail again. An earlier row (a
+     * card that happened before later messages and now waits): scroll to its start.
+     */
+    revealId?: string | null;
   }
 
   let {
@@ -45,6 +50,7 @@
     onScrolled = undefined,
     resetScrollKey = undefined,
     revealAt = -Infinity,
+    revealId = null,
   }: Props = $props();
 
   let scrollEl = $state<HTMLDivElement | null>(null);
@@ -247,6 +253,12 @@
     const index = items.findIndex((i) => i.id === target);
     if (index < 0) return;
     handledScrollToId = target;
+    untrack(() => scrollToRow(index));
+    untrack(() => onScrolled?.());
+  });
+
+  /** Scrolls row `index` to the top of the view and stops following the tail. */
+  function scrollToRow(index: number): void {
     atBottom = false;
     userScrollHold = true;
     cancelPendingPin(true);
@@ -263,8 +275,7 @@
         untrack(() => $virtualizer).scrollToIndex(index, { align: "start" });
       });
     }
-    untrack(() => onScrolled?.());
-  });
+  }
 
   let lastResetKey: number | undefined = untrack(() => resetScrollKey);
   $effect(() => {
@@ -285,7 +296,12 @@
     const at = revealAt;
     if (at <= revealedAt) return;
     revealedAt = at;
-    untrack(jumpToLatest);
+    const id = revealId;
+    untrack(() => {
+      const index = id === null ? -1 : items.findIndex((i) => i.id === id);
+      if (index >= 0 && index < items.length - 1) scrollToRow(index);
+      else jumpToLatest();
+    });
   });
 
   const virtualRows = $derived($virtualizer.getVirtualItems());

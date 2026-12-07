@@ -14,7 +14,8 @@ import type { ClonePhase } from "../ipc/types";
 import { daemon } from "../stores/daemon.svelte";
 import { ui } from "../stores/ui.svelte";
 import { missingToolNoticeAction, type AddProjectNotice } from "./add-project";
-import { THIS_COMPUTER, thisComputer, type AddProjectTarget } from "./add-project-target.svelte";
+import { thisComputer, type AddProjectTarget } from "./add-project-target.svelte";
+import { THIS_COMPUTER } from "./this-computer";
 import { missingToolFromError, type SystemToolId } from "../tools/install-links";
 
 export type AddProjectOption = "folder" | "new" | "host" | "url";

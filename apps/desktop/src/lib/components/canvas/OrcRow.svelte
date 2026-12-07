@@ -111,11 +111,11 @@
     <span class="h-px flex-1 bg-line"></span>
   </div>
 {:else if item.kind === "message" && item.senderKind === "agent"}
-  <div class="thread-col py-1.5"><AgentMessageBubble message={item} /></div>
+  <div class="thread-col py-1.5"><div class="thread-measure"><AgentMessageBubble message={item} /></div></div>
 {:else if item.kind === "message" && item.role === "user"}
   <!-- Your message: a soft bubble on the end edge (visual system §5.2). -->
   <article class="group thread-col flex flex-col items-end pt-2" aria-label="{item.author} message" data-role={item.role}>
-    <p class="max-w-[85%] rounded-bubble bg-bubble px-4 py-2.5 text-prose break-words whitespace-pre-wrap">{item.text}</p>
+    <p class="max-w-[min(85%,var(--thread-max-width))] rounded-bubble bg-bubble px-4 py-2.5 text-prose break-words whitespace-pre-wrap">{item.text}</p>
     <span class="mt-0.5 px-1 text-2xs text-faint opacity-0 transition-opacity duration-150 group-hover:opacity-100">{time(item.at)}</span>
   </article>
 {:else if item.kind === "message"}
@@ -123,19 +123,19 @@
   <article class="group thread-col pt-2" aria-label="{item.author === "orc" ? i18n.t("chat.assistant") : item.author} message" data-role={item.role}>
     {#if item.failure === "quota_exhausted"}
       <!-- Out of usage: the real reason and reset time, and the offered account. -->
-      <p class="text-prose break-words whitespace-pre-wrap text-warn" data-testid="quota-reason">{item.text}</p>
+      <p class="thread-measure text-prose break-words whitespace-pre-wrap text-warn" data-testid="quota-reason">{item.text}</p>
       {#if item.quota}<QuotaSwitchOffer offer={item.quota} />{/if}
     {:else if item.failure}
-      <p class="text-prose break-words whitespace-pre-wrap text-muted">{i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "weaker_model_only" ? "chat.weakerModelOnly" : item.failure === "context_too_small" ? "chat.contextTooSmall" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable")}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
+      <p class="thread-measure text-prose break-words whitespace-pre-wrap text-muted">{i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "weaker_model_only" ? "chat.weakerModelOnly" : item.failure === "context_too_small" ? "chat.contextTooSmall" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable")}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
     {:else}
-      <MarkdownText text={item.text} streaming={item.streaming} />
+      <MarkdownText class="thread-measure" text={item.text} streaming={item.streaming} />
     {/if}
     <span class="mt-0.5 block text-2xs text-faint opacity-0 transition-opacity duration-150 group-hover:opacity-100">{time(item.at)}</span>
   </article>
 {:else if item.kind === "agent_sent" || item.kind === "agent_wait"}
-  <div class="thread-col py-1"><AgentMessageRow {item} /></div>
+  <div class="thread-col py-1"><div class="thread-measure"><AgentMessageRow {item} /></div></div>
 {:else if item.kind === "peer_message"}
-  <div class="thread-col py-1.5"><PeerMessageRow {item} /></div>
+  <div class="thread-col py-1.5"><div class="thread-measure"><PeerMessageRow {item} /></div></div>
 {:else if item.kind === "intervention"}
   <div class="thread-col"><InterventionCard card={item} /></div>
 {:else if item.kind === "decision"}

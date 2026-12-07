@@ -189,7 +189,8 @@
   }}
   aria-label={i18n.t("chat.message")}
 >
-  <div class="thread-col relative">
+  <!-- The full width of the centre pane, on the same 24 px gutters as the rest of the pane. -->
+  <div class="relative w-full px-6">
     {#if consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent}
       <section class="card mb-2 p-3 text-sm" aria-live="polite">
         <TammaAiSentNotice place="composer-consent" />

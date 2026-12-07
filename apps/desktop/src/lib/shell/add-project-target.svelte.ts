@@ -16,6 +16,7 @@ import type { ProjectsRoot, ProjectTarget } from "../ipc/types";
 import { daemon } from "../stores/daemon.svelte";
 import { ui } from "../stores/ui.svelte";
 import { addPathResult, addProjectResult, type AddProjectResult } from "./add-project";
+import { THIS_COMPUTER } from "./this-computer";
 
 export interface CloneHost {
   accountId: string;
@@ -61,7 +62,7 @@ export interface AddProjectTarget {
 
 const DEFAULT_HOSTS = { github: "github.com", gitlab: "gitlab.com" } as const;
 
-export const THIS_COMPUTER = "this-computer";
+export { THIS_COMPUTER };
 
 /** This computer: the native host makes folders and runs git; the daemon registers them. */
 export const thisComputer: AddProjectTarget = {
