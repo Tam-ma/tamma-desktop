@@ -1493,6 +1493,7 @@ impl AuditEvent {
             choice: Some(ChoiceId::allow_once()),
             shape: ask.shape.clone(),
             net_target: None,
+            secret_token: None,
             routing: None,
             reason: DecisionReason::budget_rule(event_id),
             decider: DeciderKind::Rules,
