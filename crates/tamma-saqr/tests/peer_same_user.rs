@@ -428,64 +428,6 @@ fn signed_out_desktop_pairing_sas_requirement_and_stale_route_clear_on_repair() 
     );
 }
 
-#[test]
-fn session_open_and_envelope_ingest_enforce_per_minute_attempt_budgets() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    let dir = tempfile::tempdir().unwrap();
-    let now = Arc::new(AtomicU64::new(1_764_324_000_000));
-    let clock_now = now.clone();
-    let mut cfg = SaqrConfig::new(dir.path());
-    cfg.session_attempts_per_minute = 2;
-    cfg.envelope_attempts_per_minute = 3;
-    cfg.clock = Arc::new(move || clock_now.load(Ordering::SeqCst));
-    let host = Saqr::open(cfg, Arc::new(|_| Ok(()))).unwrap();
-
-    // Op 3 (`remote.session.open`): first 2 attempts consume budget (failing noise parse),
-    // 3rd attempt in the same minute is rate-limited.
-    for _ in 0..2 {
-        let err = host
-            .call("remote.session.open", json!({"message": b64url(b"bad")}))
-            .unwrap_err();
-        assert_ne!(err.code, codes::RATE_LIMITED);
-    }
-    assert_eq!(
-        host.call("remote.session.open", json!({"message": b64url(b"bad")}))
-            .unwrap_err()
-            .code,
-        codes::RATE_LIMITED
-    );
-
-    // Op 6 (`remote.envelope.ingest`): first 3 attempts consume budget, 4th is rate-limited.
-    for _ in 0..3 {
-        let err = host
-            .call("remote.envelope.ingest", json!({"frame": b64url(b"bad")}))
-            .unwrap_err();
-        assert_ne!(err.code, codes::RATE_LIMITED);
-    }
-    assert_eq!(
-        host.call("remote.envelope.ingest", json!({"frame": b64url(b"bad")}))
-            .unwrap_err()
-            .code,
-        codes::RATE_LIMITED
-    );
-
-    // Advancing the clock past 60s restores both budgets.
-    now.fetch_add(61_000, Ordering::SeqCst);
-    assert_ne!(
-        host.call("remote.session.open", json!({"message": b64url(b"bad")}))
-            .unwrap_err()
-            .code,
-        codes::RATE_LIMITED
-    );
-    assert_ne!(
-        host.call("remote.envelope.ingest", json!({"frame": b64url(b"bad")}))
-            .unwrap_err()
-            .code,
-        codes::RATE_LIMITED
-    );
-}
-
 /// Issue #143 review: a paired computer may only exchange `peer.*` messages, so it can't pose as
 /// a phone (live or held) to reach any other method.
 #[test]

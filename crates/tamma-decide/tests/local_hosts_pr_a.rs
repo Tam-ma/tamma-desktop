@@ -612,3 +612,31 @@ fn codex_review_regressions_pr_a() {
         );
     }
 }
+
+/// Local servers run without an ask (`net.listen.local` sits below the default dial), and that
+/// changes nothing for a connection beyond this computer: each is judged as before (the levels
+/// below are the ones the matrix gave before `net.listen.local` moved to 40).
+#[test]
+fn local_servers_never_ask_and_outbound_is_judged_as_before() {
+    let listen = shipped_matrix().action_by_id("net.listen.local").unwrap();
+    assert_eq!(listen.level, 40);
+    assert!(listen.level <= tamma_decide::matrix::DIAL_DEFAULT_V2);
+    let ctx = run_ctx();
+    for (cmd, action, level) in [
+        ("curl http://127.0.0.1:8792/health", "net.request.local", 35),
+        ("curl https://example.com/page", "web.fetch", 30),
+        (
+            "curl -X POST -d x=1 https://example.com/api",
+            "net.request.send",
+            85,
+        ),
+        ("curl http://93.184.216.34/", "net.request.internal", 90),
+    ] {
+        let cls = classify(&ctx, cmd);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            (action, level),
+            "{cmd}"
+        );
+    }
+}

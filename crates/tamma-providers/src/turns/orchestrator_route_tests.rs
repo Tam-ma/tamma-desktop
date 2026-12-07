@@ -16,8 +16,6 @@ use tamma_decide::decision::{RouteKind, RouteRule};
 struct Run {
     root: tempfile::TempDir,
     scratch: tempfile::TempDir,
-    /// The turn launcher's own folder (local test server tickets and the refused-listen marker).
-    launchers: tempfile::TempDir,
     stored: Arc<Mutex<Vec<ProviderEvent>>>,
     registry: ActiveTurnRegistry,
     /// The decision engine the turns use: the rules, or one that counts model calls.
@@ -70,7 +68,6 @@ impl Run {
         Self {
             root,
             scratch,
-            launchers: tempfile::tempdir().unwrap(),
             stored,
             registry,
             engine: Arc::new(tamma_decide::RulesEngine),
@@ -101,14 +98,6 @@ impl Run {
         edits: bool,
     ) -> (Arc<LiveTurn>, TurnExecutionContext) {
         self.step_with(workflow, stage, edits, Vec::new())
-    }
-
-    /// The local test server files of `workflow`'s turn.
-    fn local_server_files(&self, workflow: &str) -> crate::sandbox::LocalServerFiles {
-        crate::sandbox::LocalServerFiles {
-            tickets_dir: self.launchers.path().join(format!("{workflow}-tickets")),
-            refused_marker: self.launchers.path().join(format!("{workflow}-refused")),
-        }
     }
 
     /// [`Self::step`] with the project's confirmed test commands.
@@ -148,9 +137,7 @@ impl Run {
             )
             .unwrap();
         // The benchmark's shell ran confined (macOS Seatbelt, verified).
-        let files = self.local_server_files(workflow);
-        std::fs::create_dir_all(&files.tickets_dir).unwrap();
-        turn.sandbox.arm_for_tests(files);
+        turn.sandbox.arm_for_tests();
         (turn, exec)
     }
 
@@ -429,36 +416,6 @@ fn above_the_dial_in_the_same_step_still_goes_to_the_person() {
         page["pending_approvals"][0]["routing"]["rule"], "above_dial",
         "{page}"
     );
-}
-
-/// A read-only step's confirmed test command, once the sandbox refused it a listen, asks the
-/// person for a local test server (`net.listen.local`, 80): above the dial, so it goes to the
-/// person even though the command itself is a local run the Orchestrator would allow.
-#[test]
-fn a_local_test_server_card_goes_to_the_person_as_above_the_dial() {
-    let run = Run::new();
-    let (turn, exec) = run.step_with(
-        "wf-server",
-        "verify",
-        false,
-        vec![vec!["npm".into(), "test".into()]],
-    );
-    std::fs::write(run.local_server_files("wf-server").refused_marker, b"1").unwrap();
-    let req = bash("server", "npm test");
-    exec.sink
-        .on_event(TurnEvent::ApprovalRequested(req.clone()));
-    assert!(carded(&turn, "server"));
-    let card = turn
-        .lock()
-        .events
-        .iter()
-        .find(|b| b.event["type"] == "approval_requested")
-        .map(|b| b.event.clone())
-        .unwrap();
-    assert_eq!(card["local_server"], true, "{card}");
-    assert_eq!(card["routing"]["to"], "person", "{card}");
-    assert_eq!(card["routing"]["rule"], "above_dial", "{card}");
-    assert_eq!(card["routing"]["guard"], "exceeds_dial", "{card}");
 }
 
 /// The guard and level an ask carries decide its route, not only the rules' audit: an ask that

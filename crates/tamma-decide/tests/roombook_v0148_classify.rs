@@ -5,13 +5,15 @@
 //! The store keeps each command only as its redacted line plus the audited parts, so each line
 //! below is a rebuilt one of the same shape. Where it reproduces the recorded `shapeKey` that is
 //! said on the case; see `crates/tamma-providers/tests/roombook_v0148_commands.rs` for the
-//! seq/time table and the same inputs through the live approval policy.
+//! seq/time table and the same inputs through the live approval policy. Item 3, a local server
+//! the run's tests started, is the last test (#580).
 #![allow(clippy::disallowed_types, clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
 
 use tamma_decide::matrix::{
-    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+    classify_call, classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels,
+    ToolCall, DIAL_DEFAULT_V2,
 };
 
 struct Layout {
@@ -200,5 +202,42 @@ fn a_xargs_over_a_read_only_program_is_not_opaque_101() {
     assert!(
         action != "shell.opaque" && level <= 90,
         "xargs shasum: got {action} {level}"
+    );
+}
+
+/// Item 3, seq 2507 (23:03:45, implement-feature green-5): `npm run test`, whose tests start a
+/// local server, asked a person as `net.listen.local` at level 80 (reasonCode `dial`), and the
+/// run then spent a one-use ticket (`ACT.SANDBOX.LOOSENED`, five times in the run). The default
+/// dial is 75, so a local server must not sit above it: the owner's 2026-12-06 ruling is that a
+/// run's own local servers are never asked (`shell.run.local`, 40).
+#[test]
+fn local_servers_are_within_the_default_dial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let home = base.join("home");
+    let state = home.join(".tamma-bench/h/u1");
+    let wt = state.join("worktrees/aa001d4d8ee138ec/wf-01a24d75");
+    let scratch = state.join("worktrees/scratch/01a24d7a-5ce2");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let ctx = MatchContext::for_run(&wt)
+        .with_cwd(&wt)
+        .with_home_dir(&home)
+        .with_state_root(&state)
+        .with_scratch_root(&scratch)
+        .with_sandbox_verified(true)
+        .with_log_fallbacks(false);
+    let c = classify_call(
+        shipped_matrix(),
+        &ctx,
+        &ToolCall::ActionId {
+            id: "net.listen.local".into(),
+        },
+    );
+    assert_eq!(c.action_id, "net.listen.local");
+    assert!(
+        c.level <= DIAL_DEFAULT_V2,
+        "net.listen.local is level {} and the default dial is {DIAL_DEFAULT_V2}: a local server asks",
+        c.level
     );
 }

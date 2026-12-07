@@ -288,8 +288,17 @@ jobs:
           TAMMA_SANDBOX_REQUIRE=reduced cargo test -p tamma-sandbox --test linux
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap
+          # Ubuntu 24.04's default first (AppArmor restricting unprivileged user namespaces to
+          # bwrap): the full level, the turn's own network (a holder bwrap makes, joined with
+          # setns) and the agent's commands through the real launcher must work as they come.
+          echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+          TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
+          # The agent's commands through the real launcher under bubblewrap, including local
+          # servers and local connections across a turn's commands.
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
 
   connectors-windows:
     name: Connector HTTPS (Windows)
@@ -316,7 +325,7 @@ jobs:
     # Windows on PRs only when Rust (platform) code changed; always on main.
     if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -356,6 +365,27 @@ jobs:
       - run: cargo test --locked -p tamma-sandbox -- --nocapture
         env:
           TAMMA_SANDBOX_TEST_PROFILES: "1"
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
+      # Headless Chrome over its DevTools pipe, never a port: the handle-list spawner (in the
+      # tamma-sandbox tests above), the CDP client, and the runner's real Chrome answering on
+      # `--remote-debugging-io-pipes` with no DevToolsActivePort written.
+      - run: cargo clippy --locked -p tamma-computer-use --all-targets -- -D warnings
+      - run: "cargo test --locked -p tamma-computer-use --lib browser::"
+      - run: cargo test --locked -p tamma-computer-use --test headless_pipe
+        env:
+          TAMMA_REQUIRE_HEADLESS_CHROME: "1"
+      # Tamma's own services refuse a caller without their secret on Windows, where agent
+      # commands run without an OS sandbox: the daemon's per-launch Desktop capability (none, or
+      # a wrong one), the gateway's pairing invitations and device keys, the sign-in callback's
+      # state, and the GitHub link ticket.
+      - run: cargo test --locked -p tammad --test governance_access
+      - run: cargo test --locked -p tamma-saqr --test lifecycle
+      - run: cargo test --locked -p tamma-connectors --lib juice::oauth
+      - run: cargo test --locked -p tamma-brain-client --test github_app
+      # No OS sandbox for agent commands on Windows: the shell suite asserts it (local servers
+      # unsupported, no verified turn, no launcher) rather than skipping.
+      - run: cargo test --locked -p tamma-providers --test agent_shell_commands
+        env:
           TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
 
   sandbox-macos:
