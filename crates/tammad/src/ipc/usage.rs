@@ -55,8 +55,26 @@ fn record_cache() -> std::sync::MutexGuard<'static, RecordCache> {
         .unwrap_or_else(|p| p.into_inner())
 }
 
+/// How many times a read starts over because an erase landed while it was reading.
+const MAX_SHRED_RETRIES: usize = 8;
+
 /// Every stored turn record, oldest first. Records that fail to parse are skipped.
 pub(crate) fn turn_records(store: &Store) -> Result<Arc<Vec<TurnUsageRecord>>, RpcError> {
+    for _ in 0..MAX_SHRED_RETRIES {
+        if let Some(records) = turn_records_once(store)? {
+            return Ok(records);
+        }
+    }
+    // Erases kept landing mid-read: nothing read was cached.
+    Err(RpcError::new(
+        ErrorCode::Overloaded,
+        "usage is being erased; try again in a moment",
+    ))
+}
+
+/// One read of the records. `None` when an erase ran while reading: some pages were read
+/// before it, so nothing is cached and the caller reads again.
+fn turn_records_once(store: &Store) -> Result<Option<Arc<Vec<TurnUsageRecord>>>, RpcError> {
     let internal = |e: String| RpcError::new(ErrorCode::Internal, e);
     let ty = EventType::parse(tamma_providers::events::TURN_USAGE_RECORDED)
         .expect("TURN_USAGE_RECORDED is a valid event type");
@@ -70,7 +88,7 @@ pub(crate) fn turn_records(store: &Store) -> Result<Arc<Vec<TurnUsageRecord>>, R
         .filter(|(seq, at, _)| *seq <= head && *at == epoch)
         .map(|(seq, _, recs)| (*seq, recs.clone()));
     let (mut after, mut records) = match cached {
-        Some((seq, recs)) if seq == head => return Ok(recs),
+        Some((seq, recs)) if seq == head => return Ok(Some(recs)),
         Some((seq, recs)) => (seq, recs.as_ref().clone()),
         None => (Seq::ZERO, Vec::new()),
     };
@@ -92,13 +110,12 @@ pub(crate) fn turn_records(store: &Store) -> Result<Arc<Vec<TurnUsageRecord>>, R
         }
         after = page.next_after_seq;
     }
-    // An erase ran while reading: some pages were read before it, so read again.
     if store.shred_epoch() != epoch {
-        return turn_records(store);
+        return Ok(None);
     }
     let records = Arc::new(records);
     record_cache().insert(key, (after.max(head), epoch, records.clone()));
-    Ok(records)
+    Ok(Some(records))
 }
 
 pub(crate) fn call(

@@ -2016,7 +2016,26 @@ fn insert_item(state: &mut ProjectionState, item: ActivityItem) {
     state.history.note_item(&project_id, run_id.as_deref());
 }
 
+/// How many times a read starts over because an erase landed while it was reading.
+const MAX_SHRED_RETRIES: usize = 8;
+
 fn refresh(store: &Store, state: &mut ProjectionState) -> Result<(), RpcError> {
+    for _ in 0..MAX_SHRED_RETRIES {
+        if refresh_once(store, state)? {
+            return Ok(());
+        }
+    }
+    // Erases kept landing mid-read: hold nothing that may predate one.
+    *state = ProjectionState::default();
+    Err(RpcError::new(
+        ErrorCode::Overloaded,
+        "activity is being erased; try again in a moment",
+    ))
+}
+
+/// Reads new events into the projection. `false` when an erase ran while reading: some pages
+/// were read before it, and the next call (seeing the new epoch) starts over from the start.
+fn refresh_once(store: &Store, state: &mut ProjectionState) -> Result<bool, RpcError> {
     expire_idle_replays(state);
     let shred_epoch = store.shred_epoch();
     let head = store.head().map_err(internal)?;
@@ -2027,7 +2046,7 @@ fn refresh(store: &Store, state: &mut ProjectionState) -> Result<(), RpcError> {
         };
     }
     if state.last == head {
-        return Ok(());
+        return Ok(true);
     }
     let types = event_types();
     loop {
@@ -2056,12 +2075,7 @@ fn refresh(store: &Store, state: &mut ProjectionState) -> Result<(), RpcError> {
         }
     }
     state.last = head;
-    // An erase ran while reading: some pages were read before it, so read again from the
-    // start (the epoch check at the top resets the projection).
-    if store.shred_epoch() != shred_epoch {
-        return refresh(store, state);
-    }
-    Ok(())
+    Ok(store.shred_epoch() == shred_epoch)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]

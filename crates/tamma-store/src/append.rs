@@ -5,7 +5,8 @@
 //!    digest is an ID-reuse error;
 //! 2. check the Dynamic Consistency Boundary: no event matching any selector may exist beyond
 //!    the command's observed head (this also catches the *first* event of an empty scope);
-//! 3. pin referenced blobs, append events and tags, fold projections, persist the receipt;
+//! 3. append events and tags (sealing scoped payloads) and fold projections, then pin
+//!    referenced blobs once per owner the append links them to, and persist the receipt;
 //! 4. commit. Only then does the caller see a response or subscribers see a hint.
 //!
 //! A definitive boundary conflict commits a receipt alone, so a retried command reports the
