@@ -1760,13 +1760,20 @@ async fn dpop_and_command_replays_are_refused() {
         ws.exchange(4, &s.records(&frame)).await.unwrap_err(),
         codes::DPOP_REPLAY
     );
-    // Same commandId with a fresh proof: the stored receipt, flagged duplicate, with the
-    // original result — the second parameters never run.
-    let wire = s.records(&s.frame("orc.prompt", json!({"text": "twice"}), &id, &s.proof(now)));
+    // Same commandId and body with a fresh proof (a retry): the stored receipt, flagged
+    // duplicate, with the original result.
+    let wire = s.records(&s.frame("orc.prompt", json!({"text": "once"}), &id, &s.proof(now)));
     let body = ws.exchange(4, &wire).await.unwrap();
     let r2 = s.reply(&body, now).unwrap();
     assert_eq!(r2["duplicate"], true);
     assert_eq!(r2["result"], r1["result"]);
+    // Same commandId with other parameters: refused, never answered with the first receipt,
+    // and the second parameters never run.
+    let wire = s.records(&s.frame("orc.prompt", json!({"text": "twice"}), &id, &s.proof(now)));
+    assert_eq!(
+        ws.exchange(4, &wire).await.unwrap_err(),
+        codes::COMMAND_ID_REUSED
+    );
     let accepted = h
         .store_events()
         .await
@@ -2019,7 +2026,7 @@ async fn revocation_closes_live_sessions_and_stops_pushes() {
     let mut sa3 = wire_session(&mut wa2, &bundle, &a, now).await.unwrap();
     assert_eq!(sa3.generation, approved["generation"].as_u64().unwrap());
     let wire = sa3
-        .command("orc.prompt", json!({"text": "replayed"}), &old_id, now)
+        .command("orc.prompt", json!({"text": "before revoke"}), &old_id, now)
         .unwrap();
     let replay = sa3
         .read_reply(&wa2.exchange(4, &wire).await.unwrap(), now)
