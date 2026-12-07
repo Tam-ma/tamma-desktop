@@ -1009,9 +1009,9 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
                 "UX_DESIGN.TOKEN_NOT_GROUNDED",
                 format!("/designSystem/tokens/{index}/name"),
                 if plain_tokens {
-                    "Every token name must be declared in the project's files. This project declares no CSS custom properties or theme tokens: name a selector and a property that a project stylesheet rule with that selector sets, such as `body background`, or leave designSystem.tokens empty. A selector list (`select, input, button padding`) counts only when every selector in it sets the property."
+                    token_not_grounded_message(&name, &cited_markup, &project_markup)
                 } else {
-                    "Every token name must be declared in the cited project files: a CSS custom property (`--name`) or a theme or token config key."
+                    "Every token name must be declared in the cited project files: a CSS custom property (`--name`) or a theme or token config key.".into()
                 },
             )),
             Some(values) if !values.contains(&value) => out.push(violation(
@@ -1036,6 +1036,16 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
     }
     let not_grounded_message = component_not_grounded_message(&project_components, &cited_markup);
     let mut grounded_names: BTreeSet<&str> = BTreeSet::new();
+    // A name sent back here is not sent back again where a screen lists it: its message says to
+    // correct it there too.
+    let mut reported_names: BTreeSet<&str> = BTreeSet::new();
+    let screen_names: BTreeSet<&str> = body["screens"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|screen| screen["components"].as_array().into_iter().flatten())
+        .filter_map(|component| component.as_str().map(str::trim))
+        .collect();
     for (index, component) in components.iter().enumerate() {
         let name = component.as_str().unwrap_or_default().trim();
         let from_component_file = !name.is_empty()
@@ -1053,10 +1063,22 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
         if from_component_file || from_markup {
             grounded_names.insert(name);
         } else {
+            reported_names.insert(name);
+            let compound = plain_components
+                .then(|| compound_hint(name, &cited_markup))
+                .flatten();
             out.push(violation(
                 "UX_DESIGN.COMPONENT_NOT_GROUNDED",
                 format!("/designSystem/components/{index}"),
-                not_grounded_message.clone(),
+                format!(
+                    "{}{not_grounded_message}{}",
+                    compound.unwrap_or_default(),
+                    if screen_names.contains(name) {
+                        " Correct it where the screens list it too."
+                    } else {
+                        ""
+                    }
+                ),
             ));
         }
     }
@@ -1078,7 +1100,7 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
                 continue;
             }
             let name = component.as_str().unwrap_or_default().trim();
-            if !grounded_names.contains(name) {
+            if !grounded_names.contains(name) && !reported_names.contains(name) {
                 out.push(violation(
                     "UX_DESIGN.SCREEN_COMPONENT_NOT_GROUNDED",
                     format!("/screens/{screen_index}/components/{component_index}"),
@@ -1087,6 +1109,54 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
             }
         }
     }
+}
+
+/// What to write instead of a component name that is a compound selector (`td.num`): its last
+/// class, when the cited files use it, with the stylesheet selectors that use it. Ends with a
+/// space, to go before the general message.
+fn compound_hint(name: &str, cited_markup: &CitedMarkup) -> Option<String> {
+    let class = crate::ux_markup::compound_class(name)?;
+    let rule = format!("`{name}` is a selector of several parts, and a component is one class, id or element name.");
+    if !cited_markup.has_component(&class) {
+        return Some(format!("{rule} "));
+    }
+    let selectors: Vec<String> = cited_markup
+        .selectors_with_class(&class)
+        .into_iter()
+        .take(MAX_SUGGESTED_NAMES)
+        .map(|s| format!("`{s}`"))
+        .collect();
+    Some(if selectors.is_empty() {
+        format!("{rule} Write `{class}`, a class the cited files use. ")
+    } else {
+        format!(
+            "{rule} Write `{class}`: the cited stylesheet sets it in {}. ",
+            selectors.join(", ")
+        )
+    })
+}
+
+/// Why a `selector property` token is not grounded in a project with no declared tokens. When
+/// its selector heads rules that do not set the property (`.tools .sep size`), the message says
+/// so and names the properties they set.
+fn token_not_grounded_message(
+    name: &str,
+    cited_markup: &CitedMarkup,
+    project_markup: &CitedMarkup,
+) -> String {
+    const GENERAL: &str = "Every token name must be declared in the project's files. This project declares no CSS custom properties or theme tokens: name a selector and a property that a project stylesheet rule with that selector sets, such as `body background`, or leave designSystem.tokens empty. A selector list (`select, input, button padding`) counts only when every selector in it sets the property.";
+    let Some((selector, property, set)) = cited_markup
+        .other_properties(name)
+        .or_else(|| project_markup.other_properties(name))
+    else {
+        return GENERAL.into();
+    };
+    let properties: Vec<String> = set.iter().map(|p| format!("`{p}`")).collect();
+    format!(
+        "`{property}` is not a property the `{selector}` rule sets; it sets {}. Name one token per property the rule sets, such as `{selector} {}`. {GENERAL}",
+        properties.join(", "),
+        set[0]
+    )
 }
 
 fn component_not_grounded_message(
@@ -1991,6 +2061,17 @@ mod vanilla_markup_tests {
                 "UX_DESIGN.TOKEN_NOT_GROUNDED",
                 "UX_DESIGN.TOKEN_VALUE_MISMATCH",
                 "UX_DESIGN.COMPONENT_NOT_GROUNDED",
+            ]
+        );
+        // A screen string sent back as a component is not sent back again; one that is not in
+        // designSystem.components is.
+        broken["screens"] = json!([{"components": ["card", "rows .del", "rows .add"]}]);
+        assert_eq!(
+            codes(root.path(), &broken),
+            [
+                "UX_DESIGN.TOKEN_NOT_GROUNDED",
+                "UX_DESIGN.TOKEN_VALUE_MISMATCH",
+                "UX_DESIGN.COMPONENT_NOT_GROUNDED",
                 "UX_DESIGN.SCREEN_COMPONENT_NOT_GROUNDED",
             ]
         );
@@ -2042,9 +2123,17 @@ mod vanilla_markup_tests {
                 failures.contains(&"UX_DESIGN.COMPONENT_NOT_GROUNDED".into()),
                 "{name}: {failures:?}"
             );
+            // Sent back once, as a component, with the screens named in its message.
             assert!(
-                failures.contains(&"UX_DESIGN.SCREEN_COMPONENT_NOT_GROUNDED".into()),
+                !failures.contains(&"UX_DESIGN.SCREEN_COMPONENT_NOT_GROUNDED".into()),
                 "{name}: {failures:?}"
+            );
+            let out = messages(root.path(), &body);
+            assert!(
+                out.iter().any(|v| v
+                    .message
+                    .ends_with("Correct it where the screens list it too.")),
+                "{name}: {out:?}"
             );
         }
     }
@@ -2064,13 +2153,14 @@ mod vanilla_markup_tests {
             4,
             "{failures:?}"
         );
-        // The screen strings fall with them; the new component still passes.
+        // The screen strings are those components: they are not sent back again, and the new
+        // component still passes.
         assert_eq!(
             failures
                 .iter()
                 .filter(|code| *code == "UX_DESIGN.SCREEN_COMPONENT_NOT_GROUNDED")
                 .count(),
-            2,
+            0,
             "{failures:?}"
         );
     }
@@ -2323,7 +2413,7 @@ mod vanilla_markup_tests {
             "{out:?}"
         );
         assert!(
-            found.contains(&"UX_DESIGN.SCREEN_COMPONENT_NOT_GROUNDED"),
+            !found.contains(&"UX_DESIGN.SCREEN_COMPONENT_NOT_GROUNDED"),
             "{out:?}"
         );
         assert!(found.contains(&"UX_DESIGN.TOKEN_NOT_GROUNDED"), "{out:?}");
@@ -2519,3 +2609,7 @@ mod vanilla_markup_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "ux_design_gridcalc_v0148_tests.rs"]
+mod gridcalc_v0148_tests;

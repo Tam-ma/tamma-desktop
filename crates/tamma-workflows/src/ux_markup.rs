@@ -543,6 +543,19 @@ fn split_token_name(name: &str) -> Option<(&str, &str)> {
     (!selector.is_empty() && !property.is_empty()).then_some((selector, property))
 }
 
+/// The last class of a component name that selects more than one name (`td.num`, `.grid
+/// .num`, `#rows td.num`): the one class a component name may be. `None` for a single name or
+/// a compound with no class.
+pub(crate) fn compound_class(name: &str) -> Option<String> {
+    let mut names = SelectorNames::default();
+    canonical_selector(name, &mut names);
+    let count = names.classes.len() + names.ids.len() + names.elements.len();
+    if count < 2 {
+        return None;
+    }
+    names.classes.pop()
+}
+
 /// The class, id and element names, and the stylesheets, of the cited markup and style files.
 #[derive(Default)]
 pub(crate) struct CitedMarkup {
@@ -706,6 +719,44 @@ impl CitedMarkup {
             });
         }
         shared
+    }
+
+    /// For a `selector property` token that no cited rule grounds, whose one selector heads
+    /// cited rules that set properties: the selector and property as written and the properties
+    /// those rules set, sorted (`.tools .sep size` → `.tools .sep`, `size`, [`background`,
+    /// `height`, `width`]). `None` when no cited rule with a declaration is headed by that
+    /// selector (a selector list never is: each rule is filed under each of its selectors).
+    pub(crate) fn other_properties(&self, token: &str) -> Option<(String, String, Vec<String>)> {
+        let (selector, property) = split_token_name(token)?;
+        let canonical = canonical_selector(selector, &mut SelectorNames::default());
+        let mut set = BTreeSet::new();
+        for sheet in &self.sheets {
+            for &rule in sheet.by_selector.get(&canonical).into_iter().flatten() {
+                set.extend(sheet.rules[rule].declarations.keys().cloned());
+            }
+        }
+        (!set.is_empty()).then(|| {
+            (
+                selector.to_owned(),
+                property.to_owned(),
+                set.into_iter().collect(),
+            )
+        })
+    }
+
+    /// The cited stylesheets' selectors that select class `class`, canonical and sorted.
+    pub(crate) fn selectors_with_class(&self, class: &str) -> Vec<String> {
+        let mut found = BTreeSet::new();
+        for sheet in &self.sheets {
+            for selector in sheet.by_selector.keys() {
+                let mut names = SelectorNames::default();
+                canonical_selector(selector, &mut names);
+                if names.classes.iter().any(|c| c == class) {
+                    found.insert(selector.clone());
+                }
+            }
+        }
+        found.into_iter().collect()
     }
 
     /// The values the cited stylesheets declare for `property` on one `selector`.
