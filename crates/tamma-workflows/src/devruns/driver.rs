@@ -3786,8 +3786,10 @@ mod tests {
         std::fs::write(root.join("node_modules/left-pad/index.js"), "pad").unwrap();
         std::fs::create_dir_all(real.join("bin")).unwrap();
         std::fs::write(real.join("bin/python"), "py").unwrap();
+        // A relative link, as a project's own `.venv -> ../real-venv` would be: copied as a
+        // link, it would point nowhere from the checkout.
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&real, root.join(".venv")).unwrap();
+        std::os::unix::fs::symlink("../real-venv", root.join(".venv")).unwrap();
         let scratch = tmp.path().join("scratch");
         // The base commit tracks its own `venv`: it is kept as it is.
         std::fs::create_dir_all(scratch.join("venv")).unwrap();
@@ -3809,8 +3811,12 @@ mod tests {
             std::fs::read_to_string(scratch.join(".venv/bin/python")).unwrap(),
             "py"
         );
-        assert!(scratch.join("venv/tracked").exists());
-        assert!(!scratch.join("venv/worktree").exists());
+        // The base commit's `venv` is as it was: nothing copied into it or over it.
+        let kept: Vec<_> = std::fs::read_dir(scratch.join("venv"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(kept, ["tracked"]);
         // A link, if one was made, is absolute.
         for name in DEPENDENCY_FOLDERS {
             if let Ok(target) = std::fs::read_link(scratch.join(name)) {
