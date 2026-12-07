@@ -179,7 +179,12 @@ struct Line {
     d: Option<u64>,
 }
 
-fn entry_line(seq: u64, receipt: CommandId, record: &StoreRecord, replaces: Option<u64>) -> Vec<u8> {
+fn entry_line(
+    seq: u64,
+    receipt: CommandId,
+    record: &StoreRecord,
+    replaces: Option<u64>,
+) -> Vec<u8> {
     let mut line = Map::new();
     line.insert("s".into(), Value::from(seq));
     line.insert("i".into(), Value::String(receipt.to_string()));
@@ -1180,8 +1185,14 @@ mod tests {
         let left = writer.flush();
         let took = started.elapsed();
         closed.store(true, Ordering::SeqCst);
-        assert!(left > 0, "{records} records at 25 ms each all fit in the deadline");
-        assert!(took < FLUSH_DEADLINE + FLUSH_MARGIN + Duration::from_millis(200), "{took:?}");
+        assert!(
+            left > 0,
+            "{records} records at 25 ms each all fit in the deadline"
+        );
+        assert!(
+            took < FLUSH_DEADLINE + FLUSH_MARGIN + Duration::from_millis(200),
+            "{took:?}"
+        );
         // The writer ends once it has tried what it holds; then the journal is read.
         drop(writer);
         let until = Instant::now() + Duration::from_secs(10);
@@ -1191,7 +1202,13 @@ mod tests {
         assert_eq!(Arc::strong_count(&alive), 1, "the writer thread still runs");
         let first = stored.lock().unwrap().clone();
         let (journal, open) = Journal::open(&path).unwrap();
-        assert_eq!(first.len() + open.len(), records as usize, "{} stored, {} open", first.len(), open.len());
+        assert_eq!(
+            first.len() + open.len(),
+            records as usize,
+            "{} stored, {} open",
+            first.len(),
+            open.len()
+        );
         // The next start.
         closed.store(false, Ordering::SeqCst);
         let sink = stored.clone();
@@ -1207,7 +1224,11 @@ mod tests {
         assert_eq!(writer.flush(), 0);
         let mut all = stored.lock().unwrap().clone();
         all.sort_unstable();
-        assert_eq!(all, (0..records).collect::<Vec<_>>(), "every record stored once");
+        assert_eq!(
+            all,
+            (0..records).collect::<Vec<_>>(),
+            "every record stored once"
+        );
     }
 
     /// A writer dropped while it backs off a failing record stops: no more attempts are made
@@ -1302,7 +1323,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("j.jsonl");
         let (journal, _) = Journal::open(&path).unwrap();
-        let w = StoreWriter::spawn(Arc::new(|_: &StoreRecord| Ok(())), Some(journal), quick(), quiet());
+        let w = StoreWriter::spawn(
+            Arc::new(|_: &StoreRecord| Ok(())),
+            Some(journal),
+            quick(),
+            quiet(),
+        );
         w.provisional("turn/read", 2, event(2));
         w.provisional("turn/read", 1, event(1));
         // An equal rank replaces it (the same count, journaled again).
@@ -1310,7 +1336,10 @@ mod tests {
         w.provisional("other", 1, event(11));
         drop(w);
         let (_, left) = Journal::open(&path).unwrap();
-        assert_eq!(left, vec![StoreRecord::from(event(2)), StoreRecord::from(event(11))]);
+        assert_eq!(
+            left,
+            vec![StoreRecord::from(event(2)), StoreRecord::from(event(11))]
+        );
     }
 
     /// The final record and the running one it replaces are one journal line: a kill right
@@ -1325,14 +1354,21 @@ mod tests {
         let w = StoreWriter::spawn(
             Arc::new(|_: &StoreRecord| Err("down".into())),
             Some(journal),
-            Retry { backoff: Vec::new(), later: Duration::from_secs(60) },
+            Retry {
+                backoff: Vec::new(),
+                later: Duration::from_secs(60),
+            },
             quiet(),
         );
         w.provisional("turn/read", 1, event(1));
         w.send_final("turn/read", event(2));
         w.provisional("turn/read", 3, event(3));
         let lines = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(lines.lines().filter(|l| !l.is_empty()).count(), 2, "{lines}");
+        assert_eq!(
+            lines.lines().filter(|l| !l.is_empty()).count(),
+            2,
+            "{lines}"
+        );
         drop(w);
         let (_, left) = Journal::open(&path).unwrap();
         assert_eq!(left, vec![StoreRecord::from(event(2))]);
@@ -1348,10 +1384,16 @@ mod tests {
         let record = StoreRecord::from(event(1));
         for turn in 0..FINISHED_KEPT + 10 {
             let key = format!("turn-{turn}");
-            journal.provisional(&key, 1, CommandId::generate(), &record).unwrap();
-            journal.add_replacing(&key, CommandId::generate(), &record).unwrap();
+            journal
+                .provisional(&key, 1, CommandId::generate(), &record)
+                .unwrap();
+            journal
+                .add_replacing(&key, CommandId::generate(), &record)
+                .unwrap();
             // Finishing it twice does not count it twice.
-            journal.add_replacing(&key, CommandId::generate(), &record).unwrap();
+            journal
+                .add_replacing(&key, CommandId::generate(), &record)
+                .unwrap();
         }
         let j = journal.lock();
         assert_eq!(j.finished.len(), FINISHED_KEPT);
@@ -1404,13 +1446,28 @@ mod tests {
         let w = StoreWriter::spawn(
             Arc::new(|_: &StoreRecord| Err("down".into())),
             Some(journal),
-            Retry { backoff: Vec::new(), later: Duration::from_secs(60) },
+            Retry {
+                backoff: Vec::new(),
+                later: Duration::from_secs(60),
+            },
             Arc::new(move |error: &str, _| sink.lock().unwrap().push(error.to_owned())),
         );
         w.send(event(7));
-        assert!(w.journal_trouble().is_some_and(|t| t.contains("rewrite")), "{:?}", w.journal_trouble());
+        assert!(
+            w.journal_trouble().is_some_and(|t| t.contains("rewrite")),
+            "{:?}",
+            w.journal_trouble()
+        );
         w.flush();
-        assert!(reported.lock().unwrap().iter().any(|e| e.contains("rewrite")), "{:?}", reported.lock().unwrap());
+        assert!(
+            reported
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.contains("rewrite")),
+            "{:?}",
+            reported.lock().unwrap()
+        );
         drop(w);
         std::fs::remove_dir(dir.path().join("j.jsonl.tmp")).unwrap();
         let (_, left) = Journal::open(&path).unwrap();
