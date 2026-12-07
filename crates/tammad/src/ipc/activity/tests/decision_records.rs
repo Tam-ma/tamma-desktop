@@ -130,6 +130,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
         BudgetRule,
         OrchestratorAllowed,
         OrchestratorRefused,
+        LlmJudgedAllowed,
     ];
     let (_dir, store) = fixture();
     append(
@@ -198,6 +199,9 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
             OrchestratorAllowed => "Tamma allowed it for the agent because it fits the step",
             OrchestratorRefused => {
                 "Tamma refused it for the agent because it does not fit the step"
+            }
+            LlmJudgedAllowed => {
+                "Tamma's rules allowed it for the agent once its model named what the command does"
             }
         };
         assert_eq!(row["decision"]["reason"], expected);

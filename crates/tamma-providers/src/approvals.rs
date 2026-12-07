@@ -1003,6 +1003,23 @@ impl ReadPolicy {
                         cls.level = raised.level;
                     }
                 }
+                // Changing the user or the privileges anywhere in the call is
+                // `shell.run.elevated` (101, locked) whatever the command under it, so no dial
+                // runs it (supervisor's ruling, replacing the matrix's "classify-inner").
+                if crate::orchestrator_route::elevates(req) {
+                    let elevated = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: ELEVATED_ACTION.into(),
+                        },
+                    );
+                    if elevated.level > cls.level {
+                        cls.action_id = elevated.action_id;
+                        cls.about = elevated.about;
+                        cls.level = elevated.level;
+                    }
+                }
                 // Tamma never honours `dangerouslyDisableSandbox` (the Claude driver strips it
                 // before execution via `without_sandbox_escape`, and Tamma's OS sandbox stays on;
                 // `ACT.SANDBOX.BYPASSED` records `honored: false`). Classify the request strictly
@@ -1051,14 +1068,16 @@ impl ReadPolicy {
                 }
                 // The rules read out of scope before a forced person, so a scope guard names
                 // the ask when both hold.
-                let forced = if cls.action_missing() {
-                    // B10: fails closed and asks at every dial; the fix is the map.
-                    Some((Some(AskReason::ActionMissing), ReasonCode::ActionMissing))
-                } else if shell_forces_human(req) {
+                // Extra grants are named before a missing action: the request asks for more
+                // access whatever the command is.
+                let forced = if shell_forces_human(req) {
                     Some((
                         Some(AskReason::ExtraPermissions),
                         ReasonCode::PolicyHumanRequired,
                     ))
+                } else if cls.action_missing() {
+                    // B10: fails closed and asks at every dial; the fix is the map.
+                    Some((Some(AskReason::ActionMissing), ReasonCode::ActionMissing))
                 } else if mutates_protected_dep {
                     // Out of scope too, so its scope guard already names it.
                     Some((None, ReasonCode::PolicyHumanRequired))
@@ -1466,6 +1485,19 @@ impl ReadPolicy {
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
     pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let eff_sandbox = self.effective_sandbox_verified(&crate::tool_actions::canonical(req));
+        self.floor_entry_with(root, req, eff_sandbox)
+            .is_none_or(|floor| floor.is_some_and(|f| self.floor_asks(&f)))
+    }
+
+    /// The floor's entry for `req`, read as if a verified sandbox contained it when `sandboxed`;
+    /// `None` when the mounted scratch folder it names is missing (the floor holds it).
+    fn floor_entry_with(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+        sandboxed: bool,
+    ) -> Option<Option<ActionEntry>> {
         let req = &*crate::tool_actions::canonical(req);
         let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
         let readable_roots = canonical_root
@@ -1476,7 +1508,7 @@ impl ReadPolicy {
             Some(r) => self.validated_scratch(r),
             None => self.scratch(),
         };
-        let eff_sandbox = self.effective_sandbox_verified(req);
+        let eff_sandbox = sandboxed;
         let floor = match self.rewrite_mounted_tmp_request(
             canonical_root.as_deref(),
             scratch.as_deref(),
@@ -1510,17 +1542,61 @@ impl ReadPolicy {
                     reads,
                 )
             }
-            MountedTmpRequest::MissingScratch { .. } => return true,
+            MountedTmpRequest::MissingScratch { .. } => return None,
         };
-        floor.is_some_and(|f| {
-            f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
-        })
+        Some(floor)
+    }
+
+    /// Whether a floor entry puts its request before a person at this policy's dial.
+    fn floor_asks(&self, f: &ActionEntry) -> bool {
+        f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
     }
 
     /// True when the turn's shell runs inside a verified OS sandbox (#316) and this request
     /// did not ask for extra network or permission grants beyond it.
     fn effective_sandbox_verified(&self, req: &ApprovalRequest) -> bool {
         self.sandbox_verified && !shell_forces_human(req)
+    }
+
+    /// Whether a guard other than the rules not reading `req` holds it: extra network or
+    /// permission grants, a changed project check, a call out of the turn's scope (no checkout,
+    /// a folder outside it, a shell that is not POSIX, a protected dependency; a read-only step
+    /// is the judge's to class), or an entry beside the unread action that asks: an environment
+    /// floor, the spend limit, an out-of-scope or refused target. The engine decides a call it
+    /// cannot read before the first of these, and its audit keeps only the unread action when
+    /// the others are not refused; the judge's list speaks only to what the call does, so such
+    /// a call is the person's ([`crate::orchestrator_route::route`]). The floor's entry for
+    /// paths Tamma cannot resolve is the call being unread, not a guard, when the command being
+    /// unread is all it asks about: the list names every path the call opens, and each is classed
+    /// against the floor. Whatever else the floor asks about is ([`Self::floor_beyond_reading`]).
+    pub(crate) fn held_beyond_reading(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        let (request, reason) = self.classify_decision_inner("", "", root, req);
+        let action = &request.action;
+        let holds = |e: &ActionEntry| {
+            !crate::env_access::is_unresolved(e)
+                && (e.refused
+                    || e.is_unknown()
+                    || e.is_always_human()
+                    || e.out_of_scope
+                    || e.force_human
+                    || e.level.is_some_and(|level| level > self.dial))
+        };
+        shell_forces_human(&crate::tool_actions::canonical(req))
+            || self.check_review(root, req).is_some()
+            || (action.primary.out_of_scope && reason != Some(AskReason::ReadOnlyStep))
+            || action.additional.iter().any(holds)
+            || self.floor_beyond_reading(root, req)
+    }
+
+    /// Whether the floor holds `req` for a reason other than its command being unread: read as
+    /// if a verified sandbox contained it, so an unreadable command no longer asks, the floor
+    /// still names a command's own floor (`kubectl patch $(ls src)`: the floor asks about the
+    /// unresolved paths first and so never names it), or a reach it cannot resolve for another
+    /// reason (`/proc`, another user's home, a search with no folder, no state root, the
+    /// transcripts).
+    fn floor_beyond_reading(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        self.floor_entry_with(root, req, true)
+            .is_none_or(|floor| floor.is_some_and(|f| self.floor_asks(&f)))
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.
@@ -2843,6 +2919,10 @@ fn paid_request(entry: &ActionEntry, parts: &[PartDecision]) -> bool {
 /// The tool-input flag with which an agent asks to run a shell command without the sandbox
 /// (Claude Code's Bash tool).
 pub const SANDBOX_OFF_FLAG: &str = "dangerouslyDisableSandbox";
+
+/// The action a shell call that changes the user or the privileges is, whatever command it
+/// carries ([`crate::orchestrator_route::elevates`]).
+pub const ELEVATED_ACTION: &str = "shell.run.elevated";
 
 /// The action recorded on `ACT.SANDBOX.BYPASSED` (`honored: false`) and Codex permission-widening
 /// asks. An unhonoured `dangerouslyDisableSandbox` flag is stripped before execution and classified

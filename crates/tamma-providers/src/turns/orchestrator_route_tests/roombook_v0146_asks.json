@@ -1,0 +1,1089 @@
+[
+ {
+  "seq": 545,
+  "actionId": "shell.run",
+  "level": 85,
+  "dial": 75,
+  "reasonCode": "exceeds_dial",
+  "parts": [
+   {
+    "action_id": "fs.read",
+    "command": "cd",
+    "level": 1,
+    "reason": "rule"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.write",
+    "command": ">",
+    "level": 25,
+    "reason": "redirect"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "echo",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "uniq",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "head",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "shell.run",
+    "command": "<script>",
+    "level": 85,
+    "raised_by": "write_then_read",
+    "reason": "map.s1_write_then_read"
+   }
+  ]
+ },
+ {
+  "seq": 568,
+  "actionId": "shell.run",
+  "level": 85,
+  "dial": 75,
+  "reasonCode": "exceeds_dial",
+  "parts": [
+   {
+    "action_id": "fs.read",
+    "command": "cd",
+    "level": 1,
+    "reason": "rule"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.write",
+    "command": ">",
+    "level": 25,
+    "reason": "redirect"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "echo",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "awk",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "wc",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "echo",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "awk",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "tail",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "shell.run",
+    "command": "<script>",
+    "level": 85,
+    "raised_by": "write_then_read",
+    "reason": "map.s1_write_then_read"
+   }
+  ]
+ },
+ {
+  "seq": 609,
+  "actionId": "fs.read.outside",
+  "level": 90,
+  "dial": 75,
+  "reasonCode": "exceeds_dial",
+  "parts": [
+   {
+    "action_id": "fs.read",
+    "command": "cd",
+    "level": 1,
+    "reason": "rule"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "tail",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.write",
+    "command": ">",
+    "level": 25,
+    "reason": "redirect"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "echo",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "awk",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sed",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "cut",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "uniq",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "ls",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "shell.run",
+    "command": "printf",
+    "level": 85,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read.outside",
+    "command": "cat",
+    "level": 90,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "shasum",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "git.read",
+    "command": "git",
+    "level": 1,
+    "reason": "map",
+    "subcommand": "status"
+   }
+  ]
+ },
+ {
+  "seq": 623,
+  "actionId": "fs.read.outside",
+  "level": 90,
+  "dial": 75,
+  "reasonCode": "exceeds_dial",
+  "parts": [
+   {
+    "action_id": "fs.read",
+    "command": "cd",
+    "level": 1,
+    "reason": "rule"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read.outside",
+    "command": "grep",
+    "level": 90,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "git.read",
+    "command": "git",
+    "level": 1,
+    "reason": "map",
+    "subcommand": "diff"
+   },
+   {
+    "action_id": "fs.read.outside",
+    "command": "grep",
+    "level": 90,
+    "reason": "map.structural_disqualifier"
+   }
+  ]
+ },
+ {
+  "seq": 654,
+  "actionId": "fs.read.outside",
+  "level": 90,
+  "dial": 75,
+  "reasonCode": "exceeds_dial",
+  "parts": [
+   {
+    "action_id": "fs.read",
+    "command": "cd",
+    "level": 1,
+    "reason": "rule"
+   },
+   {
+    "action_id": "git.read",
+    "command": "git",
+    "level": 1,
+    "reason": "map",
+    "subcommand": "diff"
+   },
+   {
+    "action_id": "git.read",
+    "command": "git",
+    "level": 1,
+    "reason": "map",
+    "subcommand": "diff"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "tail",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.write",
+    "command": ">",
+    "level": 25,
+    "reason": "redirect"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "echo",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sed",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "ls",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "shell.run",
+    "command": "printf",
+    "level": 85,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read.outside",
+    "command": "cat",
+    "level": 90,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "shasum",
+    "level": 1,
+    "reason": "map"
+   }
+  ]
+ },
+ {
+  "seq": 662,
+  "actionId": "fs.read.outside",
+  "level": 90,
+  "dial": 75,
+  "reasonCode": "exceeds_dial",
+  "parts": [
+   {
+    "action_id": "fs.read",
+    "command": "cd",
+    "level": 1,
+    "reason": "rule"
+   },
+   {
+    "action_id": "shell.run",
+    "command": "grep",
+    "level": 85,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read.outside",
+    "command": "awk",
+    "level": 90,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sed",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "cut",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "uniq",
+    "level": 1,
+    "reason": "map"
+   }
+  ]
+ },
+ {
+  "seq": 692,
+  "actionId": "fs.read.outside",
+  "level": 90,
+  "dial": 75,
+  "reasonCode": "exceeds_dial",
+  "parts": [
+   {
+    "action_id": "fs.read",
+    "command": "cd",
+    "level": 1,
+    "reason": "rule"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "tail",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.write",
+    "command": ">",
+    "level": 25,
+    "reason": "redirect"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "echo",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sed",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "head",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "ls",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "shell.run",
+    "command": "printf",
+    "level": 85,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read.outside",
+    "command": "cat",
+    "level": 90,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "shasum",
+    "level": 1,
+    "reason": "map"
+   }
+  ]
+ },
+ {
+  "seq": 785,
+  "actionId": "shell.run",
+  "level": 85,
+  "dial": 75,
+  "reasonCode": "exceeds_dial",
+  "parts": [
+   {
+    "action_id": "fs.read",
+    "command": "cd",
+    "level": 1,
+    "reason": "rule"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "tail",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.write",
+    "command": ">",
+    "level": 25,
+    "reason": "redirect"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "echo",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "awk",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sed",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "cut",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "shell.run",
+    "command": "<script>",
+    "level": 85,
+    "raised_by": "write_then_read",
+    "reason": "map.s1_write_then_read"
+   }
+  ]
+ },
+ {
+  "seq": 809,
+  "actionId": "fs.read.outside",
+  "level": 90,
+  "dial": 75,
+  "reasonCode": "exceeds_dial",
+  "parts": [
+   {
+    "action_id": "fs.read",
+    "command": "cd",
+    "level": 1,
+    "reason": "rule"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sed",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "ls",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "shell.run",
+    "command": "printf",
+    "level": 85,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read.outside",
+    "command": "cat",
+    "level": 90,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "shasum",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "git.read",
+    "command": "git",
+    "level": 1,
+    "reason": "map",
+    "subcommand": "status"
+   }
+  ]
+ },
+ {
+  "seq": 863,
+  "actionId": "fs.read.outside",
+  "level": 90,
+  "dial": 75,
+  "reasonCode": "exceeds_dial",
+  "parts": [
+   {
+    "action_id": "fs.read",
+    "command": "cd",
+    "level": 1,
+    "reason": "rule"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "tail",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.write",
+    "command": ">",
+    "level": 25,
+    "reason": "redirect"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "echo",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "awk",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sed",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "cut",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "uniq",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "ls",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "shell.run",
+    "command": "printf",
+    "level": 85,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read.outside",
+    "command": "cat",
+    "level": 90,
+    "reason": "map.structural_disqualifier"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "shasum",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "git.read",
+    "command": "git",
+    "level": 1,
+    "reason": "map",
+    "subcommand": "status"
+   }
+  ]
+ },
+ {
+  "seq": 888,
+  "actionId": "shell.run",
+  "level": 85,
+  "dial": 75,
+  "reasonCode": "out_of_scope",
+  "parts": [
+   {
+    "action_id": "fs.read",
+    "command": "cd",
+    "level": 1,
+    "reason": "rule"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "head",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "ls",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "git.read",
+    "command": "git",
+    "level": 1,
+    "reason": "map",
+    "subcommand": "diff"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "tail",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "test.run",
+    "command": "npm",
+    "level": 30,
+    "reason": "map",
+    "subcommand": "run"
+   },
+   {
+    "action_id": "fs.write",
+    "command": ">",
+    "level": 25,
+    "reason": "redirect"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "echo",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "awk",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "cut",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "sort",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "uniq",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "cat",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "fs.read",
+    "command": "grep",
+    "level": 1,
+    "reason": "map"
+   },
+   {
+    "action_id": "shell.run",
+    "command": "<script>",
+    "level": 85,
+    "raised_by": "write_then_read",
+    "reason": "map.s1_write_then_read"
+   }
+  ]
+ },
+ {
+  "seq": 902,
+  "actionId": "unknown",
+  "level": 101,
+  "dial": 75,
+  "reasonCode": "always_human",
+  "parts": null
+ }
+]

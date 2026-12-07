@@ -1989,6 +1989,85 @@ fn a_phase_with_many_steps_keeps_its_longest_and_counts_the_rest() {
     assert_eq!(t.buckets.total(), t.wall_ms);
 }
 
+/// The same recorded run as if its two asks had been unclear: the Orchestrator's model allowed
+/// the first, and timed out on the second, which the person then answered as recorded. The
+/// model's allowance counts as its own decision, never a wait on the person; the time each ask
+/// waited on the model is kept apart from the rules' own decisions, whatever it answered.
+#[test]
+fn the_llm_path_s_delay_is_recorded_apart_from_the_rules() {
+    let mut events: Vec<Value> = serde_json::from_str(GRIDCALC_46).unwrap();
+    let audit = |e: &Value| e["type"] == "DECISION.AUDIT.MADE";
+    let asked: Vec<String> = events
+        .iter()
+        .filter(|e| {
+            audit(e)
+                && e["payload"]["actionId"] == "shell.run.local"
+                && e["payload"]["escalate"] == true
+        })
+        .map(|e| e["seq"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(asked, ["767", "775"]);
+    // The first ask's card, its answer and the person's audit are gone: the model allowed it.
+    let first_card = ["768", "771"];
+    let first_answer = events
+        .iter()
+        .filter(|e| {
+            audit(e)
+                && e["payload"]["actionId"] == "shell.run.local"
+                && e["payload"]["decider"] == "user"
+        })
+        .map(|e| e["seq"].as_str().unwrap().to_owned())
+        .next()
+        .unwrap();
+    events.retain(|e| {
+        let seq = e["seq"].as_str().unwrap();
+        !first_card.contains(&seq) && seq != first_answer
+    });
+    for e in events.iter_mut() {
+        let seq = e["seq"].as_str().unwrap().to_owned();
+        let p = e["payload"].as_object_mut().unwrap();
+        if seq == asked[0] {
+            p.insert("escalate".into(), json!(false));
+            p.insert("decider".into(), json!("llm_judged"));
+            p.insert("choice".into(), json!("allow_once"));
+            p.insert("reasonCode".into(), json!("llm_judged_allowed"));
+            p.insert(
+                "routing".into(),
+                json!({"to": "orchestrator", "rule": "unclear", "guard": "exceeds_dial",
+                       "answer": "judged",
+                       "judge": {"outcome": "allowed", "model": "m", "delayMs": 1_200}}),
+            );
+        } else if seq == asked[1] {
+            p.insert(
+                "routing".into(),
+                json!({"to": "person", "rule": "unclear", "guard": "exceeds_dial",
+                       "judge": {"outcome": "timed_out", "delayMs": 20_000}}),
+            );
+        }
+    }
+    let events: Vec<StoredEvent> = serde_json::from_value(Value::Array(events)).unwrap();
+    let t = build(GRIDCALC_46_WF, &events).unwrap();
+    assert_adds_up(&t);
+    assert_eq!(t.person.tool_approvals, 10);
+    let judged: u32 = t.phases.iter().map(|p| p.llm_judged_tool_calls).sum();
+    assert_eq!(judged, 1);
+    let waited: u64 = t.phases.iter().map(|p| p.llm_judge_ms).sum();
+    assert_eq!(waited, 21_200);
+    let by_rules: u32 = t
+        .phases
+        .iter()
+        .map(|p| p.orchestrator_answered_tool_calls)
+        .sum();
+    assert_eq!(by_rules, 0);
+    // As recorded, nothing waited on the model.
+    let recorded: Vec<StoredEvent> = serde_json::from_str(GRIDCALC_46).unwrap();
+    let before = build(GRIDCALC_46_WF, &recorded).unwrap();
+    assert!(before
+        .phases
+        .iter()
+        .all(|p| p.llm_judge_ms == 0 && p.llm_judged_tool_calls == 0));
+}
+
 #[test]
 fn an_orchestrators_reading_after_a_switch_shows_as_tamma_time() {
     use tamma_workflows::orc::subthreads::CONTEXT_READ;
