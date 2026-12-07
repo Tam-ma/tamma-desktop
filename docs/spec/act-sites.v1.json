@@ -5564,6 +5564,14 @@
       "file": "crates/tamma-workflows/src/db.rs",
       "function": "migrate_17",
       "kind": "durable_state",
+      "site": "tx.execute_batch(crate::design_budget::SCHEMA)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/db.rs",
+      "function": "migrate_18",
+      "kind": "durable_state",
       "site": "tx.execute_batch(crate::approval_memory::SCHEMA)?;"
     },
     {
@@ -5677,6 +5685,68 @@
       "function": "split_orc_state",
       "kind": "durable_state",
       "site": "tx.execute_batch(MIGRATION_2_STATE)?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "DESIGN.APPROVAL.ALLOWED"
+      ],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "allow_held",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [
+        "DESIGN.BUDGET.SET"
+      ],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "design_budget_set",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "hold",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "learn_price",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "reserve_design_spend",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
+      "events": [
+        "DESIGN.BUDGET.SPENT"
+      ],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "settle_design_spend",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/design_budget.rs",
+      "function": "take_allowed",
+      "kind": "durable_state",
+      "site": "tx.execute("
     },
     {
       "count": 1,
@@ -5950,11 +6020,29 @@
     },
     {
       "count": 2,
+      "events": [],
+      "file": "crates/tamma-workflows/src/done_gates.rs",
+      "function": "ask_person",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 2,
       "events": [
         "WORKFLOW.RUN.NOT_DONE"
       ],
       "file": "crates/tamma-workflows/src/done_gates.rs",
       "function": "hold",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKFLOW.RUN.NOT_DONE"
+      ],
+      "file": "crates/tamma-workflows/src/done_gates.rs",
+      "function": "hold_for_orchestrator",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -6382,7 +6470,7 @@
         "(event via helper)"
       ],
       "file": "crates/tamma-workflows/src/events.rs",
-      "function": "emit",
+      "function": "emit_keyed",
       "kind": "durable_state",
       "site": ".execute(params!["
     },
@@ -6481,6 +6569,22 @@
       "function": "write_folder",
       "kind": "fs_write",
       "site": "std::fs::create_dir(&fresh)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/exact_proof.rs",
+      "function": "prove",
+      "kind": "fs_write",
+      "site": "std::fs::write(file()?, &mutated)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-workflows/src/exact_proof.rs",
+      "function": "prove",
+      "kind": "fs_write",
+      "site": "std::fs::write(file()?, &original).map_err(|_| {"
     },
     {
       "count": 1,

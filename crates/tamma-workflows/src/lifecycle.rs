@@ -1743,6 +1743,14 @@ impl Workflows {
             brief.push('\n');
             brief.push_str(line);
         }
+        // The design the person allowed on the design step's card runs once, before the
+        // turn that follows the answer, and the designer is told it was made.
+        if spec.role == crate::ux_design::ROLE {
+            if let Some(note) = self.run_allowed_design(&ctx.workflow_id)? {
+                brief.push('\n');
+                brief.push_str(&note);
+            }
+        }
         let review = run
             .last_review_id
             .as_deref()
@@ -1828,8 +1836,14 @@ impl Workflows {
         let escalated = self.tx(|tx| {
             // A stop reply ("the inputs are not enough" / "a person has to decide") is a
             // question for the person, not an invalid document: no repair round.
-            if let Some(question) =
-                design_stop.or_else(|| body.as_ref().and_then(crate::ports::needs_person))
+            if let Some(evidence) = design_stop
+                .as_ref()
+                .map(crate::design_tools::DesignStop::evidence)
+                .or_else(|| {
+                    body.as_ref()
+                        .and_then(crate::ports::needs_person)
+                        .map(|question| json!({"question": question}))
+                })
             {
                 op_annotate(tx, &op_id, &[], None)?;
                 repair_ended(tx, ctx, &run, &op_id, "needs_person", "waiting")?;
@@ -1839,7 +1853,7 @@ impl Workflows {
                     spec,
                     &mut run,
                     LifecycleOutcome::NeedsPerson,
-                    json!({"question": question}),
+                    evidence,
                     &now,
                 )?;
                 return Ok(true);
@@ -1891,14 +1905,29 @@ impl Workflows {
             }
             // Every acceptance criterion of the approved requirements has a planned test named
             // with its id: the implementation writes it and the done check looks for it.
-            if report.ok && spec.document_type == DocumentTypeKey::Plan {
-                if let (Some(b), Some(doc)) = (
-                    &body,
-                    ctx.requirements.as_ref().and_then(|r| r.body.as_str()),
-                ) {
-                    let missing = crate::done_gates::plan_acceptance_violations(doc, b);
-                    if !missing.is_empty() {
-                        report = ValidationReport::from_violations(missing);
+            // The plan, the test specification and the design brief also keep what the person
+            // asked for: none leaves an asked item out or calls it out of scope or not
+            // supported (see `crate::asked`). Only the person drops one. Both are reported
+            // together, so one repair round fixes both.
+            if report.ok {
+                if let Some(b) = &body {
+                    let requirements = ctx.requirements.as_ref().and_then(|r| r.body.as_str());
+                    let mut problems = Vec::new();
+                    if spec.document_type == DocumentTypeKey::Plan {
+                        if let Some(doc) = requirements {
+                            problems.extend(crate::done_gates::plan_acceptance_violations(doc, b));
+                        }
+                    }
+                    if let Some(ledger) = crate::asked::load(tx, &ctx.workflow_id)? {
+                        problems.extend(crate::asked::document_violations(
+                            &ledger,
+                            spec.document_type,
+                            b,
+                            requirements,
+                        ));
+                    }
+                    if !problems.is_empty() {
+                        report = ValidationReport::from_violations(problems);
                     }
                 }
             }
@@ -3508,6 +3537,20 @@ impl Workflows {
         self.tx(|tx| {
             run.context.bookmark_id = None;
             run.context.gate = None;
+            // Allow on a held Juice design's card approves exactly that create, once: the step
+            // runs it before its next turn. A card always names its ask; an escalation without
+            // a Juice card names none.
+            if gate == "escalation" && decision == "accept" {
+                let card = bm.request["evidence"]["designBudget"]["decision_id"].as_str();
+                if let (Some(person), Some(card)) = (
+                    bm.consumed_by
+                        .as_deref()
+                        .filter(|by| crate::done_gates::by_person(by)),
+                    card,
+                ) {
+                    crate::design_budget::allow_held(tx, &ctx.workflow_id, card, person)?;
+                }
+            }
             let doc = match &run.current_document_id {
                 Some(id) => get_document(tx, id)?,
                 None => None,

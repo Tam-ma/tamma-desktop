@@ -191,6 +191,8 @@ pub enum ReasonCode {
     ActionMissing,
     /// Answered from a decision remembered for the project ([`crate::approval_memory`]).
     RememberedDecision,
+    /// A rule the person set answered an always-ask: the project's monthly Juice budget.
+    BudgetRule,
     /// The Orchestrator allowed an agent's ask below the dial: the act fits the step.
     OrchestratorAllowed,
     /// The Orchestrator refused an agent's ask below the dial: the act does not fit the step.
@@ -234,6 +236,7 @@ impl ReasonCode {
             }
             Self::ActionMissing => "ACTION.MISSING: no command-map entry for this program",
             Self::RememberedDecision => "answered from a decision remembered for this project",
+            Self::BudgetRule => "answered by rule 'budget': the project's monthly Juice budget",
             Self::OrchestratorAllowed => "the Orchestrator allowed it: the act fits the step",
             Self::OrchestratorRefused => {
                 "the Orchestrator refused it: the act does not fit the step"
@@ -304,6 +307,14 @@ impl DecisionReason {
         Self {
             code: ReasonCode::HumanResolved,
             message: format!("resolved by user with choice '{token}'"),
+        }
+    }
+
+    /// The rule `budget` answered the ask; `event_id` is the budget's own record of it.
+    pub fn budget_rule(event_id: Uuid) -> Self {
+        Self {
+            code: ReasonCode::BudgetRule,
+            message: format!("answered by rule 'budget' (budget event {event_id})"),
         }
     }
 
@@ -1489,6 +1500,35 @@ impl AuditEvent {
             routing: None,
             reason,
             decider: DeciderKind::User,
+            count: 1,
+            remembered: None,
+            remembered_as: None,
+            ask_reason: None,
+        }
+    }
+
+    /// The rules answered `ask` with the rule `budget`: the same action, now allowed once, with
+    /// decider `rules` and the budget event that records the answer.
+    pub fn budget_resolution(ask: &AuditEvent, event_id: Uuid) -> Self {
+        Self {
+            audit_id: Uuid::now_v7().to_string(),
+            event_type: DECISION_MADE_EVENT.to_owned(),
+            project_id: ask.project_id.clone(),
+            run_id: ask.run_id.clone(),
+            kind: ask.kind,
+            action_id: ask.action_id.clone(),
+            action_label: ask.action_label.clone(),
+            level: ask.level,
+            dial: ask.dial,
+            outcome: DecisionOutcome::Proceed,
+            escalate: false,
+            choice: Some(ChoiceId::allow_once()),
+            shape: ask.shape.clone(),
+            net_target: None,
+            secret_token: None,
+            routing: None,
+            reason: DecisionReason::budget_rule(event_id),
+            decider: DeciderKind::Rules,
             count: 1,
             remembered: None,
             remembered_as: None,

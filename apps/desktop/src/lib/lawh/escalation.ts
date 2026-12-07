@@ -20,6 +20,54 @@ export interface EscalationContext {
   reviews: { valid: number; expected: number } | null;
   reviewKind: ReviewKind | null;
   reviewId: string | null;
+  /**
+   * Set when Tamma asks before a Juice design and a budget would stop the asking: no budget is
+   * set, or this month's is used up. The card then links to the Juice budget setting.
+   */
+  designBudget?: DesignBudgetAsk | null;
+  /** The ask is before one Juice design: its accept runs exactly that design, once. */
+  designAllow?: boolean;
+  /**
+   * Everything Allow would send for that design, as the designer wrote it (shown apart, never
+   * as Tamma's words): the whole prompt, how many designs, image links, model and reference ids.
+   */
+  designCreate?: DesignCreate | null;
+}
+
+export type DesignBudgetAsk = "none" | "used_up";
+/** Where the Juice budget setting lives: Settings → Agents → Juice budget. */
+export const DESIGN_BUDGET_SETTING = { section: "agents", page: "design-budget" } as const;
+
+/** Only an ask the budget could have answered links to the setting (tammad names the page). */
+function readDesignBudget(evidence: Record<string, unknown>): DesignBudgetAsk | null {
+  const budget = obj(evidence["designBudget"]);
+  const linked = budget["settings"] === `${DESIGN_BUDGET_SETTING.section}/${DESIGN_BUDGET_SETTING.page}`;
+  return linked && (budget["state"] === "none" || budget["state"] === "used_up") ? budget["state"] : null;
+}
+
+export interface DesignCreate {
+  prompt: string;
+  count: number;
+  images: string[];
+  model: string | null;
+  referenceIds: string[];
+}
+
+const strings = (value: unknown): string[] => arr(value).flatMap((v) => (typeof v === "string" && v ? [v] : []));
+
+function readDesignCreate(evidence: Record<string, unknown>): DesignCreate | null {
+  // Only an ask before a Juice design carries `create`, and tammad always writes its prompt
+  // (whole, as Allow sends it) and its count.
+  const raw = obj(evidence["designBudget"])["create"];
+  if (raw === undefined) return null;
+  const create = obj(raw);
+  return {
+    prompt: String(create["prompt"]),
+    count: Number(create["count"]),
+    images: strings(create["images"]),
+    model: text(create["model"]),
+    referenceIds: strings(create["reference_ids"]),
+  };
 }
 
 const legacyTitle = /^Escalated:\s*(.+?)(?:\s+\(([A-Za-z][A-Za-z0-9_]*)\))?$/i;
@@ -66,6 +114,11 @@ export function readEscalation(title: string, subject: unknown, reason?: unknown
     reviewKind: stage?.toLowerCase() === "plan" ? "plan"
       : fields["review_rounds"] !== undefined || stage?.toLowerCase() === "review" ? "diff" : previous?.reviewKind ?? null,
     reviewId: text(evidence["review_id"]) ?? text(fields["review_id"]) ?? previous?.reviewId ?? null,
+    designBudget: readDesignBudget(evidence) ?? previous?.designBudget ?? null,
+    designAllow: evidence["designBudget"] !== null && typeof evidence["designBudget"] === "object"
+      ? true
+      : previous?.designAllow ?? false,
+    designCreate: readDesignCreate(evidence) ?? previous?.designCreate ?? null,
   };
 }
 

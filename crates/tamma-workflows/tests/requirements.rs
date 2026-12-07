@@ -76,7 +76,7 @@ impl Model {
                 json!({"phase": "resolution", "clarifiedRequirement": "Admins export invoices as CSV.", "remainingAmbiguities": [], "resolved": true})
             }
             "write" => json!({"issueId": "local", "criteria": [
-                {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV."},
+                {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
             ], "summary": "Invoice export for admins.", "outOfScope": ["Importing invoices"], "assumptions": []}),
             _ => json!({}),
         }
@@ -752,7 +752,7 @@ fn decisions_that_change_the_tested_behaviour_go_to_the_person_at_any_automation
 fn automation_approves_only_requirements_without_assumptions_unless_the_person_skipped() {
     let written = |assumptions: Value| {
         json!({"issueId": "local", "criteria": [
-            {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV."}],
+            {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
             "summary": "Invoice export.", "outOfScope": [], "assumptions": assumptions})
     };
     // A clear request, but the writer assumes something: the person approves.
@@ -1128,7 +1128,7 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
     model.push(
         "write",
         json!({"issueId": "x", "criteria": [
-        {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC export works."}],
+        {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC export works.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
         "summary": "KIWI-DOC summary.", "outOfScope": [], "assumptions": []}),
     );
     let request =
@@ -1870,7 +1870,7 @@ fn a_cancel_the_server_missed_is_sent_again_and_brain_waits_are_never_automated(
 /// The writer's reply for a document that leaves two points open.
 fn write_with_open_points() -> Value {
     json!({"issueId": "local", "criteria": [
-        {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV."},
+        {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
     ], "summary": "Invoice export for admins.", "outOfScope": [], "assumptions": [],
     "openPoints": ["Should archived invoices be exported?", "Which time zone do the dates use?"]})
 }
@@ -2157,7 +2157,7 @@ const DEFERRED: &str =
 
 fn write_with(assumptions: &[&str]) -> Value {
     json!({"issueId": "local", "criteria": [
-        {"id": "AC-1", "form": "checklist", "statement": "An admin can correct a rate."},
+        {"id": "AC-1", "form": "checklist", "statement": "An admin can correct a rate.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
     ], "summary": "Rate correction.", "outOfScope": [], "assumptions": assumptions, "openPoints": []})
 }
 
@@ -2364,8 +2364,8 @@ fn a_nudge_after_an_escalated_ticket_keeps_its_bugs_and_rules() {
     model.push(
         "write",
         json!({"issueId": "local", "criteria": [
-            {"id": "AC-1", "form": "checklist", "statement": "The totals row counts each refund once."},
-            {"id": "AC-2", "form": "checklist", "statement": "The date filter includes the last day."},
+            {"id": "AC-1", "form": "checklist", "statement": "The totals row counts each refund once.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
+            {"id": "AC-2", "form": "checklist", "statement": "The date filter includes the last day.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]},
         ], "summary": "JPY and CHF entries.", "outOfScope": [], "assumptions": [],
             "openPoints": ["How are converted cents rounded?"]}),
     );

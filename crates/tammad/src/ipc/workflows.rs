@@ -16,6 +16,7 @@
 //! | `orc.agent.request` / `orc.agent.reply` | Agent channel: sub-agent help requests to their project's Tamma, bound to the caller's live turn |
 //! | `orc.tool.<name>` | Tamma's built-in tools (issues, watchers, wake-ups): an agent's token binds the call to its own project; a person calls from Tamma Desktop |
 //! | `governance.dial.get` / `dial.set` / `policy.check` | D4-5 autonomy dial and Action Catalog |
+//! | `governance.design_budget.get` / `set` | The optional Juice budget: used and remaining this month; only the person sets it |
 //! | `governance.tutorial.status` / `tutorial.levels` / `tutorial.complete` | The automation tutorial: nothing runs by itself until it is finished |
 //! | `task.inbox` / `respond` | D4-5 revisioned Task View (first completion wins) |
 //! | `schedule.create` / `list` / `pause` / `resume` / `run_now` / `history` / `trigger` | D4-6 schedule ledger |
@@ -106,6 +107,10 @@ pub(super) fn call(
         "governance.hosts.clear" => wf.governance_hosts_clear(raw, principal),
         "governance.memory.list" => wf.governance_memory_list(raw),
         "governance.memory.remove" => wf.governance_memory_remove(raw, principal),
+        // The optional Juice budget (per project, per calendar month): anyone reads used and
+        // remaining; only the person sets it (see `governance::required_action`).
+        "governance.design_budget.get" => wf.design_budget_get(raw),
+        "governance.design_budget.set" => wf.design_budget_set(raw, principal),
         "task.inbox" => wf.task_inbox(raw),
         "task.respond" => wf.task_respond(raw, principal),
         "schedule.create" => wf.schedule_create(raw, principal),

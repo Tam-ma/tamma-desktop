@@ -412,8 +412,34 @@
   {#if escalation}
     {#if displaySummary}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-summary">{displaySummary}</p>{/if}
     {#if reason && reason !== displaySummary && reason !== displayTitle}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-reason">{reason}</p>{/if}
+    {#if escalation.designBudget}
+      <p class="mt-1 text-muted" data-testid="decision-design-budget">
+        {i18n.t(escalation.designBudget === "used_up" ? "designBudget.card.usedUp" : "designBudget.card.none")}
+        <button type="button" class="underline hover:text-fg" data-testid="decision-design-budget-link" onclick={() => ui.openDesignBudget(decision.projectId)}>{i18n.t("designBudget.card.link")}</button>
+      </p>
+    {/if}
     {#if question && displaySummary !== question}
       <p class="mt-1 whitespace-pre-wrap break-words font-medium">{question}</p>
+    {/if}
+    {#if escalation.designCreate}
+      {@const create = escalation.designCreate}
+      <!-- What Allow sends, in the designer's words, apart from Tamma's question. -->
+      <figure class="mt-2" data-testid="decision-design-prompt">
+        <figcaption class="text-muted">{i18n.t("designBudget.card.prompt")}</figcaption>
+        <blockquote class="mt-1 whitespace-pre-wrap break-words border-s-2 border-border ps-2 text-muted" dir="auto" data-testid="decision-design-prompt-text">{create.prompt}</blockquote>
+        <p class="mt-1 text-muted" data-testid="decision-design-count">{i18n.t("designBudget.card.count", { count: create.count })}</p>
+        {#if create.images.length}
+          <p class="mt-1 text-muted">{i18n.t("designBudget.card.images")}</p>
+          <ul class="ps-4 list-disc text-muted" data-testid="decision-design-images">
+            <!-- By position: Allow sends a repeated link as given, so it is listed each time. -->
+            {#each create.images as link, i (i)}
+              <li class="break-all" dir="ltr">{link}</li>
+            {/each}
+          </ul>
+        {/if}
+        {#if create.model}<p class="mt-1 text-muted" data-testid="decision-design-model">{i18n.t("designBudget.card.model", { model: create.model })}</p>{/if}
+        {#if create.referenceIds.length}<p class="mt-1 break-all text-muted" data-testid="decision-design-references">{i18n.t("designBudget.card.references", { ids: create.referenceIds.join(", ") })}</p>{/if}
+      </figure>
     {/if}
     {#if escalation.issues.length}
       <h4 class="mt-2 font-semibold">{i18n.t("decision.escalation.openIssues")}</h4>
@@ -765,11 +791,13 @@
                   ? i18n.t("decision.recording")
                   : isRequestChangesReview && o.id === "accept"
                     ? i18n.t(reviewKind === "plan" ? "decision.acceptAnywayPlan" : "decision.acceptAnyway")
+                  : escalation?.designAllow && o.id === "accept"
+                    ? i18n.t("designBudget.card.allow")
                   : escalation?.question && o.id === "request_revision"
                     ? i18n.t("decision.escalation.reply")
                   : questions.length && o.id === "request_revision"
                     ? i18n.t("decision.clarifyReply")
-                    : o.label}
+                    : optionLabel(decision, o)}
               </button>
             {/each}
           </div>

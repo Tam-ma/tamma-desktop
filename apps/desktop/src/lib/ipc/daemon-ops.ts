@@ -46,6 +46,10 @@ export type DaemonOp =
   // removing one so Tamma asks again for that shape. Desktop only.
   | { op: "governance_memory_list"; project_id?: string }
   | { op: "governance_memory_remove"; entry_id: string }
+  // Settings → Agents → Juice budget: US dollars the designer may spend per project, per
+  // calendar month (UTC), without asking. 0 turns it off. Only the person sets it.
+  | { op: "governance_design_budget_get"; project_id: string }
+  | { op: "governance_design_budget_set"; project_id: string; usd: number }
   // Settings → Storage: what Tamma keeps and how big each part is. Reading is cached and
   // measured in the background; a clear shows its preview first and needs the person.
   | { op: "storage_report" }

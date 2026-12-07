@@ -845,6 +845,7 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
         Some(ReasonCode::OutsideProject) => {
             "this changes another project; that project's own thread does it instead".into()
         }
+        Some(ReasonCode::BudgetRule) => "your monthly Juice budget answered this".into(),
         Some(ReasonCode::ActionMissing) => {
             "Tamma does not know this command yet (ACTION.MISSING), so it asks you".into()
         }

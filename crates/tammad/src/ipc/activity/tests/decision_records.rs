@@ -127,6 +127,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
         OutsideProject,
         ActionMissing,
         RememberedDecision,
+        BudgetRule,
         OrchestratorAllowed,
         OrchestratorRefused,
     ];
@@ -193,6 +194,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
                 "Tamma does not know this command yet (ACTION.MISSING), so it asks you"
             }
             RememberedDecision => "answered from a decision you remembered for this project",
+            BudgetRule => "your monthly Juice budget answered this",
             OrchestratorAllowed => "Tamma allowed it for the agent because it fits the step",
             OrchestratorRefused => {
                 "Tamma refused it for the agent because it does not fit the step"

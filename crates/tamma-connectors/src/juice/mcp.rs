@@ -62,8 +62,24 @@ impl McpHttp<'_> {
         body: &Value,
         timeout: Duration,
     ) -> Result<HttpResponse, JuiceError> {
-        let response = self
-            .transport
+        let response = self.send(bearer, session, body, timeout)?;
+        if response.is_success() {
+            Ok(response)
+        } else {
+            Err(http_error(&response))
+        }
+    }
+
+    /// Sends one message and returns whatever came back. An error here means no reply came:
+    /// Juice was not reached (`Unavailable`), or the reply was lost after sending.
+    fn send(
+        &self,
+        bearer: &str,
+        session: &Session,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<HttpResponse, JuiceError> {
+        self.transport
             .send_with_timeout(&self.request(bearer, session, body), timeout)
             .map_err(|error| match error {
                 // Sent, but no usable reply: Juice may have acted on it.
@@ -71,12 +87,7 @@ impl McpHttp<'_> {
                     JuiceError::new(JuiceFailure::OutcomeUnknown)
                 }
                 TransportError::Offline(_) => JuiceError::new(JuiceFailure::Unavailable),
-            })?;
-        if response.is_success() {
-            Ok(response)
-        } else {
-            Err(http_error(&response))
-        }
+            })
     }
 
     /// Opens the session: `initialize`, then the `notifications/initialized` notice.
@@ -113,6 +124,9 @@ impl McpHttp<'_> {
     }
 
     /// Calls one tool and returns its value (the structured content, or the JSON in its text).
+    /// For a call that spends (`spends`), any reply that is not a definite "nothing was
+    /// done" is `OutcomeUnknown`: an unreadable page or a server error may come after Juice
+    /// made the design and charged for it.
     pub(crate) fn call_tool(
         &self,
         bearer: &str,
@@ -120,6 +134,7 @@ impl McpHttp<'_> {
         name: &str,
         arguments: &Value,
         timeout: Duration,
+        spends: bool,
     ) -> Result<Value, JuiceError> {
         let call = json!({
             "jsonrpc": "2.0",
@@ -127,8 +142,17 @@ impl McpHttp<'_> {
             "method": "tools/call",
             "params": {"name": name, "arguments": arguments},
         });
-        let response = self.post(bearer, session, &call, timeout)?;
-        tool_value(&rpc_result(&response, 1)?)
+        let response = self.send(bearer, session, &call, timeout)?;
+        let answer = if response.is_success() {
+            rpc_result(&response, 1).and_then(|result| tool_value(&result))
+        } else {
+            Err(http_error(&response))
+        };
+        if spends {
+            answer.map_err(sent_and_unclear)
+        } else {
+            answer
+        }
     }
 }
 
@@ -139,6 +163,21 @@ pub(crate) fn nothing_was_done(error: JuiceError) -> JuiceError {
         JuiceError::new(JuiceFailure::Unavailable)
     } else {
         error
+    }
+}
+
+/// A spending call was sent and Juice replied: only a definite refusal (401, 402, 403, 429,
+/// or an invalid request: 400, 413, 422) says nothing was made. Anything else may follow a
+/// design Juice made and charged for.
+pub(crate) fn sent_and_unclear(error: JuiceError) -> JuiceError {
+    match error.failure {
+        JuiceFailure::NotSignedIn
+        | JuiceFailure::OutOfCredits
+        | JuiceFailure::PromptRefused
+        | JuiceFailure::AccessDisabled
+        | JuiceFailure::TooManyJobs
+        | JuiceFailure::InvalidRequest => error,
+        _ => JuiceError::new(JuiceFailure::OutcomeUnknown),
     }
 }
 
@@ -345,7 +384,7 @@ mod tests {
             }
         );
         let value = mcp
-            .call_tool("tok", &session, "get_account", &json!({}), T)
+            .call_tool("tok", &session, "get_account", &json!({}), T, false)
             .unwrap();
         assert_eq!(value, json!({"credits": 3}));
 
@@ -431,10 +470,81 @@ mod tests {
                 url: "https://x/mcp",
             };
             let e = mcp
-                .call_tool("t", &Session::default(), "x", &json!({}), T)
+                .call_tool("t", &Session::default(), "x", &json!({}), T, false)
                 .unwrap_err();
             assert_eq!(e.failure, failure);
             assert_eq!(e.detail["retry_after_secs"].as_u64(), retry);
+        }
+    }
+
+    #[test]
+    fn a_spending_call_that_got_an_unclear_reply_is_outcome_unknown() {
+        let tool_error = |code: &str| {
+            HttpResponse::new(
+                200,
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true,
+                    "content": [{"type": "text", "text": json!({"error": {"code": code}}).to_string()}]}})
+                .to_string(),
+            )
+        };
+        let cases: Vec<(Result<HttpResponse, TransportError>, JuiceFailure)> = vec![
+            // Juice may have made it: a gateway page, a server error, an unreadable answer.
+            (
+                Ok(HttpResponse::new(200, "<html>gateway page</html>")),
+                JuiceFailure::OutcomeUnknown,
+            ),
+            (
+                Ok(HttpResponse::new(500, "<html>")),
+                JuiceFailure::OutcomeUnknown,
+            ),
+            (Ok(HttpResponse::new(503, "")), JuiceFailure::OutcomeUnknown),
+            (
+                Ok(tool_error("INTERNAL_ERROR")),
+                JuiceFailure::OutcomeUnknown,
+            ),
+            (
+                Err(TransportError::LostAfterSend("reset".into())),
+                JuiceFailure::OutcomeUnknown,
+            ),
+            // Definite refusals: nothing was made.
+            (Ok(HttpResponse::new(401, "")), JuiceFailure::NotSignedIn),
+            (
+                Ok(tool_error("INSUFFICIENT_FUNDS")),
+                JuiceFailure::OutOfCredits,
+            ),
+            (Ok(HttpResponse::new(403, "")), JuiceFailure::PromptRefused),
+            (
+                Ok(tool_error("PLATFORM_ACCESS_DISABLED")),
+                JuiceFailure::AccessDisabled,
+            ),
+            (Ok(HttpResponse::new(429, "")), JuiceFailure::TooManyJobs),
+            (Ok(HttpResponse::new(400, "")), JuiceFailure::InvalidRequest),
+            (Ok(HttpResponse::new(413, "")), JuiceFailure::InvalidRequest),
+            (Ok(HttpResponse::new(422, "")), JuiceFailure::InvalidRequest),
+            // Never sent.
+            (
+                Err(TransportError::Offline("down".into())),
+                JuiceFailure::Unavailable,
+            ),
+        ];
+        for (reply, failure) in cases {
+            let shown = format!("{reply:?}");
+            let script = Script::new(vec![reply]);
+            let mcp = McpHttp {
+                transport: &script,
+                url: "https://x/mcp",
+            };
+            let e = mcp
+                .call_tool(
+                    "t",
+                    &Session::default(),
+                    "create_generation",
+                    &json!({}),
+                    T,
+                    true,
+                )
+                .unwrap_err();
+            assert_eq!(e.failure, failure, "{shown}");
         }
     }
 
