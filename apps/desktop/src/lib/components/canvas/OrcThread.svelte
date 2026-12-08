@@ -27,29 +27,9 @@
   // The rows waiting on the person. One that newly waits (a card arrives, or a run stops to
   // ask) is brought into view, whatever its time; a card that stops waiting never moves the view.
   const waiting = $derived(waitingRows(items));
-  const DEFAULT_COMPOSER_HEIGHT = 96;
-  let composerWrap = $state<HTMLDivElement | null>(null);
-  let composerHeight = $state(DEFAULT_COMPOSER_HEIGHT);
-
-  function readComposerHeight(el: HTMLElement, entry?: ResizeObserverEntry): number {
-    const borderBox = entry?.borderBoxSize?.[0]?.blockSize;
-    const contentBox = entry?.contentRect?.height;
-    const rectHeight = el.getBoundingClientRect?.().height ?? 0;
-    const measured = borderBox || contentBox || rectHeight;
-    return measured > 0 ? Math.ceil(measured) : DEFAULT_COMPOSER_HEIGHT;
-  }
-
-  $effect(() => {
-    const el = composerWrap;
-    if (!el) return;
-    composerHeight = readComposerHeight(el);
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver((entries) => {
-      composerHeight = readComposerHeight(el, entries[0]);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  });
+  // The docked composer sits below the stream, not over it, so the thread needs only a little
+  // breathing room above the composer's divider, not room for the whole box.
+  const COMPOSER_CLEARANCE_PX = 24;
 
   // Opening a thread picks up its requirements runs where they stopped (once per thread and
   // tammad instance).
@@ -88,7 +68,7 @@
     {#key projectId}
       <VirtualStream {items} label={i18n.t("chat.message")} class="pt-2" testId="orc-stream"
         estimateSize={52}
-        bottomPadding={composerHeight}
+        bottomPadding={COMPOSER_CLEARANCE_PX}
         resetScrollKey={daemon.projectSelectSeq}
         {waiting}
         scrollToId={ui.jumpTarget}
@@ -104,7 +84,7 @@
       </VirtualStream>
     {/key}
   {/if}
-  <div bind:this={composerWrap} class="shrink-0" data-testid="composer-container">
+  <div class="shrink-0" data-testid="composer-container">
     <Composer />
   </div>
 </div>

@@ -207,7 +207,7 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(state.failover.map((f) => f.reason)).toEqual(["exhausted", "error", "recovered"]);
   });
 
-  it("3: OrcThread tracks composer height via ResizeObserver and updates VirtualStream bottomPadding dynamically", async () => {
+  it("3: the docked composer sits below the stream, so the thread keeps a small fixed clearance that does not grow with the box", async () => {
     vi.useFakeTimers();
 
     const observers = new Map<Element, ResizeObserverCallback>();
@@ -259,9 +259,12 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     const composerWrap = screen.getByTestId("composer-container");
     const spacer = stream.firstElementChild as HTMLDivElement;
 
-    // Fallback >= 96px when jsdom reports 0 height, and no redundant hardcoded pb-6 class.
-    expect(Number(stream.getAttribute("data-bottom-padding"))).toBeGreaterThanOrEqual(96);
+    // A small breathing gap above the composer's divider, not room for the whole box, and no hardcoded pb-6.
+    expect(Number(stream.getAttribute("data-bottom-padding"))).toBe(24);
     expect(stream.className).not.toMatch(/\bpb-6\b/);
+    // The composer is the stream's sibling in the column (not laid over it), so its height is not tracked.
+    expect(composerWrap.previousElementSibling?.contains(stream)).toBe(true);
+    expect(observers.has(composerWrap)).toBe(false);
 
     async function settle() {
       await tick();
@@ -271,36 +274,20 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     }
     await settle();
 
-    const initialPadding = Number(stream.getAttribute("data-bottom-padding"));
     const initialSpacerHeight = parseFloat(spacer.style.height);
     expect(screen.getByText("Conversation message 39")).toBeInTheDocument();
     expect(stream.scrollTop).toBe(stream.scrollHeight - stream.clientHeight);
 
-    // Simulate composer growing (e.g., multiline input or usage limits card opening) from 96 -> 220px.
-    // Viewport shrinks 600 -> 476px; effectiveBottomPadding is bounded to <= 40% of viewport (190px).
-    const composerCb = observers.get(composerWrap);
-    expect(composerCb).toBeDefined();
+    // The composer grows (multiline input, a card above it): the stream's viewport shrinks 600 -> 476px.
     mockClientHeight = 476;
-    composerCb!(
-      [
-        {
-          target: composerWrap,
-          contentRect: { height: 220 } as DOMRectReadOnly,
-          borderBoxSize: [{ blockSize: 220, inlineSize: 600 }] as unknown as ReadonlyArray<ResizeObserverSize>,
-          contentBoxSize: [{ blockSize: 220, inlineSize: 600 }] as unknown as ReadonlyArray<ResizeObserverSize>,
-          devicePixelContentBoxSize: [],
-        },
-      ],
-      {} as ResizeObserver,
-    );
+    observers.get(stream)?.([], {} as ResizeObserver);
     flushSync();
     await settle();
 
-    const expectedCappedPad = Math.min(220, Math.floor(476 * 0.4));
-    expect(stream.getAttribute("data-bottom-padding")).toBe(String(expectedCappedPad));
-    // Spacer height increases by exact bounded padding delta (no double-padding).
-    expect(parseFloat(spacer.style.height)).toBe(initialSpacerHeight + (expectedCappedPad - initialPadding));
-    // Stream stays cleanly pinned to the bottom with the last item visible.
+    // The clearance stays the same: no extra empty gap above the composer.
+    expect(stream.getAttribute("data-bottom-padding")).toBe("24");
+    expect(parseFloat(spacer.style.height)).toBe(initialSpacerHeight);
+    // Stream stays pinned to the bottom with the last item visible.
     expect(stream.scrollTop).toBe(stream.scrollHeight - stream.clientHeight);
     expect(screen.getByText("Conversation message 39")).toBeInTheDocument();
   });
@@ -372,9 +359,9 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(scrollWrites).toEqual([]);
     expect(scrollToSpy).not.toHaveBeenCalled();
 
-    // Last item sits fully above the composer clearance (paddingEnd = composerHeight >= 96px).
+    // Last item sits fully above the docked composer, with the small fixed clearance below it.
     const pad = Number(stream.getAttribute("data-bottom-padding"));
-    expect(pad).toBeGreaterThanOrEqual(96);
+    expect(pad).toBe(24);
     expect(screen.getByText("Conversation message 29")).toBeInTheDocument();
 
     // When a NEW message arrives while the reader is at the tail, the stream follows it to the new end.
@@ -771,7 +758,7 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     for (const t of timers) clearTimeout(t);
   });
 
-  it("9 (Finding 4): small viewport (220px) with tall composer (220px) bounds bottomPadding so last row remains fully visible inside viewport", async () => {
+  it("9 (Finding 4): small viewport (220px) with a tall requested bottomPadding (220px) bounds it so last row remains fully visible inside viewport", async () => {
     vi.useFakeTimers();
 
     const observers = new Map<Element, ResizeObserverCallback[]>();
@@ -823,31 +810,19 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
       scrollOffsets.set(this, value);
     });
 
-    Object.assign(daemon.state, initialDaemonState());
-    daemon.state.activeProjectId = "p1";
-    daemon.state.threads["p1"] = Array.from({ length: 30 }, (_, i) => makeMessage(i));
+    type Row = { id: string; text: string };
+    const row = createRawSnippet<[Row]>((item) => ({
+      render: () => `<p class="row">${item().text}</p>`,
+    }));
+    const items: Row[] = Array.from({ length: 30 }, (_, i) => ({ id: `m${i}`, text: `Conversation message ${i}` }));
 
-    render(OrcThread);
+    // VirtualStream caps whatever clearance it is asked for (as tall as the whole viewport here).
+    render(VirtualStream<Row>, {
+      props: { items, row, label: "stream", followTail: true, estimateSize: 52, bottomPadding: 220, testId: "orc-stream" },
+    });
     flushSync();
 
     const stream = screen.getByTestId("orc-stream");
-    const composerWrap = screen.getByTestId("composer-container");
-
-    // Composer grows to 220px (same height as the entire 220px scroll viewport).
-    for (const cb of observers.get(composerWrap) ?? []) {
-      cb(
-        [
-          {
-            target: composerWrap,
-            contentRect: { height: 220 } as DOMRectReadOnly,
-            borderBoxSize: [{ blockSize: 220, inlineSize: 600 }] as unknown as ReadonlyArray<ResizeObserverSize>,
-            contentBoxSize: [{ blockSize: 220, inlineSize: 600 }] as unknown as ReadonlyArray<ResizeObserverSize>,
-            devicePixelContentBoxSize: [],
-          },
-        ],
-        {} as ResizeObserver,
-      );
-    }
     flushSync();
     await tick();
     await vi.advanceTimersByTimeAsync(80);
