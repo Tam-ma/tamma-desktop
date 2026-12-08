@@ -7587,13 +7587,20 @@ fn evaluate_env_assignments(
     best
 }
 
+/// Text rebuilt from a command's own bytes, copied in order with whole parts left out at ASCII
+/// boundaries: still the UTF-8 it was. Each byte is copied, never cast to a `char` (a byte of a
+/// multi-byte character would become another character: `\u{202e}` read as `â\u{80}®`).
+fn rebuilt_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Extracts shell function definitions (`name() { body; }`, `name () { body; }`,
 /// `function name { body; }`, `function name() { body; }`, or `( body )` bodies), returning
 /// `(remaining_command, Vec<(fn_name, fn_body)>)` so function headers never misparse as
 /// invocations (e.g. `cat () { rm -rf ../x; }; cat`).
 fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, String)>) {
     let bytes = command.as_bytes();
-    let mut remaining = String::with_capacity(command.len());
+    let mut remaining: Vec<u8> = Vec::with_capacity(command.len());
     let mut defs = Vec::new();
     let mut i = 0usize;
     let mut at_stmt_start = true;
@@ -7606,7 +7613,7 @@ fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, Strin
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
-            remaining.push(b as char);
+            remaining.push(b);
             if b == b'\'' {
                 in_single = false;
             }
@@ -7615,15 +7622,15 @@ fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, Strin
         }
         if !in_double && b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
             if let Some(end) = skip_ansi_c_single_quote(bytes, i) {
-                remaining.push_str(&command[i..end]);
+                remaining.extend_from_slice(&bytes[i..end]);
                 at_stmt_start = false;
                 i = end;
                 continue;
             }
         }
         if b == b'\\' && i + 1 < bytes.len() {
-            remaining.push(b as char);
-            remaining.push(bytes[i + 1] as char);
+            remaining.push(b);
+            remaining.push(bytes[i + 1]);
             at_stmt_start = false;
             i += 2;
             continue;
@@ -7631,14 +7638,14 @@ fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, Strin
         if !in_double && b == b'\'' {
             in_single = true;
             at_stmt_start = false;
-            remaining.push(b as char);
+            remaining.push(b);
             i += 1;
             continue;
         }
         if b == b'"' {
             in_double = !in_double;
             at_stmt_start = false;
-            remaining.push(b as char);
+            remaining.push(b);
             i += 1;
             continue;
         }
@@ -7653,14 +7660,14 @@ fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, Strin
                 try_parse_function_def(command, k, is_fn_ident_byte)
             {
                 defs.push((fn_name, body));
-                remaining.push_str(&command[i..k]);
+                remaining.extend_from_slice(&bytes[i..k]);
                 i = end_idx;
                 at_stmt_start = true;
                 continue;
             }
         }
 
-        remaining.push(b as char);
+        remaining.push(b);
         if !in_double {
             if matches!(b, b';' | b'\n' | b'&' | b'|') {
                 at_stmt_start = true;
@@ -7671,7 +7678,7 @@ fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, Strin
         i += 1;
     }
 
-    (remaining, defs)
+    (rebuilt_text(remaining), defs)
 }
 
 fn try_parse_function_def<F: Fn(u8) -> bool>(
@@ -7796,7 +7803,7 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
         return (command.to_owned(), Vec::new(), false);
     }
     let bytes = command.as_bytes();
-    let mut remaining = String::with_capacity(command.len());
+    let mut remaining: Vec<u8> = Vec::with_capacity(command.len());
     let mut bodies = Vec::new();
     let mut malformed = false;
     let mut i = 0usize;
@@ -7807,7 +7814,7 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
-            remaining.push(b as char);
+            remaining.push(b);
             if b == b'\'' {
                 in_single = false;
             }
@@ -7816,15 +7823,15 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
         }
         if !in_double && b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
             if let Some(end) = skip_ansi_c_single_quote(bytes, i) {
-                remaining.push_str(&command[i..end]);
+                remaining.extend_from_slice(&bytes[i..end]);
                 at_stmt_start = false;
                 i = end;
                 continue;
             }
         }
         if b == b'\\' && i + 1 < bytes.len() {
-            remaining.push(b as char);
-            remaining.push(bytes[i + 1] as char);
+            remaining.push(b);
+            remaining.push(bytes[i + 1]);
             at_stmt_start = false;
             i += 2;
             continue;
@@ -7832,14 +7839,14 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
         if !in_double && b == b'\'' {
             in_single = true;
             at_stmt_start = false;
-            remaining.push(b as char);
+            remaining.push(b);
             i += 1;
             continue;
         }
         if b == b'"' {
             in_double = !in_double;
             at_stmt_start = false;
-            remaining.push(b as char);
+            remaining.push(b);
             i += 1;
             continue;
         }
@@ -7855,7 +7862,7 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
                 match parse_case_block(command, k) {
                     Some((block_bodies, end_idx)) => {
                         bodies.extend(block_bodies);
-                        remaining.push_str(&command[i..k]);
+                        remaining.extend_from_slice(&bytes[i..k]);
                         i = end_idx;
                         at_stmt_start = true;
                         continue;
@@ -7868,7 +7875,7 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
             }
         }
 
-        remaining.push(b as char);
+        remaining.push(b);
         if !in_double {
             if matches!(b, b';' | b'\n' | b'&' | b'|') {
                 at_stmt_start = true;
@@ -7879,7 +7886,7 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
         i += 1;
     }
 
-    (remaining, bodies, malformed)
+    (rebuilt_text(remaining), bodies, malformed)
 }
 
 fn parse_case_block(command: &str, start: usize) -> Option<(Vec<String>, usize)> {
@@ -11758,10 +11765,10 @@ fn extract_osascript_shell_scripts(argv: &[String]) -> Vec<String> {
             }
             if let Some(&q) = bytes.get(k).filter(|&&b| b == b'"' || b == b'\'') {
                 k += 1;
-                let mut extracted = String::new();
+                let mut extracted: Vec<u8> = Vec::new();
                 while k < bytes.len() {
                     if bytes[k] == b'\\' && k + 1 < bytes.len() {
-                        extracted.push(bytes[k + 1] as char);
+                        extracted.push(bytes[k + 1]);
                         k += 2;
                         continue;
                     }
@@ -11769,9 +11776,10 @@ fn extract_osascript_shell_scripts(argv: &[String]) -> Vec<String> {
                         k += 1;
                         break;
                     }
-                    extracted.push(bytes[k] as char);
+                    extracted.push(bytes[k]);
                     k += 1;
                 }
+                let extracted = rebuilt_text(extracted);
                 if !extracted.trim().is_empty() {
                     out.push(extracted);
                 }
@@ -21430,103 +21438,56 @@ mod tests {
 
     /// A name with a hidden direction mark (U+202E) is a plain name in the run, on every OS:
     /// `ls '\u{202e}x'` is the read `ls x` is. The model is not shown such a call (the
-    /// Orchestrator withholds it), but the rules read it as written. On failure each layer of
-    /// the classifier is run on the context it prepares, to show where the name is refused.
+    /// Orchestrator withholds it), but the rules read it as written.
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_name_with_a_direction_mark_is_a_plain_name_in_the_run() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let ctx = MatchContext::for_run(&root);
-        let map = CommandMap::builtin_ref();
-        let matrix = shipped_matrix();
-        for name in ["x", "\u{202e}x"] {
-            let command = format!("ls '{name}'");
+        for name in ["x", "\u{202e}x", "caf\u{e9}", "\u{6587}\u{4ef6}"] {
             let cls = classify_call_with_map(
-                matrix,
+                shipped_matrix(),
                 &ctx,
                 &ToolCall::Bash {
-                    command: command.clone(),
+                    command: format!("ls '{name}'"),
                 },
-                map,
+                CommandMap::builtin_ref(),
                 &ShippedLevels,
             );
-            let layers = || {
-                let shown = |c: &Classification| {
-                    format!(
-                        "{} {} {:?}",
-                        c.action_id,
-                        c.level,
-                        c.command_shape.as_ref().map(|s| s.rejection_reason)
-                    )
-                };
-                let budget = |c: &MatchContext| {
-                    c.eval_state
-                        .lock()
-                        .map(|s| (s.total_path_evals, s.budget_exceeded))
-                        .ok()
-                };
-                let facts = FactSet::default();
-                let p = ctx.prepare_for_classification();
-                let host = MatcherFormHost {
-                    matrix,
-                    eff_ctx: &p,
-                    facts: &facts,
-                    cmd_env: &[],
-                    is_pipe_rhs: false,
-                    has_redirections: false,
-                    is_push: false,
-                };
-                let argv = vec!["ls".to_owned(), name.to_owned()];
-                let mut out = vec![
-                    format!("prepared cwd {:?} run {:?}", p.cwd, p.run_root),
-                    format!(
-                        "check {} read {}",
-                        host.validate_path_in_project(name, false, false, true),
-                        classify_read(matrix, &p, name, &ShippedLevels).level
-                    ),
-                    format!("map {:?}", map.match_segment("ls", &argv, &host)),
-                ];
-                let (segments, _) = split_shell_segments(&command);
-                for seg in &segments {
-                    out.push(format!(
-                        "segment {:?} argv {:?}",
-                        seg.text,
-                        parse_segment_redirects(&seg.text).argv
-                    ));
-                }
-                let p = ctx.prepare_for_classification();
-                let c = classify_bash_segment(
-                    matrix,
-                    &p,
-                    &command,
-                    false,
-                    &BTreeSet::new(),
-                    map,
-                    &ShippedLevels,
-                    0,
-                );
-                out.push(format!("segment {} budget {:?}", shown(&c), budget(&p)));
-                let p = ctx.prepare_for_classification();
-                let c = classify_bash_depth(matrix, &p, &command, map, &ShippedLevels, 0);
-                out.push(format!("within {} budget {:?}", shown(&c), budget(&p)));
-                let p = ctx.prepare_for_classification();
-                let c = classify_bash(matrix, &p, &command, map, &ShippedLevels);
-                out.push(format!("bash {} budget {:?}", shown(&c), budget(&p)));
-                out
-            };
-            let words: Vec<_> = cls
-                .part_decisions
-                .iter()
-                .map(|p| (p.command.clone(), p.reason.clone(), p.positionals.clone()))
-                .collect();
             assert_eq!(
                 (cls.action_id.as_str(), cls.level),
                 ("fs.read", 0),
-                "{name:?} in {root:?}: parts {words:?}, layers {:#?}",
-                layers()
+                "{name:?}: {:?}",
+                cls.part_decisions
             );
         }
+    }
+
+    /// The passes that take shell functions, `case` blocks and AppleScript's shell scripts out
+    /// of a line keep every other character as written. Copying a UTF-8 byte as a `char` made
+    /// `\u{202e}` the three characters `â\u{80}®`; U+0080 is a control character, which
+    /// Windows can't place in a file name, so the name was read as outside the run there.
+    #[test]
+    fn the_shell_rewrites_keep_text_that_is_not_ascii() {
+        let plain = "ls \"caf\u{e9}\" \\\u{e9}t\u{e9} '\u{202e}x' \u{6587}";
+        assert_eq!(extract_and_strip_function_defs(plain).0, plain);
+        let (rest, defs) = extract_and_strip_function_defs("f() { :; }; ls '\u{202e}x'");
+        assert_eq!(defs.len(), 1);
+        assert!(rest.ends_with("; ls '\u{202e}x'"), "{rest:?}");
+        let (rest, bodies, malformed) =
+            extract_and_strip_case_blocks("case a in a) ls '\u{202e}x';; esac; cat '\u{e9}'");
+        assert!(!malformed);
+        assert_eq!(bodies, vec!["ls '\u{202e}x'".to_owned()]);
+        assert!(rest.ends_with("; cat '\u{e9}'"), "{rest:?}");
+        assert_eq!(
+            extract_osascript_shell_scripts(&[
+                "osascript".into(),
+                "-e".into(),
+                "do shell script \"ls \u{202e}x \\\u{e9}\"".into(),
+            ]),
+            vec!["ls \u{202e}x \u{e9}".to_owned()]
+        );
     }
 
     #[test]
