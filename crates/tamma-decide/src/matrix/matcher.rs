@@ -6487,8 +6487,18 @@ fn redirect_parts(
 ) {
     let parsed = parse_segment_redirects(text);
     for target in parsed.output_targets.iter().take(8) {
-        let Some(quoted) = shlex::try_quote(target).ok() else {
+        // Single quotes keep every byte as written. shlex would double-quote a `\` and double
+        // it (`"C:\\x"`), which a Windows path reader then takes as two separators.
+        if target.contains('\0') {
             continue;
+        }
+        let quoted = if target.contains('\'') {
+            match shlex::try_quote(target) {
+                Ok(q) => q.into_owned(),
+                Err(_) => continue,
+            }
+        } else {
+            format!("'{target}'")
         };
         let cls = classify_bash_depth(matrix, ctx, &format!(": > {quoted}"), map, resolver, 0);
         parts.push(PartDecision {
@@ -13526,10 +13536,15 @@ fn classify_bash_segment_inner(
     // require a non-empty verified CommandMap so an empty map fails closed on every shell command.
     // A confirmed command counts only in the run folder itself: in a subfolder (`cd sub && npm
     // test`) it would run a `package.json` or `Makefile` the agent may have written there.
+    // Asked for every segment: the classification's cache looks each folder up once.
+    let canonical = |p: &Path| {
+        ctx.cached_canonicalize(p)
+            .unwrap_or_else(|| tamma_core::paths::simplified(p).to_path_buf())
+    };
     let at_run_root = ctx.run_root.as_deref().is_some_and(|root| {
-        ctx.cwd.as_deref().is_none_or(|c| {
-            canonicalize_if_exists(c.to_path_buf()) == canonicalize_if_exists(root.to_path_buf())
-        })
+        ctx.cwd
+            .as_deref()
+            .is_none_or(|c| canonical(c) == canonical(root))
     });
     let exact_test_matched = !map.is_empty()
         && at_run_root

@@ -329,7 +329,18 @@ fn a_busy_judge_or_a_withheld_call_goes_to_the_person() {
             RouteRule::GuardTriage,
             "{}: {:?}",
             req.input,
-            policy.classify_decision("p", "r", Some(&root), req).action
+            policy
+                .classify_decision("p", "r", Some(&root), req)
+                .action
+                .parts
+                .iter()
+                .map(|p| (
+                    p.command.clone(),
+                    p.action_id.clone(),
+                    p.level,
+                    p.reason.clone()
+                ))
+                .collect::<Vec<_>>()
         );
         f(&ask);
     };

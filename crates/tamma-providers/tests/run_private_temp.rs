@@ -100,11 +100,7 @@ fn run_temp_inside_state_root_allows_reads_and_writes_and_blocks_escapes() {
         );
         assert!(
             policy.allows(Some(&run.wt), &r),
-            "should auto-allow run temp command at dial 75: {cmd}: {:?}",
-            policy
-                .classify_decision("", "", Some(&run.wt), &r)
-                .action
-                .parts
+            "should auto-allow run temp command at dial 75: {cmd}"
         );
     }
 
