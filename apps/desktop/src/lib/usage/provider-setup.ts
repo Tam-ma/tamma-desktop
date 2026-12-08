@@ -269,6 +269,8 @@ export interface TurnStreamEvent {
   isError?: boolean;
   /** `net_caller_info`: a site asked for caller info and went on a list (H6). */
   netCallerInfo?: { list: "warn" | "block"; reason: string; sites: number };
+  /** `store_write_failed`: the store keeps refusing answered approvals' records; `waiting` are kept (#590). */
+  storeWriteFailed?: { waiting: number };
 }
 
 /** H6: one caller-info card (no host: the event names none). */
@@ -395,6 +397,9 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       if (type === "net_caller_info") {
         const list = ev["list"] === "block" ? "block" : "warn";
         return { seq: n(e["seq"]), type, text: null, netCallerInfo: { list, reason: s(ev["reason"]), sites: Math.max(1, n(ev["sites"])) } };
+      }
+      if (type === "store_write_failed") {
+        return { seq: n(e["seq"]), type, text: null, storeWriteFailed: { waiting: n(ev["waiting"]) } };
       }
       return { seq: n(e["seq"]), type, text };
     }),
