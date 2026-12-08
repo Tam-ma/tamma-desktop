@@ -2000,12 +2000,28 @@ impl Workflows {
             cloud_enabled,
             original_request,
             asked_from,
+            new_request,
         } = start;
         if call.tool == JEV_DECIDE {
             return self.orc_jev_decide(project, call, chat, root);
         }
+        // A Tamma turn never starts a second flow beside the thread's open requirements run;
+        // the reply goes to that run. Only the person's "new request" starts separate work
+        // (#529). A dry run lands nothing, so it may still preview. The start re-checks in its
+        // own transaction, as does a start card's.
+        let busy_thread = (starts_work(&call.tool) && !new_request && call.args["dry_run"] != true)
+            .then(|| crate::requirements::driver::project_thread(project));
+        if let Some(thread) = &busy_thread {
+            if let Err(e) = self.read(|c| {
+                crate::requirements::driver::refuse_if_requirements_open(c, project, thread)
+            }) {
+                return requirements_open_refused(&call.tool, &e).unwrap_or_else(
+                    || json!({"tool": call.tool, "status": "failed", "reason": e.message}),
+                );
+            }
+        }
         if let Some(tool) = crate::tools::builtin_tool(&call.tool) {
-            return self.orc_builtin_tool(orc_id, project, tool, call);
+            return self.orc_builtin_tool(orc_id, project, tool, call, busy_thread.as_deref());
         }
         let Some((name, action, _, _)) = TOOLS.iter().find(|(n, ..)| *n == call.tool) else {
             return json!({"tool": call.tool, "status": "denied", "reason": "not in the orchestrator toolset"});
@@ -2156,7 +2172,12 @@ impl Workflows {
                                 planned
                             })
                     } else if decision == Decision::Automated && can_start {
-                        self.start_replacing_cards(project, args, &principal)
+                        self.start_replacing_cards(
+                            project,
+                            args,
+                            &principal,
+                            busy_thread.as_deref(),
+                        )
                     } else {
                         let Some(definition) = args["definition_id"]
                             .as_str()
@@ -2178,6 +2199,13 @@ impl Workflows {
                         }
                         args["command_id"] = json!(new_id());
                         match self.tx(|tx| {
+                            // The thread's requirements run may have opened since the turn's
+                            // check: no card for a second flow beside it either (#529).
+                            if let Some(thread) = &busy_thread {
+                                crate::requirements::driver::refuse_if_requirements_open(
+                                    tx, project, thread,
+                                )?;
+                            }
                             // Supersede any earlier pending start proposal for this project so
                             // only the latest proposal can be approved.
                             tx.execute(
@@ -2244,7 +2272,8 @@ impl Workflows {
                 }
                 done
             }
-            Err(e) => json!({"tool": name, "status": "failed", "reason": e.message}),
+            Err(e) => requirements_open_refused(name, &e)
+                .unwrap_or_else(|| json!({"tool": name, "status": "failed", "reason": e.message})),
         }
     }
 
@@ -2276,12 +2305,22 @@ impl Workflows {
         project: &str,
         tool: &crate::tools::BuiltinTool,
         call: &ToolCall,
+        unless_open_on: Option<&str>,
     ) -> Value {
         let caller = crate::tools::ToolCaller::Tamma {
             project_id: project.to_owned(),
             orc_id: orc_id.to_owned(),
         };
-        match self.builtin_tool_call(&caller, tool.name, call.args.clone()) {
+        let called = match unless_open_on {
+            Some(thread) => self.builtin_tool_call_unless_requirements_open(
+                &caller,
+                tool.name,
+                call.args.clone(),
+                thread,
+            ),
+            None => self.builtin_tool_call(&caller, tool.name, call.args.clone()),
+        };
+        match called {
             Ok(v) => match v["status"].as_str() {
                 Some("completed") => {
                     json!({"tool": tool.name, "status": "completed", "action_key": v["action_id"], "result": v["result"]})
@@ -2293,7 +2332,9 @@ impl Workflows {
                     json!({"tool": tool.name, "status": "denied", "action_key": v["action_id"], "reason": v["reason"]})
                 }
             },
-            Err(e) => json!({"tool": tool.name, "status": "failed", "reason": e.message}),
+            Err(e) => requirements_open_refused(tool.name, &e).unwrap_or_else(
+                || json!({"tool": tool.name, "status": "failed", "reason": e.message}),
+            ),
         }
     }
 
@@ -2433,7 +2474,15 @@ impl Workflows {
     /// `project` so an older card cannot start the work a second time. The cards are replaced
     /// before the start (an approval racing it then finds them replaced), and given back if
     /// the start fails. The start runs its own transactions, so it cannot share one with this.
-    fn start_replacing_cards(&self, project: &str, args: Value, principal: &str) -> Result<Value> {
+    /// With `unless_open_on`, the start is refused in its own transaction while that thread
+    /// has an open requirements run (a Tamma turn's own start, #529).
+    fn start_replacing_cards(
+        &self,
+        project: &str,
+        args: Value,
+        principal: &str,
+        unless_open_on: Option<&str>,
+    ) -> Result<Value> {
         let replaced: Vec<String> = self.tx(|tx| {
             let ids = tx
                 .prepare(
@@ -2449,13 +2498,16 @@ impl Workflows {
             )?;
             Ok(ids)
         })?;
-        self.start_with_approved_lint(args, principal)
-            .inspect_err(|_| {
-                // Nothing started: the cards wait again, unless a newer proposal came since.
-                let _ = self.tx(|tx| {
-                    for id in &replaced {
-                        tx.execute(
-                            "UPDATE orc_messages SET state = 'recorded'
+        match unless_open_on {
+            Some(thread) => self.start_unless_requirements_open(args, principal, thread),
+            None => self.start_with_approved_lint(args, principal),
+        }
+        .inspect_err(|_| {
+            // Nothing started: the cards wait again, unless a newer proposal came since.
+            let _ = self.tx(|tx| {
+                for id in &replaced {
+                    tx.execute(
+                        "UPDATE orc_messages SET state = 'recorded'
                              WHERE message_id = ?1 AND project_id = ?2 AND state = 'superseded'
                                AND NOT EXISTS (
                                  SELECT 1 FROM orc_messages newer
@@ -2463,12 +2515,12 @@ impl Workflows {
                                    AND newer.kind = 'start.proposal'
                                    AND newer.seq > orc_messages.seq
                                )",
-                            [id.as_str(), project],
-                        )?;
-                    }
-                    Ok(())
-                });
-            })
+                        [id.as_str(), project],
+                    )?;
+                }
+                Ok(())
+            });
+        })
     }
 
     /// `orc.dismiss_start {project_id, proposal_id}`: the person turns down a start proposal
@@ -2632,7 +2684,11 @@ impl Workflows {
             run_id: None,
             root: root.as_ref(),
             allow_cloud: true,
-            wake: WakeRules::default(),
+            // The person said it is separate work: it may start beside the open run.
+            wake: WakeRules {
+                new_request: true,
+                ..WakeRules::default()
+            },
             turn_key: None,
             suppress_unavailable_message: false,
         })?;
@@ -3267,14 +3323,7 @@ impl Workflows {
                     )
                 {
                     json!({"tool":call.tool,"status":"denied","reason":t_wake.must_ask_reason.as_deref().unwrap_or("Runs have stopped too many times in a row. Ask the person how to go on; they can start it again.")})
-                } else if call.tool == "workflow.start"
-                    && tool_results.iter().any(|r: &Value| {
-                        // A dry run lands nothing, so a real start may follow it.
-                        r["tool"] == "workflow.start"
-                            && ((r["status"] == "completed" && r["dry_run"] != true)
-                                || r["status"] == "approval_required")
-                    })
-                {
+                } else if starts_work(&call.tool) && tool_results.iter().any(started_or_proposed) {
                     json!({"tool":call.tool,"status":"denied","reason":"Work has already been started or proposed for this message."})
                 } else if call.tool == CHAT_ASK {
                     let r = self.orc_chat_ask(&orc_id, &project, &message_id, command_id, call)?;
@@ -3306,6 +3355,7 @@ impl Workflows {
                             cloud_enabled,
                             original_request: t_wake.original_request.as_deref(),
                             asked_from: t_wake.asked_from.as_deref(),
+                            new_request: t_wake.new_request,
                         },
                         root.as_ref(),
                     )
@@ -3505,6 +3555,7 @@ impl Workflows {
                     .is_string()
                     .then(|| body["workflow_id"].as_str().map(str::to_owned))
                     .flatten(),
+                new_request: false,
             };
             Ok(Some((
                 orc_id,
@@ -3668,6 +3719,55 @@ struct StartFrom<'a> {
     original_request: Option<&'a str>,
     /// The failed run this wake-up starts again: the run started takes its asked items.
     asked_from: Option<&'a str>,
+    /// The person said this message is a new request: an open requirements run on the
+    /// thread does not refuse the start (#529).
+    new_request: bool,
+}
+
+/// The tools a Tamma turn starts work with: a flow, or an issue it takes on.
+fn starts_work(tool: &str) -> bool {
+    matches!(tool, "workflow.start" | "issue.work")
+}
+
+/// Whether tool result `r` started work, or proposed it on a card waiting for the person. A
+/// dry run lands nothing, and an issue it could not read or take on started nothing.
+fn started_or_proposed(r: &Value) -> bool {
+    match r["tool"].as_str() {
+        Some("workflow.start") => {
+            (r["status"] == "completed" && r["dry_run"] != true)
+                || r["status"] == "approval_required"
+        }
+        Some("issue.work") => {
+            r["status"] == "approval_required"
+                || (r["status"] == "completed" && r["result"]["workflow_id"].is_string())
+        }
+        _ => false,
+    }
+}
+
+/// The refusal tool result for `e` when it is a start refused in its transaction because the
+/// thread's requirements run is open (#529).
+fn requirements_open_refused(tool: &str, e: &WorkflowError) -> Option<Value> {
+    (e.stable_code() == Some(crate::requirements::driver::REQUIREMENTS_OPEN_CODE)).then(|| {
+        let run_id = e
+            .data
+            .as_ref()
+            .and_then(|d| d["requirements_run_id"].as_str())
+            .unwrap_or_default();
+        requirements_open_refusal(tool, run_id)
+    })
+}
+
+/// The tool result of a Tamma turn's start refused while the thread's requirements run
+/// `run_id` is open (#529): denied, with a reason the model can tell the person.
+fn requirements_open_refusal(tool: &str, run_id: &str) -> Value {
+    json!({
+        "tool": tool,
+        "status": "denied",
+        "code": crate::requirements::driver::REQUIREMENTS_OPEN_CODE,
+        "reason": crate::requirements::driver::REQUIREMENTS_OPEN_REASON,
+        "requirements_run_id": run_id,
+    })
 }
 
 /// What a wake-up turn may do (#255).
@@ -3682,6 +3782,9 @@ struct WakeRules {
     original_request: Option<String>,
     /// The failed run, whose asked items the run started again takes.
     asked_from: Option<String>,
+    /// The person chose "new request" for a held message (`requirements.route`): the turn may
+    /// start work while the thread's requirements run is open, as separate work (#529).
+    new_request: bool,
 }
 /// Strips any legacy `proposal` body (folder paths, proposed commands, free text) from
 /// `orc.chat` `tool_results` (e.g. replayed receipts persisted before #360).
@@ -4237,5 +4340,54 @@ mod work_state_checks_tests {
             clash["context"]["work_state"]["lint_command"],
             json!(["npm", "run", "lint"])
         );
+    }
+}
+
+#[cfg(test)]
+mod requirements_open_tests {
+    use super::*;
+
+    /// #529: a start refused in its transaction (the engine's, an issue's, or a card's) comes
+    /// back to the model as the same denied result as the turn's own check; other errors stay
+    /// failures.
+    #[test]
+    fn a_transactional_refusal_maps_to_the_denied_tool_result() {
+        let e = crate::requirements::driver::requirements_open_error("req-1");
+        for tool in ["workflow.start", "issue.work"] {
+            let r = requirements_open_refused(tool, &e).unwrap();
+            assert_eq!(r, requirements_open_refusal(tool, "req-1"));
+            assert_eq!(r["status"], "denied");
+            assert_eq!(r["code"], "WORKFLOW.START.REQUIREMENTS_OPEN");
+            assert_eq!(r["requirements_run_id"], "req-1");
+        }
+        assert!(
+            requirements_open_refused("workflow.start", &WorkflowError::conflict("x")).is_none()
+        );
+    }
+
+    /// Only one start per reply, whichever tool made it.
+    #[test]
+    fn a_reply_counts_issue_work_as_a_start() {
+        assert!(starts_work("issue.work") && starts_work("workflow.start"));
+        assert!(!starts_work("issue.read"));
+        let landed = |v: Value| started_or_proposed(&v);
+        assert!(landed(
+            json!({"tool": "issue.work", "status": "completed", "result": {"workflow_id": "wf-1"}})
+        ));
+        assert!(landed(
+            json!({"tool": "issue.work", "status": "approval_required"})
+        ));
+        assert!(!landed(
+            json!({"tool": "issue.work", "status": "completed", "result": {"state": "needs_you"}})
+        ));
+        assert!(landed(
+            json!({"tool": "workflow.start", "status": "completed"})
+        ));
+        assert!(!landed(
+            json!({"tool": "workflow.start", "status": "completed", "dry_run": true})
+        ));
+        assert!(!landed(
+            json!({"tool": "workflow.start", "status": "denied"})
+        ));
     }
 }

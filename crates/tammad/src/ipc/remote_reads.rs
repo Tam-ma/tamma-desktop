@@ -15,9 +15,11 @@
 //!
 //! [`REMOTE_REPLIES`] names the kind and shape of every method the daemon answers, and a write's
 //! shape is a small acknowledgement. `ANSWERED_BY_SAQR` (test only) names the methods
-//! `tamma_saqr` answers itself. A test checks the two lists against the Saqr gateway's
+//! `tamma_saqr` answers itself with no allowlist of its own, and
+//! [`tamma_saqr::allowlist::PROJECTED_HERE`] the ones it answers through its own named-field
+//! allowlist (`device.list`). A test checks the three lists against the Saqr gateway's
 //! [`tamma_saqr::allowlist::REMOTE_METHODS`], so a new remote method cannot ship without a
-//! decision here, and a method in neither list gets an empty reply.
+//! decision, and a method in none of them gets an empty reply.
 
 use serde_json::{Map, Value};
 use tamma_core::homes::{Homes, Rules};
@@ -587,19 +589,14 @@ pub(crate) fn is_write(method: &str) -> bool {
 }
 
 /// Remote methods `tamma_saqr` answers itself, never through the daemon's executor, so no
-/// reply of theirs passes [`remote_reply`]. Only a test reads it: it is the record that each
-/// was decided on.
+/// reply of theirs passes [`remote_reply`], and that have no field allowlist of their own.
+/// Only a test reads it: it is the record that each was decided on. (`device.list` is
+/// answered by `tamma_saqr` through [`tamma_saqr::allowlist::device_list_reply`].)
 #[cfg(test)]
-pub(crate) const ANSWERED_BY_SAQR: &[(&str, &str)] = &[
-    (
-        "device.list",
-        "tamma_saqr's own device rows; follow-up: give it a field allowlist",
-    ),
-    (
-        "command.status",
-        "the stored receipts of earlier replies, each already projected here",
-    ),
-];
+pub(crate) const ANSWERED_BY_SAQR: &[(&str, &str)] = &[(
+    "command.status",
+    "the stored receipts of earlier replies, each already projected here",
+)];
 
 /// Every remote method the daemon answers, whether it is a read or a write, and the only
 /// fields of its reply that leave this computer.
@@ -1381,15 +1378,47 @@ mod tests {
             .iter()
             .map(|(m, _, _)| *m)
             .chain(ANSWERED_BY_SAQR.iter().map(|(m, _)| *m))
+            .chain(tamma_saqr::allowlist::PROJECTED_HERE.iter().copied())
             .collect();
         decided.sort_unstable();
         let unique: BTreeSet<&str> = decided.iter().copied().collect();
         assert_eq!(unique.len(), decided.len(), "a method is listed twice");
         assert_eq!(
             gateway, unique,
-            "each remote method needs a kind and field allowlist in REMOTE_REPLIES, or a \
-             reason in ANSWERED_BY_SAQR"
+            "each remote method needs a kind and field allowlist in REMOTE_REPLIES, a field \
+             allowlist in tamma_saqr (PROJECTED_HERE), or a reason in ANSWERED_BY_SAQR"
         );
+    }
+
+    /// `device.list` leaves through `tamma_saqr`'s own named-field allowlist: no key
+    /// material, peer route or field a later change adds to the local row.
+    #[test]
+    fn device_list_leaks_nothing_local() {
+        let local = serde_json::json!({
+            "hostName": "This computer",
+            "devices": [{
+                "deviceId": "dev-1", "label": "Phone", "platform": "ios", "status": "active",
+                "approvedAt": 1, "lastSeenAt": 2,
+                "jkt": "thumbprint", "noiseFingerprint": "fingerprint",
+                "peerRoute": "ws://192.168.1.20:47321/saqr", "remoteHostId": "host-2",
+                "repo_path": "/home/dev/secret-project",
+            }],
+        });
+        let out = tamma_saqr::allowlist::device_list_reply(&local);
+        let text = out.to_string();
+        for leak in [
+            "peerRoute",
+            "jkt",
+            "noiseFingerprint",
+            "192.168",
+            "repo_path",
+            "host-2",
+        ] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        assert_eq!(out["devices"][0]["label"], "Phone");
+        assert_eq!(out["hostName"], "This computer");
+        assert!(!ANSWERED_BY_SAQR.iter().any(|(m, _)| *m == "device.list"));
     }
 
     #[test]

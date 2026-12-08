@@ -259,21 +259,27 @@ impl CommandSandbox {
             };
             let id = random_hex(16)?;
             let seen_nonce = random_hex(32)?;
-            // The guard owns every per-turn path from the start: if any step below fails, its
-            // `Drop` removes whatever was already created.
+            let script_path = launchers_dir.join(format!("{id}.sh"));
+            let config_path = launchers_dir.join(format!("{id}.json"));
+            let failure_marker = launchers_dir.join(format!("{id}.failed"));
+            let seen_marker = launchers_dir.join(format!("{id}.seen"));
+            let pgids_dir = launchers_dir.join(format!("{id}.pgids"));
+            // Claude Code's own temp folder (`CLAUDE_CODE_TMPDIR`): under the state root, so no
+            // confined command can read or write it. The launcher writes the cwd file there.
+            let claude_tmpdir = launchers_dir.join(format!("{id}.tmp"));
+            // The guard cleans up a half-made launcher: each path is set only once this call has
+            // created it (exclusively), so its `Drop` never removes something that was there.
             let mut guard = LauncherGuard {
-                script_path: launchers_dir.join(format!("{id}.sh")),
-                config_path: launchers_dir.join(format!("{id}.json")),
-                failure_marker: launchers_dir.join(format!("{id}.failed")),
+                script_path: PathBuf::new(),
+                config_path: PathBuf::new(),
+                failure_marker: PathBuf::new(),
                 failure_marker_id: MarkerIdentity { dev: 0, ino: 0 },
-                seen_marker: launchers_dir.join(format!("{id}.seen")),
+                seen_marker: PathBuf::new(),
                 seen_marker_id: MarkerIdentity { dev: 0, ino: 0 },
                 seen_nonce,
-                pgids_dir: launchers_dir.join(format!("{id}.pgids")),
+                pgids_dir: PathBuf::new(),
                 scratch: policy.scratch().to_path_buf(),
-                // Claude Code's own temp folder (`CLAUDE_CODE_TMPDIR`): under the state root, so
-                // no confined command can read or write it. The launcher writes the cwd file there.
-                claude_tmpdir: launchers_dir.join(format!("{id}.tmp")),
+                claude_tmpdir: PathBuf::new(),
                 local_servers,
                 local_servers_unavailable,
                 _tamma_ports: tamma_ports,
@@ -283,12 +289,16 @@ impl CommandSandbox {
             // Pre-create both the failure marker and the wrapper-seen marker as empty owner-only
             // (`0o600`) files and capture their exact `(dev, ino)` identities so both controller
             // and launcher verify the exact file inodes without following symlinks or blocking.
-            let marker_meta = write_private_file(&guard.failure_marker, b"", 0o600)?;
+            let marker_meta = write_private_file(&failure_marker, b"", 0o600)?;
+            guard.failure_marker = failure_marker;
             guard.failure_marker_id = marker_identity(&marker_meta);
-            let seen_meta = write_private_file(&guard.seen_marker, b"", 0o600)?;
+            let seen_meta = write_private_file(&seen_marker, b"", 0o600)?;
+            guard.seen_marker = seen_marker;
             guard.seen_marker_id = marker_identity(&seen_meta);
-            ensure_private_dir(&guard.pgids_dir)?;
-            create_private_dir_new(&guard.claude_tmpdir)?;
+            create_private_dir_new(&pgids_dir)?;
+            guard.pgids_dir = pgids_dir;
+            create_private_dir_new(&claude_tmpdir)?;
+            guard.claude_tmpdir = claude_tmpdir;
 
             let cfg = LauncherConfig {
                 probe: self.probe.clone(),
@@ -316,7 +326,8 @@ impl CommandSandbox {
             };
             let cfg_bytes =
                 serde_json::to_vec(&cfg).map_err(|_| Unavailable::PolicyNotExpressible)?;
-            write_private_file(&guard.config_path, &cfg_bytes, 0o600)?;
+            write_private_file(&config_path, &cfg_bytes, 0o600)?;
+            guard.config_path = config_path;
 
             let probe_s = single_quote(
                 self.probe
@@ -340,7 +351,8 @@ impl CommandSandbox {
             let script = format!(
                 "#!/bin/sh\nexec {probe_s} {EXEC_MARKER} --config {cfg_s} --failure-marker {fail_s} --failure-marker-dev {fail_dev} --failure-marker-ino {fail_ino} -- \"$@\"\n"
             );
-            write_private_file(&guard.script_path, script.as_bytes(), 0o700)?;
+            write_private_file(&script_path, script.as_bytes(), 0o700)?;
+            guard.script_path = script_path;
             Ok(guard)
         }
     }
@@ -554,14 +566,30 @@ impl LauncherGuard {
 }
 
 impl Drop for LauncherGuard {
+    /// An empty path was never created by this guard (`prepare_launcher` stopped before it).
     fn drop(&mut self) {
-        self.terminate_active_pgids();
-        let _ = std::fs::remove_file(&self.script_path);
-        let _ = std::fs::remove_file(&self.config_path);
-        let _ = std::fs::remove_file(&self.failure_marker);
-        let _ = std::fs::remove_file(&self.seen_marker);
-        let _ = std::fs::remove_dir_all(&self.pgids_dir);
-        let _ = std::fs::remove_dir_all(&self.claude_tmpdir);
+        let made = |p: &Path| !p.as_os_str().is_empty();
+        if made(&self.pgids_dir) {
+            self.terminate_active_pgids();
+        }
+        if made(&self.script_path) {
+            let _ = std::fs::remove_file(&self.script_path);
+        }
+        if made(&self.config_path) {
+            let _ = std::fs::remove_file(&self.config_path);
+        }
+        if made(&self.failure_marker) {
+            let _ = std::fs::remove_file(&self.failure_marker);
+        }
+        if made(&self.seen_marker) {
+            let _ = std::fs::remove_file(&self.seen_marker);
+        }
+        if made(&self.pgids_dir) {
+            let _ = std::fs::remove_dir_all(&self.pgids_dir);
+        }
+        if made(&self.claude_tmpdir) {
+            let _ = std::fs::remove_dir_all(&self.claude_tmpdir);
+        }
     }
 }
 
@@ -2525,6 +2553,45 @@ mod tests {
             scratch.exists(),
             "the scratch folder is not the launcher's to remove"
         );
+    }
+
+    /// A half-made launcher (`prepare_launcher` stopped at an `EEXIST`, say) removes only what
+    /// it created: a path it never set is left alone, whatever is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_half_made_launcher_removes_only_what_it_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let made = base.join("id.failed");
+        std::fs::write(&made, b"").unwrap();
+        let pgids_dir = base.join("id.pgids");
+        std::fs::create_dir(&pgids_dir).unwrap();
+        std::fs::write(pgids_dir.join("keep.json"), b"{}").unwrap();
+        let claude_tmpdir = base.join("id.tmp");
+        std::fs::create_dir(&claude_tmpdir).unwrap();
+        std::fs::write(claude_tmpdir.join("keep"), b"x").unwrap();
+        // Refuses to reuse what is already there, so `prepare_launcher` stops before setting it.
+        assert!(create_private_dir_new(&pgids_dir).is_err());
+        let guard = LauncherGuard {
+            script_path: PathBuf::new(),
+            config_path: PathBuf::new(),
+            failure_marker: made.clone(),
+            failure_marker_id: MarkerIdentity { dev: 0, ino: 0 },
+            seen_marker: PathBuf::new(),
+            seen_marker_id: MarkerIdentity { dev: 0, ino: 0 },
+            seen_nonce: String::new(),
+            pgids_dir: PathBuf::new(),
+            scratch: base.join("scratch"),
+            claude_tmpdir: PathBuf::new(),
+            local_servers: LocalServers::Off,
+            local_servers_unavailable: None,
+            _network: None,
+            _tamma_ports: None,
+        };
+        drop(guard);
+        assert!(!made.exists());
+        assert!(pgids_dir.join("keep.json").exists());
+        assert!(claude_tmpdir.join("keep").exists());
     }
 
     /// The turn's network failing to start leaves the turn on the plain sandbox, with its reason;

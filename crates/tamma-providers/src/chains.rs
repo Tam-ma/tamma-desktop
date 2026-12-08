@@ -599,6 +599,9 @@ pub struct SwitchContext<'a> {
     /// `from` is past its usage threshold: its sibling subscriptions may take the work (each
     /// still under its own threshold, which `exhausted` alone sets aside).
     pub past_threshold: bool,
+    /// `from`'s context window is too small for this turn's prompt: it cannot run the turn
+    /// whatever quota it has left, so its sibling subscriptions are not set aside for it.
+    pub too_small: bool,
 }
 
 /// Evaluates every chain entry (pure).
@@ -694,7 +697,8 @@ pub fn evaluate(
                         }
                         let same_vendor_subs = sibling_subscriptions(sw.from, inst);
                         ignore_threshold = same_vendor_subs && sw.exhausted;
-                        if same_vendor_subs && !sw.exhausted && !sw.past_threshold {
+                        if same_vendor_subs && !sw.exhausted && !sw.past_threshold && !sw.too_small
+                        {
                             ex.push(Exclusion::ActiveSubscriptionHasQuota {
                                 vendor: inst.driver.vendor(),
                             });
@@ -1107,6 +1111,7 @@ mod tests {
             from_tier: Some("frontier".into()),
             exhausted: false,
             past_threshold: false,
+            too_small: false,
         };
         let req = RoutingRequest {
             task_type: Some("coding".into()),
@@ -1148,5 +1153,127 @@ mod tests {
             .any(|x| matches!(x, Exclusion::BudgetDenied { .. })));
         // Unknown observation is not a block.
         assert!(d[0].eligible);
+    }
+
+    /// #589: a running subscription account too small for the turn's prompt cannot run it,
+    /// whatever quota it has left, so it does not set aside a sibling subscription that holds the
+    /// prompt. While it holds the prompt, the sibling stays set aside. The vendor's API account
+    /// is never set aside by this guard, and every other exclusion still applies.
+    #[test]
+    fn a_too_small_active_subscription_does_not_set_aside_a_sibling_that_fits() {
+        struct Sized<'a> {
+            inner: O<'a>,
+            needed: u64,
+        }
+        impl Oracle for Sized<'_> {
+            fn instance(&self, id: &str) -> Option<&ProviderInstance> {
+                self.inner.instance(id)
+            }
+            fn usage(&self, id: &str) -> Option<&UsageState> {
+                self.inner.usage(id)
+            }
+            fn limits(&self, id: &str) -> &[PlanLimit] {
+                self.inner.limits(id)
+            }
+            fn budget(&self, inst: &ProviderInstance, m: &str) -> Result<(), String> {
+                self.inner.budget(inst, m)
+            }
+            fn now_ms(&self) -> i64 {
+                self.inner.now_ms()
+            }
+            fn context_needed(&self, _entry: &ChainEntry) -> Option<u64> {
+                Some(self.needed)
+            }
+        }
+        let window = |r: &mut Registry, id: &str, tokens: u64| {
+            r.get_mut(id).unwrap().config = serde_json::json!({ "context_tokens": tokens });
+        };
+        let set_aside = |d: &CandidateDecision| {
+            d.exclusions
+                .iter()
+                .any(|x| matches!(x, Exclusion::ActiveSubscriptionHasQuota { .. }))
+        };
+        let too_small = |d: &CandidateDecision| {
+            d.exclusions
+                .iter()
+                .any(|x| matches!(x, Exclusion::ContextTooSmall { .. }))
+        };
+        let c = chain(
+            "c",
+            ChainScope::default(),
+            vec![
+                entry("claude-work", "opus"),
+                entry("claude-personal", "opus"),
+                entry("api-anthropic", "opus"),
+            ],
+        );
+        let run = |r: &Registry, needed: u64| {
+            let mut cfg = ChainConfig::default();
+            cfg.upsert(c.clone(), None, None, r).unwrap();
+            let o = Sized {
+                inner: O {
+                    reg: r,
+                    usage: BTreeMap::new(),
+                    budget_denied: Vec::new(),
+                },
+                needed,
+            };
+            let req = RoutingRequest::default();
+            let plain = evaluate(&cfg, &c, &req, &o, None);
+            // As the hub builds it: the running account's own fit decides `too_small`.
+            let sw = SwitchContext {
+                from: r.get("claude-work").unwrap(),
+                from_tier: None,
+                exhausted: false,
+                past_threshold: false,
+                too_small: too_small(&plain[0]),
+            };
+            evaluate(&cfg, &c, &req, &o, Some(&sw))
+        };
+
+        // The running subscription is too small; its sibling and the API account hold it.
+        let mut r = reg();
+        window(&mut r, "claude-work", 16_000);
+        let d = run(&r, 50_000);
+        assert!(too_small(&d[0]), "{:?}", d[0]);
+        assert!(
+            d[1].eligible,
+            "the sibling that fits takes the turn: {:?}",
+            d[1]
+        );
+        assert!(d[2].eligible, "{:?}", d[2]);
+
+        // Control: the running subscription holds the prompt; the sibling stays set aside.
+        let d = run(&r, 1_000);
+        assert!(d[0].eligible, "{:?}", d[0]);
+        assert_eq!(
+            d[1].exclusions,
+            vec![Exclusion::ActiveSubscriptionHasQuota {
+                vendor: "anthropic".into()
+            }]
+        );
+        assert!(
+            d[2].eligible,
+            "the API account is never set aside: {:?}",
+            d[2]
+        );
+
+        // Every subscription is too small: only the API account fits, and it takes the turn.
+        window(&mut r, "claude-personal", 16_000);
+        let d = run(&r, 50_000);
+        assert!(too_small(&d[1]) && !set_aside(&d[1]), "{:?}", d[1]);
+        assert!(d[2].eligible, "{:?}", d[2]);
+
+        // An API account too small too is still kept out for its size.
+        window(&mut r, "api-anthropic", 16_000);
+        let d = run(&r, 50_000);
+        assert!(d.iter().all(|d| too_small(d) && !d.eligible), "{d:?}");
+
+        // A sibling that fits but is switched off is still kept out for that.
+        let mut r = reg();
+        window(&mut r, "claude-work", 16_000);
+        r.get_mut("claude-personal").unwrap().enabled = false;
+        let d = run(&r, 50_000);
+        assert_eq!(d[1].exclusions, vec![Exclusion::Disabled]);
     }
 }

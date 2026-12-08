@@ -8,7 +8,7 @@
 //! | `config.transport` | Peer | Wire |
 //! |---|---|---|
 //! | `stream_json` (default) | `claude -p --input-format stream-json --output-format stream-json …` | Claude's bidirectional JSONL (`user`, `stream_event`, `assistant`, `result`, `control_request` / `control_response`) |
-//! | `agent_sdk` | `node <config.bridge_command>` (`@tamma/claude-sdk-bridge`, wrapping `@anthropic-ai/claude-agent-sdk`, which in turn runs the same `claude` binary) | Tamma bridge NDJSON v1: `start` / `user` / `approval` / `interrupt` in, `ready` / `sdk_message` / `approval_request` / `error` / `done` out |
+//! | `agent_sdk` | `node <config.bridge_command>` (`@tamma/claude-sdk-bridge`, wrapping `@anthropic-ai/claude-agent-sdk`, which in turn runs the same `claude` binary) | Tamma bridge NDJSON v2: `start` / `user` / `approval` / `interrupt` in, `ready` / `sdk_message` / `approval_request` / `error` / `done` out |
 //!
 //! Both feed one session loop: live text and thinking deltas, tool calls and results, rate-limit
 //! observations and the final `result` usage go to the [`TurnEventSink`]; tool permission
@@ -39,8 +39,10 @@ use crate::ids::DriverKind;
 use crate::mcp_config::{mcp_servers_json, merge_servers, validate_servers, McpConfigFile};
 use crate::registry::ProviderInstance;
 
-/// Version of the Tamma ⇄ `@tamma/claude-sdk-bridge` NDJSON protocol.
-pub const BRIDGE_PROTOCOL_VERSION: u64 = 1;
+/// Version of the Tamma ⇄ `@tamma/claude-sdk-bridge` NDJSON protocol. v2 (#478) replaced the
+/// `approval` frame's freeform `updatedInput` with `stripDisableSandbox: true`, so the driver
+/// can no longer rewrite a tool's input, only have the bridge drop the sandbox-off flag.
+pub const BRIDGE_PROTOCOL_VERSION: u64 = 2;
 
 /// Longest single JSONL frame accepted from a peer.
 const MAX_LINE: usize = 16 * 1024 * 1024;
@@ -748,7 +750,7 @@ fn push_approval(approval: ApprovalRequest, out: &mut Vec<Inbound>) {
     out.push(Inbound::Approval(approval));
 }
 
-/// The `@tamma/claude-sdk-bridge` NDJSON protocol (v1).
+/// The `@tamma/claude-sdk-bridge` NDJSON protocol (v2).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BridgeWire;
 
@@ -769,13 +771,16 @@ impl Wire for BridgeWire {
                 f["message"] = json!(reason);
             }
         }
-        // The bridge runs an allowed tool with the input it asked with, unless told otherwise:
-        // a request to turn the sandbox off runs without that flag (`shell.run.unsandboxed`).
-        if decision.is_allow() {
-            let input = crate::approvals::without_sandbox_escape(&req.input);
-            if input != req.input {
-                f["updatedInput"] = input;
-            }
+        // The bridge runs an allowed tool with the input it asked with. A request carrying the
+        // sandbox-off flag runs without it: the bridge itself drops that one key, the same one
+        // `without_sandbox_escape` drops on stream-json, and nothing else.
+        if decision.is_allow()
+            && req
+                .input
+                .as_object()
+                .is_some_and(|m| m.contains_key(crate::approvals::SANDBOX_OFF_FLAG))
+        {
+            f["stripDisableSandbox"] = json!(true);
         }
         f
     }
@@ -962,7 +967,7 @@ fn drive_inner(
     // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
     let mut rejection: Option<LimitRejection> = None;
 
-    loop {
+    'frames: loop {
         let now = Instant::now();
         if exec.cancel.is_cancelled() && interrupted_at.is_none() {
             interrupt_seq += 1;
@@ -1044,8 +1049,12 @@ fn drive_inner(
                 }
                 Inbound::Legacy(v) => legacy = Some(v),
                 Inbound::Fatal(e) => {
+                    // Stop reading: a later frame (a v1 bridge's own `error` after an
+                    // incompatible `ready`, or an `approval_request`) must neither replace this
+                    // error nor be acted on. Teardown below is bounded by `exit_grace`.
                     outcome = Some(Err(e));
                     peer.close_stdin();
+                    break 'frames;
                 }
             }
         }

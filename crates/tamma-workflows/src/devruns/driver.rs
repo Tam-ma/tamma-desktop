@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::receipt::{DocKind, DocSummary, Status, StepReceipt};
+use super::runner_report;
 use super::stages::{self, DevTurn, PromptInputs};
 use super::store::{self, phase, status, DevRunRow, Facts, LocalDoc, NewRun};
 use super::{
@@ -1635,6 +1636,32 @@ impl Workflows {
         )))
     }
 
+    /// Runs the confirmed test command with its runner's machine-readable reporter where the
+    /// runner has one ([`runner_report::run_with_report`]), so the run's counts, names and
+    /// pass, fail and skip come from that report; `facts` records which source was read.
+    fn run_test_command(
+        &self,
+        work: Option<&crate::engine::WorkflowRow>,
+        root: &Path,
+        facts: &mut Facts,
+    ) -> Result<Option<crate::ports::CommandOutcome>> {
+        let Some(c) = facts.test_command.clone().filter(|c| !c.is_empty()) else {
+            return Ok(None);
+        };
+        self.gate_devrun_deps(work, root)?;
+        let out = runner_report::run_with_report(
+            self.cfg.ports.runner.as_ref(),
+            root,
+            &c,
+            self.cfg.limits.test_timeout,
+        );
+        facts.last_test_source = Some(match runner_report::source_of(&out) {
+            (source, Some(runner)) => format!("{source}:{runner}"),
+            (source, None) => source.to_owned(),
+        });
+        Ok(Some(out))
+    }
+
     /// The tests the work run's accepted plan marks as guards (`"constraint": true`).
     fn plan_guards(
         &self,
@@ -1731,11 +1758,12 @@ impl Workflows {
                 })?;
             link_dependency_folders(root, scratch.path())
                 .map_err(|e| ("dependencies_not_linked", e))?;
-            let out = self
-                .cfg
-                .ports
-                .runner
-                .run(scratch.path(), cmd, self.cfg.limits.test_timeout);
+            let out = runner_report::run_with_report(
+                self.cfg.ports.runner.as_ref(),
+                scratch.path(),
+                cmd,
+                self.cfg.limits.test_timeout,
+            );
             if !ran(&out) {
                 return Err((
                     "did_not_start",
@@ -1834,7 +1862,7 @@ impl Workflows {
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
         // Red counts against the tests before red: measured once, before the first red turn.
         if kind == Kind::Coding && stage == coding::RED && facts.baseline.is_none() {
-            let before = self.run_tests(work.as_ref(), &root, facts.test_command.as_ref())?;
+            let before = self.run_test_command(work.as_ref(), &root, &mut facts)?;
             facts.baseline = Some(
                 before
                     .as_ref()
@@ -2490,7 +2518,7 @@ impl Workflows {
         };
         match stage {
             coding::RED => {
-                let after = self.run_tests(work, root, facts.test_command.as_ref())?;
+                let after = self.run_test_command(work, root, facts)?;
                 let dirty = git
                     .map(|g| trusted::dirty_files(g, root))
                     .unwrap_or_default();
@@ -2644,7 +2672,19 @@ impl Workflows {
                 c.already_passing = match rc {
                     trusted::RedCounts::Counted {
                         written, failed, ..
-                    } if failed < written => Some(trusted::passing_new_tests(&red_input)),
+                    } if failed < written => Some(
+                        after
+                            .as_ref()
+                            .and_then(|o| {
+                                trusted::report_passing_new(
+                                    o,
+                                    &baseline,
+                                    baseline_ran.as_ref(),
+                                    &guards,
+                                )
+                            })
+                            .unwrap_or_else(|| trusted::passing_new_tests(&red_input)),
+                    ),
                     _ => None,
                 };
                 c.tests_written = rc.tests_written();
@@ -2786,7 +2826,7 @@ impl Workflows {
                 }
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
-                let run = self.run_tests(work, root, facts.test_command.as_ref())?;
+                let run = self.run_test_command(work, root, facts)?;
                 // A pass or a failure is claimed only for a test command Tamma ran and saw
                 // end. With no command the agent's own report drives the gate, and the card
                 // says the tests did not run.
@@ -2927,7 +2967,7 @@ impl Workflows {
         if !matches!(stage, debug::FIX | debug::VERIFY) {
             return Ok(());
         }
-        let run = self.run_tests(work, root, facts.test_command.as_ref())?;
+        let run = self.run_test_command(work, root, facts)?;
         facts.tests_ran = Some(run.as_ref().is_some_and(ran));
         match &run {
             Some(o) if ran(o) => {

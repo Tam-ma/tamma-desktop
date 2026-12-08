@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 393 | 379 |
 | network | 102 | 102 |
-| durable_state | 657 | 260 |
-| **all** | **1155** | **741** |
+| durable_state | 658 | 261 |
+| **all** | **1156** | **742** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -202,7 +202,7 @@ acts **Tamma itself** performs outside a turn.
 | `issue_sources.rs` | `alert_triage_mark`: 1 durable_state | none |
 | `lifecycle.rs` | `call_agent`: 1 durable_state; `op_annotate`: 1 durable_state; `op_complete`: 1 durable_state; `op_dispatch`: 1 durable_state; `run_stage`: 1 durable_state; `save_run`: 1 durable_state; `settle_chat`: 1 durable_state | (event via helper), LIFECYCLE.PROVIDER.FAILED, SUBTHREAD.STATUS.CHANGED, WORKFLOW.LIFECYCLE.STEP_RERUN, WORKFLOW.STAGE.FAILED [DOCUMENT.ACCEPT.RECORDED, DOCUMENT.ACCEPT.REJECTED, DOCUMENT.LIFECYCLE.ESCALATED, DOCUMENT.PRODUCE.RECORDED, DOCUMENT.REVIEW.APPROVED, DOCUMENT.REVIEW.RECORDED, …] |
 | `net_hosts.rs` | `governance_hosts_clear`: 1 durable_state; `governance_hosts_grant`: 1 durable_state; `governance_hosts_revoke`: 1 durable_state; `open`: 1 durable_state; `record_caller_ask`: 3 durable_state | NET.CALLER_INFO.ASKED, NET.CALLER_INFO.CLEARED, NET.HOST.GRANTED, NET.HOST.REVOKED |
-| `orc.rs` | `begin_boot`: 1 durable_state; `ensure_orc`: 1 durable_state; `orc_approve_start`: 3 durable_state; `orc_boot`: 2 durable_state; `orc_chat_work`: 1 durable_state; `orc_dismiss_start`: 1 durable_state; `orc_project_chat_from`: 2 durable_state; `orc_steer_mirror`: 1 durable_state; `orc_tool`: 1 durable_state; `orc_turn`: 2 durable_state; `orc_wake`: 4 durable_state; `record_message`: 1 durable_state; `run_completed`: 1 durable_state; `run_not_done`: 1 durable_state; `start_replacing_cards`: 2 durable_state | (event via helper), ORC.MESSAGE.APPENDED, ORC.MESSAGE.SUBMITTED, ORC.MIGRATION.COMPLETED, ORC.PROJECT.RESTORED, ORC.START.DISMISSED, ORC.TOOL.APPROVAL_REQUIRED, ORC.TOOL.COMPLETED, ORC.TOOL.DENIED, ORC.TOOL.FAILED, SUBTHREAD.STEER.SUBMITTED [LIFECYCLE.PROVIDER.FAILED, ORC.START.BAD_ARGUMENTS, ORC.START.NO_FOLDER, ORC.TRIGGER.RECEIVED, ORC.WORK.NOT_STARTED, WORKFLOW.STATE.TERMINAL] |
+| `orc.rs` | `begin_boot`: 1 durable_state; `ensure_orc`: 1 durable_state; `orc_approve_start`: 3 durable_state; `orc_boot`: 2 durable_state; `orc_chat_work`: 1 durable_state; `orc_dismiss_start`: 1 durable_state; `orc_project_chat_from`: 2 durable_state; `orc_steer_mirror`: 1 durable_state; `orc_tool`: 1 durable_state; `orc_turn`: 2 durable_state; `orc_wake`: 4 durable_state; `record_message`: 1 durable_state; `run_completed`: 1 durable_state; `run_not_done`: 1 durable_state; `start_replacing_cards`: 2 durable_state | (event via helper), ORC.MESSAGE.APPENDED, ORC.MESSAGE.SUBMITTED, ORC.MIGRATION.COMPLETED, ORC.PROJECT.RESTORED, ORC.START.DISMISSED, ORC.TOOL.APPROVAL_REQUIRED, ORC.TOOL.COMPLETED, ORC.TOOL.DENIED, ORC.TOOL.FAILED, SUBTHREAD.STEER.SUBMITTED [LIFECYCLE.PROVIDER.FAILED, ORC.START.BAD_ARGUMENTS, ORC.START.NO_FOLDER, ORC.TRIGGER.RECEIVED, ORC.WORK.NOT_STARTED, WORKFLOW.START.REQUIREMENTS_OPEN, …] |
 | `orc/agent.rs` | `record`: 1 durable_state | none |
 | `orc/peer.rs` | `dispatch_outbound_peer`: 1 durable_state; `orc_peer_receive`: 1 durable_state; `orc_peer_send`: 2 durable_state; `record_and_deliver_reply`: 1 durable_state; `save_inbound`: 1 durable_state; `save_outbound`: 1 durable_state | (event via helper) [ORC.PEER.APPROVAL_REQUIRED, ORC.PEER.QUEUED, ORC.PEER.RECEIVED, ORC.PEER.REJECTED, ORC.PEER.REPLIED, ORC.PEER.SENT, …] |
 | `orc/subthreads.rs` | `finish_side_quest`: 1 durable_state | (event via helper) [ORC.CONTEXT.READ, ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
@@ -268,7 +268,7 @@ acts **Tamma itself** performs outside a turn.
 |---|---|---|
 | `auth_flow.rs` | `<module>`: 3 network; `new`: 1 network; `require_origin`: 2 network; `validate_verification_uri`: 1 network | none |
 | `client.rs` | `<module>`: 2 network; `build_http`: 2 network; `build_http_with`: 3 network; `new`: 1 network; `read_bounded`: 1 network; `seat_once`: 1 network; `transport_reason`: 1 network; `validate_brain_url`: 1 network; `with_seat_auth`: 1 network | none |
-| `device.rs` | `archive_existing`: 2 fs_write; `load_or_create`: 1 fs_write; `open_private`: 2 fs_write; `remove_file`: 1 fs_write; `restrict`: 1 fs_write; `rotate`: 1 fs_write; `write_private`: 2 fs_write; `write_session`: 1 fs_write | none |
+| `device.rs` | `archive_existing`: 1 fs_write; `load_or_create`: 1 fs_write; `open_private`: 2 fs_write; `open_regular`: 1 fs_write; `restrict`: 1 fs_write; `rotate`: 2 fs_write; `wipe_file`: 1 fs_write; `write_private`: 2 fs_write | none |
 | `driver.rs` | `execute_step`: 1 durable_state | none |
 | `github.rs` | `valid_install_url`: 1 network | none |
 | `github_app.rs` | `connect_start`: 1 network; `delete_binding`: 1 durable_state; `exec`: 1 durable_state; `gh_reset`: 2 durable_state; `put_binding`: 1 durable_state; `set_cursor`: 1 durable_state; `set_installation`: 1 durable_state; `set_last_event`: 1 durable_state; `set_last_sync`: 1 durable_state; `set_problem`: 1 durable_state | none |
@@ -307,7 +307,7 @@ acts **Tamma itself** performs outside a turn.
 |---|---|---|
 | `bin/uniffi-bindgen.rs` | `rewrite_kotlin_file`: 1 fs_write | none |
 | `service.rs` | `backup_restore`: 7 durable_state; `commit`: 5 durable_state; `emit`: 1 durable_state; `expire_pending`: 1 durable_state; `flush`: 1 durable_state; `open`: 1 fs_write; `pair_approve`: 6 durable_state; `pair_handshake`: 2 durable_state; `pair_reject`: 1 durable_state; `pair_start`: 1 durable_state; `provision_envelope`: 2 durable_state; `register_outbound_desktop_peer`: 4 durable_state; `release_reservation`: 1 durable_state; `restrict_dir`: 1 fs_write; `revoke`: 4 durable_state; `session_open`: 1 durable_state; `settle_reservations`: 2 durable_state; `store_identity`: 1 durable_state; `write_peer_envelope_secret`: 3 durable_state; `write_peer_route`: 1 durable_state | (event via helper), DEVICE.ACCESS.RESTORED, DEVICE.ACCESS.REVOKED, DEVICE.PAIRING.APPROVED, DEVICE.PAIRING.EXPIRED, DEVICE.PAIRING.REJECTED, DEVICE.PAIRING.REQUESTED, DEVICE.SESSION.STARTED, REMOTE.IDENTITY.CREATED, REMOTE.IDENTITY.RESTORED, REMOTE.INVITATION.CREATED [REMOTE.BACKUP.EXPORTED, REMOTE.ROUTE.SELECTED] |
-| `store.rs` | `ensure_column`: 1 durable_state; `load`: 1 fs_write; `meta_set`: 1 durable_state; `open`: 2 durable_state; `remove_legacy`: 1 fs_write | none |
+| `store.rs` | `ensure_column`: 1 durable_state; `holds_wrapped_secrets`: 1 durable_state; `load`: 1 fs_write; `meta_set`: 1 durable_state; `open`: 2 durable_state; `remove_legacy`: 1 fs_write | none |
 
 ## Computer use: headless browser
 

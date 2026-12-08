@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use serde_json::{json, Value};
+use tamma_workflows::issues::{Issue, RecordingIssues, Tracker};
 use tamma_workflows::ports::{ChatReply, PortError, ToolCall};
 use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
 use tamma_workflows::requirements::{
@@ -1446,6 +1447,277 @@ fn a_reply_to_tamma_reaches_tamma_while_requirements_are_gathered() {
     // Tamma's question was answered: the next message goes by the run's rules again.
     let r = person_says(&wf, "Looks good");
     assert_eq!(r["requirements"]["route"], "approve", "{r}");
+}
+
+fn runs_started(h: &Harness) -> usize {
+    events(h, "WORKFLOW.RUN.STARTED").len()
+}
+
+/// #529: Tamma asks with `chat.ask` and starts the work; the run works; the person confirms in
+/// chat and Tamma calls `workflow.start` again. That start is refused (a tool result Tamma can
+/// explain) and no second flow or requirements run starts beside the open one.
+#[test]
+fn a_reply_to_tamma_never_starts_a_second_flow_beside_the_open_requirements_run() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    let run = start_from_chat(
+        &h,
+        &wf,
+        "The fix workflow has started.",
+        vec![ask(
+            "Please confirm the checks: npm run test and npm run lint.",
+        )],
+    );
+    assert_eq!(runs_started(&h), 1);
+    brain.offline.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Only that meeting moves");
+    assert_eq!(get(&wf, &run)["phase"], "respond");
+
+    tamma_says(&h, "Starting it with those checks.", vec![start_work()]);
+    let r = person_says(&wf, "Confirmed: npm run test and npm run lint.");
+    assert!(r["requirements"].is_null(), "a Tamma turn took it: {r}");
+    let refused = r["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool"] == "workflow.start")
+        .cloned()
+        .unwrap_or_else(|| panic!("no workflow.start result: {r}"));
+    assert_eq!(refused["status"], "denied", "{refused}");
+    assert_eq!(refused["code"], "WORKFLOW.START.REQUIREMENTS_OPEN");
+    assert_eq!(refused["requirements_run_id"], run.as_str());
+    assert!(refused["reason"]
+        .as_str()
+        .unwrap()
+        .contains("requirements run is still open"));
+    // Tamma read the refusal as the call's result.
+    assert!(h
+        .chat
+        .calls()
+        .last()
+        .unwrap()
+        .prompt
+        .contains("requirements run is still open"));
+    assert_eq!(runs_started(&h), 1, "no second flow");
+    let open_runs = wf.requirements_list(json!({"open_only": true})).unwrap();
+    assert_eq!(
+        open_runs["runs"].as_array().unwrap().len(),
+        1,
+        "{open_runs}"
+    );
+    assert_eq!(get(&wf, &run)["status"], "active");
+}
+
+/// #529: the person says a held message is a new request. Its Tamma turn may start that work
+/// while the thread's requirements run is still open: it is separate work.
+#[test]
+fn a_new_request_the_person_routes_starts_its_work_beside_the_open_run() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    tamma_says(&h, "", vec![]);
+    person_says(&wf, "Let people export invoices");
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+    assert_eq!(runs_started(&h), 1);
+
+    let r = person_says(&wf, "work on issue #12");
+    assert_eq!(r["requirements"]["route"], "ask", "{r}");
+    let message_id = held_of(&wf, &run)[0]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Automated starts, so the start runs at once rather than waiting on a card.
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    tamma_says(&h, "Starting issue #12.", vec![start_work()]);
+    let routed = wf
+        .requirements_route(
+            json!({"run_id": run, "message_id": message_id, "route": "new_request"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(routed["route"], "new_request");
+    let started = routed["turn"]["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool"] == "workflow.start")
+        .cloned()
+        .unwrap_or_else(|| panic!("no workflow.start result: {routed}"));
+    assert_eq!(started["status"], "completed", "{started}");
+    assert_eq!(runs_started(&h), 2, "the new request's work started");
+    // The first run is still open beside it.
+    assert_eq!(get(&wf, &run)["status"], "active");
+}
+
+fn issue_work(issue: &str) -> ToolCall {
+    ToolCall {
+        tool: "issue.work".into(),
+        args: json!({"issue": issue}),
+    }
+}
+
+fn clear_issue(reference: &str) -> Issue {
+    Issue {
+        tracker: Tracker::Github,
+        reference: reference.into(),
+        title: "Saving an empty file crashes".into(),
+        body: "Open an empty file and press save. Expected: the file is saved without an error."
+            .into(),
+        state: "open".into(),
+        labels: vec![],
+        comments: vec![],
+        linked_prs: vec![],
+        url: String::new(),
+        updated_at: "2026-11-30T10:00:00Z".into(),
+        parent: None,
+        children: vec![],
+        triaging: false,
+        blocked: false,
+        source_alert: None,
+    }
+}
+
+/// A project folder on the GitHub repository `acme/app`, with issues #3 and #4 in its tracker.
+fn with_issues(h: &Harness, wf: &Workflows, repo: &std::path::Path) {
+    common::git(
+        repo,
+        &["remote", "add", "origin", "https://github.com/acme/app.git"],
+    );
+    let folder = repo.to_path_buf();
+    wf.set_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
+    let issues = RecordingIssues::new();
+    issues.add(clear_issue("acme/app#3"));
+    issues.add(clear_issue("acme/app#4"));
+    wf.set_issue_tracker(issues);
+    let _ = h;
+}
+
+fn result_of<'a>(r: &'a Value, tool: &str) -> Vec<&'a Value> {
+    r["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["tool"] == tool)
+        .collect()
+}
+
+/// #529 review: the refusal holds for every way a turn starts work. Taking on an issue
+/// (`issue.work`) is refused too, and below full automation a start that would wait on a card
+/// makes no card. Nothing starts and the open run stays the only one.
+#[test]
+fn no_way_of_starting_work_opens_a_second_flow_beside_the_open_run() {
+    for (tool, dial) in [
+        ("workflow.start", 0),
+        ("issue.work", 100),
+        ("issue.work", 0),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let model = Model::new();
+        let brain = FakeBrain::new();
+        let wf = open(&h, &model, Some(&brain), 3);
+        with_issues(&h, &wf, &repo);
+        set_dial(&wf, 100);
+        model.push("assess", vague());
+        let run = start_from_chat(
+            &h,
+            &wf,
+            "The fix workflow has started.",
+            vec![ask(
+                "Please confirm the checks: npm run test and npm run lint.",
+            )],
+        );
+        brain.offline.store(true, Ordering::SeqCst);
+        answer_all(&wf, &run, "Only that meeting moves");
+        set_dial(&wf, dial);
+        let call = match tool {
+            "issue.work" => issue_work("acme/app#3"),
+            _ => start_work(),
+        };
+        tamma_says(&h, "Starting it.", vec![call]);
+        let r = person_says(&wf, "Confirmed, and take on acme/app#3 as well.");
+        let refused = result_of(&r, tool);
+        assert_eq!(refused.len(), 1, "{tool} at {dial}: {r}");
+        assert_eq!(refused[0]["status"], "denied", "{tool} at {dial}: {r}");
+        assert_eq!(refused[0]["code"], "WORKFLOW.START.REQUIREMENTS_OPEN");
+        assert_eq!(refused[0]["requirements_run_id"], run.as_str());
+        assert_eq!(runs_started(&h), 1, "{tool} at {dial}: no second flow");
+        assert!(
+            events(&h, "ORC.TOOL.APPROVAL_REQUIRED").is_empty(),
+            "{tool} at {dial}: no card"
+        );
+        let open_runs = wf.requirements_list(json!({"open_only": true})).unwrap();
+        assert_eq!(
+            open_runs["runs"].as_array().unwrap().len(),
+            1,
+            "{open_runs}"
+        );
+        // The denied event carries the closed code Desktop words as "no second flow started".
+        let denied = events(&h, "ORC.TOOL.DENIED");
+        assert_eq!(
+            denied.last().unwrap().payload["code"],
+            "WORKFLOW.START.REQUIREMENTS_OPEN"
+        );
+    }
+}
+
+/// #529 review: a "new request" turn may take on an issue beside the open run, but only one
+/// start per reply: a second issue, or a flow after it, is refused as already started.
+#[test]
+fn a_new_request_takes_on_one_issue_and_no_more_in_one_reply() {
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    with_issues(&h, &wf, &repo);
+    set_dial(&wf, 0);
+    tamma_says(&h, "", vec![]);
+    person_says(&wf, "Let people export invoices");
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    let r = person_says(&wf, "work on issue #3");
+    assert_eq!(r["requirements"]["route"], "ask", "{r}");
+    let message_id = held_of(&wf, &run)[0]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    tamma_says(
+        &h,
+        "Taking on #3.",
+        vec![
+            issue_work("acme/app#3"),
+            issue_work("acme/app#4"),
+            start_work(),
+        ],
+    );
+    let routed = wf
+        .requirements_route(
+            json!({"run_id": run, "message_id": message_id, "route": "new_request"}),
+            "local:test",
+        )
+        .unwrap();
+    let turn = &routed["turn"];
+    let works = result_of(turn, "issue.work");
+    assert_eq!(works.len(), 2, "{turn}");
+    assert_eq!(works[0]["status"], "completed", "{turn}");
+    assert!(works[0]["result"]["workflow_id"].is_string(), "{turn}");
+    assert_eq!(works[1]["status"], "denied", "{turn}");
+    assert_eq!(
+        works[1]["reason"],
+        "Work has already been started or proposed for this message."
+    );
+    let starts = result_of(turn, "workflow.start");
+    assert_eq!(starts[0]["status"], "denied", "{turn}");
+    assert_eq!(runs_started(&h), 2, "only the one issue's work started");
+    assert_eq!(get(&wf, &run)["status"], "active");
 }
 
 /// Review probe 1: a start turn that ends "let me know…" asks nothing. Without `chat.ask` the
