@@ -196,7 +196,13 @@ async fn portal_brain_and_issuer_classify_unusable_local_responses() {
     };
     use zeroize::Zeroizing;
     let dir = tempfile::tempdir().unwrap();
-    let device = Arc::new(DeviceIdentity::load_or_create(dir.path()).unwrap());
+    let device = Arc::new(
+        DeviceIdentity::load_or_create(
+            dir.path(),
+            &*tamma_brain_client::MemorySeatVault::for_dir(dir.path()),
+        )
+        .unwrap(),
+    );
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let store = Arc::new(BrainStore::open_in_memory().unwrap());
     store.accept_workflow_consent().unwrap();

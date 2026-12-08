@@ -4,7 +4,7 @@
 //! |---|---|
 //! | `brain.status` | Mode (`free_basic_local` / `paid_tamma_ai`), URL, device id + thumbprint, sign-in |
 //! | `brain.configure` | `{ tamma_ai_enabled?, brain_url? }` (https, or loopback http for dev) |
-//! | `brain.auth.set_session` / `clear_session` | Store / remove the seat bearer (`0600` file; never echoed) |
+//! | `brain.auth.set_session` / `clear_session` | Store / remove the seat bearer (OS keychain only; never echoed) |
 //! | `brain.auth.enroll_test_seat` | `{ enrollment_code, label? }` — sign an owner-made test seat in on this device with its one-time code (no browser; never echoed) |
 //! | `brain.login.start` | `{ label? }` — browser sign-in (RFC 8628 device flow at the identity portal, or at the sign-in service it names) |
 //! | `brain.login.status` / `cancel` | `{ login_id? }` — pending / completed / denied / expired / failed / cancelled |
@@ -26,6 +26,11 @@
 //! device code are never returned (sign-in responses carry the user code and verification
 //! link only), and none of these methods write events, so they can never reach the event
 //! store or logs.
+//!
+//! The seat sign-in and the device private key live only in the OS keychain (never a file).
+//! When it is locked or unavailable, the methods that need them fail with
+//! `DECISION.KEYCHAIN_UNAVAILABLE` ([`crate::CODE_KEYCHAIN_UNAVAILABLE`]) and write nothing;
+//! `brain.status` reports `keychain_unavailable: true`.
 //!
 //! With `TAMMA_BORROWED_SEAT=1` in tammad's environment (an app using a copy of another
 //! computer's sign-in), `brain.login.start`, `brain.auth.enroll_test_seat`, `brain.logout`, `brain.device.revoke` and
@@ -61,7 +66,12 @@ fn rpc_error(e: BrainClientError) -> RpcError {
         BrainClientError::Api { status: 404, .. } => ErrorCode::NotFound,
         _ => ErrorCode::Internal,
     };
-    let mut data = json!({"code": e.stable_code()});
+    // A locked or unavailable keychain has the daemon's one keychain code (`tamma` exit 14).
+    let code = match &e {
+        BrainClientError::KeychainUnavailable => crate::CODE_KEYCHAIN_UNAVAILABLE.to_owned(),
+        _ => e.stable_code(),
+    };
+    let mut data = json!({"code": code});
     if let Some(s) = e.http_status() {
         data["status"] = json!(s);
     }

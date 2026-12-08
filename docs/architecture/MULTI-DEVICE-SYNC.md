@@ -645,7 +645,7 @@ These are `local_only` whatever the device's setting. Anything not in the §6.1 
 
 - **Secrets only in the OS keychain.**
   - New secrets go there from the start: in-flight pairing state, and each paired computer's envelope keys under a keychain-wrapped root.
-  - The existing file secrets move too: `session.dat`, `device.key` and `saqr.key`. The pattern is the one `provider_keychain.rs` uses: a keychain item scoped by a hash of the state root, with the file migrated once and deleted.
+  - The existing file secrets moved too: `session.dat`, `device.key` and `saqr.key`. The pattern is the one `provider_keychain.rs` uses: a keychain item scoped by a hash of the state root, with the file migrated once and deleted. The seat sign-in and the Brain device key are in `crates/tammad/src/brain_keychain.rs` (service `app.tamma.desktop.brain`, through `tamma_brain_client::SeatVault`); a locked keychain fails closed with `DECISION.KEYCHAIN_UNAVAILABLE`, and a rotated device archives only its public `device.json`.
   - `saqr.key` is loaded **eagerly** at daemon start (§13, P-a). A locked or missing keychain turns remote features off; it never falls back to a file.
 - **No emails or paths in events or logs.**
   - `redact.rs` gains email and home-path replacement on every log line.
@@ -1013,7 +1013,6 @@ These exist today, independent of this design. Each can be filed and fixed on it
 | Respond paths record `answered_by: "person"` with no computer, and thread approvals record no `answered_by` at all | `tamma-workflows` requirements and devruns drivers, `tamma-threads` approvals | §5.2 |
 | `devruns_resume` never calls `/workflows/active`, so server-side dev runs aren't reconciled after a restart | `crates/tamma-workflows/src/devruns/driver.rs` | Call it, as `requirements_resume` does |
 | Log redaction doesn't remove emails or home-folder paths | `crates/tamma-core/src/redact.rs` | P-b |
-| The seat and `device.key` are 0600 files, not keychain items (`saqr.key` has moved into the keychain: `crates/tamma-saqr/src/root_key.rs`, `crates/tammad/src/saqr_key.rs`) | `crates/tamma-brain-client/src/device.rs` | P-c |
 
 ## 15. Rules check
 

@@ -467,7 +467,8 @@ impl State {
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
         let mut next = self.advance_inner(receipt, now_ms);
         // The backstop: a run that keeps going without finishing asks the person, whatever
-        // mix of results kept it going.
+        // mix of results kept it going. A run that finishes on its last allowed step is done:
+        // the limit only stops a run that would need another step.
         if !next.is_terminal()
             && next.pending.is_none()
             && next.steps.saturating_sub(next.steps_base) >= MAX_STEPS
@@ -1700,15 +1701,33 @@ mod tests {
         assert_eq!(back.stage, FIX);
         assert_eq!(back.rejection, ["masking:catch_all"]);
         assert!(back.brief().contains("masking:catch_all"));
+        // The step backstop: a step that brings the run to its limit with work still to do
+        // pauses it, even when that step succeeded.
+        let mut at_limit = s.clone();
+        at_limit.steps = MAX_STEPS - 1;
+        let paused = at_limit.advance(Some(&verify(Vec::new())), 0);
+        assert_eq!(paused.stage, REVIEW);
+        let wait = paused
+            .pending
+            .as_ref()
+            .expect("the backstop asks the person");
+        assert!(wait
+            .question
+            .contains(&format!("{MAX_STEPS} steps without finishing")));
         let s = s.advance(Some(&verify(Vec::new())), 0);
         assert_eq!(s.stage, REVIEW);
-        let done = s.advance(
-            Some(&StepReceipt {
-                review_approved: Some(true),
-                ..StepReceipt::succeeded()
-            }),
-            0,
-        );
+        let approve = StepReceipt {
+            review_approved: Some(true),
+            ..StepReceipt::succeeded()
+        };
+        // A step that finishes the run at the limit completes it: there is no next step.
+        let mut at_limit = s.clone();
+        at_limit.steps = MAX_STEPS - 1;
+        let finished = at_limit.advance(Some(&approve), 0);
+        assert_eq!(finished.steps, MAX_STEPS);
+        assert!(finished.pending.is_none(), "{:?}", finished.pending);
+        assert!(matches!(finished.decision(), DevDecision::Complete { .. }));
+        let done = s.advance(Some(&approve), 0);
         let DevDecision::Complete { body } = done.decision() else {
             panic!("not complete");
         };

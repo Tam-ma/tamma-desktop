@@ -22,6 +22,6 @@ it.each([
   [{ mcpServers: { local: { command: "tool", args: [1] } } }, "args must be strings"],
   [{ allowedTools: Array.from({ length: MAX_ALLOWED_TOOLS + 1 }, (_, i) => "tool" + i) }, "allowedTools"],
 ] as const)("rejects invalid start options %j", (options, reason) => {
-  const frame = JSON.stringify({ type: "start", protocol: 1, model: "scripted", prompt: "", ...options });
+  const frame = JSON.stringify({ type: "start", protocol: 2, model: "scripted", prompt: "", ...options });
   expect(() => parseInbound(frame)).toThrow(reason);
 });

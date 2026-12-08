@@ -63,7 +63,12 @@ impl BrainDev {
             _ => return Err(WorkflowError::invalid("unknown run origin")),
         };
         Ok(Wire {
-            device_id: self.service.device().device_id().to_owned(),
+            device_id: self
+                .service
+                .device()
+                .map_err(remote_error)?
+                .device_id()
+                .to_owned(),
             thread_id: ctx.thread_id.clone(),
             project_id: ctx.project_id.clone(),
             request_id: ctx.request_id.clone(),
@@ -297,7 +302,13 @@ impl DevBackend for BrainDev {
 
     fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
         let req = ActiveRunsRequest {
-            device_id: Some(self.service.device().device_id().to_owned()),
+            device_id: Some(
+                self.service
+                    .device()
+                    .map_err(remote_error)?
+                    .device_id()
+                    .to_owned(),
+            ),
             thread_id: thread_id.map(str::to_owned),
             project_id: None,
         };
