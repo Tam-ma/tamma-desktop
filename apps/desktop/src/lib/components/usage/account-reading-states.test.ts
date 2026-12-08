@@ -99,3 +99,20 @@ it("drops a reset error once the drawer is closed from code, so the same account
   expect(screen.getByText("Work credit")).toBeVisible();
   expect(screen.queryByText("Credit expired")).toBeNull();
 });
+
+it("ignores a reset that fails after its drawer was closed and reopened, and keeps busy to its own showing", async () => {
+  const work = account({ reset_credits: [{ id: "credit", label: "Work credit" }] });
+  let fail!: (error: Error) => void;
+  vi.spyOn(usage, "redeem").mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+  const view = render(AccountDrawer, { account: work, now, onClose: () => {} });
+  await fireEvent.click(screen.getByRole("button", { name: "Use reset" }));
+  expect(screen.getByRole("button", { name: "Using…" })).toBeDisabled();
+  await view.rerender({ account: null, now, onClose: () => {} });
+  await view.rerender({ account: work, now, onClose: () => {} });
+  expect(screen.getByRole("button", { name: "Use reset" })).toBeEnabled();
+  fail(new Error("Credit expired"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await tick();
+  expect(screen.queryByText("Credit expired")).toBeNull();
+  expect(screen.getByRole("button", { name: "Use reset" })).toBeEnabled();
+});

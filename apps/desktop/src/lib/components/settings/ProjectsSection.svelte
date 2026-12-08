@@ -52,23 +52,37 @@
   let choices = $state<ModelChoice[]>([]);
   let chosen = $state<Record<string, string>>({});
   const keyOf = (e: {instance_id: string; model: string}) => `${e.instance_id}\u0000${e.model}`;
-  // A per-project generation: a readback or a confirmed change bumps it, and a readback that
-  // comes back after a newer one started is dropped, so a slow read can't undo a confirmed choice.
+  let modelBusy = $state<Record<string, boolean>>({});
+  // A per-project generation: each readback or change bumps it, and an answer that comes back
+  // after a newer one started is dropped, so a slow read or an older change can't undo a newer one.
   const modelGeneration: Record<string, number> = {};
   const nextModelGeneration = (id: string) => (modelGeneration[id] = (modelGeneration[id] ?? 0) + 1);
+  let choicesGeneration = 0;
+  // Only a change to which projects are registered (not every status update) reads again.
+  const registeredIds = $derived(projects.filter((p) => p.registered).map((p) => p.id).join("\n"));
   $effect(() => {
     if (daemon.connection.phase !== "connected") return;
-    const ids = projects.filter((p) => p.registered).map((p) => p.id);
+    const ids = registeredIds.split("\n").filter(Boolean);
     if (!ids.length) return;
+    const generation = ++choicesGeneration;
     void (async () => {
       try {
-        choices = modelChoices(await daemon.call({op: "provider_account_list"}));
-        for (const id of ids) {
-          const generation = nextModelGeneration(id);
-          const own = await daemon.projectTammaModel(id).catch(() => null);
-          if (modelGeneration[id] === generation) chosen[id] = own ? keyOf(own) : "";
-        }
-      } catch { choices = []; }
+        const next = modelChoices(await daemon.call({op: "provider_account_list"}));
+        if (generation !== choicesGeneration) return;
+        choices = next;
+      } catch {
+        if (generation === choicesGeneration) choices = [];
+        return;
+      }
+      for (const id of ids) {
+        // A change in flight writes its own answer.
+        if (modelBusy[id]) continue;
+        const readGeneration = nextModelGeneration(id);
+        let own: Awaited<ReturnType<typeof daemon.projectTammaModel>>;
+        // A failed read leaves what is shown alone: it is not the same as "no project model".
+        try { own = await daemon.projectTammaModel(id); } catch { continue; }
+        if (modelGeneration[id] === readGeneration) chosen[id] = own ? keyOf(own) : "";
+      }
     })();
   });
   // Jev reasoning per project (`project.jev_reasoning`): read from the daemon, which keeps it
@@ -94,7 +108,6 @@
   }
   // Only a change to which projects are registered (not every status update) reads again; so
   // does the daemon recording a change, from Settings or `tamma unattended jev-reasoning`.
-  const registeredIds = $derived(projects.filter((p) => p.registered).map((p) => p.id).join("\n"));
   $effect(() => {
     if (show === "worktrees" || daemon.connection.phase !== "connected") return;
     for (const id of registeredIds.split("\n").filter(Boolean)) {
@@ -222,18 +235,23 @@
   }
 
   async function chooseModel(projectId: string, select: HTMLSelectElement) {
+    if (modelBusy[projectId]) return;
     error = "";
     const key = select.value;
     const choice = choices.find((c) => keyOf(c) === key);
+    const generation = nextModelGeneration(projectId);
+    modelBusy[projectId] = true;
     try {
       await daemon.setProjectTammaModel(projectId, choice ? {instance_id: choice.instance_id, model: choice.model} : null);
-      nextModelGeneration(projectId);
-      chosen[projectId] = key;
+      if (modelGeneration[projectId] === generation) chosen[projectId] = key;
     } catch (e) {
+      if (modelGeneration[projectId] !== generation) return;
       error = e instanceof Error ? e.message : String(e);
       // The daemon kept the previous model; `chosen` did not change, so Svelte will not
       // rewrite the select on its own; put the confirmed choice back.
       select.value = chosen[projectId] ?? "";
+    } finally {
+      delete modelBusy[projectId];
     }
   }
 </script>
@@ -272,6 +290,7 @@
             <span class="min-w-0 flex-1 truncate font-medium">{project.name}</span>
             {#if project.registered && choices.length}
               <select class="field max-w-[14rem] text-xs" aria-label="Model Tamma uses in {project.name}" data-testid="project-tamma-model"
+                disabled={modelBusy[project.id] === true}
                 value={chosen[project.id] ?? ""} onchange={(e) => void chooseModel(project.id, e.currentTarget)}>
                 <option value="">Same as {i18n.t("roles.chat")} in Agents → Roles</option>
                 {#each choices as c (c.key)}

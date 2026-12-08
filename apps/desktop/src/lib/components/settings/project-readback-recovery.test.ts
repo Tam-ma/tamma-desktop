@@ -101,3 +101,41 @@ it("keeps a confirmed project model when the first model readback arrives later"
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(select).toHaveValue("work\0two");
 });
+
+it("keeps a confirmed project model through status updates and a failed later readback", async () => {
+  const state = host();
+  state.modelReadRefused = false;
+  render(ProjectsSection, { show: "projects" });
+  const [select] = await screen.findAllByTestId("project-tamma-model");
+  await waitFor(() => expect(select).toHaveValue("work\0one"));
+  const reads = vi.mocked(daemon.projectTammaModel).mock.calls.length;
+  daemon.state.projects[0]!.status = "working";
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(daemon.projectTammaModel).toHaveBeenCalledTimes(reads);
+  state.modelReadRefused = true;
+  daemon.state.projects = [...daemon.state.projects, { ...daemon.state.projects[0]!, id: "api", name: "Api" }];
+  await waitFor(() => expect(daemon.projectTammaModel).toHaveBeenCalledWith("api"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(select).toHaveValue("work\0one");
+});
+
+it("locks the project model while a change is saving, so a second pick can't race it", async () => {
+  const state = host();
+  state.modelReadRefused = false;
+  let finishWrite!: () => void;
+  vi.mocked(daemon.setProjectTammaModel).mockImplementation(async (_id, choice) => {
+    await new Promise<void>(resolve => { finishWrite = resolve; });
+    state.savedModel = choice?.model ?? "";
+  });
+  render(ProjectsSection, { show: "projects" });
+  const select = await screen.findByTestId("project-tamma-model");
+  await waitFor(() => expect(select).toHaveValue("work\0one"));
+  await fireEvent.change(select, { target: { value: "work\0two" } });
+  expect(select).toBeDisabled();
+  await fireEvent.change(select, { target: { value: "" } });
+  expect(daemon.setProjectTammaModel).toHaveBeenCalledTimes(1);
+  finishWrite();
+  await waitFor(() => expect(select).toBeEnabled());
+  expect(state.savedModel).toBe("two");
+  expect(select).toHaveValue("work\0two");
+});

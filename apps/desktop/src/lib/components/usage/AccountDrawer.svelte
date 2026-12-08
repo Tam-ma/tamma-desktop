@@ -17,26 +17,30 @@
   // A failed reset belongs to the account that asked for it: another account's drawer never shows it.
   let failure = $state<{ accountId: string; message: string } | null>(null);
   const error = $derived(account && failure?.accountId === account.id ? failure.message : null);
-  // Closing the drawer (by the person or from code) or switching accounts drops the old error,
-  // so the same account's drawer never reopens with it.
+  // Closing the drawer (by the person or from code) or switching accounts starts a new showing:
+  // the old error and busy state are dropped, and a reset still in flight from an earlier showing
+  // (even of the same account, closed and reopened) neither shows its error nor clears `busy`.
   const shownId = $derived(account?.id ?? null);
+  let showing = 0;
   $effect(() => {
     void shownId;
+    showing += 1;
     failure = null;
+    busy = null;
   });
 
   async function useReset(creditId: string, windowId: string | null): Promise<void> {
     if (!account) return;
     const accountId = account.id;
+    const generation = showing;
     busy = creditId;
     failure = null;
     try {
       await usage.redeem(accountId, creditId, windowId);
     } catch (e) {
-      // A reply that comes back after the drawer closed or moved on is not shown.
-      if (shownId === accountId) failure = { accountId, message: e instanceof Error ? e.message : String(e) };
+      if (showing === generation) failure = { accountId, message: e instanceof Error ? e.message : String(e) };
     } finally {
-      busy = null;
+      if (showing === generation) busy = null;
     }
   }
 </script>
