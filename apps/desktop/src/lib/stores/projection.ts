@@ -230,6 +230,8 @@ const TOOL_ACTIVITY: Record<string, string> = {
   "governance.dial.get": "Tamma checked your autonomy settings",
   "provider.accounts": "Tamma checked your AI accounts",
   "workflow.cancel": "Tamma stopped a request",
+  "workflow.answer": "Tamma answered a question its work asked",
+  "workflow.ask_person": "Tamma asked you about its work",
   "schedule.run_now": "Tamma started a scheduled request",
 };
 
@@ -561,6 +563,7 @@ function clearCodingRun(run: WorkflowRunState): void {
   delete run.codingWait;
   delete run.codingAsks;
   delete run.codingStalled;
+  delete run.heldForOrchestrator;
 }
 
 /**
@@ -569,7 +572,7 @@ function clearCodingRun(run: WorkflowRunState): void {
  * stored events: the store adds them from the live turns (`subThreadWaitsOnApproval`).
  */
 function waitingStageStatus(run: WorkflowRunState): SubThreadStatus {
-  return run.status === "waiting" && run.codingWait !== undefined ? "running" : "waiting";
+  return run.status === "waiting" && (run.codingWait !== undefined || run.heldForOrchestrator === true) ? "running" : "waiting";
 }
 
 /**
@@ -641,8 +644,11 @@ function followCodingRun(state: DaemonState, type: string, p: Payload): void {
   const root = !str(p, "parentRunId");
   switch (type) {
     case "DEVRUN.RUN.WAITING":
-      // A coding run waiting on its own debug hand-off still works; anything else asks you.
-      if (str(p, "reasonCode") === "needs_debug") {
+      // A coding run waiting on its own debug hand-off still works, and a question held for
+      // the Orchestrator is not yours yet; anything else asks you.
+      if (str(p, "heldFor") === "orchestrator") {
+        break;
+      } else if (str(p, "reasonCode") === "needs_debug") {
         if (!run.codingAsks) run.codingWait = current;
         delete run.codingStalled;
       } else {
@@ -692,7 +698,7 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   const runs = Object.values(state.workflowRuns).filter((r) => r.projectId === projectId);
   // A run that waits only on its own coding run is busy, not waiting on you (its stage's
   // sub-thread says "running" for the same reason).
-  const coding = (r: WorkflowRunState): boolean => r.status === "waiting" && r.codingWait !== undefined;
+  const coding = (r: WorkflowRunState): boolean => r.status === "waiting" && (r.codingWait !== undefined || r.heldForOrchestrator === true);
   const waitingRun = runs.find((r) => (r.status === "waiting" && !coding(r)) || r.status === "escalated");
   const runningRun = runs.find((r) => r.status === "running" || coding(r));
   const waitingSub = activeSubs.some((s) => s.status === "waiting");
@@ -2023,7 +2029,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const coding = p["coding"] && typeof p["coding"] === "object" ? (p["coding"] as Payload) : null;
       const codingRun = { kind: (coding && str(coding, "kind")) ?? "coding", step: coding ? str(coding, "step") : null };
       clearCodingRun(run);
-      if (!isEscalated && p["waiting_on"] === "coding") {
+      if (!isEscalated && p["held_for"] === "orchestrator") {
+        // A question held for the Orchestrator is not yours yet: the run works on.
+        run.heldForOrchestrator = true;
+      } else if (!isEscalated && p["waiting_on"] === "coding") {
         run.codingWait = codingRun;
       } else if (!isEscalated && p["gate"] === "devrun" && p["waiting_on"] === "person") {
         run.codingAsks = codingRun;

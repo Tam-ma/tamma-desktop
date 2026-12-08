@@ -616,10 +616,10 @@ impl DecisionEngine for BusyModel {
     }
 }
 
-/// A generous bound for an answer that should take well under the 100 ms budget, so the check
+/// A generous bound for an answer that should take well under the 10 ms budget, so the check
 /// stays stable on a loaded CI machine running a debug build (each classification there can
 /// take ~100 ms). It still fails an answer that waited on the busy model (10 s) or a person.
-/// The budget itself is enforced by recording: an answer over 100 ms says `slow_auto_approval`.
+/// The budget itself is enforced by recording: an answer over it says `slow_auto_approval`.
 const QUICK: Duration = Duration::from_secs(5);
 
 fn wait_until(what: &str, done: impl Fn() -> bool) {
@@ -669,7 +669,11 @@ fn a_remembered_answer_calls_no_model_and_is_quick() {
             .as_u64()
             .expect("an automated answer records its delay");
         assert!(ms < 5000, "{a}");
-        assert_eq!(a.get("delayReason").is_some(), ms > 100, "{a}");
+        assert_eq!(
+            a.get("delayReason").is_some(),
+            ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS,
+            "{a}"
+        );
     }
 }
 
@@ -777,13 +781,17 @@ fn memory_never_answers_an_always_ask_unknown_opaque_missing_or_guarded_ask() {
     let cards = t.cards.lock().unwrap().clone();
     assert_eq!(cards.len(), requests.len(), "{cards:#?}");
     assert!(cards.iter().all(|c| c.get("remember").is_none()));
-    assert_eq!(*memory.0.lock().unwrap(), 0);
+    // Only the `ACTION.MISSING` ask reads memory, and only for the Orchestrator's own Layer-3
+    // keys (gridcalc v0.1.54: one per set of read actions a judge's allow may be kept for):
+    // the person's allow this memory gives back never answers it.
+    let layer3 = crate::approvals::JUDGE_MEMORY_ACTIONS.len() as u32;
+    assert_eq!(*memory.0.lock().unwrap(), layer3);
     // The control: an ordinary ask above the dial is answered by that memory.
     assert_eq!(
         ask(&t, &bash("plain", "git status")),
         ApprovalDecision::AllowOnce
     );
-    assert_eq!(*memory.0.lock().unwrap(), 1);
+    assert_eq!(*memory.0.lock().unwrap(), layer3 + 1);
 }
 
 /// A project check that changed since the run pinned it puts the request before the person:

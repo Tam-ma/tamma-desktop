@@ -183,6 +183,11 @@ pub(crate) fn landing(p: &Path) -> PathBuf {
 /// `/proc` (its links name another process's folders, and `/dev/fd` is one on Linux), or a
 /// `..` right after a link (a person decides rather than this reading modelling it).
 pub(crate) fn landing_checked(p: &Path) -> (PathBuf, bool) {
+    // Once per decision ([`tamma_core::paths::DiskScope`]): every pass over a command asks it.
+    tamma_core::paths::looked_once("landing_checked", p, || landing_walk(p))
+}
+
+fn landing_walk(p: &Path) -> (PathBuf, bool) {
     let mut cur = PathBuf::new();
     // For each part still on the path: was it a link?
     let mut links: Vec<bool> = Vec::new();
@@ -2131,6 +2136,8 @@ mod tests {
             format!("git diff {g} {base}...{head}"),
             format!("git diff {g} --cached"),
             format!("git log {g} --oneline {base}..{head}"),
+            // The history of one of the run's commits (gridcalc v0.1.54: `git log -1 <id>`).
+            format!("git log {g} --oneline {head}"),
             format!("git diff {g} {base} {head} -- src/lib.rs x"),
             // With no diff program configured, the flags change nothing.
             format!("git diff {base} {head}"),
@@ -2159,8 +2166,6 @@ mod tests {
             // Paths only after `--`, inside the worktree.
             format!("git diff {g} {base} {head} -- ../x"),
             format!("git diff {g} {base} {head} -- :/"),
-            // A log names only one range of the run's commits.
-            format!("git log {g} --oneline {head}"),
             // Options that run or write.
             format!("git diff {g} --ext-diff {base}"),
             format!("git diff {g} --textconv {base}"),

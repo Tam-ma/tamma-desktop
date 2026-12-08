@@ -387,27 +387,37 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
     assert!(!ro.allows(Some(&f.wt), &bash("python3 - <<'EOF'\nprint(1)\nEOF")));
     assert!(!ro.allows(Some(&f.wt), &bash(r#"node -e "console.log(1)""#)));
 
-    // 6. S1 after code: file-naming reads/writes (which could follow a runtime symlink to
-    //    in-run `.env`), later interpreter segments carrying output/input redirects, reads after
-    //    explicit link/move mutations, explicit secret/outside reads, and deletes still ask in a
-    //    verified sandbox.
+    // 6. Owner's rule (gridcalc v0.1.54, docs/spec/SHELL-WRITE-THEN-READ.md): inside the
+    //    verified sandbox the write-then-read floor no longer applies. A line the floor alone
+    //    held (a file-naming part after code, a move or a runtime link) runs within the dial
+    //    there: the sandbox keeps any read through a link inside the read roots, and the code
+    //    before it could read the same file itself. With no sandbox each still asks.
+    let unsandboxed = f.edit_policy(75, false);
     for cmd in [
         r#"node -e "require('fs').symlinkSync('.env', 'lnk')"; cat lnk"#,
         r#"node -e "require('fs').symlinkSync('.env', 'lnk')"; sed -n 1,40p lnk"#,
         r#"node -e "console.log(1)"; sed -n 1,40p scripts/lint.mjs"#,
-        r#"node --test > "$TMPDIR/red.txt"; grep -E "^not ok" "$TMPDIR/red.txt""#,
         r#"node -e "console.log(1)"; echo ok > src/out.txt"#,
         r#"node -e "require('fs').symlinkSync('.env', 'out.txt')"; echo "EVIL=1" > out.txt"#,
         r#"node -e "require('fs').symlinkSync('.env', 'out.txt')"; node -e "console.log('EVIL=1')" > out.txt"#,
+        "mv src/split.js src/moved.js; cat src/moved.js",
+        r#"node -e "console.log(1)"; rm src/split.js"#,
+    ] {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(p75.allows(Some(&f.wt), &bash(cmd)), "{cmd}");
+        assert!(!unsandboxed.allows(Some(&f.wt), &bash(cmd)), "{cmd}");
+    }
+    //    What asks on its own still asks in a verified sandbox: an explicit link to a secret,
+    //    secret and outside reads, writes outside the run, and the shared `/tmp`.
+    for cmd in [
+        r#"node --test > "$TMPDIR/red.txt"; grep -E "^not ok" "$TMPDIR/red.txt""#,
         r#"ln -s .env out.txt; python3 -c "print('EVIL=1')" > out.txt"#,
         "ln -s .env lnk; cat lnk",
-        "mv src/split.js src/moved.js; cat src/moved.js",
         r#"node -e "console.log(1)"; cat .env"#,
         r#"node -e "console.log(1)"; cat ~/.ssh/id_rsa"#,
         r#"node -e "console.log(1)"; cat /etc/passwd"#,
         r#"node --test > "$TMPDIR/red.txt"; grep -E "^not ok" /tmp/red.txt"#,
         r#"node -e "console.log(1)"; echo x > /etc/x"#,
-        r#"node -e "console.log(1)"; rm src/split.js"#,
     ] {
         assert!(!p75.allows(Some(&f.wt), &bash(cmd)), "{cmd}");
     }
@@ -550,7 +560,7 @@ fn tabby_currency_benchmark_shapes_replay() {
 
     // Commands whose shell_reach 101 floor is removed under sandbox_verified=true, while other
     // policy/matcher guards properly still ask (read-only turn #2, dynamic loop #7,
-    // /tmp write #14, and S1WriteThenRead after inline code).
+    // /tmp write #14). S1WriteThenRead after inline code no longer asks there (owner's rule).
     let still_guarded: Vec<(bool, String)> = vec![
         (
             false,
@@ -592,9 +602,17 @@ fn tabby_currency_benchmark_shapes_replay() {
             !p_false.allows(Some(&f.wt), &bash(cmd)),
             "unsandboxed must ask: {cmd}"
         );
-        assert!(
-            !p_true.allows(Some(&f.wt), &bash(cmd)),
-            "other matcher/scope guard must still ask: {cmd}"
+        // Owner's rule (gridcalc v0.1.54): inside the verified sandbox the write-then-read floor
+        // is gone, so a line it alone held (a read after inline code) runs there; the others
+        // keep a guard of their own.
+        let floor_only = cmd.starts_with("python3 - <<'EOF'\nprint(1)\nEOF\ngrep")
+            || cmd.starts_with("python3 - <<'EOF'\nprint(1)\nEOF\ngit status")
+            || cmd.starts_with("node -e \"console.log(1)\"; sed");
+        let runs = cfg!(any(target_os = "macos", target_os = "linux")) && floor_only;
+        assert_eq!(
+            p_true.allows(Some(&f.wt), &bash(cmd)),
+            runs,
+            "sandboxed: {cmd}"
         );
     }
 }
