@@ -546,6 +546,8 @@ describe("live projection", () => {
     };
     expect(reads("PROVIDER.ACCOUNT.UPDATED", { accountId: "glm", enabled: false })).toBe(1);
     expect(reads("PROVIDER.ACCOUNT.REMOVED", { accountId: "glm" })).toBe(1);
+    expect(reads("PROVIDER.ACCOUNT.TOOLS_HIDDEN", { accountId: "opencode", hidden: true, reason: "never_listed" })).toBe(1);
+    expect(reads("PROVIDER.ACCOUNT.TOOLS_HIDDEN", { accountId: "opencode", hidden: false, reason: null })).toBe(1);
     expect(reads("ORC.MESSAGE.APPENDED", { projectId: "p", text: "x", author: "orc", messageId: "m1", kind: "provider.health", providerHealth: { event: "sign_in", account: { accountId: "codex", provider: "codex", account: "Work" } } })).toBe(1);
     expect(reads("ORC.MESSAGE.APPENDED", { projectId: "p", text: "hi", author: "orc", messageId: "m2" })).toBe(0);
   });
@@ -622,6 +624,11 @@ describe("live projection", () => {
     expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, fallback: claude })).toBe("kimi-code is out of usage; I'll use claude-msd until it's back.");
     expect(providerHealthText({ event: "sign_in", account: kimi, fallback: null })).toMatch(/work waits until you sign in again/);
     expect(providerHealthText(null)).toBeNull();
+    // A provider's own plugin or config hides Tamma's tools: what to check, no fallback.
+    const hidden = providerHealthText({ event: "tools_hidden", account: kimi, fallback: null });
+    expect(hidden).toMatch(/^kimi-code's own plugins or settings are hiding Tamma's tools from the model/);
+    expect(hidden).toMatch(/Tamma doesn't change that tool's own config/);
+    expect(providerHealthText({ event: "tools_back", account: kimi })).toBe("Tamma's tools reach kimi-code again.");
   });
 
   it("fails over on QUOTA.EXHAUSTED and switches back on QUOTA.RECOVERED", () => {

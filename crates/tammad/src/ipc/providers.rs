@@ -18,6 +18,7 @@
 //! | `provider.sandbox.local_server` / `.set` | Whether agent commands may run local servers and reach them (action `net.listen.local`, on by default, never asked), and what the sandbox gives them; set is the off switch (Desktop session only) |
 //! | `provider.roles.get` / `set` | Each kind of work (role) and its ranked accounts and models, with a suggested ranking per role (`suggested_by_role`, from signed-in accounts and the models they list) |
 //! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
+//! | `provider.mcp.handshake` | `tamma mcp` reports that the harness asked for its tool list (`nonce`, `tools`). Only a nonce a running attempt armed counts, once; unknown nonces are ignored. A completed OpenCode turn that never listed Tamma's tools marks the account (#677) |
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
 //! | `provider.account.login.start` / `status` / `cancel` | Official sign-in in the isolated profile, tracked as `pending` / `completed` / `failed` / `cancelled` |
 //! | `provider.account.login.submit_code` | The code from the Google page for a pending separate-Antigravity sign-in; kept in memory only and never echoed (Desktop session only) |
@@ -255,6 +256,14 @@ struct LoginTerminalParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct McpHandshakeParams {
+    nonce: String,
+    #[serde(default)]
+    tools: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LoginIdParams {
     login_id: String,
 }
@@ -352,6 +361,13 @@ fn call(
         }
         "provider.account.models.refresh" => {
             hub.models_refresh(&params::<InstanceParams>(raw)?.instance_id)
+        }
+        // `tamma mcp` reports that a harness asked it for its tool list (#677). Open to agents:
+        // it only marks a one-off nonce as seen.
+        "provider.mcp.handshake" => {
+            let p: McpHandshakeParams = params(raw)?;
+            hub.note_mcp_handshake(&p.nonce, p.tools);
+            Ok(serde_json::json!({}))
         }
         "provider.turn.start" => turns.start(hub.clone(), params::<TurnStartSpec>(raw)?, None),
         "provider.turn.steer" => {

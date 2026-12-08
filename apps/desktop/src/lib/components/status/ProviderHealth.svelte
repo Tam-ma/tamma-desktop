@@ -2,7 +2,7 @@
   The status bar's one provider-health control. A green check when every account can take
   work; otherwise a warning with the number of accounts that cannot. It opens a list of every
   account with its exact state (out until a time, needs sign-in, not responding, can't run,
-  nearly used up, ready, off), the recent account switches (this replaces the separate ⇆
+  Tamma's tools hidden by the provider's own plugin or config, nearly used up, ready, off), the recent account switches (this replaces the separate ⇆
   counter), and links to Usage & limits and Provider settings. Provider problems are told by
   the Orchestrator in the chat; this is where to look them up, never a banner.
 -->
@@ -40,6 +40,7 @@
     sign_in: "key",
     unreachable: "zap",
     cannot_run: "slash",
+    tools_hidden: "eyeOff",
     off: "circleDashed",
   };
   const KIND_TONE: Record<HealthKind, string> = {
@@ -49,6 +50,7 @@
     sign_in: "text-warn",
     unreachable: "text-info",
     cannot_run: "text-danger",
+    tools_hidden: "text-warn",
     off: "text-faint",
   };
 
@@ -129,10 +131,22 @@
       {:else}
         <ul class="max-h-72 overflow-y-auto border-t border-line px-1.5 py-1" data-testid="provider-health-list">
           {#each rows as r (r.id)}
-            <li class="flex items-center gap-2.5 rounded-control px-2 py-1.5" data-testid="provider-health-row" data-account={r.id} data-kind={r.kind}>
+            <li
+              class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded-control px-2 py-1.5"
+              aria-describedby={r.kind === "tools_hidden" ? `provider-health-hint-${r.id}` : undefined}
+              data-testid="provider-health-row"
+              data-account={r.id}
+              data-kind={r.kind}
+            >
               <Icon name={KIND_ICON[r.kind]} size={14} class="shrink-0 {KIND_TONE[r.kind]}" />
               <span class="min-w-0 flex-1 truncate font-medium text-fg" dir="auto">{r.name}</span>
               <span class="shrink-0 {r.kind === 'ok' ? 'text-muted' : KIND_TONE[r.kind]}" data-testid="provider-health-state">{stateText(r)}</span>
+              {#if r.kind === "tools_hidden"}
+                <!-- What to check, in reach of every reader (not only a hover title). -->
+                <p id={`provider-health-hint-${r.id}`} class="basis-full ps-6 text-2xs leading-snug text-muted" data-testid="provider-health-hint">
+                  {i18n.t("providerHealth.toolsHiddenHint")}
+                </p>
+              {/if}
             </li>
           {/each}
         </ul>
