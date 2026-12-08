@@ -259,6 +259,11 @@ impl ProviderPort for HubProviders {
                 "detail": v["suspension"]["detail"].clone(),
                 "next_eligible_at_ms": v["suspension"]["next_eligible_at_ms"].clone(),
                 "waiting_on": v["suspension"]["waiting_on"].clone(),
+                // The normalized error kind (never its text) of the failed turn or its last
+                // failed attempt, and each candidate's exclusion tags: what the thread's failure
+                // code is classified from.
+                "error_kind": error_kind(&v),
+                "exclusions": exclusion_tags(&v["suspension"]["decisions"]),
             })
         });
         Ok(TurnResult {
@@ -272,6 +277,42 @@ impl ProviderPort for HubProviders {
             reason,
         })
     }
+}
+
+/// The normalized error kind of a turn that did not complete: its own, else its last failed
+/// attempt's.
+fn error_kind(v: &Value) -> Value {
+    let own = &v["error"]["kind"];
+    if own.is_string() {
+        return own.clone();
+    }
+    v["attempts"]
+        .as_array()
+        .and_then(|a| a.iter().rev().find(|a| a["error"]["kind"].is_string()))
+        .map_or(Value::Null, |a| a["error"]["kind"].clone())
+}
+
+/// For each candidate the hub ruled out, its exclusion tags (`quota_exhausted`,
+/// `auth_required`, ...): closed names only, never an exclusion's detail.
+fn exclusion_tags(decisions: &Value) -> Value {
+    Value::Array(
+        decisions
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d["eligible"] != true)
+            .map(|d| {
+                Value::Array(
+                    d["exclusions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x["reason"].as_str().map(|r| json!(r)))
+                        .collect(),
+                )
+            })
+            .collect(),
+    )
 }
 
 /// The inspectable part of a `ContextHandoff`: strategy, coverage and a bounded summary. The

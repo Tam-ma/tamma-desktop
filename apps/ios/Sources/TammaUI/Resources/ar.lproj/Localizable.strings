@@ -46,6 +46,7 @@
 "Needs attention" = "بحاجة إلى انتباه";
 "Complete" = "مكتمل";
 "Idle" = "خامل";
+"Paused" = "متوقف مؤقتًا";
 "Nothing awaiting review" = "لا شيء بانتظار المراجعة";
 "Pair a workstation to see its activity." = "اقرن محطة عمل لعرض نشاطها.";
 "New decisions and threads appear here." = "تظهر القرارات والمحادثات الجديدة هنا.";
@@ -108,6 +109,19 @@
 "Checking your computer…" = "جارٍ التحقق من جهاز الكمبيوتر…";
 "No AI provider is ready on your computer yet. Open Tamma on your computer and sign in under Settings → Providers." = "لم يجهز أي مزوّد ذكاء اصطناعي على جهاز الكمبيوتر بعد. افتح تامّا على جهاز الكمبيوتر، ثم انتقل إلى الإعدادات واختر «المزوّدون» وسجّل الدخول.";
 "Your AI provider has reached its usage limit. Check Quotas or choose another provider on your computer." = "بلغ مزوّد الذكاء الاصطناعي حدّ الاستخدام. راجع الحصص أو اختر مزوّدًا آخر على جهاز الكمبيوتر.";
+"Your AI provider account needs you to sign in again. Open Tamma on your computer and sign in under Settings → Providers." = "يحتاج حساب مزوّد الذكاء الاصطناعي إلى تسجيل الدخول مجددًا. افتح تامّا على جهاز الكمبيوتر، ثم سجّل الدخول من الإعدادات ← المزوّدون.";
+"Choose which AI accounts do this kind of work. Open Tamma on your computer and go to Settings → Agents → Roles." = "اختر حسابات الذكاء الاصطناعي التي تتولى هذا النوع من العمل. افتح تامّا على جهاز الكمبيوتر وانتقل إلى الإعدادات ← الوكلاء ← الأدوار.";
+"This work is too large for the AI models it can use. Shorten the request, or rank a model with a larger context on your computer." = "هذا العمل أكبر مما تستوعبه نماذج الذكاء الاصطناعي المتاحة له. اختصر الطلب، أو رتّب نموذجًا بسياق أكبر على جهاز الكمبيوتر.";
+"Only a less capable AI model is free for this work. Open Tamma on your computer to choose how to continue." = "لا يتوفر لهذا العمل الآن إلا نموذج ذكاء اصطناعي أقل قدرة. افتح تامّا على جهاز الكمبيوتر لتختار كيف تتابع.";
+"This work needs your OK to move to another AI account. Open Tamma on your computer to approve the switch." = "يحتاج هذا العمل إلى موافقتك للانتقال إلى حساب ذكاء اصطناعي آخر. افتح تامّا على جهاز الكمبيوتر لتوافق على التبديل.";
+"Your AI provider can't take this work right now. It continues when the provider is back, or you can choose another provider on your computer." = "لا يستطيع مزوّد الذكاء الاصطناعي تولّي هذا العمل الآن. سيتابع العمل عند عودة المزوّد، أو يمكنك اختيار مزوّد آخر على جهاز الكمبيوتر.";
+"This work is paused. Open Tamma on your computer to see why and continue it." = "هذا العمل متوقف مؤقتًا. افتح تامّا على جهاز الكمبيوتر لمعرفة السبب ومتابعته.";
+"This agent used all the turns its role allows. Raise the limit on your computer or start a new thread." = "استنفد هذا الوكيل كل الدورات التي يسمح بها دوره. ارفع الحد على جهاز الكمبيوتر أو ابدأ محادثة جديدة.";
+"This work was rejected in review. Send new instructions to try again." = "رُفض هذا العمل في المراجعة. أرسل تعليمات جديدة لتحاول مجددًا.";
+"The last step may have changed files on your computer. Check the work on your computer before continuing." = "ربما غيّرت الخطوة الأخيرة ملفات على جهاز الكمبيوتر. راجع العمل على جهاز الكمبيوتر قبل المتابعة.";
+"Tamma could not prepare this work's folder. Open Tamma on your computer to check the project." = "تعذّر على تامّا تجهيز مجلد هذا العمل. افتح تامّا على جهاز الكمبيوتر لمراجعة المشروع.";
+"Your project's rules changed, so this work waits for you. Open Tamma on your computer to review it." = "تغيّرت قواعد مشروعك، لذا ينتظرك هذا العمل. افتح تامّا على جهاز الكمبيوتر لمراجعته.";
+"Automation is off until you finish the automation tutorial on your computer. Send a message to continue." = "الأتمتة متوقفة حتى تُكمل درس الأتمتة على جهاز الكمبيوتر. أرسل رسالة للمتابعة.";
 "Your computer is out of reach. Check your connection and open Tamma on your computer." = "تعذّر الاتصال بجهاز الكمبيوتر. تحقّق من اتصالك وافتح تامّا على جهاز الكمبيوتر.";
 "The devices could not verify each other. Scan a new pairing code and compare the codes on both screens." = "تعذّر على الجهازين التحقّق من هوية بعضهما. امسح رمز اقتران جديدًا وقارن الرمزين على الشاشتين.";
 "This pairing code cannot be used. Open Tamma on your computer and create a new code." = "يتعذّر استخدام رمز الاقتران هذا. افتح تامّا على جهاز الكمبيوتر وأنشئ رمزًا جديدًا.";
