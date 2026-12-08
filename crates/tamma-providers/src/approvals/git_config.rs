@@ -1187,6 +1187,18 @@ mod tests {
         super::super::git_programs(dir)
     }
 
+    /// Whether this machine's own system and global config name no diff or filter program a
+    /// fresh repository would see (a CI runner's Git LFS filters count only as filters to
+    /// disable, which the tests compare against what was there before).
+    fn host_quiet(dir: &Path) -> bool {
+        let p = super::super::git_programs(dir);
+        let quiet = !p.diff && !p.other && !p.config_program;
+        if !quiet {
+            eprintln!("this machine's git config already names a program: {p:?}");
+        }
+        quiet
+    }
+
     fn disables(dir: &Path) -> Vec<String> {
         super::super::configured_filter_disable_args(dir).unwrap()
     }
@@ -1197,12 +1209,12 @@ mod tests {
     #[test]
     fn a_dangerous_setting_is_seen_at_the_next_check() {
         let (_t, root) = repo();
-        let safe = programs(&root, true);
-        assert!(
-            !safe.diff && !safe.other && !safe.config_program,
-            "{safe:?}"
-        );
-        assert!(disables(&root).is_empty());
+        if !host_quiet(&root) {
+            return;
+        }
+        programs(&root, true);
+        let host_filters = disables(&root);
+        assert!(!host_filters.iter().any(|a| a.contains("evil")));
 
         for (key, value) in [
             ("diff.external", "/tmp/x"),
@@ -1227,6 +1239,7 @@ mod tests {
         );
         assert!(!programs(&root, true).other, "Git LFS's own");
         git(&root, &["config", "--remove-section", "filter.evil"]);
+        assert_eq!(disables(&root), host_filters, "back to the host's own");
 
         git(&root, &["config", "core.fsmonitor", ".git/hooks/fsmonitor"]);
         assert!(programs(&root, true).other, "fsmonitor hook");
@@ -1290,6 +1303,9 @@ mod tests {
             return;
         }
         let (_t, root) = repo();
+        if !host_quiet(&root) {
+            return;
+        }
         let settle = || std::thread::sleep(std::time::Duration::from_millis(2_100));
         settle();
         let before = reads();
@@ -1340,6 +1356,9 @@ mod tests {
             return;
         }
         let (_t, root) = repo();
+        if !host_quiet(&root) {
+            return;
+        }
         let config = root.join(".git/config");
         let mut text = std::fs::read_to_string(&config).unwrap();
         text.push_str("[extensions]\n\tworktreeConfig\n");
@@ -1362,6 +1381,9 @@ mod tests {
     fn a_link_moved_to_another_repository_is_read_again() {
         let (_safe_t, safe) = repo();
         let (_evil_t, evil) = repo();
+        if !host_quiet(&safe) {
+            return;
+        }
         git(&evil, &["config", "diff.external", "sh x"]);
         let links = tempfile::tempdir().unwrap();
         let link = links.path().join("cwd");
@@ -1380,6 +1402,9 @@ mod tests {
     #[test]
     fn a_git_dir_that_loses_its_objects_is_seen() {
         let (_t, outer) = repo();
+        if !host_quiet(&outer) {
+            return;
+        }
         git(&outer, &["config", "diff.external", "sh x"]);
         let inner = outer.join("inner");
         std::fs::create_dir(&inner).unwrap();
