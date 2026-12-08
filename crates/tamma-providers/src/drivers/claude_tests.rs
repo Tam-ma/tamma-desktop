@@ -501,7 +501,7 @@ fn bridge_protocol_round_trip() {
     let (peer, _) = mock(|m| {
         let start = m.recv();
         assert_eq!(start["type"], "start");
-        m.emit(json!({"type": "ready", "protocol": 1, "sdkVersion": "test"}));
+        m.emit(json!({"type": "ready", "protocol": BRIDGE_PROTOCOL_VERSION, "sdkVersion": "test"}));
         m.emit(
             json!({"type": "sdk_message", "message": {"type": "system", "subtype": "init",
             "session_id": "sdk-1"}}),
@@ -531,7 +531,7 @@ fn bridge_protocol_round_trip() {
         let _ = steer.send("and more".into());
         ApprovalDecision::AllowOnce
     })));
-    let start = json!({"type": "start", "protocol": 1, "prompt": "go"});
+    let start = json!({"type": "start", "protocol": BRIDGE_PROTOCOL_VERSION, "prompt": "go"});
     let out = drive_session(peer, &BridgeWire, &[start], &exec, limits()).unwrap();
     assert_eq!(out.output, "hi");
     assert_eq!(sink.text(), "hi");
@@ -578,21 +578,25 @@ fn bridge_interrupt_deny_and_errors() {
     .unwrap_err();
     assert_eq!(e.kind, ErrorKind::AuthExpired);
 
-    let (peer, _) = mock(|m| {
-        m.recv();
-        m.emit(json!({"type": "ready", "protocol": 99}));
-        m.wait_eof();
-    });
-    let (_, exec) = collecting();
-    let e = drive_session(
-        peer,
-        &BridgeWire,
-        &[json!({"type": "start"})],
-        &exec,
-        limits(),
-    )
-    .unwrap_err();
-    assert_eq!(e.kind, ErrorKind::Unsupported);
+    // A future version, and a v1 bridge (which would accept a freeform `updatedInput`), are
+    // both refused at the handshake, before any tool can be asked for (#478).
+    for proto in [99, 1] {
+        let (peer, _) = mock(move |m| {
+            m.recv();
+            m.emit(json!({"type": "ready", "protocol": proto}));
+            m.wait_eof();
+        });
+        let (_, exec) = collecting();
+        let e = drive_session(
+            peer,
+            &BridgeWire,
+            &[json!({"type": "start"})],
+            &exec,
+            limits(),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unsupported, "protocol {proto}");
+    }
 }
 
 // --- launch preparation ------------------------------------------------------------------------
@@ -1618,11 +1622,29 @@ fn an_allowed_sandbox_off_request_is_answered_with_the_sandbox_kept_on() {
         let r = &f["response"]["response"];
         assert_eq!(r["behavior"], "allow");
         assert_eq!(r["updatedInput"], json!({"command": "npm run lint"}), "{f}");
+        // The bridge gets one bit, never an input to run: it can only drop the flag (#478).
         let b = BridgeWire.approval_frame(&off, &decision);
-        assert_eq!(b["behavior"], "allow");
-        assert_eq!(b["updatedInput"], json!({"command": "npm run lint"}), "{b}");
+        assert_eq!(
+            b,
+            json!({"type": "approval", "requestId": "s1", "behavior": "allow", "scope": "once",
+                   "stripDisableSandbox": true}),
+        );
+        // Any flag value is stripped, as `without_sandbox_escape` does on stream-json.
+        for odd in [json!("true"), json!(false), Value::Null] {
+            let req = ApprovalRequest {
+                input: json!({"command": "ls", "dangerouslyDisableSandbox": odd}),
+                ..off.clone()
+            };
+            let b = BridgeWire.approval_frame(&req, &decision);
+            assert_eq!(b["stripDisableSandbox"], true, "{b}");
+            let f = StreamJsonWire.approval_frame(&req, &decision);
+            assert_eq!(
+                f["response"]["response"]["updatedInput"],
+                json!({"command": "ls"})
+            );
+        }
     }
-    // A plain request keeps its input on stream-json and sends no `updatedInput` to the bridge.
+    // A plain request keeps its input on stream-json and sends no strip bit to the bridge.
     let f = StreamJsonWire.approval_frame(&plain, &ApprovalDecision::AllowOnce);
     assert_eq!(
         f["response"]["response"]["updatedInput"],
@@ -1635,7 +1657,7 @@ fn an_allowed_sandbox_off_request_is_answered_with_the_sandbox_kept_on() {
     );
     // A deny carries no input at all.
     let d = BridgeWire.approval_frame(&off, &ApprovalDecision::deny("no"));
-    assert!(d.get("updatedInput").is_none());
+    assert!(d.get("updatedInput").is_none() && d.get("stripDisableSandbox").is_none());
 }
 
 /// Each of Claude Code's tools, asked for through the driver's own decoders (the CLI's

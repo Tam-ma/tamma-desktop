@@ -39,8 +39,10 @@ use crate::ids::DriverKind;
 use crate::mcp_config::{mcp_servers_json, merge_servers, validate_servers, McpConfigFile};
 use crate::registry::ProviderInstance;
 
-/// Version of the Tamma ⇄ `@tamma/claude-sdk-bridge` NDJSON protocol.
-pub const BRIDGE_PROTOCOL_VERSION: u64 = 1;
+/// Version of the Tamma ⇄ `@tamma/claude-sdk-bridge` NDJSON protocol. v2 (#478) replaced the
+/// `approval` frame's freeform `updatedInput` with `stripDisableSandbox: true`, so the driver
+/// can no longer rewrite a tool's input, only have the bridge drop the sandbox-off flag.
+pub const BRIDGE_PROTOCOL_VERSION: u64 = 2;
 
 /// Longest single JSONL frame accepted from a peer.
 const MAX_LINE: usize = 16 * 1024 * 1024;
@@ -748,7 +750,7 @@ fn push_approval(approval: ApprovalRequest, out: &mut Vec<Inbound>) {
     out.push(Inbound::Approval(approval));
 }
 
-/// The `@tamma/claude-sdk-bridge` NDJSON protocol (v1).
+/// The `@tamma/claude-sdk-bridge` NDJSON protocol (v2).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BridgeWire;
 
@@ -769,13 +771,16 @@ impl Wire for BridgeWire {
                 f["message"] = json!(reason);
             }
         }
-        // The bridge runs an allowed tool with the input it asked with, unless told otherwise:
-        // a request to turn the sandbox off runs without that flag (`shell.run.unsandboxed`).
-        if decision.is_allow() {
-            let input = crate::approvals::without_sandbox_escape(&req.input);
-            if input != req.input {
-                f["updatedInput"] = input;
-            }
+        // The bridge runs an allowed tool with the input it asked with. A request carrying the
+        // sandbox-off flag runs without it: the bridge itself drops that one key, the same one
+        // `without_sandbox_escape` drops on stream-json, and nothing else.
+        if decision.is_allow()
+            && req
+                .input
+                .as_object()
+                .is_some_and(|m| m.contains_key(crate::approvals::SANDBOX_OFF_FLAG))
+        {
+            f["stripDisableSandbox"] = json!(true);
         }
         f
     }
