@@ -946,6 +946,17 @@ fn quota_mid_work_continues_the_same_task_on_the_next_account() {
         .iter()
         .find(|e| e.event_type == "CONTEXT_HANDOFF.PREPARE.SUCCEEDED")
         .expect("handoff prepared");
+    // The handoff names the account the work came from (`b` is handed `a`'s run).
+    assert_eq!(
+        prepared.payload["fromInstanceId"], "a",
+        "{}",
+        prepared.payload
+    );
+    assert_eq!(
+        prepared.payload["targetInstanceId"], "b",
+        "{}",
+        prepared.payload
+    );
     let continues = &prepared.payload["continues"];
     assert_eq!(continues["fromInstanceId"], "a", "{continues}");
     assert_eq!(continues["reason"], "quota_exhausted", "{continues}");

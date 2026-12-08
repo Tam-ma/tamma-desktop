@@ -1046,21 +1046,27 @@ function latestFailover(state: DaemonState, match: (f: FailoverEntry) => boolean
   return undefined;
 }
 
+/** The id of the work an event names, from its payload or its tag. */
+function eventWorkflow(ev: StoredEvent): string | undefined {
+  return (ev.payload ? str(ev.payload, "workflowId") : null) ?? tag(ev, "workflowId") ?? undefined;
+}
+
 /**
  * Records one account switch. `quota` marks the two records of one quota switch
- * (`PROVIDER_FAILOVER.QUOTA.FELL_BACK`, then `PROVIDER.QUOTA.EXHAUSTED` with `to`): the
- * second joins the first, so one switch is one entry.
+ * (`PROVIDER_FAILOVER.QUOTA.FELL_BACK` and `PROVIDER.QUOTA.EXHAUSTED` with `to`, in either
+ * order): the second joins the first, so one switch is one entry, and keeps the more
+ * specific reason (an accepted offer or a nearly-used-up move over "ran out").
  */
 function failover(state: DaemonState, ev: StoredEvent, from: string, to: string, reason: FailoverReason, task: string, quota = false): void {
   if (state.failover.some((f) => f.id === ev.event_id)) return;
   const when = at(ev);
-  const workflowId = (ev.payload ? str(ev.payload, "workflowId") : null) ?? tag(ev, "workflowId") ?? undefined;
+  const workflowId = eventWorkflow(ev);
   if (quota) {
-    // The latest switch of the same work (any work when either side does not name it).
-    const last = latestFailover(state, (f) => f.workflowId === undefined || workflowId === undefined || f.workflowId === workflowId);
+    // Only the latest switch of the same work (both naming none counts as the same).
+    const last = latestFailover(state, (f) => f.workflowId === workflowId);
     if (last && last.from === from && last.to === to && Math.abs(last.at - when) <= SAME_SWITCH_MS) {
+      if (last.reason === "exhausted" && reason !== "exhausted") last.reason = reason;
       if (!last.task && task) last.task = task;
-      if (last.workflowId === undefined && workflowId !== undefined) last.workflowId = workflowId;
       return;
     }
   }
@@ -1624,7 +1630,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!id) return;
       upsertAccount(state, { ...p, status: "exhausted" });
       const to = str(p, "to");
-      if (to) {
+      if (to && to !== id) {
         setStatus(state, to, "active");
         failover(state, ev, id, to, "exhausted", str(p, "task") ?? "", true);
       }
@@ -1659,16 +1665,17 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     }
     case "CONTEXT_HANDOFF.PREPARE.SUCCEEDED": {
       // The task's context was handed to the account the work moved to: marks that switch.
-      // A handoff for a turn that did not switch accounts changes nothing.
+      // Only the work's latest switch, and only a handoff of the work from the account it
+      // left (`fromInstanceId`): a routine turn handed its own account's history, a handoff
+      // of other work, or one older than the switch changes nothing.
       const target = str(p, "targetInstanceId") ?? tag(ev, "providerInstanceId");
-      const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId");
-      if (!target) return;
-      const when = at(ev);
-      const entry = latestFailover(
-        state,
-        (f) => f.to === target && Math.abs(when - f.at) <= SAME_SWITCH_MS && (!workflowId || !f.workflowId || f.workflowId === workflowId),
-      );
-      if (entry) entry.carried = true;
+      const source = str(p, "fromInstanceId");
+      if (!target || !source || source === target) return;
+      const workflowId = eventWorkflow(ev);
+      const entry = latestFailover(state, (f) => f.workflowId === workflowId);
+      if (!entry || entry.to !== target || entry.from !== source) return;
+      const after = at(ev) - entry.at;
+      if (after >= 0 && after <= SAME_SWITCH_MS) entry.carried = true;
       return;
     }
     case "PROVIDER.QUOTA.RECOVERED": {

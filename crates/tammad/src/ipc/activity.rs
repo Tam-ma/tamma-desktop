@@ -1736,6 +1736,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
         "PROVIDER_FAILOVER.QUOTA.FELL_BACK" => {
             let from = string(p, &["fromAccountId"])?;
             let to = string(p, &["toAccountId"])?;
+            // Another model of the same account (a per-model limit) is not an account switch.
+            if from.eq_ignore_ascii_case(to) {
+                return None;
+            }
             let from_label = account_label(context, Some(from), "Previous account");
             let to_label = account_label(context, Some(to), "New account");
             let why = match string(p, &["fromReason"]) {
@@ -2937,6 +2941,23 @@ mod tests {
     }
 
     #[test]
+    fn a_fell_back_between_models_of_one_account_is_not_an_account_switch() {
+        let mut context = ProjectionContext::default();
+        for to in ["one", "ONE"] {
+            let event = case(
+                "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+                json!({"fromAccountId": "one", "fromModel": "m1", "toAccountId": to, "toModel": "m2", "fromReason": "out_of_usage"}),
+            );
+            assert!(project_event(&mut context, &event).is_none(), "{to}");
+        }
+        let other = case(
+            "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+            json!({"fromAccountId": "one", "toAccountId": "two", "fromReason": "out_of_usage"}),
+        );
+        assert!(project_event(&mut context, &other).is_some());
+    }
+
+    #[test]
     fn work_on_an_issue_shows_its_verdict_and_progress() {
         let mut context = ProjectionContext::default();
         let mut title = |payload: Value| {
@@ -3731,6 +3752,11 @@ mod tests {
                 stored(
                     "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
                     json!({"workflowId": "w1", "mode": "accepted", "fromAccountId": "one", "fromReason": "out_of_usage", "toAccountId": "two"}),
+                ),
+                // Another model of the same account: not an account switch.
+                stored(
+                    "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+                    json!({"workflowId": "w1", "mode": "automatic", "fromAccountId": "one", "fromModel": "m1", "fromReason": "out_of_usage", "toAccountId": "ONE", "toModel": "m2"}),
                 ),
                 // Incomplete: not shown.
                 stored(

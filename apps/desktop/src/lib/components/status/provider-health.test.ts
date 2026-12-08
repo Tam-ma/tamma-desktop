@@ -159,12 +159,13 @@ describe("status bar provider health", () => {
         stored("PROVIDER.FAILOVER.TRIGGERED", { workflowId: "w1", from: "kimi", to: "claude-msd", cause: "exhausted" }),
         stored("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", mode: "automatic", fromAccountId: "kimi", fromReason: "out_of_usage", toAccountId: "claude-msd" }),
         stored("PROVIDER.QUOTA.EXHAUSTED", { accountId: "kimi", provider: "kimi", account: "kimi-code", status: "exhausted", to: "claude-msd", workflowId: "w1" }),
-        stored("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "claude-msd" }),
+        stored("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "claude-msd", fromInstanceId: "kimi" }),
       ],
       false,
       fx,
     );
     expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+    expect(daemon.state.failover).toMatchObject([{ from: "kimi", to: "claude-msd", reason: "exhausted", carried: true }]);
     render(StatusBar);
     await userEvent.click(screen.getByTestId("provider-health"));
     const pop = await screen.findByTestId("provider-health-popover");

@@ -1650,6 +1650,17 @@ fn interruption_run(
 }
 
 /// What a handoff tells the account that continues an interrupted attempt (for the event).
+/// The account that ran the newest run a handoff carries: the account the work comes from.
+/// The same account as the target is a routine turn handed its own history, not a switch.
+fn handed_from(lineage: &Lineage, covered: &[u64]) -> Option<String> {
+    lineage
+        .runs
+        .iter()
+        .rev()
+        .find(|r| covered.contains(&r.ordinal))
+        .map(|r| r.instance_id.clone())
+}
+
 fn continued_run(lineage: &Lineage, covered: &[u64]) -> Value {
     lineage
         .runs
@@ -8229,6 +8240,7 @@ impl ProviderHub {
                                 "checkpointId": shown.checkpoint_id, "resumesNativeThread": shown.target_native_thread_id.is_some(),
                                 "summaryBytes": handoff.summary.len(), "generator": shown.generator,
                                 "continues": continues,
+                                "fromInstanceId": handed_from(&lineage, &shown.covered_runs),
                             }),
                         )
                         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
