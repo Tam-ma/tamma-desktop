@@ -643,6 +643,23 @@ fn earlier_run(conn: &Connection, row: &RequirementsRunRow) -> Result<Option<sta
     }))
 }
 
+/// The questions Tamma asked the person in chat before the work started, with their answers
+/// (the daemon's own `input.chat_settled` on the work run; see [`crate::orc`]).
+fn settled_in_chat(work: Option<&WorkflowRow>) -> Vec<stages::ChatSettled> {
+    work.and_then(|w| w.params["input"]["chat_settled"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|qa| {
+            let question = qa["question"].as_str()?.trim();
+            let answer = qa["answer"].as_str()?.trim();
+            (!question.is_empty() && !answer.is_empty()).then(|| stages::ChatSettled {
+                question: question.to_owned(),
+                answer: answer.to_owned(),
+            })
+        })
+        .collect()
+}
+
 /// See [`approved_document`].
 pub(crate) fn approved_requirements(
     conn: &Connection,
@@ -1045,6 +1062,7 @@ impl Workflows {
                 .and_then(|v| v["note"].as_str().map(str::to_owned))
                 .filter(|_| row.stage == WRITE),
             earlier: self.read(|c| earlier_run(c, row))?,
+            settled_in_chat: settled_in_chat(work.as_ref()),
             asked_items: if row.stage == WRITE {
                 let changes = self.read(|c| changes(c, &row.run_id))?;
                 crate::asked::build(&asked_sources(row, &data, work.as_ref(), &changes))
@@ -1208,6 +1226,30 @@ impl Workflows {
             if let Some(seeds) = &out.seeds {
                 d.seeds.clone_from(seeds);
             }
+            // The person already answered Tamma's questions in chat before this work started,
+            // and their setting accepts requirements: what the assessment still finds unclear
+            // is Tamma's to decide, stated under assumptions, never a second round of
+            // questions (the v0.1.54 benchmark asked five more, then waited for approval).
+            // A request that conflicts with itself still escalates; an open point the writer
+            // cannot decide still goes to the person.
+            let mut receipt = out.receipt.clone();
+            if row.stage == ASSESS
+                && receipt.verdict == Some(Verdict::Clarify)
+                && !inp.settled_in_chat.is_empty()
+                && r.engine == "local"
+                && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?
+                    .automated
+            {
+                receipt.verdict = Some(Verdict::Proceed);
+                r.assumed = true;
+                d.assumption_reason = Some(stages::SETTLED_IN_CHAT.into());
+                thread_note(
+                    tx,
+                    &r,
+                    "You already answered Tamma's questions in chat, so Tamma does not ask more: it states its decisions on the details left as assumptions in the requirements.",
+                    &self.now(),
+                )?;
+            }
             if let Some(c) = &out.clarified {
                 d.clarified = Some(c.clone());
             }
@@ -1255,7 +1297,6 @@ impl Workflows {
             // same question gives the same fingerprint, so a repeat is still dropped) and its
             // options only by number; the wording stays here.
             let salt = salt(tx)?;
-            let mut receipt = out.receipt.clone();
             for q in &mut receipt.questions {
                 let local = out.local_questions.iter().find(|l| l.id == q.id);
                 let key = policy::question_key(local.map_or(q.text.as_str(), |l| l.text.as_str()));
@@ -1370,7 +1411,7 @@ impl Workflows {
                     // A document that leaves points open is never approved by automation either:
                     // the person sees it, and answers the points before any planning.
                     let on_assumptions = (assumes
-                        && data.assumption_reason.as_deref() != Some("user_skipped"))
+                        && !stages::decides_open_points(data.assumption_reason.as_deref()))
                         || data
                             .document
                             .as_deref()

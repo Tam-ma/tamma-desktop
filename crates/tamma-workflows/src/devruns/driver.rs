@@ -1099,6 +1099,7 @@ impl Workflows {
                         &StartSpec {
                             labels: data.labels,
                             answered_tools: data.facts.answered_tools,
+                            handoff: kind == Kind::Debug && row.parent_run_id.is_some(),
                         },
                         now_ms,
                     )
@@ -1267,10 +1268,45 @@ impl Workflows {
             let what_failed = wait
                 .question
                 .replace(" Debug it and retry with the root cause, or stop?", "");
+            let ran = data
+                .facts
+                .test_command
+                .as_ref()
+                .map(|argv| format!(" (`{}`)", argv.join(" ")))
+                .unwrap_or_default();
             let mut request = format!(
-                "{}\n\n{what_failed} Find the root cause and fix it. The last test output:\n{failing}",
+                "{}\n\n{what_failed} Find the root cause and fix it. The last test output, from Tamma's own run of the project's tests{ran} in this run's worktree, on its files as they are there (committed or not):\n{failing}",
                 data.request
             );
+            // Tamma's own records of why it refused the attempts: never something to ask the
+            // person for (the v0.1.54 debug run asked them why an attempt was rejected for
+            // editing the failing tests).
+            let mut records: Vec<String> = local_coding_state(row)
+                .map(|s| s.refusal_record())
+                .unwrap_or_default();
+            if let Some(restore) = data
+                .facts
+                .red_restored
+                .as_ref()
+                .filter(|r| !r.restored.is_empty())
+            {
+                records.push(format!(
+                    "Tamma put these frozen failing-test files back as they were written, after an attempt edited them: {}.",
+                    restore.restored.join(", ")
+                ));
+            }
+            if !records.is_empty() {
+                request.push_str(
+                    "\n\nTamma's own record of why it refused the earlier attempts (Tamma checked these itself; never ask the person about them):\n",
+                );
+                request.push_str(
+                    &records
+                        .iter()
+                        .map(|r| format!("- {r}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
             // What the coding run settled: the design, the red tests it froze (the fix must
             // not edit them) and its last lint run.
             if !data.facts.red_files.is_empty() {

@@ -327,7 +327,10 @@ fn script_rest(f: &Fx) {
 }
 
 /// A debug hand-off that finds the root cause, fixes it and adds its own regression test (as
-/// `dbg-01a25083` added `test/port-binding.test.js`). `question` parks it at intake first.
+/// `dbg-01a25083` added `test/port-binding.test.js`). `question` parks it on the person at
+/// intake first: a hand-off's intake never asks the person a question (its facts are Tamma's
+/// own), so it parks the way a hand-off still can, its intake step failing the same way three
+/// times in a row; the person's "try again" lets it go on.
 fn script_debug_hunt(f: &Fx, question: bool) {
     script_debug_hunt_taking(f, question, 0);
 }
@@ -336,19 +339,15 @@ fn script_debug_hunt(f: &Fx, question: bool) {
 fn script_debug_hunt_taking(f: &Fx, question: bool, fix_ms: i64) {
     let a = &f.agent;
     if question {
-        a.on(
-            Kind::Debug,
-            debug::INTAKE,
-            json!({"status": "succeeded", "document": "The move test fails.", "environment": "local",
-                "verdict": "clarify", "questions": [{"text": "May tests share a port?", "options": ["Yes", "No"]}]}),
-        );
-    } else {
-        a.on(
-            Kind::Debug,
-            debug::INTAKE,
-            json!({"status": "succeeded", "document": "The move test fails.", "environment": "local", "verdict": "ready"}),
-        );
+        for _ in 0..3 {
+            a.on(Kind::Debug, debug::INTAKE, json!({"status": "failed"}));
+        }
     }
+    a.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The move test fails.", "environment": "local", "verdict": "ready"}),
+    );
     a.on(
         Kind::Debug,
         debug::GATHER,
@@ -658,7 +657,7 @@ fn time_a_debug_run_waits_on_the_person_is_not_charged() {
         .unwrap()
         .to_owned();
     f.h.clock.advance(3 * 60 * 60 * 1_000);
-    respond(&wf, &child_id, "proceed", None);
+    respond(&wf, &child_id, "more_info", None);
     assert_eq!(get(&wf, &child_id)["status"], "completed");
     let run = get(&wf, &id);
     assert_eq!(run["status"], "completed", "{run}");
@@ -685,7 +684,7 @@ fn the_last_step_before_a_wait_is_timed_and_pauses_between_steps_are_not() {
         .to_owned();
     // Hours pass between steps (the debug run's question): not charged either.
     f.h.clock.advance(5 * 60 * 60 * 1_000);
-    respond(&wf, &child_id, "proceed", None);
+    respond(&wf, &child_id, "more_info", None);
     let run = get(&wf, &id);
     assert_eq!(run["wait"]["reason_code"], debug::REPEATING, "{run}");
     let question = run["wait"]["question"].as_str().unwrap();

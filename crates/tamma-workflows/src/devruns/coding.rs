@@ -425,6 +425,17 @@ pub const TESTS_NOT_RUN: &str = "tests_not_run";
 const TESTS_NOT_RUN_NOTE: &str = "Tamma could not run the project's tests, so it cannot tell whether they pass. Nothing here says the tests failed; check that the test command can run.";
 pub const RED_CHANGE_REJECTED_NOTE: &str = "The reviewer did not accept the change to the red tests. Restore them and make them pass by changing the code.";
 
+/// The rule behind a refused attempt's code, as a debug hand-off states it.
+fn refusal_rule(code: &str) -> Option<&'static str> {
+    match code {
+        "red_tests_edited" => Some("The failing tests written first are frozen: only the change step may edit them, and only with a stated reason that a reviewer accepts. This attempt edited them without one, so Tamma refused it and restored them."),
+        "red_change_rejected" => Some(RED_CHANGE_REJECTED_NOTE),
+        "tests_not_passing" => Some("Tamma ran the project's test command itself and it did not pass; its output is below."),
+        TESTS_NOT_RUN => Some(TESTS_NOT_RUN_NOTE),
+        _ => None,
+    }
+}
+
 /// The verdict on red's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedVerdict {
@@ -1446,6 +1457,26 @@ impl State {
         )
     }
 
+    /// Why Tamma refused each attempt that spent green's budget, from the recorded codes, with
+    /// the rule the attempt broke where there is one: Tamma's own record, which a debug hand-off
+    /// carries so that nobody asks the person for it.
+    pub fn refusal_record(&self) -> Vec<String> {
+        let codes = self.failures.get(GREEN).cloned().unwrap_or_default();
+        codes
+            .iter()
+            .enumerate()
+            .map(|(i, code)| {
+                let bare = code.split_once(':').map_or(code.as_str(), |(_, c)| c);
+                let mut line = format!("Attempt {}: {}.", i + 1, self.failure_text(code));
+                if let Some(rule) = refusal_rule(bare) {
+                    line.push(' ');
+                    line.push_str(rule);
+                }
+                line
+            })
+            .collect()
+    }
+
     fn failure_text(&self, code: &str) -> String {
         let (stage, code) = code.split_once(':').unwrap_or((GREEN, code));
         let place = match stage {
@@ -2294,6 +2325,39 @@ mod tests {
             0,
         );
         assert!(!s.failures.contains_key(GREEN));
+    }
+
+    /// The record a debug hand-off carries says why each attempt was refused and the rule it
+    /// broke (v0.1.54: the debug run asked the person why an attempt was rejected for editing
+    /// the failing tests).
+    #[test]
+    fn the_refusal_record_names_each_attempt_and_the_rule_it_broke() {
+        let mut s = State::initial(&[], 0);
+        s.failures.insert(
+            GREEN.into(),
+            vec![
+                "red_tests_edited".into(),
+                format!("{VERIFY}:tests_not_passing"),
+                "receipt_unreadable".into(),
+            ],
+        );
+        let record = s.refusal_record();
+        assert_eq!(record.len(), 3, "{record:?}");
+        assert!(
+            record[0].starts_with("Attempt 1: the failing tests were edited.")
+                && record[0].contains("frozen")
+                && record[0].contains("restored them"),
+            "{record:?}"
+        );
+        assert!(
+            record[1].starts_with("Attempt 2: the tests failed at verification.")
+                && record[1].contains("Tamma ran the project's test command itself"),
+            "{record:?}"
+        );
+        assert_eq!(
+            record[2],
+            "Attempt 3: the reply at the change could not be read."
+        );
     }
 
     #[test]
