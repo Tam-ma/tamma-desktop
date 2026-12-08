@@ -62,6 +62,23 @@ pub struct DevReply {
 /// Runs a stage turn.
 pub trait DevAgent: Send + Sync + std::fmt::Debug {
     fn turn(&self, turn: &DevTurn) -> Result<DevReply, PortError>;
+    /// [`DevAgent::turn`] for a run that may be cancelled while its turn starts. `cancelled`
+    /// is asked once the turn is registered where [`DevAgent::cancel_turns`] finds it: a
+    /// cancel then either reaches the registered turn, or was recorded before the question
+    /// and `cancelled` sees it. When it says so, the turn stops before it starts and ends as
+    /// a stopped turn ([`crate::ports::TURN_CANCELLED`]) instead of running to its limit.
+    ///
+    /// An agent that registers nothing asks before it starts the turn.
+    fn turn_unless(
+        &self,
+        turn: &DevTurn,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<DevReply, PortError> {
+        if cancelled() {
+            return Err(stopped_before_start());
+        }
+        self.turn(turn)
+    }
     /// Stops the running turns of a work run's debug or coding runs (a cancelled run).
     fn cancel_turns(&self, _workflow_id: &str, _kind: Kind) {}
     /// The daemon is stopping: no step starts (no turn, no test run) until the restart.
@@ -77,6 +94,14 @@ pub trait DevAgent: Send + Sync + std::fmt::Debug {
     /// tool approval or one is resolved, so the work run's stage sub-thread can say whether
     /// the person is needed. An agent whose approvals never change ignores it.
     fn watch_approvals(&self, _listener: ApprovalsListener) {}
+}
+
+/// A turn its run's cancel stopped before it started.
+fn stopped_before_start() -> PortError {
+    PortError {
+        reason: Some(crate::ports::TURN_CANCELLED.into()),
+        ..PortError::retryable("The run was cancelled before its turn started.")
+    }
 }
 
 /// Told the work run's id when its turns' pending tool approvals change (see
@@ -126,6 +151,7 @@ pub struct ScriptedDevAgent {
     cancelled: Mutex<Vec<(String, Kind)>>,
     /// Stages whose next turn waits for `release`, and whether one is waiting now.
     held: Mutex<(Vec<String>, bool, bool)>,
+
     stopping: std::sync::atomic::AtomicBool,
     released: std::sync::Condvar,
     /// The tool approvals a person is asked for now (see [`DevAgent::pending_approvals`]).

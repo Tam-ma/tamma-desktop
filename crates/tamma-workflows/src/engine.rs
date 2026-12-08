@@ -4676,8 +4676,12 @@ impl Workflows {
                 Ok(None)
             }
             Step::Waiting { bookmark_id, kind } => {
-                let live = (kind == "devrun").then(|| self.coding_live(&wf.workflow_id));
                 let cloud_retry_after: Option<i64> = self.tx(|tx| {
+                    // Read in the transaction, as `coding_approvals_changed` reads it: an
+                    // approval raised before this read is seen here, and one raised after it
+                    // syncs again once this commits (it waits on this transaction), so the
+                    // event never records `running` past an open approval.
+                    let live = (kind == "devrun").then(|| self.coding_live(&wf.workflow_id));
                     let retry_after_ms = if kind == "cloud_backoff" {
                         load_workflow(tx, &wf.workflow_id)?
                             .outputs

@@ -5620,6 +5620,150 @@ fn cancelling_a_debug_run_that_asks_the_person_marks_the_sub_thread_working_agai
     assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
 }
 
+#[test]
+fn a_restart_while_a_tool_approval_is_open_leaves_the_sub_thread_working() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    wf.set_kicker(Arc::new(|_: String| {}));
+    watch_approvals(&f, &wf);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    f.agent.raise_pending_approvals(&work, 1);
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+    drop(wf);
+
+    // The restart ended the turn that asked: nothing is pending, and no turn says so.
+    f.agent.set_pending_approvals(0);
+    let wf = Arc::new(f.open());
+    wf.set_kicker(Arc::new(|_: String| {}));
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+}
+
+#[test]
+fn a_coding_run_moving_on_to_its_next_step_says_again_whether_the_person_is_needed() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    wf.set_kicker(Arc::new(|_: String| {}));
+    watch_approvals(&f, &wf);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.agent.hold(coding::RED);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    f.agent.raise_pending_approvals(&work, 1);
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+    // The turn that asked is gone without saying so (as across a restart).
+    f.agent.set_pending_approvals(0);
+
+    let driver = {
+        let (wf, id) = (wf.clone(), run_id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f.agent.holding() {
+        assert!(std::time::Instant::now() < deadline, "red never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Moved on to red: the sub-thread works again, before red's turn ends.
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "completed");
+}
+
+/// A coding run's turns through the real provider port and turn registry, where the run's
+/// cancel lands after the driver's last look at the run and before the turn is registered:
+/// the turn waits at `at_start` there while the test cancels.
+#[derive(Debug)]
+struct CancelledAsItStarts {
+    hub: tamma_workflows::ports::HubAgent,
+    at_start: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    result: Mutex<Option<Result<tamma_workflows::devruns::stages::DevReply, PortError>>>,
+}
+
+impl DevAgent for CancelledAsItStarts {
+    fn turn(
+        &self,
+        turn: &tamma_workflows::devruns::stages::DevTurn,
+    ) -> Result<tamma_workflows::devruns::stages::DevReply, PortError> {
+        self.turn_unless(turn, &|| false)
+    }
+
+    fn turn_unless(
+        &self,
+        turn: &tamma_workflows::devruns::stages::DevTurn,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<tamma_workflows::devruns::stages::DevReply, PortError> {
+        if let Some((reached, go)) = self.at_start.lock().unwrap().take() {
+            reached.send(()).unwrap();
+            go.recv().unwrap();
+        }
+        let result = self.hub.turn_unless(turn, cancelled);
+        *self.result.lock().unwrap() = Some(result.clone());
+        result
+    }
+
+    fn cancel_turns(&self, workflow_id: &str, kind: Kind) {
+        self.hub.cancel_turns(workflow_id, kind);
+    }
+}
+
+#[test]
+fn a_cancel_just_before_a_coding_turn_starts_stops_the_turn_at_once() {
+    let f = fx();
+    let (hub, _events, factory) = scripted_hub_with_factory(&f.h.base);
+    // Left alone, the turn waits for a steer that never comes until its time limit.
+    factory
+        .account("a")
+        .next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
+            wait_for_steer: true,
+            ..Default::default()
+        });
+    let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
+        |_| {},
+    )));
+    let (reached_tx, reached) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel();
+    let agent = Arc::new(CancelledAsItStarts {
+        hub: tamma_workflows::ports::HubAgent::new(hub, turns.clone()),
+        at_start: Mutex::new(Some((reached_tx, go_rx))),
+        result: Mutex::new(None),
+    });
+    let mut cfg = f.h.config();
+    cfg.ports.dev_agent = Some(agent.clone());
+    let wf = Arc::new(open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap());
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    let driver = {
+        let (wf, id) = (wf.clone(), id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    reached.recv_timeout(Duration::from_secs(30)).unwrap();
+    // The cancel finds no registered turn to stop.
+    wf.devruns_cancel(json!({"run_id": id}), "local:test")
+        .unwrap();
+    assert!(turns.list()["turns"].as_array().unwrap().is_empty());
+    let started = std::time::Instant::now();
+    go.send(()).unwrap();
+    assert_eq!(driver.join().unwrap().unwrap(), "cancelled");
+    // The turn was stopped as it started, as a cancel mid-turn stops it, instead of running
+    // to its time limit.
+    let result = agent.result.lock().unwrap().take().unwrap();
+    let err = result.unwrap_err();
+    assert_eq!(
+        err.reason.as_deref(),
+        Some(tamma_workflows::ports::TURN_CANCELLED),
+        "{err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "cancelled");
+    assert!(r["documents"].as_array().unwrap().is_empty(), "{r}");
+}
+
 /// Each coding turn also runs through the real provider port and hub, so the turn record shows
 /// the role the coding run itself gave the step; the scripted reply drives the run.
 #[derive(Debug)]
