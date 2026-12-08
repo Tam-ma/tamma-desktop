@@ -4622,6 +4622,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-saqr/src/store.rs",
+      "function": "holds_wrapped_secrets",
+      "kind": "durable_state",
+      "site": "let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-saqr/src/store.rs",
       "function": "load",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(dir.join(\"saqr.key.tmp\"));"

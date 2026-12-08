@@ -580,6 +580,9 @@ pub struct SaqrHost {
     /// The start-up open running in the background (the root key is read from the OS
     /// keychain, which may wait on a prompt); the drain waits for it before the store closes.
     warming: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The person's own name for this computer (`remote.host_label`), shown to paired devices
+    /// and computers. `None`: the generic default. The OS computer name is never sent.
+    host_label: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for SaqrHost {
@@ -603,7 +606,26 @@ impl SaqrHost {
             relay_base: Mutex::new(None),
             pending_peer_pairs: Mutex::new(HashMap::new()),
             warming: Mutex::new(None),
+            host_label: Mutex::new(None),
         }
+    }
+
+    /// Records the person's own name for this computer (`remote.host_label`), for the open
+    /// runtime too.
+    pub(super) fn set_host_label(&self, label: Option<String>) {
+        if let Ok(mut slot) = self.host_label.lock() {
+            slot.clone_from(&label);
+        }
+        if let Some(svc) = self.opened() {
+            svc.set_host_label(label);
+        }
+    }
+
+    /// What paired devices and computers call this computer: the configured label or the
+    /// generic default ([`tamma_saqr::util::DEFAULT_HOST_LABEL`]), never the OS computer name.
+    pub(crate) fn host_label(&self) -> String {
+        let configured = self.host_label.lock().ok().and_then(|l| l.clone());
+        tamma_saqr::util::host_label(configured.as_deref())
     }
 
     /// Opens the runtime on a blocking thread without holding up the caller, so a keychain
@@ -678,6 +700,7 @@ impl SaqrHost {
             return Ok(svc.clone());
         }
         let svc = Saqr::open(self.cfg.clone(), store_sink(self.store.clone()))?;
+        svc.set_host_label(self.host_label.lock().ok().and_then(|l| l.clone()));
         // A device may not pair under this computer's own device id.
         let state = self.state.clone();
         svc.set_local_device(Arc::new(move || {
@@ -1035,7 +1058,7 @@ fn peer_command_id(
 
 impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
     fn local_computer_name(&self) -> String {
-        computer_label(tamma_saqr::util::computer_name())
+        self.host.host_label()
     }
 
     fn verify_peer(&self, to_device_id: &str) -> Result<String, (String, String)> {
@@ -1147,10 +1170,6 @@ fn pick_peer_route(
     .with_data(json!({"code": tamma_saqr::codes::ROUTE_UNAVAILABLE})))
 }
 
-fn computer_label(os_name: Option<String>) -> String {
-    os_name.unwrap_or_else(|| "This computer".into())
-}
-
 async fn pairing_task<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, SaqrError> + Send + 'static,
 ) -> Result<T, RpcError> {
@@ -1227,7 +1246,7 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
         .map_err(rpc_error)?;
 
     let peer_keys = tamma_saqr::keys::DeviceKeys::generate();
-    let local_label = computer_label(tamma_saqr::util::computer_name());
+    let local_label = host.host_label();
     let expires_at = qr.expires_at_ms;
     let remote_host_id = qr.host_id.clone();
     let pairing = tamma_saqr::client::PairingClient::new(
