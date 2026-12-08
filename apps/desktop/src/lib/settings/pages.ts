@@ -249,6 +249,20 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
           { key: "connectors.publish", label: en["connectors.publish.title"], keywords: "publish lawh" },
         ],
       },
+      {
+        // The one place for the MCP servers the person adds to Tamma; agents reach them
+        // only through Tamma's own `tamma` server.
+        id: "mcp-servers",
+        label: en["mcp.page.label"],
+        summary: en["mcp.page.summary"],
+        keywords: "mcp model context protocol servers tools stdio http sse oauth mcpservers json import claude cursor",
+        settings: [
+          { key: "mcp.servers", label: en["mcp.title"], keywords: "add edit remove enable disable test" },
+          { key: "mcp.import", label: en["mcp.import.title"], keywords: "json paste mcpservers claude cursor vs code" },
+          { key: "mcp.secrets", label: "Keys for MCP servers", keywords: "env headers secret keychain 1password reference token" },
+          { key: "mcp.oauth", label: "Sign in to an MCP server", keywords: "oauth browser login" },
+        ],
+      },
     ],
   },
   {

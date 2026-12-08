@@ -71,6 +71,7 @@ pub fn maybe_run_sandbox_subcommand() -> Option<i32> {
 
 mod decisions;
 mod juice_keychain;
+mod mcp_servers;
 mod secret_providers;
 mod secrets;
 pub use decisions::CODE_KEYCHAIN_UNAVAILABLE;

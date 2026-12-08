@@ -415,7 +415,8 @@ palette and the tests all read it)
 | | Rules for each role | Allow / deny per role | Config Studio "Role allow / deny" |
 | Git & worktrees | Projects | Known repositories | Settings → "Projects & Worktrees" |
 | | Worktrees | Working copies and their branches | same panel, second half |
-| Connectors | — | GitHub / Linear / Jira accounts (four per page, with sync results), branch stacks, publishing (its own three tabs) | the standalone Connectors view |
+| Connectors | Connectors | GitHub / Linear / Jira accounts (four per page, with sync results), branch stacks, publishing (its own three tabs) | the standalone Connectors view |
+| | MCP servers | The MCP servers agents use through Tamma: add, edit, turn on or off, test, remove, browser sign-in, and import of a pasted `mcpServers` JSON; keys are secret references (keychain or 1Password), never shown again | new |
 | Agents | Autonomy | The one autonomy control, with its plain-language explanation | the status-bar dial (which stays as a quick control on the same value); the second slider in Config Studio is not shown in Settings |
 | | Approvals | What always needs a person; required reviews | Config Studio "General" |
 | | Messaging | Whether agents may message other threads | Config Studio (it was embedded there) |

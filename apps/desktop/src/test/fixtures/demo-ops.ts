@@ -14,6 +14,7 @@ import { DemoBrain } from "./demo-brain";
 import { DemoProviders } from "./demo-providers";
 import { DemoRequirements } from "./demo-requirements";
 import { DemoDevruns } from "./demo-devruns";
+import { DemoMcp } from "./demo-mcp";
 
 /** Hosted Lawh origins in the demo (never contacted; the screenshot tool serves the frame). */
 export const DEMO_LAWH_APP = "https://lawh.example.invalid";
@@ -88,6 +89,7 @@ export class DemoOps {
   readonly jevReasoning = new Map<string, boolean>();
   private decisionKeyPresent = false;
   private juiceConnected = false;
+  private readonly mcp = new DemoMcp();
   private decisionKeyLast4: string | null = null;
   private localServerOn = true;
   private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
@@ -673,6 +675,17 @@ export class DemoOps {
       case "connector_juice_sign_out":
         this.juiceConnected = false;
         return this.juiceStatus();
+      case "mcp_servers_list":
+      case "mcp_server_add":
+      case "mcp_server_update":
+      case "mcp_server_remove":
+      case "mcp_server_set_enabled":
+      case "mcp_servers_import":
+      case "mcp_server_test":
+      case "mcp_server_oauth_start":
+      case "mcp_server_oauth_cancel":
+      case "mcp_server_oauth_disconnect":
+        return this.mcp.handle(op);
       case "storage_report":
         return { report: demoStorageReport(), measuring: false };
       case "storage_refresh":

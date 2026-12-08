@@ -30,6 +30,7 @@ pub mod ids;
 pub mod jira;
 pub mod juice;
 pub mod linear;
+pub mod mcp_remote;
 pub mod publish;
 mod service;
 pub mod stack;

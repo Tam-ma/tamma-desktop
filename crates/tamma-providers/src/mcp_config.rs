@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use crate::driver::{ErrorKind, McpServerSpec, ProviderError};
 
 /// Most servers a single session may receive.
-pub const MAX_MCP_SERVERS: usize = 16;
+pub const MAX_MCP_SERVERS: usize = 32;
 
 /// Merges context-level and turn-level servers; a later spec with the same name wins.
 pub fn merge_servers(base: &[McpServerSpec], extra: &[McpServerSpec]) -> Vec<McpServerSpec> {
