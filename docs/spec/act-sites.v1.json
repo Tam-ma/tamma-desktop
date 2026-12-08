@@ -4509,16 +4509,6 @@
       "site": "tx.execute("
     },
     {
-      "count": 4,
-      "events": [
-        "DEVICE.PAIRING.APPROVED"
-      ],
-      "file": "crates/tamma-saqr/src/service.rs",
-      "function": "register_outbound_desktop_peer",
-      "kind": "durable_state",
-      "site": "tx.execute("
-    },
-    {
       "count": 1,
       "events": [],
       "file": "crates/tamma-saqr/src/service.rs",
@@ -4591,6 +4581,24 @@
       "events": [],
       "file": "crates/tamma-saqr/src/service.rs",
       "function": "write_peer_route",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 3,
+      "events": [
+        "DEVICE.PAIRING.APPROVED"
+      ],
+      "file": "crates/tamma-saqr/src/service/two_way.rs",
+      "function": "register_outbound_desktop_peer",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-saqr/src/service/two_way.rs",
+      "function": "write_two_way",
       "kind": "durable_state",
       "site": "conn.execute("
     },
