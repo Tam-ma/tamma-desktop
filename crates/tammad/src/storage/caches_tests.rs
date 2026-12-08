@@ -106,8 +106,8 @@ fn rebuildable_caches_go_and_sources_and_the_persons_files_stay() {
     assert_eq!(
         listed,
         vec![
-            canon.join("web/.next").display().to_string(),
-            canon.join("web/dist").display().to_string(),
+            canon.join("web").join(".next").display().to_string(),
+            canon.join("web").join("dist").display().to_string(),
         ]
     );
 
@@ -273,6 +273,13 @@ fn a_shared_build_folder_goes_only_when_tamma_recorded_it_as_its_own() {
     put(&derived.join("Build/x.o"), CHUNK);
     let recorded = fx._dir.path().join("tamma-builds").join("cargo");
     put(&recorded.join("deps/c.rlib"), CHUNK);
+    // Recorded by its real path; another spelling of it (through a link such as macOS's
+    // `/var`) is not that record.
+    let recorded = tamma_core::paths::canonicalize(&recorded).unwrap();
+    // A folder inside Tamma's own folder is never a recorded shared cache, whatever it holds.
+    let inside_tamma = fx.path("worktrees-ish");
+    put(&inside_tamma.join("deps/d.rlib"), CHUNK);
+    let inside_tamma = tamma_core::paths::canonicalize(&inside_tamma).unwrap();
     let record = |paths: &[&Path]| {
         let caches: Vec<Value> = paths
             .iter()
@@ -284,8 +291,8 @@ fn a_shared_build_folder_goes_only_when_tamma_recorded_it_as_its_own() {
         )
         .unwrap();
     };
-    // Recorded entries that would reach the home folder, Tamma's folder, the project or a
-    // folder above them are refused; so is a relative one.
+    // Recorded entries that would reach the home folder, Tamma's folder (or lie in it), the
+    // project or a folder above them are refused; so is a relative one.
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
@@ -296,19 +303,14 @@ fn a_shared_build_folder_goes_only_when_tamma_recorded_it_as_its_own() {
         &fx.root,
         &repo,
         &repo.join("target"),
+        &inside_tamma,
         Path::new("relative/cargo"),
     ]);
 
     let plan = storage.plan(SECTION, "cargo_shared_build").unwrap();
     let mut listed = plan.paths.clone();
     listed.sort();
-    let mut want = vec![
-        own.display().to_string(),
-        tamma_core::paths::canonicalize(&recorded)
-            .unwrap()
-            .display()
-            .to_string(),
-    ];
+    let mut want = vec![own.display().to_string(), recorded.display().to_string()];
     want.sort();
     assert_eq!(listed, want);
     let out = clear(&storage, &fx.store, SECTION, "cargo_shared_build", PERSON).unwrap();
@@ -320,6 +322,7 @@ fn a_shared_build_folder_goes_only_when_tamma_recorded_it_as_its_own() {
     assert!(shared.join("deps/a.rlib").is_file());
     assert!(elsewhere.join("target/CACHEDIR.TAG").is_file());
     assert!(repo.join("src/main.rs").is_file());
+    assert!(inside_tamma.join("deps/d.rlib").is_file());
 
     // DerivedData of Tamma's own builds is its own row.
     clear(&storage, &fx.store, SECTION, "xcode_derived_data", PERSON).unwrap();
@@ -329,12 +332,14 @@ fn a_shared_build_folder_goes_only_when_tamma_recorded_it_as_its_own() {
 #[test]
 fn package_managers_global_caches_need_the_higher_action() {
     let fx = Fixture::new();
-    let registry = fx._dir.path().join("cargo-home/registry");
+    let anchor = fx._dir.path().join("cargo-home");
+    let registry = anchor.join("registry");
     put(&registry.join("cache/x.crate"), CHUNK);
-    fx.packages
-        .lock()
-        .unwrap()
-        .push((Category::CargoRegistry, registry.clone()));
+    fx.packages.lock().unwrap().push(caches::PackageCache {
+        category: Category::CargoRegistry,
+        anchor,
+        path: registry.clone(),
+    });
     let storage = fx.storage();
     let report = measure(&storage);
     let r = row(&report, SECTION, "cargo_registry");
@@ -352,6 +357,21 @@ fn package_managers_global_caches_need_the_higher_action() {
         storage.plan(SECTION, "cargo_registry"),
         Err(ClearError::Active(_))
     ));
+    drop(agent);
+    // An agent that starts between the confirm step and the clear: nothing goes, and the clear
+    // says the row is in use rather than reporting 0 bytes freed.
+    let plan = storage.plan(SECTION, "cargo_registry").unwrap();
+    let agent = fx.agents.register(4_000_102);
+    let refused = storage.clear_and_record(
+        &fx.store,
+        SECTION,
+        "cargo_registry",
+        &plan.token,
+        PERSON,
+        |_| {},
+    );
+    assert!(matches!(refused, Err(ClearError::Active(_))), "{refused:?}");
+    assert!(registry.join("cache/x.crate").is_file());
     drop(agent);
     let out = clear(&storage, &fx.store, SECTION, "cargo_registry", PERSON).unwrap();
     assert_eq!(out["action"], "cache.clear.package_global");
@@ -393,23 +413,164 @@ fn a_worktrees_caches_wait_for_its_run() {
     assert_eq!(plan.paths.len(), 1);
     // Checked again at the clear: the run came back, so its caches stay.
     fx.finished.lock().unwrap().clear();
-    let out = storage
-        .clear_and_record(
-            &fx.store,
-            SECTION,
-            "node_modules",
-            &plan.token,
-            PERSON,
-            |_| {},
-        )
-        .unwrap();
-    assert_eq!(out["items_removed"], 0);
+    let out = storage.clear_and_record(
+        &fx.store,
+        SECTION,
+        "node_modules",
+        &plan.token,
+        PERSON,
+        |_| {},
+    );
+    assert!(matches!(out, Err(ClearError::Active(_))), "{out:?}");
     assert!(rec.worktree_path.join("node_modules/x/index.js").is_file());
 
     fx.finish("run-7");
     clear(&storage, &fx.store, SECTION, "node_modules", PERSON).unwrap();
     assert!(!rec.worktree_path.join("node_modules").exists());
     assert!(rec.worktree_path.join("package.json").is_file());
+}
+
+/// Every row of the section offers nothing, and no folder is listed to clear.
+fn offers_nothing(storage: &Storage) {
+    let report = measure(storage);
+    for r in rows(&report) {
+        assert_eq!(r.clear_action, None, "{r:?}");
+        if Category::parse(&r.id).is_some() {
+            assert!(
+                storage.plan(SECTION, &r.id).unwrap().paths.is_empty(),
+                "{r:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_folder_git_tracks_files_in_under_another_case_is_kept() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    // git on a disk that ignores case: `build/` is ignored, and `web/Build/keep.js` is tracked.
+    git(&fx, &repo, &["config", "core.ignorecase", "true"]);
+    std::fs::write(repo.join(".gitignore"), "build/\n").unwrap();
+    put(&repo.join("web/package.json"), 10);
+    put(&repo.join("web/Build/keep.js"), 10);
+    git(&fx, &repo, &["add", "-A"]);
+    git(&fx, &repo, &["add", "-f", "web/Build/keep.js"]);
+    git(&fx, &repo, &["commit", "-q", "--no-verify", "-m", "p"]);
+    // The build output lands in `web/build`: the same folder where case is ignored.
+    put(&repo.join("web/build/out.js"), CHUNK);
+    fx.projects.lock().unwrap().push(repo.clone());
+
+    let storage = fx.storage();
+    offers_nothing(&storage);
+    assert!(repo.join("web/Build/keep.js").is_file());
+    assert!(repo.join("web/build/out.js").is_file());
+}
+
+#[test]
+fn a_project_inside_someone_elses_repository_is_not_judged_by_it() {
+    let mut fx = Fixture::new();
+    // A repository (say, a home folder kept in git) that ignores everything.
+    let outer = with_repo(&mut fx);
+    std::fs::write(outer.join(".gitignore"), "*\n").unwrap();
+    // A project inside it that isn't a repository itself.
+    let inner = outer.join("projects").join("site");
+    put(&inner.join("package.json"), 10);
+    put(&inner.join("node_modules/a/index.js"), CHUNK);
+    put(&inner.join("dist/my-draft.html"), CHUNK);
+    put(&inner.join("Cargo.toml"), 10);
+    put(&inner.join("target/CACHEDIR.TAG"), 10);
+    fx.projects.lock().unwrap().push(inner.clone());
+
+    offers_nothing(&fx.storage());
+    assert!(inner.join("dist/my-draft.html").is_file());
+}
+
+#[test]
+fn a_cache_folder_holding_a_repository_is_kept() {
+    let mut fx = Fixture::new();
+    let repo = with_repo(&mut fx);
+    std::fs::write(repo.join(".gitignore"), "dist/\nnode_modules/\n").unwrap();
+    put(&repo.join("package.json"), 10);
+    git(&fx, &repo, &["add", "-A"]);
+    git(&fx, &repo, &["commit", "-q", "--no-verify", "-m", "p"]);
+    // `dist` is a worktree of the project (its `.git` is a file), and a package in
+    // `node_modules` is a checkout with its own `.git` folder: work could live in either.
+    git(&fx, &repo, &["worktree", "add", "-q", "dist"]);
+    put(&repo.join("dist/unpushed.txt"), 10);
+    put(&repo.join("node_modules/dev-pkg/.git/HEAD"), 10);
+    put(&repo.join("node_modules/dev-pkg/index.js"), CHUNK);
+    fx.projects.lock().unwrap().push(repo.clone());
+
+    let storage = fx.storage();
+    offers_nothing(&storage);
+    assert!(repo.join("dist/unpushed.txt").is_file());
+    assert!(repo.join("node_modules/dev-pkg/index.js").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_package_cache_reached_through_a_link_is_refused() {
+    use std::os::unix::fs::symlink;
+    let fx = Fixture::new();
+    // `~/.cargo` is a link to somewhere else: the registry under it is not offered.
+    let home = fx._dir.path().join("home");
+    let elsewhere = fx._dir.path().join("elsewhere-cargo");
+    put(&elsewhere.join("registry/cache/x.crate"), CHUNK);
+    std::fs::create_dir_all(&home).unwrap();
+    symlink(&elsewhere, home.join(".cargo")).unwrap();
+    // And a cache that is Tamma's own folder: never a package cache.
+    let in_tamma = fx.path("caches");
+    std::fs::create_dir_all(&in_tamma).unwrap();
+    fx.packages.lock().unwrap().extend([
+        caches::PackageCache {
+            category: Category::CargoRegistry,
+            anchor: home.clone(),
+            path: home.join(".cargo").join("registry"),
+        },
+        caches::PackageCache {
+            category: Category::GradleCaches,
+            anchor: fx.root.clone(),
+            path: in_tamma,
+        },
+    ]);
+    let storage = fx.storage();
+    offers_nothing(&storage);
+    assert!(elsewhere.join("registry/cache/x.crate").is_file());
+}
+
+#[test]
+fn a_package_cache_variable_that_isnt_a_plain_absolute_folder_names_nothing() {
+    let home = std::env::temp_dir().join("tamma-home");
+    let home = tamma_core::paths::simplified(&home).to_path_buf();
+    let base = home.join("cargo");
+    let base_text = base.display().to_string();
+    let dotted = home.join("x").join("..").join("cargo");
+    let dotted_text = dotted.display().to_string();
+    let registry = |value: Option<&str>| {
+        let value = value.map(std::ffi::OsString::from);
+        caches::package_caches_from(
+            &|k| (k == "CARGO_HOME").then(|| value.clone()).flatten(),
+            Some(home.clone()),
+        )
+        .into_iter()
+        .find(|c| c.category == Category::CargoRegistry)
+    };
+    // Unset: the default under the home folder.
+    let default = registry(None).unwrap();
+    assert_eq!(default.anchor, home);
+    assert_eq!(default.path, home.join(".cargo").join("registry"));
+    // An absolute folder: that folder is the anchor.
+    let set = registry(Some(&base_text)).unwrap();
+    assert_eq!(
+        (set.anchor, set.path),
+        (base.clone(), base.join("registry"))
+    );
+    // Relative, or with `..`: that cache is left out, not replaced by the default.
+    assert_eq!(registry(Some("cargo")), None);
+    assert_eq!(registry(Some("../../cargo")), None);
+    assert_eq!(registry(Some(&dotted_text)), None);
+    // A relative home folder names no cache at all.
+    assert!(caches::package_caches_from(&|_| None, Some(PathBuf::from("home"))).is_empty());
 }
 
 #[test]

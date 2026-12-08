@@ -38,6 +38,7 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::json;
@@ -122,8 +123,20 @@ impl Category {
 
 /// Tracked projects' folders (the threads service's project list).
 pub(crate) type ProjectFolders = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
+
+/// A package manager's global cache: `path`, reached from `anchor` (the home folder, or the
+/// folder its variable names: `CARGO_HOME`, `GRADLE_USER_HOME`, …). Every folder from `anchor`
+/// down to `path` must be a real folder, and the clear holds them all ([`walk::empty_folder`]
+/// below `anchor`), so a link anywhere on the way is refused, never followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PackageCache {
+    pub category: Category,
+    pub anchor: PathBuf,
+    pub path: PathBuf,
+}
+
 /// Package managers' global caches on this computer.
-pub(crate) type PackageCaches = Arc<dyn Fn() -> Vec<(Category, PathBuf)> + Send + Sync>;
+pub(crate) type PackageCaches = Arc<dyn Fn() -> Vec<PackageCache> + Send + Sync>;
 
 /// The home folder, from the environment.
 pub(crate) fn home_dir() -> Option<PathBuf> {
@@ -133,48 +146,103 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Where this computer's package managers keep their global caches: `$CARGO_HOME/registry`
-/// (else `~/.cargo/registry`), the pnpm store in its default place for this system, and
-/// `$GRADLE_USER_HOME/caches` (else `~/.gradle/caches`). Only those that exist.
-pub(crate) fn package_caches_from_env() -> Vec<(Category, PathBuf)> {
-    let env = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let Some(home) = home_dir() else {
+/// `p` when it is absolute and has no `.` or `..` in it.
+fn plain_absolute(p: PathBuf) -> Option<PathBuf> {
+    (p.is_absolute()
+        && p.components()
+            .all(|c| !matches!(c, Component::ParentDir | Component::CurDir)))
+    .then_some(p)
+}
+
+/// Where this computer's package managers keep their global caches.
+pub(crate) fn package_caches_from_env() -> Vec<PackageCache> {
+    package_caches_from(&|k| std::env::var_os(k), home_dir())
+}
+
+/// `$CARGO_HOME/registry` (else `~/.cargo/registry`), `$GRADLE_USER_HOME/caches` (else
+/// `~/.gradle/caches`) and the pnpm store in its default place for this system, with `env`
+/// reading variables. A variable that is set but isn't a plain absolute folder names nothing:
+/// that cache is left out, never replaced by the default.
+pub(crate) fn package_caches_from(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Vec<PackageCache> {
+    let Some(home) = home.and_then(plain_absolute) else {
         return Vec::new();
     };
-    let mut out = vec![
-        (
-            Category::CargoRegistry,
-            env("CARGO_HOME")
-                .unwrap_or_else(|| home.join(".cargo"))
-                .join("registry"),
-        ),
-        (
-            Category::GradleCaches,
-            env("GRADLE_USER_HOME")
-                .unwrap_or_else(|| home.join(".gradle"))
-                .join("caches"),
-        ),
-    ];
-    let pnpm = if cfg!(target_os = "macos") {
-        home.join("Library").join("pnpm").join("store")
-    } else if cfg!(windows) {
-        env("LOCALAPPDATA")
-            .unwrap_or_else(|| home.join("AppData").join("Local"))
-            .join("pnpm")
-            .join("store")
-    } else {
-        env("XDG_DATA_HOME")
-            .unwrap_or_else(|| home.join(".local").join("share"))
-            .join("pnpm")
-            .join("store")
+    let mut out = Vec::new();
+    let mut add = |category, var: Option<&str>, default: &[&str], rest: &[&str]| {
+        let (anchor, mut parts) = match var.and_then(env).filter(|v| !v.is_empty()) {
+            Some(v) => match plain_absolute(PathBuf::from(v)) {
+                Some(base) => (base, Vec::new()),
+                None => return,
+            },
+            None => (home.clone(), default.to_vec()),
+        };
+        parts.extend_from_slice(rest);
+        let path = parts.iter().fold(anchor.clone(), |p, s| p.join(s));
+        out.push(PackageCache {
+            category,
+            anchor,
+            path,
+        });
     };
-    out.push((Category::PnpmStore, pnpm));
-    out.retain(|(_, p)| real_dir(p));
+    add(
+        Category::CargoRegistry,
+        Some("CARGO_HOME"),
+        &[".cargo"],
+        &["registry"],
+    );
+    add(
+        Category::GradleCaches,
+        Some("GRADLE_USER_HOME"),
+        &[".gradle"],
+        &["caches"],
+    );
+    if cfg!(target_os = "macos") {
+        add(
+            Category::PnpmStore,
+            None,
+            &["Library", "pnpm", "store"],
+            &[],
+        );
+    } else if cfg!(windows) {
+        add(
+            Category::PnpmStore,
+            Some("LOCALAPPDATA"),
+            &["AppData", "Local"],
+            &["pnpm", "store"],
+        );
+    } else {
+        add(
+            Category::PnpmStore,
+            Some("XDG_DATA_HOME"),
+            &[".local", "share"],
+            &["pnpm", "store"],
+        );
+    }
     out
+}
+
+/// Whether every folder from `anchor` (exclusive) down to `path` (inclusive) is a real folder:
+/// none is a link, a file or missing.
+fn through_real_folders(anchor: &Path, path: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(anchor) else {
+        return false;
+    };
+    let mut at = anchor.to_path_buf();
+    let mut any = false;
+    for c in rest.components() {
+        let Component::Normal(part) = c else {
+            return false;
+        };
+        at.push(part);
+        if !real_dir(&at) {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// Who must be done before an entry may go.
@@ -239,8 +307,43 @@ fn candidate(parent: &Path, name: &str, path: &Path) -> Option<Category> {
     }
 }
 
+/// Whether `dir` holds git's own folder or file (`.git`) directly: a repository, a submodule or
+/// a linked worktree starts there.
+fn has_git(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(".git")).is_ok()
+}
+
+/// Whether a `.git` (folder, file or link) is anywhere inside `dir`, at any depth, without
+/// following links. A cache folder holding one is someone's repository or worktree (`git
+/// worktree add dist gh-pages`), never a build output: it is refused.
+fn contains_git(dir: &Path, cancel: &AtomicBool) -> Result<bool, Cancelled> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut read = 0u64;
+    while let Some(at) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            // Unreadable: nobody can tell what is inside, so it counts as holding one.
+            return Ok(true);
+        };
+        for entry in entries.flatten() {
+            read += 1;
+            if read.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled);
+            }
+            if entry.file_name().eq_ignore_ascii_case(".git") {
+                return Ok(true);
+            }
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The cache folders below `root`, by name and marker only (git has not been asked yet). Links
-/// are never followed: a link is not a real folder, so it is neither a cache nor entered.
+/// are never followed: a link is not a real folder, so it is neither a cache nor entered. A
+/// folder that starts another repository (a submodule, a nested repository, a linked worktree)
+/// is neither a cache nor entered: `root`'s git can't speak for it.
 fn scan(root: &Path, cancel: &AtomicBool) -> Result<Vec<(Category, PathBuf)>, Cancelled> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
@@ -266,6 +369,9 @@ fn scan(root: &Path, cancel: &AtomicBool) -> Result<Vec<(Category, PathBuf)>, Ca
                 continue;
             };
             let path = entry.path();
+            if has_git(&path) {
+                continue;
+            }
             if let Some(category) = candidate(&dir, name, &path) {
                 out.push((category, path));
             } else if depth + 1 < MAX_DEPTH
@@ -303,16 +409,40 @@ fn split_nul(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// How long one read-only git query may take.
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// For each of `candidates` (folders below `root`), whether git ignores it and tracks nothing
-/// in it. Any doubt (not a repository, git failing) answers `false` for all.
+/// in it. Any doubt answers `false` for all: `root` isn't the top of its own repository (a
+/// folder inside someone else's repository, such as a home folder kept in git, is never judged
+/// by that repository's rules), git fails or times out, or a folder's path isn't plain ASCII
+/// (its tracked files could be spelled in another Unicode form).
+///
+/// Tracked files are compared whatever their case: on a disk that ignores case, git may say
+/// `Web/build` is ignored while it tracks `Web/Build/keep.js`, and that folder is the same one.
 fn git_allows(git: &tamma_git::Git, root: &Path, candidates: &[PathBuf]) -> Vec<bool> {
     let none = || vec![false; candidates.len()];
-    let rels: Vec<Option<String>> = candidates.iter().map(|p| rel_slash(root, p)).collect();
+    let rels: Vec<Option<String>> = candidates
+        .iter()
+        .map(|p| rel_slash(root, p).filter(|r| r.is_ascii()))
+        .collect();
     let listed: Vec<&str> = rels.iter().flatten().map(String::as_str).collect();
     if listed.is_empty() {
         return none();
     }
-    // Read-only queries (`check-ignore`, `ls-files`): they change nothing.
+    // Read-only queries (`rev-parse`, `check-ignore`, `ls-files`): they change nothing.
+    let top = match git
+        .cmd(root)
+        .args(["rev-parse", "--show-toplevel"])
+        .timeout(GIT_TIMEOUT)
+        .run_allow_fail()
+    {
+        Ok(out) if out.success() => tamma_core::paths::canonicalize(out.text()).ok(),
+        _ => None,
+    };
+    if top.as_deref() != Some(root) {
+        return none();
+    }
     let mut input = Vec::new();
     for r in &listed {
         input.extend_from_slice(r.as_bytes());
@@ -325,29 +455,38 @@ fn git_allows(git: &tamma_git::Git, root: &Path, candidates: &[PathBuf]) -> Vec<
         .env("GIT_LITERAL_PATHSPECS", "0")
         .args(["check-ignore", "-z", "--stdin"])
         .stdin(input)
+        .timeout(GIT_TIMEOUT)
         .run_allow_fail()
     {
-        // 0: some are ignored, 1: none is. Anything else (128: not a repository) is doubt.
+        // 0: some are ignored, 1: none is. Anything else (128: an error) is doubt.
         Ok(out) if matches!(out.code, Some(0 | 1)) => {
             split_nul(&out.stdout).into_iter().collect::<HashSet<_>>()
         }
         _ => return none(),
     };
-    // The runner sets literal pathspecs: a folder named `[a]` is that folder, not a pattern.
-    let tracked = match git
+    // Every tracked path, compared in lower case below. No pathspecs: nothing has to be spelled
+    // the way the disk spells it, and no command line can outgrow the system's limit.
+    let tracked: Vec<String> = match git
         .cmd(root)
-        .args(["ls-files", "-z", "--"])
-        .args(&listed)
+        .args(["ls-files", "-z"])
+        .timeout(GIT_TIMEOUT)
         .run_allow_fail()
     {
-        Ok(out) if out.success() => split_nul(&out.stdout),
+        Ok(out) if out.success() => split_nul(&out.stdout)
+            .into_iter()
+            .map(|t| t.to_lowercase())
+            .collect(),
         _ => return none(),
     };
     rels.iter()
         .map(|r| {
             r.as_ref().is_some_and(|r| {
-                let inside = format!("{r}/");
-                ignored.contains(r) && !tracked.iter().any(|t| t == r || t.starts_with(&inside))
+                let lower = r.to_ascii_lowercase();
+                let inside = format!("{lower}/");
+                ignored.contains(r)
+                    && !tracked
+                        .iter()
+                        .any(|t| *t == lower || t.starts_with(&inside))
             })
         })
         .collect()
@@ -367,6 +506,25 @@ struct OwnedCache {
     path: PathBuf,
 }
 
+/// The recorded folders, as written (empty when there is no record or it doesn't read).
+fn owned_record(root: &Path) -> OwnedRecord {
+    std::fs::read(owned_dir(root).join("owned.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// The folders `R/caches/owned.json` records, as written: only for reading their disks' free
+/// space, which changes nothing.
+pub(crate) fn recorded_paths(root: &Path) -> Vec<PathBuf> {
+    owned_record(root)
+        .caches
+        .into_iter()
+        .map(|c| c.path)
+        .filter(|p| p.is_absolute())
+        .collect()
+}
+
 /// Where Tamma keeps the shared caches it sets up itself, and the record of those it set up
 /// elsewhere.
 pub(crate) fn owned_dir(root: &Path) -> PathBuf {
@@ -379,11 +537,6 @@ const OWN_FOLDERS: &[(&str, Category)] = &[
     ("xcode-derived-data", Category::XcodeDerivedData),
 ];
 
-/// The real path of `p`, or `p` as it is when it can't be resolved.
-fn real(p: &Path) -> PathBuf {
-    tamma_core::paths::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-}
-
 /// What a shared or global cache must stay clear of, by real path: the home folder, Tamma's
 /// folder, and every tracked project and worktree.
 struct Fences {
@@ -392,10 +545,23 @@ struct Fences {
     roots: Vec<PathBuf>,
 }
 
-/// Whether a recorded folder would reach something that isn't a cache: a folder with no parent
-/// or directly under one, a home folder or one above it, Tamma's folder or one above it, or
-/// anything that is, holds or lies in a tracked project or worktree.
-/// `path` is a real path.
+impl Fences {
+    /// By real path, or `None` (nothing shared or global is offered) when Tamma's folder or the
+    /// home folder can't be resolved.
+    fn new(loc: &Locations, roots: Vec<PathBuf>) -> Option<Fences> {
+        let root = tamma_core::paths::canonicalize(&loc.root).ok()?;
+        let home = match home_dir() {
+            Some(h) => Some(tamma_core::paths::canonicalize(h).ok()?),
+            None => None,
+        };
+        Some(Fences { home, root, roots })
+    }
+}
+
+/// Whether a shared or global cache would reach something that isn't one: a folder with no
+/// parent or directly under one, a home folder or one above it, anything in or above Tamma's
+/// folder (Tamma's own caches there are `OWN_FOLDERS`, never a recorded or configured path),
+/// or anything that is, holds or lies in a tracked project or worktree. `path` is a real path.
 fn too_broad(path: &Path, fences: &Fences) -> bool {
     let normal = path
         .components()
@@ -404,6 +570,7 @@ fn too_broad(path: &Path, fences: &Fences) -> bool {
     normal < 2
         || fences.home.as_ref().is_some_and(|h| h.starts_with(path))
         || fences.root.starts_with(path)
+        || path.starts_with(&fences.root)
         || fences
             .roots
             .iter()
@@ -411,7 +578,7 @@ fn too_broad(path: &Path, fences: &Fences) -> bool {
 }
 
 /// The shared caches Tamma recorded as its own.
-fn owned_entries(loc: &Locations, fences: &Fences) -> Vec<Entry> {
+fn owned_entries(loc: &Locations, fences: Option<&Fences>) -> Vec<Entry> {
     let dir = owned_dir(&loc.root);
     let mut out: Vec<Entry> = OWN_FOLDERS
         .iter()
@@ -425,23 +592,26 @@ fn owned_entries(loc: &Locations, fences: &Fences) -> Vec<Entry> {
             owner: Owner::AgentsIdle,
         })
         .collect();
-    let record: OwnedRecord = std::fs::read(dir.join("owned.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    for c in record.caches {
+    let Some(fences) = fences else {
+        return out;
+    };
+    for c in owned_record(&loc.root).caches {
         let category = match Category::parse(&c.category) {
             Some(cat @ (Category::CargoSharedBuild | Category::XcodeDerivedData)) => cat,
             _ => continue,
         };
-        // The recorded folder itself must be a real folder (not a link); its real path is what
-        // is compared, so another spelling of a home, Tamma's or a project's folder is refused.
+        // Recorded by its real path: absolute, a real folder, with no link anywhere on the way
+        // (it must be its own real path). So another spelling of a home, Tamma's or a project's
+        // folder can't get past the fences, and the clear never follows a link.
         if !c.path.is_absolute() || !real_dir(&c.path) {
             continue;
         }
         let Ok(path) = tamma_core::paths::canonicalize(&c.path) else {
             continue;
         };
+        if path != tamma_core::paths::simplified(&c.path) {
+            continue;
+        }
         let Some(parent) = path.parent().map(Path::to_path_buf) else {
             continue;
         };
@@ -486,11 +656,17 @@ fn discover(loc: &Locations, cancel: &AtomicBool) -> Result<Vec<Entry>, Cancelle
     // Without git nothing tells a cache from a person's files: no project cache is offered.
     if let Some(ws) = loc.workspace.as_ref() {
         for (root, owner) in &roots {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled);
+            }
             let found = scan(root, cancel)?;
+            if found.is_empty() {
+                continue;
+            }
             let paths: Vec<PathBuf> = found.iter().map(|(_, p)| p.clone()).collect();
             let allowed = git_allows(ws.git(), root, &paths);
             for ((category, path), ok) in found.into_iter().zip(allowed) {
-                if ok {
+                if ok && !contains_git(&path, cancel)? {
                     out.push(Entry {
                         category,
                         root: root.clone(),
@@ -502,30 +678,32 @@ fn discover(loc: &Locations, cancel: &AtomicBool) -> Result<Vec<Entry>, Cancelle
             }
         }
     }
-    let fences = Fences {
-        home: home_dir().map(|h| real(&h)),
-        root: real(&loc.root),
-        roots: root_paths,
-    };
-    out.extend(owned_entries(loc, &fences));
-    for (category, path) in (loc.package_caches)() {
-        if !category.package_global() || !real_dir(&path) {
-            continue;
+    let fences = Fences::new(loc, root_paths);
+    for e in owned_entries(loc, fences.as_ref()) {
+        if !contains_git(&e.path, cancel)? {
+            out.push(e);
         }
-        let path = real(&path);
-        let Some(parent) = path.parent().map(Path::to_path_buf) else {
-            continue;
-        };
-        if too_broad(&path, &fences) {
-            continue;
+    }
+    // A global cache may hold git checkouts of its own (a registry index): no `.git` check.
+    if let Some(fences) = fences.as_ref() {
+        for pc in (loc.package_caches)() {
+            if !pc.category.package_global() || !through_real_folders(&pc.anchor, &pc.path) {
+                continue;
+            }
+            let Ok(real) = tamma_core::paths::canonicalize(&pc.path) else {
+                continue;
+            };
+            if too_broad(&real, fences) {
+                continue;
+            }
+            out.push(Entry {
+                category: pc.category,
+                root: pc.anchor,
+                path: pc.path,
+                op: Op::Empty,
+                owner: Owner::AgentsIdle,
+            });
         }
-        out.push(Entry {
-            category,
-            root: parent,
-            path,
-            op: Op::Empty,
-            owner: Owner::AgentsIdle,
-        });
     }
     // One folder once, and never one inside another listed one (it would count twice).
     out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -650,19 +828,25 @@ impl Clearing for BuildCaches {
         // Found again with every rule checked again (git asked again): only what the preview
         // listed and is still a cache goes.
         let entries = discover(&self.0, &AtomicBool::new(false)).unwrap_or_default();
+        let mut kept = 0u64;
         for e in entries.into_iter().filter(|e| e.category == category) {
             if !previewed.contains(e.path.display().to_string().as_str()) {
                 continue;
             }
-            let gone = gates.hold(|held| {
-                e.owner.free(held).then(|| match e.op {
-                    Op::Remove => walk::remove_item(&e.root, &e.path, &act),
-                    Op::Empty => walk::empty_folder(&e.root, &e.path, &act),
-                })
-            });
+            let remove = || match e.op {
+                Op::Remove => walk::remove_item(&e.root, &e.path, &act),
+                Op::Empty => walk::empty_folder(&e.root, &e.path, &act),
+            };
+            let gone = match &e.owner {
+                // A run's worktree: its run must stay finished while its cache goes.
+                Owner::Run(_) => gates.hold(|held| e.owner.free(held).then(remove)),
+                // Only agent launches are held: the workflows database stays free while a big
+                // folder is removed.
+                Owner::AgentsIdle => gates.hold_launches(|idle| idle.then(remove)),
+            };
             match gone {
                 // Its run came back or an agent started: kept, nothing recorded.
-                None => {}
+                None => kept += 1,
                 Some(Ok(usage)) => freed.removed(usage.bytes),
                 // The receipt names the category and the kind of failure, never the path.
                 Some(Err(part)) => freed.partly(
@@ -674,6 +858,11 @@ impl Clearing for BuildCaches {
                     ),
                 ),
             }
+        }
+        // Nothing went because everything is in use now (an agent started, or one started
+        // moments ago): say so, as the preview would have, rather than "freed nothing".
+        if kept > 0 && freed.items == 0 && freed.failed == 0 {
+            return Err(in_use(category));
         }
         Ok(freed)
     }

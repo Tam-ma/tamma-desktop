@@ -443,6 +443,13 @@ impl Gates {
         });
         out.expect("a hold runs its closure once")
     }
+
+    /// Runs `f` with agent launches paused (not runs): for an item only agents could be using.
+    /// `f` gets whether no agent runs and none started within the launch settle time.
+    pub(crate) fn hold_launches<T>(&self, f: impl FnOnce(bool) -> T) -> T {
+        let launches = self.agents.hold_launches();
+        f(launches.idle(self.launch_settle))
+    }
 }
 
 pub(crate) fn not_clearable(section: &str, row: &str) -> ClearError {

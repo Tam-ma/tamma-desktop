@@ -50,9 +50,15 @@ pub(crate) struct Space {
 #[cfg(unix)]
 pub(crate) fn space(path: &Path) -> std::io::Result<Space> {
     let st = rustix::fs::statvfs(path)?;
+    // Block counts are in fragment-size units; a system that leaves that 0 means the block size.
+    let unit = if st.f_frsize == 0 {
+        st.f_bsize
+    } else {
+        st.f_frsize
+    };
     Ok(Space {
-        total: st.f_blocks.saturating_mul(st.f_frsize),
-        available: st.f_bavail.saturating_mul(st.f_frsize),
+        total: st.f_blocks.saturating_mul(unit),
+        available: st.f_bavail.saturating_mul(unit),
     })
 }
 
@@ -62,7 +68,12 @@ pub(crate) fn space(path: &Path) -> std::io::Result<Space> {
 pub(crate) fn space(path: &Path) -> std::io::Result<Space> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // A share's root (`\\\\server\\share`) must end in a backslash; any folder may.
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.last() != Some(&u16::from(b'\\')) {
+        wide.push(u16::from(b'\\'));
+    }
+    wide.push(0);
     let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
     // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call, and the three
     // out-pointers are valid, distinct `u64`s.
@@ -136,28 +147,53 @@ pub(crate) fn disks(places: &[(Role, PathBuf)], low_below: u64) -> Vec<Disk> {
 }
 
 /// The places the daemon checks: Tamma's folder, every tracked project, Tamma's own shared
-/// build folders, and the cargo target or build folder the environment names (`CARGO_TARGET_DIR`,
-/// `CARGO_BUILD_TARGET_DIR`, or the fixed part of `CARGO_BUILD_BUILD_DIR`). Reading free space
-/// changes nothing, so a folder other tools share is fine to look at.
+/// build folders (`R/caches` and those `R/caches/owned.json` records), and the cargo target or
+/// build folder the environment names (`CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`,
+/// `CARGO_BUILD_BUILD_DIR`). Reading free space changes nothing, so a folder other tools share
+/// is fine to look at.
 pub(crate) fn places(root: &Path, projects: &[PathBuf]) -> Vec<(Role, PathBuf)> {
+    places_with(root, projects, &|k| std::env::var_os(k))
+}
+
+/// [`places`], with `env` reading variables.
+pub(crate) fn places_with(
+    root: &Path,
+    projects: &[PathBuf],
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(Role, PathBuf)> {
     let mut out = vec![(Role::Tamma, root.to_path_buf())];
     out.extend(projects.iter().map(|p| (Role::Project, p.clone())));
     out.push((Role::Build, super::caches::owned_dir(root)));
+    out.extend(
+        super::caches::recorded_paths(root)
+            .into_iter()
+            .map(|p| (Role::Build, p)),
+    );
     for var in [
         "CARGO_TARGET_DIR",
         "CARGO_BUILD_TARGET_DIR",
         "CARGO_BUILD_BUILD_DIR",
     ] {
-        if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            let v = v.to_string_lossy();
-            // `build-dir` is a template (`/x/{workspace-path-hash}`): its fixed part.
-            let fixed = v.split('{').next().unwrap_or_default();
-            if !fixed.is_empty() {
-                out.push((Role::Build, PathBuf::from(fixed)));
-            }
+        if let Some(at) = env(var).as_deref().and_then(build_folder) {
+            out.push((Role::Build, at));
         }
     }
     out
+}
+
+/// The folder whose disk a cargo build-folder setting lands on: its fixed part (a `build-dir` is
+/// a template, `/mnt/builds/cargo-{workspace-path-hash}`), then the nearest folder above it that
+/// exists. A relative setting is relative to each workspace, so it names no one disk: `None`.
+fn build_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
+    let text = value.to_string_lossy();
+    let fixed = PathBuf::from(text.split('{').next().unwrap_or_default());
+    if !fixed.is_absolute() {
+        return None;
+    }
+    fixed
+        .ancestors()
+        .find(|p| p.is_dir())
+        .map(Path::to_path_buf)
 }
 
 /// The size per category the Free space flow shows, from a measured report: `worktrees`,
@@ -292,6 +328,38 @@ mod tests {
             "{detail}"
         );
         assert!(low_detail(&found).is_none());
+    }
+
+    #[test]
+    fn a_build_folder_setting_lands_on_the_nearest_existing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("builds");
+        std::fs::create_dir_all(&base).unwrap();
+        let template = format!("{}/cargo-{{workspace-path-hash}}", base.display());
+        assert_eq!(build_folder(template.as_ref()), Some(base.clone()));
+        let missing = base.join("not/yet/made");
+        assert_eq!(build_folder(missing.as_os_str()), Some(base.clone()));
+        assert_eq!(
+            build_folder("target".as_ref()),
+            None,
+            "relative names no disk"
+        );
+        assert_eq!(build_folder("{hash}".as_ref()), None);
+
+        // Recorded folders and the environment's build folders are checked too.
+        let root = dir.path().join("state");
+        let recorded = dir.path().join("shared-build");
+        std::fs::create_dir_all(root.join("caches")).unwrap();
+        std::fs::create_dir_all(&recorded).unwrap();
+        std::fs::write(
+            root.join("caches/owned.json"),
+            json!({"caches": [{"category": "cargo_shared_build", "path": recorded}]}).to_string(),
+        )
+        .unwrap();
+        let env = |k: &str| (k == "CARGO_BUILD_BUILD_DIR").then(|| template.clone().into());
+        let found = places_with(&root, &[], &env);
+        assert!(found.contains(&(Role::Build, recorded)), "{found:?}");
+        assert!(found.contains(&(Role::Build, base)), "{found:?}");
     }
 
     #[test]

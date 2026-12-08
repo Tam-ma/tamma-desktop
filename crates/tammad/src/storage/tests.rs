@@ -40,7 +40,7 @@ struct Fixture {
     /// Tracked projects' folders.
     projects: Arc<Mutex<Vec<PathBuf>>>,
     /// Package managers' global caches.
-    packages: Arc<Mutex<Vec<(caches::Category, PathBuf)>>>,
+    packages: Arc<Mutex<Vec<caches::PackageCache>>>,
 }
 
 /// A hold that reads `ids` under its lock, as the workflows and threads services do.
