@@ -34,7 +34,9 @@ fn git(dir: &Path, args: &[&str]) {
 impl Repo {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+        let root = tamma_core::paths::canonicalize(tmp.path())
+            .unwrap()
+            .join("repo");
         std::fs::create_dir_all(root.join("build")).unwrap();
         std::fs::write(root.join("README.md"), "x\n").unwrap();
         std::fs::write(root.join("build/README.md"), "x\n").unwrap();
@@ -114,41 +116,81 @@ fn diff_flags_after_dd_are_paths_not_options() {
 
 // ---- Finding 2: `sure_cd` ----
 
-/// The control: a first `cd` into an open folder still makes the part after `&&` sure.
+/// Whether the line reads `README.md` as a plain read (`$f` was rebound) or the outside file.
+fn rebinds(repo: &Repo, line: &str) -> bool {
+    let (action, level) = repo.classify(line);
+    match (action.as_str(), level) {
+        ("fs.read", 1) => true,
+        (_, l) if l >= 85 => false,
+        other => panic!("{line}: unexpected {other:?}"),
+    }
+}
+
+/// The control: a `cd` into an open folder still makes the part after `&&` sure.
 #[test]
-fn a_plain_first_cd_is_still_sure() {
+fn a_plain_cd_is_still_sure() {
+    let repo = Repo::new();
+    assert!(rebinds(
+        &repo,
+        "f=/etc/passwd; cd build && f=README.md; cat \"$f\""
+    ));
+    assert!(rebinds(&repo, "cd build && f=README.md; cat \"$f\""));
+}
+
+/// The same with an absolute folder, where a path starting with `/` is absolute.
+#[cfg(unix)]
+#[test]
+fn a_plain_cd_into_an_absolute_folder_is_still_sure() {
     let repo = Repo::new();
     let line = format!("cd '{}' && f=README.md; cat \"$f\"", repo.root.display());
-    assert_eq!(repo.classify(&line), ("fs.read".to_owned(), 1));
+    assert!(rebinds(&repo, &line));
 }
 
 /// Each of these `cd`s may fail (or is not `cd <one folder>`), so `$f` may still be
-/// `/etc/passwd` when `cat` runs. Probed on the head: only the here-string was taken as sure
-/// (`fs.read` 1), because the here-string is dropped from the part's text and the rest reads
-/// as `cd <folder>`. The others were already judged as unknown; they stay as regressions.
+/// `/etc/passwd` when `cat` runs. Probed on the first head: only the here-string was taken as
+/// sure, because the here-string is dropped from the part's text and the rest reads as
+/// `cd <folder>`. The others were already judged as unknown; they stay as regressions.
 #[test]
 fn a_cd_that_may_not_run_does_not_rebind() {
     let repo = Repo::new();
-    let r = repo.root.display();
     for line in [
         // More than one folder: bash refuses (`too many arguments`).
-        format!("f=/etc/passwd; cd '{r}' build && f=README.md; cat \"$f\""),
+        "f=/etc/passwd; cd build build && f=README.md; cat \"$f\"",
         // A redirection that may fail: the `cd` never runs.
-        format!("f=/etc/passwd; cd '{r}' > /nonexistent/x && f=README.md; cat \"$f\""),
-        format!("f=/etc/passwd; cd '{r}' 2>/dev/null && f=README.md; cat \"$f\""),
-        format!("f=/etc/passwd; cd '{r}' < /nonexistent/x && f=README.md; cat \"$f\""),
+        "f=/etc/passwd; cd build > /nonexistent/x && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; cd build 2>/dev/null && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; cd build 2>&9 && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; cd build < /nonexistent/x && f=README.md; cat \"$f\"",
         // A here-string is dropped from the text the matcher reads, but it is a redirection
-        // the shell sets up (a temporary file) before the `cd` runs.
-        format!("f=/etc/passwd; cd '{r}' <<< x && f=README.md; cat \"$f\""),
+        // the shell sets up before the `cd` runs, wherever it stands.
+        "f=/etc/passwd; cd build <<< x && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; <<< x cd build && f=README.md; cat \"$f\"",
         // A quoted heredoc is dropped the same way.
-        format!("f=/etc/passwd; cd '{r}' <<'EOF' && f=README.md; cat \"$f\"\nx\nEOF"),
+        "f=/etc/passwd; cd build <<'EOF' && f=README.md; cat \"$f\"\nx\nEOF",
         // Options are not a literal folder.
-        format!("f=/etc/passwd; cd -P '{r}' && f=README.md; cat \"$f\""),
-        format!("f=/etc/passwd; cd -L '{r}' && f=README.md; cat \"$f\""),
-        format!("f=/etc/passwd; cd -- '{r}' && f=README.md; cat \"$f\""),
+        "f=/etc/passwd; cd -P build && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; cd -L build && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; cd -- build && f=README.md; cat \"$f\"",
     ] {
-        let (action, level) = repo.classify(&line);
-        assert!(level >= 85, "{line}: {action} {level}");
+        assert!(!rebinds(&repo, line), "{line}");
+    }
+}
+
+/// A sure `cd` covers only the one command right after its `&&`. A compound command there ends
+/// it: the command that may fail inside the compound decides whether the next `&&` part runs.
+/// Verified in bash: `$f` is still `/etc/passwd` when `cat` runs.
+#[test]
+fn a_sure_cd_does_not_reach_past_a_compound_command() {
+    let repo = Repo::new();
+    for line in [
+        "f=/etc/passwd; cd build && if true; then grep -q __never__ README.md; fi && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; cd build && case x in x) grep -q __never__ README.md;; esac && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; cd build && for i in 1; do grep -q __never__ README.md; done && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; cd build && while grep -q __never__ README.md; do :; done && false && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; cd build && { grep -q __never__ README.md; } && f=README.md; cat \"$f\"",
+        "f=/etc/passwd; cd build && ( grep -q __never__ README.md ) && f=README.md; cat \"$f\"",
+    ] {
+        assert!(!rebinds(&repo, line), "{line}");
     }
 }
 
@@ -166,4 +208,21 @@ fn a_cd_with_a_redirection_then_semicolon_leaves_the_folder_unknown() {
         let (action, level) = repo.classify(line);
         assert_ne!((action.as_str(), level), ("fs.read", 1), "{line}");
     }
+}
+
+// ---- Other option scans that read past `--` ----
+
+/// `diff -r -- DIR --no-dereference`: the last word is a folder, so `diff` still follows the
+/// symlinks in it, out of the project. Probed on the head: every `diff -r` form here is
+/// `shell.run` 85, so the scan past `--` was not reachable; this keeps the line from becoming a
+/// plain read if `diff -r` is ever admitted.
+#[cfg(unix)]
+#[test]
+fn diff_no_dereference_after_dd_is_a_folder() {
+    let repo = Repo::new();
+    let d = repo.root.join("--no-dereference");
+    std::fs::create_dir(&d).unwrap();
+    std::os::unix::fs::symlink("/etc", d.join("etc")).unwrap();
+    let (action, level) = repo.classify("diff -r -- build --no-dereference");
+    assert!(level >= 85, "{action} {level}");
 }
