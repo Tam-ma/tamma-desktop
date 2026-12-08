@@ -1468,6 +1468,81 @@ impl ReadPolicy {
         Ok(key)
     }
 
+    /// The key under which the Orchestrator remembers its model's allow of an unclear shell
+    /// call (Layer 3), so the next call of the same shape is answered with no model call
+    /// ([`crate::orchestrator_judge::replay`]). `None` for a call that may not be remembered:
+    ///
+    /// - only a program or subcommand the command map does not know (`ACTION.MISSING`) is
+    ///   remembered: a command the engine could not take apart (`unknown`, `shell.opaque`), a
+    ///   file written then run, or a structural disqualifier hides values the shape cannot see;
+    /// - nothing always-ask, refused, forced to the person, held by a hard guard (extra grants,
+    ///   a changed check, a change of user) or by any guard besides its being unread;
+    /// - nothing [`tamma_decide::approval_memory::shape_key`] refuses: a path out of the
+    ///   project, a host, a raised part, inline code, a wildcard or folder argument, an option it
+    ///   could not read, a prefix or a change of folder.
+    ///
+    /// The key names the dial and whether the step may edit, so an allow at one never answers
+    /// the other, and is apart from a person's keys (`judge:`), stored as the Orchestrator's.
+    pub(crate) fn judge_memory_key(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Option<tamma_decide::approval_memory::ShapeKey> {
+        let canonical = crate::tool_actions::canonical(req);
+        if !matches!(canonical.tool_name.as_str(), "Bash" | "shell")
+            || crate::orchestrator_route::elevates(req)
+            || self.held_by_hard_guard(root, req)
+            || self.held_beyond_reading(root, req)
+        {
+            return None;
+        }
+        let decision_req = self.classify_decision("", "", root, &canonical);
+        let action = &decision_req.action;
+        let parts = &action.parts;
+        let only_unknown_programs = parts
+            .iter()
+            .any(|p| p.reason == tamma_decide::matrix::ACTION_MISSING)
+            && parts.iter().all(|p| {
+                p.level < tamma_decide::decision::ALWAYS_HUMAN
+                    && !matches!(p.action_id.as_str(), "unknown" | "shell.opaque")
+            });
+        // The map's own `ACTION.MISSING` forces the person on the primary entry: that is the
+        // call being unread, which the model mapped. Any other forced person holds it.
+        let held = |e: &ActionEntry| {
+            let forced = e.force_human
+                && e.force_reason.as_ref().map(DecisionReason::code)
+                    != Some(tamma_decide::decision::ReasonCode::ActionMissing);
+            e.refused || e.is_unknown() || e.is_always_human() || forced
+        };
+        if !only_unknown_programs
+            || held(&action.primary)
+            || action.additional.iter().any(held)
+            || action
+                .primary
+                .level
+                .is_none_or(|l| l >= tamma_decide::decision::ALWAYS_HUMAN)
+        {
+            return None;
+        }
+        let (cwd, folder, _) = self.cwd_place(root, req);
+        let shape = tamma_decide::approval_memory::shape_key(
+            &decision_req,
+            cwd,
+            folder.as_deref().unwrap_or(""),
+        )
+        .ok()?;
+        Some(tamma_decide::approval_memory::ShapeKey {
+            key: format!(
+                "judge:d{}:e{}:{}",
+                self.dial,
+                u8::from(self.worktree_edits),
+                shape.key
+            ),
+            shape: format!("{} (mapped by the Orchestrator)", shape.shape),
+            action_id: shape.action_id,
+        })
+    }
+
     /// [`Self::memory_key`] of a request this policy classifies here, as if it asked: the rules
     /// read at dial 0 (tests of the key and its guards whatever the turn's dial).
     #[cfg(test)]
@@ -1782,6 +1857,40 @@ impl ReadPolicy {
         } else {
             OrchestratorAnswer::LocalRun
         })
+    }
+
+    /// Whether a shell call writes or deletes anywhere but the run's temp folder, as the rules
+    /// read its parts ([`Self::shell_writes_outside_scratch`]), whatever the step and the
+    /// call's level. `true` for any other tool, and when the call's folder or the run's cannot
+    /// be placed: the caller then routes it as if it wrote.
+    pub(crate) fn writes_outside_scratch(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
+        if !matches!(req.tool_name.as_str(), "Bash" | "shell") {
+            return true;
+        }
+        let Some(root) = root.and_then(|r| tamma_core::paths::canonicalize(r).ok()) else {
+            return true;
+        };
+        let cwd = match req.input.get("cwd").and_then(|v| v.as_str()) {
+            Some(s) => match scoped_path(&root, &root, s) {
+                Some(cwd) => cwd,
+                None => return true,
+            },
+            None => root.clone(),
+        };
+        let Some(command) = req.input["command"].as_str() else {
+            return true;
+        };
+        let editing = ReadPolicy {
+            worktree_edits: true,
+            ..self.clone()
+        };
+        let scratch = self.validated_scratch(&root);
+        self.shell_writes_outside_scratch(&cwd, scratch.as_deref(), command, &editing, req)
     }
 
     /// Whether a shell line writes or deletes anywhere but the run's temp folder: the line is
@@ -4702,10 +4811,12 @@ impl<'a> Readable<'a> {
     }
 
     /// `HEAD`, an ancestor of it by `~`/`^` steps (`HEAD~1`, `HEAD^2`: history a plain
-    /// `git log` already reads), or one of the run's commits by its id: in full, or a short id
-    /// of at least 7 digits that git in `cwd` resolves to that same commit. A branch or tag
-    /// named like the short id wins over the id in git, so the short id is asked of git, not
-    /// matched against the run's ids by hand.
+    /// `git log` already reads), or a commit by its id: in full, or a short id of at least 7
+    /// digits that git in `cwd` resolves to that same commit. The id must name one of the run's
+    /// commits, or a commit in `HEAD`'s own history (the run's base and the checkpoints it made
+    /// since: history `git log` already reads, as `HEAD~n` is). A branch or tag named like the
+    /// short id wins over the id in git, so the short id is asked of git, not matched against
+    /// the run's ids by hand, and the commit git resolves is the one checked.
     fn commit(&self, arg: &str, cwd: &Path) -> bool {
         if head_relative(arg) {
             return true;
@@ -4731,14 +4842,17 @@ impl<'a> Readable<'a> {
         };
         let resolved = String::from_utf8_lossy(&out);
         let resolved = resolved.trim();
-        resolved.len() > arg.len()
+        let names_itself = resolved.len() >= arg.len()
+            && resolved.bytes().all(|b| b.is_ascii_hexdigit())
             && resolved
                 .get(..arg.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(arg))
-            && self
+                .is_some_and(|p| p.eq_ignore_ascii_case(arg));
+        names_itself
+            && (self
                 .revisions
                 .iter()
                 .any(|k| k.eq_ignore_ascii_case(resolved))
+                || in_head_history(cwd, resolved))
     }
 
     /// A range of the run's commits: `a..b` or `a...b`.
@@ -4771,8 +4885,15 @@ impl<'a> Readable<'a> {
                 "--no-textconv" => no_conv = true,
                 "--stat" | "--oneline" | "--name-only" | "--name-status" | "--short"
                 | "--numstat" | "--shortstat" | "--no-color" | "-p" | "--patch" => {}
+                // Read-only display: an exit status for "changed or not", no patch, a summary,
+                // whitespace, ids. None names a file git writes or a program it starts.
+                a if READ_ONLY_DISPLAY.contains(&a) => {}
                 a if a.strip_prefix('-').is_some_and(decimal)
-                    || a.strip_prefix("--max-count=").is_some_and(decimal) => {}
+                    || a.strip_prefix("--max-count=").is_some_and(decimal)
+                    || a.strip_prefix("--stat=").is_some_and(stat_widths)
+                    || a.strip_prefix("-U").is_some_and(decimal)
+                    || a.strip_prefix("--unified=").is_some_and(decimal)
+                    || display_format(a) => {}
                 "--cached" | "--staged" if sub == "diff" => {}
                 a if self.commit(a, cwd) => commits += 1,
                 a if self.range(a, cwd) => ranges += 1,
@@ -4788,7 +4909,8 @@ impl<'a> Readable<'a> {
             }
         }
         let commits_ok = match sub {
-            "log" => ranges == 1 && commits == 0,
+            // One range of commits, or the history of one commit (`git log -1 <id>`).
+            "log" => (ranges == 1 && commits == 0) || (ranges == 0 && commits == 1),
             "show" => ranges == 0 && commits <= 1 && (objects == 0 || paths.is_empty()),
             _ => (ranges == 1 && commits == 0) || (ranges == 0 && commits <= 2),
         };
@@ -4800,6 +4922,51 @@ impl<'a> Readable<'a> {
                 .all(|p| !p.starts_with('-') && !p.starts_with(':') && contained(root, cwd, p))
             && !programs.other
     }
+}
+
+/// Options of `git diff`, `show` and `log` that only change what is shown, beside the list in
+/// [`Readable::git_read`]: `--quiet` and `--exit-code` say whether anything changed, `-s` and
+/// `--no-patch` drop the patch. None writes a file (`--output` is not here), starts a program
+/// or reads another place.
+const READ_ONLY_DISPLAY: &[&str] = &[
+    "--quiet",
+    "--exit-code",
+    "-s",
+    "--no-patch",
+    "--summary",
+    "--raw",
+    "-w",
+    "-b",
+    "--ignore-all-space",
+    "--ignore-space-change",
+    "--ignore-blank-lines",
+    "--abbrev-commit",
+    "--no-abbrev-commit",
+    "--color=never",
+    "--no-renames",
+    "--first-parent",
+    "--reverse",
+];
+
+/// `--stat=<width>[,<name-width>[,<count>]]`.
+fn stat_widths(v: &str) -> bool {
+    v.split(',').all(decimal)
+}
+
+/// `--format=<format>`, `--pretty=<name or format>`: how each commit is printed. A format
+/// prints fields of the commit (`%h`, `%s`, `%ci`) and nothing else.
+fn display_format(a: &str) -> bool {
+    a.strip_prefix("--format=")
+        .or_else(|| a.strip_prefix("--pretty="))
+        .is_some()
+}
+
+/// Whether commit `oid` (a full id git resolved) is `HEAD` or one of its ancestors in `cwd`'s
+/// repository: history `git log` there already reads.
+fn in_head_history(cwd: &Path, oid: &str) -> bool {
+    !oid.is_empty()
+        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        && git_output(cwd, &["merge-base", "--is-ancestor", oid, "HEAD"], &[0]).is_some()
 }
 
 /// The `<path>` of a `git show <commit>:<path>`: one file of the commit, inside the checkout.

@@ -36,6 +36,13 @@ pub trait AskPolicy: std::fmt::Debug {
     fn read_only_step_answer(&self) -> Option<OrchestratorAnswer>;
     /// Whether only a soft scope guard holds the ask's call.
     fn soft_scope_guard(&self) -> bool;
+    /// Whether the ask's shell call writes or deletes anywhere but the run's temporary folder,
+    /// as the rules read its parts (a redirect into the checkout). A read-only step's ask that
+    /// does is never put to the judge, which maps only the parts the rules could not read.
+    /// `true` (the default) when the policy cannot tell: the ask goes where it went before.
+    fn writes_outside_scratch(&self) -> bool {
+        true
+    }
 }
 
 /// One agent ask, as the rules left it: an escalation.

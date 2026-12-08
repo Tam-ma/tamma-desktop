@@ -357,7 +357,10 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
                     matches!(verb, ActionVerb::Write | ActionVerb::Delete)
                         && *place == ActionWhere::Tamma
                 });
-                if !ask.policy.worktree_edits() && entry.verb.contains(&ActionVerb::Execute) {
+                if !ask.policy.worktree_edits()
+                    && entry.verb.contains(&ActionVerb::Execute)
+                    && !READ_ONLY_LOCAL_RUNS.contains(&entry.id.as_str())
+                {
                     held = Some(format!("{} runs a program in a read-only step", entry.id));
                 } else if !ask.policy.worktree_edits() && writes_tamma {
                     held = Some(format!(
@@ -1025,6 +1028,72 @@ pub fn cannot_place(ask: &Ask<'_>) -> bool {
         || runs_elsewhere(ask)
         || words.inner.iter().any(|inner| !inner_bounded(ask, inner))
         || (shell && super::shell::segments(ask.input).contains(&super::shell::Segment::Hidden))
+}
+
+/// The runs a read-only step may make, as the rules' own read-only answer allows a local run
+/// (`OrchestratorAnswer::LocalRun`): the project's confirmed test or lint command, or a program
+/// run locally or in the sandbox. Each runs only in the run's folder; what it writes is classed
+/// from the paths the model names, in the step's scope. Any other program run (a server, a
+/// container, a build, an agent) stays held in a read-only step.
+const READ_ONLY_LOCAL_RUNS: &[&str] = &["test.run", "shell.run.local", "shell.run.sandboxed"];
+
+/// The list the engine stands in for the model's when the Orchestrator remembered a judge's
+/// allow for the call's shape (the shape alone: programs, subcommands, option names, argument
+/// kinds; never a value). Every part the rules could not read is named as a read of every path
+/// and file name the call names, and [`map_reply`] classes each one as it classes any list: as
+/// a read and as a write, at the turn's dial and step. So a remembered shape never clears a
+/// value it was not shown: a secret, a path out of the run, a protected file is held as it
+/// would be for the model's own list.
+///
+/// `None`, so the model is asked, for a call whose values the engine cannot class without it:
+/// one that names a host or a substitution, a word the engine cannot place, or a word that is
+/// not a file or folder in the run (`frob example.com`: a host the model would have named).
+pub fn remembered_list(ask: &Ask<'_>) -> Option<String> {
+    if cannot_place(ask) {
+        return None;
+    }
+    let words = targets_in(ask.input, ask.shell);
+    if words.unresolvable || !words.inner.is_empty() {
+        return None;
+    }
+    let root = ask.root?;
+    // The programs and subcommands the rules read are names, not values.
+    let programs = ask
+        .rules
+        .shape
+        .iter()
+        .flat_map(|s| s.parts.iter())
+        .flat_map(|p| std::iter::once(p.command.as_str()).chain(p.subcommand.as_deref()))
+        .collect::<BTreeSet<_>>();
+    let mut paths = Vec::new();
+    for target in &words.targets {
+        let word = match target {
+            Target::Host(_) => return None,
+            Target::Bare(w) if programs.contains(w.as_str()) => continue,
+            Target::Path(w) | Target::Either(w) | Target::Bare(w) => w,
+        };
+        let placed = !word.starts_with(['/', '~'])
+            && !word.split('/').any(|c| c == "..")
+            && host_disk::symlink_metadata(root.join(word)).is_ok();
+        if !placed {
+            return None;
+        }
+        if !paths.contains(word) {
+            paths.push(word.clone());
+        }
+    }
+    if paths.len() > MAX_TARGETS {
+        return None;
+    }
+    let parts = (1..=unread_parts(ask).len())
+        .map(|part| {
+            serde_json::json!({
+                "part": part,
+                "actions": [{"action": "fs.read", "paths": paths}],
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(serde_json::json!({ "parts": parts }).to_string())
 }
 
 /// The keys a tool input names its working folder by (the desktop's tool action table).

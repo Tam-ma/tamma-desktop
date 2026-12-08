@@ -451,25 +451,43 @@ fn only_the_asking_turn_waits_on_the_judge() {
     });
 }
 
-/// An ask that is unclear and also out of scope (here a read-only step writing a file it then
-/// reads) has a guard of its own: the person answers, and the judge is not asked.
+/// An ask that is unclear and also out of scope for a reason of its own (here a read-only
+/// step writing a project file it then reads) has a guard of its own: the person answers, and
+/// the judge is not asked.
+///
+/// gridcalc v0.1.54 moved one case: a read-only step that writes only the run's temporary
+/// folder and reads it back is out of scope only for the step, which the judge classes from
+/// the actions it names. It now goes to the Orchestrator's model as `unclear`, not straight to
+/// the person as `above_dial` ([`super::gridcalc_v0154_tests`]).
 #[test]
 fn an_unclear_ask_that_is_also_out_of_scope_goes_to_the_person() {
     let run = Run::new();
     let judge = FakeJudge::new(ALLOW);
     run.judged_by(judge.clone(), Duration::from_secs(60));
     let out = run.scratch_path().join("out.txt");
-    for (i, command) in [
-        WRITE_THEN_READ.to_owned(),
-        format!(
+    let scratch_only = bash(
+        "ro-scratch",
+        &format!(
             "npm run test > {o} 2>&1; echo done; grep x {o}",
             o = out.display()
         ),
-        format!("cat $(ls src) > {o}", o = out.display()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    );
+    let (_, _, a) = ask_in(&run, "wf-ro-scratch", "verify", false, &scratch_only);
+    assert_eq!(a["guard"], "out_of_scope", "{a}");
+    assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+    assert_eq!(judge.calls(), 1, "{a}");
+    // A substitution into the temporary folder: the Orchestrator sees it, but no one can see
+    // what `$(ls src)` names before it runs, so the person answers with no model call.
+    let unseen = bash(
+        "ro-unseen",
+        &format!("cat $(ls src) > {o}", o = out.display()),
+    );
+    let (_, decision, a) = ask_in(&run, "wf-ro-unseen", "verify", false, &unseen);
+    assert!(!decision.is_allow(), "{a}");
+    assert_eq!(a["routing"]["to"], "person", "{a}");
+    assert_eq!(a["routing"]["kind"], "unseeable_value", "{a}");
+    assert_eq!(judge.calls(), 1, "{a}");
+    for (i, command) in [WRITE_THEN_READ.to_owned()].into_iter().enumerate() {
         let req = bash(&format!("ro-{i}"), &command);
         let (_, decision, a) = ask_in(&run, &format!("wf-ro-{i}"), "verify", false, &req);
         assert!(!decision.is_allow(), "{a}");
@@ -477,7 +495,7 @@ fn an_unclear_ask_that_is_also_out_of_scope_goes_to_the_person() {
         assert_eq!(a["routing"]["to"], "person", "{a}");
         assert_eq!(a["routing"]["rule"], "above_dial", "{a}");
     }
-    assert_eq!(judge.calls(), 0);
+    assert_eq!(judge.calls(), 1);
 }
 
 /// The twelve v0.1.46 roombook asks the measurement classed as unclear, replayed through the

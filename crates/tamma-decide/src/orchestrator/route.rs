@@ -13,8 +13,9 @@
 //!   101), or a level above
 //!   the dial that comes only from parts the rules could not read (a file written then read or
 //!   run, or a structural disqualifier such as `$(…)` naming the files a program reads, which
-//!   the rules place at `fs.read.outside`). The model names the actions the call performs; the
-//!   engine decides by their levels.
+//!   the rules place at `fs.read.outside`), in a step that may edit or in a read-only one (the
+//!   read-only step's own guard is classed by the judge from the actions the model names). The
+//!   model names the actions the call performs; the engine decides by their levels.
 //!   Nothing that is policy is ever unclear: a managed refusal (never an ask), a widening of
 //!   the sandbox's permissions (`shell.run.unsandboxed`, level 101: Codex's permission asks;
 //!   Claude's `dangerouslyDisableSandbox` is stripped and classed as its command since #601),
@@ -135,9 +136,13 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         return routing(RouteTo::Person, RouteRule::AlwaysAsk, None);
     }
     if ask.level > ask.rules.dial {
-        // Above the dial only because of parts the rules could not read. Out of scope too, a
-        // guard of its own holds it, and the person answers.
-        if guard == ReasonCode::ExceedsDial && only_unread_parts_reach(ask) {
+        // Above the dial only because of parts the rules could not read: the model maps it.
+        // A read-only step's guard is not a reason of its own (the judge classes the step's
+        // scope by the actions it names), but any other scope guard is, and the person
+        // answers.
+        if (guard == ReasonCode::ExceedsDial || read_only_step_guard(ask))
+            && only_unread_parts_reach(ask)
+        {
             return unclear();
         }
         // Above the dial only for `ps`: refused by rule, with how to check the agent's own
@@ -162,6 +167,21 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         }
     }
     routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None)
+}
+
+/// Whether the guard that holds `ask` is the read-only step's alone: out of scope, and no
+/// other policy or scope guard holds it besides its being unread
+/// ([`super::AskPolicy::held_beyond_reading`] leaves out only the read-only step).
+///
+/// A line the rules read as a change to project files (a redirect into the checkout, an edit
+/// beside the unread part) is not: the judge maps only the unread parts, so the write the
+/// rules did read would never be classed. It is refused or asked as before.
+fn read_only_step_guard(ask: &Ask<'_>) -> bool {
+    ask.guard == ReasonCode::OutOfScope
+        && !ask.policy.worktree_edits()
+        && !ask.policy.held_beyond_reading()
+        && ask.shell
+        && !ask.policy.writes_outside_scratch()
 }
 
 /// The program that lists every process on the machine.

@@ -885,7 +885,18 @@ impl LiveTurn {
                 }
                 routing.judge = Some(record);
             } else {
-                self.judged(&mut routing, judge.as_deref(), &ask, project_id, &cancelled);
+                let remembered = self.judged(
+                    policy,
+                    req,
+                    &mut routing,
+                    judge.as_deref(),
+                    &ask,
+                    project_id,
+                    &cancelled,
+                );
+                if remembered.is_some() {
+                    audit.remembered = remembered;
+                }
             }
         }
         if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
@@ -918,16 +929,57 @@ impl LiveTurn {
     /// The Orchestrator's model maps an unclear ask ([`crate::orchestrator_judge::run`]); the
     /// engine decides by the levels of the actions it names. `routing` says who answers and how
     /// the model judged it.
+    ///
+    /// Layer 3: when the model's allow of a call of this shape was remembered for the project
+    /// ([`crate::approvals::ReadPolicy::judge_memory_key`]), the call is answered from it with
+    /// no model call, the engine classing this call's own paths
+    /// ([`crate::orchestrator_judge::replay`]); the entry that answered it comes back. When the
+    /// model is asked and allows a call that may be remembered, its allow is kept for the shape.
+    /// Nothing but an allow is remembered.
+    #[allow(clippy::too_many_arguments)]
     fn judged(
         &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
         routing: &mut Routing,
         judge: Option<&crate::orchestrator_judge::Attached>,
         ask: &crate::orchestrator_route::Ask<'_>,
         project_id: &str,
         cancelled: &dyn Fn() -> bool,
-    ) {
+    ) -> Option<Remembered> {
+        let key = policy
+            .memory
+            .is_attached()
+            .then(|| policy.judge_memory_key(self.cwd.as_deref(), req))
+            .flatten();
+        if let Answer::Remembered(r) = answer_from_memory_or_route(
+            &policy.memory,
+            key.as_ref(),
+            MemorySource::Orchestrator,
+            || (),
+        ) {
+            let replayed = (r.decision == MemoryDecision::Allow
+                && r.source == MemorySource::Orchestrator)
+                .then(|| crate::orchestrator_judge::replay(ask, &r.entry_id))
+                .flatten();
+            if let Some(record) = replayed {
+                routing.to = RouteTo::Orchestrator;
+                routing.answer = Some(OrchestratorAnswer::Judged);
+                routing.judge = Some(record);
+                return Some(r);
+            }
+        }
         let record = crate::orchestrator_judge::run(judge, ask, project_id, cancelled);
         if record.outcome == JudgeOutcome::Allowed {
+            if let Some(key) = &key {
+                policy.memory.remember(&NewMemory {
+                    key,
+                    decision: MemoryDecision::Allow,
+                    source: MemorySource::Orchestrator,
+                    decided_by: "orchestrator",
+                    source_request_id: Some(&req.request_id),
+                });
+            }
             routing.to = RouteTo::Orchestrator;
             routing.answer = Some(OrchestratorAnswer::Judged);
         } else {
@@ -951,6 +1003,7 @@ impl LiveTurn {
             | JudgeOutcome::Denied => {}
         }
         routing.judge = Some(record);
+        None
     }
 
     /// The Orchestrator's own answer to an ask the rules escalate, recorded, with no model
