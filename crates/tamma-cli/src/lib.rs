@@ -15,6 +15,7 @@
 //! * [`exit`] — exit codes and structured errors.
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 
+pub mod chat;
 pub mod cli;
 pub mod commands;
 mod decision_export;
@@ -172,6 +173,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             Some(Command::Replay(args)) => commands::replay(&ctx, &args).await,
             Some(Command::Timing(args)) => timing::timing(&ctx, &args).await,
             Some(Command::Run(args)) => ops::run(&ctx, &args).await,
+            Some(Command::Chat(args)) => chat::run(&ctx, &args).await,
             Some(Command::Stop(args)) => ops::stop(&ctx, &args, json_mode).await,
             Some(Command::Logs(args)) => return stream::logs(&ctx, &args, json_mode).await,
             Some(Command::Config { action }) => ops::config(&ctx, &action).await,
