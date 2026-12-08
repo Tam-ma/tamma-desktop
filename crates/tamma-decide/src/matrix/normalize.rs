@@ -2777,8 +2777,10 @@ impl State {
                 && no_cdpath
                 && parts.is_empty()
                 && self.cwd.as_deref().is_some_and(|d| {
-                    super::host_disk::read_dir(d).is_ok()
-                        && super::host_disk::symlink_metadata(Path::new(d).join(".")).is_ok()
+                    tamma_core::paths::looked_once("cd_enterable", Path::new(d), || {
+                        super::host_disk::read_dir(d).is_ok()
+                            && super::host_disk::symlink_metadata(Path::new(d).join(".")).is_ok()
+                    })
                 });
         } else if text
             .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))

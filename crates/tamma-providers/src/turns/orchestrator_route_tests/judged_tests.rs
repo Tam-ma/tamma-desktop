@@ -299,7 +299,7 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
             "{a}"
         );
         assert!(a["routing"]["judge"]["delayMs"].is_u64(), "{a}");
-        // The LLM path's delay is the judge's, not the rules' 100 ms budget.
+        // The LLM path's delay is the judge's, not the rules' budget.
         assert_eq!(a.get("delayMs"), None, "{a}");
         assert!(a["guard"].is_string(), "why it asked: {a}");
         // Dispatched, the call is not judged again.

@@ -1158,6 +1158,10 @@ impl LiveTurn {
         consume: bool,
     ) -> Disposition {
         let asked_at = Instant::now();
+        // One view of the disk for this decision: each path's real place (and each other look a
+        // check takes once per decision) is looked at once, however many checks ask it. The next
+        // call (the recheck at dispatch) looks again.
+        let _disk = tamma_core::paths::DiskScope::open();
         self.policy.checkout_memo.asking(&req.request_id);
         // Remember identity without retaining a second copy of potentially large tool input.
         use sha2::{Digest, Sha256};
@@ -2430,6 +2434,9 @@ impl ActiveTurnRegistry {
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
+        // Where git's system and global config live, asked of git once per process (and
+        // environment) here, before any approval needs it: an approval reads the files itself.
+        crate::approvals::git_config::warm();
         let agent = self.agent.get().cloned();
         // Audits and agent-channel records carry the requesting agent's project: a turn that
         // named none inherits its workflow's project. Resolved before taking the registry lock.
@@ -5233,4 +5240,7 @@ mod orchestrator_route_tests;
 
 #[cfg(test)]
 mod approval_gate_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod approval_latency_tests;
 pub mod store_writer;

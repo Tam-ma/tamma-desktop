@@ -183,6 +183,11 @@ pub(crate) fn landing(p: &Path) -> PathBuf {
 /// `/proc` (its links name another process's folders, and `/dev/fd` is one on Linux), or a
 /// `..` right after a link (a person decides rather than this reading modelling it).
 pub(crate) fn landing_checked(p: &Path) -> (PathBuf, bool) {
+    // Once per decision ([`tamma_core::paths::DiskScope`]): every pass over a command asks it.
+    tamma_core::paths::looked_once("landing_checked", p, || landing_walk(p))
+}
+
+fn landing_walk(p: &Path) -> (PathBuf, bool) {
     let mut cur = PathBuf::new();
     // For each part still on the path: was it a link?
     let mut links: Vec<bool> = Vec::new();
