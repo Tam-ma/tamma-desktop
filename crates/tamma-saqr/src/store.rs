@@ -172,7 +172,12 @@ impl RootKey {
     /// Loads the root key from `keys`, creating it on first use. A `saqr.key` file left in `dir`
     /// by an older build is moved into `keys` (saved, read back, then deleted). A store that
     /// can't be read fails the open; no key is created and the file, if any, stays put.
-    pub(crate) fn load(dir: &Path, keys: &dyn RootKeyStore) -> Result<RootKey> {
+    ///
+    /// "First use" means `saqr.sqlite` holds nothing wrapped yet. When the key is gone (a
+    /// deleted keychain item, a restored or migrated Mac) but the database still holds a
+    /// wrapped host identity or device secret, a new key could never unwrap them: the open
+    /// fails with [`SaqrError::root_key_missing`] and the keychain stays empty.
+    pub(crate) fn load(dir: &Path, keys: &dyn RootKeyStore, db: &Connection) -> Result<RootKey> {
         let legacy = dir.join(LEGACY_KEY_FILE);
         let _ = std::fs::remove_file(dir.join("saqr.key.tmp"));
         if let Some(stored) = keys.load()? {
@@ -192,6 +197,13 @@ impl RootKey {
         let key = match std::fs::read(&legacy).map(Zeroizing::new) {
             Ok(bytes) => RootKey::from_bytes(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if holds_wrapped_secrets(db)? {
+                    tracing::warn!(
+                        "saqr: the root key is missing from the keychain but saqr.sqlite holds \
+                         wrapped secrets; remote access stays off"
+                    );
+                    return Err(SaqrError::root_key_missing());
+                }
                 RootKey(Zeroizing::new(random_bytes::<32>()))
             }
             Err(e) => return Err(e.into()),
@@ -264,6 +276,22 @@ impl RootKey {
 /// The root key file older builds kept next to `saqr.sqlite`.
 const LEGACY_KEY_FILE: &str = "saqr.key";
 
+/// The Saqr database in the state directory.
+pub(crate) const DB_FILE: &str = "saqr.sqlite";
+
+/// Whether `db` (opened by [`open`]) holds anything wrapped under a root key: the host
+/// identity, a device envelope secret or a peer relay key. A read that fails is an error, never
+/// "nothing" (that would mint a useless key).
+fn holds_wrapped_secrets(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM host_identity)
+             OR EXISTS (SELECT 1 FROM envelope_keys)
+             OR EXISTS (SELECT 1 FROM devices WHERE peer_relay_key IS NOT NULL)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 fn remove_legacy(path: &Path) {
     if std::fs::remove_file(path).is_err() {
         tracing::warn!("saqr: the old root key file could not be deleted; retrying next start");
@@ -306,14 +334,24 @@ mod root_key_tests {
     use super::*;
     use crate::root_key::MemoryRootKeyStore;
 
+    /// Loads the key as [`crate::Saqr::open`] does: with `saqr.sqlite` in `dir` open.
+    fn load(dir: &Path, keys: &MemoryRootKeyStore) -> Result<RootKey> {
+        RootKey::load(dir, keys, &open(&dir.join(DB_FILE)).unwrap())
+    }
+
     #[test]
     fn a_new_root_key_goes_to_the_keychain_and_never_to_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let keys = MemoryRootKeyStore::default();
-        let key = RootKey::load(dir.path(), &keys).unwrap();
+        let key = load(dir.path(), &keys).unwrap();
         assert_eq!(keys.load().unwrap().unwrap().as_slice(), key.0.as_slice());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        let again = RootKey::load(dir.path(), &keys).unwrap();
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| !n.starts_with(DB_FILE))
+            .collect();
+        assert!(files.is_empty(), "{files:?}");
+        let again = load(dir.path(), &keys).unwrap();
         assert_eq!(again.0.as_slice(), key.0.as_slice());
     }
 
@@ -324,7 +362,7 @@ mod root_key_tests {
         std::fs::write(dir.path().join(LEGACY_KEY_FILE), old).unwrap();
         std::fs::write(dir.path().join("saqr.key.tmp"), old).unwrap();
         let keys = MemoryRootKeyStore::default();
-        let key = RootKey::load(dir.path(), &keys).unwrap();
+        let key = load(dir.path(), &keys).unwrap();
         assert_eq!(key.0.as_slice(), &old);
         assert_eq!(keys.load().unwrap().unwrap().as_slice(), &old);
         assert!(!dir.path().join(LEGACY_KEY_FILE).exists());
@@ -338,13 +376,13 @@ mod root_key_tests {
         std::fs::write(&file, [7u8; 32]).unwrap();
         let keys = MemoryRootKeyStore::default();
         keys.set_locked(true);
-        assert!(RootKey::load(dir.path(), &keys).is_err());
+        assert!(load(dir.path(), &keys).is_err());
         assert!(
             file.exists(),
             "the only copy of the key stays until the keychain has it"
         );
         keys.set_locked(false);
-        RootKey::load(dir.path(), &keys).unwrap();
+        load(dir.path(), &keys).unwrap();
         assert!(!file.exists());
     }
 
@@ -352,24 +390,79 @@ mod root_key_tests {
     fn a_locked_keychain_never_mints_a_replacement_key() {
         let dir = tempfile::tempdir().unwrap();
         let keys = MemoryRootKeyStore::default();
-        let key = RootKey::load(dir.path(), &keys).unwrap();
+        let key = load(dir.path(), &keys).unwrap();
         keys.set_locked(true);
-        assert!(RootKey::load(dir.path(), &keys).is_err());
+        assert!(load(dir.path(), &keys).is_err());
         keys.set_locked(false);
         assert_eq!(
-            RootKey::load(dir.path(), &keys).unwrap().0.as_slice(),
+            load(dir.path(), &keys).unwrap().0.as_slice(),
             key.0.as_slice()
         );
+    }
+
+    /// A `saqr.sqlite` as a paired host leaves it: one wrapped row in `table`.
+    fn database_with_wrapped_row(dir: &Path, table: &str) {
+        let conn = open(&dir.join(DB_FILE)).unwrap();
+        match table {
+            "host_identity" => conn
+                .execute(
+                    "INSERT INTO host_identity VALUES (1, 'host-1', 'sig', 'noise', x'00', 1, 0)",
+                    [],
+                )
+                .unwrap(),
+            _ => conn
+                .execute(
+                    "INSERT INTO envelope_keys VALUES ('dev-1', 1, x'00', 0, NULL)",
+                    [],
+                )
+                .unwrap(),
+        };
+    }
+
+    #[test]
+    fn a_missing_key_with_wrapped_rows_left_is_refused_and_nothing_is_minted() {
+        for table in ["host_identity", "envelope_keys"] {
+            let dir = tempfile::tempdir().unwrap();
+            database_with_wrapped_row(dir.path(), table);
+            let keys = MemoryRootKeyStore::default();
+            let err = load(dir.path(), &keys).unwrap_err();
+            assert_eq!(err.code, crate::codes::ROOT_KEY_MISSING, "{table}");
+            assert!(keys.load().unwrap().is_none(), "{table}: no key minted");
+            // Refused again on the next start, still without minting.
+            assert!(load(dir.path(), &keys).is_err());
+            assert!(keys.load().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_missing_key_with_an_empty_database_mints_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = MemoryRootKeyStore::default();
+        let key = load(dir.path(), &keys).unwrap();
+        assert_eq!(keys.load().unwrap().unwrap().as_slice(), key.0.as_slice());
+    }
+
+    #[test]
+    fn an_old_key_file_still_moves_in_when_wrapped_rows_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        database_with_wrapped_row(dir.path(), "host_identity");
+        let old = [7u8; 32];
+        std::fs::write(dir.path().join(LEGACY_KEY_FILE), old).unwrap();
+        let keys = MemoryRootKeyStore::default();
+        let key = load(dir.path(), &keys).unwrap();
+        assert_eq!(key.0.as_slice(), &old);
+        assert_eq!(keys.load().unwrap().unwrap().as_slice(), &old);
+        assert!(!dir.path().join(LEGACY_KEY_FILE).exists());
     }
 
     #[test]
     fn a_stale_copy_of_a_moved_key_is_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let keys = MemoryRootKeyStore::default();
-        let key = RootKey::load(dir.path(), &keys).unwrap();
+        let key = load(dir.path(), &keys).unwrap();
         let file = dir.path().join(LEGACY_KEY_FILE);
         std::fs::write(&file, key.0.as_slice()).unwrap();
-        RootKey::load(dir.path(), &keys).unwrap();
+        load(dir.path(), &keys).unwrap();
         assert!(!file.exists());
     }
 }

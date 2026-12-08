@@ -3870,7 +3870,6 @@ dependencies = [
  "sha2",
  "snow",
  "subtle",
- "tamma-core",
  "tempfile",
  "tracing",
  "uuid",

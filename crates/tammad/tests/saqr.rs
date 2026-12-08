@@ -535,6 +535,35 @@ async fn an_old_root_key_file_moves_into_the_keychain_at_start() {
 }
 
 #[tokio::test]
+async fn a_deleted_root_key_keeps_remote_access_off_and_mints_no_replacement() {
+    use tamma_connectors::vault::SecretVault;
+    let home = Home::new();
+    let daemon = start(&home).await;
+    let mut c = client(&daemon).await;
+    assert!(call(&mut c, "remote.status", json!({})).await["hostId"].is_string());
+    drop(c);
+    daemon.shutdown().await;
+
+    // The keychain item is deleted; saqr.sqlite still holds the identity wrapped under it.
+    home.saqr_vault.prune("saqr", None).unwrap();
+    let daemon = start(&home).await;
+    let mut c = client(&daemon).await;
+    for _ in 0..2 {
+        assert_eq!(
+            code(&mut c, "remote.status", json!({})).await,
+            codes::ROOT_KEY_MISSING
+        );
+    }
+    assert!(
+        home.saqr_vault.generations("saqr").is_empty(),
+        "no useless replacement key"
+    );
+    assert!(!home.root.path().join("saqr").join("saqr.key").exists());
+    drop(c);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_locked_keychain_keeps_remote_access_off_without_a_file() {
     let home = Home::new();
     home.saqr_vault.set_locked(true);

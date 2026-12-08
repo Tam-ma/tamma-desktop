@@ -100,63 +100,36 @@ mod tests {
     }
 }
 
-/// The computer's human-readable name, shown to paired phones (e.g. "Mahmoud's MacBook Pro").
-///
-/// Windows: `COMPUTERNAME`. macOS: `scutil --get ComputerName` (the name from Sharing settings).
-/// Linux/other: `/etc/hostname`, then `HOSTNAME`. Cached for the life of the process; `None` when
-/// nothing usable is found, so callers can fall back to a localized "Your computer".
-pub fn computer_name() -> Option<String> {
-    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    NAME.get_or_init(read_computer_name).clone()
-}
+/// What paired devices call this computer when the person has not named it. Never the OS
+/// computer name or hostname: those often carry the person's own name (#294).
+pub const DEFAULT_HOST_LABEL: &str = "This computer";
 
-fn clean_computer_name(s: String) -> Option<String> {
-    let t = s.trim().trim_end_matches(".local").trim().to_owned();
-    (!t.is_empty() && t.len() <= 255 && !t.contains('\0')).then_some(t)
-}
-
-fn read_computer_name() -> Option<String> {
-    if cfg!(windows) {
-        if let Some(n) = std::env::var("COMPUTERNAME")
-            .ok()
-            .and_then(clean_computer_name)
-        {
-            return Some(n);
-        }
-    }
-    if cfg!(target_os = "macos") {
-        if let Some(n) = tamma_core::process::Cmd::new("/usr/sbin/scutil")
-            .args(["--get", "ComputerName"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(clean_computer_name)
-        {
-            return Some(n);
-        }
-    }
-    fallback_computer_name(std::fs::read_to_string("/etc/hostname").ok(), "HOSTNAME")
-}
-
-fn fallback_computer_name(file: Option<String>, env_name: &str) -> Option<String> {
-    file.and_then(clean_computer_name)
-        .or_else(|| std::env::var(env_name).ok().and_then(clean_computer_name))
+/// The name paired devices see for this computer: the person's own `configured` label, cleaned
+/// (control characters dropped, at most 64 characters), or [`DEFAULT_HOST_LABEL`]. The OS
+/// computer name is never read.
+pub fn host_label(configured: Option<&str>) -> String {
+    configured
+        .map(|raw| {
+            raw.chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| DEFAULT_HOST_LABEL.to_owned())
 }
 
 #[cfg(test)]
-mod computer_name_tests {
+mod host_label_tests {
+    use super::{host_label, DEFAULT_HOST_LABEL};
+
     #[test]
-    fn computer_name_is_trimmed_and_cached() {
-        let name = super::fallback_computer_name(Some("fixture.local".into()), "");
-        assert_eq!(name.as_deref(), Some("fixture"));
-        assert_eq!(super::fallback_computer_name(None, ""), None);
-        let a = super::computer_name();
-        assert_eq!(a, super::computer_name());
-        if let Some(n) = a {
-            assert!(!n.is_empty() && !n.ends_with(".local") && n == n.trim());
-        }
+    fn the_label_is_the_configured_one_or_the_generic_default() {
+        assert_eq!(host_label(None), DEFAULT_HOST_LABEL);
+        assert_eq!(host_label(Some("  \n ")), DEFAULT_HOST_LABEL);
+        assert_eq!(host_label(Some(" Studio\u{7} ")), "Studio");
+        assert_eq!(host_label(Some(&"x".repeat(200))).chars().count(), 64);
     }
 }

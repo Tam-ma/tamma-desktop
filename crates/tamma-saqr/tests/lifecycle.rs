@@ -1353,6 +1353,79 @@ fn a_receipt_without_a_digest_fails_closed() {
 }
 
 #[test]
+fn a_remote_device_list_keeps_only_named_fields_and_never_the_os_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let reply = h
+        .send_params(&mut s, "device.list", &cid(), json!({}))
+        .unwrap();
+    let result = &reply["result"];
+    assert_eq!(
+        result["hostName"],
+        json!(tamma_saqr::util::DEFAULT_HOST_LABEL)
+    );
+    let mut top: Vec<&str> = result
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    top.sort_unstable();
+    assert_eq!(top, ["devices", "hostName"]);
+    let row = result["devices"][0].as_object().unwrap();
+    for key in row.keys() {
+        assert!(
+            tamma_saqr::allowlist::DEVICE_LIST_ROW_FIELDS.contains(&key.as_str()),
+            "{key} left the computer"
+        );
+    }
+    assert_eq!(row["deviceId"], json!(phone.device_id));
+    let text = result.to_string();
+    for leak in [
+        "peerRoute",
+        "jkt",
+        "noiseFingerprint",
+        "generation",
+        "envelopeEpoch",
+    ] {
+        assert!(!text.contains(leak), "{leak}");
+    }
+    // The local reply (Desktop settings) keeps its full rows.
+    let local = h.call("device.list", json!({})).unwrap();
+    assert!(local["devices"][0].get("jkt").is_some());
+
+    // The person's own label replaces the default; nothing reads the OS computer name.
+    h.saqr.set_host_label(Some("Studio".into()));
+    let named = h
+        .send_params(&mut s, "device.list", &cid(), json!({}))
+        .unwrap();
+    assert_eq!(named["result"]["hostName"], json!("Studio"));
+    assert_eq!(
+        h.call("device.list", json!({})).unwrap()["hostName"],
+        json!("Studio")
+    );
+}
+
+#[test]
+fn a_missing_root_key_with_paired_state_keeps_remote_access_off() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let h = host(dir.path());
+        h.pair(&DeviceKeys::generate());
+    }
+    // The keychain item is deleted; saqr.sqlite still holds the wrapped identity.
+    let empty = Arc::new(MemoryRootKeyStore::default());
+    let mut cfg = SaqrConfig::new(dir.path());
+    cfg.root_key = Some(empty.clone());
+    let err = Saqr::open(cfg, tamma_saqr::null_sink()).unwrap_err();
+    assert_eq!(err.code, codes::ROOT_KEY_MISSING);
+    assert!(empty.load().unwrap().is_none(), "no replacement key minted");
+}
+
+#[test]
 fn reads_cannot_reuse_a_command_id_either() {
     let dir = tempfile::tempdir().unwrap();
     let h = host(dir.path());

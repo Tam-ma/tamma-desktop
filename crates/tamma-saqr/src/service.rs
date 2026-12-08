@@ -274,6 +274,8 @@ pub struct Saqr {
     sink: EventSink,
     executor: RwLock<Option<Arc<dyn CommandExecutor>>>,
     owner_subject: RwLock<Option<String>>,
+    /// The person's own name for this computer, shown to paired devices; `None` until set.
+    host_label: RwLock<Option<String>>,
     /// This computer's own device id (`dev-…`), read live; never a paired device's id.
     local_device: RwLock<Option<LocalDevice>>,
     /// Commands executing right now, by `(device_id, command_id)`. A duplicate that arrives
@@ -647,8 +649,8 @@ impl Saqr {
             .root_key
             .clone()
             .ok_or_else(|| SaqrError::internal("no keychain for the Saqr root key"))?;
-        let root = RootKey::load(&cfg.dir, keys.as_ref())?;
-        let conn = store::open(&cfg.dir.join("saqr.sqlite"))?;
+        let conn = store::open(&cfg.dir.join(store::DB_FILE))?;
+        let root = RootKey::load(&cfg.dir, keys.as_ref(), &conn)?;
         // Nothing runs yet in this process: every reservation is from one that stopped mid-run.
         settle_reservations(&conn, None)?;
         let now = (cfg.clock)();
@@ -703,6 +705,7 @@ impl Saqr {
             sink,
             executor: RwLock::new(None),
             owner_subject: RwLock::new(None),
+            host_label: RwLock::new(None),
             local_device: RwLock::new(None),
             in_flight: Mutex::new(HashMap::new()),
             sessions_closed: RwLock::new(None),
@@ -731,6 +734,21 @@ impl Saqr {
         if let Ok(mut slot) = self.owner_subject.write() {
             *slot = subject.filter(|s| !s.trim().is_empty());
         }
+    }
+
+    /// Sets the person's own name for this computer (`None`: the generic default). Paired
+    /// devices see it as `hostName`; the OS computer name is never sent.
+    pub fn set_host_label(&self, label: Option<String>) {
+        if let Ok(mut slot) = self.host_label.write() {
+            *slot = label;
+        }
+    }
+
+    /// The name paired devices see for this computer: the configured label or
+    /// [`crate::util::DEFAULT_HOST_LABEL`].
+    pub fn host_label(&self) -> String {
+        let configured = self.host_label.read().ok().and_then(|l| l.clone());
+        crate::util::host_label(configured.as_deref())
     }
 
     /// The currently set signed-in account subject digest, if any.
@@ -2155,11 +2173,7 @@ impl Saqr {
                 )
             })
             .collect();
-        let mut out = json!({"devices": items});
-        if let Some(name) = crate::util::computer_name() {
-            out["hostName"] = json!(name);
-        }
-        Ok(out)
+        Ok(json!({"devices": items, "hostName": self.host_label()}))
     }
 
     // ------------------------------------------------------------------------------------
@@ -2581,7 +2595,9 @@ impl Saqr {
                     return Ok(receipt);
                 }
                 let read_result = match command.method.as_str() {
-                    "device.list" => Some(self.device_list_locked(&conn)?),
+                    "device.list" => Some(crate::allowlist::device_list_reply(
+                        &self.device_list_locked(&conn)?,
+                    )),
                     "command.status" => {
                         let id = str_param(&command.params, "commandId")?;
                         // A command cut off in this process reads as interrupted, as it would
