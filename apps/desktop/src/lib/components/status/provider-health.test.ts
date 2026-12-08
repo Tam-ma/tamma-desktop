@@ -1,0 +1,210 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { i18n } from "../../i18n/i18n.svelte";
+import { daemon } from "../../stores/daemon.svelte";
+import { initialDaemonState } from "../../stores/reducer";
+import { ui } from "../../stores/ui.svelte";
+import { usage } from "../../stores/usage.svelte";
+import { normalizeQuotaSnapshot, type LimitAccount } from "../../usage/limits";
+import { healthKind, healthRows, issueCount } from "../../usage/provider-health";
+import StatusBar from "./StatusBar.svelte";
+
+function acct(id: string, provider: string, label: string, extra: Partial<LimitAccount> = {}): LimitAccount {
+  return {
+    id,
+    provider,
+    label,
+    plan: "",
+    authProfile: "",
+    environment: "local",
+    status: "standby",
+    windows: [],
+    credits: [],
+    stale: false,
+    unavailable: false,
+    checkedAt: null,
+    ...extra,
+  };
+}
+
+// Reset times show relative to "now" (`Fri 18 Dec 19:00` a week or more away), so every test pins
+// the clock: Mon 30 Nov 2026, 12:00 local time, whatever day CI runs on.
+const NOW = new Date(2026, 10, 30, 12, 0);
+beforeEach(() => {
+  vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const resets = new Date(2026, 11, 18, 19, 0).getTime();
+const out = (resetsAt: number | null) => ({ state: "out" as const, usedPct: 100, window: "weekly", resetsAt, source: "exact" as const, checkedAt: null, stale: false });
+
+const accounts: LimitAccount[] = [
+  acct("claude-msd", "claude", "claude-msd", { status: "active" }),
+  acct("kimi", "kimi", "kimi-code", { status: "exhausted", limit: out(resets) }),
+  acct("codex", "codex", "Work", { reason: "auth_required", checkEnabled: false }),
+  acct("gemini", "Gemini", "Ultra", { status: "cooldown" }),
+  acct("agy", "antigravity", "Team", { status: "cannot_run", reason: "cannot_run", code: "multiline_through_batch_shim" }),
+  acct("glm", "GLM", "Work", { limit: { ...out(resets), state: "near", usedPct: 92 } }),
+  acct("pi", "Pi", "", { checkEnabled: false }),
+];
+
+describe("provider health model", () => {
+  it("names each account's exact issue and counts only accounts that cannot take work", () => {
+    expect(accounts.map(healthKind)).toEqual(["ok", "out", "sign_in", "unreachable", "cannot_run", "near", "off"]);
+    expect(healthKind(acct("x", "antigravity", "x", { status: "cannot_run", reason: "cannot_run", code: "agy_sign_in_unconfirmed" }))).toBe("sign_in");
+    const rows = healthRows(accounts);
+    expect(issueCount(rows)).toBe(4);
+    // Issues first, then nearly used up, ready, off.
+    expect(rows.map((r) => r.kind)).toEqual(["sign_in", "out", "unreachable", "cannot_run", "near", "ok", "off"]);
+    expect(rows.find((r) => r.id === "kimi")).toMatchObject({ name: "kimi-code", resetsAt: resets });
+    expect(rows.find((r) => r.id === "claude-msd")).toMatchObject({ inUse: true });
+    expect(healthRows([{ ...accounts[0]!, status: "removed" }])).toEqual([]);
+    expect(issueCount(healthRows([accounts[0]!, accounts[5]!]))).toBe(0);
+  });
+
+  it("calls a turned-off or signed-out account what the Orchestrator calls it", () => {
+    // Turned off wins over whatever it last said: the Orchestrator never tells about it.
+    expect(healthKind(acct("x", "kimi", "x", { enabled: false, status: "exhausted", limit: out(resets) }))).toBe("off");
+    expect(healthKind(acct("x", "codex", "x", { enabled: false, reason: "auth_required", checkEnabled: false }))).toBe("off");
+    const [off, signedOut] = normalizeQuotaSnapshot({
+      accounts: [
+        { instance_id: "glm", status: "cooldown", enabled: false, check_enabled: false, windows: [] },
+        { instance_id: "codex", status: "standby", enabled: true, check_enabled: false, unavailable: { reason: "auth_required" }, windows: [] },
+      ],
+    });
+    expect(off).toMatchObject({ id: "glm", enabled: false });
+    expect(healthKind(off!)).toBe("off");
+    expect(signedOut).toMatchObject({ id: "codex", enabled: true, reason: "auth_required" });
+    expect(healthKind(signedOut!)).toBe("sign_in");
+    expect(issueCount(healthRows([off!, signedOut!]))).toBe(1);
+  });
+});
+
+describe("status bar provider health", () => {
+  beforeEach(() => {
+    Object.assign(daemon.state, initialDaemonState());
+    daemon.connection.native = false;
+    vi.spyOn(daemon, "request").mockResolvedValue(null);
+    vi.spyOn(usage, "refresh").mockResolvedValue();
+  });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    usage.snapshot = null;
+    ui.view = "orc";
+    i18n.setLocale("en");
+    i18n.setExperimental([]);
+  });
+
+  it("shows a green check and no number when every account is ready", () => {
+    usage.snapshot = [accounts[0]!, accounts[5]!];
+    render(StatusBar);
+    const button = screen.getByTestId("provider-health");
+    expect(button).toHaveAttribute("data-issues", "0");
+    expect(button).toHaveAccessibleName("Providers: all ready");
+    expect(button.className).toMatch(/text-ok/);
+    expect(screen.queryByTestId("provider-health-count")).toBeNull();
+    // One provider control: the separate ⇆ switch counter is gone.
+    expect(screen.queryByTestId("failover-indicator")).toBeNull();
+  });
+
+  it("shows the number of accounts with an issue and lists every account with its own icon, colour and reset time", async () => {
+    usage.snapshot = accounts;
+    daemon.state.accounts = [];
+    daemon.state.failover = [
+      { id: "f1", at: new Date(2026, 11, 7, 14, 2).getTime(), from: "kimi", to: "claude-msd", reason: "exhausted", task: "" },
+    ];
+    render(StatusBar);
+    const button = screen.getByTestId("provider-health");
+    expect(screen.getByTestId("provider-health-count")).toHaveTextContent("4");
+    expect(button).toHaveAccessibleName("Providers: 4 need attention");
+
+    await userEvent.click(button);
+    const pop = await screen.findByTestId("provider-health-popover");
+    expect(within(pop).getByTestId("provider-health-summary")).toHaveTextContent("4 need attention");
+    const rows = within(pop).getAllByTestId("provider-health-row");
+    expect(rows.map((r) => r.dataset["account"])).toEqual(["codex", "kimi", "gemini", "agy", "glm", "claude-msd", "pi"]);
+    const state = (id: string) => within(rows.find((r) => r.dataset["account"] === id)!).getByTestId("provider-health-state");
+    expect(state("kimi")).toHaveTextContent(/^Out until Fri 18 Dec 19:00$/);
+    expect(state("kimi").className).toMatch(/text-danger/);
+    expect(state("codex")).toHaveTextContent("Needs sign-in");
+    expect(state("codex").className).toMatch(/text-warn/);
+    expect(state("gemini")).toHaveTextContent("Not responding");
+    expect(state("gemini").className).toMatch(/text-info/);
+    expect(state("agy")).toHaveTextContent("Can't run");
+    expect(state("glm")).toHaveTextContent(/^Nearly used up · resets/);
+    expect(state("claude-msd")).toHaveTextContent("In use");
+    expect(state("pi")).toHaveTextContent("Turned off");
+    // Each issue kind draws a different icon.
+    const icons = rows.map((r) => r.querySelector("svg")?.innerHTML ?? "");
+    expect(new Set(icons).size).toBe(rows.length);
+    // The recent switches live here now.
+    expect(within(pop).getByTestId("provider-health-switch")).toHaveTextContent("kimi-code → claude-msd");
+    expect(within(pop).getByTestId("provider-health-switch")).toHaveTextContent("ran out · 14:02");
+
+    await fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("provider-health-popover")).toBeNull());
+  });
+
+  it("links to Usage & limits and Provider settings", async () => {
+    usage.snapshot = accounts;
+    render(StatusBar);
+    await userEvent.click(screen.getByTestId("provider-health"));
+    await userEvent.click(await screen.findByTestId("provider-health-usage"));
+    expect(ui.view).toBe("providers");
+    expect(ui.usageTab).toBe("limits");
+    await waitFor(() => expect(screen.queryByTestId("provider-health-popover")).toBeNull());
+    await userEvent.click(screen.getByTestId("provider-health"));
+    await userEvent.click(await screen.findByTestId("provider-health-settings"));
+    expect(ui.settingsOpen).toBe(true);
+    expect(ui.settingsSection).toBe("providers");
+  });
+
+  it("re-reads the limits when opened, at most every half minute", async () => {
+    usage.snapshot = accounts;
+    render(StatusBar);
+    const button = screen.getByTestId("provider-health");
+    await userEvent.click(button);
+    await screen.findByTestId("provider-health-popover");
+    expect(usage.refresh).toHaveBeenCalledTimes(1);
+    expect(usage.refresh).toHaveBeenCalledWith({ force: true });
+    await userEvent.click(button);
+    await waitFor(() => expect(screen.queryByTestId("provider-health-popover")).toBeNull());
+    await userEvent.click(button);
+    await screen.findByTestId("provider-health-popover");
+    expect(usage.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps each account name in its own direction in an Arabic switch line", async () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    usage.snapshot = accounts;
+    daemon.state.failover = [{ id: "f1", at: Date.now(), from: "kimi", to: "claude-msd", reason: "exhausted", task: "" }];
+    render(StatusBar);
+    await userEvent.click(screen.getByTestId("provider-health"));
+    const line = within(await screen.findByTestId("provider-health-switch")).getAllByTestId("provider-health-switch-name");
+    expect(line.map((b) => [b.tagName, b.textContent])).toEqual([
+      ["BDI", "kimi-code"],
+      ["BDI", "claude-msd"],
+    ]);
+    // The line itself follows the app's (right-to-left) direction, not its first name's.
+    const span = line[0]!.parentElement!;
+    expect(span.hasAttribute("dir")).toBe(false);
+    expect(span.textContent?.trim()).toBe("kimi-code ← claude-msd");
+  });
+
+  it("speaks Arabic", async () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    usage.snapshot = accounts;
+    render(StatusBar);
+    expect(screen.getByTestId("provider-health")).toHaveAccessibleName("المزوّدون: 4 تحتاج انتباهك");
+    await userEvent.click(screen.getByTestId("provider-health"));
+    const pop = await screen.findByTestId("provider-health-popover");
+    expect(pop).toHaveTextContent("يحتاج تسجيل الدخول");
+    expect(pop).toHaveTextContent("لا يستجيب");
+  });
+});
