@@ -75,7 +75,7 @@ function failedRun(at: number): RunCompletionItem {
     askedItems: [], summary: "", nextStep: { label: "Continue", action: "continue" }, at };
 }
 
-it("brings a failed workflow's card into view as the newest row, even after the person scrolled up", async () => {
+it("brings a failed workflow's card into view where it arrived, even after the person scrolled up", async () => {
   vi.useFakeTimers();
   mockLayout();
   Object.assign(daemon.state, initialDaemonState());
@@ -87,12 +87,19 @@ it("brings a failed workflow's card into view as the newest row, even after the 
 
   log.scrollTop = 0;
   await fireEvent.scroll(log);
+  vi.mocked(Element.prototype.scrollTo).mockClear();
   daemon.state.threads["p"].push(failedRun(80), message(81), message(82));
   await settleScroll(log);
 
-  expect(log.scrollTop).toBe(log.scrollHeight - log.clientHeight);
-  const rows = [...log.querySelectorAll<HTMLElement>("[data-row-id]")];
-  expect(rows.at(-1)?.dataset["rowId"]).toBe("completion-wf");
+  // The card keeps its place in time, above the two later messages, and the view moves to it.
+  expect(daemon.state.threads["p"]!.at(-1)).toMatchObject({ id: "82" });
+  const rows = [...log.querySelectorAll<HTMLElement>("[data-row-id]")].map((row) => row.dataset["rowId"]);
+  expect(rows).toContain("completion-wf");
+  expect(rows.indexOf("completion-wf")).toBeLessThan(rows.indexOf("82") === -1 ? Infinity : rows.indexOf("82"));
+  expect(log.scrollTop).toBeGreaterThan(0);
+  // Scrolled to the card's row (the virtualizer's scroll to an index), not pinned to the tail
+  // (which sets the offset directly).
+  expect(vi.mocked(Element.prototype.scrollTo)).toHaveBeenCalled();
   expect(screen.getByTestId("completion-next-step")).toHaveTextContent("Continue");
   expect(screen.getByTestId("run-completion-card")).toHaveClass("border-warn/40");
 });

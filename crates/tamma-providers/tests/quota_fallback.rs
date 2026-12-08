@@ -792,20 +792,11 @@ fn error_after_tool_activity_never_rotates_to_fallback_account() {
         .unwrap();
     assert_eq!(next["selected"]["instance_id"], "codex-b");
     let requests = rig.factory.account("codex-b").requests();
-    let prompt = requests[0]
-        .handoff
-        .as_ref()
-        .unwrap()
-        .framed_prompt(&requests[0].input);
-    assert!(
-        prompt.contains("Never replay a prior tool-using turn"),
-        "{prompt}"
-    );
     // A failure nobody can explain records no stopped attempt, and this is another request
-    // anyway: the next account is never told the earlier one was "already started".
-    assert!(!prompt.contains("stopped before it finished"), "{prompt}");
-    assert!(!prompt.contains("already started"), "{prompt}");
-    assert!(!prompt.contains("Edit the file."));
+    // anyway: the next account is never told the earlier one was "already started". The
+    // switch carried no context, so nothing is injected at all (no empty block, #525).
+    assert!(requests[0].handoff.is_none(), "{:?}", requests[0].handoff);
+    assert!(!requests[0].input.contains("Edit the file."));
 }
 
 /// A Git checkout for a turn's working folder: one committed file on branch `step-2`.

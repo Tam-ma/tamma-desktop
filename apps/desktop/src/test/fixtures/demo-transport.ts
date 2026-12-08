@@ -195,6 +195,11 @@ export class DemoTransport implements Transport {
     return reason === undefined ? { commandId: this.id("cmd"), state } : { commandId: this.id("cmd"), state, reason };
   }
 
+  /** Delivers one engine event as if tammad sent it (screenshot harness scenes). */
+  inject(event: DaemonEvent): void {
+    this.emit(event);
+  }
+
   private emit(event: DaemonEvent): void {
     this.sink?.(event);
   }

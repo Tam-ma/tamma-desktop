@@ -1056,11 +1056,17 @@ impl Workflows {
                 WorkflowError::invalid("Choose a workflow_id to include its documents.")
             })?;
             let wf = self.own_switch_workflow(project, id)?;
-            let stage = wf
-                .graph
-                .get(wf.stage_index)
+            let active = wf.graph.get(wf.stage_index);
+            let stage = active
                 .map(crate::engine::StageDef::id)
                 .unwrap_or("complete");
+            // A switch of the workflow's own step: the documents that step reads come in its
+            // own inputs, whole (or to their input cap). A 2 KiB clipped copy beside them only
+            // competes with the real one, so they are named, not repeated (#525).
+            let given = match (args.target_kind, active) {
+                (SwitchTarget::Workflow, Some(stage)) => stage_documents(stage),
+                _ => Vec::new(),
+            };
             let state = format!(
                 "Workflow {} is {} at stage {}.",
                 wf.workflow_id, wf.status, stage
@@ -1073,6 +1079,15 @@ impl Workflows {
                 for (stage, id) in wf.accepted.iter().take(SuppliedContext::MAX_DOCUMENTS) {
                     let document = crate::docs::require_document(conn, id)?;
                     if document.envelope.workflow_id != wf.workflow_id {
+                        continue;
+                    }
+                    if given.iter().any(|g| g == stage) {
+                        context.documents.push(ContextDocument {
+                            id: Some(id.clone()),
+                            title: stage.clone(),
+                            content: "Given whole in this step's own inputs; not repeated here."
+                                .to_owned(),
+                        });
                         continue;
                     }
                     let content = serde_json::to_string(&document.envelope.body)?;
@@ -1961,6 +1976,31 @@ pub fn builtin_action_ids() -> BTreeSet<&'static str> {
         .map(|t| t.action_id)
         .chain([SWITCH_OUTSIDE_FALLBACK])
         .collect()
+}
+
+/// The accepted documents (by the stage that accepted them) a workflow stage is given in its
+/// own inputs: a document stage's input stages, and a coding stage's plan, test specification
+/// and design brief.
+fn stage_documents(stage: &crate::engine::StageDef) -> Vec<String> {
+    use crate::engine::StageDef;
+    match stage {
+        StageDef::Lifecycle { spec, .. } => spec.input_stages.clone(),
+        StageDef::Implement {
+            plan_stage,
+            test_spec_stage,
+            ..
+        } => vec![
+            plan_stage.clone(),
+            test_spec_stage.clone(),
+            crate::ux_design::STAGE_ID.to_owned(),
+        ],
+        StageDef::VisualVerify {
+            plan_stage,
+            test_spec_stage,
+            ..
+        } => vec![plan_stage.clone(), test_spec_stage.clone()],
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]

@@ -1364,6 +1364,10 @@ pub struct TurnExecutionContext {
     /// True once the current attempt was allowed a tool call that may change something
     /// (anything but reading files): its work can no longer be called read-only.
     side_effects_allowed: Arc<AtomicBool>,
+    /// True once the current attempt started a tool call that may have changed something
+    /// outside its worktree ([`crate::outside_effects::reaches_outside`]): a push, a post, a
+    /// publish. Kept apart from the bounded tool log, so it survives the log's cap.
+    reached_outside: Arc<AtomicBool>,
     /// The tools the current attempt used, in order (bounded): what a next account is told
     /// when this attempt stops partway.
     tool_log: Arc<Mutex<ToolLog>>,
@@ -1528,6 +1532,7 @@ struct RateLimitTap {
     inner: Arc<dyn TurnEventSink>,
     seen: Arc<Mutex<Vec<ObservedRateLimit>>>,
     tool_activity: Arc<AtomicBool>,
+    reached_outside: Arc<AtomicBool>,
     tool_log: Arc<Mutex<ToolLog>>,
     usage: Arc<Mutex<Option<TokenUsage>>>,
 }
@@ -1556,9 +1561,12 @@ impl TurnEventSink for RateLimitTap {
                 call_id,
                 name,
                 input,
-                ..
+                tool_set,
             } => {
                 self.tool_activity.store(true, Ordering::Relaxed);
+                if crate::outside_effects::reaches_outside(name, *tool_set, input) {
+                    self.reached_outside.store(true, Ordering::Relaxed);
+                }
                 if let Ok(mut log) = self.tool_log.lock() {
                     if log.calls.len() == TOOL_LOG_MAX {
                         log.calls.remove(0);
@@ -1605,12 +1613,14 @@ impl TurnExecutionContext {
     pub fn new(sink: Arc<dyn TurnEventSink>) -> Self {
         let rate_limits = Arc::new(Mutex::new(Vec::new()));
         let tool_activity = Arc::new(AtomicBool::new(false));
+        let reached_outside = Arc::new(AtomicBool::new(false));
         let tool_log = Arc::new(Mutex::new(ToolLog::default()));
         let usage = Arc::new(Mutex::new(None));
         let sink: Arc<dyn TurnEventSink> = Arc::new(RateLimitTap {
             inner: sink,
             seen: rate_limits.clone(),
             tool_activity: tool_activity.clone(),
+            reached_outside: reached_outside.clone(),
             tool_log: tool_log.clone(),
             usage: usage.clone(),
         });
@@ -1618,6 +1628,7 @@ impl TurnExecutionContext {
             rate_limits,
             tool_activity,
             side_effects_allowed: Arc::new(AtomicBool::new(false)),
+            reached_outside,
             tool_log,
             usage,
             sink,
@@ -1736,6 +1747,7 @@ impl TurnExecutionContext {
     pub fn reset_tool_activity(&self) {
         self.tool_activity.store(false, Ordering::Relaxed);
         self.side_effects_allowed.store(false, Ordering::Relaxed);
+        self.reached_outside.store(false, Ordering::Relaxed);
         if let Ok(mut log) = self.tool_log.lock() {
             *log = ToolLog::default();
         }
@@ -1765,6 +1777,13 @@ impl TurnExecutionContext {
     /// than read ([`ApprovalHandler::decide_judged`]). Reset with [`Self::reset_tool_activity`].
     pub fn allowed_side_effects(&self) -> bool {
         self.side_effects_allowed.load(Ordering::Relaxed)
+    }
+
+    /// Whether the current attempt started a tool call that may have changed something
+    /// outside its worktree (pushed, posted, published): its work cannot be handed to another
+    /// account, which could do it again. Reset with [`Self::reset_tool_activity`].
+    pub fn reached_outside(&self) -> bool {
+        self.reached_outside.load(Ordering::Relaxed)
     }
 
     /// Next pending steer message, if any (non-blocking).

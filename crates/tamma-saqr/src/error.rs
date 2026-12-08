@@ -155,6 +155,7 @@ pub mod codes {
     pub const LIVE_REQUIRED: &str = "REMOTE.LIVE_REQUIRED";
     pub const COMMAND_FAILED: &str = "REMOTE.COMMAND_FAILED";
     pub const COMMAND_ID_REUSED: &str = "COMMAND.ID_REUSED";
+    pub const COMMAND_INTERRUPTED: &str = "COMMAND.INTERRUPTED";
     pub const ROUTE_UNKNOWN: &str = "REMOTE.ROUTE_UNKNOWN";
     pub const ROUTE_UNAVAILABLE: &str = "REMOTE.ROUTE_UNAVAILABLE";
     pub const PEER_OWNER_MISMATCH: &str = "REMOTE.PEER_OWNER_MISMATCH";

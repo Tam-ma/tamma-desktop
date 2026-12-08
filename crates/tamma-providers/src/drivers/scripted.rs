@@ -112,6 +112,8 @@ struct Script {
     probe_runs_model: bool,
     auth: Option<AuthStatus>,
     mcp_seen: Vec<Vec<String>>,
+    /// Events the next streaming turns stream before they answer, one list per turn.
+    streamed: VecDeque<Vec<TurnEvent>>,
 }
 
 /// Something to run in the middle of the next driver call of one kind (e.g. remove the account),
@@ -205,6 +207,7 @@ impl ScriptedAccount {
                 probe_runs_model: false,
                 auth: None,
                 mcp_seen: Vec::new(),
+                streamed: VecDeque::new(),
             }),
         }
     }
@@ -237,6 +240,13 @@ impl ScriptedAccount {
     /// Runs `f` while the next sign-in check is out (before it answers).
     pub fn during_next_auth_check(&self, f: impl FnOnce() + Send + 'static) {
         self.during_auth.set(f);
+    }
+
+    /// Streams `events` (tool calls, say) at the start of the next streaming turn, before it
+    /// answers, as a harness streams what its agent does: a test driven through a port that
+    /// owns the turn's execution context reaches its event stream this way.
+    pub fn stream_next_turn(&self, events: Vec<TurnEvent>) {
+        self.lock().streamed.push_back(events);
     }
 
     /// Queues an error for the next turn.
@@ -487,12 +497,15 @@ impl ProviderDriver for ScriptedDriver {
         req: &TurnRequest,
         exec: &TurnExecutionContext,
     ) -> Result<TurnOutcome, ProviderError> {
-        let script = {
+        let (script, streamed) = {
             let mut s = self.account.lock();
             s.mcp_seen
                 .push(ctx.mcp_servers.iter().map(|m| m.name.clone()).collect());
-            s.interactive.pop_front()
+            (s.interactive.pop_front(), s.streamed.pop_front())
         };
+        for event in streamed.into_iter().flatten() {
+            exec.sink.on_event(event);
+        }
         let Some(script) = script else {
             // The default legacy adapter.
             let result = if exec.cancel.is_cancelled() {

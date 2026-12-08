@@ -57,7 +57,6 @@ import {
   type DecisionEvaluationRecord,
   type FastDecisionSettings,
 } from "../decisions/fast-decisions";
-import { isDifferentCompanySwitch } from "../usage/handoff";
 import { applyStoredEvents, syncQuotaPill } from "./projection";
 import { connectionReason } from "../welcome/start-error";
 
@@ -143,8 +142,6 @@ export interface DaemonState {
   actionCatalog: ActionClassThreshold[];
   /** Audited dial changes (`POLICY.AUTONOMY.CHANGED`), newest last. */
   policyHistory: PolicyChange[];
-  /** Seen `PROVIDER.LIMIT.NOTICE` `"out"` window keys per account (lowercased id), cleared on `"back"`. */
-  seenLimitNotices: Record<string, string[]>;
   /** Latest completion-check verdict per workflow id (`WORKFLOW.COMPLETION.CHECKED`). */
   completions: Record<string, RunCompletionItem>;
   /** Unread agent-sent message IDs keyed by target thread/project ID. */
@@ -212,7 +209,6 @@ export function initialDaemonState(): DaemonState {
     context: null,
     actionCatalog: [],
     policyHistory: [],
-    seenLimitNotices: {},
     completions: {},
     unreadAgentMessages: {},
     threadTitles: {},
@@ -726,9 +722,6 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       return;
     case "failover":
       upsertById(state.failover, event.entry);
-      if (event.entry.reason === "recovered" && isDifferentCompanySwitch(event.entry.from, event.entry.to, state.accounts)) {
-        effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${event.entry.to}` });
-      }
       effects.push({ type: "announce", family: event.entry.reason === "manual" || event.entry.reason === "recovered" ? "provider_switch" : "failover", params: { from: event.entry.from, to: event.entry.to, reason: event.entry.reason } });
       return;
     case "config":

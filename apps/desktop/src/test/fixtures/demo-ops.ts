@@ -15,6 +15,10 @@ import { DemoProviders } from "./demo-providers";
 import { DemoRequirements } from "./demo-requirements";
 import { DemoDevruns } from "./demo-devruns";
 
+/** Hosted Lawh origins in the demo (never contacted; the screenshot tool serves the frame). */
+export const DEMO_LAWH_APP = "https://lawh.example.invalid";
+export const DEMO_LAWH_CONTENT = "https://content.lawh.example.invalid";
+
 const HOUR = 3_600_000;
 /** The demo host connection id (stands in for the desktop's tammad connection). */
 export const DEMO_CONN = 7;
@@ -533,6 +537,25 @@ export class DemoOps {
         return this.lawhInbox();
       case "lawh_decision_answer":
         return this.lawhDecisionAnswer(op);
+      case "lawh_hosted_status":
+      case "lawh_hosted_sync":
+        return this.lawhHostedStatus();
+      case "lawh_hosted_consent":
+        this.lawhOptedIn = op.enabled;
+        return this.lawhHostedStatus();
+      case "lawh_hosted_export":
+        return { path: "~/Downloads/tamma-lawh-export-1765000000.json", pages: 3, bytes: 48_211 };
+      case "lawh_hosted_delete_workspace":
+      case "lawh_hosted_delete_account":
+        this.lawhOptedIn = false;
+        return { erased: true, scope: op.op === "lawh_hosted_delete_workspace" ? "workspace" : "account", counts: { pages: 3, answers: 2, comments: 1 }, blobsDeleted: 4, blobsPending: 0, localQueued: 0, optedIn: false };
+      case "lawh_hosted_view":
+        return this.lawhHostedView(op);
+      case "lawh_hosted_open":
+        return { url: `${DEMO_LAWH_APP}/auth/handoff?code=w-demo.onetime`, expiresAt: Date.now() + 120_000 };
+      case "lawh_comment_post":
+        this.lawhComments += 1;
+        return { commentId: `cm-demo-${this.lawhComments}`, threadId: `cm-demo-${this.lawhComments}`, fromDecider: true };
       case "brain_status":
       case "brain_workflow_consent":
       case "brain_configure":
@@ -729,6 +752,34 @@ export class DemoOps {
     }
     if (d.myVote) out["myVote"] = d.myVote;
     return out;
+  }
+
+  private lawhComments = 0;
+
+  /** The demo account turned web decisions on (the demo shows the Decisions tab). */
+  private lawhOptedIn = true;
+
+  /** Hosted Lawh (signed in): the demo workspace is linked, online and fully synced. */
+  private lawhHostedStatus(): unknown {
+    return { configured: true, signedIn: true, optedIn: this.lawhOptedIn, linked: this.lawhOptedIn, online: true, live: true, pending: 0, blocked: 0, failed: 0, appOrigin: DEMO_LAWH_APP, contentOrigin: DEMO_LAWH_CONTENT };
+  }
+
+  private lawhHostedView(op: Extract<DaemonOp, { op: "lawh_hosted_view" }>): unknown {
+    const d = this.state().decisions.find((x) => (x.pageId ?? `pg-${x.id}`) === op.page);
+    return {
+      state: "hosted",
+      pageId: op.page,
+      project: "default",
+      page: op.page,
+      version: d?.revision ?? 1,
+      onHosted: true,
+      online: true,
+      pending: 0,
+      blocked: 0,
+      contentOrigin: DEMO_LAWH_CONTENT,
+      contentUrl: `${DEMO_LAWH_CONTENT}/s/${op.page}/index.html`,
+      webUrl: `${DEMO_LAWH_APP}/t/w-demo/p/default/pages/${op.page}`,
+    };
   }
 
   private lawhDecisions(op: Extract<DaemonOp, { op: "lawh_decisions" }>): unknown {

@@ -46,15 +46,6 @@ export function itemAwaitsPerson(item: OrcItem): boolean {
   return (item.kind === "completion" && completionAwaitsPerson(item)) || (item.kind === "activity" && Boolean(item.proposalId));
 }
 
-/**
- * The conversation as shown: the thread, then the reply still streaming, then every card
- * that waits on the person, so its action stays the newest thing in the thread even when
- * Tamma writes more after it.
- */
-export function orderForPerson(thread: readonly OrcItem[], streaming: readonly OrcItem[]): OrcItem[] {
-  return [...thread.filter((item) => !itemAwaitsPerson(item)), ...streaming, ...thread.filter(itemAwaitsPerson)];
-}
-
 /** Plain reason shown for `not_finished` runs. */
 export function notFinishedReason(completion: RunCompletionItem): string {
   const failed = completion.checks.find((c) => !c.ok && c.reason.trim().length > 0);

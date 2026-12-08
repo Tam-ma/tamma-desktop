@@ -70,6 +70,7 @@ import { startErrorCode, type StartErrorCode } from "../welcome/start-error";
 import { clarificationQuestions } from "../lawh/clarification";
 import { commandCandidates } from "../lawh/test-command";
 import { applyBatch, initialDaemonState, recordRepoHygiene, type DaemonState, type Effect } from "./reducer";
+import { lawhAccess } from "../lawh/access.svelte";
 
 export type ConnectionPhase = "idle" | "connecting" | "connected" | "error";
 
@@ -1017,7 +1018,8 @@ export class DaemonStore {
     }
   }
 
-  approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null })[]>([]);
+  /** `seenAt`: when this Desktop first saw the ask, for a daemon that does not say when it was asked. */
+  approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null; seenAt?: number })[]>([]);
   /** H6: sites that asked for caller info in a live chat turn; a card shows each one until dismissed. */
   callerInfo = $state<CallerInfoNotice[]>([]);
 
@@ -1026,7 +1028,7 @@ export class DaemonStore {
       if (!e.netCallerInfo) continue;
       const id = `${turn}/${e.seq}`;
       if (this.callerInfo.some((n) => n.id === id)) continue;
-      this.callerInfo = [...this.callerInfo.slice(-19), { id, projectId, ...e.netCallerInfo }];
+      this.callerInfo = [...this.callerInfo.slice(-19), { id, projectId, ...e.netCallerInfo, at: Date.now() }];
     }
   }
 
@@ -1111,14 +1113,14 @@ export class DaemonStore {
         if (!stopped) {
           const now = Date.now();
           const current = new Map<string, number>();
-          this.approvals = pages.flat().filter(approval => {
+          this.approvals = pages.flat().flatMap(approval => {
             const key = JSON.stringify([approval.turnId, approval.requestId]);
             const since = firstSeen.get(key) ?? now;
             current.set(key, since);
             const remaining = since + graceMs - now;
-            if (remaining <= 0) return true;
+            if (remaining <= 0) return [{ ...approval, seenAt: since }];
             nextApprovalCheck = Math.min(nextApprovalCheck, remaining);
-            return false;
+            return [];
           });
           firstSeen = current;
         }
@@ -1197,6 +1199,8 @@ export class DaemonStore {
 
   /** Loads confirmed Lawh decisions from `tammad` (`lawh.decisions`). */
   async refreshDecisions(opts: { workspace?: string; project?: string; page?: string; status?: "open" | "answered" | "stale" | "withdrawn" } = {}): Promise<LawhDecision[]> {
+    // Signed out there is no Lawh: workflow decisions still arrive as tasks and are answered inline.
+    if (!lawhAccess.on) return [];
     const raw = await this.request("daemon_call", {
       op: {
         op: "lawh_decisions",

@@ -477,6 +477,7 @@ impl Lawh {
             .tag("pageId", &page_id)
             .by(ctx.actor.kind())
             .emit(tx, now)?;
+            crate::hosted::enqueue_publish(tx, ctx.tid(), &page_id, version, now)?;
             if let Some(src) = &staged.source {
                 ev("READING_ROOM.LOCAL.PUBLISHED", ctx.tid(), json!({
                     "pageId": page_id, "version": version, "documentId": src.document_id,

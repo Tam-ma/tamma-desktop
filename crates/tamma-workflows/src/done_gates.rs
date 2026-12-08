@@ -1274,7 +1274,8 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
     };
 
     // Each asked exact string needs runtime evidence: every change of its literal in the added
-    // code made a test fail that passed on the unchanged commit ([`crate::exact_proof`]).
+    // code (or, for a string the code builds at run time, in the change's added test lines)
+    // made a test fail that passed on the unchanged commit ([`crate::exact_proof`]).
     let exact_strings = match (&inp.exact_proofs, inp.landed) {
         (_, false) => skipped(),
         _ if inp.exact.is_empty() => Ok(()),
@@ -1291,7 +1292,7 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
                         Verdict::Proven => return None,
                         Verdict::NotProven => "no test failed when it was changed",
                         Verdict::NotFound => {
-                            "the change's added code does not hold it as written: built at run time, or written with escapes"
+                            "neither the change's added code nor its added test lines hold it as written"
                         }
                         Verdict::BaselineFailed => {
                             "the tests did not pass on this commit, so changing it proved nothing"
@@ -2626,6 +2627,7 @@ mod tests {
             runs: Vec::new(),
             change: String::new(),
             reused: false,
+            in_tests: false,
         };
         let diff = "diff --git a/src/row.js b/src/row.js\n+++ b/src/row.js\n@@ -0,0 +1 @@\n+x\n";
         let mut inp = inputs(diff, "Show the total.", None);
@@ -2636,7 +2638,10 @@ mod tests {
         assert!(check(&evaluate(&inp), "exact_strings").is_ok());
         for (verdict, why) in [
             (Verdict::NotProven, "no test failed when it was changed"),
-            (Verdict::NotFound, "does not hold it as written"),
+            (
+                Verdict::NotFound,
+                "nor its added test lines hold it as written",
+            ),
             (
                 Verdict::BaselineFailed,
                 "the tests did not pass on this commit",
