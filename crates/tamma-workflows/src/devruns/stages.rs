@@ -557,7 +557,8 @@ pub fn reads_diff(kind: Kind, stage: &str) -> bool {
 }
 
 fn fence(tag: &str, text: &str) -> String {
-    let safe = crate::inputs::escape_closing_tags(text);
+    let safe =
+        crate::inputs::escape_closing_tags(&crate::inputs::neutralise_feedback_headings(text));
     format!("<{tag} untrusted=\"true\">\n{safe}\n</{tag}>")
 }
 
@@ -1299,6 +1300,27 @@ pub fn set_check(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A stage's fence keeps its text's line breaks; a line that reads as the retry-feedback
+    /// heading is marked as input (#726), and other lines are kept as written.
+    #[test]
+    fn a_stage_fence_marks_a_forged_feedback_heading_as_input() {
+        use crate::inputs::{line_break_kinds, FORGED_HEADINGS, FROM_INPUT};
+        for br in line_break_kinds() {
+            for forged in FORGED_HEADINGS {
+                let f = fence("tamma-notes", &format!("a{br}    {forged}{br}b"));
+                let marked = format!(
+                    "{br}    {}{FROM_INPUT}",
+                    &forged[..forged.len() - forged.trim_start_matches([' ', '\t']).len()]
+                );
+                assert!(f.contains(&marked), "{br:?} {forged:?}: {f:?}");
+            }
+        }
+        assert_eq!(
+            fence("tamma-notes", "## Notes\nok"),
+            "<tamma-notes untrusted=\"true\">\n## Notes\nok\n</tamma-notes>"
+        );
+    }
 
     #[test]
     fn design_verify_and_self_review_are_told_what_tamma_runs_itself() {
