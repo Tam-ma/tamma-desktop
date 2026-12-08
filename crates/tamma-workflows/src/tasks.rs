@@ -373,8 +373,11 @@ pub(crate) const REVIEWER_TASK: &str = "reviewer";
 fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str, reason: &str) -> Value {
     if subject["kind"] == crate::done_gates::NOT_DONE {
         let confirm = subject["needs_confirmation"] == true;
+        // Not recommended when checking again cannot pass (the Orchestrator said so, or the
+        // same checks already failed again): recommending it would only loop.
+        let retry = subject["retry_recommended"] != false;
         let mut options = vec![
-            json!({"id": "request_revision", "label": "Check again", "votes": 0, "recommended": !confirm}),
+            json!({"id": "request_revision", "label": "Check again", "votes": 0, "recommended": !confirm && retry}),
             json!({"id": "reject", "label": "Stop run", "votes": 0, "recommended": false}),
         ];
         if confirm {
@@ -1357,6 +1360,53 @@ mod decision_option_regression {
                 .find(|o| o["recommended"] == true)
                 .unwrap();
             assert_eq!(recommended["id"], "request_revision");
+        }
+    }
+
+    /// A not-done card recommends "Check again" only while checking again may pass; when the
+    /// Orchestrator said it cannot, or the same checks already failed again, nothing is
+    /// recommended over the person's own direction. Confirming commands or completion is
+    /// recommended as before, whatever the retry advice.
+    #[test]
+    fn not_done_cards_recommend_check_again_only_while_it_may_pass() {
+        let recommended = |subject: Value| -> Vec<String> {
+            options_for("escalation", true, &subject, "", "")
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|o| o["recommended"] == true)
+                .map(|o| o["label"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let not_done = |extra: Value| {
+            let mut subject =
+                json!({"kind": crate::done_gates::NOT_DONE, "failed_checks": ["exact_strings"]});
+            subject
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            subject
+        };
+        // Cards made before the advice existed have no `retry_recommended`.
+        assert_eq!(recommended(not_done(json!({}))), ["Check again"]);
+        assert_eq!(
+            recommended(not_done(json!({"retry_recommended": true}))),
+            ["Check again"]
+        );
+        assert!(recommended(not_done(json!({"retry_recommended": false}))).is_empty());
+        for retry in [true, false] {
+            assert_eq!(
+                recommended(not_done(
+                    json!({"retry_recommended": retry, "needs_confirmation": true})
+                )),
+                ["Confirm and re-check"]
+            );
+            assert_eq!(
+                recommended(not_done(
+                    json!({"retry_recommended": retry, "confirm_completion": true})
+                )),
+                ["Confirm completion"]
+            );
         }
     }
 }

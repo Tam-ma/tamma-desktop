@@ -1592,6 +1592,123 @@ fn a_row_still_not_shown_exact_after_the_repair_stays_open_and_the_orchestrator_
         .contains("not waiting on the Orchestrator"),);
 }
 
+/// The Orchestrator, woken about a run held for its decision, gives the person the run's
+/// not-done question with `args`; returns the person's card.
+fn orc_asks_person(run: &Run, work: &str, args: Value) -> Value {
+    let wake = run_wakes(run, "run.not_done")
+        .pop()
+        .expect("the Orchestrator was woken");
+    let project = run.status(work)["project_id"].as_str().unwrap().to_owned();
+    let reply = |text: &str, calls: Vec<ToolCall>| ChatReply {
+        models: Default::default(),
+        text: text.into(),
+        tool_calls: calls,
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    };
+    {
+        let mut orc = run.chat.orc.lock().unwrap();
+        orc.push_back(reply(
+            "Asking you.",
+            vec![ToolCall {
+                tool: "workflow.ask_person".into(),
+                args,
+            }],
+        ));
+        orc.push_back(reply("The run waits for your answer.", vec![]));
+    }
+    let db =
+        rusqlite::Connection::open(run.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE orc_messages SET state = 'recorded' WHERE message_id = ?1",
+        [&wake],
+    )
+    .unwrap();
+    let out = run.wf.orc_wake(&project, &wake).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    let card = common::pending_task(&run.wf, work);
+    assert_eq!(card["subject"]["kind"], "not_done", "{card}");
+    card
+}
+
+/// The recommended option of a card, if any.
+fn recommended(card: &Value) -> Vec<String> {
+    card["options"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{card}"))
+        .iter()
+        .filter(|o| o["recommended"] == true)
+        .map(|o| o["label"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// gridcalc-sort, v0.1.54 (events 5196-12619): the run was held on "Not done: exact_strings"
+/// three times. The second time the Orchestrator told the person that "more retries can't fix
+/// that", yet each card recommended "Check again", and the person chose it three times over
+/// 2h 25m. When the Orchestrator says checking again cannot pass (`retry_recommended: false`,
+/// with its diagnosis), the card does not recommend "Check again" and says why.
+#[test]
+fn a_card_does_not_recommend_check_again_when_the_orchestrator_says_it_cannot_pass() {
+    let (run, work, s) = tabby_row_run(RowTests::LooseAfterRepair);
+    assert_eq!(s["escalation"]["decides"], "orchestrator", "{s}");
+    let why = "The check looks for the text in the changed code, and the program builds it when it runs, so more retries can't fix that.";
+    let card = orc_asks_person(
+        &run,
+        &work,
+        json!({"workflow_id": work, "retry_recommended": false, "diagnosis": why}),
+    );
+    assert_eq!(card["title"], "Not done: exact_strings", "{card}");
+    assert!(recommended(&card).is_empty(), "{card}");
+    let labels: Vec<&str> = card["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["Check again", "Stop run"], "{card}");
+    assert_eq!(card["subject"]["retry_recommended"], false, "{card}");
+    let summary = card["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with(
+            "Not done: exact_strings. Checking again is not likely to pass: The check looks for the text in the changed code, and the program builds it when it runs, so more retries can't fix that. Reply with what to change, or stop the run."
+        ),
+        "{summary}"
+    );
+    // The arguments are checked.
+    let bad = run
+        .wf
+        .workflow_ask_person(&json!({"workflow_id": work, "retry_recommended": "no"}));
+    assert!(bad.is_err());
+}
+
+/// The same loop found by Tamma itself: the person chose the recommended "Check again", the
+/// repair round left the very same check failing, and the Orchestrator asked the person again
+/// without saying anything about retries. The same checks already failed after a check again,
+/// so the second card does not recommend it, and says so.
+#[test]
+fn the_same_checks_failing_again_after_check_again_are_not_recommended_again() {
+    let (run, work, _) = tabby_row_run(RowTests::LooseAfterRepair);
+    let first = orc_asks_person(&run, &work, json!({"workflow_id": work}));
+    // The first time, checking again may still help: it is recommended, as before.
+    assert_eq!(recommended(&first), ["Check again"], "{first}");
+    assert_eq!(first["subject"]["retry_recommended"], true, "{first}");
+    common::respond(&run.wf, &first, "request_revision", json!({}));
+    let s = run.status(&work);
+    assert_eq!(failed_checks(&s), ["exact_strings"], "{s}");
+    assert_eq!(s["escalation"]["decides"], "orchestrator", "{s}");
+    let second = orc_asks_person(&run, &work, json!({"workflow_id": work}));
+    assert_ne!(second["task_id"], first["task_id"]);
+    assert!(recommended(&second).is_empty(), "{second}");
+    assert_eq!(second["subject"]["retry_recommended"], false, "{second}");
+    let summary = second["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with("Not done: exact_strings. Checking again is not likely to pass: the same checks already failed again after the last check."),
+        "{summary}"
+    );
+    // Held for the Orchestrator twice, and for the person twice.
+    assert_eq!(run.h.events_of("WORKFLOW.RUN.NOT_DONE").len(), 4);
+}
+
 /// The tabby brief and answer give many quoted strings (commands, routes, status codes,
 /// field values, a quoted report); only the row the person asked the list to show must be
 /// shown exact by a test. A run whose test compares that row exactly gets no repair item and
