@@ -554,9 +554,21 @@ pub fn inspect_shell_command(
 }
 
 /// Whether a shell line may wait, loop or retry around a request: a `sleep`, `wait`, `watch`,
-/// `timeout` or a loop, or a curl or wget retry option. Read from its words, so a quoted
-/// mention counts too (it only keeps a request from counting as one plain read).
+/// `timeout` or a loop, or a curl or wget retry option (wget's `-t N` also as `-t3` or in a
+/// cluster such as `-qt3`). Read from its words, so a quoted mention counts too (it only keeps
+/// a request from counting as one plain read).
 fn line_may_wait(command: &str) -> bool {
+    // A cluster of short options with `t` among its letters, its count attached or not.
+    let short_tries = |w: &str| {
+        w.strip_prefix('-')
+            .filter(|f| !f.starts_with('-'))
+            .is_some_and(|f| {
+                let letters = f.trim_end_matches(|c: char| c.is_ascii_digit());
+                !letters.is_empty()
+                    && letters.bytes().all(|b| b.is_ascii_alphabetic())
+                    && letters.contains('t')
+            })
+    };
     command
         .split(|c: char| {
             c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '{' | '}')
@@ -574,8 +586,8 @@ fn line_may_wait(command: &str) -> bool {
                     | "while"
                     | "for"
                     | "do"
-                    | "-t"
-            ) || w.starts_with("--retry")
+            ) || short_tries(w)
+                || w.starts_with("--retry")
                 || w.starts_with("--tries")
                 || w.starts_with("--wait")
                 || w.starts_with("--connect-timeout")
@@ -616,6 +628,31 @@ mod tests {
         AbstractContext, ActionRef, ChoiceSet, DecisionKind, DecisionModule, DecisionRequest,
         LocalContext,
     };
+
+    /// wget's retry count, however it is spelled, keeps a request from counting as one read;
+    /// an option without `t`, or a word that is no option cluster, does not.
+    #[test]
+    fn a_retry_count_may_wait_however_spelled() {
+        for line in [
+            "wget -t 3 http://127.0.0.1:3000/",
+            "wget -t3 http://127.0.0.1:3000/",
+            "wget -qt3 http://127.0.0.1:3000/",
+            "wget -qt 3 http://127.0.0.1:3000/",
+            "wget --tries=3 http://127.0.0.1:3000/",
+            "curl --retry 3 http://127.0.0.1:3000/",
+            "sleep 1; curl -s http://127.0.0.1:3000/",
+        ] {
+            assert!(line_may_wait(line), "{line}");
+        }
+        for line in [
+            "curl -s http://127.0.0.1:3000/",
+            "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/",
+            "wget -qO- http://127.0.0.1:3000/",
+            "sort -t, -k2 out.txt; curl -s http://127.0.0.1:3000/",
+        ] {
+            assert!(!line_may_wait(line), "{line}");
+        }
+    }
 
     fn pinfo(pid: u32, ppid: u32, uid: u32, start: u64, exe: &str, cwd: &str) -> ProcessInfo {
         ProcessInfo {

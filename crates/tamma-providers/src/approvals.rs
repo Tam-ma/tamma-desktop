@@ -4419,11 +4419,15 @@ fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)
 
 /// Whether every setting git in `cwd` sees (system, global, local, worktree, the files they
 /// include, and `GIT_CONFIG_*` from this environment, which the agent's shell inherits) is
-/// free of credentials ([`tamma_decide::matrix::git_config_holds_secret`]). `false` when git
-/// can't list them.
+/// free of credentials ([`tamma_decide::matrix::git_config_entry_holds_secret`]). Read as
+/// [`git_programs`] reads them ([`git_config::entries`]: in-process, or asked of git where the
+/// reader can't model them), so no `git` process starts for it. `false` when git can't tell.
 fn git_config_clean(cwd: &Path) -> bool {
-    git_output(cwd, &["config", "--list", "--includes", "-z"], &[0])
-        .is_some_and(|(_, out)| !tamma_decide::matrix::git_config_holds_secret(&out))
+    git_config::entries(cwd, false).is_some_and(|entries| {
+        !entries
+            .iter()
+            .any(|e| tamma_decide::matrix::git_config_entry_holds_secret(&e.key, &e.value))
+    })
 }
 
 /// What a revision names in the repository at `cwd`, as git resolves it.

@@ -18,6 +18,15 @@ pub fn git_config_holds_secret(list_z: &[u8]) -> bool {
     })
 }
 
+/// Whether one setting (its key as `git config --list` prints it, and its value, empty when it
+/// has none) may be a credential. A key or value that is not UTF-8 counts as one.
+pub fn git_config_entry_holds_secret(key: &[u8], value: &[u8]) -> bool {
+    match (std::str::from_utf8(key), std::str::from_utf8(value)) {
+        (Ok(key), Ok(value)) => entry_holds_secret(key, value),
+        _ => true,
+    }
+}
+
 fn entry_holds_secret(key: &str, value: &str) -> bool {
     // A credential spelled in the key (`credential.https://u:p@host.helper`,
     // `url.https://u:p@host/.insteadof`) or in the value is one whatever the key names.
@@ -310,5 +319,22 @@ mod tests {
         let stripe = format!("sk_{}_abcdefghijkl", "live");
         assert!(git_config_holds_secret(&list(&[("x.y", &stripe)])));
         assert!(git_config_holds_secret(&[0xff, 0xfe, 0]));
+    }
+
+    /// One setting at a time answers as the whole listing does.
+    #[test]
+    fn one_entry_answers_as_the_listing() {
+        use super::git_config_entry_holds_secret as one;
+        assert!(!one(b"user.name", b"A Person"));
+        assert!(!one(b"credential.helper", b"osxkeychain"));
+        assert!(!one(b"core.bare", b""));
+        assert!(one(b"credential.helper", b"store"));
+        assert!(one(b"http.extraheader", b"X-Token: 1"));
+        assert!(one(
+            b"remote.origin.url",
+            b"https://x-access-token:abc@github.com/a.git"
+        ));
+        assert!(one(b"x.y", &[0xff]));
+        assert!(one(&[0xff], b"v"));
     }
 }
