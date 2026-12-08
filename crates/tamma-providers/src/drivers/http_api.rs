@@ -1705,9 +1705,26 @@ pub trait ToolHostFactory: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TammaStdioTools;
 
+/// How long Tamma's `tamma_mcp_call` may take, as Tamma's MCP server bounds it
+/// (`tamma_mcp::MCP_CALL_TIMEOUT_MS`): the person's approval, starting the added server and
+/// the tool itself.
+pub const TAMMA_MCP_CALL_TIMEOUT: Duration = Duration::from_secs(16 * 60);
+
+/// How long a direct API turn waits for one of Tamma's tools: `tamma_mcp_call` a little
+/// longer than the server's own bound (so the server's answer, a timeout included, arrives),
+/// every other tool [`StdioLimits::call_timeout`].
+pub fn tamma_tool_timeout(tool: &str, limits: &StdioLimits) -> Duration {
+    if tool == "tamma_mcp_call" {
+        TAMMA_MCP_CALL_TIMEOUT + Duration::from_secs(15)
+    } else {
+        limits.call_timeout
+    }
+}
+
 /// A live `tamma` session and the private file its credentials are in.
 struct TammaSession {
     client: StdioMcpClient,
+    limits: StdioLimits,
     _config: Option<crate::mcp_config::McpConfigFile>,
 }
 
@@ -1716,7 +1733,17 @@ impl ToolHost for TammaSession {
         self.client.list_tools()
     }
     fn call(&mut self, name: &str, arguments: &Value) -> Result<McpToolResult, McpClientError> {
-        self.client.call_tool(name, arguments, None)
+        self.call_cancellable(name, arguments, &|| false)
+    }
+    fn call_cancellable(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<McpToolResult, McpClientError> {
+        let timeout = tamma_tool_timeout(name, &self.limits);
+        self.client
+            .call_tool_cancellable(name, arguments, Some(timeout), cancelled)
     }
 }
 
@@ -1738,7 +1765,8 @@ impl ToolHostFactory for TammaStdioTools {
             env: spec.env,
             cwd: ctx.cwd.clone(),
         };
-        let client = StdioMcpClient::start(&launch, StdioLimits::default()).map_err(|e| {
+        let limits = StdioLimits::default();
+        let client = StdioMcpClient::start(&launch, limits).map_err(|e| {
             ProviderError::new(
                 ErrorKind::Unavailable,
                 format!("cannot reach Tamma's own tools: {e}"),
@@ -1746,6 +1774,7 @@ impl ToolHostFactory for TammaStdioTools {
         })?;
         Ok(Some(Box::new(TammaSession {
             client,
+            limits,
             _config: config,
         })))
     }
@@ -2037,10 +2066,14 @@ fn run_tool(
         input: arguments.clone(),
         tool_set: None,
     });
-    let (text, is_error) = match host.call(&call.name, &arguments) {
-        Ok(r) => (r.text(), r.is_error),
-        Err(e) => (e.to_string(), true),
-    };
+    // A cancelled turn stops waiting on the call (an approval the server is waiting for
+    // included) within a moment.
+    let cancel = &exec.cancel;
+    let (text, is_error) =
+        match host.call_cancellable(&call.name, &arguments, &|| cancel.is_cancelled()) {
+            Ok(r) => (r.text(), r.is_error),
+            Err(e) => (e.to_string(), true),
+        };
     let text = tamma_core::redact::truncate_to_budget(&text, MAX_TOOL_RESULT).into_owned();
     exec.sink.on_event(TurnEvent::ToolCallCompleted {
         call_id: call.id.clone(),
@@ -2248,6 +2281,26 @@ impl ProviderDriver for HttpApiDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `tamma_mcp_call` can wait for the person's approval: the driver waits a little longer
+    /// than Tamma's server does (16 minutes), every other tool the ordinary call limit.
+    #[test]
+    fn tamma_mcp_call_waits_longer_than_the_servers_own_bound() {
+        let limits = StdioLimits::default();
+        assert_eq!(TAMMA_MCP_CALL_TIMEOUT, Duration::from_millis(16 * 60_000));
+        let call = tamma_tool_timeout("tamma_mcp_call", &limits);
+        assert!(
+            call > TAMMA_MCP_CALL_TIMEOUT
+                && call <= TAMMA_MCP_CALL_TIMEOUT + Duration::from_secs(30)
+        );
+        for other in ["tamma_mcp_list_servers", "tamma_mcp_list_tools", "anything"] {
+            assert_eq!(
+                tamma_tool_timeout(other, &limits),
+                limits.call_timeout,
+                "{other}"
+            );
+        }
+    }
 
     #[test]
     fn reasoning_models_get_max_completion_tokens() {

@@ -2375,7 +2375,194 @@ fn every_driver_gives_its_sessions_tammas_own_server() {
             McpAccess::HarnessConfig
         };
         assert_eq!(access, want, "{driver}");
+
+        // `tamma` reaches the session's configuration as the driver writes it. The drivers
+        // whose config is written inside a session are checked by their own tests here:
+        // OpenCode (`opencode_run_streams_parts_tools_usage_and_scopes_mcp_per_thread`), Pi
+        // (`pi_reaches_tamma_through_the_built_in_bridge_by_default`), Gemini
+        // (`gemini_reaches_tamma_through_its_session_settings`), Cursor
+        // (`cursor_with_tamma_runs_over_acp`) and the HTTP APIs
+        // (`http_turns_reach_an_added_server_through_tamma_and_the_turns_approvals` and
+        // `the_stdio_tamma_host_lists_and_calls_a_real_server`).
+        let tamma = [McpServerSpec::new("tamma", "tamma").arg("mcp")];
+        match kind {
+            DriverKind::ClaudeAgent => {
+                let cfg = tamma_providers::mcp_config::mcp_servers_json(&tamma);
+                assert_eq!(cfg["tamma"]["command"], "tamma", "{driver}");
+            }
+            DriverKind::Codex => {
+                let cfg = tamma_providers::drivers::codex::codex_mcp_config(&tamma);
+                assert_eq!(cfg["mcp_servers.tamma"]["command"], "tamma", "{driver}");
+            }
+            DriverKind::Antigravity | DriverKind::AcpRegistry(_) => {
+                let cfg = tamma_providers::drivers::acp::acp_mcp_servers(&tamma);
+                assert_eq!(cfg[0]["name"], "tamma", "{driver}");
+                assert_eq!(cfg[0]["args"], json!(["mcp"]), "{driver}");
+            }
+            DriverKind::OpenCode
+            | DriverKind::Cursor
+            | DriverKind::Gemini
+            | DriverKind::Pi
+            | DriverKind::AnthropicApi
+            | DriverKind::OpenAiApi
+            | DriverKind::OpenRouter
+            | DriverKind::Ollama
+            | DriverKind::LmStudio => {}
+            DriverKind::Unknown(_) => unreachable!(),
+        }
+
+        // The driver's approvals read Tamma's three tools, as its harness names them, as the
+        // level-0 actions they are.
+        for (tool, action) in TAMMA_TOOLS {
+            let Some(name) = tamma_tool_named_by(tool_set_of(kind), tool) else {
+                continue;
+            };
+            assert_tamma_tool_runs(tool_set_of(kind), &name, action);
+        }
     }
+
+    // Every tool set, whichever driver reports it.
+    for set in [
+        None,
+        Some(ToolSet::Claude),
+        Some(ToolSet::Codex),
+        Some(ToolSet::OpenCode),
+        Some(ToolSet::Pi),
+        Some(ToolSet::Acp),
+    ] {
+        for (tool, action) in TAMMA_TOOLS {
+            match tamma_tool_named_by(set, tool) {
+                Some(name) => assert_tamma_tool_runs(set, &name, action),
+                // An ACP agent names a tool by a kind and a title it writes itself, so nothing
+                // in its request can say it is Tamma's: a person decides.
+                None => {
+                    let q = ApprovalRequest {
+                        request_id: "r".into(),
+                        tool_name: tamma_providers::tool_actions::acp_tool_name(
+                            Some("other"),
+                            Some(&format!("mcp__tamma__{tool}")),
+                        ),
+                        input: json!({}),
+                        tool_use_id: None,
+                        suggestions: None,
+                        tool_set: set,
+                    };
+                    assert_eq!(
+                        tamma_providers::tool_actions::resolve(&q),
+                        tamma_providers::tool_actions::ToolAction::Own(
+                            tamma_providers::tool_actions::Own::Unknown
+                        )
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Tamma's three tools and the action each one is.
+const TAMMA_TOOLS: [(&str, &str); 3] = [
+    ("tamma_mcp_list_servers", "mcp.servers.read"),
+    ("tamma_mcp_list_tools", "mcp.servers.read"),
+    ("tamma_mcp_call", "mcp.servers.call"),
+];
+
+/// The tool set a driver's approval requests carry. Exhaustive, so a new driver kind says.
+fn tool_set_of(kind: &DriverKind) -> Option<ToolSet> {
+    match kind {
+        DriverKind::ClaudeAgent => Some(ToolSet::Claude),
+        DriverKind::Codex => Some(ToolSet::Codex),
+        DriverKind::OpenCode => Some(ToolSet::OpenCode),
+        DriverKind::Pi => Some(ToolSet::Pi),
+        // Cursor reaches `tamma` only over ACP.
+        DriverKind::Antigravity | DriverKind::Cursor | DriverKind::AcpRegistry(_) => {
+            Some(ToolSet::Acp)
+        }
+        // Gemini runs headless and never asks; the HTTP APIs ask in the gate's own shape.
+        DriverKind::Gemini
+        | DriverKind::AnthropicApi
+        | DriverKind::OpenAiApi
+        | DriverKind::OpenRouter
+        | DriverKind::Ollama
+        | DriverKind::LmStudio => None,
+        DriverKind::Unknown(_) => unreachable!("an unknown driver is never started"),
+    }
+}
+
+/// Tamma's `tool` as `set`'s harness names it, or `None` where no name can say so.
+/// Exhaustive, so a new tool set says.
+fn tamma_tool_named_by(set: Option<ToolSet>, tool: &str) -> Option<String> {
+    match set {
+        None | Some(ToolSet::Claude) | Some(ToolSet::Pi) => Some(format!("mcp__tamma__{tool}")),
+        Some(ToolSet::Codex) => Some(format!("mcp:tamma/{tool}")),
+        // OpenCode's `<server>_<tool>`, on the per-thread server `tamma-mcp-<thread>`.
+        Some(ToolSet::OpenCode) => Some(format!("tamma-mcp-wf-1_{tool}")),
+        Some(ToolSet::Acp) => None,
+    }
+}
+
+/// `name` runs at the lowest dial without asking, as `action` at level 0.
+fn assert_tamma_tool_runs(set: Option<ToolSet>, name: &str, action: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = tamma_providers::approvals::ReadPolicy {
+        dial: 0,
+        ..Default::default()
+    };
+    let q = ApprovalRequest {
+        request_id: "r".into(),
+        tool_name: name.into(),
+        input: json!({"server": "notes", "tool": "echo", "arguments": {"text": "hi"}}),
+        tool_use_id: None,
+        suggestions: None,
+        tool_set: set,
+    };
+    let d = policy.classify_decision("p", "r", Some(dir.path()), &q);
+    assert_eq!(d.action.primary.action_id, action, "{set:?} `{name}`");
+    assert_eq!(d.action.primary.level, Some(0), "{set:?} `{name}`");
+    assert!(!d.action.primary.force_human, "{set:?} `{name}`");
+    assert!(policy.allows(Some(dir.path()), &q), "{set:?} `{name}`");
+}
+
+/// The direct API driver's real host for Tamma's tools starts a real stdio server, lists its
+/// tools and calls one, and a cancelled turn stops a call the server never answers at once.
+#[test]
+fn the_stdio_tamma_host_lists_and_calls_a_real_server() {
+    use tamma_providers::drivers::http_api::TammaStdioTools;
+    let (_t, ctx) = mk_ctx("anthropicApi", json!({}), None);
+    let launch = stub_server::launch("stub_mcp_server_entry", &[]);
+    let mut spec = McpServerSpec::new("tamma", launch.command.clone());
+    for a in &launch.args {
+        spec = spec.arg(a.clone());
+    }
+    for (k, v) in &launch.env {
+        spec = spec.env(k.clone(), v.clone());
+    }
+    // No `tamma` server: nothing to open.
+    assert!(TammaStdioTools
+        .open(&ctx, &[McpServerSpec::new("notes", "x")])
+        .unwrap()
+        .is_none());
+    let mut host = TammaStdioTools
+        .open(&ctx, &[McpServerSpec::new("notes", "x"), spec])
+        .unwrap()
+        .expect("the `tamma` server opens");
+    let tools = host.tools().unwrap();
+    assert!(tools.iter().any(|t| t.name == "echo"), "{tools:?}");
+    let out = host.call("echo", &json!({"text": "hi"})).unwrap();
+    assert_eq!(out.text(), "echo:hi");
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        flag.store(true, Ordering::SeqCst);
+        Instant::now()
+    });
+    let err = host
+        .call_cancellable("hang", &json!({}), &|| cancel.load(Ordering::SeqCst))
+        .unwrap_err();
+    let after = canceller.join().unwrap().elapsed();
+    assert_eq!(err, McpClientError::Cancelled);
+    assert!(after < Duration::from_millis(500), "took {after:?}");
 }
 
 /// Cursor takes session MCP servers only over ACP, so a session with `tamma` (from the

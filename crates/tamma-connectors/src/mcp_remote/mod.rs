@@ -77,18 +77,50 @@ pub enum RemoteError {
     Header(String),
 }
 
-/// Whether `ip` is an address Tamma never connects an added server to.
-fn forbidden_ip(ip: IpAddr) -> bool {
+/// Cloud metadata services outside the link-local range: Alibaba Cloud's (`100.100.100.200`).
+const METADATA_V4: &[std::net::Ipv4Addr] = &[std::net::Ipv4Addr::new(100, 100, 100, 200)];
+/// AWS's IPv6 instance metadata service (`fd00:ec2::254`).
+const METADATA_V6: &[std::net::Ipv6Addr] = &[std::net::Ipv6Addr::new(
+    0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254,
+)];
+
+/// Whether `ip` is an address Tamma never connects an added server (or its sign-in) to:
+/// unspecified, link-local (which holds most clouds' metadata service, `169.254.169.254`),
+/// multicast, broadcast, or a cloud metadata address elsewhere. An IPv4 address carried in
+/// IPv6 (mapped, compatible, or NAT64 `64:ff9b::/96`) is checked as the IPv4 address.
+pub(crate) fn forbidden_ip(ip: IpAddr) -> bool {
     let ip = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .or_else(|| {
+                let s = v6.segments();
+                // NAT64 (RFC 6052 well-known prefix): the last 32 bits are the IPv4 address.
+                (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]).then(|| {
+                    std::net::Ipv4Addr::new(
+                        (s[6] >> 8) as u8,
+                        s[6] as u8,
+                        (s[7] >> 8) as u8,
+                        s[7] as u8,
+                    )
+                })
+            })
+            .map(IpAddr::V4)
+            .unwrap_or(ip),
         v4 => v4,
     };
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast()
+            v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || METADATA_V4.contains(&v4)
         }
         IpAddr::V6(v6) => {
-            v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || METADATA_V6.contains(&v6)
         }
     }
 }
@@ -123,7 +155,9 @@ pub fn validate_url(raw: &str) -> Result<Url, RemoteError> {
         .parse::<IpAddr>()
         .ok();
     if literal.is_some_and(forbidden_ip) {
-        return Err(RemoteError::Address("a link-local or unspecified address"));
+        return Err(RemoteError::Address(
+            "a link-local, metadata or unspecified address",
+        ));
     }
     match url.scheme() {
         "https" => Ok(url),
@@ -144,6 +178,132 @@ pub fn validate_url(raw: &str) -> Result<Url, RemoteError> {
     }
 }
 
+/// Whether `raw` may be an address in an added server's sign-in (its authorization server,
+/// metadata or token endpoint): HTTPS that passes [`validate_url`], and not this computer
+/// unless `loopback_ok` (the MCP server itself is on this computer). The name is checked again
+/// when it is resolved ([`PinnedHttps`]).
+pub(crate) fn sign_in_url_ok(raw: &str, loopback_ok: bool) -> bool {
+    let Ok(url) = validate_url(raw) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    loopback_ok || !names_loopback(&url)
+}
+
+/// Whether `url`'s host is written as this computer (`localhost` or a loopback literal).
+fn names_loopback(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<IpAddr>() {
+        Ok(ip) => is_loopback_ip(ip),
+        Err(_) => {
+            let lower = bare.to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+    }
+}
+
+/// The HTTPS client an added server's sign-in uses (discovery, registration, tokens): each
+/// address is checked with [`validate_url`] and resolved once with [`resolve_checked`], the
+/// connection is pinned to the checked addresses, redirects are never followed, and this
+/// computer is refused unless `loopback_ok`.
+#[derive(Debug, Default, Clone)]
+pub struct PinnedHttps {
+    /// Allow addresses on this computer (only for a server that is itself on this computer).
+    pub loopback_ok: bool,
+}
+
+impl PinnedHttps {
+    fn exchange(
+        &self,
+        req: &crate::http::HttpRequest,
+        timeout: Duration,
+    ) -> Result<crate::http::HttpResponse, crate::http::TransportError> {
+        use crate::http::TransportError;
+        let refused = || TransportError::Offline("address not allowed".into());
+        let url = validate_url(&req.url).map_err(|_| refused())?;
+        if url.scheme() != "https" && !self.loopback_ok {
+            return Err(refused());
+        }
+        if !self.loopback_ok && names_loopback(&url) {
+            return Err(refused());
+        }
+        let addrs = resolve_checked(&url).map_err(|_| refused())?;
+        if !self.loopback_ok && addrs.iter().any(|a| is_loopback_ip(a.ip())) {
+            return Err(refused());
+        }
+        let host = url.host_str().unwrap_or_default().to_owned();
+        let mut builder = Client::builder()
+            .user_agent(concat!("Tamma Desktop/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(timeout)
+            .referer(false)
+            .redirect(redirect::Policy::none())
+            .resolve_to_addrs(&host, &addrs);
+        builder = if url.scheme() == "https" {
+            builder.https_only(true)
+        } else {
+            builder.no_proxy()
+        };
+        let client = builder
+            .build()
+            .map_err(|_| TransportError::Offline("client unavailable".into()))?;
+        let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|_| refused())?;
+        let mut request = client.request(method, url);
+        for (name, value) in &req.headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        if let Some(body) = &req.body {
+            request = request.body(body.clone());
+        }
+        let response = request.send().map_err(|e| {
+            if e.is_connect() || e.is_builder() {
+                TransportError::Offline("connection failed".into())
+            } else {
+                TransportError::LostAfterSend("no response".into())
+            }
+        })?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect();
+        let mut body = Vec::new();
+        response
+            .take(MAX_MESSAGE_BYTES as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| TransportError::LostAfterSend("no response".into()))?;
+        if body.len() > MAX_MESSAGE_BYTES {
+            return Err(TransportError::ResponseTooLarge);
+        }
+        Ok(crate::http::HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+}
+
+impl crate::http::HttpTransport for PinnedHttps {
+    fn send(
+        &self,
+        req: &crate::http::HttpRequest,
+    ) -> Result<crate::http::HttpResponse, crate::http::TransportError> {
+        self.exchange(req, Duration::from_secs(30))
+    }
+
+    fn send_with_timeout(
+        &self,
+        req: &crate::http::HttpRequest,
+        timeout: Duration,
+    ) -> Result<crate::http::HttpResponse, crate::http::TransportError> {
+        self.exchange(req, timeout.min(Duration::from_secs(120)))
+    }
+}
+
 /// Resolves `url`'s host once and checks every address it gives. Plain HTTP must stay on this
 /// computer.
 fn resolve_checked(url: &Url) -> Result<Vec<SocketAddr>, RemoteError> {
@@ -161,7 +321,7 @@ fn resolve_checked(url: &Url) -> Result<Vec<SocketAddr>, RemoteError> {
     }
     if addrs.iter().any(|a| forbidden_ip(a.ip())) {
         return Err(RemoteError::Address(
-            "resolves to a link-local or unspecified address",
+            "resolves to a link-local, metadata or unspecified address",
         ));
     }
     if url.scheme() == "http" && !addrs.iter().all(|a| is_loopback_ip(a.ip())) {
@@ -251,12 +411,66 @@ struct SseStream {
     post_url: Url,
     waiting: Arc<Mutex<HashMap<String, Sender<Value>>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when the client is dropped: the reader thread stops and closes the stream.
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for SseStream {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// One server-sent event being put together line by line.
+#[derive(Default)]
+struct SseEvent {
+    event: String,
+    data: String,
+    any: bool,
+}
+
+impl SseEvent {
+    /// Takes one line (without its line ending). Returns the event an empty line completes.
+    fn line(&mut self, text: &str) -> Result<Option<(String, String)>, RemoteError> {
+        if text.is_empty() {
+            if !self.any {
+                return Ok(None);
+            }
+            let done = std::mem::take(self);
+            return Ok(Some((done.event, done.data)));
+        }
+        if text.starts_with(':') {
+            return Ok(None);
+        }
+        let (field, value) = text.split_once(':').unwrap_or((text, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => {
+                self.event = value.to_owned();
+                self.any = true;
+            }
+            "data" => {
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                if self.data.len() + value.len() > MAX_MESSAGE_BYTES {
+                    return Err(RemoteError::TooLarge);
+                }
+                self.data.push_str(value);
+                self.any = true;
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
 }
 
 /// A connected remote MCP server. Requests are sent one at a time.
 pub struct RemoteMcpClient {
     server: RemoteServer,
     url: Url,
+    /// The addresses `url`'s host was checked at; every connection is pinned to them.
+    addrs: Vec<SocketAddr>,
     client: Client,
     limits: RemoteLimits,
     session_id: Option<String>,
@@ -348,12 +562,16 @@ fn rpc_result(message: Value) -> Result<Value, RemoteError> {
     if let Some(error) = message.get("error") {
         return Err(RemoteError::Rpc {
             code: error["code"].as_i64().unwrap_or(0),
-            message: error["message"]
-                .as_str()
-                .unwrap_or("error")
-                .chars()
-                .take(500)
-                .collect(),
+            // The server's own words: secrets in them (a token it echoes back) are redacted.
+            message: tamma_core::redact::sanitize(
+                &error["message"]
+                    .as_str()
+                    .unwrap_or("error")
+                    .chars()
+                    .take(500)
+                    .collect::<String>(),
+                600,
+            ),
         });
     }
     message
@@ -395,6 +613,7 @@ impl RemoteMcpClient {
         let mut me = Self {
             server,
             url,
+            addrs,
             client,
             limits,
             session_id: None,
@@ -427,22 +646,28 @@ impl RemoteMcpClient {
         Ok(())
     }
 
+    /// The headers every request carries: the server's own, the bearer, and the session's.
+    fn header_pairs(&self, bearer: Option<&str>) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = self.server.headers.clone();
+        if let Some(token) = bearer {
+            pairs.push(("Authorization".into(), format!("Bearer {token}")));
+        }
+        if self.initialized {
+            pairs.push(("MCP-Protocol-Version".into(), PROTOCOL_VERSION.into()));
+        }
+        if let Some(id) = &self.session_id {
+            pairs.push(("Mcp-Session-Id".into(), id.clone()));
+        }
+        pairs
+    }
+
     fn with_headers(
         &self,
         mut request: reqwest::blocking::RequestBuilder,
         bearer: Option<&str>,
     ) -> reqwest::blocking::RequestBuilder {
-        for (name, value) in &self.server.headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        if let Some(token) = bearer {
-            request = request.header("Authorization", format!("Bearer {token}"));
-        }
-        if self.initialized {
-            request = request.header("MCP-Protocol-Version", PROTOCOL_VERSION);
-        }
-        if let Some(id) = &self.session_id {
-            request = request.header("Mcp-Session-Id", id.as_str());
+        for (name, value) in self.header_pairs(bearer) {
+            request = request.header(name, value);
         }
         request
     }
@@ -566,37 +791,134 @@ impl RemoteMcpClient {
         rpc_result(message)
     }
 
-    /// Opens the legacy transport's event stream and waits for the address to POST to.
+    /// Opens the legacy transport's event stream and waits for the address to POST to. The
+    /// reply's headers and the `endpoint` event must each come within `limits.request`; a
+    /// `401` refreshes the bearer once. The stream is read on its own thread, which stops (and
+    /// closes the stream) when the client is dropped or opening fails.
     fn open_sse(&mut self) -> Result<(), RemoteError> {
-        let bearer = self.server.bearer.as_ref().and_then(|b| b.bearer());
-        let request = self
-            .client
-            .get(self.url.clone())
-            .header("Accept", "text/event-stream");
-        let response = self
-            .with_headers(request, bearer.as_deref())
-            .send()
-            .map_err(map_send_error)?;
-        match response.status().as_u16() {
-            401 => return Err(RemoteError::Unauthorized),
-            s if !(200..300).contains(&s) => return Err(RemoteError::Http(s)),
-            _ => {}
+        let mut refreshed = false;
+        loop {
+            match self.open_sse_once() {
+                Err(RemoteError::Unauthorized)
+                    if !refreshed && self.server.bearer.as_ref().is_some_and(|b| b.refresh()) =>
+                {
+                    refreshed = true;
+                }
+                other => return other,
+            }
         }
+    }
+
+    fn open_sse_once(&mut self) -> Result<(), RemoteError> {
+        let bearer = self.server.bearer.as_ref().and_then(|b| b.bearer());
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in self.header_pairs(bearer.as_deref()) {
+            let (Ok(name), Ok(value)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(&value),
+            ) else {
+                return Err(RemoteError::Header("an invalid header".into()));
+            };
+            headers.insert(name, value);
+        }
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("text/event-stream"),
+        );
+        let host = self.url.host_str().unwrap_or_default().to_owned();
+        let mut builder = reqwest::Client::builder()
+            .user_agent(concat!("Tamma Desktop/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(self.limits.connect)
+            .referer(false)
+            .redirect(redirect::Policy::none())
+            .resolve_to_addrs(&host, &self.addrs);
+        builder = if self.url.scheme() == "http" {
+            builder.no_proxy()
+        } else {
+            builder.https_only(true)
+        };
+        let client = builder.build().map_err(|_| RemoteError::Unreachable)?;
+        let request = client.get(self.url.clone()).headers(headers);
+        let header_wait = self.limits.request;
+
+        let (opened_tx, opened_rx) = mpsc::channel::<Result<(), RemoteError>>();
         let (endpoint_tx, endpoint_rx) = mpsc::channel::<String>();
         let waiting: Arc<Mutex<HashMap<String, Sender<Value>>>> = Arc::default();
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (w, c) = (waiting.clone(), closed.clone());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (w, c, st) = (waiting.clone(), closed.clone(), stop.clone());
         std::thread::Builder::new()
             .name("tamma-mcp-sse".into())
             .spawn(move || {
-                let mut reader = BufReader::new(response);
-                let mut endpoint = Some(endpoint_tx);
-                loop {
-                    // The budget is per message: the stream itself lives as long as the session.
-                    let mut budget = MAX_MESSAGE_BYTES * 2;
-                    match read_event(&mut reader, &mut budget) {
-                        Ok(Some((event, data))) => {
-                            if event == "endpoint" {
+                use std::sync::atomic::Ordering;
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = opened_tx.send(Err(RemoteError::Unreachable));
+                    c.store(true, Ordering::SeqCst);
+                    return;
+                };
+                let w2 = w.clone();
+                runtime.block_on(async move {
+                    let w = w2;
+                    let mut response = match tokio::time::timeout(header_wait, request.send()).await
+                    {
+                        Err(_) => {
+                            let _ = opened_tx.send(Err(RemoteError::Timeout));
+                            return;
+                        }
+                        Ok(Err(e)) => {
+                            let _ = opened_tx.send(Err(if e.is_timeout() {
+                                RemoteError::Timeout
+                            } else {
+                                RemoteError::Unreachable
+                            }));
+                            return;
+                        }
+                        Ok(Ok(response)) => response,
+                    };
+                    match response.status().as_u16() {
+                        401 => {
+                            let _ = opened_tx.send(Err(RemoteError::Unauthorized));
+                            return;
+                        }
+                        s if !(200..300).contains(&s) => {
+                            let _ = opened_tx.send(Err(RemoteError::Http(s)));
+                            return;
+                        }
+                        _ => {}
+                    }
+                    if opened_tx.send(Ok(())).is_err() {
+                        return;
+                    }
+                    let mut endpoint = Some(endpoint_tx);
+                    let mut pending: Vec<u8> = Vec::new();
+                    let mut event = SseEvent::default();
+                    // A short wait between checks of `stop`: reading a chunk can be given up
+                    // and tried again without losing anything.
+                    'read: while !st.load(Ordering::SeqCst) {
+                        let chunk = match tokio::time::timeout(
+                            Duration::from_millis(200),
+                            response.chunk(),
+                        )
+                        .await
+                        {
+                            Err(_) => continue,
+                            Ok(Ok(Some(chunk))) => chunk,
+                            Ok(Ok(None) | Err(_)) => break,
+                        };
+                        pending.extend_from_slice(&chunk);
+                        while let Some(at) = pending.iter().position(|b| *b == b'\n') {
+                            let line: Vec<u8> = pending.drain(..=at).collect();
+                            let text = String::from_utf8_lossy(&line);
+                            let Ok(done) = event.line(text.trim_end_matches(['\r', '\n'])) else {
+                                break 'read;
+                            };
+                            let Some((name, data)) = done else {
+                                continue;
+                            };
+                            if name == "endpoint" {
                                 if let Some(tx) = endpoint.take() {
                                     let _ = tx.send(data);
                                 }
@@ -618,28 +940,42 @@ impl RemoteMcpClient {
                                 }
                             }
                         }
-                        Ok(None) | Err(_) => break,
+                        if pending.len() > MAX_MESSAGE_BYTES {
+                            break;
+                        }
                     }
-                }
-                c.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // `response` drops here: the stream's connection is closed.
+                });
+                c.store(true, Ordering::SeqCst);
                 w.lock().unwrap_or_else(|p| p.into_inner()).clear();
             })
             .map_err(|_| RemoteError::Unreachable)?;
+        let fail = |e: RemoteError| {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            e
+        };
+        opened_rx
+            .recv_timeout(header_wait + Duration::from_secs(1))
+            .map_err(|_| fail(RemoteError::Timeout))?
+            .map_err(fail)?;
         let endpoint = endpoint_rx
             .recv_timeout(self.limits.request)
-            .map_err(|_| RemoteError::Protocol("the stream named no endpoint"))?;
+            .map_err(|_| fail(RemoteError::Protocol("the stream named no endpoint")))?;
         let post_url = self
             .url
             .join(endpoint.trim())
-            .map_err(|_| RemoteError::Protocol("an invalid endpoint"))?;
-        // The messages go to the same server the stream came from, never elsewhere.
+            .map_err(|_| fail(RemoteError::Protocol("an invalid endpoint")))?;
+        // The messages go to the same server the stream came from, never elsewhere, at an
+        // address that passes the same checks (no user info, no fragment).
         if post_url.origin() != self.url.origin() {
-            return Err(RemoteError::Protocol("an endpoint on another origin"));
+            return Err(fail(RemoteError::Protocol("an endpoint on another origin")));
         }
+        let post_url = validate_url(post_url.as_str()).map_err(fail)?;
         self.sse = Some(SseStream {
             post_url,
             waiting,
             closed,
+            stop,
         });
         Ok(())
     }

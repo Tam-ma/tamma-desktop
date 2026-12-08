@@ -2525,6 +2525,7 @@ export const en = {
   "mcp.turnOff": "Turn off",
   "mcp.turnOn": "Turn on",
   "mcp.empty": "No MCP servers yet. Add one, or import the JSON you use with another tool.",
+  "mcp.retry": "Retry",
   "mcp.limit": "You've added the most servers Tamma allows ({max}). Remove one to add another.",
   "mcp.announce.added": "added",
   "mcp.announce.saved": "saved",

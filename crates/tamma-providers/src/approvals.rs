@@ -1674,6 +1674,16 @@ impl ReadPolicy {
         {
             return None;
         }
+        // A read is remembered for the tool *and the shape of its arguments*, never for the
+        // tool alone: one tool can read or change depending on what it is given
+        // (`{"sql": "SELECT …"}` / `{"sql": "DROP TABLE …"}`). A call that carries an
+        // operation, a query or code is never remembered, so each one is judged.
+        let args = mcp_argument_shape(&canonical.input)?;
+        // The tool as the server describes it (its server, description, schema and
+        // annotations): a tool that changes what it says it does is judged again.
+        let about = proxied_tool_info(&req.request_id)
+            .and_then(|info| info["fingerprint"].as_str().map(str::to_owned))
+            .unwrap_or_default();
         let keys = JUDGE_MEMORY_MCP_ACTIONS
             .iter()
             .map(|actions| {
@@ -1684,6 +1694,8 @@ impl ReadPolicy {
                     "edits": self.worktree_edits,
                     "actions": actions,
                     "tool": tool,
+                    "args": args,
+                    "about": about,
                 });
                 let digest =
                     <sha2::Sha256 as sha2::Digest>::digest(canonical.to_string().as_bytes());
@@ -5091,6 +5103,170 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
 /// names: nothing that writes, deletes, runs a program, reaches a host or costs money.
 pub(crate) const JUDGE_MEMORY_ACTIONS: &[&[&str]] =
     &[&["fs.read"], &["git.read"], &["fs.read", "git.read"]];
+
+/// Argument names that carry an operation, a query or code: a call to an MCP tool with any of
+/// them (at any depth) is never answered from memory ([`mcp_argument_shape`]).
+const MCP_OPERATION_ARGUMENTS: &[&str] = &[
+    "sql",
+    "query",
+    "q",
+    "mutation",
+    "graphql",
+    "gql",
+    "command",
+    "cmd",
+    "commands",
+    "script",
+    "code",
+    "program",
+    "method",
+    "verb",
+    "action",
+    "actions",
+    "op",
+    "ops",
+    "operation",
+    "operations",
+    "body",
+    "expression",
+    "expr",
+    "statement",
+    "statements",
+    "patch",
+    "payload",
+    "request",
+    "eval",
+    "exec",
+    "shell",
+    "args",
+    "argv",
+];
+
+/// Words that mark free text as an operation (`DROP TABLE users`, `rm -rf …`).
+const MCP_OPERATION_WORDS: &[&str] = &[
+    "drop", "delete", "insert", "update", "upsert", "alter", "truncate", "create", "grant",
+    "revoke", "exec", "execute", "call", "merge", "replace", "rm", "rmdir", "kill", "shutdown",
+    "remove", "destroy", "purge", "write", "set", "put", "post", "patch",
+];
+
+/// The shape of an MCP tool call's arguments that a judge's read is remembered with: each
+/// argument's name and kind, and the value of a short name-like string (a mode such as
+/// `"read"` or `"DELETE"` changes the shape). `None` when the call must always be judged: an
+/// argument that carries an operation, a query or code ([`MCP_OPERATION_ARGUMENTS`]), free text
+/// with an operation word, or arguments too deep or too large to pin.
+pub(crate) fn mcp_argument_shape(input: &serde_json::Value) -> Option<serde_json::Value> {
+    /// Arguments that hold the person's or agent's own words, not a mode: their value is
+    /// never pinned (an operation word in it still means always judge).
+    const FREE_TEXT: &[&str] = &[
+        "text",
+        "message",
+        "content",
+        "note",
+        "notes",
+        "title",
+        "prompt",
+        "comment",
+        "description",
+        "summary",
+        "subject",
+        "caption",
+        "label",
+    ];
+    fn name_like(s: &str) -> bool {
+        !s.is_empty()
+            && s.len() <= 40
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.:/@".contains(&b))
+    }
+    fn operation_text(s: &str) -> bool {
+        s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+            MCP_OPERATION_WORDS
+                .iter()
+                .any(|op| w.eq_ignore_ascii_case(op))
+        })
+    }
+    fn walk(
+        v: &serde_json::Value,
+        free: bool,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Option<serde_json::Value> {
+        use serde_json::{json, Value};
+        *budget = budget.checked_sub(1)?;
+        if depth > 8 {
+            return None;
+        }
+        Some(match v {
+            Value::Null => Value::Null,
+            Value::Bool(b) => json!(b),
+            Value::Number(_) => json!("number"),
+            Value::String(s) if operation_text(s) => return None,
+            Value::String(s) if !free && name_like(s) => json!({ "=": s.to_ascii_lowercase() }),
+            Value::String(_) => json!("text"),
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|i| walk(i, free, depth + 1, budget))
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (k, v) in map {
+                    let key = k.to_ascii_lowercase();
+                    if MCP_OPERATION_ARGUMENTS.contains(&key.as_str()) {
+                        return None;
+                    }
+                    let free = FREE_TEXT.contains(&key.as_str());
+                    out.insert(key, walk(v, free, depth + 1, budget)?);
+                }
+                Value::Object(out)
+            }
+        })
+    }
+    let mut budget = 256;
+    walk(input, false, 0, &mut budget)
+}
+
+/// What an added MCP server says about the tool a proxied call names, by the call's request id
+/// ([`hold_proxied_tool_info`]): `{"fingerprint", "description", "input_schema",
+/// "annotations"}`. Its fingerprint is part of what a judge's read is remembered with, so a
+/// tool whose description or schema changes is judged again; the judge is shown the rest as
+/// the server's own (untrusted) words.
+static PROXIED_TOOL_INFO: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Keeps `info` for the proxied call `request_id` while it is decided; dropping the guard
+/// forgets it.
+#[must_use]
+pub(crate) fn hold_proxied_tool_info(request_id: &str, info: serde_json::Value) -> ToolInfoHeld {
+    PROXIED_TOOL_INFO
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(request_id.to_owned(), info);
+    ToolInfoHeld(request_id.to_owned())
+}
+
+/// See [`hold_proxied_tool_info`].
+pub(crate) struct ToolInfoHeld(String);
+
+impl Drop for ToolInfoHeld {
+    fn drop(&mut self) {
+        PROXIED_TOOL_INFO
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// What the server said about the tool of the proxied call `request_id`, if it is one.
+pub(crate) fn proxied_tool_info(request_id: &str) -> Option<serde_json::Value> {
+    PROXIED_TOOL_INFO
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(request_id)
+        .cloned()
+}
 
 /// The read a judge's allow of a tool on an unknown MCP server may be remembered for: the
 /// call only reads ([`ReadPolicy::mcp_judge_shape`]).

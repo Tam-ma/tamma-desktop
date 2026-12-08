@@ -2526,6 +2526,7 @@ export const ar: Record<MessageKey, string> = {
   "mcp.turnOff": "إيقاف",
   "mcp.turnOn": "تشغيل",
   "mcp.empty": "لا توجد خوادم MCP بعد. أضف خادمًا، أو استورد ملف JSON الذي تستخدمه مع أداة أخرى.",
+  "mcp.retry": "إعادة المحاولة",
   "mcp.limit": "أضفت أكبر عدد من الخوادم يسمح به Tamma ({max}). أزل خادمًا لإضافة آخر.",
   "mcp.announce.added": "تمت الإضافة",
   "mcp.announce.saved": "تم الحفظ",

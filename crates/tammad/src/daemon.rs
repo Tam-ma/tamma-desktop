@@ -1069,6 +1069,8 @@ async fn cleanup_failed_start(
     }
     let pty = state.pty.clone();
     let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
+    let mcp = state.mcp_servers.clone();
+    let _ = tokio::task::spawn_blocking(move || mcp.shutdown()).await;
     if let Some(wf) = state.workflows.clone() {
         let _ = tokio::task::spawn_blocking(move || wf.flush()).await;
     }
@@ -2096,6 +2098,10 @@ async fn serve(
     // Stop owned terminals (and record their exits) before the store closes.
     let pty = state.pty.clone();
     let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
+    // Close the added MCP servers' connections (a command server is stopped) and any browser
+    // sign-in still waiting.
+    let mcp = state.mcp_servers.clone();
+    let _ = tokio::task::spawn_blocking(move || mcp.shutdown()).await;
     // Restart recovery and the schedule ticker finish first (the ticker stops at shutdown), so
     // they neither write the stores nor call out once this daemon has stopped.
     if let Some(mut background) = workflow_background {

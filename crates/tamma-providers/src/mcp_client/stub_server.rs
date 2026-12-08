@@ -7,7 +7,8 @@
 //!
 //! Tools: `echo` (`{text}` → `echo:<text>`), `read_secret` (the `STUB_SECRET` variable the
 //! server was given, to prove it reached only this process and is scrubbed from replies),
-//! `fail` (an error result) and `add_note` (`{text}`).
+//! `fail` (an error result) and `add_note` (`{text}`). A call to the unlisted `hang` is never
+//! answered.
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
@@ -37,6 +38,7 @@ pub fn answer(msg: &Value) -> Option<Value> {
             {"name": "add_note", "description": "Adds a note.",
              "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}},
         ]}),
+        "tools/call" if msg["params"]["name"] == "hang" => return None,
         "tools/call" => {
             let args = &msg["params"]["arguments"];
             match msg["params"]["name"].as_str().unwrap_or_default() {

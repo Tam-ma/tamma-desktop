@@ -139,8 +139,48 @@ enum Shape {
     Worktree,
     /// OpenCode's loop guard: it asks again about a call it already made.
     Repeat,
+    /// A Codex MCP tool call, `mcp:<server>/<tool>`.
+    CodexMcp,
+    /// One of Tamma's own MCP tools, named the harness's way: judged as
+    /// `mcp__tamma__<tool>`, the name the matrix reads.
+    TammaMcp(&'static str),
     Fixed(&'static str),
     Unseen(&'static str),
+}
+
+/// The tools of Tamma's own MCP server (`tamma`), through which an agent reaches the MCP
+/// servers the person added. Claude Code and Pi name them `mcp__tamma__<tool>`.
+pub const TAMMA_MCP_TOOLS: &[&str] = &[
+    "tamma_mcp_list_servers",
+    "tamma_mcp_list_tools",
+    "tamma_mcp_call",
+];
+
+/// The prefix OpenCode's name for Tamma's server starts with: the driver registers it per
+/// thread as `tamma-mcp-<thread>` (see `opencode_mcp_config`).
+const OPENCODE_TAMMA_SERVER: &str = "tamma-mcp-";
+
+/// One of Tamma's own tools as OpenCode names an MCP tool, `<server>_<tool>`, on Tamma's
+/// per-thread server `tamma-mcp-<thread>`. The thread part is the driver's slug (letters,
+/// digits, `-` and `_`, at most 40). No other server's tool is one of Tamma's.
+fn opencode_tamma_tool(name: &str) -> Option<&'static str> {
+    let rest = name.strip_prefix(OPENCODE_TAMMA_SERVER)?;
+    TAMMA_MCP_TOOLS.iter().copied().find(|tool| {
+        rest.strip_suffix(tool)
+            .and_then(|r| r.strip_suffix('_'))
+            .is_some_and(|thread| {
+                !thread.is_empty()
+                    && thread.len() <= 40
+                    && thread
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+    })
+}
+
+/// A Codex MCP tool call (`mcp:<server>/<tool>`), as Codex's tool items name it.
+fn codex_mcp_call(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix("mcp:")?.split_once('/')
 }
 
 /// The tool names `set` reports. A name outside them is no tool of that harness.
@@ -194,6 +234,9 @@ fn claude_shape(name: &str) -> Option<Shape> {
 }
 
 fn codex_shape(name: &str) -> Option<Shape> {
+    if codex_mcp_call(name).is_some() {
+        return Some(Shape::CodexMcp);
+    }
     Some(match name {
         "shell" | "apply_patch" => Shape::Native,
         "permissions" => Shape::Unseen(crate::approvals::SANDBOX_OFF_ACTION),
@@ -202,6 +245,9 @@ fn codex_shape(name: &str) -> Option<Shape> {
 }
 
 fn opencode_shape(name: &str) -> Option<Shape> {
+    if let Some(tool) = opencode_tamma_tool(name) {
+        return Some(Shape::TammaMcp(tool));
+    }
     Some(match name {
         "bash" => Shape::Shell(false),
         "read" | "lsp" => Shape::Read,
@@ -222,6 +268,11 @@ fn opencode_shape(name: &str) -> Option<Shape> {
 }
 
 fn pi_shape(name: &str) -> Option<Shape> {
+    // Tamma's Pi extension (`pi_mcp_bridge.mjs`) registers each MCP tool as
+    // `mcp__<server>__<tool>`, Claude Code's form.
+    if name.starts_with("mcp__") {
+        return Some(Shape::Native);
+    }
     Some(match name {
         "read" => Shape::Read,
         "bash" => Shape::Shell(false),
@@ -321,6 +372,16 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
     let input = &req.input;
     match shape {
         Shape::Native => ToolAction::Request(Cow::Borrowed(req)),
+        Shape::TammaMcp(tool) => request(req, &format!("mcp__tamma__{tool}"), input.clone()),
+        Shape::CodexMcp => {
+            let (server, tool) = codex_mcp_call(&req.tool_name).unwrap_or_default();
+            mcp_call(
+                req,
+                Some(server.to_owned()),
+                Some(tool.to_owned()),
+                input.clone(),
+            )
+        }
         Shape::Fixed(id) => fixed(id),
         Shape::Unseen(id) => unseen(id),
         Shape::Read => match paths(input, true).as_slice() {

@@ -4944,6 +4944,20 @@ fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
             }
             ""
         }
+        DaemonOp::McpServersImport { json } => {
+            // The pasted file is full of values; any of them echoed back is redacted, and so
+            // is anything shaped like a key.
+            err.message = tamma_core::redact::redact(&err.message);
+            for line in json.0.lines() {
+                for piece in line.split('"') {
+                    let piece = piece.trim();
+                    if piece.len() >= 12 && err.message.contains(piece) {
+                        err.message = err.message.replace(piece, "[redacted]");
+                    }
+                }
+            }
+            ""
+        }
         _ => "",
     };
     if !raw.is_empty() && err.message.contains(raw) {
@@ -7362,6 +7376,26 @@ mod tests {
             assert_eq!(params, json!({}));
             assert!(op(json!({ "op": name, "key": "x" })).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn an_mcp_import_error_never_repeats_a_pasted_value_or_a_key() {
+        let value = "pasted-value-not-a-key-0042";
+        let token = ["ghp", "fixtureFixtureFixture0123456789ab"].join("_");
+        let doc = json!({"mcpServers": {"x": {"command": "srv",
+                         "env": {"A": value, "B": token}}}})
+        .to_string();
+        let import = op(json!({ "op": "mcp_servers_import", "json": doc })).unwrap();
+        let scrubbed = scrub_op_error(
+            &import,
+            CommandError {
+                code: "MCP.INVALID".into(),
+                message: format!("x: bad value {value} or {token}"),
+            },
+        );
+        assert!(!scrubbed.message.contains(value), "{}", scrubbed.message);
+        assert!(!scrubbed.message.contains(&token), "{}", scrubbed.message);
+        assert!(scrubbed.message.starts_with("x: bad value"));
     }
 
     #[test]

@@ -366,3 +366,262 @@ fn events_are_read_and_bounded() {
         Err(RemoteError::TooLarge)
     );
 }
+
+#[test]
+fn cloud_metadata_and_nat64_link_local_addresses_are_refused() {
+    for bad in [
+        "100.100.100.200",
+        "fd00:ec2::254",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b::ffff:ffff",
+        "::ffff:100.100.100.200",
+    ] {
+        assert!(forbidden_ip(bad.parse().unwrap()), "{bad}");
+    }
+    for ok in [
+        "8.8.8.8",
+        "64:ff9b::808:808",
+        "100.64.0.1",
+        "fd12::1",
+        "10.0.0.5",
+    ] {
+        assert!(!forbidden_ip(ok.parse().unwrap()), "{ok}");
+    }
+    for bad in [
+        "https://100.100.100.200/latest/meta-data",
+        "https://[fd00:ec2::254]/latest/meta-data",
+        "https://[64:ff9b::a9fe:a9fe]/x",
+    ] {
+        assert!(validate_url(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn sign_in_addresses_are_https_and_off_this_computer() {
+    assert!(oauth_url_ok("https://auth.example.com/token", false));
+    for bad in [
+        "http://auth.example.com/token",
+        "https://127.0.0.1:8443/token",
+        "https://localhost/token",
+        "https://a.localhost/token",
+        "https://[::1]/token",
+        "https://169.254.169.254/token",
+        "https://user@auth.example.com/token",
+    ] {
+        assert!(!oauth_url_ok(bad, false), "{bad}");
+    }
+    assert!(oauth_url_ok("https://127.0.0.1:8443/token", true));
+}
+
+fn oauth_url_ok(raw: &str, loopback_ok: bool) -> bool {
+    sign_in_url_ok(raw, loopback_ok)
+}
+
+#[test]
+fn the_sign_in_client_refuses_addresses_before_connecting() {
+    use crate::http::{HttpRequest, HttpTransport};
+    // A listener on this computer that must never be reached.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let pinned = PinnedHttps::default();
+    for url in [
+        format!("https://127.0.0.1:{port}/token"),
+        format!("https://localhost:{port}/token"),
+        format!("http://127.0.0.1:{port}/token"),
+        "https://169.254.169.254/latest".to_owned(),
+        "https://[fd00:ec2::254]/latest".to_owned(),
+        "http://example.com/token".to_owned(),
+    ] {
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: url.clone(),
+            headers: vec![],
+            body: None,
+        };
+        assert!(pinned.send(&req).is_err(), "{url}");
+    }
+    assert!(
+        listener.accept().is_err(),
+        "a refused address was connected to"
+    );
+}
+
+#[test]
+fn a_server_error_message_never_carries_a_secret() {
+    let token = ["sk", "ant", "api03", "abcdefghijklmnopqrstuvwxyz0123456789"].join("-");
+    let err = rpc_result(json!({
+        "jsonrpc": "2.0", "id": 1,
+        "error": {"code": -32000, "message": format!("bad key {token}")},
+    }))
+    .unwrap_err();
+    let RemoteError::Rpc { message, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert!(!message.contains(&token), "{message}");
+    assert!(!err.to_string().contains(&token));
+}
+
+/// A server that accepts the connection and reads the request but never answers.
+fn silent() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/sse",
+        listener.local_addr().unwrap().port()
+    );
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = read_request(&mut stream);
+            held.push(stream);
+        }
+    });
+    url
+}
+
+fn quick() -> RemoteLimits {
+    RemoteLimits {
+        connect: Duration::from_secs(2),
+        request: Duration::from_millis(400),
+        call: Duration::from_secs(2),
+    }
+}
+
+#[test]
+fn an_sse_server_that_never_answers_times_out() {
+    let started = Instant::now();
+    let err = RemoteMcpClient::connect(
+        RemoteServer {
+            url: silent(),
+            kind: RemoteKind::Sse,
+            headers: vec![],
+            bearer: None,
+        },
+        quick(),
+    )
+    .unwrap_err();
+    assert_eq!(err, RemoteError::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A legacy server like [`legacy`] that refuses the first `deny` stream requests with `401`
+/// and reports when the client closes its stream.
+fn legacy_watched(
+    endpoint: &'static str,
+    deny: usize,
+) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<Seen>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/sse",
+        listener.local_addr().unwrap().port()
+    );
+    let closed = Arc::new(AtomicUsize::new(0));
+    let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let (closed2, log) = (closed.clone(), seen.clone());
+    std::thread::spawn(move || {
+        let stream_out: Arc<Mutex<Option<TcpStream>>> = Arc::default();
+        let mut denied = 0;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let Some(req) = read_request(&mut stream) else {
+                continue;
+            };
+            log.lock().unwrap().push(req.clone());
+            if req.method == "GET" && req.path == "/sse" {
+                if denied < deny {
+                    denied += 1;
+                    reply(&mut stream, 401, "text/plain", "", "");
+                    continue;
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: endpoint\ndata: {endpoint}\n\n"
+                );
+                let _ = stream.flush();
+                let mut watch = stream.try_clone().unwrap();
+                let c = closed2.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 64];
+                    loop {
+                        match watch.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    c.fetch_add(1, Ordering::SeqCst);
+                });
+                *stream_out.lock().unwrap() = Some(stream);
+                continue;
+            }
+            reply(&mut stream, 202, "text/plain", "", "");
+            if req.body.get("id").is_some() {
+                if let Some(out) = stream_out.lock().unwrap().as_mut() {
+                    let _ = write!(out, "event: message\ndata: {}\n\n", answer(&req.body));
+                    let _ = out.flush();
+                }
+            }
+        }
+    });
+    (url, closed, seen)
+}
+
+#[test]
+fn dropping_an_sse_client_closes_its_stream_and_stops_its_reader() {
+    let (url, closed, _) = legacy_watched("/messages?session=1", 0);
+    let mut client = RemoteMcpClient::connect(
+        RemoteServer {
+            url,
+            kind: RemoteKind::Sse,
+            headers: vec![],
+            bearer: None,
+        },
+        quick(),
+    )
+    .unwrap();
+    // An idle stream outlives the read timeout: the reader keeps waiting.
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(client.list_tools(10).unwrap()[0]["name"], "echo");
+    assert_eq!(closed.load(Ordering::SeqCst), 0);
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while closed.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(closed.load(Ordering::SeqCst), 1, "the stream was left open");
+}
+
+#[test]
+fn an_sse_stream_refused_with_401_refreshes_the_sign_in_once() {
+    let (url, _, seen) = legacy_watched("/messages?session=1", 1);
+    let token = Arc::new(Token {
+        current: Mutex::new("old".into()),
+        refreshed: AtomicUsize::new(0),
+    });
+    let client = exercise(url, RemoteKind::Sse, Some(token.clone()));
+    assert_eq!(token.refreshed.load(Ordering::SeqCst), 1);
+    drop(client);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].header("authorization"), Some("Bearer old"));
+    assert_eq!(seen[1].header("authorization"), Some("Bearer fresh"));
+}
+
+#[test]
+fn an_sse_endpoint_with_a_fragment_is_refused() {
+    let url = legacy("/messages#elsewhere");
+    let err = RemoteMcpClient::connect(
+        RemoteServer {
+            url,
+            kind: RemoteKind::Sse,
+            headers: vec![],
+            bearer: None,
+        },
+        quick(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, RemoteError::Address(_)), "{err:?}");
+}

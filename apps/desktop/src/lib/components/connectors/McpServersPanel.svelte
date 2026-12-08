@@ -68,7 +68,10 @@
   let importError = $state<string | null>(null);
   let importResult = $state<{ added: string[]; skipped: { name: string; reason: string }[] } | null>(null);
   let importing = $state(false);
-  let busy = $state<string | null>(null);
+  /** What each server is doing right now, so one server's action never relabels another's buttons. */
+  type RowAction = "test" | "toggle" | "remove" | "signIn" | "cancelSignIn" | "signOut";
+  let pending = $state<Record<string, RowAction>>({});
+  let retrying = $state(false);
   let confirmRemove = $state<string | null>(null);
   let rowErrors = $state<Record<string, string>>({});
   let tests = $state<Record<string, { tools: string[] } | { error: string }>>({});
@@ -179,26 +182,38 @@
     }
   }
 
-  async function act(name: string, action: () => Promise<void>): Promise<void> {
-    busy = name;
+  async function act(name: string, kind: RowAction, action: () => Promise<void>): Promise<void> {
+    if (pending[name]) return;
+    pending = { ...pending, [name]: kind };
     rowErrors = { ...rowErrors, [name]: "" };
     try {
       await action();
     } catch (e) {
       rowErrors = { ...rowErrors, [name]: sanitizeConnectorError(e) };
     } finally {
-      busy = null;
+      const { [name]: _done, ...rest } = pending;
+      pending = rest;
+    }
+  }
+
+  async function retryLoad(): Promise<void> {
+    retrying = true;
+    try {
+      await load();
+      if (loadError === null) void loadKeyStore();
+    } finally {
+      retrying = false;
     }
   }
 
   const setEnabled = (v: McpServerView, enabled: boolean) =>
-    act(v.name, async () => {
+    act(v.name, "toggle", async () => {
       const next = normalizeMcpServer(await call({ op: "mcp_server_set_enabled", name: v.name, enabled }));
       if (next) replace(next);
     });
 
   const remove = (v: McpServerView) =>
-    act(v.name, async () => {
+    act(v.name, "remove", async () => {
       confirmRemove = null;
       await call({ op: "mcp_server_remove", name: v.name });
       if (list) list.servers = list.servers.filter((s) => s.name !== v.name);
@@ -208,7 +223,7 @@
     });
 
   const test = (v: McpServerView) =>
-    act(v.name, async () => {
+    act(v.name, "test", async () => {
       try {
         tests = { ...tests, [v.name]: { tools: normalizeTools(await call({ op: "mcp_server_test", name: v.name })) } };
       } catch (e) {
@@ -218,7 +233,7 @@
     });
 
   const signIn = (v: McpServerView) =>
-    act(v.name, async () => {
+    act(v.name, "signIn", async () => {
       const raw = await call({ op: "mcp_server_oauth_start", name: v.name });
       const url = mcpAuthorizeUrl(raw);
       await load();
@@ -230,13 +245,13 @@
     });
 
   const cancelSignIn = (v: McpServerView) =>
-    act(v.name, async () => {
+    act(v.name, "cancelSignIn", async () => {
       await call({ op: "mcp_server_oauth_cancel", name: v.name });
       await load();
     });
 
   const signOut = (v: McpServerView) =>
-    act(v.name, async () => {
+    act(v.name, "signOut", async () => {
       await call({ op: "mcp_server_oauth_disconnect", name: v.name });
       await load();
     });
@@ -325,7 +340,12 @@
   </div>
 
   {#if keyStore === false}<p class="text-xs text-warn" role="note" data-testid="mcp-no-key-store">{NO_KEY_STORE_NOTE}</p>{/if}
-  {#if loadError}<p class="text-xs text-warn" role="alert" data-testid="mcp-load-error">{i18n.t("connectors.loadError", { reason: loadError })}</p>{/if}
+  {#if loadError}
+    <div class="flex flex-wrap items-center gap-2">
+      <p class="text-xs text-warn" role="alert" data-testid="mcp-load-error">{i18n.t("connectors.loadError", { reason: loadError })}</p>
+      <button type="button" class="btn btn-sm" disabled={retrying} onclick={() => void retryLoad()} data-testid="mcp-retry"><Icon name="refresh" size={12} />{i18n.t("mcp.retry")}</button>
+    </div>
+  {/if}
   {#if atLimit}<p class="text-xs text-muted" role="note">{i18n.t("mcp.limit", { max: list?.maxServers ?? 32 })}</p>{/if}
 
   {#if draft}
@@ -378,7 +398,7 @@
         <legend class="mb-1 font-medium text-fg">{i18n.t(header ? "mcp.field.headers" : "mcp.field.env")}</legend>
         {#each rows(d) as r, i (i)}
           <div class="flex flex-wrap items-center gap-2" data-testid="mcp-row-{i}">
-            <input {...plainText} class="field !w-48 font-mono" aria-label={i18n.t("mcp.row.name")} placeholder={header ? "X-Api-Key" : "API_TOKEN"} bind:value={r.name} oninput={() => nameTyped(r)} data-testid="mcp-row-name-{i}" />
+            <input {...plainText} class="field !w-48 font-mono" aria-label={i18n.t("mcp.row.name")} placeholder={header ? "X-Api-Key" : "API_TOKEN"} bind:value={r.name} disabled={r.mode === "saved"} oninput={() => nameTyped(r)} data-testid="mcp-row-name-{i}" />
             {#if r.mode === "saved"}
               <span class="flex min-w-0 flex-1 items-center gap-1.5 text-muted" data-testid="mcp-row-saved-{i}">
                 <Icon name="lock" size={12} class="shrink-0" /><span class="truncate">{savedWhere(r)}</span>
@@ -447,7 +467,7 @@
       {#if importResult}
         <div class="flex flex-col gap-1" role="status" data-testid="mcp-import-result">
           <p class="text-ok">{i18n.t("mcp.import.added", { count: importResult.added.length })}</p>
-          {#each importResult.skipped as sk (sk.name)}
+          {#each importResult.skipped as sk, i (`${sk.name}:${i}`)}
             <p class="text-warn" data-testid="mcp-import-skipped-{sk.name}">{i18n.t("mcp.import.skipped", { name: sk.name, reason: sk.reason })}</p>
           {/each}
         </div>
@@ -497,29 +517,29 @@
             <div class="flex flex-wrap items-center gap-2 text-2xs" data-testid="mcp-oauth-{v.name}">
               {#if v.signIn === "waiting"}
                 <span class="text-muted" role="status">{i18n.t("mcp.oauth.waiting")}</span>
-                <button type="button" class="btn btn-sm btn-ghost" disabled={busy === v.name} onclick={() => void cancelSignIn(v)} data-testid="mcp-oauth-cancel-{v.name}">{i18n.t("common.cancel")}</button>
+                <button type="button" class="btn btn-sm btn-ghost" disabled={pending[v.name] !== undefined} onclick={() => void cancelSignIn(v)} data-testid="mcp-oauth-cancel-{v.name}">{i18n.t("common.cancel")}</button>
               {:else if v.signedIn}
                 <span class="chip !h-5 text-ok">{i18n.t("mcp.oauth.signedIn")}</span>
-                <button type="button" class="btn btn-sm btn-ghost text-muted hover:text-danger" disabled={busy === v.name} onclick={() => void signOut(v)} data-testid="mcp-oauth-out-{v.name}">{i18n.t("mcp.oauth.signOut")}</button>
+                <button type="button" class="btn btn-sm btn-ghost text-muted hover:text-danger" disabled={pending[v.name] !== undefined} onclick={() => void signOut(v)} data-testid="mcp-oauth-out-{v.name}">{i18n.t("mcp.oauth.signOut")}</button>
               {:else}
                 <span class="text-muted">{i18n.t("mcp.oauth.needed")}</span>
-                <button type="button" class="btn btn-sm" disabled={busy === v.name} onclick={() => void signIn(v)} data-testid="mcp-oauth-in-{v.name}">{i18n.t("mcp.oauth.signIn")}</button>
+                <button type="button" class="btn btn-sm" disabled={pending[v.name] !== undefined} onclick={() => void signIn(v)} data-testid="mcp-oauth-in-{v.name}">{i18n.t("mcp.oauth.signIn")}</button>
               {/if}
               {#if v.signIn === "failed" && v.signInError !== "cancelled"}<span class="text-danger">{i18n.t("mcp.oauth.failed")}</span>{/if}
             </div>
           {/if}
           {#if rowErrors[v.name]}<p class="text-2xs text-danger" role="alert">{rowErrors[v.name]}</p>{/if}
           <div class="flex flex-wrap items-center gap-2 pt-0.5">
-            <button type="button" class="btn btn-sm" disabled={busy === v.name || !v.enabled} onclick={() => void test(v)} data-testid="mcp-test-btn-{v.name}">
-              <Icon name="refresh" size={12} />{busy === v.name ? i18n.t("mcp.test.running") : i18n.t("mcp.test.run")}
+            <button type="button" class="btn btn-sm" disabled={pending[v.name] !== undefined || !v.enabled} onclick={() => void test(v)} data-testid="mcp-test-btn-{v.name}">
+              <Icon name="refresh" size={12} />{pending[v.name] === "test" ? i18n.t("mcp.test.running") : i18n.t("mcp.test.run")}
             </button>
-            <button type="button" class="btn btn-sm btn-ghost" disabled={busy === v.name} onclick={() => openEdit(v)} data-testid="mcp-edit-{v.name}">{i18n.t("mcp.edit")}</button>
-            <button type="button" class="btn btn-sm btn-ghost" disabled={busy === v.name} onclick={() => void setEnabled(v, !v.enabled)} data-testid="mcp-toggle-{v.name}">{i18n.t(v.enabled ? "mcp.turnOff" : "mcp.turnOn")}</button>
+            <button type="button" class="btn btn-sm btn-ghost" disabled={pending[v.name] !== undefined} onclick={() => openEdit(v)} data-testid="mcp-edit-{v.name}">{i18n.t("mcp.edit")}</button>
+            <button type="button" class="btn btn-sm btn-ghost" disabled={pending[v.name] !== undefined} onclick={() => void setEnabled(v, !v.enabled)} data-testid="mcp-toggle-{v.name}">{i18n.t(v.enabled ? "mcp.turnOff" : "mcp.turnOn")}</button>
             {#if confirmRemove === v.name}
-              <button type="button" class="btn btn-sm border-danger/50 text-danger" disabled={busy === v.name} onclick={() => void remove(v)} data-testid="mcp-remove-confirm-{v.name}">{i18n.t("mcp.removeConfirm")}</button>
+              <button type="button" class="btn btn-sm border-danger/50 text-danger" disabled={pending[v.name] !== undefined} onclick={() => void remove(v)} data-testid="mcp-remove-confirm-{v.name}">{i18n.t("mcp.removeConfirm")}</button>
               <button type="button" class="btn btn-sm btn-ghost" onclick={() => (confirmRemove = null)} data-testid="mcp-remove-cancel-{v.name}">{i18n.t("common.cancel")}</button>
             {:else}
-              <button type="button" class="btn btn-sm btn-ghost text-muted hover:text-danger" disabled={busy === v.name} onclick={() => (confirmRemove = v.name)} data-testid="mcp-remove-{v.name}">{i18n.t("mcp.remove")}</button>
+              <button type="button" class="btn btn-sm btn-ghost text-muted hover:text-danger" disabled={pending[v.name] !== undefined} onclick={() => (confirmRemove = v.name)} data-testid="mcp-remove-{v.name}">{i18n.t("mcp.remove")}</button>
             {/if}
           </div>
         </li>

@@ -24,6 +24,16 @@ class McpTransport extends DemoTransport {
   opened: string[] = [];
   importReply: unknown = { added: [{ name: "github" }], skipped: [{ name: "broken", reason: "LD_PRELOAD can't be set" }] };
   oauthUrl = "https://auth.example.com/authorize?state=fixture";
+  /** List calls that fail before the daemon answers. */
+  listFailures = 0;
+  /** Calls held until the test releases them, by `op:name`. */
+  held = new Map<string, () => void>();
+  hold = new Set<string>();
+
+  release(key: string): void {
+    this.held.get(key)?.();
+    this.held.delete(key);
+  }
 
   constructor() {
     super({ replyDelayMs: 0 });
@@ -41,6 +51,15 @@ class McpTransport extends DemoTransport {
     const op = command === "daemon_call" ? (args["op"] as Record<string, unknown>) : null;
     if (op && String(op["op"]).startsWith("mcp_")) {
       this.sent.push(structuredClone(op));
+      if (op["op"] === "mcp_servers_list" && this.listFailures > 0) {
+        this.listFailures -= 1;
+        throw new TransportError("DAEMON.INTERNAL", "the list could not be read");
+      }
+      const key = `${String(op["op"])}:${String(op["name"])}`;
+      if (this.hold.has(key)) {
+        this.hold.delete(key);
+        await new Promise<void>((resolve) => this.held.set(key, resolve));
+      }
       if (op["op"] === "mcp_servers_import") return this.importReply;
       if (op["op"] === "mcp_server_oauth_start") return { server: op["name"], url: this.oauthUrl };
       if (op["op"] === "mcp_server_test" && op["name"] === "issues") {
@@ -263,6 +282,97 @@ describe("Settings → MCP servers", () => {
     // The pasted text leaves the page once sent.
     expect(within(box).getByTestId("mcp-import-text")).toHaveValue("");
     expect(document.body.textContent).not.toContain(FAKE_PAT);
+  });
+
+  it("a saved secret keeps its name until it is replaced", async () => {
+    const user = userEvent.setup();
+    const t = new McpTransport();
+    const page = await openPage(t);
+    await user.click(within(page).getByTestId("mcp-edit-notes"));
+    const form = within(page).getByTestId("mcp-editor");
+    // Renaming a saved secret would ask to keep a value under a name it was never saved for.
+    expect(within(form).getByTestId("mcp-row-name-1")).toBeDisabled();
+    expect(within(form).getByTestId("mcp-row-name-0")).toBeEnabled();
+    await user.click(within(form).getByTestId("mcp-row-replace-1"));
+    const name = within(form).getByTestId("mcp-row-name-1");
+    expect(name).toBeEnabled();
+    await user.clear(name);
+    await user.type(name, "NOTES_API_KEY");
+    await user.type(within(form).getByTestId("mcp-row-value-1"), TYPED_SECRET);
+    await user.click(within(form).getByTestId("mcp-save"));
+    await waitFor(() => expect(t.sentOps("mcp_server_update")).toHaveLength(1));
+    expect((t.sentOps("mcp_server_update")[0]!["server"] as { env: unknown[] }).env[1]).toEqual({ name: "NOTES_API_KEY", value: TYPED_SECRET, secret: true });
+  });
+
+  it("each server's buttons show only that server's own action", async () => {
+    const user = userEvent.setup();
+    const t = new McpTransport();
+    t.hold.add("mcp_server_test:notes");
+    t.hold.add("mcp_server_set_enabled:issues");
+    const page = await openPage(t);
+    await user.click(within(page).getByTestId("mcp-test-btn-notes"));
+    await user.click(within(page).getByTestId("mcp-toggle-issues"));
+    await waitFor(() => expect(t.held.size).toBe(2));
+
+    expect(within(page).getByTestId("mcp-test-btn-notes").textContent?.trim()).toBe(en["mcp.test.running"]);
+    expect(within(page).getByTestId("mcp-toggle-notes").textContent?.trim()).toBe(en["mcp.turnOff"]);
+    // "Testing…" starts with "Test", so the labels are compared whole.
+    expect(within(page).getByTestId("mcp-test-btn-issues").textContent?.trim()).toBe(en["mcp.test.run"]);
+    expect(within(page).getByTestId("mcp-toggle-issues")).toHaveTextContent(en["mcp.turnOff"]);
+
+    // The toggle finishing on one server leaves the other's test running.
+    t.release("mcp_server_set_enabled:issues");
+    await waitFor(() => expect(within(page).getByTestId("mcp-server-issues").dataset["enabled"]).toBe("false"));
+    expect(within(page).getByTestId("mcp-test-btn-notes").textContent?.trim()).toBe(en["mcp.test.running"]);
+    expect(within(page).getByTestId("mcp-test-btn-notes")).toBeDisabled();
+
+    t.release("mcp_server_test:notes");
+    expect(await within(page).findByTestId("mcp-test-notes")).toHaveTextContent("Connected. 4 tools");
+    await waitFor(() => expect(within(page).getByTestId("mcp-test-btn-notes").textContent?.trim()).toBe(en["mcp.test.run"]));
+    expect(within(page).getByTestId("mcp-test-btn-notes")).toBeEnabled();
+  });
+
+  it("lists every skipped server of an import, even two with the same name", async () => {
+    const user = userEvent.setup();
+    const t = new McpTransport();
+    t.importReply = {
+      added: [],
+      skipped: [
+        { name: "broken", reason: "LD_PRELOAD can't be set" },
+        { name: "broken", reason: "the name is already used" },
+      ],
+    };
+    const page = await openPage(t);
+    await user.click(within(page).getByTestId("mcp-import-open"));
+    const box = within(page).getByTestId("mcp-import");
+    await user.click(within(box).getByTestId("mcp-import-text"));
+    await user.paste(JSON.stringify({ mcpServers: { broken: { command: "srv" } } }));
+    await user.click(within(box).getByTestId("mcp-import-submit"));
+    await within(box).findByTestId("mcp-import-result");
+    const skipped = within(box).getAllByTestId("mcp-import-skipped-broken");
+    expect(skipped).toHaveLength(2);
+    expect(skipped[0]).toHaveTextContent("LD_PRELOAD can't be set");
+    expect(skipped[1]).toHaveTextContent("the name is already used");
+  });
+
+  it("offers Retry when the list can't be read, and shows the servers once it can", async () => {
+    const user = userEvent.setup();
+    const t = new McpTransport();
+    t.listFailures = 1;
+    render(App, { props: { transport: t } });
+    await waitFor(() => expect(screen.getByTestId("orc-stream")).toBeInTheDocument());
+    ui.showSettings("connectors", "mcp-servers");
+    const page = await screen.findByTestId("mcp-servers");
+    expect(await within(page).findByTestId("mcp-load-error")).toHaveTextContent("the list could not be read");
+    expect(within(page).queryByTestId("mcp-list")).toBeNull();
+    const retry = within(page).getByTestId("mcp-retry");
+    expect(retry).toHaveTextContent(en["mcp.retry"]);
+    expect(retry).not.toHaveClass("btn-primary");
+    await user.click(retry);
+    expect(await within(page).findByTestId("mcp-server-notes")).toBeInTheDocument();
+    expect(within(page).queryByTestId("mcp-load-error")).toBeNull();
+    expect(within(page).queryByTestId("mcp-retry")).toBeNull();
+    expect(t.sentOps("mcp_servers_list").length).toBeGreaterThanOrEqual(2);
   });
 
   it("reads in Arabic, right to left", async () => {

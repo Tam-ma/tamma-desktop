@@ -15,7 +15,10 @@ import { readFileSync } from "node:fs";
 const PROTOCOL = "2025-06-18";
 const MAX_LINE = 4 * 1024 * 1024;
 const START_TIMEOUT_MS = 30_000;
-const CALL_TIMEOUT_MS = 10 * 60_000;
+// Tamma's `tamma_mcp_call` may wait up to 16 minutes (the person's approval, starting the
+// added server and the tool itself: `MCP_CALL_TIMEOUT_MS` in Tamma); wait a little longer so
+// its own answer, a timeout included, arrives.
+const CALL_TIMEOUT_MS = 16 * 60_000 + 15_000;
 const MAX_TOOLS = 512;
 const NAME = /^[A-Za-z0-9_.-]{1,128}$/;
 
@@ -82,24 +85,41 @@ class Session {
 
   start() {
     if (this.ready) return this.ready;
-    this.child = spawn(this.spec.command, Array.isArray(this.spec.args) ? this.spec.args : [], {
+    const child = spawn(this.spec.command, Array.isArray(this.spec.args) ? this.spec.args : [], {
       env: childEnv(this.spec),
       stdio: ["pipe", "pipe", "ignore"],
       windowsHide: true,
     });
-    this.child.stdout.setEncoding("utf8");
-    this.child.stdout.on("data", (chunk) => this.read(chunk));
+    this.child = child;
+    this.buffer = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      if (this.child === child) this.read(chunk);
+    });
+    // Writing to a server that has gone must not throw out of the extension.
+    child.stdin.on("error", () => {});
+    // Only the current child's end fails the session: a server stopped after a failed start
+    // must not reset the one a later call started.
     const fail = () => {
+      if (this.child !== child) return;
       for (const { reject } of this.waiting.values()) reject(new Error("the MCP server closed the connection"));
       this.waiting.clear();
       this.ready = null;
     };
-    this.child.on("exit", fail);
-    this.child.on("error", fail);
-    this.ready = this.request("initialize", hello, START_TIMEOUT_MS).then(() => {
-      this.child.stdin.write(frame(undefined, "notifications/initialized", {}) + "\n");
-    });
-    return this.ready;
+    child.on("exit", fail);
+    child.on("error", fail);
+    const ready = this.request("initialize", hello, START_TIMEOUT_MS)
+      .then(() => {
+        child.stdin.write(frame(undefined, "notifications/initialized", {}) + "\n");
+      })
+      .catch((err) => {
+        // A server that never finished starting is stopped, and the next call starts again.
+        if (this.ready === ready) this.ready = null;
+        if (this.child === child) this.stop();
+        throw err;
+      });
+    this.ready = ready;
+    return ready;
   }
 
   read(chunk) {
@@ -162,8 +182,12 @@ class Session {
   }
 
   stop() {
+    const child = this.child;
+    this.child = null;
+    for (const { reject } of this.waiting.values()) reject(new Error("the MCP server was stopped"));
+    this.waiting.clear();
     try {
-      this.child?.kill();
+      child?.kill();
     } catch {
       // Already gone.
     }

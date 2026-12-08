@@ -157,6 +157,8 @@ pub enum McpClientError {
     Spawn(String),
     #[error("the MCP server did not answer in time")]
     Timeout,
+    #[error("the call was cancelled")]
+    Cancelled,
     #[error("the MCP server closed the connection")]
     Closed,
     #[error("the MCP server sent a message larger than the limit")]
@@ -178,7 +180,23 @@ impl McpClientError {
 pub trait ToolHost: Send {
     fn tools(&mut self) -> Result<Vec<McpTool>, McpClientError>;
     fn call(&mut self, name: &str, arguments: &Value) -> Result<McpToolResult, McpClientError>;
+    /// [`ToolHost::call`] that gives up with [`McpClientError::Cancelled`] soon after
+    /// `cancelled` turns true. The default only checks before the call.
+    fn call_cancellable(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<McpToolResult, McpClientError> {
+        if cancelled() {
+            return Err(McpClientError::Cancelled);
+        }
+        self.call(name, arguments)
+    }
 }
+
+/// How often a waiting request checks whether it was cancelled.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 enum Incoming {
     Message(Value),
@@ -360,8 +378,24 @@ impl StdioMcpClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, McpClientError> {
+        self.request_cancellable(method, params, timeout, &|| false)
+    }
+
+    /// [`StdioMcpClient::request`] that gives up within [`CANCEL_POLL`] of `cancelled`
+    /// turning true: it tells the server (`notifications/cancelled`) and ends the session, as
+    /// a late answer would be read as the next request's.
+    pub fn request_cancellable(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, McpClientError> {
         if self.broken {
             return Err(McpClientError::Closed);
+        }
+        if cancelled() {
+            return Err(McpClientError::Cancelled);
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -374,7 +408,15 @@ impl StdioMcpClient {
                 self.broken = true;
                 return Err(McpClientError::Timeout);
             }
-            let msg = match self.rx.recv_timeout(left) {
+            if cancelled() {
+                let _ = self.notify(
+                    "notifications/cancelled",
+                    json!({"requestId": id, "reason": "cancelled"}),
+                );
+                self.broken = true;
+                return Err(McpClientError::Cancelled);
+            }
+            let msg = match self.rx.recv_timeout(left.min(CANCEL_POLL)) {
                 Ok(Incoming::Message(v)) => v,
                 Ok(Incoming::TooLarge) => {
                     self.broken = true;
@@ -459,15 +501,28 @@ impl StdioMcpClient {
         arguments: &Value,
         timeout: Option<Duration>,
     ) -> Result<McpToolResult, McpClientError> {
+        self.call_tool_cancellable(name, arguments, timeout, &|| false)
+    }
+
+    /// `tools/call` that gives up soon after `cancelled` turns true (see
+    /// [`StdioMcpClient::request_cancellable`]).
+    pub fn call_tool_cancellable(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        timeout: Option<Duration>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<McpToolResult, McpClientError> {
         let args = if arguments.is_null() {
             json!({})
         } else {
             arguments.clone()
         };
-        let result = self.request(
+        let result = self.request_cancellable(
             "tools/call",
             json!({"name": name, "arguments": args}),
             timeout.unwrap_or(self.limits.call_timeout),
+            cancelled,
         )?;
         Ok(parse_tool_result(&result))
     }
@@ -528,6 +583,14 @@ impl ToolHost for StdioMcpClient {
     }
     fn call(&mut self, name: &str, arguments: &Value) -> Result<McpToolResult, McpClientError> {
         self.call_tool(name, arguments, None)
+    }
+    fn call_cancellable(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<McpToolResult, McpClientError> {
+        self.call_tool_cancellable(name, arguments, None, cancelled)
     }
 }
 
@@ -628,5 +691,55 @@ mod tests {
         let pid = client.pid();
         drop(client);
         assert!(pid > 0);
+    }
+
+    /// A call the server never answers ends soon after the turn is cancelled, long before
+    /// its own deadline, and the session is over (a late answer would be misread).
+    #[test]
+    fn a_cancelled_call_returns_promptly_and_ends_the_session() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let launch = stub_server::launch("mcp_client::tests::stub_mcp_server_entry", &[]);
+        let mut client = StdioMcpClient::start(&launch, StdioLimits::default()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+            Instant::now()
+        });
+        let err = client
+            .call_tool_cancellable("hang", &json!({}), Some(Duration::from_secs(600)), &|| {
+                cancel.load(Ordering::SeqCst)
+            })
+            .unwrap_err();
+        let returned = Instant::now();
+        let cancelled_at = canceller.join().unwrap();
+        assert_eq!(err, McpClientError::Cancelled);
+        assert!(
+            returned.duration_since(cancelled_at) < Duration::from_millis(500),
+            "took {:?} after the cancel",
+            returned.duration_since(cancelled_at)
+        );
+        assert!(client.is_broken());
+        assert_eq!(
+            client.call_tool("echo", &json!({"text": "x"}), None),
+            Err(McpClientError::Closed)
+        );
+    }
+
+    /// Already cancelled: nothing is sent and the session stays usable.
+    #[test]
+    fn a_call_cancelled_before_it_starts_sends_nothing() {
+        let launch = stub_server::launch("mcp_client::tests::stub_mcp_server_entry", &[]);
+        let mut client = StdioMcpClient::start(&launch, StdioLimits::default()).unwrap();
+        let err = client
+            .call_tool_cancellable("echo", &json!({"text": "x"}), None, &|| true)
+            .unwrap_err();
+        assert_eq!(err, McpClientError::Cancelled);
+        let out = client
+            .call_tool("echo", &json!({"text": "y"}), None)
+            .unwrap();
+        assert_eq!(out.text(), "echo:y");
     }
 }

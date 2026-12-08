@@ -226,6 +226,9 @@ pub(crate) fn discover_for(
     any_server: bool,
 ) -> Result<AuthServer, SignInError> {
     let resource = https_url(mcp_url).ok_or(SignInError::NotSupported)?;
+    if any_server && crate::mcp_remote::validate_url(mcp_url).is_err() {
+        return Err(SignInError::NotSupported);
+    }
     // The resource says who protects it; a server that publishes nothing is its own.
     let mut issuer = origin(&resource);
     for url in [
@@ -240,6 +243,15 @@ pub(crate) fn discover_for(
         }
     }
     let issuer_url = https_url(&issuer).ok_or(SignInError::NotSupported)?;
+    // Any server's sign-in only goes to addresses an added server may reach: never a
+    // link-local or metadata address, and never this computer unless the server is on it.
+    let loopback_ok = any_server
+        && resource
+            .host_str()
+            .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]"));
+    if any_server && !crate::mcp_remote::sign_in_url_ok(issuer_url.as_str(), loopback_ok) {
+        return Err(SignInError::NotSupported);
+    }
     let hosts = match any_server {
         false => EndpointHosts::Juice,
         true => {
@@ -280,6 +292,7 @@ pub(crate) fn discover_for(
         meta[key]
             .as_str()
             .filter(|raw| hosts.allows(raw))
+            .filter(|raw| !any_server || crate::mcp_remote::sign_in_url_ok(raw, loopback_ok))
             .map(str::to_owned)
     };
     let pkce = meta["code_challenge_methods_supported"]
@@ -786,6 +799,54 @@ mod tests {
                 metadata(),
             );
         assert_eq!(discover(&routes, MCP).unwrap(), server());
+    }
+
+    #[test]
+    fn any_server_sign_in_never_goes_to_a_metadata_link_local_or_local_address() {
+        let mcp = "https://mcp.example.com/mcp";
+        for issuer in [
+            "https://169.254.169.254",
+            "https://[fd00:ec2::254]",
+            "https://100.100.100.200",
+            "https://[64:ff9b::a9fe:a9fe]",
+            "https://127.0.0.1:8443",
+            "https://localhost",
+            "https://[::1]",
+        ] {
+            let meta = json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/authorize"),
+                "token_endpoint": format!("{issuer}/token"),
+                "code_challenge_methods_supported": ["S256"],
+            });
+            let routes = Routes::default()
+                .json(
+                    "GET https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                    json!({"resource": mcp, "authorization_servers": [issuer]}),
+                )
+                .json(
+                    &format!("GET {issuer}/.well-known/oauth-authorization-server"),
+                    meta,
+                );
+            assert_eq!(
+                discover_for(&routes, mcp, true),
+                Err(SignInError::NotSupported),
+                "{issuer}"
+            );
+            // Nothing was asked of the refused address.
+            let seen = routes.seen.lock().unwrap();
+            assert!(
+                seen.iter().all(|r| !r.url.starts_with(issuer)),
+                "{issuer}: {seen:?}"
+            );
+        }
+        // An MCP server address itself on a metadata address is refused before anything is sent.
+        let routes = Routes::default();
+        assert_eq!(
+            discover_for(&routes, "https://169.254.169.254/mcp", true),
+            Err(SignInError::NotSupported)
+        );
+        assert!(routes.seen.lock().unwrap().is_empty());
     }
 
     #[test]

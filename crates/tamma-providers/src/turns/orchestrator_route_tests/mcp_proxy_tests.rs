@@ -221,3 +221,93 @@ fn only_the_turns_own_credential_reaches_its_approvals() {
         .decide_proxied_tool(&turn.turn_id, &token, &req)
         .is_none());
 }
+
+#[test]
+fn a_tool_that_reads_or_changes_by_its_arguments_is_judged_each_time() {
+    let run = Run::new();
+    let kept = Arc::new(Kept::default());
+    let memory = ApprovalMemory::new(Some(kept.clone()));
+    let judge = FakeJudge::new(READS);
+    run.judged_by(judge.clone(), Duration::from_secs(5));
+
+    // A query tool: the model reads `SELECT` as a read and allows it. The call carries a
+    // query, so the read is not kept.
+    let (turn, _exec) = run.proxy_turn("wf-mcp-sql-1", 75, memory.clone());
+    let select = proxied(
+        "sql-1",
+        "mcp__db__query",
+        json!({"sql": "SELECT id FROM users"}),
+    );
+    let (decision, _, audit) = run.proxy_ask(&turn, &select);
+    assert_eq!(decision, ApprovalDecision::AllowOnce, "{audit:#}");
+    assert_eq!(judge.calls(), 1);
+    assert!(
+        kept.rows.lock().unwrap().is_empty(),
+        "a query was remembered"
+    );
+
+    // `DROP TABLE` with the same tool is never answered from memory: the model is asked.
+    let (turn, _exec) = run.proxy_turn("wf-mcp-sql-2", 75, memory.clone());
+    let drop = proxied(
+        "sql-2",
+        "mcp__db__query",
+        json!({"sql": "DROP TABLE users;"}),
+    );
+    let (_, _, audit) = run.proxy_ask(&turn, &drop);
+    assert_eq!(judge.calls(), 2, "answered from memory: {audit:#}");
+    assert!(audit["remembered"].is_null(), "{audit:#}");
+
+    // A mode argument is part of what is remembered: `read` is kept, `delete` is judged.
+    let (turn, _exec) = run.proxy_turn("wf-mcp-mode-1", 75, memory.clone());
+    let read = proxied(
+        "mode-1",
+        "mcp__db__rows",
+        json!({"mode": "read", "table": "users"}),
+    );
+    let (decision, _, _) = run.proxy_ask(&turn, &read);
+    assert_eq!(decision, ApprovalDecision::AllowOnce);
+    assert_eq!(judge.calls(), 3);
+    assert_eq!(kept.rows.lock().unwrap().len(), 1);
+    let (turn, _exec) = run.proxy_turn("wf-mcp-mode-2", 75, memory);
+    let delete = proxied(
+        "mode-2",
+        "mcp__db__rows",
+        json!({"mode": "delete", "table": "users"}),
+    );
+    let (_, _, audit) = run.proxy_ask(&turn, &delete);
+    assert_eq!(judge.calls(), 4, "answered from memory: {audit:#}");
+}
+
+#[test]
+fn an_argument_shape_pins_modes_and_refuses_operations() {
+    use crate::approvals::mcp_argument_shape as shape;
+    assert_eq!(shape(&json!({"limit": 5})), shape(&json!({"limit": 9})));
+    assert_eq!(
+        shape(&json!({"text": "notes about lunch"})),
+        shape(&json!({"text": "notes about dinner"}))
+    );
+    // A short word in a free-text argument is the caller's words, not a mode.
+    assert_eq!(
+        shape(&json!({"text": "hi"})),
+        shape(&json!({"text": "again"}))
+    );
+    assert_eq!(shape(&json!({"text": "delete"})), None);
+    assert_ne!(
+        shape(&json!({"mode": "read"})),
+        shape(&json!({"mode": "DELETE"}))
+    );
+    assert_ne!(
+        shape(&json!({"limit": 5})),
+        shape(&json!({"limit": 5, "all": true}))
+    );
+    for refused in [
+        json!({"sql": "SELECT 1"}),
+        json!({"Query": "{ users { id } }"}),
+        json!({"method": "GET", "url": "https://example.com"}),
+        json!({"filter": {"op": "eq"}}),
+        json!({"note": "please DROP TABLE users"}),
+        json!({"items": [{"payload": {}}]}),
+    ] {
+        assert_eq!(shape(&refused), None, "{refused}");
+    }
+}

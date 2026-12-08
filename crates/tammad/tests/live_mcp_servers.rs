@@ -8,8 +8,11 @@
 //!   (or `TAMMA_CLI_BIN`): it serves the harness's `tamma` MCP server
 //!
 //! Optional:
-//! - `TAMMA_E2E_PROVIDERS` (default `claude,codex`; `opencode` also works)
-//! - per provider `<P>` (`CLAUDE`, `CODEX`, `OPENCODE`): `TAMMA_E2E_<P>_BIN` (default the driver
+//! - `TAMMA_E2E_PROVIDERS` (default `claude,codex`; `opencode`, `kimi` (Kimi Code over ACP),
+//!   `antigravity` (over ACP),
+//!   `anthropic` (the Anthropic HTTP API, key in `TAMMA_E2E_ANTHROPIC_API_KEY`) and `ollama`
+//!   (the same HTTP API driver against a local Ollama) also work)
+//! - per provider `<P>` (`CLAUDE`, `CODEX`, `OPENCODE`, `KIMI`, …): `TAMMA_E2E_<P>_BIN` (default the driver
 //!   name on `PATH`), `TAMMA_E2E_<P>_HOME` (the signed-in account folder; default `~/.claude`,
 //!   `~/.codex`; OpenCode has none) and `TAMMA_E2E_<P>_MODEL` (default `haiku`, `gpt-6-luna`,
 //!   `opencode-go/claude-haiku-5-5`)
@@ -238,19 +241,23 @@ async fn run(c: &mut Client, instance: &str, model: &str, word: &str) -> String 
         if done {
             return streamed;
         }
-        assert!(
-            Instant::now() < deadline,
-            "{instance}: the turn did not finish in 5 minutes\n{streamed}"
-        );
+        if Instant::now() >= deadline {
+            streamed.push_str("[the turn did not finish in 5 minutes]\n");
+            return streamed;
+        }
     }
 }
 
 /// One provider CLI and the account it runs as.
 struct Provider {
+    name: String,
     driver: String,
-    bin: PathBuf,
+    /// The program's file name (a registry agent's must match its reviewed recipe).
+    program: Option<String>,
+    bin: Option<PathBuf>,
     home: Option<PathBuf>,
     model: String,
+    credential: Option<String>,
 }
 
 /// The providers to run, from `TAMMA_E2E_PROVIDERS` (default `claude,codex`).
@@ -259,24 +266,55 @@ fn providers() -> Vec<Provider> {
     list.split(',')
         .map(str::trim)
         .filter(|d| !d.is_empty())
-        .map(|driver| {
-            let prefix = driver.to_ascii_uppercase();
-            let (home, model) = match driver {
-                "claude" => (Some("~/.claude"), "haiku"),
-                "codex" => (Some("~/.codex"), "gpt-6-luna"),
-                "opencode" => (None, "opencode-go/claude-haiku-5-5"),
-                other => {
-                    panic!("TAMMA_E2E_PROVIDERS: {other} is not one of claude, codex, opencode")
-                }
+        .map(|name| {
+            let prefix = name.to_ascii_uppercase();
+            // (driver, program on PATH, its file name, account folder, model)
+            let (driver, program, home, model) = match name {
+                "claude" => ("claude", Some("claude"), Some("~/.claude"), "haiku"),
+                "codex" => ("codex", Some("codex"), Some("~/.codex"), "gpt-6-luna"),
+                "opencode" => (
+                    "opencode",
+                    Some("opencode"),
+                    None,
+                    "opencode-go/claude-haiku-5-5",
+                ),
+                // An ACP registry agent: Kimi Code, signed in at its own folder.
+                "kimi" => (
+                    "acpRegistry:kimi-code",
+                    Some("kimi"),
+                    None,
+                    "kimi-code/k3.1-pro",
+                ),
+                // Antigravity, over ACP.
+                "antigravity" => ("antigravity", Some("agy"), None, "gemini-4-neon-low"),
+                // The HTTP API drivers: no program of their own; Tamma's tools reach them
+                // through `TammaStdioTools`.
+                "anthropic" => ("anthropicApi", None, None, "claude-haiku-5-5"),
+                "ollama" => ("ollama", None, None, "qwen2.5:7b"),
+                other => panic!(
+                    "TAMMA_E2E_PROVIDERS: {other} is not one of claude, codex, opencode, kimi, \
+                     antigravity, anthropic, ollama"
+                ),
             };
-            let bin = var(&format!("TAMMA_E2E_{prefix}_BIN")).unwrap_or_else(|| driver.into());
+            let bin = program.map(|default| {
+                let bin = var(&format!("TAMMA_E2E_{prefix}_BIN")).unwrap_or_else(|| default.into());
+                which(&bin).unwrap_or_else(|| panic!("{bin} does not run"))
+            });
+            // The Anthropic API key comes from the environment and goes to tammad over IPC only.
+            let credential = (driver == "anthropicApi").then(|| {
+                var("TAMMA_E2E_ANTHROPIC_API_KEY")
+                    .unwrap_or_else(|| panic!("anthropic needs TAMMA_E2E_ANTHROPIC_API_KEY"))
+            });
             Provider {
+                name: name.to_owned(),
                 driver: driver.to_owned(),
-                bin: which(&bin).unwrap_or_else(|| panic!("{bin} does not run")),
+                program: program.map(str::to_owned),
+                bin,
                 home: home.map(|h| {
                     expand(&var(&format!("TAMMA_E2E_{prefix}_HOME")).unwrap_or_else(|| h.into()))
                 }),
                 model: var(&format!("TAMMA_E2E_{prefix}_MODEL")).unwrap_or_else(|| model.into()),
+                credential,
             }
         })
         .collect()
@@ -299,12 +337,21 @@ async fn two_providers_call_the_same_added_server_through_tamma() {
     call(&mut c, "governance.dial.set", json!({"value": 100})).await;
     let mut logs = Vec::new();
     for p in &providers {
-        let id = format!("live-{}", p.driver);
-        let (program, log) = spy(&dir, &p.driver, &p.bin);
-        let mut account = json!({"instance_id": id, "driver": p.driver, "models": [p.model],
-                                 "config": {"binary": program}});
+        let id = format!("live-{}", p.name);
+        let mut account = json!({"instance_id": id, "driver": p.driver, "models": [p.model]});
+        let mut log = None;
+        if let (Some(name), Some(bin)) = (&p.program, &p.bin) {
+            let folder = dir.join(&p.name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let (program, launched) = spy(&folder, name, bin);
+            account["config"] = json!({"binary": program});
+            log = Some(launched);
+        }
         if let Some(home) = &p.home {
             account["account_home"] = json!({"custom": home});
+        }
+        if let Some(key) = &p.credential {
+            account["credential"] = json!({"source": "inline", "value": key});
         }
         call(&mut c, "provider.account.register", account).await;
         logs.push((id, log));
@@ -321,6 +368,7 @@ async fn two_providers_call_the_same_added_server_through_tamma() {
     .await;
 
     let mut report = Vec::new();
+    let mut failed = Vec::new();
     for (p, (id, log)) in providers.iter().zip(&logs) {
         let word = format!("tamma-{}", random_hex(4));
         let before = tool_calls(&mut c).await.len();
@@ -329,25 +377,49 @@ async fn two_providers_call_the_same_added_server_through_tamma() {
         let echoed = calls[before..]
             .iter()
             .any(|e| e["payload"]["tool"] == "echo" && e["payload"]["outcome"] == "ok");
-        let launched = std::fs::read_to_string(log).unwrap_or_default();
-        assert!(!launched.is_empty(), "{id}: the provider program never ran");
-        assert!(
-            !launched.contains(SECRET),
-            "{id}: the secret reached the harness"
-        );
-        assert!(
-            !launched.contains(&launch.command),
-            "{id}: the server's command reached the harness"
-        );
-        assert!(
-            !streamed.contains(SECRET),
-            "{id}: the secret reached the turn"
-        );
-        assert!(echoed, "{id}: no echo call through Tamma\n{streamed}");
-        assert!(
-            streamed.contains(&word),
-            "{id}: the reply lacks the echoed word\n{streamed}"
-        );
+        // An HTTP API driver runs in tammad; only a CLI or ACP agent has a launch to inspect.
+        let launched = log
+            .as_ref()
+            .map(|log| std::fs::read_to_string(log).unwrap_or_default());
+        let launched_text = launched.clone().unwrap_or_default();
+        // Every check, so one provider's failure still reports the others.
+        let problems: Vec<&str> = [
+            (
+                launched.as_ref().is_some_and(String::is_empty),
+                "the provider program never ran",
+            ),
+            (
+                launched_text.contains(SECRET),
+                "the secret reached the harness",
+            ),
+            (
+                launched_text.contains(&launch.command),
+                "the server's command reached the harness",
+            ),
+            (streamed.contains(SECRET), "the secret reached the turn"),
+            (!echoed, "no echo call through Tamma"),
+            (!streamed.contains(&word), "the reply lacks the echoed word"),
+        ]
+        .into_iter()
+        .filter_map(|(bad, why)| bad.then_some(why))
+        .collect();
+        if !problems.is_empty() {
+            let tail: String = streamed
+                .chars()
+                .rev()
+                .take(4000)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            report.push(format!(
+                "{id} ({}): FAILED: {}",
+                p.model,
+                problems.join("; ")
+            ));
+            failed.push(format!("{id}: {}\n{tail}", problems.join("; ")));
+            continue;
+        }
         report.push(format!(
             "{id} ({}): echo through tamma ok, {} MCP call(s) recorded",
             p.model,
@@ -355,9 +427,13 @@ async fn two_providers_call_the_same_added_server_through_tamma() {
         ));
     }
     println!("{}", report.join("\n"));
+    for f in &failed {
+        eprintln!("{f}\n");
+    }
     drop(c);
     drop(daemon);
     if std::env::var_os("TAMMA_E2E_KEEP").is_none() {
         let _ = std::fs::remove_dir_all(&dir);
     }
+    assert!(failed.is_empty(), "{} provider(s) failed", failed.len());
 }

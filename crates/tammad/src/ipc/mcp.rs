@@ -135,13 +135,14 @@ fn call(state: &ServerState, mcp: &McpServers, raw: &Value) -> Result<Value, Rpc
             ))
         }
     };
-    // A call names a tool the server lists, so the approval is about a real tool.
-    if !mcp.has_tool(&server, &tool).map_err(rpc_error)? {
+    // A call names a tool the server lists, so the approval is about a real tool, as the
+    // server describes it.
+    let Some(about) = mcp.tool_info(&server, &tool).map_err(rpc_error)? else {
         return Err(RpcError::new(
             ErrorCode::NotFound,
             format!("the MCP server “{server}” has no tool named “{tool}”"),
         ));
-    }
+    };
     let request = ApprovalRequest {
         request_id: format!("mcp-{}", uuid::Uuid::now_v7().simple()),
         tool_name: format!("mcp__{server}__{tool}"),
@@ -152,7 +153,7 @@ fn call(state: &ServerState, mcp: &McpServers, raw: &Value) -> Result<Value, Rpc
     };
     let decision = state
         .turns
-        .decide_proxied_tool(&turn_id, &turn_token, &request)
+        .decide_proxied_tool_described(&turn_id, &turn_token, &request, Some(about))
         .ok_or_else(|| refused("only a running turn can call an added MCP server"))?;
     match decision {
         ApprovalDecision::AllowOnce => mcp.call(&server, &tool, &arguments).map_err(rpc_error),

@@ -2536,6 +2536,22 @@ impl ActiveTurnRegistry {
         turn_token: &str,
         req: &ApprovalRequest,
     ) -> Option<ApprovalDecision> {
+        self.decide_proxied_tool_described(turn_id, turn_token, req, None)
+    }
+
+    /// [`Self::decide_proxied_tool`] with what the server says about the tool (`{"fingerprint",
+    /// "description", "input_schema", "annotations"}`): its fingerprint is part of what a
+    /// judge's read is remembered with, and the judge is shown the rest as the server's own,
+    /// untrusted words.
+    pub fn decide_proxied_tool_described(
+        &self,
+        turn_id: &str,
+        turn_token: &str,
+        req: &ApprovalRequest,
+        tool_info: Option<serde_json::Value>,
+    ) -> Option<ApprovalDecision> {
+        let _held =
+            tool_info.map(|info| crate::approvals::hold_proxied_tool_info(&req.request_id, info));
         let turn = self.authenticated_turn(turn_id, turn_token)?;
         let Some((timeout, clock)) = turn.proxied_approvals.clone() else {
             return Some(ApprovalDecision::deny(

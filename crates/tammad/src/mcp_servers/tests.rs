@@ -599,3 +599,352 @@ fn without_a_credential_store_a_typed_secret_is_refused_and_nothing_is_kept() {
     assert!(lock(&servers.list).is_empty());
     assert!(!dir.path().join("mcp/servers.json").exists());
 }
+
+/// A made-up token in a token's shape, built at run time so no token-shaped literal is in the
+/// repo.
+fn token_shaped() -> String {
+    ["ghp", "fixtureFixtureFixture0123456789ab"].join("_")
+}
+
+#[test]
+fn a_value_that_looks_like_a_key_is_kept_as_a_secret_whatever_its_name() {
+    let f = fixture();
+    let token = token_shaped();
+    // A plain-looking name with a token in it: kept as a secret, never in the list.
+    let mut raw = stub_input("notes");
+    raw["env"]["NOTES_ENDPOINT_ID"] = json!(token);
+    f.servers.add(&raw).unwrap();
+    let file = std::fs::read_to_string(f.root.join("mcp/servers.json")).unwrap();
+    assert!(!file.contains(&token), "{file}");
+    assert_eq!(
+        f.stored("notes", "env.NOTES_ENDPOINT_ID").as_deref(),
+        Some(token.as_str())
+    );
+    // The same value explicitly marked plain is refused.
+    let mut raw = stub_input("notes2");
+    raw["env"]["NOTES_ENDPOINT_ID"] = json!({"value": token, "secret": false});
+    assert!(matches!(f.servers.add(&raw), Err(McpError::Invalid(_))));
+    // A header value that looks like a key, under a plain-looking name.
+    f.servers
+        .add(
+            &json!({"name": "web", "kind": "http", "url": "https://mcp.example.com/mcp",
+                     "headers": {"X-Team": token}}),
+        )
+        .unwrap();
+    let file = std::fs::read_to_string(f.root.join("mcp/servers.json")).unwrap();
+    assert!(!file.contains(&token), "{file}");
+    // An address holding a key is refused: it would be kept and shown as plain text.
+    for url in [
+        format!(
+            "https://mcp.example.com/mcp?api_key={}",
+            "abcdef0123456789".repeat(2)
+        ),
+        format!("https://mcp.example.com/mcp?t={token}"),
+    ] {
+        assert!(
+            matches!(
+                f.servers
+                    .add(&json!({"name": "keyed", "kind": "http", "url": url})),
+                Err(McpError::Invalid(_))
+            ),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn an_imported_one_password_value_becomes_a_reference() {
+    let f = fixture();
+    let launch = stub_server::launch("mcp_servers::tests::stub_mcp_server_entry", &[]);
+    let doc = json!({"mcpServers": {"notes": {
+        "command": launch.command, "args": launch.args,
+        "env": {stub_server::STUB_ENV: "1", "STUB_SECRET": OP_REF, "MODE": "fast"},
+    }}});
+    let out = f.servers.import(&json!({"json": doc})).unwrap();
+    assert_eq!(out["added"].as_array().unwrap().len(), 1, "{out}");
+    let shown = f.servers.list_masked().to_string();
+    assert!(shown.contains("one_password"), "{shown}");
+    // Read only when Tamma connects.
+    let reply = f.servers.call("notes", "read_secret", &json!({})).unwrap();
+    assert!(!reply.to_string().contains(OP_SECRET), "{reply}");
+}
+
+#[test]
+fn header_names_that_differ_only_by_case_are_refused_and_a_kept_one_is_found_by_either() {
+    let f = fixture();
+    let dup = json!({"name": "web", "kind": "http", "url": "https://mcp.example.com/mcp",
+                     "headers": {"X-Api-Key": {"value": "one-value-123", "secret": true},
+                                 "x-api-key": {"value": "two-value-456", "secret": true}}});
+    assert!(matches!(f.servers.add(&dup), Err(McpError::Invalid(_))));
+    f.servers
+        .add(
+            &json!({"name": "web", "kind": "http", "url": "https://mcp.example.com/mcp",
+                     "headers": {"X-Api-Key": {"value": "kept-value-789", "secret": true}}}),
+        )
+        .unwrap();
+    // The Desktop sends the kept secret back under another spelling with no value: kept.
+    f.servers
+        .update(
+            &json!({"name": "web", "kind": "http", "url": "https://mcp.example.com/mcp",
+                        "headers": {"x-api-key": {"secret": true}}}),
+        )
+        .unwrap();
+    assert_eq!(
+        f.stored("web", "header.x-api-key").as_deref(),
+        Some("kept-value-789")
+    );
+}
+
+/// A Streamable HTTP server on this computer for the remote tests. It answers `initialize`,
+/// lists `whoami` and `fail`, and:
+/// - refuses a bearer other than `want_bearer` with 401 (when set);
+/// - `whoami` echoes the `Authorization` and `X-Api-Key` headers back;
+/// - `fail` answers with a JSON-RPC error that echoes `X-Api-Key`.
+fn remote_stub(want_bearer: Option<String>) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/mcp",
+        listener.local_addr().unwrap().port()
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let mut headers: Vec<(String, String)> = Vec::new();
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).is_err() {
+                    break;
+                }
+                let h = h.trim_end();
+                if h.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':') {
+                    headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+                }
+            }
+            let get = |k: &str| {
+                headers
+                    .iter()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default()
+            };
+            let len = get("content-length").parse::<usize>().unwrap_or(0);
+            let mut body = vec![0; len];
+            let _ = reader.read_exact(&mut body);
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let send = |stream: &mut std::net::TcpStream, status: u16, body: String| {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            };
+            if line.starts_with("DELETE") {
+                send(&mut stream, 200, String::new());
+                continue;
+            }
+            let auth = get("authorization");
+            if let Some(want) = &want_bearer {
+                if auth != format!("Bearer {want}") {
+                    send(&mut stream, 401, String::new());
+                    continue;
+                }
+            }
+            let id = req["id"].clone();
+            if id.is_null() {
+                send(&mut stream, 202, String::new());
+                continue;
+            }
+            let reply = match req["method"].as_str().unwrap_or_default() {
+                "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{
+                    "protocolVersion": mcp_remote::PROTOCOL_VERSION, "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "stub", "version": "1"}}}),
+                "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":[
+                    {"name":"whoami","description":"Says who you are.","inputSchema":{"type":"object"}},
+                    {"name":"fail","description":"Fails.","inputSchema":{"type":"object"}}]}}),
+                "tools/call" if req["params"]["name"] == "fail" => {
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,
+                        "message": format!("bad key {}", get("x-api-key"))}})
+                }
+                "tools/call" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[
+                    {"type":"text","text": format!("auth={auth} key={}", get("x-api-key"))}]}}),
+                _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"nope"}}),
+            };
+            send(&mut stream, 200, reply.to_string());
+        }
+    });
+    url
+}
+
+#[test]
+fn a_server_error_that_echoes_a_secret_is_scrubbed_before_it_is_kept_or_returned() {
+    let f = fixture();
+    let key = "header-secret-value-24680";
+    f.servers
+        .add(
+            &json!({"name": "web", "kind": "http", "url": remote_stub(None),
+                     "headers": {"X-Api-Key": {"value": key, "secret": true}}}),
+        )
+        .unwrap();
+    let err = f.servers.call("web", "fail", &json!({})).unwrap_err();
+    assert!(!err.message().contains(key), "{}", err.message());
+    let shown = f.servers.list_masked().to_string();
+    assert!(!shown.contains(key), "{shown}");
+    // The reply of a call that works is scrubbed the same way.
+    let reply = f.servers.call("web", "whoami", &json!({})).unwrap();
+    assert!(!reply.to_string().contains(key), "{reply}");
+}
+
+/// The sign-in's token endpoint: trades any refresh token for `fresh`.
+#[derive(Debug)]
+struct TokenEndpoint {
+    fresh: String,
+}
+
+impl tamma_connectors::http::HttpTransport for TokenEndpoint {
+    fn send(
+        &self,
+        req: &tamma_connectors::http::HttpRequest,
+    ) -> Result<tamma_connectors::http::HttpResponse, tamma_connectors::http::TransportError> {
+        assert_eq!(req.url, "https://auth.example.com/token");
+        Ok(tamma_connectors::http::HttpResponse::json(
+            200,
+            &json!({"access_token": self.fresh, "token_type": "Bearer", "expires_in": 3600}),
+        ))
+    }
+}
+
+#[test]
+fn a_token_refreshed_during_a_call_is_taken_out_of_the_reply() {
+    let fresh = ["fresh", "access", "value", "13579"].join("-");
+    let mut f = fixture();
+    f.servers = McpServers::open(
+        &f.root,
+        f.registry.clone(),
+        Arc::new(TokenEndpoint {
+            fresh: fresh.clone(),
+        }),
+    );
+    let url = remote_stub(Some(fresh.clone()));
+    // A remote server on this computer with a sign-in (added directly: Settings only offers a
+    // sign-in for an https:// address).
+    lock(&f.servers.list).push(ServerRecord {
+        name: "web".into(),
+        enabled: true,
+        transport: Transport::Http {
+            url: url.clone(),
+            headers: BTreeMap::new(),
+            oauth: true,
+        },
+    });
+    {
+        use remote_oauth::TokenStore;
+        SlotTokens::new(f.registry.clone(), "web")
+            .save(&remote_oauth::StoredSignIn {
+                client_id: "client".into(),
+                token_endpoint: "https://auth.example.com/token".into(),
+                hosts: vec!["auth.example.com".into()],
+                resource: url,
+                access_token: "stale-access-value-1111".into(),
+                refresh_token: Some("refresh-value-2222".into()),
+                expires_at: None,
+            })
+            .unwrap();
+    }
+    // The first request is refused (stale token), the token is refreshed, and the reply
+    // echoes the fresh one: it is taken out.
+    let reply = f.servers.call("web", "whoami", &json!({})).unwrap();
+    let text = reply.to_string();
+    assert!(text.contains("auth="), "{text}");
+    assert!(!text.contains(&fresh), "{text}");
+}
+
+#[test]
+fn a_call_that_ends_after_its_server_was_removed_records_nothing() {
+    let f = fixture();
+    f.servers.add(&stub_input("notes")).unwrap();
+    assert!(f.servers.has_tool("notes", "echo").unwrap());
+    assert!(lock(&f.servers.health).contains_key("notes"));
+    // `disconnect` and `remove` happen while a call runs on the old connection: the call
+    // finishes, and its `note` finds the server gone.
+    let slot = lock(&f.servers.connections).get("notes").cloned().unwrap();
+    let held = lock(&slot);
+    std::thread::scope(|s| {
+        let call = s.spawn(|| f.servers.list_tools("notes"));
+        std::thread::sleep(Duration::from_millis(100));
+        f.servers.remove("notes").unwrap();
+        drop(held);
+        let _ = call.join().unwrap();
+    });
+    assert!(
+        lock(&f.servers.health).is_empty(),
+        "a removed server came back"
+    );
+    assert!(f.servers.list_masked()["servers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn shutdown_closes_connections_and_refuses_new_ones() {
+    let f = fixture();
+    f.servers.add(&stub_input("notes")).unwrap();
+    assert!(f.servers.has_tool("notes", "echo").unwrap());
+    assert_eq!(lock(&f.servers.connections).len(), 1);
+    f.servers.shutdown();
+    assert!(lock(&f.servers.connections).is_empty());
+    assert!(lock(&f.servers.health).is_empty());
+    assert!(matches!(
+        f.servers.list_tools("notes"),
+        Err(McpError::Connect(_))
+    ));
+    assert!(lock(&f.servers.connections).is_empty());
+}
+
+#[test]
+fn concurrent_adds_never_pass_the_limit_or_duplicate_a_name() {
+    let f = fixture();
+    std::thread::scope(|s| {
+        for i in 0..40 {
+            let servers = &f.servers;
+            s.spawn(move || {
+                let _ = servers.add(&json!({"name": format!("s{}", i % 36), "kind": "http",
+                                            "url": "https://mcp.example.com/mcp"}));
+            });
+        }
+    });
+    let list = lock(&f.servers.list);
+    assert!(list.len() <= MAX_USER_SERVERS, "{}", list.len());
+    let mut names: Vec<_> = list.iter().map(|s| s.name.to_ascii_lowercase()).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), list.len(), "a name was added twice");
+}
+
+#[test]
+fn a_tool_s_fingerprint_changes_with_its_server_or_description() {
+    let f = fixture();
+    f.servers.add(&stub_input("notes")).unwrap();
+    let a = f.servers.tool_info("notes", "echo").unwrap().unwrap();
+    assert_eq!(a["fingerprint"].as_str().unwrap().len(), 64);
+    assert!(f.servers.tool_info("notes", "nope").unwrap().is_none());
+    // The same server described again: the same fingerprint.
+    let again = f.servers.tool_info("notes", "echo").unwrap().unwrap();
+    assert_eq!(a["fingerprint"], again["fingerprint"]);
+    // The server started differently (another variable): another fingerprint.
+    let mut raw = stub_input("notes");
+    raw["env"]["STUB_SECRET"] = json!({"secret": true});
+    raw["env"]["NOTES_MODE"] = json!("fast");
+    f.servers.update(&raw).unwrap();
+    let changed = f.servers.tool_info("notes", "echo").unwrap().unwrap();
+    assert_ne!(a["fingerprint"], changed["fingerprint"]);
+}
