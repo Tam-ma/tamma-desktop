@@ -525,6 +525,22 @@ pub struct TurnPlace {
     pub live_turn_id: Option<String>,
 }
 
+/// The turn a handoff preview ([`ProviderHub::plan_handoff_for`]) is for: the same switches
+/// a [`TurnSpec`] makes about what its turn is handed.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HandoffStep {
+    /// The turn starts a fresh session (as [`TurnSpec::fresh_session`]).
+    #[serde(default)]
+    pub fresh_session: bool,
+    /// The step's stage (as [`TurnSpec::stage_id`]): a fresh step is handed only its own
+    /// stopped attempts.
+    #[serde(default)]
+    pub stage_id: Option<String>,
+    /// The turn is a review: it never carries the author's conversation.
+    #[serde(default)]
+    pub review: bool,
+}
+
 /// `provider.turn.run` params.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1637,6 +1653,34 @@ fn interruption_run(
 }
 
 /// What a handoff tells the account that continues an interrupted attempt (for the event).
+/// The account this turn's routing moved the work off, when it switched: the switch's own
+/// `from`, else (a first route that passed over a used-up account) the account the work left.
+/// `None` when the route was kept: the handoff then comes from the runs it carries.
+fn switched_from(e: &Episode, to: &Selection) -> Option<String> {
+    match &e.outcome {
+        Outcome::Switched(SwitchInfo {
+            from: Some(from), ..
+        }) => Some(from.instance_id.clone()),
+        Outcome::Switched(SwitchInfo {
+            from: None,
+            reason: None,
+            ..
+        }) => HubState::work_left(e, to).map(|d| d.instance_id.clone()),
+        _ => None,
+    }
+}
+
+/// The account that ran the newest run a handoff carries: the account the work comes from.
+/// The same account as the target is a routine turn handed its own history, not a switch.
+fn handed_from(lineage: &Lineage, covered: &[u64]) -> Option<String> {
+    lineage
+        .runs
+        .iter()
+        .rev()
+        .find(|r| covered.contains(&r.ordinal))
+        .map(|r| r.instance_id.clone())
+}
+
 fn continued_run(lineage: &Lineage, covered: &[u64]) -> Value {
     lineage
         .runs
@@ -2644,6 +2688,77 @@ impl HubState {
             lineage.project_id = target_project;
         }
         Ok(lineage)
+    }
+
+    /// What keeps `inst` from running work, if anything ([`crate::health`]). A verified
+    /// sign-in failure comes first, then a setup that cannot run, then being out of usage,
+    /// then a service resting after repeated errors.
+    fn health_issue(
+        &self,
+        inst: &ProviderInstance,
+        now: i64,
+    ) -> Option<crate::health::HealthIssue> {
+        use crate::health::HealthIssue;
+        let u = self.usage.get(&inst.instance_id.fold_key());
+        let sign_in = inst.state == InstanceState::AuthRequired
+            || u.is_some_and(|u| {
+                matches!(u.unavailable, Some(Unavailability::AuthRequired))
+                    || u.cannot_run.as_deref()
+                        == Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE)
+            });
+        if sign_in {
+            return Some(HealthIssue::SignIn);
+        }
+        match self.account_status(inst, now) {
+            "cannot_run" => Some(HealthIssue::CannotRun),
+            "exhausted" => Some(HealthIssue::Out),
+            "cooldown" => Some(HealthIssue::Unreachable),
+            // The limits say it is used up even when no turn has hit the wall yet (what the
+            // status bar shows as out).
+            _ if u.is_some_and(|u| {
+                crate::limits::status(u, &inst.plan_limits, now).state
+                    == crate::limits::LimitState::Out
+            }) =>
+            {
+                Some(HealthIssue::Out)
+            }
+            _ => None,
+        }
+    }
+
+    /// The first ready account ranked after `inst`: chains that rank it, the Chat ranking
+    /// first, then shared rankings before project ones (or every ranking when none ranks
+    /// it). Ready means turned on, able to run and with no [`HubState::health_issue`].
+    fn ready_fallback(
+        &self,
+        inst: &ProviderInstance,
+        now: i64,
+    ) -> Option<crate::health::NamedAccount> {
+        let me = inst.instance_id.as_str();
+        let ranks_me = |c: &&crate::chains::ProviderChain| {
+            c.entries
+                .iter()
+                .any(|e| e.instance_id.eq_ignore_ascii_case(me))
+        };
+        let mut chains: Vec<&crate::chains::ProviderChain> =
+            self.chains.chains.values().filter(ranks_me).collect();
+        if chains.is_empty() {
+            chains = self.chains.chains.values().collect();
+        }
+        chains.sort_by_key(|c| {
+            (
+                crate::roles::work_role_id(c.scope.role.as_deref()) != "chat",
+                c.scope.project.is_some(),
+                c.id.clone(),
+            )
+        });
+        chains
+            .into_iter()
+            .flat_map(|c| c.entries.iter())
+            .filter(|e| !e.instance_id.eq_ignore_ascii_case(me))
+            .filter_map(|e| self.registry.live(&e.instance_id).ok())
+            .find(|other| account_can_run(self, other) && self.health_issue(other, now).is_none())
+            .map(named_account)
     }
 
     fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
@@ -5570,17 +5685,22 @@ impl ProviderHub {
             "instance_id": inst.instance_id,
             "status": st.account_status(inst, now),
             "credential_generation": u.credential_generation,
+            "enabled": inst.enabled,
             "check_enabled": inst.enabled && inst.state == InstanceState::Active,
             "checked_at_ms": u.last_checked_ms.max(u.passive_observed_ms),
             "last_success_ms": u.last_success_ms,
             "stale": u.stale,
             "stale_reason": u.stale_reason,
             "renewal": u.renewal,
-            // An account that cannot run says so (and why) instead of any older reason.
-            "unavailable": u.cannot_run.as_ref().map_or_else(
-                || json!(u.unavailable),
-                |code| json!({"reason": "cannot_run", "code": code}),
-            ),
+            // An account that cannot run says so (and why) instead of any older reason; a
+            // signed-out account says it needs sign-in even before a usage check noticed.
+            "unavailable": match &u.cannot_run {
+                Some(code) => json!({"reason": "cannot_run", "code": code}),
+                None if inst.state == InstanceState::AuthRequired => {
+                    json!(Unavailability::AuthRequired)
+                }
+                None => json!(u.unavailable),
+            },
             "probe_supported": u.probe_supported,
             "windows": windows,
             "hard_block": u.hard_block,
@@ -5617,6 +5737,32 @@ impl ProviderHub {
     /// time and how sure that time is. Metadata only (no credentials, no message text).
     pub fn limits_view(&self) -> Value {
         self.limits_view_for(None)
+    }
+
+    /// One account's health for the person ([`crate::health`]): its issue, when an `out`
+    /// account comes back, and the first ready account ranked after it, which takes its work
+    /// meanwhile. `None` for an unknown or removed account. Takes the hub lock: never call it
+    /// from the event sink.
+    pub fn account_health(&self, id: &str) -> Option<crate::health::AccountHealth> {
+        let inner = self.lock();
+        let now = self.now();
+        let st = &inner.state;
+        let inst = st.registry.live(id).ok()?;
+        let issue = st.health_issue(inst, now);
+        let resets_at_ms = (issue == Some(crate::health::HealthIssue::Out))
+            .then(|| {
+                let empty = UsageState::new(inst.credential_generation);
+                let u = st.usage.get(&inst.instance_id.fold_key()).unwrap_or(&empty);
+                crate::limits::status(u, &inst.plan_limits, now).resets_at_ms
+            })
+            .flatten();
+        Some(crate::health::AccountHealth {
+            account: named_account(inst),
+            enabled: inst.enabled,
+            issue,
+            resets_at_ms,
+            fallback: issue.and_then(|_| st.ready_fallback(inst, now)),
+        })
     }
 
     /// [`ProviderHub::limits_view`] scoped to the project's own and shared rankings, plus
@@ -7629,11 +7775,25 @@ impl ProviderHub {
 
     // ----------------------------------------------------------------- handoff (D3-5)
 
-    /// `provider.handoff.plan`: what a switch to `target` would inject (read-only).
+    /// `provider.handoff.plan`: what a switch to `target` would inject (read-only), for a turn
+    /// that continues the route's session.
     pub fn plan_handoff(
         &self,
         workflow_id: &str,
         target: &str,
+    ) -> Result<ContextHandoff, HubError> {
+        self.plan_handoff_for(workflow_id, target, &HandoffStep::default())
+    }
+
+    /// What a switch to `target` would inject into the next turn of `workflow_id` (read-only),
+    /// carried and left out exactly as that turn's run would: a fresh-session step (a workflow
+    /// step) is handed only its own stage's attempts stopped since the last finished run and
+    /// resumes no native session; a review is handed nothing.
+    pub fn plan_handoff_for(
+        &self,
+        workflow_id: &str,
+        target: &str,
+        step: &HandoffStep,
     ) -> Result<ContextHandoff, HubError> {
         let inst = {
             let inner = self.lock();
@@ -7642,12 +7802,21 @@ impl ProviderHub {
         let ctx = self.context(&inst)?;
         let caps = self.factory.driver(&inst).capabilities(&ctx);
         let inner = self.lock();
-        let lineage = inner
-            .state
-            .lineages
-            .get(workflow_id)
-            .cloned()
-            .unwrap_or_else(|| Lineage::new(workflow_id));
+        let lineage = if step.review {
+            Lineage::new(workflow_id)
+        } else {
+            let full = inner
+                .state
+                .lineages
+                .get(workflow_id)
+                .cloned()
+                .unwrap_or_else(|| Lineage::new(workflow_id));
+            if step.fresh_session {
+                full.pending_interruptions(step.stage_id.as_deref())
+            } else {
+                full
+            }
+        };
         Ok(lineage.plan(
             uuid::Uuid::now_v7().to_string(),
             inst.instance_id.as_str(),
@@ -8223,6 +8392,8 @@ impl ProviderHub {
                                 "checkpointId": shown.checkpoint_id, "resumesNativeThread": shown.target_native_thread_id.is_some(),
                                 "summaryBytes": handoff.summary.len(), "generator": shown.generator,
                                 "continues": continues,
+                                "fromInstanceId": switched_from(&e, &selection)
+                                    .or_else(|| handed_from(&lineage, &shown.covered_runs)),
                             }),
                         )
                         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
@@ -10675,6 +10846,14 @@ fn account_can_run(state: &HubState, inst: &ProviderInstance) -> bool {
             .usage
             .get(&inst.instance_id.fold_key())
             .is_none_or(|u| u.cannot_run.is_none())
+}
+
+fn named_account(inst: &ProviderInstance) -> crate::health::NamedAccount {
+    crate::health::NamedAccount {
+        account_id: inst.instance_id.to_string(),
+        provider: inst.driver.display_provider(),
+        account: account_label(inst),
+    }
 }
 
 fn account_label(inst: &ProviderInstance) -> String {

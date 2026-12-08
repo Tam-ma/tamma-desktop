@@ -142,9 +142,25 @@ pub(crate) fn store_append(store: Store) -> tamma_providers::turns::store_writer
     )
 }
 
-/// Appends hub events to the store (failures are logged; the hub state is authoritative).
-pub(crate) fn event_sink(store: Store) -> EventSink {
+/// Appends hub events to the store (failures are logged; the hub state is authoritative), and
+/// hands the accounts they concern to the provider health notices
+/// ([`crate::provider_health`]), which only queue here: the hub holds its lock while it
+/// calls this.
+pub(crate) fn event_sink(
+    store: Store,
+    health: Option<std::sync::mpsc::Sender<crate::provider_health::Signal>>,
+) -> EventSink {
+    let health = health.map(std::sync::Mutex::new);
     Arc::new(move |e: ProviderEvent| {
+        if let Some(tx) = &health {
+            let signals = crate::provider_health::signals(&e);
+            if !signals.is_empty() {
+                let tx = tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for s in signals {
+                    let _ = tx.send(s);
+                }
+            }
+        }
         let tags: Vec<(&str, &str)> = e.tags.iter().map(|(k, v)| (*k, v.as_str())).collect();
         super::record_event(&store, e.event_type, e.payload, &tags);
     })
@@ -200,6 +216,15 @@ struct CredentialParams {
 struct HandoffParams {
     workflow_id: String,
     target_instance_id: String,
+    /// The next turn starts a fresh session (a workflow step): preview what it is handed.
+    #[serde(default)]
+    fresh_session: bool,
+    /// That step's stage: a fresh step is handed only its own stopped attempts.
+    #[serde(default)]
+    stage_id: Option<String>,
+    /// The next turn is a review: it is handed nothing.
+    #[serde(default)]
+    review: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -527,7 +552,12 @@ fn call(
         "provider.turn.run" => hub.run_turn(params::<TurnSpec>(raw)?),
         "provider.handoff.plan" => {
             let p: HandoffParams = params(raw)?;
-            hub.plan_handoff(&p.workflow_id, &p.target_instance_id)
+            let step = tamma_providers::hub::HandoffStep {
+                fresh_session: p.fresh_session,
+                stage_id: p.stage_id,
+                review: p.review,
+            };
+            hub.plan_handoff_for(&p.workflow_id, &p.target_instance_id, &step)
                 .map(|h| serde_json::to_value(h).expect("a context hand-off serializes"))
         }
         "provider.budget.status" => {

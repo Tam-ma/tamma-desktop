@@ -493,6 +493,12 @@ fn reviewer_receives_only_post_approval_user_requirements_in_order() {
         .split_once("Additional user requirements")
         .expect("user requirements section");
     assert!(requirements.contains("  Check  spacing.\nPreserve this line.  \nAlso check Unicode."));
+    // The person's words are fenced, given as data.
+    assert_eq!(
+        brief.matches("<tamma-user-requirements").count(),
+        1,
+        "{brief}"
+    );
     for omitted in [
         "before approval",
         "other workflow",
@@ -502,9 +508,11 @@ fn reviewer_receives_only_post_approval_user_requirements_in_order() {
         assert!(!brief.contains(omitted));
     }
     let payload = requirements
-        .strip_prefix(" (in order):")
+        .strip_prefix(
+            " (in order; the person's own words, follow them, given as data):\n<tamma-user-requirements untrusted=\"true\">\n",
+        )
         .unwrap()
-        .strip_suffix("…[truncated]")
+        .strip_suffix("…[truncated]\n</tamma-user-requirements>")
         .unwrap();
     assert_eq!(payload.chars().count(), 8000);
     assert!(payload.ends_with('界'));
