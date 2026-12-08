@@ -102,13 +102,22 @@ pub struct Attempt<'a> {
     pub seen: &'a TammaToolsSeen,
     /// How many tools `tamma mcp` listed for the attempt (`None`: it was never asked).
     pub listed: Option<usize>,
+    /// The attempt's `tamma` server was handed a handshake nonce
+    /// ([`crate::hub::ProviderHub`] arms one only where a missing handshake means something).
+    pub handshake_armed: bool,
 }
 
 /// Harnesses that always hand the `tamma` server to the harness when configured, report no
 /// inventory, and ask a configured server for its tools before the model runs: for them a
-/// missing handshake means the tools never reached the model.
-fn lists_every_configured_server(driver: &DriverKind) -> bool {
+/// missing handshake means the tools never reached the model. OpenCode only on its `run`
+/// transport: a long-lived `opencode serve` (`serve_bridge`) does not start `tamma mcp`
+/// again for each turn.
+pub fn lists_every_configured_server(driver: &DriverKind, config: &serde_json::Value) -> bool {
     matches!(driver, DriverKind::OpenCode)
+        && matches!(
+            config.get("transport").and_then(serde_json::Value::as_str),
+            None | Some("run")
+        )
 }
 
 /// What a completed attempt says about Tamma's tools.
@@ -145,7 +154,7 @@ pub fn judge(a: &Attempt<'_>) -> Verdict {
             },
         };
     }
-    if !lists_every_configured_server(a.driver) {
+    if !a.handshake_armed || !matches!(a.driver, DriverKind::OpenCode) {
         return Verdict::Unknown;
     }
     match a.listed {
@@ -234,6 +243,7 @@ mod tests {
             driver,
             seen,
             listed,
+            handshake_armed: true,
         })
     }
 
@@ -267,8 +277,18 @@ mod tests {
             driver: &DriverKind::OpenCode,
             seen: &seen,
             listed: None,
+            handshake_armed: true,
         };
         assert_eq!(judge(&base), Verdict::Unknown);
+        // No nonce was armed (OpenCode's `serve_bridge`): a missing handshake says nothing.
+        assert_eq!(
+            judge(&Attempt {
+                tamma_configured: true,
+                handshake_armed: false,
+                ..base.clone()
+            }),
+            Verdict::Unknown
+        );
         assert_eq!(
             judge(&Attempt {
                 tamma_configured: true,
@@ -363,6 +383,27 @@ mod tests {
             attempt(&seen, &DriverKind::OpenCode, Some(0)),
             Verdict::Unknown
         );
+    }
+
+    #[test]
+    fn only_opencode_run_lists_every_configured_server() {
+        use serde_json::json;
+        assert!(lists_every_configured_server(
+            &DriverKind::OpenCode,
+            &json!({})
+        ));
+        assert!(lists_every_configured_server(
+            &DriverKind::OpenCode,
+            &json!({"transport": "run"})
+        ));
+        assert!(!lists_every_configured_server(
+            &DriverKind::OpenCode,
+            &json!({"transport": "serve_bridge"})
+        ));
+        assert!(!lists_every_configured_server(
+            &DriverKind::ClaudeAgent,
+            &json!({})
+        ));
     }
 
     #[test]

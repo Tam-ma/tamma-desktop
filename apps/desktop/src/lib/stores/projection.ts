@@ -128,6 +128,7 @@ export const PROJECTED_TYPES = [
   "CONTEXT_HANDOFF.PREPARE.SUCCEEDED",
   "PROVIDER.QUOTA.RECOVERED",
   "PROVIDER.LIMIT.NOTICE",
+  "PROVIDER.ACCOUNT.TOOLS_HIDDEN",
   "LAWH.DECISION.PUBLISHED",
   "LAWH.DECISION.LOCKED",
   "TASK.GATE.CANCELLED",
@@ -2650,6 +2651,8 @@ export function applyStoredEvents(
       ev.type.startsWith("PROVIDER.QUOTA.") ||
       ev.type === "PROVIDER.ACCOUNT.UPDATED" ||
       ev.type === "PROVIDER.ACCOUNT.REMOVED" ||
+      // An account's harness started or stopped hiding Tamma's tools (#677).
+      ev.type === "PROVIDER.ACCOUNT.TOOLS_HIDDEN" ||
       (ev.type === "ORC.MESSAGE.APPENDED" && (ev.payload as Payload | undefined)?.["kind"] === "provider.health");
     if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }

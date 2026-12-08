@@ -546,6 +546,8 @@ describe("live projection", () => {
     };
     expect(reads("PROVIDER.ACCOUNT.UPDATED", { accountId: "glm", enabled: false })).toBe(1);
     expect(reads("PROVIDER.ACCOUNT.REMOVED", { accountId: "glm" })).toBe(1);
+    expect(reads("PROVIDER.ACCOUNT.TOOLS_HIDDEN", { accountId: "opencode", hidden: true, reason: "never_listed" })).toBe(1);
+    expect(reads("PROVIDER.ACCOUNT.TOOLS_HIDDEN", { accountId: "opencode", hidden: false, reason: null })).toBe(1);
     expect(reads("ORC.MESSAGE.APPENDED", { projectId: "p", text: "x", author: "orc", messageId: "m1", kind: "provider.health", providerHealth: { event: "sign_in", account: { accountId: "codex", provider: "codex", account: "Work" } } })).toBe(1);
     expect(reads("ORC.MESSAGE.APPENDED", { projectId: "p", text: "hi", author: "orc", messageId: "m2" })).toBe(0);
   });

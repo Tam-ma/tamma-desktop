@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use serde_json::Value;
-use tamma_providers::health::{AccountHealth, NamedAccount};
+use tamma_providers::health::{AccountHealth, HealthIssue, NamedAccount};
 use tamma_providers::{ProviderEvent, ProviderHub};
 use tamma_workflows::provider_health::ProviderNotice;
 use tamma_workflows::Workflows;
@@ -191,7 +191,12 @@ impl Tracker {
         reason: &str,
         now: i64,
     ) -> Option<ProviderNotice> {
-        if !matches!(reason, "preemptive" | "error") || !from.enabled || from.issue.is_some() {
+        // An account that only hides Tamma's tools still takes work: its notice never said
+        // where work went, so a move away from it is told.
+        if !matches!(reason, "preemptive" | "error")
+            || !from.enabled
+            || from.issue.is_some_and(HealthIssue::blocks_work)
+        {
             return None;
         }
         let notice = ProviderNotice::Switched {
@@ -409,7 +414,6 @@ fn decide(
 mod tests {
     use super::*;
     use serde_json::json;
-    use tamma_providers::health::HealthIssue;
 
     fn named(id: &str) -> NamedAccount {
         NamedAccount {
@@ -638,6 +642,20 @@ mod tests {
         assert!(matches!(
             tell(&mut t, &health("opencode-work", None), false, none, 1),
             Some(ProviderNotice::ToolsVisible { .. })
+        ));
+    }
+
+    #[test]
+    fn a_move_away_from_an_account_that_only_hides_tamma_tools_is_still_told() {
+        let t = Tracker::default();
+        let hidden = AccountHealth {
+            fallback: None,
+            resets_at_ms: None,
+            ..health("opencode-work", Some(HealthIssue::ToolsHidden))
+        };
+        assert!(matches!(
+            t.switched(&hidden, named("claude-msd"), "error", 0),
+            Some(ProviderNotice::Switched { ref reason, .. }) if reason == "error"
         ));
     }
 

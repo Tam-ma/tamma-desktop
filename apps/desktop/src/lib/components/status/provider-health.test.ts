@@ -184,7 +184,12 @@ describe("status bar provider health", () => {
     const state = within(row).getByTestId("provider-health-state");
     expect(state).toHaveTextContent("Tamma's tools hidden");
     expect(state.className).toMatch(/text-warn/);
-    expect(state.getAttribute("title")).toMatch(/Tamma doesn't change that config/);
+    // The hint is visible text the row is described by (keyboard and screen readers too).
+    const hint = within(row).getByTestId("provider-health-hint");
+    expect(hint).toHaveTextContent(/Tamma doesn't change that config/);
+    expect(row).toHaveAccessibleDescription(/Tamma doesn't change that config/);
+    // Other rows carry no hint.
+    expect(within(pop).getAllByTestId("provider-health-hint")).toHaveLength(1);
   });
 
   it("lists a quota failover once among the recent switches, with no banner", async () => {

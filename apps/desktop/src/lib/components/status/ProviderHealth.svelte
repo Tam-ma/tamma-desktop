@@ -131,14 +131,22 @@
       {:else}
         <ul class="max-h-72 overflow-y-auto border-t border-line px-1.5 py-1" data-testid="provider-health-list">
           {#each rows as r (r.id)}
-            <li class="flex items-center gap-2.5 rounded-control px-2 py-1.5" data-testid="provider-health-row" data-account={r.id} data-kind={r.kind}>
+            <li
+              class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded-control px-2 py-1.5"
+              aria-describedby={r.kind === "tools_hidden" ? `provider-health-hint-${r.id}` : undefined}
+              data-testid="provider-health-row"
+              data-account={r.id}
+              data-kind={r.kind}
+            >
               <Icon name={KIND_ICON[r.kind]} size={14} class="shrink-0 {KIND_TONE[r.kind]}" />
               <span class="min-w-0 flex-1 truncate font-medium text-fg" dir="auto">{r.name}</span>
-              <span
-                class="shrink-0 {r.kind === 'ok' ? 'text-muted' : KIND_TONE[r.kind]}"
-                title={r.kind === "tools_hidden" ? i18n.t("providerHealth.toolsHiddenHint") : undefined}
-                data-testid="provider-health-state">{stateText(r)}</span
-              >
+              <span class="shrink-0 {r.kind === 'ok' ? 'text-muted' : KIND_TONE[r.kind]}" data-testid="provider-health-state">{stateText(r)}</span>
+              {#if r.kind === "tools_hidden"}
+                <!-- What to check, in reach of every reader (not only a hover title). -->
+                <p id={`provider-health-hint-${r.id}`} class="basis-full ps-6 text-2xs leading-snug text-muted" data-testid="provider-health-hint">
+                  {i18n.t("providerHealth.toolsHiddenHint")}
+                </p>
+              {/if}
             </li>
           {/each}
         </ul>

@@ -272,3 +272,58 @@ fn the_handshake_nonce_is_only_given_to_harnesses_judged_by_it() {
     // And a Claude turn without an inventory changes nothing.
     assert_eq!(rig.issue(), None);
 }
+
+#[test]
+fn an_account_that_only_hides_tamma_tools_is_still_named_as_the_fallback() {
+    let rig = rig("claude", true);
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "b", "driver": "claude", "account": "spare",
+            "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+        })))
+        .unwrap();
+    let chain = |first: &str, second: &str| {
+        rig.hub
+            .set_chain(spec(json!({"chain": {
+                "id": "coding", "scope": {"role": "coder"},
+                "entries": [{"instance_id": first, "model": "m"}, {"instance_id": second, "model": "m"}],
+            }})))
+            .unwrap();
+    };
+    // `b` runs a turn whose harness strips Tamma's tools.
+    chain("b", "a");
+    rig.factory
+        .account("b")
+        .stream_next_turn(vec![inventory(Some("connected"), 0)]);
+    let ran = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({"workflow_id": "wf", "role": "coder", "input": "work"})),
+            &TurnExecutionContext::default(),
+        )
+        .unwrap();
+    assert_eq!(ran["selected"]["instance_id"], "b");
+    assert_eq!(
+        rig.hub.account_health("b").unwrap().issue,
+        Some(HealthIssue::ToolsHidden)
+    );
+    // `a` runs out: work goes to `b`, and the notice must say so.
+    chain("a", "b");
+    rig.factory
+        .account("a")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            tamma_providers::usage::WindowKind::Weekly,
+            Some(T0 + 3_600_000),
+        ));
+    let ran = rig
+        .hub
+        .run_turn(spec(
+            json!({"workflow_id": "wf2", "role": "coder", "input": "work"}),
+        ))
+        .unwrap();
+    assert_eq!(ran["selected"]["instance_id"], "b");
+    let a = rig.hub.account_health("a").unwrap();
+    assert_eq!(a.issue, Some(HealthIssue::Out));
+    assert_eq!(a.fallback.expect("b takes the work").account_id, "b");
+}

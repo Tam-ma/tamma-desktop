@@ -23,6 +23,13 @@ pub enum HealthIssue {
 }
 
 impl HealthIssue {
+    /// Whether it keeps the account from taking work. [`HealthIssue::ToolsHidden`] does not:
+    /// Tamma keeps routing work to that account, so it may still be named as the account
+    /// that takes another's work, and moves away from it are still told.
+    pub fn blocks_work(self) -> bool {
+        self != HealthIssue::ToolsHidden
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             HealthIssue::Out => "out",

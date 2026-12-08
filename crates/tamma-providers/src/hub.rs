@@ -2779,7 +2779,12 @@ impl HubState {
             .flat_map(|c| c.entries.iter())
             .filter(|e| !e.instance_id.eq_ignore_ascii_case(me))
             .filter_map(|e| self.registry.live(&e.instance_id).ok())
-            .find(|other| account_can_run(self, other) && self.health_issue(other, now).is_none())
+            .find(|other| {
+                account_can_run(self, other)
+                    && !self
+                        .health_issue(other, now)
+                        .is_some_and(crate::health::HealthIssue::blocks_work)
+            })
             .map(named_account)
     }
 
@@ -4049,6 +4054,89 @@ impl HubState {
     }
 }
 
+/// The handshake nonces of running attempts ([`ProviderHub::note_mcp_handshake`]).
+#[derive(Debug, Clone, Default)]
+struct HandshakeSlots(Arc<Mutex<BTreeMap<String, Option<usize>>>>);
+
+impl HandshakeSlots {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Option<usize>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A fresh nonce, registered until the returned slot is dropped.
+    fn arm(&self) -> HandshakeSlot {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        self.lock().insert(nonce.clone(), None);
+        HandshakeSlot {
+            slots: self.clone(),
+            nonce,
+        }
+    }
+
+    /// Records the first report for an armed nonce; anything else is ignored.
+    fn report(&self, nonce: &str, tools: usize) {
+        if let Some(slot) = self.lock().get_mut(nonce) {
+            if slot.is_none() {
+                *slot = Some(tools);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+/// One attempt's armed nonce. Dropping it (the attempt ended, failed or unwound) removes it.
+#[derive(Debug)]
+struct HandshakeSlot {
+    slots: HandshakeSlots,
+    nonce: String,
+}
+
+impl HandshakeSlot {
+    /// How many tools `tamma mcp` listed for the attempt, if it reported; ends the slot.
+    fn take(self) -> Option<usize> {
+        self.slots.lock().get(&self.nonce).copied().flatten()
+    }
+}
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        self.slots.lock().remove(&self.nonce);
+    }
+}
+
+#[cfg(test)]
+mod handshake_slot_tests {
+    use super::HandshakeSlots;
+
+    #[test]
+    fn only_an_armed_nonce_is_recorded_once_and_unknown_ones_never_evict_it() {
+        let slots = HandshakeSlots::default();
+        let slot = slots.arm();
+        for i in 0..5_000 {
+            slots.report(&format!("bogus-{i}"), 99);
+        }
+        assert_eq!(slots.len(), 1, "unknown nonces are never added");
+        slots.report(&slot.nonce, 14);
+        slots.report(&slot.nonce, 0);
+        assert_eq!(slot.take(), Some(14), "single use: the first report stands");
+        assert_eq!(slots.len(), 0);
+        // A slot dropped without being taken (an early return, an unwind) is removed too.
+        let dropped = slots.arm();
+        let nonce = dropped.nonce.clone();
+        drop(dropped);
+        slots.report(&nonce, 3);
+        assert_eq!(slots.len(), 0);
+        // Unreported: none.
+        assert_eq!(slots.arm().take(), None);
+    }
+}
+
 /// The provider coordinator.
 pub struct ProviderHub {
     pub decisions: Arc<dyn tamma_decide::DecisionEngine>,
@@ -4073,9 +4161,11 @@ pub struct ProviderHub {
     /// Secret values already read this run, by keychain entry name (each name includes the
     /// generation, so a replaced value is never served from here). Never persisted.
     env_secret_cache: Mutex<BTreeMap<String, String>>,
-    /// Handshake nonces `tamma mcp` reported with how many tools it listed, by nonce
-    /// ([`crate::mcp_visibility`]). Bounded; never persisted.
-    mcp_handshakes: Mutex<BTreeMap<String, usize>>,
+    /// The handshake nonces of attempts now running ([`crate::mcp_visibility`]), each with how
+    /// many tools `tamma mcp` listed once it reported (`None` until then). Only a nonce an
+    /// attempt armed is ever in here: an unknown one is ignored, so nothing a caller sends
+    /// can evict a running attempt's. Never persisted.
+    mcp_handshakes: HandshakeSlots,
     sign_in_keychain: Arc<dyn crate::sign_ins::KeychainItems>,
     /// This daemon runs in a data folder of unattended origin (benchmark kits, CI): nobody is
     /// there to accept an offered switch, so every turn falls back on its own.
@@ -4231,7 +4321,7 @@ impl ProviderHub {
             pricing,
             env_secrets: config.env_secrets,
             env_secret_cache: Mutex::new(BTreeMap::new()),
-            mcp_handshakes: Mutex::new(BTreeMap::new()),
+            mcp_handshakes: HandshakeSlots::default(),
             sign_in_keychain: config.sign_in_keychain,
             unattended: std::sync::atomic::AtomicBool::new(false),
             sandbox: std::sync::RwLock::new(None),
@@ -4692,45 +4782,34 @@ impl ProviderHub {
         &self.default_mcp_servers
     }
 
-    /// `tamma mcp` was asked for its tools by the harness of the attempt that handed it
-    /// `nonce` ([`crate::mcp_visibility::HANDSHAKE_ENV`]), and listed `tools`. A nonce no
-    /// attempt is waiting for is kept only until the bound and then dropped.
+    /// `tamma mcp` was asked for its tools by the harness of the running attempt that handed
+    /// it `nonce` ([`crate::mcp_visibility::HANDSHAKE_ENV`]), and listed `tools`. Single use;
+    /// a nonce no running attempt armed is ignored (nothing is added).
     pub fn note_mcp_handshake(&self, nonce: &str, tools: usize) {
-        let nonce = nonce.trim();
-        if nonce.is_empty() || nonce.len() > 128 {
-            return;
-        }
-        let mut seen = self
-            .mcp_handshakes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if seen.len() >= 1024 && !seen.contains_key(nonce) {
-            seen.clear();
-        }
-        let n = seen.entry(nonce.to_owned()).or_default();
-        *n = (*n).max(tools);
-    }
-
-    fn take_mcp_handshake(&self, nonce: &str) -> Option<usize> {
-        self.mcp_handshakes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(nonce)
+        self.mcp_handshakes.report(nonce.trim(), tools);
     }
 
     /// Gives the attempt's `tamma` server a fresh handshake nonce, for harnesses judged by it
     /// ([`crate::mcp_visibility`]). Returns whether `tamma` is among the attempt's servers, and
-    /// the nonce when one was armed.
-    fn arm_mcp_handshake(ctx: &DriverContext, request: &mut TurnRequest) -> (bool, Option<String>) {
+    /// the armed slot (removed when dropped, whatever ends the attempt).
+    fn arm_mcp_handshake(
+        &self,
+        ctx: &DriverContext,
+        request: &mut TurnRequest,
+    ) -> (bool, Option<HandshakeSlot>) {
         use crate::mcp_visibility::{HANDSHAKE_ENV, TAMMA_SERVER};
         let merged = crate::mcp_config::merge_servers(&ctx.mcp_servers, &request.mcp_servers);
         let Some(tamma) = merged.into_iter().find(|s| s.name == TAMMA_SERVER) else {
             return (false, None);
         };
-        if ctx.instance.driver != DriverKind::OpenCode {
+        if !crate::mcp_visibility::lists_every_configured_server(
+            &ctx.instance.driver,
+            &ctx.instance.config,
+        ) {
             return (true, None);
         }
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let slot = self.mcp_handshakes.arm();
+        let nonce = slot.nonce.clone();
         match request
             .mcp_servers
             .iter_mut()
@@ -4745,7 +4824,7 @@ impl ProviderHub {
                 request.mcp_servers.push(own);
             }
         }
-        (true, Some(nonce))
+        (true, Some(slot))
     }
 
     /// Records what a completed attempt showed about Tamma's own tools on its account, and
@@ -5907,7 +5986,7 @@ impl ProviderHub {
             resets_at_ms,
             // Tamma keeps using an account that hides its tools: nothing takes its work.
             fallback: issue
-                .filter(|i| *i != crate::health::HealthIssue::ToolsHidden)
+                .filter(|i| i.blocks_work())
                 .and_then(|_| st.ready_fallback(inst, now)),
         })
     }
@@ -8722,7 +8801,7 @@ impl ProviderHub {
             }
 
             let (tamma_configured, handshake) =
-                Self::arm_mcp_handshake(&dispatch.ctx, &mut dispatch.request);
+                self.arm_mcp_handshake(&dispatch.ctx, &mut dispatch.request);
             let result = crate::mcp_config::private_agent_config(
                 &dispatch.ctx.profile_root,
                 &mut dispatch.request.mcp_servers,
@@ -8804,9 +8883,8 @@ impl ProviderHub {
             let tamma_tools = exec
                 .map(TurnExecutionContext::take_tamma_tools)
                 .unwrap_or_default();
-            let listed = handshake
-                .as_deref()
-                .and_then(|n| self.take_mcp_handshake(n));
+            let handshake_armed = handshake.is_some();
+            let listed = handshake.and_then(HandshakeSlot::take);
             // Taken after every attempt, so the next attempt starts from none.
             let spent = exec.and_then(TurnExecutionContext::take_usage);
             let now = self.now();
@@ -8865,6 +8943,7 @@ impl ProviderHub {
                             driver: &dispatch.ctx.instance.driver,
                             seen: &tamma_tools,
                             listed,
+                            handshake_armed,
                         },
                         now,
                     );
