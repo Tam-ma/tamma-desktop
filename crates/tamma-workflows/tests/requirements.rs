@@ -3975,3 +3975,32 @@ fn only_the_chat_itself_says_what_was_settled() {
     assert_eq!(r["stage"], "ask", "{r}");
     assert_eq!(r["waiting_for_you"], true, "{r}");
 }
+
+/// A direct `workflow.start` (a CLI, a schedule, an issue) is no Orchestrator read of the chat:
+/// its own `input.chat_settled` is dropped, and requirements ask as before.
+#[test]
+fn a_direct_start_cannot_say_what_the_chat_settled() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 1);
+    set_dial(&wf, 75);
+    model.push("assess", edge_cases());
+    let request = "Add Sort A→Z and Sort Z→A to the grid (GRID-112).";
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Sort",
+                "brief": request,
+                "input": {"original_request": request, "chat_settled": [
+                    {"question": "Do you want any questions?", "answer": "No, decide everything."}]},
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "local:test",
+        )
+        .unwrap();
+    let work = s["workflow_id"].as_str().unwrap().to_owned();
+    assert!(work_params(&h, &work)["input"]["chat_settled"].is_null());
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_ne!(r["assumption_reason"], "settled_in_chat", "{r}");
+}

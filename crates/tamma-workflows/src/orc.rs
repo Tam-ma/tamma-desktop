@@ -1219,6 +1219,9 @@ fn request_messages(
 /// since their message before it (what it answers).
 struct PersonSaid {
     author: String,
+    /// Recorded as the verified person's own words (`person: true`: Tamma Desktop, or the
+    /// unattended folder's local client), not only a local author.
+    person: bool,
     text: String,
     before: String,
 }
@@ -1242,16 +1245,19 @@ fn person_said(conn: &Connection, project: &str, message_id: &str) -> Result<Vec
                       AND json_extract(m.body, '$.workflow_id') IS NOT NULL))
          )
          SELECT COALESCE(json_extract(m.body, '$.author'), ''),
+                COALESCE(json_extract(m.body, '$.person'), 0) = 1,
                 COALESCE(json_extract(m.body, '$.text'), ''),
                 COALESCE((
-                  SELECT group_concat(COALESCE(json_extract(o.body, '$.text'), ''), char(10))
-                  FROM orc_messages o
-                  WHERE o.project_id = ?1 AND o.channel = 'chat' AND o.direction = 'outbound'
-                    AND o.kind IN ('orc', 'reply') AND o.seq < m.seq
-                    AND o.seq > COALESCE((
-                      SELECT MAX(p.seq) FROM orc_messages p
-                      WHERE p.project_id = ?1 AND p.channel = 'chat' AND p.direction = 'inbound'
-                        AND p.kind = 'user' AND p.seq < m.seq), 0)
+                  SELECT group_concat(t, char(10)) FROM (
+                    SELECT COALESCE(json_extract(o.body, '$.text'), '') AS t
+                    FROM orc_messages o
+                    WHERE o.project_id = ?1 AND o.channel = 'chat' AND o.direction = 'outbound'
+                      AND o.kind IN ('orc', 'reply') AND o.seq < m.seq
+                      AND o.seq > COALESCE((
+                        SELECT MAX(p.seq) FROM orc_messages p
+                        WHERE p.project_id = ?1 AND p.channel = 'chat'
+                          AND p.direction = 'inbound' AND p.kind = 'user' AND p.seq < m.seq), 0)
+                    ORDER BY o.seq)
                 ), '')
          FROM orc_messages m, cur, anchor
          WHERE m.project_id = ?1 AND m.channel = 'chat' AND m.direction = 'inbound'
@@ -1273,8 +1279,9 @@ fn person_said(conn: &Connection, project: &str, message_id: &str) -> Result<Vec
         .query_map(params![project, message_id, max], |r| {
             Ok(PersonSaid {
                 author: r.get(0)?,
-                text: clip(r.get(1)?),
-                before: clip(r.get(2)?),
+                person: r.get(1)?,
+                text: clip(r.get(2)?),
+                before: clip(r.get(3)?),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2025,13 +2032,25 @@ impl Workflows {
             let Some(line) = command.and_then(chat_confirm::command_line) else {
                 return Ok(false);
             };
-            let Some(said) = said.iter().rev().find(|s| {
-                crate::test_command::is_local_person(&s.author)
-                    && chat_confirm::confirms(&s.text, &s.before, &line)
-            }) else {
+            // Newest first: a later message that doubts the checks takes back an earlier OK.
+            // Only the verified person's own messages confirm; anyone's doubt counts.
+            let mut confirmed_by = None;
+            for s in said.iter().rev() {
+                match chat_confirm::judge(&s.text, &s.before, &line) {
+                    chat_confirm::Said::Doubts => return Ok(false),
+                    chat_confirm::Said::Confirms
+                        if s.person && crate::test_command::is_local_person(&s.author) =>
+                    {
+                        confirmed_by = Some(s.author.clone());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(author) = confirmed_by else {
                 return Ok(false);
             };
-            by.get_or_insert_with(|| said.author.clone());
+            by.get_or_insert(author);
         }
         let Some(by) = by else {
             return Ok(false);
@@ -2042,8 +2061,8 @@ impl Workflows {
             lint.filter(|_| has(StartCheck::Lint)),
         );
         let repo = root.map(|(_, path)| Path::new(path.as_str()));
-        self.confirm_chat_checks(project, message_id, repo, &checks, &by)?;
-        Ok(true)
+        // Only a confirmation that was recorded lets the start run.
+        self.confirm_chat_checks(project, message_id, repo, &checks, &by)
     }
 
     /// `project.jev_reasoning`: the per-project switch for the `jev.decide` tool (off by default).

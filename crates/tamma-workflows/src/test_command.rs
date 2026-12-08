@@ -644,12 +644,14 @@ impl Workflows {
             checks,
             principal,
         )
+        .map(|_| ())
     }
 
     /// Records the commands the local person confirmed in their own chat message
     /// (`message_id`), as approving a start card that showed them would: the start then runs
     /// without a card, and its checks stage asks nothing more. The event says it came from
-    /// the chat.
+    /// the chat. False when nothing was recorded (no folder or store, nothing asked, not the
+    /// local person): then the chat did not confirm them, and the start keeps its card.
     pub(crate) fn confirm_chat_checks(
         &self,
         project_id: &str,
@@ -657,7 +659,7 @@ impl Workflows {
         repo: Option<&Path>,
         checks: &StartChecks,
         principal: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.record_start_checks(
             project_id,
             json!({"message_id": message_id, "source": "chat"}),
@@ -667,6 +669,7 @@ impl Workflows {
         )
     }
 
+    /// Whether the commands were recorded as the project's confirmed ones.
     fn record_start_checks(
         &self,
         project_id: &str,
@@ -674,7 +677,7 @@ impl Workflows {
         repo: Option<&Path>,
         checks: &StartChecks,
         principal: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let test = checks
             .test
             .as_ref()
@@ -685,10 +688,10 @@ impl Workflows {
         if (test == CommandAnswer::Unasked && lint == LintAnswer::Unasked)
             || !is_local_person(principal)
         {
-            return Ok(());
+            return Ok(false);
         }
         let (Some(repo), Some(store)) = (repo, lock(&self.test_command_store).clone()) else {
-            return Ok(());
+            return Ok(false);
         };
         store(repo, test, lint)?;
         let mut payload = json!({
@@ -703,7 +706,8 @@ impl Workflows {
             ev("TEST_COMMAND.START.CONFIRMED", payload.clone())
                 .tag("projectId", project_id)
                 .emit(tx)
-        })
+        })?;
+        Ok(true)
     }
 
     /// Whether a host installed both the project config and the answer's store (the stage

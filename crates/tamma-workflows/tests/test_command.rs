@@ -1679,12 +1679,25 @@ fn without_a_card_store_a_callers_test_command_is_never_confirmed_or_run() {
 
 // --- No asking twice (gridcalc v0.1.54, item 6): checks confirmed in the person's chat ----
 
-/// One Tamma chat turn in project `shop`: the person (`principal`) says `text`, and Tamma
-/// replies `reply` with `calls`. The turn's reply.
+/// One Tamma chat turn in project `shop`: the person (`principal`, from Tamma Desktop) says
+/// `text`, and Tamma replies `reply` with `calls`. The turn's reply.
 fn say(
     chat: &ClaimsDone,
     wf: &Workflows,
     principal: &str,
+    text: &str,
+    reply: &str,
+    calls: Vec<ToolCall>,
+) -> Value {
+    say_from(chat, wf, principal, true, text, reply, calls)
+}
+
+/// [`say`], from Tamma Desktop (`verified`) or from another local client.
+fn say_from(
+    chat: &ClaimsDone,
+    wf: &Workflows,
+    principal: &str,
+    verified: bool,
     text: &str,
     reply: &str,
     calls: Vec<ToolCall>,
@@ -1696,8 +1709,13 @@ fn say(
         output_tokens: 5,
         models: Default::default(),
     });
-    wf.orc_chat(json!({"text": text, "project_id": "shop"}), principal)
-        .unwrap()
+    wf.orc_project_chat_from(
+        json!({"text": text, "project_id": "shop"}),
+        principal,
+        None,
+        verified,
+    )
+    .unwrap()
 }
 
 /// The benchmark's start: the ticket's work with both checks, as the Orchestrator sent it.
@@ -1765,7 +1783,8 @@ fn the_persons_chat_confirmation_starts_the_work_without_the_card() {
     assert_eq!(project.stored_lint(), [Lint::Confirmed(lint)]);
 }
 
-/// A plain yes to Tamma's question naming the commands confirms them too.
+/// A plain yes to Tamma's question asking to use the commands confirms them too: with its
+/// three questions, a yes to all of them, or to the third by its number.
 #[test]
 fn a_plain_yes_to_tammas_question_about_the_checks_starts_the_work() {
     let (h, repo) = Harness::new().with_git();
@@ -1783,7 +1802,7 @@ fn a_plain_yes_to_tammas_question_about_the_checks_starts_the_work() {
         &chat,
         &wf,
         PERSON,
-        "Go with your defaults.",
+        "Yes, confirmed all 3",
         "Starting.",
         vec![gridcalc_start()],
     );
@@ -1792,6 +1811,26 @@ fn a_plain_yes_to_tammas_question_about_the_checks_starts_the_work() {
         h.events_of("TEST_COMMAND.START.CONFIRMED")[0]["source"],
         "chat"
     );
+
+    let (h, repo) = Harness::new().with_git();
+    let (wf, chat) = at_dial_75(&h, &Project::new(), &repo);
+    say(
+        &chat,
+        &wf,
+        PERSON,
+        "Please build GRID-112.",
+        GRIDCALC_QUESTIONS,
+        vec![],
+    );
+    let out = say(
+        &chat,
+        &wf,
+        PERSON,
+        "1) Keep it in place. 2) Numbers first. 3) Yes",
+        "Starting.",
+        vec![gridcalc_start()],
+    );
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
 }
 
 /// What a chat reply never confirms: a check the person did not name or was not asked about,
@@ -1800,31 +1839,36 @@ fn a_plain_yes_to_tammas_question_about_the_checks_starts_the_work() {
 /// Each leaves the card, and the Orchestrator reads that a chat confirmation would do.
 #[test]
 fn a_chat_reply_confirms_only_the_persons_own_words_for_the_exact_commands() {
+    let card_from =
+        |principal: &str, verified: bool, first: (&str, &str), text: &str, dial: Option<u8>| {
+            let (h, repo) = Harness::new().with_git();
+            let project = Project::new();
+            let (wf, chat) = at_dial_75(&h, &project, &repo);
+            if let Some(dial) = dial {
+                wf.governance_dial_set(json!({"value": dial}), "local:test")
+                    .unwrap();
+            }
+            say(&chat, &wf, PERSON, first.0, first.1, vec![]);
+            let out = say_from(
+                &chat,
+                &wf,
+                principal,
+                verified,
+                text,
+                "Starting.",
+                vec![gridcalc_start()],
+            );
+            let result = out["tool_results"][0].clone();
+            assert_eq!(result["status"], "approval_required", "{text}: {out}");
+            assert!(
+                h.events_of("TEST_COMMAND.START.CONFIRMED").is_empty(),
+                "{text}"
+            );
+            assert!(project.stored().is_empty() && project.stored_lint().is_empty());
+            result
+        };
     let card = |principal: &str, first: (&str, &str), text: &str, dial: Option<u8>| {
-        let (h, repo) = Harness::new().with_git();
-        let project = Project::new();
-        let (wf, chat) = at_dial_75(&h, &project, &repo);
-        if let Some(dial) = dial {
-            wf.governance_dial_set(json!({"value": dial}), "local:test")
-                .unwrap();
-        }
-        say(&chat, &wf, PERSON, first.0, first.1, vec![]);
-        let out = say(
-            &chat,
-            &wf,
-            principal,
-            text,
-            "Starting.",
-            vec![gridcalc_start()],
-        );
-        let result = out["tool_results"][0].clone();
-        assert_eq!(result["status"], "approval_required", "{text}: {out}");
-        assert!(
-            h.events_of("TEST_COMMAND.START.CONFIRMED").is_empty(),
-            "{text}"
-        );
-        assert!(project.stored().is_empty() && project.stored_lint().is_empty());
-        result
+        card_from(principal, true, first, text, dial)
     };
     let asked = ("Please build GRID-112.", GRIDCALC_QUESTIONS);
     let unasked = (
@@ -1863,6 +1907,27 @@ fn a_chat_reply_confirms_only_the_persons_own_words_for_the_exact_commands() {
     // Not the local person (a paired device, an agent, Tamma).
     card("device:phone-1", asked, GRIDCALC_ANSWER, None);
     card("orc:shop", asked, GRIDCALC_ANSWER, None);
+    // A local author the daemon did not verify as the person (not Tamma Desktop, not the
+    // unattended folder's own client): recorded with `person: false`.
+    card_from(PERSON, false, asked, GRIDCALC_ANSWER, None);
+    // A yes that answers another of Tamma's questions.
+    card(PERSON, asked, "Yes, numbers first.", None);
+    // A yes to a question about the command, not one asking to run it.
+    card(
+        PERSON,
+        ("Please build GRID-112.", "Why did npm run test fail?"),
+        "Sure, here is the error.",
+        None,
+    );
+    // Conditions, descriptions and refusals.
+    for said in [
+        "Only if npm run test and npm run lint are fast.",
+        "Use npm run lint; npm run test is broken right now.",
+        "Skip npm run test. Use npm run lint.",
+        "Please don't run tests. Also use npm run test and npm run lint.",
+    ] {
+        card(PERSON, asked, said, None);
+    }
     // The setting asks before any start: only the card starts it.
     let result = card(PERSON, asked, GRIDCALC_ANSWER, Some(0));
     assert!(
@@ -1917,4 +1982,36 @@ fn confirming_in_chat_after_the_card_starts_the_work_and_replaces_the_card() {
     assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
     let e = approve_as(&wf, &card, json!({}), PERSON).unwrap_err();
     assert!(e.message.contains("superseded"), "{e:?}");
+}
+
+/// The person's messages are read newest first: confirming the checks, then taking them back
+/// ("Actually, don't run npm run test"), leaves the card.
+#[test]
+fn a_later_message_takes_back_a_chat_confirmation() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let (wf, chat) = at_dial_75(&h, &project, &repo);
+    say(
+        &chat,
+        &wf,
+        PERSON,
+        "Please build GRID-112.",
+        GRIDCALC_QUESTIONS,
+        vec![],
+    );
+    say(&chat, &wf, PERSON, GRIDCALC_ANSWER, "Thanks.", vec![]);
+    let out = say(
+        &chat,
+        &wf,
+        PERSON,
+        "Actually, don't run npm run test",
+        "Starting.",
+        vec![gridcalc_start()],
+    );
+    assert_eq!(
+        out["tool_results"][0]["status"], "approval_required",
+        "{out}"
+    );
+    assert!(h.events_of("TEST_COMMAND.START.CONFIRMED").is_empty());
+    assert!(project.stored().is_empty() && project.stored_lint().is_empty());
 }
