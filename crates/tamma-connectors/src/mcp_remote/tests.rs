@@ -405,6 +405,8 @@ fn sign_in_addresses_are_https_and_off_this_computer() {
         "https://localhost/token",
         "https://a.localhost/token",
         "https://[::1]/token",
+        "https://localhost./authorize",
+        "https://a.localhost./authorize",
         "https://169.254.169.254/token",
         "https://user@auth.example.com/token",
     ] {
@@ -429,7 +431,7 @@ fn an_ipv4_address_inside_ipv6_is_checked_as_ipv4() {
         ("::ffff:127.0.0.1", "127.0.0.1"),
         ("64:ff9b::127.0.0.1", "127.0.0.1"),
         ("::169.254.169.254", "169.254.169.254"),
-        ("64:ff9b:1:a9fe:a9:fe00::", "169.254.169.254"),
+        ("::ffff:0:169.254.169.254", "169.254.169.254"),
         ("::10.0.0.1", "10.0.0.1"),
     ] {
         assert_eq!(
@@ -443,7 +445,19 @@ fn an_ipv4_address_inside_ipv6_is_checked_as_ipv4() {
         assert_eq!(unwrap_v4(ip), ip, "{itself}");
     }
     assert!(forbidden_ip("::169.254.169.254".parse().unwrap()));
-    assert!(forbidden_ip("64:ff9b:1:a9fe:a9:fe00::".parse().unwrap()));
+    // NAT64 local-use is refused whole, at every prefix length its IPv4 address may sit at.
+    for local_use in [
+        "64:ff9b:1:a9fe:a9:fe00::",
+        "64:ff9b:1:101::a9fe:a9fe",
+        "64:ff9b:1:101::7f00:1",
+        "64:ff9b:1:101::a00:1",
+        "64:ff9b:1::",
+    ] {
+        assert!(forbidden_ip(local_use.parse().unwrap()), "{local_use}");
+    }
+    assert!(forbidden_ip("::ffff:0:169.254.169.254".parse().unwrap()));
+    assert!(is_loopback_ip("::ffff:0:127.0.0.1".parse().unwrap()));
+    assert!(validate_url("https://[64:ff9b:1:101::7f00:1]/token").is_err());
     // NAT64's loopback is this computer: not for an internet server's sign-in.
     assert!(!oauth_url_ok("https://[64:ff9b::7f00:1]/token", false));
     assert!(!oauth_url_ok("https://[::127.0.0.1]/token", false));
@@ -483,6 +497,33 @@ fn an_internet_servers_sign_in_never_goes_to_a_private_network() {
         }
     );
     assert_eq!(SignInReach::of_server("https://8.8.8.8/mcp"), public);
+}
+
+#[test]
+fn a_servers_reach_is_read_from_its_address_never_a_lookup() {
+    let reach = |loopback_ok, private_ok| SignInReach {
+        loopback_ok,
+        private_ok,
+    };
+    // A name on the internet reaches only the internet, whatever it resolves to now (a name
+    // that answers 127.0.0.1 once can answer elsewhere next). `localhost.test` resolves
+    // nowhere real; `*.example.com` names are never looked up either.
+    for (server, want) in [
+        ("https://evil.example.com/mcp", reach(false, false)),
+        ("https://127.0.0.1.nip.io/mcp", reach(false, false)),
+        ("https://192.168.1.10/mcp", reach(false, true)),
+        ("https://[fd12::1]/mcp", reach(false, true)),
+        ("https://100.64.0.9/mcp", reach(false, true)),
+        ("https://mcp.local/mcp", reach(false, true)),
+        ("https://tools.corp.internal/mcp", reach(false, true)),
+        ("https://nas/mcp", reach(false, true)),
+        ("https://localhost:8443/mcp", reach(true, true)),
+        ("https://localhost.:8443/mcp", reach(true, true)),
+        ("https://127.0.0.1:8443/mcp", reach(true, true)),
+        ("https://[::1]/mcp", reach(true, true)),
+    ] {
+        assert_eq!(SignInReach::of_server(server), want, "{server}");
+    }
 }
 
 #[test]

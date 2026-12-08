@@ -86,8 +86,9 @@ const METADATA_V6: &[std::net::Ipv6Addr] = &[std::net::Ipv6Addr::new(
 
 /// The IPv4 address an IPv6 address carries, if it carries one: IPv4-mapped (`::ffff:a.b.c.d`),
 /// IPv4-compatible (`::a.b.c.d`, not `::` or `::1`), NAT64's well-known prefix
-/// (`64:ff9b::/96`) and its local-use prefix (`64:ff9b:1::/48`, RFC 8215, the address split
-/// around the reserved `u` octet as RFC 6052 lays a /48 out). Every other address is itself.
+/// (`64:ff9b::/96`) and IPv4-translated (`::ffff:0:a.b.c.d`, RFC 2765). Every other address
+/// is itself; NAT64's local-use prefix (`64:ff9b:1::/48`), whose IPv4 address may sit at
+/// several prefix lengths, is refused whole by [`forbidden_ip`] instead.
 pub(crate) fn unwrap_v4(ip: IpAddr) -> IpAddr {
     let IpAddr::V6(v6) = ip else {
         return ip;
@@ -101,8 +102,9 @@ pub(crate) fn unwrap_v4(ip: IpAddr) -> IpAddr {
     if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
         return v4(o[12], o[13], o[14], o[15]);
     }
-    if s[..3] == [0x64, 0xff9b, 0x0001] {
-        return v4(o[6], o[7], o[9], o[10]);
+    // IPv4-translated (RFC 2765), `::ffff:0:a.b.c.d`.
+    if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return v4(o[12], o[13], o[14], o[15]);
     }
     if s[..6] == [0; 6] && !v6.is_unspecified() && !v6.is_loopback() {
         return v4(o[12], o[13], o[14], o[15]);
@@ -127,6 +129,8 @@ pub(crate) fn forbidden_ip(ip: IpAddr) -> bool {
             v6.is_unspecified()
                 || v6.is_multicast()
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // NAT64 local-use (RFC 8215): only ever a translator on this network.
+                || v6.segments()[..3] == [0x64, 0xff9b, 0x0001]
                 || METADATA_V6.contains(&v6)
         }
     }
@@ -163,8 +167,11 @@ pub struct SignInReach {
 }
 
 impl SignInReach {
-    /// The reach of the server at `raw`, from its host as written and, for a name, what the
-    /// name resolves to now. A server that can't be resolved reaches only the internet.
+    /// The reach of the server at `raw`, from its address as written, with no name lookup: a
+    /// name that resolves somewhere private now may resolve elsewhere for the next request, so
+    /// only what the address says counts. This computer: `localhost`, `*.localhost` or a
+    /// loopback literal. A private network: a private or unique-local literal, a `.local` or
+    /// `.internal` name, or a name of one label. Anything else reaches only the internet.
     pub fn of_server(raw: &str) -> SignInReach {
         let Ok(url) = Url::parse(raw.trim()) else {
             return SignInReach::default();
@@ -176,24 +183,23 @@ impl SignInReach {
             };
         }
         let host = url.host_str().unwrap_or_default();
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        let addrs: Vec<IpAddr> = match bare.parse::<IpAddr>() {
-            Ok(ip) => vec![ip],
-            Err(_) => (bare, url.port_or_known_default().unwrap_or(443))
-                .to_socket_addrs()
-                .map(|a| a.map(|a| a.ip()).collect())
-                .unwrap_or_default(),
+        let bare = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let private_ok = match bare.parse::<IpAddr>() {
+            Ok(ip) => is_private_ip(ip),
+            Err(_) => {
+                !bare.is_empty()
+                    && (!bare.contains('.')
+                        || bare.ends_with(".local")
+                        || bare.ends_with(".internal"))
+            }
         };
-        let all = |f: fn(IpAddr) -> bool| !addrs.is_empty() && addrs.iter().all(|ip| f(*ip));
-        if all(is_loopback_ip) {
-            return SignInReach {
-                loopback_ok: true,
-                private_ok: true,
-            };
-        }
         SignInReach {
             loopback_ok: false,
-            private_ok: all(|ip| is_private_ip(ip) || is_loopback_ip(ip)),
+            private_ok,
         }
     }
 
@@ -276,7 +282,11 @@ pub(crate) fn sign_in_url_ok(raw: &str, reach: SignInReach) -> bool {
 /// Whether `url`'s host is written as this computer (`localhost` or a loopback literal).
 fn names_loopback(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    // `localhost.` is `localhost`.
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     match bare.parse::<IpAddr>() {
         Ok(ip) => is_loopback_ip(ip),
         Err(_) => {
