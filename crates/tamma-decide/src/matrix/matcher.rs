@@ -12680,6 +12680,42 @@ fn perl_option_takes_next_word(opt: char) -> bool {
 }
 
 /// Returns `true` when `cmd0` explicitly supports `--` with path-checked operands after `--`.
+/// Whether a `git diff` line turns both the external diff and the text conversion programs off
+/// itself (`--no-ext-diff --no-textconv`). Only words before `--` are options: after it the
+/// same words are paths, and the repository's programs still run (#591).
+fn diff_programs_off_by_flags(argv: &[String]) -> bool {
+    let opts = argv.split(|a| a == "--").next().unwrap_or_default();
+    opts.iter().any(|a| a == "--no-ext-diff") && opts.iter().any(|a| a == "--no-textconv")
+}
+
+#[cfg(test)]
+mod diff_programs_off_tests {
+    use super::diff_programs_off_by_flags;
+
+    fn v(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn only_words_before_dd_are_options() {
+        assert!(diff_programs_off_by_flags(&v(
+            "git diff --no-ext-diff --no-textconv HEAD~1 -- a"
+        )));
+        assert!(diff_programs_off_by_flags(&v(
+            "git diff --no-ext-diff --no-textconv HEAD~1"
+        )));
+        for line in [
+            "git diff HEAD~1 -- --no-ext-diff --no-textconv",
+            "git diff --no-ext-diff HEAD~1 -- --no-textconv",
+            "git diff --no-textconv HEAD~1 -- --no-ext-diff",
+            "git diff HEAD~1 -- -- --no-ext-diff --no-textconv",
+            "git diff --no-ext-diff HEAD~1",
+        ] {
+            assert!(!diff_programs_off_by_flags(&v(line)), "{line}");
+        }
+    }
+}
+
 fn command_allows_double_dash_paths(cmd0: &str, argv: &[String]) -> bool {
     match cmd0 {
         "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" | "egrep" | "fgrep" | "sed"
@@ -13312,8 +13348,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     (Some(r), Some(e)) => r.git_dir == e.git_dir,
                     _ => false,
                 };
-                let flags_off = argv.iter().any(|a| a == "--no-ext-diff")
-                    && argv.iter().any(|a| a == "--no-textconv");
+                let flags_off = diff_programs_off_by_flags(argv);
                 same && self.eff_ctx.git_no_other_program
                     && (self.eff_ctx.git_no_diff_program || flags_off)
             }

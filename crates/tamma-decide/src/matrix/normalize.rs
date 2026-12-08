@@ -264,6 +264,7 @@ fn new_state(scratch: Option<&Path>, cwd: Option<&Path>, listings_off: bool) -> 
         next_and: false,
         cd_chain: false,
         sure_cd: false,
+        stdin_dropped: false,
         negated: false,
         newline_value: false,
         line_breaks: false,
@@ -2664,6 +2665,9 @@ struct State {
     /// Set after a literal `cd` that is the line's first part, outside any branch, into a folder
     /// that exists and can be entered: the part right after its `&&` runs as surely as the `cd`.
     sure_cd: bool,
+    /// Set for the command being pushed when it has a here-string or heredoc its text leaves
+    /// out: the shell sets that input up before the command runs, and may fail to (#591).
+    stdin_dropped: bool,
     /// Set by `!` for the command after it: its exit status is turned around, so a `cd` there
     /// that succeeds stops the `&&` chain after it.
     negated: bool,
@@ -2739,6 +2743,7 @@ impl State {
         // `cd DIR` with a literal DIR, outside any branch, moves `$PWD`; anything else that may
         // change directory makes it unknown.
         let words: Vec<&str> = text.split(' ').collect();
+        let stdin_dropped = std::mem::take(&mut self.stdin_dropped);
         let plain_chain = self.cond == self.chain && self.next_and && matches!(sep, ";" | "&&");
         if let (true, ["cd", dir]) = (plain_chain, words.as_slice()) {
             let dir = literal(dir).filter(|d| !d.starts_with(['-', '~']) && !d.is_empty());
@@ -2754,6 +2759,7 @@ impl State {
             // needs search permission, as `cd` does; listing it needs only read.
             self.sure_cd = self.cond == 0
                 && !self.negated
+                && !stdin_dropped
                 && parts.is_empty()
                 && self.cwd.as_deref().is_some_and(|d| {
                     super::host_disk::read_dir(d).is_ok()
@@ -4363,6 +4369,9 @@ impl State {
             }
         }
         self.unbind_set_names(&words);
+        // A here-string or heredoc the text leaves out is still a redirection the shell may
+        // fail to set up, so a `cd` with one is not sure to run (#591).
+        self.stdin_dropped = !(here_strings.is_empty() && heredocs.is_empty());
         self.push(parts, sep, text)
     }
 
