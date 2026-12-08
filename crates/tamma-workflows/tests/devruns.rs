@@ -802,6 +802,23 @@ fn green_failing_three_times_hands_off_to_debugging_and_retries_with_the_root_ca
 /// Scripts a debug run that goes straight from gather to a fix: evidence, reproduction, one
 /// confirmed hypothesis, the root cause, an approved review, a fix, verification, review.
 fn script_debug_hunt(agent: &ScriptedDevAgent, root_cause: &str) {
+    script_debug_to_fix(agent, root_cause);
+    agent.on(Kind::Debug, debug::VERIFY, debug_verified());
+    agent.on(
+        Kind::Debug,
+        debug::REVIEW,
+        json!({"status": "succeeded", "document": "Approved.", "review_approved": true}),
+    );
+}
+
+/// Verify's reply: everything checked, no masking.
+fn debug_verified() -> Value {
+    json!({"status": "succeeded", "document": "Repro passes; logs clean.", "repro_passed": true,
+        "matches_root_cause": true, "masking": [], "checks": ok_checks_debug(debug::VERIFY)})
+}
+
+/// [`script_debug_hunt`] up to and including the fix.
+fn script_debug_to_fix(agent: &ScriptedDevAgent, root_cause: &str) {
     agent.on(
         Kind::Debug,
         debug::INTAKE,
@@ -853,17 +870,6 @@ fn script_debug_hunt(agent: &ScriptedDevAgent, root_cause: &str) {
             {"check": "failure_path_tests", "status": "done", "commands": ["cargo test"]}
         ]}),
         &[("src/greet.rs", "pub fn greet() -> &'static str { \"hi\" }\n")],
-    );
-    agent.on(
-        Kind::Debug,
-        debug::VERIFY,
-        json!({"status": "succeeded", "document": "Repro passes; logs clean.", "repro_passed": true,
-            "matches_root_cause": true, "masking": [], "checks": ok_checks_debug(debug::VERIFY)}),
-    );
-    agent.on(
-        Kind::Debug,
-        debug::REVIEW,
-        json!({"status": "succeeded", "document": "Approved.", "review_approved": true}),
     );
 }
 
@@ -1347,6 +1353,37 @@ fn a_debug_fix_without_a_test_command_continues_without_running_an_unconfirmed_c
     let r = get(&wf, &id);
     assert_eq!(r["status"], "completed", "{r}");
     assert!(f.runner.calls.lock().unwrap().is_empty());
+}
+
+/// A fix whose diff Desktop cannot read at verify (here the checkout's history is grafted
+/// during the step, so it is not read at all) is never certified free of masking: the model's
+/// empty masking list does not stand in for Desktop's own reading, and verify does not move on
+/// to review.
+#[test]
+fn a_debug_fix_whose_diff_cannot_be_read_at_verify_is_not_verified() {
+    let f = fx();
+    let wf = f.open();
+    script_debug_to_fix(&f.agent, "Root cause: greet upper-cases its output.");
+    // Verify grafts the checkout's history while it runs.
+    f.agent.on_with_files(
+        Kind::Debug,
+        debug::VERIFY,
+        debug_verified(),
+        &[(".git/info/grafts", "0\n")],
+    );
+    f.agent.on(
+        Kind::Debug,
+        debug::REVIEW,
+        json!({"status": "succeeded", "document": "Approved.", "review_approved": true}),
+    );
+    let mut spec = start_spec(&f, Kind::Debug, None);
+    spec.labels = vec!["bug".into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    let _ = wf.devrun_drive(&id);
+    let stages: Vec<String> = f.agent.calls().into_iter().map(|c| c.stage).collect();
+    assert!(stages.iter().any(|s| s == debug::VERIFY), "{stages:?}");
+    assert!(!stages.iter().any(|s| s == debug::REVIEW), "{stages:?}");
+    assert_ne!(get(&wf, &id)["status"], "completed");
 }
 
 #[test]
