@@ -315,12 +315,14 @@ fn debug_wire_rejects_a_zero_hypothesis_id() {
 fn each_document_acceptance_routes_its_catalog_action_and_carries_the_reviewed_revision() {
     use tamma_workflows::decision::acceptance_request;
     use tamma_workflows::documents::DocumentTypeKey;
-    use tamma_workflows::governance::resolve_document_acceptance;
+    use tamma_workflows::governance::resolve_threshold;
 
     let policy = AutonomyPolicy::default();
     let catalog = shipped_catalog();
     for &document in DocumentTypeKey::ALL {
-        let (threshold, _) = resolve_document_acceptance(catalog, &policy, document);
+        // Built-in levels only: a document's acceptance is its catalog action at the dial.
+        let threshold =
+            resolve_threshold(catalog, &policy, &document.action_key(), policy.global_dial);
         let request = acceptance_request(
             "project",
             "run",

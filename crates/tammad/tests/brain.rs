@@ -70,6 +70,7 @@ async fn daemon_with_providers(home: &Home, factory: &Arc<ScriptedFactory>) -> R
         clock: Arc::new(tamma_providers::clock::SystemClock),
         ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
         default_mcp_servers: Vec::new(),
+        secrets: None,
         env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
         sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
     };
@@ -420,7 +421,7 @@ async fn brain_ipc_free_then_paid_full_run() {
         "{rpc:?}"
     );
     assert!(
-        rpc.message.contains("Settings → Providers"),
+        rpc.message.contains("Settings → AI accounts"),
         "{}",
         rpc.message
     );
@@ -1440,6 +1441,7 @@ async fn non_enforcing_ranked_account_surfaces_restrictions_unenforced() {
             ),
         ]),
         default_mcp_servers: Vec::new(),
+        secrets: None,
         env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
         sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
     };

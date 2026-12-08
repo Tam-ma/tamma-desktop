@@ -1,5 +1,5 @@
 /**
- * Settings → Agents → Prompts: the role+action prompt library (copied from
+ * Settings → Automation → Prompts: the role+action prompt library (copied from
  * Tamma's online service and pinned to one version), resolved through the
  * layers Tamma owns. `config.prompts` lists every entry with the layer that
  * answered: built in, the person's own edit on this computer, or an edit for

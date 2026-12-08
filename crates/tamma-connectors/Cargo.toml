@@ -15,6 +15,7 @@ test-fixtures = []
 tamma-core.workspace = true
 tamma-git.workspace = true
 tamma-store.workspace = true
+tamma-secrets.workspace = true
 base64.workspace = true
 hex.workspace = true
 httpdate = "1"

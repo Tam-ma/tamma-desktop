@@ -2649,6 +2649,19 @@ fn incomplete_reply(v: &Value) -> PortError {
             data: Some(quota.clone()),
         };
     }
+    // The disk is full: the typed `disk.full` outcome, with the cleanup that frees space. Never
+    // retried by itself (it would fail the same way) and never moved to another account; a
+    // turn that may have changed something is still marked for reconciling.
+    if v["error"]["kind"] == "disk_full" {
+        return PortError {
+            reason: Some("disk_full".into()),
+            outcome_unknown: v["reconcile_required"] == true,
+            data: Some(tamma_core::disk_full::outcome_json()),
+            ..PortError::fatal(
+                "The disk is full. Free space (Settings → Storage → Free space), then try again.",
+            )
+        };
+    }
     // Only a much weaker model is left, or the prompt fits no model's window: the person is
     // asked, and nothing retries it.
     if let Some(kind @ (WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL)) = v["error"]["kind"].as_str() {
@@ -2855,6 +2868,21 @@ mod tests {
         assert_eq!(reply.models.resolved.as_deref(), Some("pinned"));
         assert_eq!(reply.models.reported, None);
         assert_eq!(reply.provider_instance_id.as_deref(), Some("acct"));
+    }
+
+    #[test]
+    fn a_chat_turn_that_hit_a_full_disk_stops_with_the_typed_outcome() {
+        for reconcile in [false, true] {
+            let full = incomplete_reply(&json!({"status": "failed",
+                "error": {"kind": "disk_full", "message": "No space left on device"},
+                "reconcile_required": reconcile}));
+            assert_eq!(full.reason.as_deref(), Some("disk_full"));
+            assert!(!full.retryable, "a full disk is never retried by itself");
+            assert_eq!(full.outcome_unknown, reconcile);
+            let data = full.data.expect("the cleanup is offered");
+            assert_eq!(data["outcome"], "disk.full");
+            assert_eq!(data["offers"], "cache.clear.rebuildable");
+        }
     }
 
     #[test]

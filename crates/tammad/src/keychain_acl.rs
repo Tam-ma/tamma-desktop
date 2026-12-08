@@ -24,7 +24,8 @@
 //! copy another thread is still using.
 //!
 //! **At start**, a thread checks the daemon's own items (the Fast-decisions key, the Saqr root
-//! key and the provider accounts' secret variables; access lists only, no value). Every Tamma keychain read waits
+//! key, the provider accounts' secret variables and the entries Tamma's secret providers saved;
+//! access lists only, no value). Every Tamma keychain read waits
 //! for it ([`wait_ready`]), at most [`WAIT_LIMIT`], and not past shutdown. An exposed item's
 //! value is read in-process from the item checked; the OS may ask the person, and that prompt
 //! is never bypassed. With no one to answer (an unattended run, no window session), or for the
@@ -822,6 +823,10 @@ pub(crate) struct Plan<'a> {
     pub env: Option<(&'a str, bool)>,
     /// The Saqr root key (account `scope`).
     pub saqr: Option<(&'a str, bool)>,
+    /// Entries Tamma's secret providers saved for this state root (`tamma_secrets`: service,
+    /// account prefix `<secret scope>:`): connector credentials, the Fast-decisions key's
+    /// entries and secrets an agent asked to keep in the keychain.
+    pub secrets: Option<(&'a str, &'a str, bool)>,
 }
 
 /// Checks (and where needed replaces) one state root's items. Items that don't exist are not
@@ -833,14 +838,21 @@ pub(crate) fn sweep<S: Store>(
     own: &Identity,
 ) -> Vec<(String, Result<Outcome, Failure>)> {
     let mut items: Vec<(&str, String, bool)> = Vec::new();
+    // The Fast-decisions key's own prompt leave (consent) covers its secret-provider entries too.
+    let jev_prompts = plan.jev.is_some_and(|(_, prompts)| prompts);
     if let Some((service, prompts)) = plan.jev {
         items.push((service, scope.to_owned(), prompts));
     }
     if let Some((service, prompts)) = plan.saqr {
         items.push((service, scope.to_owned(), prompts));
     }
-    if let Some((service, prompts)) = plan.env {
-        let prefix = format!("{scope}/");
+    let env = plan
+        .env
+        .map(|(service, prompts)| (service, format!("{scope}/"), prompts));
+    let secrets = plan
+        .secrets
+        .map(|(service, prefix, prompts)| (service, prefix.to_owned(), prompts));
+    for (service, prefix, prompts) in env.into_iter().chain(secrets) {
         match store.accounts(service) {
             Ok(found) => items.extend(
                 found
@@ -852,7 +864,14 @@ pub(crate) fn sweep<S: Store>(
                     .filter(|a| a.starts_with(&prefix))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
-                    .map(|a| (service, a, prompts)),
+                    .map(|a| {
+                        let prompts = if a.contains(":decisions.jev.") {
+                            prompts && jev_prompts
+                        } else {
+                            prompts
+                        };
+                        (service, a, prompts)
+                    }),
             ),
             Err(code) => tracing::warn!(service, code, "could not list Tamma keychain items"),
         }
@@ -885,7 +904,14 @@ fn has_window_session() -> bool {
 /// The start-up check on the person's login keychain. `jev` is `Some(consent)` when the
 /// Fast-decisions key is in the keychain; `saqr` when the Saqr root key is. Logs name the
 /// service, never an account or a value.
-pub(crate) fn sweep_login(scope: &str, jev: Option<bool>, saqr: bool, env: bool, unattended: bool) {
+pub(crate) fn sweep_login(
+    scope: &str,
+    jev: Option<bool>,
+    saqr: bool,
+    env: bool,
+    secrets: Option<&str>,
+    unattended: bool,
+) {
     tamma_core::os_keychain::forbid_in_tests("keychain access-list check");
     let keychain = match login() {
         Ok(keychain) => keychain,
@@ -899,6 +925,7 @@ pub(crate) fn sweep_login(scope: &str, jev: Option<bool>, saqr: bool, env: bool,
         jev: jev.map(|consent| (crate::decisions::keychain::SERVICE, prompts && consent)),
         env: env.then_some((crate::provider_keychain::SERVICE, prompts)),
         saqr: saqr.then_some((crate::decisions::keychain::SAQR_SERVICE, prompts)),
+        secrets: secrets.map(|prefix| (tamma_secrets::keychain::TAMMA_SERVICE, prefix, prompts)),
     };
     for (service, outcome) in sweep(&keychain, scope, plan, &own_identity()) {
         match outcome {

@@ -127,8 +127,12 @@ async fn start(home: &Home, fx: &Fx) -> tammad::RunningDaemon {
     tammad::start(config).await.unwrap()
 }
 
+/// The longest a background install or removal may take. Each wait ends as soon as its
+/// condition holds; the bound only matters on a machine running every test at once.
+const SETTLE: Duration = Duration::from_secs(60);
+
 async fn wait_for(what: &str, check: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + SETTLE;
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -144,7 +148,7 @@ async fn status(c: &mut Client, project: &str) -> Value {
 
 /// The project's state once the background install has recorded one.
 async fn settled(c: &mut Client, project: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + SETTLE;
     loop {
         let s = status(c, project).await;
         if !s["state"].is_null() {

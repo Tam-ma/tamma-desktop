@@ -36,6 +36,7 @@ pub mod repo_guard;
 pub mod repo_lock;
 pub mod restore;
 pub mod runner;
+pub mod secret_guard;
 pub mod secret_hook;
 pub mod setup;
 pub mod sync;

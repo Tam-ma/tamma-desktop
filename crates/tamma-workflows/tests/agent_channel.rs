@@ -846,7 +846,7 @@ fn delegated_thread_asks_orchestrator_with_chat_context_and_continues() {
 }
 
 #[test]
-fn sibling_agents_are_isolated_and_orc_ask_enforces_level_15_floor_and_policy_denial() {
+fn sibling_agents_are_isolated_and_orc_ask_enforces_level_15_floor_over_saved_levels() {
     let h = Harness::new();
     let wf = h.open();
     let run = start(&wf, "proj-a", "ISSUE-SIB");
@@ -917,22 +917,15 @@ fn sibling_agents_are_isolated_and_orc_ask_enforces_level_15_floor_and_policy_de
         "help writer turn keys must not collide across sibling agents"
     );
 
-    // A stage whose own action is below 15 (e.g. min_autonomy = 5 at dial 10 < orc.ask 15) MUST
-    // still escalate because `orc.ask` enforces a level-15 floor!
+    // At dial 10 every stage action sits below orc.ask's level-15 floor, so the ask MUST still
+    // escalate: `orc.ask` enforces a level-15 floor whatever the stage's own level is.
     {
         let conn =
             rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
-        let mut policy = tamma_workflows::governance::AutonomyPolicy {
+        let policy = tamma_workflows::governance::AutonomyPolicy {
             global_dial: 10,
             ..Default::default()
         };
-        policy
-            .action_assignments
-            .push(tamma_workflows::governance::ActionAssignment {
-                action_key: "document-type:plan".into(),
-                min_autonomy: Some(5),
-                enabled: Some(true),
-            });
         conn.execute(
             "INSERT INTO policy (id, body, updated_at) VALUES (1, ?1, 'now')
              ON CONFLICT (id) DO UPDATE SET body = excluded.body",
@@ -956,7 +949,9 @@ fn sibling_agents_are_isolated_and_orc_ask_enforces_level_15_floor_and_policy_de
         "orc.ask level-15 floor must prevent auto-answer at dial 10"
     );
 
-    // Explicit policy denial of orc.ask must refuse the request outright (no task, no answer).
+    // A saved per-action level is no longer a lever (built-in levels only): a stored row that
+    // switched orc.ask off is ignored, so it cannot silently change how an ask is decided; at
+    // dial 80 the ask is answered by the rules, as the built-in level says.
     {
         let conn =
             rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
@@ -978,17 +973,17 @@ fn sibling_agents_are_isolated_and_orc_ask_enforces_level_15_floor_and_policy_de
         )
         .unwrap();
     }
-    let denied = wf
+    let built_in = wf
         .orc_agent_request(
             json!({
                 "turn_id": sib_a.turn_id,
-                "request_id": "ask-denied-policy",
-                "question": "Should this be refused?",
+                "request_id": "ask-saved-off",
+                "question": "Is a saved per-action switch ignored?",
             }),
             "agent:th-sib-a",
             &sib_a,
         )
-        .unwrap_err();
-    assert_eq!(denied.code, tamma_core::ErrorCode::InvalidParams);
-    assert!(denied.message.contains("policy denies"));
+        .unwrap();
+    assert_eq!(built_in["state"], "answered");
+    assert_eq!(built_in["answer"]["decider"], "rules");
 }

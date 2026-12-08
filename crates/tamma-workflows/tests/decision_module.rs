@@ -137,44 +137,22 @@ fn route_acceptance_emits_abstract_decision_audit_and_preserves_behaviour() {
 }
 
 #[test]
-fn route_acceptance_honours_human_acceptor_override_via_decision_module() {
+fn per_document_overrides_are_no_longer_accepted() {
     let h = Harness::new();
     let wf = h.open();
-    // Raise dial to 100, but require Human acceptor on Plan.
-    wf.governance_dial_set(
-        json!({
-            "value": 100,
-            "document_overrides": [
-                {"documentType": "plan", "acceptor": "human"}
-            ]
-        }),
-        "local:test",
-    )
-    .unwrap();
-
-    let started = wf
-        .workflow_start(
+    let err = wf
+        .governance_dial_set(
             json!({
-                "definition_id": "adl.plan",
-                "issue_id": "ISSUE-43",
-                "project_id": "proj-override",
+                "value": 100,
+                "document_overrides": [
+                    {"documentType": "plan", "acceptor": "human"}
+                ]
             }),
             "local:test",
         )
-        .unwrap();
-    assert_eq!(started["status"], "waiting", "{started}");
-
-    let audits = h.events_of(DECISION_MADE_EVENT);
-    let plan_audit = audits
-        .iter()
-        .find(|e| e["actionId"] == "doc.accept.plan")
-        .expect("plan decision audit");
-    assert_eq!(plan_audit["dial"], 100);
-    assert_eq!(plan_audit["level"], 45);
-    assert_eq!(plan_audit["outcome"], "escalate");
-    assert_eq!(plan_audit["escalate"], true);
-    assert_eq!(plan_audit["reasonCode"], "policy_human_required");
-    assert_eq!(plan_audit["decider"], "rules");
+        .unwrap_err();
+    assert!(err.to_string().contains("document_overrides"), "{err}");
+    assert_eq!(wf.governance_dial_get().unwrap()["value"], 75);
 }
 
 #[derive(Debug)]
@@ -382,18 +360,10 @@ impl DecisionEngine for FlipPlanToHumanDuringEval {
                 && !self.flipped.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 // Simulate a concurrent governance change while the remote Jev call is in flight:
-                // dial stays unchanged at 85, while Plan's acceptor flips to Human.
+                // the dial drops from 50 to 40, below Plan acceptance's built-in level (45).
                 let wf = self.workflows.get().expect("workflows handle installed");
-                wf.governance_dial_set(
-                    json!({
-                        "value": 85,
-                        "document_overrides": [
-                            {"documentType": "plan", "acceptor": "human"}
-                        ]
-                    }),
-                    "local:test",
-                )
-                .unwrap();
+                wf.governance_dial_set(json!({"value": 40}), "local:test")
+                    .unwrap();
             }
         }
         let mut answers = BTreeMap::new();
@@ -437,7 +407,7 @@ impl DecisionEngine for FlipPlanToHumanDuringEval {
 }
 
 #[test]
-fn route_acceptance_discards_stale_jev_when_policy_acceptor_flips_mid_call() {
+fn route_acceptance_discards_stale_jev_when_dial_drops_mid_call() {
     let h = Harness::new();
     let wf_slot = Arc::new(std::sync::OnceLock::new());
     let engine = Arc::new(FlipPlanToHumanDuringEval {
@@ -459,8 +429,9 @@ fn route_acceptance_discards_stale_jev_when_policy_acceptor_flips_mid_call() {
     );
     wf_slot.set(wf.clone()).unwrap();
 
-    // Start at dial 85 so Plan (level 80) would normally self-accept before Jev returns.
-    wf.governance_dial_set(json!({"value": 85}), "local:test")
+    // Start at dial 50 so Plan acceptance (level 45) would normally self-accept before Jev
+    // returns.
+    wf.governance_dial_set(json!({"value": 50}), "local:test")
         .unwrap();
 
     let started = wf
@@ -479,7 +450,7 @@ fn route_acceptance_discards_stale_jev_when_policy_acceptor_flips_mid_call() {
     );
     assert_eq!(
         started["status"], "waiting",
-        "Plan must NOT self-accept after acceptor flipped to Human mid-call: {started}"
+        "Plan must NOT self-accept after the dial dropped mid-call: {started}"
     );
     let workflow_id = started["workflow_id"].as_str().unwrap();
     let task = pending_task(&wf, workflow_id);
@@ -493,5 +464,5 @@ fn route_acceptance_discards_stale_jev_when_policy_acceptor_flips_mid_call() {
     assert_eq!(plan_audit["outcome"], "escalate");
     assert_eq!(plan_audit["escalate"], true);
     assert_eq!(plan_audit["decider"], "rules");
-    assert_eq!(plan_audit["reasonCode"], "policy_human_required");
+    assert_eq!(plan_audit["reasonCode"], "exceeds_dial");
 }

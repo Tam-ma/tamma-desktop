@@ -41,6 +41,7 @@ pub(crate) mod exact_proof;
 pub(crate) mod expected_literal;
 pub mod git_commit_push;
 pub mod governance;
+pub mod governance_labels;
 pub mod handoff;
 pub mod hook_commands;
 pub mod inputs;

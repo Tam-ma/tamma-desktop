@@ -353,6 +353,22 @@ fn skip_flags(
     Ok(j)
 }
 
+/// Whether a shell command may go back to the shell session's previous folder: it names
+/// `OLDPWD` anywhere, or runs `cd -` / `cd ~-` (a quick text check: the rules place the `cd`
+/// themselves).
+pub fn names_previous_folder(command: &str) -> bool {
+    if command.contains("OLDPWD") || command.contains("~-") {
+        return true;
+    }
+    let words = command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}'))
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
+    words
+        .windows(2)
+        .any(|w| matches!(w[0].rsplit('/').next(), Some("cd")) && w[1] == "-")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -41,6 +41,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import { arr, obj, type DaemonOp } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
+  import { NO_KEY_STORE_NOTE } from "../../secrets/secrets";
   import { ui } from "../../stores/ui.svelte";
   import { typeName } from "../../lineage/model";
   import { missingToolFromError, type SystemToolId } from "../../tools/install-links";
@@ -260,6 +261,13 @@
     { id: "publish", icon: "upload" },
   ];
   const DEST_ICON: Record<PublishDestination, IconName> = { linear: "ticket", reading_room: "book", forge: "branch" };
+
+  /** Whether keys go to this computer's secure key store; false means the private-file fallback. */
+  let keyStore = $state<boolean | null>(null);
+  $effect(() => {
+    if (!daemon.isLive) return;
+    void daemon.keyStoreReady().then((v) => (keyStore = v)).catch(() => {});
+  });
 </script>
 
 <div class="mx-auto flex max-w-5xl flex-col gap-3 px-6 pb-6" data-testid="connectors-view">
@@ -273,6 +281,7 @@
     <section aria-labelledby="conn-accounts-title" class="flex flex-col gap-3">
       <div class="flex flex-col gap-2">
         <h2 id="conn-accounts-title" class="text-sm font-semibold">{i18n.t("connectors.accounts.title")}</h2>
+        {#if keyStore === false}<p class="text-xs text-warn" role="note" data-testid="no-key-store">{NO_KEY_STORE_NOTE}</p>{/if}
         {#if accountsError}<p class="text-xs text-warn" role="alert">{i18n.t("connectors.loadError", { reason: accountsError })}</p>{/if}
         {#if accounts === null}
           <p class="text-xs text-muted" role="status">{i18n.t("connectors.loading")}</p>

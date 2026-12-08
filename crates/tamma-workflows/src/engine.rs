@@ -98,7 +98,10 @@ pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
                 .as_array()
                 .is_some_and(|attempts| attempts.len() == 1),
         outcome_unknown,
-        data: None,
+        // A full disk stops the step with the typed `disk.full` outcome and the cleanup that
+        // frees space; it is never retried here or moved to another account or disk.
+        data: (kind == Some(tamma_providers::driver::ErrorKind::DiskFull))
+            .then(tamma_core::disk_full::outcome_json),
     }
 }
 
@@ -9377,6 +9380,21 @@ mod tests {
     }
 
     #[test]
+    fn a_full_disk_stops_the_step_with_the_typed_outcome_and_the_cleanup() {
+        let turn = json!({"status": "failed", "attempts": [{}],
+            "error": {"kind": "disk_full", "message": "No space left on device (os error 28)"}});
+        let failure = provider_failure(&turn);
+        assert_eq!(failure.reason.as_deref(), Some("disk_full"));
+        assert!(!failure.retryable, "a full disk is never retried by itself");
+        let data = failure.data.expect("a full disk says what frees space");
+        assert_eq!(data["outcome"], "disk.full");
+        assert_eq!(data["offers"], "cache.clear.rebuildable");
+        // Any other failure carries no offer.
+        let other = json!({"status": "failed", "attempts": [{}], "error": {"kind": "unknown"}});
+        assert!(provider_failure(&other).data.is_none());
+    }
+
+    #[test]
     fn provider_failure_preserves_transient_reason_and_attempt_budget() {
         let mut turn = json!({"status":"failed","attempts":[{}],"error":{"kind":"unavailable","message":"Connection closed."}});
         let failure = provider_failure(&turn);
@@ -9473,7 +9491,7 @@ mod tests {
     /// a wait for limits, and never retried.
     #[test]
     fn a_turn_too_big_for_every_window_surfaces_the_hub_message() {
-        let words = "The prompt needs about 20000 tokens but the largest available model in chain `c` holds 8192: shorten the prompt or rank a larger-window model by name in Settings → Agents → Roles. `ollama` (needs about 20000 tokens; window 8192).";
+        let words = "The prompt needs about 20000 tokens but the largest available model in chain `c` holds 8192: shorten the prompt or rank a larger-window model by name in Settings → AI accounts → Roles. `ollama` (needs about 20000 tokens; window 8192).";
         let turn = json!({"status": "suspended",
         "error": {"kind": "context_too_small", "message": words},
         "suspension": {"reason": "context_too_small", "detail": words, "decisions": [

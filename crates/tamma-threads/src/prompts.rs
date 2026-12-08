@@ -1,5 +1,5 @@
 //! `config.prompts` / `config.prompt_set` / `config.prompt_reset`: the SaaS role+action prompt
-//! store as Settings → Agents → Prompts shows it.
+//! store as Settings → Automation → Prompts shows it.
 //!
 //! Role prompts are agent instructions, so they come only from Tamma-owned layers:
 //! - `scope = "user"` (default) writes `~/.tamma/templates/prompts/roles/<role>/<action>.md`;

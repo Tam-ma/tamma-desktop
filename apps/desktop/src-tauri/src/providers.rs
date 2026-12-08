@@ -579,7 +579,9 @@ fn run_probe(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn()?;
+    // A CLI that just updated itself can be briefly busy being written (Linux `ETXTBSY`): wait
+    // that out, so a fresh install never reads as "found but could not run".
+    let mut child = cmd.spawn_retrying()?;
     let out = child.stdout.take().map(read_stream);
     let err = child.stderr.take().map(read_stream);
     let deadline = Instant::now() + timeout;

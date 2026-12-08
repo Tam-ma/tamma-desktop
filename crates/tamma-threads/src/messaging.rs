@@ -180,6 +180,14 @@ pub struct AgentSessionInfo {
     pub model_id: Option<String>,
 }
 
+/// The running agent an agent token belongs to (tokens are revoked when the attempt stops).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentIdentity {
+    pub thread_id: String,
+    pub attempt_id: String,
+    pub project_id: String,
+}
+
 impl Threads {
     /// The thread and project an agent token speaks for, so daemon-side gates (Tamma's
     /// built-in tools) bind a call to the agent's own project. Never returns the token.
@@ -342,6 +350,20 @@ impl Threads {
             )?;
             Ok(())
         });
+    }
+
+    /// Who a live agent token belongs to, including its attempt; `None` for an unknown, expired
+    /// or revoked token (secret requests bind to this).
+    pub fn agent_session(&self, token: &str) -> Result<Option<AgentIdentity>> {
+        let token = AgentToken(token.to_owned());
+        self.read(|c| match token.resolve(c) {
+            Ok(s) => Ok(Some(AgentIdentity {
+                thread_id: s.thread_id.unwrap_or_default(),
+                attempt_id: s.attempt.unwrap_or_default(),
+                project_id: s.project.unwrap_or_default(),
+            })),
+            Err(_) => Ok(None),
+        })
     }
 
     pub(crate) fn steer_execution(

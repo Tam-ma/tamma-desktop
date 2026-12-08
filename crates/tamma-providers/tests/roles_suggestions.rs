@@ -23,6 +23,7 @@ fn open(dir: &std::path::Path) -> (Arc<ScriptedFactory>, Arc<ProviderHub>) {
     let hub = Arc::new(
         ProviderHub::open(
             HubConfig {
+                secrets: None,
                 providers_dir: dir.join("providers"),
                 factory: factory.clone(),
                 clock: Arc::new(SystemClock),

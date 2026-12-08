@@ -1,5 +1,5 @@
 /**
- * Settings → Agents → Juice budget: how many US dollars a project's designer may spend on Juice
+ * Settings → Automation → Juice budget: how many US dollars a project's designer may spend on Juice
  * designs in one calendar month (UTC) without asking. With no budget every design asks; once
  * the budget is used up Tamma asks again. Sharing a design always asks. Only the person sets it.
  */

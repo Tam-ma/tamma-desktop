@@ -228,15 +228,17 @@ async fn provider_usage_reads_the_legacy_percentage_and_uses_the_window_id() {
 }
 
 #[tokio::test]
-async fn dial_reads_legacy_override_names_and_floors_and_can_recover_from_old_daemons() {
+async fn dial_reads_the_level_and_floors_ignoring_saved_per_document_levels_and_can_recover_from_old_daemons(
+) {
+    // Per-document levels were removed: an older daemon's saved one is never shown as the level.
     for floors in [json!({}), json!({"always_escalate":["merge"]})] {
-        let (code,text)=scripted::run(&["--json","dial","--document-type","plan"],vec![
+        let (code,text)=scripted::run(&["--json","dial"],vec![
             ok("governance.dial.get",json!({"value":60,"policy":{"document_overrides":[{"document_type":"plan","autonomy":42}]}})),
             ok("governance.dial.get",json!({"policy":floors})),
         ]).await;
         assert_eq!(code, 0);
         let data: Value = serde_json::from_str(&text).unwrap();
-        assert!(data["autonomy"]["value"] == 42);
+        assert!(data["autonomy"]["value"] == 60);
         assert_eq!(
             data["floors"].as_array().unwrap().len(),
             usize::from(floors.get("always_escalate").is_some())
@@ -257,30 +259,22 @@ async fn dial_reads_legacy_override_names_and_floors_and_can_recover_from_old_da
 }
 
 #[tokio::test]
-async fn setting_a_legacy_document_override_preserves_other_overrides_and_falls_back_to_events() {
-    let other = json!({"documentType":"design","autonomy":50});
-    let before = json!({"document_type":"custom","autonomy":40});
-    let after = json!({"document_type":"custom","autonomy":59});
-    let calls = vec![
-        ok(
-            "governance.dial.get",
-            json!({"policy":{"document_overrides":[other,before]}}),
-        ),
-        (
-            "governance.dial.set",
-            json!({"document_overrides":[other,after]}),
-            Err(json!({"code":-32602,"message":"unknown legacy type"})),
-        ),
-        ok("command.submit", json!({"accepted":"fixture receipt"})),
-    ];
-    let receipt = scripted::with_server(false, calls, |root| async move {
+async fn a_dial_request_asks_for_the_level_only_never_per_document_levels() {
+    // Per-action custom levels were removed: the CLI asks Desktop for the automation level
+    // alone, and never reads or resends per-document levels.
+    let calls = vec![(
+        "governance.dial.request",
+        json!({"value": 59, "surface": "cli", "document_type": null, "document_overrides": null}),
+        Ok(json!({"pending": true, "task_id": "t-1"})),
+    )];
+    let reply = scripted::with_server(false, calls, |root| async move {
         let mut session = tamma_cli::session::try_attach(&root).await.unwrap();
-        tamma_cli::model::set_dial(&mut session.client, 59, Some("custom"))
+        tamma_cli::model::request_dial_change(&mut session.client, 59)
             .await
             .unwrap()
     })
     .await;
-    assert!(receipt["accepted"] == "fixture receipt");
+    assert!(reply["pending"] == true);
 }
 
 #[tokio::test]
