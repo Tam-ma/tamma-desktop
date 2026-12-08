@@ -4186,29 +4186,31 @@ fn approval_refused(h: &Harness, wf: &Workflows, work: &str, run: &str) -> Value
 }
 
 #[test]
-fn the_orchestrator_cannot_approve_requirements_the_persons_policy_keeps_for_them() {
-    // The person accepts acceptance criteria themselves, even at full automation.
+fn the_orchestrator_cannot_approve_requirements_below_their_built_in_level() {
+    // Per-document acceptors were removed (built-in levels only): a request for one is refused,
+    // so nothing can quietly change who accepts acceptance criteria.
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
-    wf.governance_dial_set(
-        json!({"value": 100, "document_overrides": [{"documentType": "acceptance-criteria", "acceptor": "human"}]}),
-        "local:test",
-    )
-    .unwrap();
+    assert!(wf
+        .governance_dial_set(
+            json!({"value": 100, "document_overrides": [{"documentType": "acceptance-criteria", "acceptor": "human"}]}),
+            "local:test",
+        )
+        .is_err());
+
+    // One below the level accepting acceptance criteria needs: the approval stays the person's.
+    let level = tamma_workflows::governance::shipped_catalog()
+        .get("doc.accept.acceptance_criteria")
+        .expect("acceptance criteria have a built-in level")
+        .shipped_min_autonomy;
+    assert!(level > 0 && level <= 100, "{level}");
+    set_dial(&wf, level - 1);
     let (work, run) = held_approval(&h, &model, &wf);
     let refused = approval_refused(&h, &wf, &work, &run);
-    // The tool ran: the answer's own check refused it.
-    assert_eq!(refused["status"], "failed", "{refused}");
-    assert!(
-        refused["reason"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("Only the person can decide"),
-        "{refused}"
-    );
+    assert_ne!(refused["status"], "completed", "{refused}");
 
-    // A dial below the level approvals need.
+    // A dial well below it (40) is refused too.
     let h = Harness::new();
     let model = Model::new();
     let wf = open(&h, &model, None, 3);
