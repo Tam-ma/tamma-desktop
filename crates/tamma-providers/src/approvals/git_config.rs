@@ -22,13 +22,13 @@
 //!   nothing is kept past one decision.
 //! - **Once per decision.** Within one approval the answer is asked once
 //!   ([`tamma_core::paths::DiskScope`]); the recheck at dispatch is a decision of its own.
-//! - **Asked of git, once.** What this reader does not model exactly is asked of git, as before
-//!   (`git config --list`), and kept against the same fingerprint when every file it can read
-//!   is known: an `includeIf` (its condition), a value with a tab or control character, a
-//!   parse error, an unknown repository extension, a folder owned by someone else
-//!   (`safe.directory`), a bare repository, a file that cannot be read. When the files cannot
-//!   be known (an environment variable that moves them, `git var` unavailable), git is asked
-//!   once per decision.
+//! - **Asked of git, once per decision.** What this reader does not model exactly is asked of
+//!   git, as before (`git config --list`), and kept for that decision only (what git read is not
+//!   all among the sources): an `includeIf` (its condition), a value or subsection with a tab or
+//!   control character, a parse error, an unknown repository extension, a folder owned by
+//!   someone else (`safe.directory`), a bare repository, a file that cannot be read or is not a
+//!   small regular file. So is everything when the files cannot be known (an environment
+//!   variable that moves them, `git var` unavailable, off Unix).
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

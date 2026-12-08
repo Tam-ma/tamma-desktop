@@ -150,6 +150,10 @@ struct NamedAction {
     paths: Vec<String>,
     #[serde(default)]
     hosts: Vec<String>,
+    /// How many of `paths` the engine put in for a `$(git ls-files)` the model named
+    /// ([`listings_named`]): never the model's own.
+    #[serde(skip)]
+    listed: usize,
 }
 
 /// The actions one numbered part performs.
@@ -229,7 +233,8 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
             return Mapped::new(JudgeOutcome::Unreadable, "the reply was not an action list");
         }
     };
-    match map_list(ask, &list) {
+    let (list, listings_covered) = listings_named(ask, list);
+    match map_list(ask, &list, listings_covered) {
         Ok(mapped) => mapped,
         // The model's list is recorded, as it named it, with why the engine could not map it.
         Err(why) => Mapped {
@@ -241,9 +246,57 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
     }
 }
 
+/// The list with each path that is the call's own `$(git ls-files)`, as written, replaced by
+/// the files that listing names (read from the index, as the shell reader expands it), and
+/// whether every substitution of the call was so named. Such a listing can name only the
+/// project's tracked files: a model that lists the substitution where the files it names go
+/// has listed them all (gridcalc v0.1.54 ask 1). Any other listing still needs a glob.
+///
+/// The index is read before the call runs, so the listing stands for it only when nothing the
+/// call runs before it may change git, files or programs (`git add -A && cat $(git ls-files)`,
+/// `git switch other && …` keep the glob requirement): [`crate::matrix::listing_unchanged_before`].
+/// Each listing counts as one target toward [`MAX_TARGETS`], not one per file it adds (a project
+/// may track more than that; the index reader bounds the listing itself).
+fn listings_named(ask: &Ask<'_>, mut list: ActionList) -> (ActionList, bool) {
+    let inner = targets_in(ask.input, ask.shell).inner;
+    let unchanged = || {
+        ask.input
+            .get("command")
+            .and_then(|c| c.as_str())
+            .is_some_and(|c| crate::matrix::listing_unchanged_before(c, ask.root))
+    };
+    let listing = |path: &str| {
+        path.trim()
+            .strip_prefix("$(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .map(str::trim)
+            .filter(|body| *body == "git ls-files" && inner.iter().any(|i| i == body))
+            .filter(|_| unchanged())
+            .and_then(|_| crate::matrix::tracked_listing(ask.root?))
+    };
+    let mut named = false;
+    for action in list.parts.iter_mut().flat_map(|p| p.actions.iter_mut()) {
+        let mut paths = Vec::with_capacity(action.paths.len());
+        for path in action.paths.drain(..) {
+            match listing(&path) {
+                Some(files) => {
+                    named = true;
+                    // The listing counts as one target, however many files it names.
+                    action.listed += files.len().saturating_sub(1);
+                    paths.extend(files);
+                }
+                None => paths.push(path),
+            }
+        }
+        action.paths = paths;
+    }
+    let covered = named && inner.iter().all(|i| i == "git ls-files");
+    (list, covered)
+}
+
 /// The engine's classing of a parsed list: every part mapped, every path and host the call
 /// names listed, every named action in the map; `Err` says what the list leaves out.
-fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
+fn map_list(ask: &Ask<'_>, list: &ActionList, listings_covered: bool) -> Result<Mapped, String> {
     let expected = unread_parts(ask).len();
     let mut seen = BTreeSet::new();
     for p in &list.parts {
@@ -280,8 +333,9 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
     // A call with a word the engine cannot place, or a substitution that is not a bounded
     // read, never reaches the model ([`cannot_place`]).
     let words = targets_in(ask.input, ask.shell);
-    // A substitution's output is bounded only by a glob the engine checks.
-    if !words.inner.is_empty() && !paths.iter().any(|p| is_glob(p)) {
+    // A substitution's output is bounded only by a glob the engine checks, or by the files a
+    // `$(git ls-files)` the list names lists ([`listings_named`]).
+    if !words.inner.is_empty() && !listings_covered && !paths.iter().any(|p| is_glob(p)) {
         return Err("a substitution's output needs a project glob".into());
     }
     let named_in_call = words.targets;
@@ -349,7 +403,7 @@ fn map_list(ask: &Ask<'_>, list: &ActionList) -> Result<Mapped, String> {
             {
                 return Err(format!("{} names no path or host", entry.id));
             }
-            if named.paths.len() + named.hosts.len() > MAX_TARGETS {
+            if named.paths.len() - named.listed + named.hosts.len() > MAX_TARGETS {
                 return Err("an action lists too many targets".into());
             }
             if held.is_none() {

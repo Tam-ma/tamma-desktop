@@ -132,6 +132,8 @@ pub enum ArgKind {
     LiteralOneOf { values: Vec<String> },
     /// Strictly `HEAD`, `@`, `HEAD~N`, `HEAD^...` (no `:`, `..`, `/`, `^{...}`).
     RevHeadRelative,
+    /// `HEAD`, or one of the run's own commits as a full id (`MatchContext::run_commits`).
+    RunCommit,
     /// Non-empty git rev/range without `:`, leading `-`, or lexical climb above repo top.
     RevNoColon,
     /// Safe local git branch name (`[A-Za-z0-9._/-]+`, no `..`, no leading `-`, not `HEAD`).
@@ -227,6 +229,11 @@ pub enum FormGuard {
     /// The run folder is a linked worktree (its git dir differs from the common dir), so moving
     /// its HEAD never moves the person's own checkout.
     RequiresLinkedWorktree,
+    /// The verified OS sandbox lets a signal reach only processes inside the same sandbox, so
+    /// a `kill` can only stop what this command itself started ([`signals_confined`]).
+    ///
+    /// [`signals_confined`]: crate::matrix::matcher::signals_confined
+    RequiresSignalConfined,
 }
 
 /// One option specification inside a [`CommandFormSpec`].
@@ -317,6 +324,11 @@ pub struct CommandFormSpec {
     /// allowed short `Flag` letters followed by digits such as `git reflog -s5`).
     #[serde(default)]
     pub short_numeric_flag: bool,
+    /// perl's `-0[octal]`: the listed `-0` flag takes the octal digits right after it (`-0`,
+    /// `-0777`, `-0pi`, `-00pi`) as its own value. No other digits pass (`-pi123` is rejected:
+    /// after `-i` they are a backup suffix).
+    #[serde(default)]
+    pub octal_zero_flag: bool,
     /// Whether options may appear after positional arguments (default `true`, matching GNU/git/find).
     #[serde(default = "default_true")]
     pub options_after_positionals: bool,
@@ -393,6 +405,7 @@ pub(crate) struct CompiledForm {
     pub allow_short_clusters: bool,
     pub guards_step_aside: bool,
     pub short_numeric_flag: bool,
+    pub octal_zero_flag: bool,
     pub options_after_positionals: bool,
     pub required_any_option: Vec<String>,
     pub required_all_options: Vec<String>,
@@ -812,6 +825,11 @@ impl FormValidationHost for LexicalHost {
             ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
+            ArgKind::RunCommit => {
+                value == "HEAD"
+                    || (matches!(value.len(), 40 | 64)
+                        && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            }
             ArgKind::SafePattern | ArgKind::Text => true,
             _ => !value.is_empty(),
         }
@@ -1954,6 +1972,7 @@ fn validate_and_compile_form(
         allow_short_clusters: spec.allow_short_clusters,
         guards_step_aside: spec.guards_step_aside,
         short_numeric_flag: spec.short_numeric_flag,
+        octal_zero_flag: spec.octal_zero_flag,
         options_after_positionals: spec.options_after_positionals,
         required_any_option: spec.required_any_option,
         required_all_options: spec.required_all_options,
@@ -2480,7 +2499,14 @@ fn match_compiled_form(
                 .chars()
                 .next()
                 .ok_or(MapRejectionReason::UnlistedOption)?;
-            let next_idx = cur_idx + ch.len_utf8();
+            let mut next_idx = cur_idx + ch.len_utf8();
+            if ch == '0' && form.octal_zero_flag {
+                // `-0[0-7]*`: the record separator's octal value is part of the flag.
+                next_idx += body[next_idx..]
+                    .bytes()
+                    .take_while(|b| (b'0'..=b'7').contains(b))
+                    .count();
+            }
             let Some(opt) = form.short_options.get(&ch) else {
                 return Err(MapRejectionReason::UnlistedOption);
             };
