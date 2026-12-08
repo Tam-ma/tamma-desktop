@@ -790,6 +790,16 @@ pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> 
     .ok_or_else(|| WorkflowError::not_found(format!("workflow {id} not found")))
 }
 
+/// A person's answer to the review result fork's question (#204).
+enum ReviewForkAnswer {
+    /// Still waiting, stale, or rejected: the stage returns this step.
+    Wait(Step),
+    /// Approved: go on without another fix round.
+    Proceed,
+    /// Changes requested: one more fix round.
+    Revise,
+}
+
 /// Result of one engine step.
 pub(crate) enum Step {
     RevisitImplementation,
@@ -2989,6 +2999,25 @@ impl Workflows {
         let Some(stage) = wf.graph.get(wf.stage_index) else {
             return Ok(None);
         };
+        // The recovery fork (#204) first: when Jev settles it, its step is taken under the
+        // same hard caps; otherwise the P6 point and the normal path run as before.
+        match self.failure_recovery_fork(wf, stage, error)? {
+            Some((crate::decision::CHOICE_REPAIR, _)) => return Ok(None),
+            Some((choice, op)) => {
+                let code = error.stable_code().unwrap_or("internal").to_owned();
+                let retry = choice == crate::decision::CHOICE_RETRY;
+                return self.apply_failure_triage(
+                    wf,
+                    stage,
+                    error,
+                    &code,
+                    &op,
+                    retry,
+                    uuid::Uuid::now_v7(),
+                );
+            }
+            None => {}
+        }
         let mut point = DecisionPoint::new("P6");
         point.questions.insert(
             "failure_kind".into(),
@@ -3102,7 +3131,31 @@ impl Workflows {
         if !retry && !ask {
             return Ok(None);
         }
-        let applied = self.tx(|tx| {
+        let applied = self.apply_failure_triage(wf, stage, error, code, op, retry, operation)?;
+        if applied.is_some() {
+            // Without Jev the failure takes its normal path; Jev retried it or asked for help.
+            self.cfg
+                .ports
+                .decisions
+                .outcome_changed(operation, &evaluation.inputs_hash);
+        }
+        Ok(applied)
+    }
+
+    /// Applies a failure triage's retry or ask (P6, or the recovery fork of #204) under the
+    /// same hard caps: a running, unchanged run, and one triage per failed operation.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_failure_triage(
+        &self,
+        wf: &WorkflowRow,
+        stage: &StageDef,
+        error: &WorkflowError,
+        code: &str,
+        op: &str,
+        retry: bool,
+        operation: uuid::Uuid,
+    ) -> Result<Option<&'static str>> {
+        self.tx(|tx| {
             let cur = load_workflow(tx, &wf.workflow_id)?;
             if cur.generation != wf.generation || cur.stage_index != wf.stage_index || cur.status != "running" {
                 return Ok(None);
@@ -3150,15 +3203,78 @@ impl Workflows {
                 "stage_id": stage.id(), "bookmark_id": bm.bookmark_id, "gate": "failure"
             }))?;
             Ok(Some("waiting"))
-        })?;
-        if applied.is_some() {
-            // Without Jev the failure takes its normal path; Jev retried it or asked for help.
-            self.cfg
-                .ports
-                .decisions
-                .outcome_changed(operation, &evaluation.inputs_hash);
+        })
+    }
+
+    /// The recovery fork (#204) for a failed step. Allowed steps, after the same hard caps P6
+    /// keeps: `retry` only for a retryable `rate_limited` / `unavailable` failure, `repair` (the
+    /// normal path, and the rule) always, `ask_person` always; none of them for a mutating
+    /// step, an unknown outcome or an operation already triaged once (the retry cap). `replan`
+    /// is not an allowed step here: the failure path has no way back to planning. `None` when
+    /// nothing is asked or the rule's step was taken; otherwise the step and the operation id.
+    fn failure_recovery_fork(
+        &self,
+        wf: &WorkflowRow,
+        stage: &StageDef,
+        error: &WorkflowError,
+    ) -> Result<Option<(&'static str, String)>> {
+        use crate::decision::{
+            DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ASK_PERSON, CHOICE_REPAIR,
+            CHOICE_RETRY,
+        };
+        let data = error.data.as_ref().unwrap_or(&Value::Null);
+        let Some(op) = data["op_id"].as_str() else {
+            return Ok(None);
+        };
+        if stage.mutating() || data["outcome_unknown"] != false {
+            return Ok(None);
         }
-        Ok(applied)
+        let triaged = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT 1 FROM receipts WHERE scope = 'workflow.failure.triage' AND command_id = ?1",
+                [op],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+        })?;
+        if triaged {
+            return Ok(None);
+        }
+        let code = error.stable_code().unwrap_or("internal");
+        let retryable = data["retryable"] == true && matches!(code, "rate_limited" | "unavailable");
+        let mut allowed = vec![CHOICE_REPAIR, CHOICE_ASK_PERSON];
+        if retryable {
+            allowed.push(CHOICE_RETRY);
+        }
+        let Some(ask) = ForkAsk::new(WorkflowFork::FailureRecovery, &allowed, CHOICE_REPAIR) else {
+            return Ok(None);
+        };
+        let attempts = data["attempt"]
+            .as_u64()
+            .unwrap_or(1)
+            .clamp(1, u64::from(u16::MAX)) as u16;
+        let ask = ask
+            .with_stage(Some(tamma_decide::StageKind::classify(stage.id())))
+            .with_facts(ForkFacts {
+                used: attempts,
+                cap: 1,
+                failure_class: Some(tamma_decide::FailureClass::classify(code)),
+                retryable: Some(data["retryable"] == true),
+                ..ForkFacts::new(WorkflowFork::FailureRecovery)
+            })
+            .with_counts(DecisionCounts {
+                attempts,
+                ..Default::default()
+            });
+        let key = format!(
+            "{}:g{}:{}:failure_recovery:{op}",
+            wf.workflow_id,
+            wf.generation,
+            stage.id()
+        );
+        let step = self.workflow_fork(&wf.project_id, &wf.workflow_id, &key, &ask)?;
+        Ok(step.by_jev().then(|| (step.choice, op.to_owned())))
     }
 
     /// The person chose "Review it myself" for this run: their accept / reject is the review.
@@ -4934,18 +5050,43 @@ impl Workflows {
     ) -> Result<Step> {
         let review_doc = self.read(|c| require_document(c, &document_id))?;
         let mut review = review_doc.envelope.body.clone();
-        let needs_changes = crate::lifecycle::review_triage::needs_round(
-            self.cfg.ports.decisions.as_ref(),
-            || document_id.parse().ok(),
-            &mut review,
-            wf.outputs[src].get("previous_review"),
-        );
         // A reject is a review that wants changes, like request_changes: it goes back to
         // implementation with its findings. Once the round budget is spent, the stage's
         // declared settler decides (or a person, for legacy runs without a settler); the run
         // never ends on the reviewer's word alone.
         let review_budget_from = wf.outputs[src]["review_budget_from"].as_u64().unwrap_or(0);
         let review_rounds = round.saturating_sub(review_budget_from);
+        // The review result fork (#204) first, while fix rounds remain: fix (another round),
+        // decline (go on: only for a review with no blocking issue), or ask a person. Its rule
+        // is the deterministic one (changes are needed unless the review approves with no
+        // blocking issue). Only when Jev does not settle it does the P5 point run, as before.
+        // Once the round budget is spent the settler or a person decides, as before.
+        let forked = if review_rounds < u64::from(self.cfg.limits.max_rounds) {
+            let rule_needs = review["verdict"] != "approve"
+                || review["issues"]
+                    .as_array()
+                    .is_none_or(|issues| issues.iter().any(|i| i["severity"] == "blocking"));
+            self.review_result_fork(wf, src, stage_id, round, review_rounds, &review, rule_needs)?
+        } else {
+            None
+        };
+        let needs_changes = match forked {
+            Some(crate::decision::CHOICE_FIX) => true,
+            Some(crate::decision::CHOICE_DECLINE) => false,
+            Some(crate::decision::CHOICE_ASK_PERSON) => {
+                match self.review_fork_ask(wf, src, stage_id, round, &mut review)? {
+                    ReviewForkAnswer::Wait(step) => return Ok(step),
+                    ReviewForkAnswer::Proceed => false,
+                    ReviewForkAnswer::Revise => true,
+                }
+            }
+            _ => crate::lifecycle::review_triage::needs_round(
+                self.cfg.ports.decisions.as_ref(),
+                || document_id.parse().ok(),
+                &mut review,
+                wf.outputs[src].get("previous_review"),
+            ),
+        };
         let mut next_settle_rounds: Option<u32> = None;
         let mut next_budget_from: Option<u64> = None;
         let mut settled_accept = None;
@@ -7585,8 +7726,14 @@ impl Workflows {
                 if attempt >= self.cfg.limits.max_fix_attempts {
                     // Wave boundary: reset the per-wave attempt counter and keep diagnosing/fixing.
                     state["fix_attempt"] = json!(0);
-                    state["escalations"] = json!(state["escalations"].as_u64().unwrap_or(0) + 1);
+                    let waves = state["escalations"].as_u64().unwrap_or(0) + 1;
+                    state["escalations"] = json!(waves);
                     self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+                    // The verify ⇄ repair fork (#204): repair once more (the rule), or stop
+                    // and ask the person.
+                    if let Some(step) = self.verify_repair_fork(wf, stage_id, &mut state, waves)? {
+                        return Ok(step);
+                    }
                     continue;
                 }
                 let n = attempt
@@ -8099,6 +8246,237 @@ impl Workflows {
             self.implement_question(wf, stage_id, state)?
                 .unwrap_or(Step::Stale),
         ))
+    }
+
+    /// The review result fork's `ask_person` (#204), before the round budget is spent: the
+    /// person approves (go on without another fix round), requests changes (one more fix
+    /// round, with their words), or rejects (the run stops). Its own task and outcome
+    /// (`NeedsPerson`), never the rounds-exhausted escalation.
+    fn review_fork_ask(
+        &self,
+        wf: &WorkflowRow,
+        src: &str,
+        stage_id: &str,
+        round: u64,
+        review: &mut Value,
+    ) -> Result<ReviewForkAnswer> {
+        let now = self.now();
+        let revision = format!("g{}", wf.generation);
+        let subject_id = format!("{stage_id}:{src}:review_result");
+        let gate = Gate {
+            workflow_id: &wf.workflow_id,
+            generation: wf.generation,
+            gate: "escalation",
+            subject_id: &subject_id,
+            subject_revision: &revision,
+            attempt: i64::try_from(round).unwrap_or(i64::MAX),
+        };
+        let outcome = LifecycleOutcome::NeedsPerson.as_str();
+        let verdict = review["verdict"]
+            .as_str()
+            .unwrap_or("request_changes")
+            .to_owned();
+        let summary = review["summary"].as_str().unwrap_or_default();
+        let task_summary = format!(
+            "Review: {}. Approve to go on without another fix round, request changes to run one, or reject to stop this work.",
+            summary.chars().take(600).collect::<String>()
+        );
+        let request = json!({
+            "outcome": outcome,
+            "stage_id": src,
+            "review_rounds": round,
+            "verdict": verdict,
+            "reason": "review_result",
+        });
+        let subject = json!({
+            "kind": "stage",
+            "id": src,
+            "review_rounds": round,
+            "verdict": verdict,
+            "issues": review["issues"],
+        });
+        let bm = self.tx(|tx| {
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            if cur.generation != wf.generation
+                || cur.stage_index != wf.stage_index
+                || cur.status != "running"
+            {
+                return Ok(None);
+            }
+            let (bm, fresh) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", &now)?;
+            if fresh {
+                create_task(
+                    tx,
+                    &bm.bookmark_id,
+                    &NewTask {
+                        kind: "escalation",
+                        workflow_id: wf.workflow_id.clone(),
+                        issue_id: wf.issue_id.clone(),
+                        project_id: wf.project_id.clone(),
+                        title: "A review needs your call".into(),
+                        summary: task_summary.clone(),
+                        subject: subject.clone(),
+                        action_key: "agent-action:implement-task".into(),
+                        reason: "review_result".into(),
+                        always_escalate: false,
+                    },
+                    &now,
+                )?;
+                wf_event(
+                    tx,
+                    "WORKFLOW.LIFECYCLE.ESCALATED",
+                    wf,
+                    "escalated",
+                    json!({"stage_id": src, "outcome": outcome, "review_rounds": round, "verdict": verdict}),
+                )?;
+            }
+            Ok(Some(bm))
+        })?;
+        let Some(bm) = bm else {
+            return Ok(ReviewForkAnswer::Wait(Step::Stale));
+        };
+        if bm.is_open() {
+            return Ok(ReviewForkAnswer::Wait(Step::Waiting {
+                bookmark_id: bm.bookmark_id,
+                kind: "escalation".into(),
+            }));
+        }
+        let response = bm.response.unwrap_or_default();
+        match response["decision"].as_str() {
+            Some("accept") => Ok(ReviewForkAnswer::Proceed),
+            Some("request_revision") => {
+                if let Some(feedback) = response["feedback"]
+                    .as_str()
+                    .filter(|f| !f.trim().is_empty())
+                {
+                    review[crate::ports::PERSON_FEEDBACK] =
+                        json!(crate::ports::person_feedback(feedback));
+                }
+                Ok(ReviewForkAnswer::Revise)
+            }
+            _ => Ok(ReviewForkAnswer::Wait(Step::Rejected {
+                reason: format!("Diff review: {summary}"),
+            })),
+        }
+    }
+
+    /// The review result fork (#204) for one diff review. The rule is `fix` when the review
+    /// needs changes and `decline` (go on) when it does not; `decline` is allowed only for a
+    /// review with no blocking issue, so Jev can never wave a blocker through. `answer` is not
+    /// an allowed step here: inside a run there is no reviewer to reply to. `None` when there
+    /// is nothing to decide (no issues) or the rule's step was taken.
+    #[allow(clippy::too_many_arguments)]
+    fn review_result_fork(
+        &self,
+        wf: &WorkflowRow,
+        src: &str,
+        stage_id: &str,
+        round: u64,
+        review_rounds: u64,
+        review: &Value,
+        needs_changes: bool,
+    ) -> Result<Option<&'static str>> {
+        use crate::decision::{
+            DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ASK_PERSON, CHOICE_DECLINE,
+            CHOICE_FIX,
+        };
+        let issues = review["issues"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if issues.is_empty() {
+            return Ok(None);
+        }
+        let blocking = issues
+            .iter()
+            .filter(|i| i["severity"] == "blocking")
+            .count();
+        let (allowed, rule): (&[&str], &str) = if needs_changes || blocking > 0 {
+            (&[CHOICE_FIX, CHOICE_ASK_PERSON], CHOICE_FIX)
+        } else {
+            (
+                &[CHOICE_FIX, CHOICE_DECLINE, CHOICE_ASK_PERSON],
+                CHOICE_DECLINE,
+            )
+        };
+        let Some(ask) = ForkAsk::new(WorkflowFork::ReviewResult, allowed, rule) else {
+            return Ok(None);
+        };
+        let clamp = |n: u64| u16::try_from(n).unwrap_or(u16::MAX);
+        let ask = ask
+            .with_stage(Some(tamma_decide::StageKind::classify(src)))
+            .with_facts(ForkFacts {
+                used: clamp(review_rounds),
+                cap: clamp(u64::from(self.cfg.limits.max_rounds)),
+                review_verdict: Some(tamma_decide::ReviewVerdict::classify(
+                    review["verdict"].as_str(),
+                )),
+                ..ForkFacts::new(WorkflowFork::ReviewResult)
+            })
+            .with_counts(DecisionCounts {
+                revisions: clamp(round),
+                blocking_issues: clamp(blocking as u64),
+                total_issues: clamp(issues.len() as u64),
+                ..Default::default()
+            });
+        let key = format!(
+            "{}:g{}:{stage_id}:{src}:review_result:{round}",
+            wf.workflow_id, wf.generation
+        );
+        let step = self.workflow_fork(&wf.project_id, &wf.workflow_id, &key, &ask)?;
+        Ok(step.by_jev().then_some(step.choice))
+    }
+
+    /// The verify ⇄ repair fork (#204) at a wave boundary of the fix loop: once more (the
+    /// rule), or stop and ask the person. Jev sees the wave count and the failing check's
+    /// class only. `Some` waits for (or ends with) the person; `None` repairs once more.
+    fn verify_repair_fork(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        state: &mut Value,
+        waves: u64,
+    ) -> Result<Option<Step>> {
+        use crate::decision::{
+            DecisionCounts, ForkAsk, ForkFacts, WorkflowFork, CHOICE_ONCE_MORE, CHOICE_STOP_AND_ASK,
+        };
+        let Some(ask) = ForkAsk::new(
+            WorkflowFork::VerifyRepair,
+            &[CHOICE_ONCE_MORE, CHOICE_STOP_AND_ASK],
+            CHOICE_ONCE_MORE,
+        ) else {
+            return Ok(None);
+        };
+        let per_wave = u64::from(self.cfg.limits.max_fix_attempts);
+        let attempts = u16::try_from(waves.saturating_mul(per_wave)).unwrap_or(u16::MAX);
+        let check = state["last_failure_check"].as_str().unwrap_or("test");
+        let ask = ask
+            .with_stage(Some(tamma_decide::StageKind::classify(stage_id)))
+            .with_facts(ForkFacts {
+                used: u16::try_from(waves).unwrap_or(u16::MAX),
+                failure_class: Some(tamma_decide::FailureClass::classify(check)),
+                ..ForkFacts::new(WorkflowFork::VerifyRepair)
+            })
+            .with_counts(DecisionCounts {
+                attempts,
+                failed_checks: 1,
+                ..Default::default()
+            });
+        let key = format!(
+            "{}:g{}:{stage_id}:verify_repair:{waves}",
+            wf.workflow_id, wf.generation
+        );
+        let step = self.workflow_fork(&wf.project_id, &wf.workflow_id, &key, &ask)?;
+        if step.choice != CHOICE_STOP_AND_ASK {
+            return Ok(None);
+        }
+        state["pending_question"] = json!({
+            "question": format!(
+                "The {check} check still fails after {attempts} repair attempts. Should Tamma keep repairing it?"
+            )
+        });
+        self.save_stage_state(&wf.workflow_id, stage_id, state)?;
+        self.implement_question(wf, stage_id, state)
     }
 
     /// The implementer's open question to the person ([`LifecycleOutcome::NeedsPerson`]), as

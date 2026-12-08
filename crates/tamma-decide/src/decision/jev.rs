@@ -151,7 +151,7 @@ fn canonical_choice_description(id: &str) -> Option<&'static str> {
         }
         CHOICE_DONE => Some("Mark done: every acceptance check has passed"),
         CHOICE_NOT_FINISHED => Some("Not finished: an acceptance check fails or has not run"),
-        _ => None,
+        other => super::forks::fork_choice_description(other),
     }
 }
 
@@ -256,6 +256,7 @@ impl Decider for JevDecider {
             counts: abs.counts.clone(),
             stage: abs.stage,
             option_count: u8::try_from(legal.len()).unwrap_or(u8::MAX),
+            fork: abs.fork.clone(),
         });
 
         let mut point = DecisionPoint::new(DECISION_MODULE_POINT_ID);
@@ -294,7 +295,16 @@ impl Decider for JevDecider {
         }
         point.map_action = Some(map_decision_module_action);
 
-        let eval = self.engine.evaluate(&point, &state);
+        // A workflow fork's call is the run's usage: it is recorded under the run's own ids.
+        let eval = if req.kind.is_fork() && !req.run_id.is_empty() {
+            let usage = crate::UsageScope {
+                project_id: Some(req.project_id.clone()).filter(|p| !p.is_empty()),
+                run_id: Some(req.run_id.clone()),
+            };
+            self.engine.evaluate_in(&point, &state, &usage)
+        } else {
+            self.engine.evaluate(&point, &state)
+        };
         // None of the options fits: a person decides, unless the baseline already refuses.
         if eval.none_fits() {
             if *baseline == ChoiceId::deny() {

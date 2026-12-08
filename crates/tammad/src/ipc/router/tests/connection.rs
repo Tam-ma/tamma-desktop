@@ -216,14 +216,14 @@ async fn notification_cache_retains_inflight_answers_when_a_new_event_arrives() 
     let cache = || state.notice_cache.lock().unwrap_or_else(|p| p.into_inner());
     assert_eq!(cache().len(), 512);
     assert!(cache().iter().all(|(id, _)| *id != event.event_id));
-    entries[15].1.set("quiet").unwrap();
+    entries[15].1.set(("quiet", None)).unwrap();
     assert_eq!(decide().await.unwrap()["action"], "baseline");
     let updated = cache();
     assert_eq!(updated.len(), 512);
     assert!(updated.iter().all(|(id, _)| *id != entries[15].0));
     assert!(updated
         .iter()
-        .any(|(id, cell)| *id == event.event_id && cell.get() == Some(&"baseline")));
+        .any(|(id, cell)| *id == event.event_id && cell.get() == Some(&("baseline", None))));
 }
 
 #[cfg(unix)]

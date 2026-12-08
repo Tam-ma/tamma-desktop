@@ -226,6 +226,17 @@ pub trait DecisionEngine: Debug + Send + Sync {
         None
     }
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation;
+    /// [`DecisionEngine::evaluate`] for a call that belongs to a run (a workflow fork, #204):
+    /// its usage is recorded under `usage`'s project and run ids. Engines that keep no usage
+    /// answer as `evaluate`.
+    fn evaluate_in(
+        &self,
+        point: &DecisionPoint,
+        state: &DecisionState,
+        _usage: &UsageScope,
+    ) -> Evaluation {
+        self.evaluate(point, state)
+    }
     /// The context mode for Jev requests in `run_id` (a benchmark run's own, else the runtime
     /// setting).
     fn context_mode(&self, _run_id: Option<&str>) -> ContextMode {
