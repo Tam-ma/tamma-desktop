@@ -667,7 +667,9 @@ fn a_keychain_that_cannot_be_unlocked_is_deleted_and_the_reason_given() {
         return not_run_unless_required(&format!("security create-keychain failed: {e}"));
     }
     let created = CreatedKeychain { path: path.clone() };
-    let error = open_and_unlock(created, "not-the-password")
+    let wrong = uuid::Uuid::new_v4().simple().to_string();
+    assert_ne!(wrong, password);
+    let error = open_and_unlock(created, &wrong)
         .err()
         .expect("wrong password");
     assert!(error.contains("could not unlock"), "{error}");
