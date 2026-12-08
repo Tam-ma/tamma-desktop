@@ -1781,6 +1781,13 @@ fn skip_paren(src: &str, mut i: usize) -> Option<usize> {
 
 /// The literal value of a word with no expansion left, quotes removed.
 fn literal(word: &str) -> Option<String> {
+    // An unquoted leading `=` before a name is zsh's `=cmd` expansion (the program's path),
+    // not text: quoted back as `'=cmd'` it would read as a typed word (`printf =cmd …`,
+    // `cat =ls`). A `=` alone or before another `=` is an operand or text (`test x = y`,
+    // `echo ====`): no program's path comes of it.
+    if word.starts_with('=') && word.as_bytes().get(1).is_some_and(|c| *c != b'=') {
+        return None;
+    }
     let b = word.as_bytes();
     let mut out = String::new();
     let mut i = 0;
@@ -2271,13 +2278,13 @@ fn may_change_fs(text: &str) -> bool {
         Program::Unknown => return true,
         Program::Named(p, args) => (p, args),
     };
+    if !part.assigned.is_empty() {
+        return true;
+    }
     // `printf` assigns (`-v`, `%n`) or evaluates arithmetic (`%d` on `a[$(…)]`) unless its
     // format only prints text; its operands are then only printed.
     if p == "printf" {
         return !printf_prints_only(text, &args);
-    }
-    if !part.assigned.is_empty() {
-        return true;
     }
     let Some(args) = args.into_iter().collect::<Option<Vec<String>>>() else {
         return !matches!(
@@ -7216,6 +7223,9 @@ mod tests {
             "cat $(git ls-files) & printf \"$(cat src/arg.txt)\" x",
             "printf {-v,PATH} '%s' /tmp/evil; cat $(git ls-files)",
             "printf ~+ x; cat $(git ls-files)",
+            // PR #625 review r5: an assignment before a `printf` that only prints.
+            "LD_PRELOAD=/tmp/evil.so command -p printf '%s\\n' hi && cat $(git ls-files)",
+            "LD_PRELOAD=/tmp/evil.so printf '%s\\n' hi && cat $(git ls-files)",
             "git add -A && cat $(git ls-files)",
         ] {
             assert!(!listing_unchanged_before(line, wt), "{line}");
