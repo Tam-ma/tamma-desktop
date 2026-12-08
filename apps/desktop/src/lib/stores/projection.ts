@@ -49,7 +49,6 @@ import {
 } from "../ipc/types";
 import { obj } from "../ipc/daemon-ops";
 import { checkpointFromEvent } from "../inspect/pr";
-import { isDifferentCompanySwitch } from "../usage/handoff";
 import { formatResetTime, normalizeLimit } from "../usage/limits";
 import {
   DEFAULT_REMOTE_TRANSPORT_SETTINGS,
@@ -280,6 +279,55 @@ export function parseQuotaOffer(v: unknown): ChatQuotaOffer | null {
         ? { offerId, instanceId, model: (to && typeof to["model"] === "string" ? to["model"] : "") as string }
         : null,
   };
+}
+
+/** An account named in a provider notice (`providerHealth.account` / `fallback` / `to`). */
+function healthAccount(v: unknown): string | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const a = v as Payload;
+  return formatAccountDisplayName(str(a, "provider"), str(a, "account")) || str(a, "accountId");
+}
+
+/**
+ * The Orchestrator's provider notice (`ORC.MESSAGE.APPENDED.providerHealth`) in the person's
+ * language and local time: what happened to the account and what Tamma does about it. `null`
+ * when it is not one (the message's own `text` is shown).
+ */
+export function providerHealthText(v: unknown): string | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const h = v as Payload;
+  const account = healthAccount(h["account"]);
+  if (!account) return null;
+  const fallback = healthAccount(h["fallback"]);
+  const resetsAt = num(h, "resetsAt");
+  const event = str(h, "event");
+  const action = (issue: "out" | "sign_in" | "unreachable" | "cannot_run"): string => {
+    const what =
+      issue === "out" && resetsAt !== null
+        ? i18n.t("providerHealth.chat.outUntil", { account, time: formatResetTime(resetsAt) })
+        : i18n.t(`providerHealth.chat.${issue}`, { account });
+    if (fallback) {
+      const key = issue === "out" && resetsAt === null ? "providerHealth.chat.useUntilBack" : "providerHealth.chat.useMeanwhile";
+      return i18n.t(key, { what, fallback });
+    }
+    return i18n.t(issue === "sign_in" ? "providerHealth.chat.noFallbackSignIn" : "providerHealth.chat.noFallback", { what });
+  };
+  switch (event) {
+    case "out":
+    case "sign_in":
+    case "unreachable":
+    case "cannot_run":
+      return action(event);
+    case "back":
+      return i18n.t(h["switchedBack"] === true ? "providerHealth.chat.backSwitching" : "providerHealth.chat.back", { account });
+    case "switched": {
+      const to = healthAccount(h["to"]);
+      if (!to) return null;
+      return i18n.t(str(h, "reason") === "preemptive" ? "providerHealth.chat.movedNearly" : "providerHealth.chat.movedErrors", { from: account, to });
+    }
+    default:
+      return null;
+  }
 }
 
 /** Formats a command argv array (e.g. `["npm","run","test"]`) into a plain command string. */
@@ -1268,6 +1316,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           : null;
       if (projectId && answered) effects.push({ type: "requirements.refresh", projectId });
       if (!projectId || !text) return;
+      // A provider notice from the Orchestrator reads in the person's language.
+      const health = orc ? providerHealthText(p["providerHealth"]) : null;
       pushThread(state, projectId, {
         kind: "message",
         id,
@@ -1275,7 +1325,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
-        text,
+        text: health ?? text,
         at: at(ev),
         streaming: false,
       });
@@ -1570,10 +1620,6 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         setStatus(state, from, "standby");
         acct.status = "active";
         failover(state, ev, from, id, "recovered", str(p, "task") ?? "");
-        if (isDifferentCompanySwitch(from, id, state.accounts)) {
-          const target = formatAccountDisplayName(acct.provider, acct.account);
-          effects.push({ type: "notice", level: "info", message: `Quota recovered — switched back to ${target}` });
-        }
       } else if (acct && acct.status === "exhausted") {
         acct.status = "standby";
       }
@@ -1581,47 +1627,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       return;
     }
     case "PROVIDER.LIMIT.NOTICE": {
-      // The hub posts each "out" / "back" once per account and window; deduplicate
-      // in the UI projection too so re-delivered or replayed events never re-pop.
-      // Matches hub.rs: remember every seen window key until "back", and treat
-      // unnamed ("any") <-> named transitions as the same outage.
+      // Account state only. The person hears about it from the Orchestrator, as a chat
+      // message (`ORC.MESSAGE.APPENDED` kind `provider.health`), never as a banner.
       const acct = upsertAccount(state, p);
       if (!acct) return;
-      const acctKey = acct.id.toLowerCase();
-      const name = formatAccountDisplayName(acct.provider, acct.account);
-      const resetsAt = num(p, "resetsAt");
-      const windowName = str(p, "windowId") ?? str(p, "window") ?? "any";
-      const windowKey = `${windowName}:${resetsAt ?? ""}`;
-      if (p["notice"] === "out") {
-        acct.status = "exhausted";
-        const seen = (state.seenLimitNotices[acctKey] ??= []);
-        const unnamedIdx = seen.findIndex((k) => k.startsWith("any:"));
-        const alreadySeen =
-          seen.includes(windowKey) ||
-          unnamedIdx >= 0 ||
-          (windowName === "any" && seen.length > 0);
-        if (unnamedIdx >= 0 && windowName !== "any") {
-          seen[unnamedIdx] = windowKey;
-        } else if (!seen.includes(windowKey) && (windowName !== "any" || seen.length === 0)) {
-          seen.push(windowKey);
-        }
-        if (!alreadySeen) {
-          effects.push({
-            type: "notice",
-            level: "error",
-            message: resetsAt !== null
-              ? i18n.t("limits.noticeOut", { account: name, time: formatResetTime(resetsAt) }) +
-                (p["resetSource"] === "estimated" ? ` · ${i18n.t("limits.estimated")}` : "")
-              : obj(p["limits"])["can_auto_check"] === false
-                ? i18n.t("limits.noticeCantTell", { account: name })
-                : i18n.t("limits.noticeOutUnknown", { account: name }),
-          });
-        }
-      } else if (p["notice"] === "back") {
-        if (acct.status === "exhausted") acct.status = "standby";
-        delete state.seenLimitNotices[acctKey];
-        effects.push({ type: "notice", level: "info", message: i18n.t("limits.noticeBack", { account: name }) });
-      }
+      if (p["notice"] === "out") acct.status = "exhausted";
+      else if (p["notice"] === "back" && acct.status === "exhausted") acct.status = "standby";
       syncQuotaPill(state);
       return;
     }
@@ -2526,7 +2537,15 @@ export function applyStoredEvents(
       if (id && (ev.payload as Payload)["verified"] === true) effects.push({type: "limits.check", id});
     }
     // Limits changed: the bars, badges and "Out until" read the fresh snapshot (once per batch).
-    const limitsChanged = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED" || ev.type.startsWith("PROVIDER.LIMIT.") || ev.type.startsWith("PROVIDER.QUOTA.");
+    // Also when an account is changed (turned off, signed out) or removed, and when the
+    // Orchestrator reports a provider problem, so the status bar agrees with the chat.
+    const limitsChanged =
+      ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED" ||
+      ev.type.startsWith("PROVIDER.LIMIT.") ||
+      ev.type.startsWith("PROVIDER.QUOTA.") ||
+      ev.type === "PROVIDER.ACCOUNT.UPDATED" ||
+      ev.type === "PROVIDER.ACCOUNT.REMOVED" ||
+      (ev.type === "ORC.MESSAGE.APPENDED" && (ev.payload as Payload | undefined)?.["kind"] === "provider.health");
     if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }
   if (suppressTransients) {
@@ -2583,7 +2602,6 @@ export function resetLiveProjection(state: DaemonState): void {
   state.checkpoints = [];
   state.context = null;
   state.policyHistory = [];
-  state.seenLimitNotices = {};
   state.completions = {};
   state.actionCatalog = [];
   state.unreadAgentMessages = {};
