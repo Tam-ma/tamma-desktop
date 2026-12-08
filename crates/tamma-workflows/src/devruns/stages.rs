@@ -100,7 +100,7 @@ pub trait DevAgent: Send + Sync + std::fmt::Debug {
 fn stopped_before_start() -> PortError {
     PortError {
         reason: Some(crate::ports::TURN_CANCELLED.into()),
-        ..PortError::retryable("The run was cancelled before its turn started.")
+        ..PortError::fatal("The run was cancelled before its turn started.")
     }
 }
 

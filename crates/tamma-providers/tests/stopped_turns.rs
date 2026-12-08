@@ -139,4 +139,16 @@ fn a_turn_whose_caller_was_cancelled_as_it_registered_stops_before_it_starts() {
     assert!(registered.load(std::sync::atomic::Ordering::SeqCst));
     assert!(cancelled(&v), "{v}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    // The turn is recorded as stopped, and nothing reached the provider.
+    let listed = turns.list();
+    let turn = listed["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["workflow_id"] == "wf-1")
+        .cloned()
+        .unwrap();
+    assert_eq!(turn["status"], "cancelled", "{listed}");
+    assert_eq!(factory.account("a").counters().turns, 0);
+    assert!(factory.account("a").requests().is_empty());
 }

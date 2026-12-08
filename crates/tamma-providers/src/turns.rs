@@ -2382,11 +2382,21 @@ impl ActiveTurnRegistry {
         if cancelled() {
             turn.control.cancel();
         }
-        inject_turn_mcp(hub, &mut spec, &turn);
-        turn.act_mcp_configured(&turn_servers(hub, &spec));
-        spec.place.live_turn_id = Some(turn.turn_id.clone());
-        spec.place.sub_thread_id = sub_thread_id.map(str::to_owned);
-        let mut result = hub.run_turn_streaming(spec, &exec);
+        // Stopped before it started (by `cancelled`, or a cancel that found it registered):
+        // nothing reaches the hub, which would otherwise admit and route the turn first.
+        let mut result = if turn.control.is_cancelled() {
+            Ok(json!({
+                "workflow_id": spec.workflow_id,
+                "status": "cancelled",
+                "attempts": [],
+            }))
+        } else {
+            inject_turn_mcp(hub, &mut spec, &turn);
+            turn.act_mcp_configured(&turn_servers(hub, &spec));
+            spec.place.live_turn_id = Some(turn.turn_id.clone());
+            spec.place.sub_thread_id = sub_thread_id.map(str::to_owned);
+            hub.run_turn_streaming(spec, &exec)
+        };
         // Only Tamma's own stop makes a turn `cancelled` (the hub already maps a tool's own
         // abort to a failure; this keeps the guarantee for every result shape).
         if !turn.control.is_cancelled() {

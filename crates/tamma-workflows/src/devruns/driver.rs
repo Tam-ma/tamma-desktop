@@ -3310,10 +3310,10 @@ impl Workflows {
                 row.bookmark_token = None;
             }
             store::save(tx, &row)?;
+            store::save_facts(tx, run_id, &data.facts)?;
             if resync {
                 self.sync_work_sub_thread(tx, &row)?;
             }
-            store::save_facts(tx, run_id, &data.facts)?;
             Ok((after, row.phase == phase::DONE, retry_delay_ms))
         })?;
         if is_done {
