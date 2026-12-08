@@ -1470,7 +1470,8 @@ impl ReadPolicy {
     }
 
     /// [`Self::memory_key`] of a request this policy classifies here, as if it asked: the rules
-    /// read at dial 0 (tests of the key and its guards whatever the turn's dial).
+    /// read at dial 0 (tests of the key and its guards whatever the turn's dial), with a plain
+    /// read (level 0, which runs at every dial) taken as level 1 so that it asks there too.
     #[cfg(test)]
     pub(crate) fn memory_key_of(
         &self,
@@ -1485,11 +1486,12 @@ impl ReadPolicy {
             dial: 0,
             ..self.clone()
         };
-        asking.memory_key(
-            root,
-            req,
-            &asking.classify_decision("", "", root, &canonical),
-        )
+        let mut decision = asking.classify_decision("", "", root, &canonical);
+        if decision.action.primary.level == Some(0) {
+            decision.action.primary.level = Some(1);
+            decision.abstract_view.level = decision.abstract_view.level.max(1);
+        }
+        asking.memory_key(root, req, &decision)
     }
 
     /// Where a request runs: the run's folder (the default), its scratch folder, or outside;
@@ -2545,7 +2547,10 @@ impl ReadPolicy {
                         .iter()
                         .any(|d| tamma_decide::matrix::git_index_may_hold_secrets(d, &ctx))
                 });
-            placed && (outside_read || git_read)
+            // `git show --no-ext-diff --no-textconv` with no revision misses the count of the
+            // `REV:path` form that lists those flags; `git_read` checks the whole line itself.
+            let git_count = p.reason == "map.positional_count_mismatch" && git_read;
+            (placed && (outside_read || git_read)) || git_count
         };
         if cls.part_decisions.is_empty() || !cls.part_decisions.iter().all(&mut lowerable) {
             return (cls, None);
@@ -6290,7 +6295,7 @@ mod tests {
             dial: 75,
             ..Default::default()
         };
-        // Reads are fs.read (1): only dial 0 asks for them.
+        // Reads are fs.read and git.read (0): they run even at dial 0.
         let manual = ReadPolicy {
             dial: 0,
             ..policy.clone()
@@ -6311,7 +6316,7 @@ mod tests {
                 tool_set: None,
             };
             assert!(policy.allows(Some(root.path()), &req), "{cmd}");
-            assert!(!manual.allows(Some(root.path()), &req), "{cmd}");
+            assert!(manual.allows(Some(root.path()), &req), "{cmd}");
         }
     }
 
@@ -7116,9 +7121,9 @@ mod tests {
         req.tool_name = "Read".into();
         req.input = json!({"file_path":root.join("sample file")});
         assert!(policy.allows(Some(&root), &req));
-        // v2 Decision 16: fs.read is level 1 (runs at dial >= 1, asks at dial 0).
+        // Reads are level 0: fs.read runs at every dial, dial 0 included.
         policy.dial = 0;
-        assert!(!policy.allows(Some(&root), &req));
+        assert!(policy.allows(Some(&root), &req));
         policy.dial = 1;
         assert!(policy.allows(Some(&root), &req));
         // v2 Decision 13: fs.read.outside is level 90 (asks at dial 75/89, runs at dial 90).
@@ -7531,12 +7536,18 @@ mod tests {
             assert!(!policy.refused(Some(&worktree), &req), "{command}");
             let (decision, _) = policy.decide_with_audit("p", "r", Some(&worktree), &req);
             assert!(decision.is_proceed(), "{command}");
-            // Below each part's own level it asks: reads are 1, the confirmed checks 30.
+            // Below each part's own level it asks: the confirmed checks are 30, while reads
+            // are 0 and run at any dial.
             let below = ReadPolicy {
                 dial: 0,
                 ..policy.clone()
             };
-            assert!(!below.allows(Some(&worktree), &req), "0: {command}");
+            let only_reads = !command.contains("npm");
+            assert_eq!(
+                below.allows(Some(&worktree), &req),
+                only_reads,
+                "0: {command}"
+            );
         }
         // The same commands aimed outside the worktree still ask.
         for command in automatic {
@@ -7755,12 +7766,18 @@ mod tests {
                 let req = bash(command, None);
                 assert!(policy.allows(Some(&worktree), &req), "{command}");
                 assert!(!policy.refused(Some(&worktree), &req), "{command}");
-                // Below each part's own level it asks: reads are 1, the confirmed checks 30.
+                // Below each part's own level it asks: the confirmed checks are 30, while
+                // reads are 0 and run at any dial.
                 let below = ReadPolicy {
                     dial: 0,
                     ..policy.clone()
                 };
-                assert!(!below.allows(Some(&worktree), &req), "0: {command}");
+                let only_reads = !command.contains("npm");
+                assert_eq!(
+                    below.allows(Some(&worktree), &req),
+                    only_reads,
+                    "0: {command}"
+                );
                 // The same command run in another folder asks.
                 assert!(
                     !policy.allows(Some(&worktree), &bash(command, Some(&elsewhere))),
@@ -10111,7 +10128,13 @@ mod ask_reasons {
         };
         #[allow(unused_mut)]
         let mut rows: Vec<(&str, ReadPolicy, Option<&Path>, ApprovalRequest, AskReason)> = vec![
-            ("dial", policy(0, true), r, bash("ls"), AskReason::AboveDial),
+            (
+                "dial",
+                policy(0, true),
+                r,
+                bash("mkdir -p build"),
+                AskReason::AboveDial,
+            ),
             (
                 "read-only step, write",
                 policy(75, false),
