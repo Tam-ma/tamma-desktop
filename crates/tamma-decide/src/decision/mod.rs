@@ -5,6 +5,7 @@
 //! policy-free interface lives here and is re-exported by `tamma_workflows::decision`.
 
 mod engine;
+mod forks;
 mod jev;
 mod rules;
 
@@ -22,6 +23,12 @@ use crate::matrix::{
 use crate::state::{DecisionState, StageKind};
 
 pub use engine::{forecast_planned_actions, Decider, DeciderOutcome, DecisionModule};
+pub use forks::{
+    asks_person, decide_fork, fork_choice_label, ForkAsk, ForkFacts, ForkOutcome, ForkSource,
+    WorkflowFork, CHOICE_ANSWER, CHOICE_ASK_PERSON, CHOICE_DECLINE, CHOICE_FIX, CHOICE_LARGE,
+    CHOICE_MEDIUM, CHOICE_NORMAL, CHOICE_ONCE_MORE, CHOICE_QUIET, CHOICE_REPAIR, CHOICE_REPLAN,
+    CHOICE_SMALL, CHOICE_SPLIT, CHOICE_STOP_AND_ASK, CHOICE_URGENT,
+};
 pub use jev::{JevDecider, DEFAULT_ACT_CONFIDENCE};
 pub use rules::RulesDecider;
 
@@ -67,6 +74,16 @@ pub enum DecisionKind {
     HelpRequest,
     Completion,
     PeerRequest,
+    /// Workflow fork (#204): size after triage.
+    TriageSize,
+    /// Workflow fork (#204): recovery after a failure.
+    FailureRecovery,
+    /// Workflow fork (#204): what to do with a review's result.
+    ReviewResult,
+    /// Workflow fork (#204): repair the failing checks once more, or stop and ask.
+    VerifyRepair,
+    /// Workflow fork (#204): whether to notify, and at what level.
+    NotificationLevel,
 }
 
 impl DecisionKind {
@@ -79,7 +96,19 @@ impl DecisionKind {
             Self::HelpRequest => "help_request",
             Self::Completion => "completion",
             Self::PeerRequest => "peer_request",
+            Self::TriageSize => "triage_size",
+            Self::FailureRecovery => "failure_recovery",
+            Self::ReviewResult => "review_result",
+            Self::VerifyRepair => "verify_repair",
+            Self::NotificationLevel => "notification_level",
         }
+    }
+}
+
+impl DecisionKind {
+    /// True for the workflow forks of #204.
+    pub const fn is_fork(self) -> bool {
+        forks::WorkflowFork::from_kind(self).is_some()
     }
 }
 
@@ -204,6 +233,8 @@ pub enum ReasonCode {
     OrchestratorRefused,
     /// The Orchestrator's model allowed an ask the rules could not prove safe.
     LlmJudgedAllowed,
+    /// A workflow fork took the step its normal rule takes.
+    ForkRule,
 }
 
 impl ReasonCode {
@@ -251,6 +282,7 @@ impl ReasonCode {
             Self::LlmJudgedAllowed => {
                 "the rules allowed it once the Orchestrator's model named its actions"
             }
+            Self::ForkRule => "workflow fork took the step its normal rule takes",
         }
     }
 }
@@ -447,7 +479,11 @@ fn known_choice_token(id: &ChoiceId) -> &'static str {
         CHOICE_STOP_ESCALATE => CHOICE_STOP_ESCALATE,
         CHOICE_DONE => CHOICE_DONE,
         CHOICE_NOT_FINISHED => CHOICE_NOT_FINISHED,
-        _ => "option",
+        other => forks::WorkflowFork::ALL
+            .iter()
+            .flat_map(|f| f.choices().iter().copied())
+            .find(|c| *c == other)
+            .unwrap_or("option"),
     }
 }
 
@@ -590,6 +626,13 @@ impl ChoiceSet {
             DecisionKind::HelpRequest => Self::help_request(Vec::new()),
             DecisionKind::Completion => Self::completion(),
             DecisionKind::PeerRequest => Self::peer_request(),
+            DecisionKind::TriageSize
+            | DecisionKind::FailureRecovery
+            | DecisionKind::ReviewResult
+            | DecisionKind::VerifyRepair
+            | DecisionKind::NotificationLevel => forks::WorkflowFork::from_kind(kind)
+                .map(forks::WorkflowFork::choice_set)
+                .unwrap_or_else(|| Self::help_request(Vec::new())),
         }
     }
 
@@ -1076,6 +1119,9 @@ pub struct AbstractContext {
     /// Optional PR #113 typed abstract state for point-specific fast-decision adapters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_state: Option<DecisionState>,
+    /// Closed facts of a workflow fork (#204): enums, counts and flags only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<ForkFacts>,
 }
 
 impl AbstractContext {
@@ -1106,6 +1152,7 @@ impl AbstractContext {
                 },
                 stage: None,
                 decision_state: None,
+                fork: None,
             };
         }
         Self {
@@ -1127,6 +1174,7 @@ impl AbstractContext {
             },
             stage: None,
             decision_state: None,
+            fork: None,
         }
     }
 
@@ -1151,6 +1199,7 @@ impl AbstractContext {
             },
             stage: None,
             decision_state: None,
+            fork: None,
         }
     }
 
@@ -1186,6 +1235,7 @@ impl AbstractContext {
             },
             stage: None,
             decision_state: None,
+            fork: None,
         }
     }
 }

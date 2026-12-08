@@ -613,6 +613,34 @@ impl DecisionEngine for DecisionService {
         PointPolicy::default().apply(point);
     }
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+        self.evaluate_as(point, state, &FAST_DECISIONS)
+    }
+    /// A workflow fork's call (#204) is recorded as the run's own fast-decisions usage.
+    fn evaluate_in(
+        &self,
+        point: &DecisionPoint,
+        state: &DecisionState,
+        usage: &tamma_decide::UsageScope,
+    ) -> Evaluation {
+        self.evaluate_as(
+            point,
+            state,
+            &UsageRow {
+                role: "decisions",
+                scope: usage,
+            },
+        )
+    }
+}
+
+impl DecisionService {
+    /// Evaluates `point`, recording its usage under `usage`.
+    fn evaluate_as(
+        &self,
+        point: &DecisionPoint,
+        state: &DecisionState,
+        usage: &UsageRow<'_>,
+    ) -> Evaluation {
         let start = std::time::Instant::now();
         let mut effective = point.clone();
         // Abstract mode (the setting, or the active benchmark run's) sends the typed state
@@ -693,7 +721,7 @@ impl DecisionEngine for DecisionService {
             changed_outcome: false,
             fallback_reason: None,
         });
-        if !self.record(&effective, &result, &FAST_DECISIONS, call) {
+        if !self.record(&effective, &result, usage, call) {
             tracing::warn!("decision ledger unavailable");
             result.chosen_action = "baseline".into();
             result.engine = "rules".into();

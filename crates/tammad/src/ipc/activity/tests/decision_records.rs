@@ -131,6 +131,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
         OrchestratorAllowed,
         OrchestratorRefused,
         LlmJudgedAllowed,
+        ForkRule,
     ];
     let (_dir, store) = fixture();
     append(
@@ -203,6 +204,7 @@ fn replayed_audit_reasons_keep_the_recorded_levels_and_count() {
             LlmJudgedAllowed => {
                 "Tamma's rules allowed it for the agent once its model named what the command does"
             }
+            ForkRule => "the run took the step its normal rule takes",
         };
         assert_eq!(row["decision"]["reason"], expected);
         assert!(row["detail"].as_str().unwrap().ends_with(expected));

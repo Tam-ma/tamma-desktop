@@ -124,6 +124,9 @@ fn row_to_marker(r: &rusqlite::Row<'_>) -> rusqlite::Result<TriageMarker> {
 /// Longest issue text (title, body and labels) one local triage turn reads.
 const MAX_TRIAGE_ISSUE_CHARS: usize = 8000;
 
+/// Receipt scope recording how many sub-issues a `desktop-triage` run filed.
+const SPLIT_FILED_SCOPE: &str = "triage.split.filed";
+
 /// Most sub-issues one `split.create` step files.
 pub const MAX_TRIAGE_CHILDREN: usize = 10;
 
@@ -366,7 +369,35 @@ impl Workflows {
                 .map_err(|e| crate::error::WorkflowError::invalid(e.message))?;
             filed += 1;
         }
+        // On record, so a restarted run still knows it split (the cap of the size fork, #204).
+        let count = json!({ "filed": filed });
+        self.tx(|tx| {
+            let (digest, prior) =
+                crate::service::receipt_lookup(tx, SPLIT_FILED_SCOPE, run_id, &json!({}))?;
+            if prior.is_none() {
+                crate::service::receipt_store(tx, SPLIT_FILED_SCOPE, run_id, &digest, &count)?;
+            }
+            Ok(())
+        })?;
         Ok(filed)
+    }
+
+    /// How many sub-issues this `desktop-triage` run filed, if it filed any (kept across
+    /// restarts).
+    pub fn triage_split_filed(&self, run_id: &str) -> Result<Option<u32>> {
+        self.read(|c| {
+            let raw: Option<String> = c
+                .query_row(
+                    "SELECT response FROM receipts WHERE scope = ?1 AND command_id = ?2",
+                    params![SPLIT_FILED_SCOPE, run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(raw
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok())
+                .and_then(|v| v["filed"].as_u64())
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)))
+        })
     }
 
     /// Looks up the locally owned `tamma:triaging` marker for one Brain cell run.
