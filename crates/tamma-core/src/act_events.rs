@@ -1341,7 +1341,7 @@ pub fn allowed_fields(event_type: &str) -> Option<&'static [&'static str]> {
         SANDBOX_BYPASSED => &["honored"],
         PROCESS_STARTED => &["program", "subcommand", "argc", "cwd", "actor", "coalesced"],
         ACTS_DROPPED => &["actor", "count", "noSink", "queueFull", "sinkFailed"],
-        STORAGE_CLEARED => &["op", "path", "bytes", "files", "status"],
+        STORAGE_CLEARED => &["op", "path", "category", "bytes", "files", "status"],
         APPROVAL_REQUESTED => APPROVAL_FIELDS,
         _ => return None,
     })

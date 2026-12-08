@@ -79,6 +79,18 @@
       "locked": false
     },
     {
+      "about": "Delete build outputs Tamma knows can be rebuilt: cargo target folders, node_modules and .next/dist/build of tracked projects and their worktrees, and shared build folders Tamma recorded as its own.",
+      "id": "cache.clear.rebuildable",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Empty a package manager's global download cache (~/.cargo/registry, the pnpm store, ~/.gradle/caches) while no agent runs.",
+      "id": "cache.clear.package_global",
+      "level": 60,
+      "locked": false
+    },
+    {
       "about": "Read pull requests, checks and CI logs with the user's account.",
       "id": "forge.read",
       "level": 3,

@@ -98,7 +98,10 @@ pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
                 .as_array()
                 .is_some_and(|attempts| attempts.len() == 1),
         outcome_unknown,
-        data: None,
+        // A full disk stops the step with the typed `disk.full` outcome and the cleanup that
+        // frees space; it is never retried here or moved to another account or disk.
+        data: (kind == Some(tamma_providers::driver::ErrorKind::DiskFull))
+            .then(tamma_core::disk_full::outcome_json),
     }
 }
 
@@ -9374,6 +9377,21 @@ mod tests {
             assert!(failure.outcome_unknown);
             assert!(!failure.retryable);
         }
+    }
+
+    #[test]
+    fn a_full_disk_stops_the_step_with_the_typed_outcome_and_the_cleanup() {
+        let turn = json!({"status": "failed", "attempts": [{}],
+            "error": {"kind": "disk_full", "message": "No space left on device (os error 28)"}});
+        let failure = provider_failure(&turn);
+        assert_eq!(failure.reason.as_deref(), Some("disk_full"));
+        assert!(!failure.retryable, "a full disk is never retried by itself");
+        let data = failure.data.expect("a full disk says what frees space");
+        assert_eq!(data["outcome"], "disk.full");
+        assert_eq!(data["offers"], "cache.clear.rebuildable");
+        // Any other failure carries no offer.
+        let other = json!({"status": "failed", "attempts": [{}], "error": {"kind": "unknown"}});
+        assert!(provider_failure(&other).data.is_none());
     }
 
     #[test]

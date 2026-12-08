@@ -11,6 +11,7 @@
 //! | `sandbox` | `R/sandbox/launchers`, `R/sandbox/self-test-*` |
 //! | `logs` | `R/logs`, `R/worktrees/setup-logs`, `R/native/xcode-logs` |
 //! | `evidence` | `R/workflows/runs/*/evidence` (nothing rebuilds it once removed) |
+//! | `build_caches` | rebuildable caches in tracked projects and their worktrees, `R/caches`, and package managers' global caches (see [`super::caches`]) |
 //! | `provider_tools` | `R/providers/<account>` (the account's private home for its tool) |
 //! | `databases` | the other stores' databases and folders, all kept |
 //! | `context_store` | planned |
@@ -46,6 +47,10 @@ pub(crate) struct Locations {
     pub workspace: Option<Arc<tamma_git::Workspace>>,
     pub finished: FinishedRuns,
     pub agents_busy: AgentsBusy,
+    /// Tracked projects' folders, whose rebuildable caches may be cleared.
+    pub projects: super::caches::ProjectFolders,
+    /// Package managers' global caches on this computer.
+    pub package_caches: super::caches::PackageCaches,
 }
 
 impl std::fmt::Debug for Locations {
@@ -58,18 +63,18 @@ impl std::fmt::Debug for Locations {
 }
 
 impl Locations {
-    fn at(&self, parts: &[&str]) -> PathBuf {
+    pub(crate) fn at(&self, parts: &[&str]) -> PathBuf {
         parts.iter().fold(self.root.clone(), |p, s| p.join(s))
     }
 
-    fn worktrees_root(&self) -> PathBuf {
+    pub(crate) fn worktrees_root(&self) -> PathBuf {
         self.workspace
             .as_ref()
             .map_or_else(|| self.at(&["worktrees"]), |ws| ws.root().to_path_buf())
     }
 
     /// Worktree records by id (empty without a workspace).
-    fn worktree_records(&self) -> BTreeMap<String, tamma_git::WorktreeRecord> {
+    pub(crate) fn worktree_records(&self) -> BTreeMap<String, tamma_git::WorktreeRecord> {
         self.workspace
             .as_ref()
             .and_then(|ws| ws.list(None).ok())
@@ -92,6 +97,7 @@ pub(crate) fn shipped_sections(loc: &Locations) -> Vec<Arc<dyn Section>> {
         Arc::new(Folders::sandbox(l())),
         Arc::new(Folders::logs(l())),
         Arc::new(Folders::evidence(l())),
+        Arc::new(super::caches::BuildCaches(l())),
         Arc::new(ProviderTools(l())),
         Arc::new(Databases(l())),
         Arc::new(ContextStore),

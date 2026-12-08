@@ -75,6 +75,8 @@ pub fn plain_label(key: &str) -> Option<&'static str> {
         "browser.open.local" => "Open the local preview in a hidden browser",
         "browser.open.public" => "Open a public web page in a separate browser",
         "browser.screenshot" => "Take a screenshot in a hidden browser",
+        "cache.clear.rebuildable" => "Clear rebuildable build caches",
+        "cache.clear.package_global" => "Clear shared package download caches",
         "fs.delete" => "Delete a file Git can bring back",
         "git.commit" => "Commit changes to the run's own branch",
         "lawh.publish.own" => "Publish a page to your own local notebook",
