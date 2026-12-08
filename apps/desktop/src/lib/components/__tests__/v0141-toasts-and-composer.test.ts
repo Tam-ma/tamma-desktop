@@ -22,6 +22,12 @@ import { ui } from "../../stores/ui.svelte";
 import OrcThread from "../canvas/OrcThread.svelte";
 import VirtualStream from "../primitives/VirtualStream.svelte";
 
+// The limit notices below carry reset times relative to "now"; pin the clock in those tests
+// (Mon 30 Nov 2026, 12:00 local time) so they never depend on the day CI runs. afterEach
+// restores real timers.
+const NOW = new Date(2026, 10, 30, 12, 0);
+const pinClock = () => vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
+
 function makeMessage(index: number): MessageItem {
   return {
     kind: "message",
@@ -135,8 +141,8 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     };
     ui.notice = {
       level: "error",
-      message: "claude-Hamza is out until Tue 23:39",
-      action: { label: "Open Limits", run: actionRun },
+      message: "Couldn't open that link.",
+      action: { label: "Try again", run: actionRun },
     };
 
     const stack = await screen.findByTestId("toast-stack");
@@ -167,48 +173,41 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(policyToast).toHaveAttribute("role", "status");
     expect(noticeToast).toHaveAttribute("role", "alert");
     const noticeAction = within(noticeToast).getByTestId("notice-action");
-    expect(noticeAction).toHaveTextContent("Open Limits");
+    expect(noticeAction).toHaveTextContent("Try again");
     await userEvent.click(noticeAction);
     expect(actionRun).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.queryByTestId("notice-toast")).toBeNull());
   });
 
-  it("2: deduplicates doubled provider/account names in PROVIDER.LIMIT.NOTICE while keeping distinct names intact", () => {
+  it("2: provider events (out, back, switched back) never raise the notice bar; the account state still follows", () => {
     const state = initialDaemonState();
     applyStoredEvents(state, [], true, []);
     const fx: Effect[] = [];
+    pinClock();
     const resets = new Date(2026, 11, 1, 23, 39).getTime();
-
     applyStoredEvents(
       state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a1", provider: "claude", account: "claude-Hamza", notice: "out", resetsAt: resets })],
+      [
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a1", provider: "claude", account: "claude-Hamza", notice: "out", resetsAt: resets }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a2", provider: "GLM", account: "Work", notice: "out" }),
+        storedEv("PROVIDER.QUOTA.EXHAUSTED", { accountId: "a3", provider: "kimi", account: "kimi-code", to: "a1" }),
+        storedEv("PROVIDER.FAILOVER.SWITCHED", { from: "a3", to: "a2", kind: "error" }),
+        storedEv("PROVIDER.QUOTA.RECOVERED", { accountId: "a3", switchedFrom: "a2", provider: "kimi", account: "kimi-code" }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a1", notice: "back" }),
+      ],
       false,
       fx,
     );
-    const first = fx.filter((e) => e.type === "notice").at(-1);
-    expect(first?.type === "notice" && first.message).toMatch(/^claude-Hamza is out until \w{3} 23:39$/);
-    expect(first?.type === "notice" && first.message).not.toContain("claude claude-Hamza");
-
-    applyStoredEvents(
-      state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a2", provider: "GLM", account: "Work", notice: "out", resetsAt: resets })],
-      false,
-      fx,
-    );
-    const second = fx.filter((e) => e.type === "notice").at(-1);
-    expect(second?.type === "notice" && second.message).toMatch(/^GLM Work is out until \w{3} 23:39$/);
-
-    applyStoredEvents(
-      state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "a3", provider: "claude", account: "Claude", notice: "out", resetsAt: resets })],
-      false,
-      fx,
-    );
-    const third = fx.filter((e) => e.type === "notice").at(-1);
-    expect(third?.type === "notice" && third.message).toMatch(/^Claude is out until \w{3} 23:39$/);
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+    // a1 took kimi-code's work; kimi-code came back and took it again from GLM Work.
+    expect(state.accounts.find((a) => a.id === "a1")?.status).toBe("active");
+    expect(state.accounts.find((a) => a.id === "a2")?.status).toBe("standby");
+    expect(state.accounts.find((a) => a.id === "a3")?.status).toBe("active");
+    // The switches stay on record for the provider-health popover.
+    expect(state.failover.map((f) => f.reason)).toEqual(["exhausted", "error", "recovered"]);
   });
 
-  it("3: OrcThread tracks composer height via ResizeObserver and updates VirtualStream bottomPadding dynamically", async () => {
+  it("3: the docked composer sits below the stream, so the thread keeps a small fixed clearance that does not grow with the box", async () => {
     vi.useFakeTimers();
 
     const observers = new Map<Element, ResizeObserverCallback>();
@@ -260,9 +259,12 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     const composerWrap = screen.getByTestId("composer-container");
     const spacer = stream.firstElementChild as HTMLDivElement;
 
-    // Fallback >= 96px when jsdom reports 0 height, and no redundant hardcoded pb-6 class.
-    expect(Number(stream.getAttribute("data-bottom-padding"))).toBeGreaterThanOrEqual(96);
+    // A small breathing gap above the composer's divider, not room for the whole box, and no hardcoded pb-6.
+    expect(Number(stream.getAttribute("data-bottom-padding"))).toBe(24);
     expect(stream.className).not.toMatch(/\bpb-6\b/);
+    // The composer is the stream's sibling in the column (not laid over it), so its height is not tracked.
+    expect(composerWrap.previousElementSibling?.contains(stream)).toBe(true);
+    expect(observers.has(composerWrap)).toBe(false);
 
     async function settle() {
       await tick();
@@ -272,36 +274,20 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     }
     await settle();
 
-    const initialPadding = Number(stream.getAttribute("data-bottom-padding"));
     const initialSpacerHeight = parseFloat(spacer.style.height);
     expect(screen.getByText("Conversation message 39")).toBeInTheDocument();
     expect(stream.scrollTop).toBe(stream.scrollHeight - stream.clientHeight);
 
-    // Simulate composer growing (e.g., multiline input or usage limits card opening) from 96 -> 220px.
-    // Viewport shrinks 600 -> 476px; effectiveBottomPadding is bounded to <= 40% of viewport (190px).
-    const composerCb = observers.get(composerWrap);
-    expect(composerCb).toBeDefined();
+    // The composer grows (multiline input, a card above it): the stream's viewport shrinks 600 -> 476px.
     mockClientHeight = 476;
-    composerCb!(
-      [
-        {
-          target: composerWrap,
-          contentRect: { height: 220 } as DOMRectReadOnly,
-          borderBoxSize: [{ blockSize: 220, inlineSize: 600 }] as unknown as ReadonlyArray<ResizeObserverSize>,
-          contentBoxSize: [{ blockSize: 220, inlineSize: 600 }] as unknown as ReadonlyArray<ResizeObserverSize>,
-          devicePixelContentBoxSize: [],
-        },
-      ],
-      {} as ResizeObserver,
-    );
+    observers.get(stream)?.([], {} as ResizeObserver);
     flushSync();
     await settle();
 
-    const expectedCappedPad = Math.min(220, Math.floor(476 * 0.4));
-    expect(stream.getAttribute("data-bottom-padding")).toBe(String(expectedCappedPad));
-    // Spacer height increases by exact bounded padding delta (no double-padding).
-    expect(parseFloat(spacer.style.height)).toBe(initialSpacerHeight + (expectedCappedPad - initialPadding));
-    // Stream stays cleanly pinned to the bottom with the last item visible.
+    // The clearance stays the same: no extra empty gap above the composer.
+    expect(stream.getAttribute("data-bottom-padding")).toBe("24");
+    expect(parseFloat(spacer.style.height)).toBe(initialSpacerHeight);
+    // Stream stays pinned to the bottom with the last item visible.
     expect(stream.scrollTop).toBe(stream.scrollHeight - stream.clientHeight);
     expect(screen.getByText("Conversation message 39")).toBeInTheDocument();
   });
@@ -373,9 +359,9 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(scrollWrites).toEqual([]);
     expect(scrollToSpy).not.toHaveBeenCalled();
 
-    // Last item sits fully above the composer clearance (paddingEnd = composerHeight >= 96px).
+    // Last item sits fully above the docked composer, with the small fixed clearance below it.
     const pad = Number(stream.getAttribute("data-bottom-padding"));
-    expect(pad).toBeGreaterThanOrEqual(96);
+    expect(pad).toBe(24);
     expect(screen.getByText("Conversation message 29")).toBeInTheDocument();
 
     // When a NEW message arrives while the reader is at the tail, the stream follows it to the new end.
@@ -388,8 +374,9 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(screen.getByText("Conversation message 30")).toBeInTheDocument();
   });
 
-  it("5 (Symptom B): suppresses replayed policy/limit toasts on reset and deduplicates live PROVIDER.LIMIT.NOTICE per account per limit window", () => {
+  it("5 (Symptom B): suppresses replayed policy toasts on reset; provider limit events never toast, replayed or live", () => {
     const state = initialDaemonState();
+    pinClock();
     const resets = new Date(2026, 11, 1, 14, 59).getTime();
 
     // Historical replay (reset = true) must update state but NEVER emit toast effects.
@@ -408,50 +395,20 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(state.accounts.find((a) => a.id === "claude-hamza")?.status).toBe("exhausted");
     expect(replayFx.filter((e) => e.type === "notice" || e.type === "policy")).toEqual([]);
 
-    // Live re-delivery of the SAME account + limit window right after replay is deduplicated.
-    const dupFx: Effect[] = [];
-    applyStoredEvents(
-      state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets })],
-      false,
-      dupFx,
-    );
-    expect(dupFx.filter((e) => e.type === "notice")).toEqual([]);
-
-    // A genuinely NEW limit window (different resetsAt) notifies once, and a second duplicate is suppressed.
-    const nextResets = resets + 5 * 3600 * 1000;
+    // Live: a new window, a re-delivery, and "back": the Orchestrator says it in the chat, never a toast.
     const liveFx: Effect[] = [];
     applyStoredEvents(
       state,
       [
-        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: nextResets }),
-        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: nextResets }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets + 5 * 3600 * 1000 }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets + 5 * 3600 * 1000 }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "back" }),
       ],
       false,
       liveFx,
     );
-    const liveNotices = liveFx.filter((e) => e.type === "notice");
-    expect(liveNotices).toHaveLength(1);
-    expect(liveNotices[0]!.type === "notice" && liveNotices[0]!.message).toMatch(/^claude-Hamza is out until /);
-
-    // Recovery ("back") clears the seen window so a future outage on that account notifies again.
-    const backFx: Effect[] = [];
-    applyStoredEvents(
-      state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "back" })],
-      false,
-      backFx,
-    );
-    expect(backFx.filter((e) => e.type === "notice")).toHaveLength(1);
-
-    const againFx: Effect[] = [];
-    applyStoredEvents(
-      state,
-      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: nextResets })],
-      false,
-      againFx,
-    );
-    expect(againFx.filter((e) => e.type === "notice")).toHaveLength(1);
+    expect(liveFx.filter((e) => e.type === "notice")).toEqual([]);
+    expect(state.accounts.find((a) => a.id === "claude-hamza")?.status).toBe("standby");
   });
 
   it("6 (Finding 1): 150-row stream keeps following tail when last row grows +300px after initial pin, manual scroll to exact end, and Jump to latest", async () => {
@@ -801,7 +758,7 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     for (const t of timers) clearTimeout(t);
   });
 
-  it("9 (Finding 4): small viewport (220px) with tall composer (220px) bounds bottomPadding so last row remains fully visible inside viewport", async () => {
+  it("9 (Finding 4): small viewport (220px) with a tall requested bottomPadding (220px) bounds it so last row remains fully visible inside viewport", async () => {
     vi.useFakeTimers();
 
     const observers = new Map<Element, ResizeObserverCallback[]>();
@@ -853,31 +810,19 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
       scrollOffsets.set(this, value);
     });
 
-    Object.assign(daemon.state, initialDaemonState());
-    daemon.state.activeProjectId = "p1";
-    daemon.state.threads["p1"] = Array.from({ length: 30 }, (_, i) => makeMessage(i));
+    type Row = { id: string; text: string };
+    const row = createRawSnippet<[Row]>((item) => ({
+      render: () => `<p class="row">${item().text}</p>`,
+    }));
+    const items: Row[] = Array.from({ length: 30 }, (_, i) => ({ id: `m${i}`, text: `Conversation message ${i}` }));
 
-    render(OrcThread);
+    // VirtualStream caps whatever clearance it is asked for (as tall as the whole viewport here).
+    render(VirtualStream<Row>, {
+      props: { items, row, label: "stream", followTail: true, estimateSize: 52, bottomPadding: 220, testId: "orc-stream" },
+    });
     flushSync();
 
     const stream = screen.getByTestId("orc-stream");
-    const composerWrap = screen.getByTestId("composer-container");
-
-    // Composer grows to 220px (same height as the entire 220px scroll viewport).
-    for (const cb of observers.get(composerWrap) ?? []) {
-      cb(
-        [
-          {
-            target: composerWrap,
-            contentRect: { height: 220 } as DOMRectReadOnly,
-            borderBoxSize: [{ blockSize: 220, inlineSize: 600 }] as unknown as ReadonlyArray<ResizeObserverSize>,
-            contentBoxSize: [{ blockSize: 220, inlineSize: 600 }] as unknown as ReadonlyArray<ResizeObserverSize>,
-            devicePixelContentBoxSize: [],
-          },
-        ],
-        {} as ResizeObserver,
-      );
-    }
     flushSync();
     await tick();
     await vi.advanceTimersByTimeAsync(80);
@@ -898,6 +843,7 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
 
   it("10 (Finding 5): multi-page replay via applyBatch suppresses toasts on page 2+ while hydrating state cleanly", () => {
     const state = initialDaemonState();
+    pinClock();
     const resets = new Date(2026, 11, 1, 14, 59).getTime();
 
     // Page 1: reset=true, replay=true
@@ -959,83 +905,25 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(liveFx.filter((e) => e.type === "policy")).toHaveLength(1);
   });
 
-  it("11 (Finding 6): deduplicates limit notices across multiple windows (5h + weekly) and unnamed -> named transitions", () => {
+  it("11 (Finding 6): multiple windows (5h + weekly) and unnamed -> named limit events keep the account out without any toast", () => {
     const state = initialDaemonState();
+    pinClock();
     const resets5h = new Date(2026, 11, 1, 14, 59).getTime();
     const resetsWeekly = new Date(2026, 11, 6, 14, 59).getTime();
-
-    // Multi-window replay: 5h followed by weekly on the same account remembers BOTH windows.
-    const replayFx = applyBatch(state, [
-      {
-        kind: "tammad.events",
-        reset: true,
-        replay: true,
-        highWater: "2",
-        events: [
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets5h }),
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "weekly", resetsAt: resetsWeekly }),
-        ],
-      },
-    ]);
-    expect(replayFx.filter((e) => e.type === "notice")).toEqual([]);
-
-    // Live re-delivery of 5h (the earlier window) AND weekly are BOTH suppressed.
-    const dupMultiFx = applyBatch(state, [
+    const fx = applyBatch(state, [
       {
         kind: "tammad.events",
         reset: false,
         replay: false,
         highWater: "4",
         events: [
+          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out" }),
           storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets5h }),
           storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "weekly", resetsAt: resetsWeekly }),
         ],
       },
     ]);
-    expect(dupMultiFx.filter((e) => e.type === "notice")).toEqual([]);
-
-    // Recovery ("back") clears all seen windows for that account.
-    const backFx = applyBatch(state, [
-      {
-        kind: "tammad.events",
-        reset: false,
-        replay: false,
-        highWater: "5",
-        events: [
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "back" }),
-        ],
-      },
-    ]);
-    expect(backFx.filter((e) => e.type === "notice")).toHaveLength(1);
-
-    // Unnamed ("any") -> named ("5h") transition is treated as the SAME outage (matches hub.rs:1836).
-    const unnamedThenNamedFx = applyBatch(state, [
-      {
-        kind: "tammad.events",
-        reset: false,
-        replay: false,
-        highWater: "8",
-        events: [
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out" }),
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets5h }),
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets5h }),
-        ],
-      },
-    ]);
-    expect(unnamedThenNamedFx.filter((e) => e.type === "notice")).toHaveLength(1);
-
-    // Subsequent unnamed reading while "5h" is already recorded also stays suppressed.
-    const namedThenUnnamedFx = applyBatch(state, [
-      {
-        kind: "tammad.events",
-        reset: false,
-        replay: false,
-        highWater: "9",
-        events: [
-          storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out" }),
-        ],
-      },
-    ]);
-    expect(namedThenUnnamedFx.filter((e) => e.type === "notice")).toEqual([]);
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+    expect(state.accounts.find((a) => a.id === "claude-hamza")?.status).toBe("exhausted");
   });
 });

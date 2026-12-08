@@ -22,6 +22,11 @@ pub(crate) fn handles(method: &str) -> bool {
 struct CheckParams {
     #[serde(default)]
     deep: bool,
+    /// Report only: an unhealthy answer is not recorded as `DAEMON.HEALTH.DEGRADED`. For a
+    /// client that polls (Desktop's approvals-not-saved warning, #590), so a lasting finding
+    /// does not add an event on every round, nor compete with the store writer's retries.
+    #[serde(default)]
+    quiet: bool,
 }
 
 fn parse<T: for<'de> Deserialize<'de> + Default>(raw: Option<Value>) -> Result<T, RpcError> {
@@ -79,7 +84,7 @@ pub(crate) async fn dispatch(
                 findings.extend(records_pending(state.turns.store_pending()));
                 findings.extend(journal_unavailable(state.turns.journal_trouble()));
                 let healthy = findings.is_empty();
-                if !healthy {
+                if !healthy && !p.quiet {
                     super::record_event(
                         &state.store,
                         "DAEMON.HEALTH.DEGRADED",

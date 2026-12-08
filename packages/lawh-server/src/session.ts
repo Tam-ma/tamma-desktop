@@ -4,7 +4,7 @@
  * sign-in front (out of scope here) through `issueSession`.
  */
 
-import { b64url, deriveTenantKey, fromB64url, fromHex, hmacKey, mac, ctEqual, utf8 } from "@tamma/lawh-viewer";
+import { b64url, deriveTenantKey, fromB64url, fromHex, hmacKey, mac, ctEqual, toHex, utf8 } from "@tamma/lawh-viewer";
 
 export interface Session {
   readonly account: string;
@@ -55,4 +55,32 @@ export async function verifySession(seedHex: string, token: string | null, now: 
 export function bearer(request: Request): string | null {
   const h = request.headers.get("authorization");
   return h && h.startsWith("Bearer ") ? h.slice(7) : null;
+}
+
+/** Browser session cookie: host-only, HTTPS-only, never readable by script. */
+export const SESSION_COOKIE = "__Host-lawh_session";
+/** Browser sessions last 12 hours; sign in again from Tamma Desktop after that. */
+export const WEB_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+export function readCookie(request: Request, name: string): string | null {
+  const header = request.headers.get("cookie");
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) return rest.join("=") || null;
+  }
+  return null;
+}
+
+export function sessionCookie(token: string, maxAgeMs: number): string {
+  return `${SESSION_COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(maxAgeMs / 1000)}`;
+}
+
+export function clearSessionCookie(): string {
+  return `${SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`;
+}
+
+/** Per-session form token: a digest of the HttpOnly session value, which script never sees. */
+export async function csrfToken(sessionToken: string): Promise<string> {
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", utf8(`lawh-csrf/v1|${sessionToken}`)))).slice(0, 48);
 }

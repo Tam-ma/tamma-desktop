@@ -3909,6 +3909,9 @@ dependencies = [
 name = "tamma-store"
 version = "0.1.56"
 dependencies = [
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "getrandom 0.2.17",
  "hex",
  "regex",
  "rusqlite",
@@ -3921,6 +3924,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4002,6 +4006,7 @@ dependencies = [
  "mdns-sd",
  "nix 0.28.0",
  "notify",
+ "reqwest",
  "rusqlite",
  "rustix",
  "security-framework 3.7.0",

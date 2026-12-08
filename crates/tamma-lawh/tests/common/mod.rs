@@ -38,6 +38,18 @@ impl H {
         self.lawh = open(&self.dir, &self.clock, &self.faults, &self.events);
     }
 
+    /// Reopens over the same directory with this hosted upload minimiser.
+    pub fn with_minimizer(mut self, min: tamma_lawh::Minimizer) -> H {
+        self.lawh = open_with(
+            &self.dir,
+            &self.clock,
+            &self.faults,
+            &self.events,
+            Some(min),
+        );
+        self
+    }
+
     pub fn advance(&self, ms: i64) {
         self.clock.fetch_add(ms, Ordering::SeqCst);
     }
@@ -133,7 +145,20 @@ fn open(
     faults: &Arc<Faults>,
     events: &Arc<Mutex<Vec<LawhEvent>>>,
 ) -> Lawh {
+    open_with(dir, clock, faults, events, None)
+}
+
+fn open_with(
+    dir: &tempfile::TempDir,
+    clock: &Arc<AtomicI64>,
+    faults: &Arc<Faults>,
+    events: &Arc<Mutex<Vec<LawhEvent>>>,
+    min: Option<tamma_lawh::Minimizer>,
+) -> Lawh {
     let mut cfg = LawhConfig::new(dir.path().join("lawh"));
+    if let Some(m) = min {
+        cfg.hosted_minimizer = m;
+    }
     let c = clock.clone();
     cfg.clock = Arc::new(move || c.load(Ordering::SeqCst));
     cfg.faults = faults.clone();

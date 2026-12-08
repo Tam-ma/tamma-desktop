@@ -468,6 +468,9 @@ impl RunReplay {
 #[derive(Debug, Default)]
 struct ProjectionState {
     last: Seq,
+    /// The store's erase epoch this projection was read at: an erase since means items it
+    /// holds may now be erased, so it is read again from the start.
+    shred_epoch: u64,
     context: ProjectionContext,
     history: HistoryIndex,
     projects: HashMap<String, ProjectActivity>,
@@ -1137,6 +1140,10 @@ fn tool_row(
 }
 
 fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option<ActivityItem> {
+    // An erased event (its project's or person's data was erased) shows nothing.
+    if tamma_store::shred::is_erased(&event.payload) {
+        return None;
+    }
     let p = event.payload.as_object()?;
     let ty = event.event_type.as_str();
     remember_account_label(context, p);
@@ -2009,14 +2016,37 @@ fn insert_item(state: &mut ProjectionState, item: ActivityItem) {
     state.history.note_item(&project_id, run_id.as_deref());
 }
 
+/// How many times a read starts over because an erase landed while it was reading.
+const MAX_SHRED_RETRIES: usize = 8;
+
 fn refresh(store: &Store, state: &mut ProjectionState) -> Result<(), RpcError> {
+    for _ in 0..MAX_SHRED_RETRIES {
+        if refresh_once(store, state)? {
+            return Ok(());
+        }
+    }
+    // Erases kept landing mid-read: hold nothing that may predate one.
+    *state = ProjectionState::default();
+    Err(RpcError::new(
+        ErrorCode::Overloaded,
+        "activity is being erased; try again in a moment",
+    ))
+}
+
+/// Reads new events into the projection. `false` when an erase ran while reading: some pages
+/// were read before it, and the next call (seeing the new epoch) starts over from the start.
+fn refresh_once(store: &Store, state: &mut ProjectionState) -> Result<bool, RpcError> {
     expire_idle_replays(state);
+    let shred_epoch = store.shred_epoch();
     let head = store.head().map_err(internal)?;
-    if state.last > head {
-        *state = ProjectionState::default();
+    if state.last > head || state.shred_epoch != shred_epoch {
+        *state = ProjectionState {
+            shred_epoch,
+            ..ProjectionState::default()
+        };
     }
     if state.last == head {
-        return Ok(());
+        return Ok(true);
     }
     let types = event_types();
     loop {
@@ -2045,7 +2075,7 @@ fn refresh(store: &Store, state: &mut ProjectionState) -> Result<(), RpcError> {
         }
     }
     state.last = head;
-    Ok(())
+    Ok(store.shred_epoch() == shred_epoch)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -3806,6 +3836,31 @@ mod tests {
         assert_eq!(older["items"][1]["seq"], "4");
         assert_eq!(older["items"][2]["seq"], "3");
         assert_eq!(older["has_more"], true);
+    }
+
+    #[test]
+    fn an_erase_drops_the_projects_cached_items_and_erased_events_show_nothing() {
+        let (_dir, store) = fixture();
+        append(
+            &store,
+            vec![case(
+                "ORC.MESSAGE.APPENDED",
+                json!({"text": "erase-me-content"}),
+            )],
+        );
+        let before = call(&store, "activity.list", Some(json!({"project_id": "p1"}))).unwrap();
+        assert_eq!(before["items"].as_array().unwrap().len(), 1);
+
+        store.shred_project("p1").unwrap();
+        let after = call(&store, "activity.list", Some(json!({"project_id": "p1"}))).unwrap();
+        assert!(after["items"].as_array().unwrap().is_empty(), "{after}");
+        assert!(!after.to_string().contains("erase-me-content"));
+
+        let erased = StoredEvent {
+            payload: json!({"__tamma_erased": true, "scope": "h"}),
+            ..case("ORC.MESSAGE.APPENDED", json!({}))
+        };
+        assert!(project_event(&mut ProjectionContext::default(), &erased).is_none());
     }
 
     #[test]
