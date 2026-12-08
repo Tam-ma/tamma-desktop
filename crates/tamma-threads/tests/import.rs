@@ -147,6 +147,47 @@ fn signed_archive_imports_once_and_replays_identically() {
 }
 
 #[test]
+fn a_role_that_cannot_be_written_as_toml_fails_the_import_and_writes_no_role_file() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let archive = write_archive(
+        &fx,
+        "unrepresentable-role.tar.gz",
+        &sample("exp-toml-001")
+            .component(
+                "roles",
+                vec![
+                    json!({"id": "release-captain", "display_name": "Release Captain"}),
+                    json!({"id": "qa-lead", "display_name": "QA Lead"}),
+                    json!({"id": "big-tools", "display_name": "Big Tools", "allowed_tools": [u64::MAX]}),
+                ],
+            )
+            .build(&signing_key(), "legacy-exporter-test"),
+    );
+    let err = t
+        .call("import.legacy_v1", "test", json!({"archive_path": archive}))
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("IMPORT.SCHEMA_INVALID"));
+    assert!(
+        err.to_string().contains("big-tools"),
+        "names the role: {err}"
+    );
+    assert!(
+        !fx.home.join("agents").join("big-tools.toml").exists(),
+        "no empty role file is materialized"
+    );
+    assert!(
+        !fx.home.join("agents").join("release-captain.toml").exists(),
+        "no role is materialized from a failed import"
+    );
+    assert_eq!(
+        &table_counts(&fx)[..5],
+        &[0, 0, 0, 0, 0],
+        "nothing committed"
+    );
+}
+
+#[test]
 fn an_export_with_an_undecodable_filename_reports_the_entry_and_commits_nothing() {
     use std::io::Write;
 

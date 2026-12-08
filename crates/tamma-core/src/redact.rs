@@ -20,35 +20,34 @@ pub const DEFAULT_LOG_BUDGET: usize = 64 * 1024;
 
 const TRUNCATION_MARKER: &str = "…[truncated]";
 
+/// Credential-shaped token patterns, as source. Every one must compile: [`token_patterns`]
+/// panics rather than silently dropping a pattern (which would leak that credential shape).
+const TOKEN_PATTERNS: &[&str] = &[
+    r"tamma_agent_[0-9a-f]{64}",
+    r"tamma_turn_[0-9a-f]{64}",
+    // `sk-` keys are matched by [`redact_sk_keys`], which needs more than a pattern.
+    // Stripe secret and restricted keys (`sk_live_...`, `rk_test_...`).
+    r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}",
+    // GitHub tokens (classic, OAuth, user/server, refresh) and fine-grained PATs.
+    r"gh[pousr]_[A-Za-z0-9]{20,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    // Linear API keys.
+    r"lin[_]api[_][A-Za-z0-9]{16,}",
+    // Slack tokens.
+    r"xox[abprs]-[A-Za-z0-9\-]{10,}",
+    // AWS access key ids.
+    r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+    // Google API keys.
+    r"\bAIza[0-9A-Za-z_\-]{35}\b",
+    // JWTs.
+    r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+    // PEM private key blocks.
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
+];
+
 fn token_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
-    PATTERNS.get_or_init(|| {
-        [
-            r"tamma_agent_[0-9a-f]{64}",
-            r"tamma_turn_[0-9a-f]{64}",
-            // `sk-` keys are matched by [`redact_sk_keys`], which needs more than a pattern.
-            // Stripe secret and restricted keys (`sk_live_...`, `rk_test_...`).
-            r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}",
-            // GitHub tokens (classic, OAuth, user/server, refresh) and fine-grained PATs.
-            r"gh[pousr]_[A-Za-z0-9]{20,}",
-            r"github_pat_[A-Za-z0-9_]{20,}",
-            // Linear API keys.
-            r"lin[_]api[_][A-Za-z0-9]{16,}",
-            // Slack tokens.
-            r"xox[abprs]-[A-Za-z0-9\-]{10,}",
-            // AWS access key ids.
-            r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
-            // Google API keys.
-            r"\bAIza[0-9A-Za-z_\-]{35}\b",
-            // JWTs.
-            r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
-            // PEM private key blocks.
-            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
-        ]
-        .iter()
-        .filter_map(|p| Regex::new(p).ok())
-        .collect()
-    })
+    PATTERNS.get_or_init(|| TOKEN_PATTERNS.iter().map(|p| compile(p)).collect())
 }
 
 fn bearer_pattern() -> &'static Regex {
@@ -884,6 +883,27 @@ mod tests {
         let mut s: String = prefix.concat();
         s.push_str(&"A1b2C3d4".repeat(body_len / 8 + 1)[..body_len]);
         s
+    }
+
+    #[test]
+    fn every_token_pattern_compiles_and_none_is_dropped() {
+        assert_eq!(token_patterns().len(), TOKEN_PATTERNS.len());
+        for (re, src) in token_patterns().iter().zip(TOKEN_PATTERNS) {
+            assert_eq!(re.as_str(), *src);
+        }
+        let samples = [
+            format!("{}{}", "tamma_agent_", "ab".repeat(32)),
+            fake(&["sk", "_live_"], 24),
+            fake(&["gh", "o_"], 36),
+            fake(&["xo", "xp-"], 24),
+            format!("{}{}", "AIza", "B".repeat(35)),
+            format!("{}.{}.{}", "eyJhbGciOiJI", "eyJzdWIiOiIx", "c2lnbmF0dXJl"),
+        ];
+        for sample in samples {
+            let out = redact(&format!("value {sample} end"));
+            assert!(!out.contains(&sample), "leaked: {out}");
+            assert!(out.contains(REDACTED), "no marker: {out}");
+        }
     }
 
     #[test]
