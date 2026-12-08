@@ -230,6 +230,8 @@ const TOOL_ACTIVITY: Record<string, string> = {
   "governance.dial.get": "Tamma checked your autonomy settings",
   "provider.accounts": "Tamma checked your AI accounts",
   "workflow.cancel": "Tamma stopped a request",
+  "workflow.answer": "Tamma answered a question its work asked",
+  "workflow.ask_person": "Tamma asked you about its work",
   "schedule.run_now": "Tamma started a scheduled request",
 };
 
@@ -641,8 +643,11 @@ function followCodingRun(state: DaemonState, type: string, p: Payload): void {
   const root = !str(p, "parentRunId");
   switch (type) {
     case "DEVRUN.RUN.WAITING":
-      // A coding run waiting on its own debug hand-off still works; anything else asks you.
-      if (str(p, "reasonCode") === "needs_debug") {
+      // A coding run waiting on its own debug hand-off still works, and a question held for
+      // the Orchestrator is not yours yet; anything else asks you.
+      if (str(p, "heldFor") === "orchestrator") {
+        break;
+      } else if (str(p, "reasonCode") === "needs_debug") {
         if (!run.codingAsks) run.codingWait = current;
         delete run.codingStalled;
       } else {

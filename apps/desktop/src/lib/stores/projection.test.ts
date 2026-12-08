@@ -307,6 +307,23 @@ describe("live projection", () => {
     expect(s.projects.find((p) => p.id === "shop")!.status).toBe("running");
   });
 
+  it("a coding question held for the Orchestrator does not ask you until it gives it to you", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const coding = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { runId: "cod-1", kind: "coding", projectId: "shop", workId: "wf-1", status: "active", ...payload })], false, fx);
+    const work = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { workflow_id: "wf-1", project_id: "shop", ...payload })], false, fx);
+    work("WORKFLOW.RUN.STARTED", { status: "running" });
+    work("WORKFLOW.RUN.WAITING", { status: "waiting", stage_id: "implement", gate: "devrun", waiting_on: "coding", coding: { kind: "coding", step: "red" } });
+    coding("DEVRUN.RUN.WAITING", { stage: "red", reasonCode: "repeating", heldFor: "orchestrator" });
+    expect(s.workflowRuns["wf-1"]!.codingAsks).toBeUndefined();
+    expect(s.workflowRuns["wf-1"]!.codingWait).toEqual({ kind: "coding", step: "red" });
+    // The Orchestrator gave it to the person: now it asks you.
+    coding("DEVRUN.RUN.WAITING", { stage: "red", reasonCode: "repeating", askedBy: "orchestrator" });
+    expect(s.workflowRuns["wf-1"]!.codingAsks).toEqual({ kind: "coding", step: "red" });
+  });
+
   it("refreshes requirements when a held message is resolved", () => {
     const s = live();
     const fx: Effect[] = [];

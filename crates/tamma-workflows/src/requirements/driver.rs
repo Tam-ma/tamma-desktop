@@ -361,6 +361,35 @@ fn held_gone() -> WorkflowError {
         .with_data(json!({"code": "WORKFLOW.HELD_MESSAGE_GONE"}))
 }
 
+/// A wait held for the Orchestrator reaches the person: its card shows and the thread says
+/// so. Returns `false` when the run no longer waits there.
+pub(crate) fn release_held(
+    tx: &Connection,
+    run_id: &str,
+    wait_id: &str,
+    note: &str,
+    now: &str,
+) -> Result<bool> {
+    let Some(row) = store::find(tx, run_id)? else {
+        return Ok(false);
+    };
+    let Some(wait) = row.wait.as_ref().filter(|w| {
+        w.wait_id == wait_id && row.status == status::ACTIVE && row.phase == phase::HUMAN
+    }) else {
+        return Ok(false);
+    };
+    crate::orc::asks::settled(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
+    event(
+        tx,
+        "REQUIREMENTS.RUN.WAITING",
+        &row,
+        json!({"waitId": wait.wait_id, "kind": wait.kind, "questions": wait.questions.len(),
+               "automated": false, "askedBy": crate::orc::asks::BY}),
+    )?;
+    thread_note(tx, &row, note, now)?;
+    Ok(true)
+}
+
 /// The view of a run the Desktop list and thread show.
 fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
     let mut v = serde_json::to_value(row)?;
@@ -375,7 +404,20 @@ fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
             _ => "Stopped",
         }
     });
-    v["waiting_for_you"] = json!(row.status == status::ACTIVE && human);
+    let held = match row.wait.as_ref().filter(|_| human) {
+        Some(w) => crate::orc::asks::held(
+            conn,
+            crate::orc::asks::REQUIREMENTS,
+            &row.run_id,
+            &w.wait_id,
+        )?,
+        None => false,
+    };
+    // A wait held for the Orchestrator is not the person's yet (see `crate::orc::asks`).
+    v["waiting_for_you"] = json!(row.status == status::ACTIVE && human && !held);
+    if held {
+        v["held_for"] = json!(crate::orc::asks::BY);
+    }
     v["held_count"] = json!(store::data(conn, &row.run_id)
         .ok()
         .and_then(|d| d.held_message)
@@ -839,6 +881,8 @@ impl Workflows {
         }
         loop {
             let result = self.requirements_pass(run_id);
+            // A wait held for the Orchestrator wakes it now that the pass has committed.
+            self.flush_ask_wakes();
             let mut driving = lock(&self.driving);
             if result.is_ok() && driving.get_mut(run_id).is_some_and(std::mem::take) {
                 continue;
@@ -1344,8 +1388,7 @@ impl Workflows {
                         && !on_assumptions
                         && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?.automated;
                     if fresh {
-                        event(tx, "REQUIREMENTS.RUN.WAITING", &row, json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated || late}))?;
-                        let note = if late {
+                        let note: String = if late {
                             "Your message arrived after Tamma wrote the requirements; Tamma writes them again with it.".into()
                         } else if unwritten {
                             "Tamma wrote the requirements, but a message you sent while it wrote them may be missing. Check them, then approve the requirements or ask for a change.".into()
@@ -1362,7 +1405,17 @@ impl Workflows {
                         } else {
                             "Tamma wrote the requirements. Approve them or ask for a change.".into()
                         };
-                        thread_note(tx, &row, &note, &now)?;
+                        // The Orchestrator's run asks the Orchestrator first: no card and no
+                        // note reach the person unless it gives them the question.
+                        let held = !automated && !late && self.hold_requirements_wait(tx, &row, &note, &now)?;
+                        let mut payload = json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated || late});
+                        if held {
+                            payload["heldFor"] = json!(crate::orc::asks::BY);
+                        }
+                        event(tx, "REQUIREMENTS.RUN.WAITING", &row, payload)?;
+                        if !held {
+                            thread_note(tx, &row, &note, &now)?;
+                        }
                     }
                     if unwritten {
                         // The late messages, as the change the writer applies.
@@ -1675,6 +1728,97 @@ impl Workflows {
         Ok(latest)
     }
 
+    /// `workflow.answer` at a requirements wait: the Orchestrator's answers, approval or
+    /// change, recorded as given `by` it ([`crate::orc::asks`]). The run then goes on.
+    pub(crate) fn requirements_answer_by(
+        &self,
+        run_id: &str,
+        wait_id: &str,
+        choice: &str,
+        args: &Value,
+        note: Option<String>,
+        by: &str,
+    ) -> Result<Value> {
+        let answers: Vec<Answer> = args["answers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| {
+                let answer = a["answer"].as_str().filter(|t| !t.trim().is_empty())?;
+                Some(Answer {
+                    question_id: a["question_id"].as_str()?.to_owned(),
+                    answer: clip(answer, MAX_ANSWER_CHARS),
+                })
+            })
+            .collect();
+        let note = note.map(|n| clip(&n, MAX_ANSWER_CHARS));
+        let change = (choice == policy::CHOICE_CHANGE)
+            .then(|| note.clone())
+            .flatten();
+        let (response, _) = self.requirements_answer(
+            run_id,
+            wait_id,
+            AnswerInput {
+                choice,
+                answers,
+                note: (choice != policy::CHOICE_CHANGE).then_some(note).flatten(),
+                change,
+                by,
+                on_device: None,
+                command_id: None,
+                held: None,
+                receipt: None,
+            },
+        )?;
+        self.kick_requirements(run_id);
+        Ok(response)
+    }
+
+    /// Holds a fresh wait of the Orchestrator's run for the Orchestrator
+    /// ([`crate::orc::asks`]). Returns whether it is held.
+    fn hold_requirements_wait(
+        &self,
+        tx: &Connection,
+        row: &RequirementsRunRow,
+        note: &str,
+        now: &str,
+    ) -> Result<bool> {
+        let Some(wait) = row.wait.as_ref() else {
+            return Ok(false);
+        };
+        let Some(wf) =
+            crate::orc::asks::mediating_run(tx, self.has_waker(), row.work_workflow_id.as_deref())?
+        else {
+            return Ok(false);
+        };
+        let questions: Vec<Value> = wait
+            .questions
+            .iter()
+            .map(|q| json!({"id": q.id, "text": q.text, "options": q.options}))
+            .collect();
+        let message_id = crate::orc::asks::hold(
+            tx,
+            &wf,
+            &crate::orc::asks::Ask {
+                kind: crate::orc::asks::REQUIREMENTS,
+                id: &row.run_id,
+                wait_id: &wait.wait_id,
+                run_id: &row.run_id,
+                flow: "requirements",
+                stage: &row.stage,
+                reason: Some(wait.kind.as_str()),
+                question: &wait.question,
+                questions: Value::Array(questions),
+                options: wait.options.iter().map(|o| o.id.clone()).collect(),
+                note,
+                task: Value::Null,
+            },
+            now,
+        )?;
+        self.queue_ask_wake(&wf.project_id, &message_id);
+        Ok(true)
+    }
+
     /// Records an answer and moves the run to `respond` (the caller then drives it).
     /// `answer.command_id` names the command or chat message that answers: a retry of the
     /// same one is a replay, any other answer to a wait already answered is refused.
@@ -1786,6 +1930,7 @@ impl Workflows {
             row.answered_by = Some(by.into());
             row.answered_on_device_id.clone_from(&on_device);
             row.updated_at_ms = now_ms;
+            crate::orc::asks::settled(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
             store::save(tx, &row)?;
             store::save_data(tx, run_id, &data)?;
             event(

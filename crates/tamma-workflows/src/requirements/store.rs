@@ -191,9 +191,13 @@ fn row(r: &Row<'_>) -> rusqlite::Result<RequirementsRunRow> {
 }
 
 pub(crate) fn load(conn: &Connection, run_id: &str) -> Result<RequirementsRunRow> {
-    conn.query_row(&format!("{SELECT} WHERE run_id = ?1"), [run_id], row)
-        .optional()?
-        .ok_or_else(|| WorkflowError::not_found("No requirements run with that id."))
+    find(conn, run_id)?.ok_or_else(|| WorkflowError::not_found("No requirements run with that id."))
+}
+
+pub(crate) fn find(conn: &Connection, run_id: &str) -> Result<Option<RequirementsRunRow>> {
+    Ok(conn
+        .query_row(&format!("{SELECT} WHERE run_id = ?1"), [run_id], row)
+        .optional()?)
 }
 
 pub(crate) fn by_work(conn: &Connection, work_id: &str) -> Result<Option<RequirementsRunRow>> {

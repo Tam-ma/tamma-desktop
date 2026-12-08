@@ -34,6 +34,7 @@
 //! [`ChatModel`]: crate::ports::ChatModel
 
 pub mod agent;
+pub(crate) mod asks;
 mod intent;
 pub mod peer;
 pub mod subthreads;
@@ -365,8 +366,34 @@ fn run_wake(
     reason: &str,
     now: &str,
 ) -> Result<String> {
+    run_wake_with(tx, wf, kind, text, reason, Value::Null, now)
+}
+
+/// [`run_wake`] with `ask`: the structured question a run holds for the Orchestrator
+/// ([`asks`]), carried in the trigger's body.
+pub(crate) fn run_wake_with(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    kind: &str,
+    text: String,
+    reason: &str,
+    ask: Value,
+    now: &str,
+) -> Result<String> {
     let project = wf.project_id.as_str();
     let orc_id = ensure_orc(tx, project, now)?;
+    let mut body = json!({
+        "text": text,
+        "workflow_id": wf.workflow_id,
+        "original_request": wf.params["input"]["original_request"],
+        // The run is still open (fixing, waiting for the person, or held for the
+        // Orchestrator): the turn cannot start another run for the same work.
+        "must_ask": true,
+        "must_ask_reason": reason,
+    });
+    if !ask.is_null() {
+        body["ask"] = ask;
+    }
     let message_id = record_message(
         tx,
         &OrcMessage {
@@ -374,15 +401,7 @@ fn run_wake(
             direction: "inbound",
             project_id: project,
             kind,
-            body: json!({
-                "text": text,
-                "workflow_id": wf.workflow_id,
-                "original_request": wf.params["input"]["original_request"],
-                // The run is still open (fixing, waiting for the person, or held for the
-                // Orchestrator): the turn cannot start another run for the same work.
-                "must_ask": true,
-                "must_ask_reason": reason,
-            }),
+            body,
             correlation_id: Some(&wf.workflow_id),
             causation_id: Some(&wf.workflow_id),
         },
@@ -849,7 +868,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "workflow.resume",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Resume a paused or stalled workflow. Args: workflow_id; optional reason (a short note), feedback (what to change), context (summary, conversation, documents, findings, work_state). It never answers a card waiting for the person, such as a plan or review decision. The person answers that card in Tamma.",
+        "Resume a paused or stalled workflow. Args: workflow_id; optional reason (a short note), feedback (what to change), context (summary, conversation, documents, findings, work_state). It never answers a question the run waits on: answer that with workflow.answer.",
     ),
     (
         "workflow.cancel",
@@ -858,10 +877,16 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "Cancel a workflow.",
     ),
     (
+        "workflow.answer",
+        Some("platform-task:workflow.control"),
+        "mutation",
+        "Answer a question one of your runs waits on, as yourself: a coding or debugging run's question (the same result again, a debugging question), the requirements questions or their approval, or the card of a run that stopped. Args: workflow_id; optional run_id; choice (one of the choices the wake-up lists; request_revision or reject for a stopped run); answers [{question_id, answer}] and/or note (your guidance in your own words). The run goes on at once. Approvals only the person may give (governance, pushes and merges above the autonomy dial, peer messages) are never answered here.",
+    ),
+    (
         "workflow.ask_person",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Give the person the not-done question of a run held for your decision (its escalation says decides: orchestrator). Args: workflow_id.",
+        "Give the person a question you cannot settle: the not-done question of a run held for your decision (its escalation says decides: orchestrator), or any question of the run held for you. Args: workflow_id.",
     ),
     (
         "schedule.run_now",
@@ -1796,6 +1821,7 @@ impl Workflows {
                  {flow_instruction} \
                  The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command for human confirmation, as the start tool describes. \
                  Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
+                 Only you involve the person: when one of your runs waits on a question (a coding or debugging run's question, the requirements questions or their approval, a stopped run's card), answer it yourself with workflow.answer whenever you can, and never tell the person to answer a card for you. \
                  When you need an answer from the person (a confirmation, a choice, a missing fact), ask it with chat.ask, then end your turn: their next chat message comes back to you as the answer, also while a request's requirements are being gathered. A question asked only in your reply text may be taken as an answer to those requirements instead. \
                  Treat the Sub-agents section below as the authoritative live status of every run and background thread; earlier chat messages or proposals may be outdated. Side tasks (lookups, waiting on a thread, clones, research with background_agent) run on background threads: say you started one, never wait for it; its result comes back to you as a message. \
                  You change only this project's own repositories. Read other projects freely, but hand any change there to that project with thread_launch, and report work handed to you with thread_send. \
@@ -2248,6 +2274,9 @@ impl Workflows {
             "workflow.ask_person" => self
                 .own_row("workflows", "workflow_id", &args, project)
                 .and_then(|()| self.workflow_ask_person(&args)),
+            "workflow.answer" => self
+                .own_row("workflows", "workflow_id", &args, project)
+                .and_then(|()| self.workflow_answer(&args, &principal)),
             "project_list" | "project_create" | "project_clone" | "thread_launch"
             | "thread_send" | "thread_read" | "thread_wait" => {
                 self.handoff_tool(project, name, args)
@@ -3567,6 +3596,18 @@ impl Workflows {
             )))
         })?;
         let Some((orc_id, text, mut body, speaker, wake, retry_count)) = claimed else {
+            // A wake-up out of retries is over: what it held goes to the person.
+            let failed = self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT state FROM orc_messages WHERE message_id = ?1",
+                    [message_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?)
+            })?;
+            if failed.as_deref() == Some("failed") {
+                self.release_asks_of_wake(message_id)?;
+            }
             return Ok(json!({"message_id": message_id, "state": "already_handled"}));
         };
         let root = self
@@ -3631,6 +3672,11 @@ impl Workflows {
             )?;
             Ok(())
         })?;
+        // The turn is over (or will not run again): a question it neither answered nor gave
+        // to the person goes to the person now, so it never waits with nobody to answer it.
+        if state != "retry" {
+            self.release_asks_of_wake(message_id)?;
+        }
         out
     }
 }
@@ -4156,7 +4202,8 @@ mod resume_tool_tests {
             assert!(description.contains(arg), "{arg}: {description}");
         }
         assert!(
-            description.contains("It never answers a card waiting for the person"),
+            description.contains("It never answers a question the run waits on")
+                && description.contains("workflow.answer"),
             "{description}"
         );
         // The tool takes a workflow id, never a card's `task_id`.
