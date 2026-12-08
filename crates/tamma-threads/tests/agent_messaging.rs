@@ -522,7 +522,7 @@ fn migration_adds_who_answered_an_approval() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "4");
+    assert_eq!(version, tamma_threads::db::SCHEMA_VERSION.to_string());
 }
 
 #[test]

@@ -298,7 +298,7 @@ pub(crate) fn run_held_for_orchestrator(
     now: &str,
 ) -> Result<String> {
     let text = format!(
-        "Run {} is not done ({message}): its repair round did not add the tests asked for. {reason} No card has gone to the person. Decide whether the person is needed. If they are, call workflow.ask_person with workflow_id {}: it gives them the not-done question. Otherwise the run stays held; you may cancel it with workflow.cancel. Do not report it as done or completed, and do not start another run for the same work.",
+        "Run {} is not done ({message}): its repair round did not add the tests asked for. {reason} No card has gone to the person. Decide whether the person is needed. If they are, call workflow.ask_person with workflow_id {}: it gives them the not-done question. When you find that checking again cannot make the check pass, also pass retry_recommended false and your diagnosis, so the card does not recommend Check again. If they are not needed, the run stays held; you may cancel it with workflow.cancel. Do not report it as done or completed, and do not start another run for the same work.",
         wf.workflow_id, wf.workflow_id
     );
     run_wake(tx, wf, "run.not_done", text, RUN_HELD, now)
@@ -886,7 +886,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "workflow.ask_person",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Give the person a question you cannot settle: the not-done question of a run held for your decision (its escalation says decides: orchestrator), or any question of the run held for you. Args: workflow_id.",
+        "Give the person a question you cannot settle: the not-done question of a run held for your decision (its escalation says decides: orchestrator), or any question of the run held for you. Args: workflow_id; optional retry_recommended (false when you found that checking again or another repair round cannot make the check pass) and diagnosis (why, in one or two plain sentences, shown on the person's card). With retry_recommended false the card does not recommend Check again.",
     ),
     (
         "schedule.run_now",

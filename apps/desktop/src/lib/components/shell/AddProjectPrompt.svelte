@@ -1,7 +1,7 @@
 <!--
   Add project: a local folder (dialog, drop or typed path), a new project, a clone from a
   connected GitHub or GitLab account, a pasted Git URL, or no project at all (the scratch
-  thread). Every option that makes a folder ends in `addProjectFromPath`, the same checks as a
+  thread). Every option that makes a folder ends in `addPathResult`, the same checks as a
   typed path. Used in the empty states and in the Add project dialog.
 -->
 <script lang="ts">

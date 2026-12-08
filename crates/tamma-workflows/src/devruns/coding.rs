@@ -732,7 +732,8 @@ impl State {
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
         let next = self.advance_inner(receipt, now_ms);
         // The backstop: a run that keeps going without finishing asks the person, whatever
-        // mix of results kept it going.
+        // mix of results kept it going. A run that finishes on its last allowed step is done:
+        // the limit only stops a run that would need another step.
         if !next.is_terminal() && next.pending.is_none() && next.over_budget() {
             return next.step_limit_wait();
         }
@@ -1958,22 +1959,41 @@ mod tests {
             0,
         );
         assert_eq!(s.stage, VERIFY);
-        let s = s.advance(
-            Some(&StepReceipt {
-                tests_passed: Some(true),
-                lint_passed: Some(true),
-                ..ok(VERIFY, hashed())
-            }),
-            0,
+        let verify = StepReceipt {
+            tests_passed: Some(true),
+            lint_passed: Some(true),
+            ..ok(VERIFY, hashed())
+        };
+        let review = StepReceipt {
+            review_approved: Some(true),
+            ..ok(SELF_REVIEW, hashed())
+        };
+        // The step backstop: a step that brings the run to its limit with work still to do
+        // pauses it, even when that step succeeded.
+        let mut at_limit = s.clone();
+        at_limit.steps = MAX_STEPS - 1;
+        let paused = at_limit.advance(Some(&verify), 0);
+        assert_eq!(paused.stage, SELF_REVIEW);
+        let wait = paused
+            .pending
+            .as_ref()
+            .expect("the backstop asks the person");
+        assert!(
+            wait.question
+                .contains(&format!("{MAX_STEPS} steps without finishing")),
+            "{}",
+            wait.question
         );
+        let s = s.advance(Some(&verify), 0);
         assert_eq!(s.stage, SELF_REVIEW);
-        let s = s.advance(
-            Some(&StepReceipt {
-                review_approved: Some(true),
-                ..ok(SELF_REVIEW, hashed())
-            }),
-            0,
-        );
+        // A step that finishes the run at the limit completes it: there is no next step.
+        let mut at_limit = s.clone();
+        at_limit.steps = MAX_STEPS - 1;
+        let done = at_limit.advance(Some(&review), 0);
+        assert_eq!(done.steps, MAX_STEPS);
+        assert!(done.pending.is_none(), "{:?}", done.pending);
+        assert!(matches!(done.decision(), DevDecision::Complete { .. }));
+        let s = s.advance(Some(&review), 0);
         let DevDecision::Complete { body } = s.decision() else {
             panic!("not complete");
         };

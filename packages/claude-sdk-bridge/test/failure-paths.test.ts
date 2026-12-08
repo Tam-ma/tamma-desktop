@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { AsyncQueue, parseInbound, runBridge, type OutboundFrame, type SdkModule } from "../src/index.js";
 
-const start = JSON.stringify({ type: "start", protocol: 1, prompt: "test", model: "" });
+const start = JSON.stringify({ type: "start", protocol: 2, prompt: "test", model: "" });
 
 it("reports EOF before start and a synchronous query failure as terminal errors", async () => {
   for (const hasStart of [true, false]) {

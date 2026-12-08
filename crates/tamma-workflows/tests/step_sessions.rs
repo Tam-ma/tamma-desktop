@@ -125,6 +125,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
             checks: None,
             open_review: None,
             env_facts: None,
+            person_notes: Vec::new(),
         })
         .unwrap();
     agent

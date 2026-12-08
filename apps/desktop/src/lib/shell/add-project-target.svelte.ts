@@ -2,13 +2,10 @@
  * The computer Add project works on. Every option (local folder, new project, clone from a
  * connected host, Git URL) runs its steps through one `AddProjectTarget`: browsing for a
  * folder, the projects root, previews, making a new project's (plain, Git-free) folder, the
- * clone, the final registration (`addProjectFromPath`, the same checks as a typed path), and
+ * clone, the final registration (`addPathResult`, the same checks as a typed path), and
  * `git init` when the person asks for a Git repository.
  *
- * Today there is one target, this computer. A paired computer (multi-device sync, #284) can
- * later register its own target that runs the same steps on that machine, with that
- * machine's git credentials and connectors; the UI shows a computer selector only when more
- * than one target is registered.
+ * There is one target, this computer.
  */
 import { normalizeAccounts, normalizeResources } from "../connectors/model";
 import { i18n } from "../i18n/i18n.svelte";
@@ -29,11 +26,11 @@ export interface CloneHost {
 /** One computer that Add project can make and register projects on. */
 export interface AddProjectTarget {
   readonly id: string;
-  /** Shown in the computer selector (only when there is more than one target). */
+  /** This computer's name. */
   label(): string;
   /** The folder dialog (or a dropped folder's token), then the same checks as a typed path. */
   pickFolder(dropToken?: string): Promise<AddProjectResult>;
-  /** The last step of every option: registers an existing folder (`addProjectFromPath`). */
+  /** The last step of every option: registers an existing folder (`addPathResult`). */
   addFolder(path: string): Promise<AddProjectResult>;
   projectsRoot(): Promise<ProjectsRoot>;
   /** Saves a typed root, or goes back to the default (`null`). */
