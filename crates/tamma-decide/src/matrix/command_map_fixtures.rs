@@ -80,6 +80,7 @@ fn base_form(id: &str, command: &str, subcommand: &[&str], action_id: &str) -> C
         allow_short_clusters: false,
         guards_step_aside: false,
         short_numeric_flag: false,
+        octal_zero_flag: false,
         options_after_positionals: true,
         required_any_option: Vec::new(),
         required_all_options: Vec::new(),

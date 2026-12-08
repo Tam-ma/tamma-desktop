@@ -491,6 +491,7 @@ impl ReadPolicy {
         }
         .with_read_roots(readable_roots.clone())
         .with_test_commands(self.commands.clone())
+        .with_run_commits(self.revisions.clone())
         .with_sandbox_verified(eff_sandbox)
         .with_private_tmp_mounted(private_tmp_active)
         // The project's host lists are read (one short database read) only for shell
@@ -1796,22 +1797,38 @@ impl ReadPolicy {
         req: &ApprovalRequest,
     ) -> bool {
         let run = scratch.map(|s| self.scratch_dir.as_deref().unwrap_or(s));
-        let mut ctx = MatchContext::for_run(run.unwrap_or(cwd))
+        // With no temp folder the run is a folder that holds nothing (never the checkout): every
+        // project file is then outside it, and a write to one is read as the write it is, not as
+        // inline code editing the run (`perl -0pi -e … src/app.js`, PR #625 review, blocking 1).
+        let empty_run = cwd.join(".tamma-no-temp-folder");
+        let mut ctx = MatchContext::for_run(run.unwrap_or(&empty_run))
             .with_cwd(cwd)
+            .with_run_commits(self.revisions.clone())
             .with_sandbox_verified(editing.effective_sandbox_verified(req))
             .with_net(self.net.policy());
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
         }
         let cls = self.classify_shell(&ctx, command);
+        // A network request's level, which the rules already held within the dial, is not a
+        // file write: classed here without the listener check, a request to the line's own
+        // server reads as a write to another service (gridcalc v0.1.54 asks 12, 18). What a
+        // request itself writes or changes is read from its options instead
+        // ([`net_writes_outside_scratch`]).
+        let has_net = shell_part_ids(&cls).into_iter().any(|id| {
+            shipped_matrix()
+                .action_by_id(id)
+                .is_some_and(|a| a.app == "net")
+        });
         shell_part_ids(&cls).into_iter().any(|id| {
             shipped_matrix().action_by_id(id).is_none_or(|a| {
-                a.verb.iter().zip(a.where_.iter()).any(|(v, w)| {
-                    matches!(v, ActionVerb::Write | ActionVerb::Delete)
-                        && (run.is_none() || *w != ActionWhere::In)
-                })
+                a.app != "net"
+                    && a.verb.iter().zip(a.where_.iter()).any(|(v, w)| {
+                        matches!(v, ActionVerb::Write | ActionVerb::Delete)
+                            && (run.is_none() || *w != ActionWhere::In)
+                    })
             })
-        })
+        }) || (has_net && net_writes_outside_scratch(command, &ctx, cwd, run))
     }
 
     /// The turn's canonical root and the request's folder in it, when both hold.
@@ -2246,6 +2263,7 @@ impl ReadPolicy {
             .with_cwd(cwd)
             .with_read_roots(roots.iter().cloned())
             .with_test_commands(self.confirmed_commands(root))
+            .with_run_commits(self.revisions.clone())
             .with_sandbox_verified(sandbox_verified)
             .with_private_tmp_mounted(
                 self.private_tmp_mounted && sandbox_verified && scratch.is_some(),
@@ -2278,6 +2296,7 @@ impl ReadPolicy {
             || command.contains("wget")
         {
             let snap = crate::run_ports::cached_os_snapshot();
+            let line_ports = crate::local_service::ports_the_line_serves(command);
             let svc_ctx = crate::local_service::ServiceCheckContext {
                 run_root: raw_root,
                 cwd: Some(cwd),
@@ -2290,6 +2309,7 @@ impl ReadPolicy {
                 run_started_at: self.run_started_at,
                 current_uid: crate::local_service::current_effective_uid(),
                 tamma_endpoints: &tamma_endpoints,
+                line_ports: &line_ports,
             };
             if let Some(insp) = crate::local_service::inspect_shell_command(
                 &crate::run_ports::OsListenerProbe,
@@ -3536,6 +3556,27 @@ fn context_lines(s: &str) -> bool {
 }
 /// Walk from the canonical root so missing leaves can be created safely. Reject
 /// symlinks, including dangling ones, before treating any component as new.
+/// Whether a `curl`/`wget` request of `command` writes a file anywhere but the run's temp folder
+/// `scratch` (`/dev/null` and standard output aside), or may change what it reaches (a method
+/// other than `GET`/`HEAD`/`OPTIONS`, a body, form or upload): a read-only step keeps either
+/// for a person (PR #625 review, blocking 3: `curl -o src/index.js …`, `curl -X POST …`). With
+/// no temp folder any file counts; a line that cannot be read counts.
+fn net_writes_outside_scratch(
+    command: &str,
+    ctx: &MatchContext,
+    cwd: &Path,
+    scratch: Option<&Path>,
+) -> bool {
+    let Some(effects) = tamma_decide::matrix::shell_net_effects(command, ctx) else {
+        return true;
+    };
+    effects.sends
+        || effects.writes.iter().any(|w| {
+            let w = w.trim();
+            !(w == "/dev/null" || w == "-" || scratch.is_some_and(|s| writable(s, cwd, w)))
+        })
+}
+
 fn writable(root: &Path, cwd: &Path, arg: &str) -> bool {
     let path = cwd.join(arg);
     let Ok(relative) = tamma_core::paths::simplified(&path).strip_prefix(root) else {
@@ -6553,21 +6594,14 @@ mod tests {
             worktree_edits: true,
             ..ReadPolicy::default()
         };
-        // The shell reader reads a process substitution as the pipe path `/dev/fd/63`, which
-        // the program opens: outside the project on macOS (`OutsideProject`), and on Linux,
-        // where `/dev/fd` links to `/proc/self/fd`, under `/proc`, which always asks
-        // (`AlwaysAsk`). Never remembered either way.
-        const PIPE: NotRememberable = if cfg!(target_os = "linux") {
-            NotRememberable::AlwaysAsk
-        } else {
-            NotRememberable::OutsideProject
-        };
+        // A process substitution's pipe (`diff <(ls) <(ls a)`, read as `/dev/fd/63`) is no file
+        // a read-only program opens outside the project since gridcalc v0.1.54 ask 8: the
+        // commands inside are read on their own, so the line is read whole.
         for (c, why) in [
             ("eval \"$x\"", NotRememberable::AlwaysAsk),
             ("sh -c \"$X\"", NotRememberable::AlwaysAsk),
             ("$CMD a", NotRememberable::AlwaysAsk),
             ("cat <(ls) > /tmp/x", NotRememberable::AlwaysAsk),
-            ("diff <(ls) <(ls a)", PIPE),
             ("ls `pwd`", NotRememberable::AlwaysAsk),
         ] {
             let r = ApprovalRequest {
@@ -7471,7 +7505,9 @@ mod tests {
             // A line break inside a word is not flattened (#320 review): it asks.
             ("npm test 2>&1 | grep -E \"^ok\nrm -rf src\"", none),
             (r#"npm test 2>&1 | grep -E "^ok" | sh"#, none),
-            ("npm test 2>&1 | grep -f patterns", none),
+            // `-f` reads its patterns from a project file: a filter like `-e` (gridcalc v0.1.54
+            // ask 48).
+            ("npm test 2>&1 | grep -f patterns", checks),
             ("npm test 2>&1 | grep -E", none),
             (r#"npm test && rm "README.md""#, edit),
             // A subshell of plain parts is read as those parts: the same as the line above.
@@ -7559,7 +7595,6 @@ mod tests {
             format!(r#"cd {outside} && ls && grep -n -i -A3 "a\|b" README.md | head -60"#),
             r#"node -e "console.log(1)"; sed -n 1,50p README.md"#.into(),
             r#"grep -A "x" README.md"#.into(),
-            r#"grep -A3 -f patterns README.md"#.into(),
             r#"grep -A1e3 "x" README.md"#.into(),
             // rg takes a replacement after -r and its own context syntax: not read here.
             r#"rg -r x "a" README.md"#.into(),

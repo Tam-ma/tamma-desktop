@@ -328,26 +328,64 @@ fn governance_scan(command: &str, loose: bool) -> bool {
                     | "eval"
             )
         });
-    let has_gov_keyword = words.iter().any(|w| {
-        matches!(
-            *w,
-            "dial"
-                | "decide"
-                | "decision"
-                | "policy"
-                | "approve"
-                | "respond"
-                | "reject"
-                | "consent"
-                | "autonomy"
-                | "config"
-                | "remote"
-                | "keys"
-                | "brain"
-                | "unattended"
-                | "decisions-key"
-                | "decisions-consent"
-        )
-    });
-    (has_tamma_word || has_interpreter) && has_gov_keyword
+    let has_gov_keyword = words.iter().any(|w| is_gov_keyword(w));
+    // Next to an interpreter, only a word that could be a command-line argument counts: a name
+    // read as a member (`Object.keys(p)`, `d.keys()`, `cfg.config`) is the code's own, not a
+    // word it passes to `tamma` (gridcalc v0.1.54: `node -e '… Object.keys(f.cells) …'` and a
+    // `python3` heredoc's `Object.keys(pkg.scripts)` asked as `governance.change`). A governance
+    // word spelled as a string or an argument (`['tamma', 'keys']`, `tamma keys`) still counts.
+    let has_gov_argument = argument_words(&lower_all).any(is_gov_keyword);
+    (has_tamma_word && has_gov_keyword) || (has_interpreter && has_gov_argument)
+}
+
+/// The words of `lower` (split as [`governance_scan`] splits them) that are not a member name:
+/// a word right after a `.` that follows a name (`x.keys`, `a().config`) is left out.
+fn argument_words(lower: &str) -> impl Iterator<Item = &str> {
+    let word_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in lower
+        .char_indices()
+        .chain(std::iter::once((lower.len(), ' ')))
+    {
+        if word_char(c) {
+            start.get_or_insert(i);
+            continue;
+        }
+        let Some(s) = start.take() else { continue };
+        let member = s >= 2
+            && bytes[s - 1] == b'.'
+            && (bytes[s - 2].is_ascii_alphanumeric() || matches!(bytes[s - 2], b'_' | b')' | b']'));
+        // A segment of a path (`config/git`, `a/config`) names a folder or file, not a word
+        // passed to `tamma` (gridcalc v0.1.54 ask 59, `node --test … | grep -v 'config/git'`).
+        let path_part = (s > 0 && bytes[s - 1] == b'/') || bytes.get(i) == Some(&b'/');
+        if !member && !path_part {
+            out.push(&lower[s..i]);
+        }
+    }
+    out.into_iter()
+}
+
+/// A word that names a governance verb or object.
+fn is_gov_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "dial"
+            | "decide"
+            | "decision"
+            | "policy"
+            | "approve"
+            | "respond"
+            | "reject"
+            | "consent"
+            | "autonomy"
+            | "config"
+            | "remote"
+            | "keys"
+            | "brain"
+            | "unattended"
+            | "decisions-key"
+            | "decisions-consent"
+    )
 }
