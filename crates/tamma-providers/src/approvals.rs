@@ -285,6 +285,14 @@ pub struct ReadPolicy {
     /// while keeping all other transcript paths refused at level 101.
     #[serde(default, skip)]
     pub harness_session_id: Option<String>,
+    /// The agent shell session's `$OLDPWD`, when the turn knows it: the folder the session's
+    /// previous shell command left with a `cd` it was sure ran
+    /// ([`tamma_decide::matrix::session_oldpwd_after`]). A `cd "$OLDPWD"` or `cd -` goes there,
+    /// placed and scope-checked like any `cd` ([`MatchContext::oldpwd`]). Set by the live turn
+    /// only while its sandbox is verified; `None`: unknown, and such a `cd` is the
+    /// Orchestrator's model's to map ([`tamma_decide::orchestrator::route::unknown_folder_only`]).
+    #[serde(default, skip)]
+    pub shell_oldpwd: Option<PathBuf>,
     /// The turn's last "clean at its pinned commit" answer for declared checks on a read-only
     /// turn, so one approval does not start `git` for each place that asks it.
     #[serde(default, skip)]
@@ -2518,6 +2526,7 @@ impl ReadPolicy {
             .map(|s| self.scratch_dir.as_deref().unwrap_or(s));
         let mut ctx = MatchContext::for_run(raw_root)
             .with_cwd(cwd)
+            .with_oldpwd(self.shell_oldpwd.as_deref())
             .with_read_roots(roots.iter().cloned())
             .with_test_commands(self.confirmed_commands(root))
             .with_run_commits(self.revisions.clone())

@@ -28,6 +28,15 @@
 //!   wrappers in front taken off (`env`, `nohup`, `xargs`, `bash -c`, ...): one the engine
 //!   reads above the dial itself (`ssh host ls` inside a `case`, behind `env`) is a known
 //!   escalation, and goes to the person as always-ask, with no model call.
+//! - An ask the rules hold only because a `cd` in it goes back to the shell session's previous
+//!   folder, which the turn does not know (`cd "$OLDPWD"`, `cd -`; gridcalc v0.1.54 ask 38),
+//!   and which they would run were that folder the one the call starts in: whatever the rules
+//!   alone would do with it (above the dial, always-ask, a guard), it goes to the
+//!   Orchestrator's model ([`RouteRule::Unclear`], [`RouteTo::Judge`]), never straight to the
+//!   person [`tamma_decide::orchestrator::route::unknown_folder_only`]. The model sees the whole call and is told the folder is
+//!   unknown; the engine allows its list only inside a verified sandbox. Where the turn knows
+//!   the folder (the session's previous command left it with a sure `cd`), the rules place the
+//!   `cd` themselves and no model is asked.
 //! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
 //! - A shell call that changes the user or the privileges anywhere (`sudo`, `doas`, `su`,
 //!   `pkexec`, `runas`, `run0`, `chroot`, ...; supervisor's ruling) is held by the rules at
@@ -92,6 +101,18 @@ pub struct Ask<'a> {
     /// Why the ask was escalated: the rules' reason code, or the one the ask carries.
     pub guard: ReasonCode,
     pub asked_by: AskedBy,
+    /// The rules' reading of the call with the session's previous folder taken as the start
+    /// folder, made once for the ask however often the router and the judge look
+    /// ([`Port::runs_back_in_start`]).
+    back: std::sync::OnceLock<BackInStart>,
+}
+
+/// The rules' reading of an ask's call were the shell session's previous folder the folder it
+/// starts in ([`AskPolicy::runs_back_in_start`]).
+#[derive(Debug, Default)]
+struct BackInStart {
+    runs: bool,
+    parts: Vec<(String, u8)>,
 }
 
 impl<'a> Ask<'a> {
@@ -111,6 +132,7 @@ impl<'a> Ask<'a> {
             level: rules.level,
             guard: rules.reason.code(),
             asked_by,
+            back: std::sync::OnceLock::new(),
         }
     }
 
@@ -125,6 +147,7 @@ impl<'a> Ask<'a> {
             root: self.root,
             req: self.req,
             editing: std::cell::OnceCell::new(),
+            back: &self.back,
         };
         f(&tamma_decide::orchestrator::Ask {
             policy: &port,
@@ -148,6 +171,66 @@ pub(crate) struct Port<'a> {
     req: &'a ApprovalRequest,
     /// The same policy in a step that may edit, made once when first needed.
     editing: std::cell::OnceCell<ReadPolicy>,
+    /// The ask's own [`Ask::back`].
+    back: &'a std::sync::OnceLock<BackInStart>,
+}
+
+impl Port<'_> {
+    /// The rules' reading of the call with the session's previous folder taken as the start
+    /// folder: made once per ask.
+    fn back_in_start(&self) -> &BackInStart {
+        self.back.get_or_init(|| self.read_back_in_start())
+    }
+
+    fn read_back_in_start(&self) -> BackInStart {
+        // Only while the session's previous folder is unknown, for a shell call that names it.
+        if self.policy.shell_oldpwd.is_some() || !is_shell(self.req) {
+            return BackInStart::default();
+        }
+        let Some(command) = self.req.input.get("command").and_then(|c| c.as_str()) else {
+            return BackInStart::default();
+        };
+        let Some(start) = self.root else {
+            return BackInStart::default();
+        };
+        if !tamma_decide::orchestrator::shell::names_previous_folder(command) {
+            return BackInStart::default();
+        }
+        let back = ReadPolicy {
+            shell_oldpwd: Some(start.to_path_buf()),
+            ..self.policy.clone()
+        };
+        let (_, audit) = back.decide_with_audit("", "", self.root, self.req);
+        let parts = audit
+            .shape
+            .iter()
+            .flat_map(|s| s.parts.iter())
+            .map(|p| (p.action_id.clone(), p.level))
+            .collect::<Vec<_>>();
+        let within =
+            audit.level <= audit.dial && audit.level < tamma_decide::decision::ALWAYS_HUMAN;
+        let allowed = within
+            && ((!audit.escalate
+                && audit.outcome == tamma_decide::decision::DecisionOutcome::Proceed)
+                // A read-only step's guard the Orchestrator answers itself with an allow.
+                || (!self.policy.worktree_edits
+                    && audit.reason.code() == ReasonCode::OutOfScope
+                    && back
+                        .read_only_step_answer(self.root, self.req)
+                        .is_some_and(OrchestratorAnswer::allows)));
+        // Where the `cd` really lands is not known, so the line may write only into the run's
+        // temporary folder (no project write or delete, which a folder of the agents' own
+        // settings or the CI's would take), and every path it names must stay what it is
+        // wherever that is ([`tamma_decide::matrix::unknown_folder_words_ok`]).
+        let runs = allowed
+            && !back.writes_outside_scratch(self.root, self.req)
+            && tamma_decide::matrix::unknown_folder_words_ok(
+                command,
+                start,
+                self.policy.scratch_dir.as_deref(),
+            );
+        BackInStart { runs, parts }
+    }
 }
 
 impl AskPolicy for Port<'_> {
@@ -197,6 +280,44 @@ impl AskPolicy for Port<'_> {
 
     fn writes_outside_scratch(&self) -> bool {
         self.policy.writes_outside_scratch(self.root, self.req)
+    }
+
+    fn runs_back_in_start(&self) -> bool {
+        self.back_in_start().runs
+    }
+
+    fn back_in_start_parts(&self) -> Vec<(String, u8)> {
+        let back = self.back_in_start();
+        if back.runs {
+            back.parts.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn in_scratch(&self, path: &str) -> bool {
+        let Some(scratch) = self.policy.scratch_dir.as_deref() else {
+            return false;
+        };
+        let path = Path::new(path.trim());
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+        let real = |p: &Path| tamma_core::paths::canonicalize(p).ok();
+        // The file may not be there yet: its folder must be.
+        let (Some(scratch), Some(parent)) = (real(scratch), path.parent().and_then(real)) else {
+            return false;
+        };
+        parent.starts_with(&scratch)
+            && std::fs::symlink_metadata(path).map_or(true, |m| !m.file_type().is_symlink())
+    }
+
+    fn sandbox_verified(&self) -> bool {
+        self.policy.sandbox_verified
     }
 }
 
