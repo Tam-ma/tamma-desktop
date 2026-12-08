@@ -7305,6 +7305,7 @@ impl Workflows {
                     timed_out: false,
                     output_tail: String::new(),
                     full_output: None,
+                    report: None,
                 },
             };
             let lint_result = if phase != ImplementPhase::Red && outcome.passed() {

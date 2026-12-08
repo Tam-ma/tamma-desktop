@@ -1589,6 +1589,10 @@ pub struct CommandOutcome {
     /// serialized into workflow state or events.
     #[serde(skip)]
     pub full_output: Option<String>,
+    /// What the test runner's own machine-readable report says of the run, when Tamma ran it
+    /// with the runner's reporter ([`crate::devruns::runner_report`]); local only.
+    #[serde(skip)]
+    pub report: Option<std::sync::Arc<crate::devruns::runner_report::RunnerReport>>,
 }
 
 impl CommandOutcome {
@@ -1904,6 +1908,7 @@ impl ProcessRunner {
                 timed_out: false,
                 output_tail: "empty command".into(),
                 full_output: None,
+                report: None,
             };
         };
         // The program comes from a sanitized system path, never the project or a worktree.
@@ -1919,6 +1924,7 @@ impl ProcessRunner {
                     timed_out: false,
                     output_tail: e,
                     full_output: None,
+                    report: None,
                 }
             }
         };
@@ -1962,6 +1968,7 @@ impl ProcessRunner {
                 timed_out: false,
                 output_tail: format!("refused: cannot close unattended setup: {e}"),
                 full_output: None,
+                report: None,
             };
         }
         let child = cmd.spawn_retrying();
@@ -1973,6 +1980,7 @@ impl ProcessRunner {
                     timed_out: false,
                     output_tail: format!("spawn failed: {e}"),
                     full_output: None,
+                    report: None,
                 }
             }
         };
@@ -2025,6 +2033,7 @@ impl ProcessRunner {
             timed_out,
             output_tail: tail(&combined),
             full_output,
+            report: None,
         }
     }
 }
@@ -2064,6 +2073,7 @@ impl CommandRunner for ScriptedRunner {
                 "test result: FAILED. 0 passed; 1 failed".into()
             },
             full_output: None,
+            report: None,
         }
     }
 }
@@ -3837,6 +3847,7 @@ mod tests {
             timed_out: false,
             output_tail: tail(&captured),
             full_output: Some(String::from_utf8(captured).unwrap()),
+            report: None,
         };
         assert!(outcome.output_tail.len() <= TAIL_BYTES);
         assert!(!outcome.output_tail.contains("HEAD_EARLY_FAIL"));
