@@ -1501,6 +1501,14 @@ impl Saqr {
             if remote_host_id.is_none() {
                 return Err(bad_params("desktop peer pairing requires `remoteHostId`"));
             }
+            // A computer never pairs with itself: its own host id on both ends would let its
+            // own frames pass the `header.host_id` reflection check.
+            if remote_host_id.as_deref() == Some(host_id.as_str()) {
+                return Err(SaqrError::unauthenticated(
+                    codes::PAIRING_KEY_MISMATCH,
+                    "a computer can't pair with itself",
+                ));
+            }
             let Some(local_owner) = self.owner_subject() else {
                 return Err(SaqrError::unauthenticated(
                     codes::SIGN_IN_REQUIRED,
@@ -2097,7 +2105,9 @@ impl Saqr {
             })
         };
         let secret = {
-            let conn = self.db()?;
+            let mut conn = self.db()?;
+            // One transaction: the two-way pins, the visit and its event land together or not at all.
+            let conn = conn.transaction()?;
             // Re-check under the writer lock (a revocation may have landed meanwhile).
             let current = load_device(&conn, device_id)?.ok_or_else(|| {
                 SaqrError::forbidden(codes::DEVICE_UNKNOWN, "device is not paired")
@@ -2111,11 +2121,11 @@ impl Saqr {
             }
             // Issue #288: the first session of a computer pairing carries the two-way
             // completion exchange. Authenticated by the SAS-approved device key above.
+            let secret = self.envelope_secret(&conn, device_id, current.envelope_epoch, now)?;
             let reciprocal = match v.get("reciprocal") {
                 Some(offer) => Some(self.accept_reciprocal(&conn, &current, offer, now)?),
                 None => None,
             };
-            let secret = self.envelope_secret(&conn, device_id, current.envelope_epoch, now)?;
             conn.execute(
                 "UPDATE devices SET last_seen_at = ?2 WHERE device_id = ?1",
                 params![device_id, i64_of(now)],
@@ -2126,6 +2136,7 @@ impl Saqr {
                 json!({"device_id": device_id, "status": "active", "generation": device.generation, "lastSessionAt": now}),
                 Some(device_id),
             )?;
+            conn.commit()?;
             (secret, reciprocal)
         };
         let (secret, reciprocal) = secret;
@@ -2726,7 +2737,8 @@ impl Saqr {
             [device_id],
         )?;
         tx.execute(
-            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL, local_noise_key = NULL WHERE device_id = ?1",
+            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL, local_noise_key = NULL,
+               remote_signing_public = NULL, remote_noise_public = NULL, brain_device_id = NULL WHERE device_id = ?1",
             [device_id],
         )?;
         tx.execute(
@@ -2918,7 +2930,8 @@ impl Saqr {
         // Relay device keys were wrapped with the old root and paired against the old keys;
         // every peer must be paired again to use the relay.
         tx.execute(
-            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL, local_noise_key = NULL",
+            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL, local_noise_key = NULL,
+               remote_signing_public = NULL, remote_noise_public = NULL, brain_device_id = NULL",
             [],
         )?;
         let in_registry = |d: &DeviceRow| {

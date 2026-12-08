@@ -49,6 +49,42 @@ use crate::util::{
 /// Version of the two-way completion exchange.
 const EXCHANGE_V: u64 = 1;
 
+/// Domain separation for the offer's host-key proof of possession.
+const OFFER_PROOF_CONTEXT: &[u8] = b"tamma-saqr/two-way-offer/v1\0";
+
+/// The bytes the joining computer signs with its host key in the offer: the approving
+/// computer's host id and the SAS-approved device key, each length-prefixed. The proof shows
+/// the host key's holder made this offer for this pairing, so the bundle is never taken on
+/// trust alone and an offer can't be replayed into another pairing.
+fn offer_proof_message(
+    remote_host_id: &str,
+    device_id: &str,
+    device_jkt: &str,
+    device_noise_fingerprint: &str,
+) -> Vec<u8> {
+    let mut m = OFFER_PROOF_CONTEXT.to_vec();
+    for field in [
+        remote_host_id,
+        device_id,
+        device_jkt,
+        device_noise_fingerprint,
+    ] {
+        m.extend_from_slice(&u16::try_from(field.len()).unwrap_or(u16::MAX).to_be_bytes());
+        m.extend_from_slice(field.as_bytes());
+    }
+    m
+}
+
+fn verify_offer_proof(signing: &[u8; 32], message: &[u8], proof: Option<&str>) -> Result<()> {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let bad = || key_mismatch("the offer's host-key proof does not verify");
+    let sig: [u8; 64] = proof.and_then(b64url_array).ok_or_else(bad)?;
+    VerifyingKey::from_bytes(signing)
+        .map_err(|_| bad())?
+        .verify(message, &Signature::from_bytes(&sig))
+        .map_err(|_| bad())
+}
+
 pub(super) fn ctx_peer_noise(device_id: &str) -> String {
     format!("peer-noise-key\0{device_id}")
 }
@@ -187,22 +223,42 @@ impl Saqr {
     }
 
     /// This computer's half of the two-way completion exchange, sent by the joining computer
-    /// in its first session (see [`crate::client::open_pairing_session`]). Public data only:
-    /// the signed host key bundle, the account subject and the Tamma device id.
-    pub fn peer_pairing_offer(&self) -> Result<Value> {
+    /// in its first session to `remote_host_id` with `device` (see
+    /// [`crate::client::open_pairing_session`]). Public data only: the signed host key bundle,
+    /// the account subject, the Tamma device id, and a proof signed by this computer's host key
+    /// over the other computer's host id and `device`'s public keys.
+    pub fn peer_pairing_offer(&self, remote_host_id: &str, device: &DeviceKeys) -> Result<Value> {
         let Some(owner) = self.owner_subject() else {
             return Err(SaqrError::unauthenticated(
                 codes::SIGN_IN_REQUIRED,
                 "sign in before pairing another computer",
             ));
         };
-        let bundle = self.with_identity(|i| json!(i.bundle()))?;
+        let message = offer_proof_message(
+            remote_host_id,
+            &device.device_id,
+            &device.jkt(),
+            &device.noise_fingerprint(),
+        );
+        let (bundle, proof) = self.with_identity(|i| (json!(i.bundle()), i.sign(&message)))?;
         Ok(json!({
             "v": EXCHANGE_V,
             "hostBundle": bundle,
+            "proof": b64url(&proof),
             "accountSubject": owner,
             "brainDeviceId": self.local_brain_device_id(),
         }))
+    }
+
+    /// Refuses keys or a host id that are this computer's own: a computer never pairs with
+    /// itself, which would let its own frames pass the `header.host_id` reflection check.
+    fn refuse_own_identity(&self, host_id: &str, keys: &[[u8; 32]]) -> Result<()> {
+        let (own_id, own_signing, own_noise) =
+            self.with_identity(|i| (i.host_id().to_owned(), i.signing_public(), i.noise_public()))?;
+        if host_id == own_id || keys.iter().any(|k| *k == own_signing || *k == own_noise) {
+            return Err(key_mismatch("a computer can't pair with itself"));
+        }
+        Ok(())
     }
 
     /// The approving computer's side of the exchange, run inside `session_open` under the
@@ -234,6 +290,21 @@ impl Saqr {
             .as_deref()
             .ok_or_else(owner_mismatch)?;
         let remote = verify_bundle(offer.get("hostBundle"), remote_host_id)?;
+        self.refuse_own_identity(remote_host_id, &[remote.signing, remote.noise])?;
+        // The host key's holder made this offer, for this pairing: this computer's host id and
+        // the device key the person approved with the SAS.
+        let device_noise: [u8; 32] = b64url_array(&device.noise_public)
+            .ok_or_else(|| SaqrError::internal("a paired device key is malformed"))?;
+        verify_offer_proof(
+            &remote.signing,
+            &offer_proof_message(
+                &self.host_id()?,
+                &device.device_id,
+                &device.jkt,
+                &fingerprint(&device_noise),
+            ),
+            offer.get("proof").and_then(Value::as_str),
+        )?;
         let remote_brain = brain_device_id(offer)?;
         let signing_b64 = b64url(&remote.signing);
         let noise_b64 = b64url(&remote.noise);
@@ -387,15 +458,47 @@ impl Saqr {
         {
             return Err(key_mismatch("the answer echoes this computer's own keys"));
         }
+        self.refuse_own_identity(
+            remote_host_id,
+            &[
+                peer.remote_host_keys.signing,
+                peer.remote_host_keys.noise,
+                reverse_signing,
+                reverse_noise,
+            ],
+        )?;
         let remote_brain = brain_device_id(answer)?;
         let reverse_jkt = jwk_thumbprint(&reverse_signing);
 
         let now = self.now();
         let generation = session.generation;
         let envelope_epoch = u64::from(session.envelope_epoch);
+        if generation < 1 || envelope_epoch < 1 {
+            return Err(bad_params(
+                "the session grant has no valid generation or envelope epoch",
+            ));
+        }
         let mut conn = self.db()?;
         let tx = conn.transaction()?;
-        // A retried completion may find its own row; keys pinned there must not change.
+        // A retried completion may find its own row. It must be the same active computer
+        // pairing with the same keys: a phone, a revoked row or other keys are never
+        // overwritten or brought back here.
+        if let Some(existing) = load_device(&tx, device_id)? {
+            if existing.device_kind != "desktop" || existing.status != "active" {
+                return Err(SaqrError::conflict(
+                    codes::ALREADY_PAIRED,
+                    "this pairing id already belongs to another device on this computer",
+                ));
+            }
+            if existing.remote_host_id.as_deref() != Some(remote_host_id)
+                || existing.signing_public != b64url(&reverse_signing)
+                || existing.noise_public != b64url(&reverse_noise)
+            {
+                return Err(key_mismatch(
+                    "the other computer's keys differ from the ones pinned at pairing",
+                ));
+            }
+        }
         let pins = load_pins(&tx, device_id)?;
         if pins
             .remote_noise_public
@@ -530,18 +633,25 @@ impl Saqr {
     /// computer's own device keys for the pair.
     pub fn peer_is_two_way(&self, device_id: &str) -> Result<bool> {
         let conn = self.db()?;
-        if load_device(&conn, device_id)?.is_none() {
+        let Some(device) = load_device(&conn, device_id)? else {
+            return Ok(false);
+        };
+        if device.status != "active"
+            || device.repair_required
+            || device.device_kind != "desktop"
+            || device.remote_host_id.is_none()
+        {
             return Ok(false);
         }
         let pins = load_pins(&conn, device_id)?;
-        Ok(pins.remote_signing_public.is_some()
-            && pins.remote_noise_public.is_some()
-            && pins.relay_key.is_some()
-            && pins.noise_key.is_some()
-            && pins
-                .remote_noise_public
-                .as_deref()
+        let is_key = |k: &Option<String>| {
+            k.as_deref()
                 .and_then(b64url_decode)
-                .is_some_and(|k| k.len() == 32))
+                .is_some_and(|k| k.len() == 32)
+        };
+        Ok(is_key(&pins.remote_signing_public)
+            && is_key(&pins.remote_noise_public)
+            && pins.relay_key.is_some()
+            && pins.noise_key.is_some())
     }
 }

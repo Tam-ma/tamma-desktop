@@ -1193,7 +1193,8 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
     let route = pick_peer_route(&qr, explicit_route.as_deref())?;
 
     let host_for_owner = host.clone();
-    let (local_host_id, local_owner, offer) = pairing_task(move || {
+    let offer_to = qr.host_id.clone();
+    let (local_host_id, local_owner, peer_keys, offer) = pairing_task(move || {
         let rt = host_for_owner.runtime()?;
         let owner = host_for_owner.sync_owner(&rt);
         let Some(owner) = owner else {
@@ -1202,7 +1203,10 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
                 "Sign in before pairing another computer.",
             ));
         };
-        Ok((rt.host_id()?, owner, rt.peer_pairing_offer()?))
+        // This computer's device keys for the pair, and the two-way offer signed for them.
+        let keys = tamma_saqr::keys::DeviceKeys::generate();
+        let offer = rt.peer_pairing_offer(&offer_to, &keys)?;
+        Ok((rt.host_id()?, owner, keys, offer))
     })
     .await?;
 
@@ -1247,7 +1251,6 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
         )
         .map_err(rpc_error)?;
 
-    let peer_keys = tamma_saqr::keys::DeviceKeys::generate();
     let local_label = host.host_label();
     let expires_at = qr.expires_at_ms;
     let remote_host_id = qr.host_id.clone();

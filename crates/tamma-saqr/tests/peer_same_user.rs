@@ -177,19 +177,25 @@ fn desktop_peer_allows_same_user_and_refuses_other_user() {
         codes::SIGN_IN_REQUIRED
     );
 
-    // Seal a DesktopPeer envelope addressed to this host and ingest it as Alice.
-    let local_host_id = host.host_id().unwrap();
-    let alice_same_host = DeviceKeys::generate();
-    pair_desktop(
+    // A computer can't pair with itself (its own frames would pass the reflection check).
+    let own = DeviceKeys::generate();
+    let err = pair_desktop(
         &host,
-        &alice_same_host,
+        &own,
         "Alice Laptop",
-        &local_host_id,
+        &host.host_id().unwrap(),
         "alice@example.com",
     )
-    .unwrap();
+    .unwrap_err();
+    assert_eq!(err.code, codes::PAIRING_KEY_MISMATCH);
+
+    // Alice's laptop, paired both ways, seals a DesktopPeer envelope for this host, which
+    // ingests it as Alice; the laptop checks the receipt.
+    let laptop_dir = tempfile::tempdir().unwrap();
+    let (laptop, _) = open_host(laptop_dir.path(), Some("alice@example.com"));
+    let (alice_same_host, _) = two_way::pair(&laptop, &host);
     let cmd_id = uuid::Uuid::now_v7().to_string();
-    let (_peer, frame) = host
+    let (_peer, frame) = laptop
         .seal_peer_frame(
             &alice_same_host.device_id,
             Some(&alice_sub),
@@ -202,16 +208,17 @@ fn desktop_peer_allows_same_user_and_refuses_other_user() {
 
     // Non-peer methods cannot use DesktopPeer envelopes.
     assert_eq!(
-        host.seal_peer_frame(
-            &alice_same_host.device_id,
-            Some(&alice_sub),
-            &uuid::Uuid::now_v7().to_string(),
-            "orc.prompt",
-            json!({}),
-            T0 + 60_000,
-        )
-        .unwrap_err()
-        .code,
+        laptop
+            .seal_peer_frame(
+                &alice_same_host.device_id,
+                Some(&alice_sub),
+                &uuid::Uuid::now_v7().to_string(),
+                "orc.prompt",
+                json!({}),
+                T0 + 60_000,
+            )
+            .unwrap_err()
+            .code,
         codes::METHOD_FORBIDDEN
     );
 
@@ -232,7 +239,7 @@ fn desktop_peer_allows_same_user_and_refuses_other_user() {
     let receipt_bytes = b64url_decode(first["sealedReceipt"].as_str().unwrap()).unwrap();
 
     // Authentic DesktopPeer receipt verifies cleanly; wrong commandId or tampered bytes fail.
-    let verified_receipt = host
+    let verified_receipt = laptop
         .open_peer_receipt(
             &alice_same_host.device_id,
             Some(&alice_sub),
@@ -243,21 +250,22 @@ fn desktop_peer_allows_same_user_and_refuses_other_user() {
     assert_eq!(verified_receipt["commandId"], cmd_id);
     assert_eq!(verified_receipt["status"], "committed");
     assert_eq!(
-        host.open_peer_receipt(
-            &alice_same_host.device_id,
-            Some(&alice_sub),
-            "wrong-command-id",
-            &receipt_bytes
-        )
-        .unwrap_err()
-        .code,
+        laptop
+            .open_peer_receipt(
+                &alice_same_host.device_id,
+                Some(&alice_sub),
+                "wrong-command-id",
+                &receipt_bytes
+            )
+            .unwrap_err()
+            .code,
         codes::ENVELOPE_PURPOSE
     );
     let mut tampered = receipt_bytes.clone();
     if let Some(last) = tampered.last_mut() {
         *last ^= 0xff;
     }
-    assert!(host
+    assert!(laptop
         .open_peer_receipt(
             &alice_same_host.device_id,
             Some(&alice_sub),

@@ -87,7 +87,14 @@ pub(crate) fn register(
 /// A full two-way pairing: `a` joins `b`. Returns `a`'s device keys for the pair.
 pub(crate) fn pair(a: &Saqr, b: &Saqr) -> (DeviceKeys, Value) {
     let joined = join(a, b, T0);
-    let session = first_session(b, &joined, T0, &a.peer_pairing_offer().unwrap()).unwrap();
+    let session = first_session(
+        b,
+        &joined,
+        T0,
+        &a.peer_pairing_offer(&joined.remote_host_id, &joined.keys)
+            .unwrap(),
+    )
+    .unwrap();
     let registered = register(a, &joined, &session).unwrap();
     (joined.keys, registered)
 }
@@ -315,6 +322,7 @@ fn a_revoked_peer_stays_refused_both_ways_after_a_restart() {
         codes::DEVICE_REVOKED
     );
     assert!(!b.peer_is_two_way(&id).unwrap());
+    assert_eq!(pins(dir_b.path(), &id), (None, None, None));
     // A still holds its row, but B refuses its session and its envelopes.
     assert_eq!(
         session_to(&a, &b, &id).unwrap_err().code,
@@ -335,7 +343,9 @@ fn the_exchange_refuses_tampered_or_foreign_keys_and_answers_a_repeat_the_same_w
     let (a, _) = open_host(dir_a.path(), Some(ALICE));
     let (b, _) = open_host(dir_b.path(), Some(ALICE));
     let joined = join(&a, &b, T0);
-    let offer = a.peer_pairing_offer().unwrap();
+    let offer = a
+        .peer_pairing_offer(&joined.remote_host_id, &joined.keys)
+        .unwrap();
 
     // A Noise key swapped into A's signed bundle breaks its signature.
     let mut swapped = offer.clone();
@@ -351,12 +361,36 @@ fn the_exchange_refuses_tampered_or_foreign_keys_and_answers_a_repeat_the_same_w
         first_session(&b, &joined, T0, &foreign).unwrap_err().code,
         codes::PAIRING_KEY_MISMATCH
     );
-    // Only the holder of the SAS-approved device key can send an offer (it rides in Noise IK
-    // message 1 under that key), so B pins A's keys on the first offer. Once pinned, a bundle
-    // re-signed under A's host id by another key is refused (below).
+    // A bundle re-signed under A's host id by another key fails A's host-key proof.
     let mut forged = offer.clone();
     let impostor = HostIdentity::from_secrets(&a.host_id().unwrap(), &[3; 32], &[4; 32]);
     forged["hostBundle"] = json!(impostor.bundle());
+    assert_eq!(
+        first_session(&b, &joined, T0, &forged).unwrap_err().code,
+        codes::PAIRING_KEY_MISMATCH
+    );
+    // So does an offer with no proof, or one A signed for another pairing.
+    let mut unproven = offer.clone();
+    unproven.as_object_mut().unwrap().remove("proof");
+    assert_eq!(
+        first_session(&b, &joined, T0, &unproven).unwrap_err().code,
+        codes::PAIRING_KEY_MISMATCH
+    );
+    let other = join(&a, &b, T0);
+    let for_other = a
+        .peer_pairing_offer(&other.remote_host_id, &other.keys)
+        .unwrap();
+    assert_eq!(
+        first_session(&b, &joined, T0, &for_other).unwrap_err().code,
+        codes::PAIRING_KEY_MISMATCH
+    );
+    // B's own bundle replayed back to it is refused.
+    let mut own = offer.clone();
+    own["hostBundle"] = b.call("saqr.host.bundle", json!({})).unwrap();
+    assert_eq!(
+        first_session(&b, &joined, T0, &own).unwrap_err().code,
+        codes::PAIRING_KEY_MISMATCH
+    );
     // An unknown exchange version.
     let mut newer = offer.clone();
     newer["v"] = json!(2);
@@ -472,6 +506,16 @@ fn the_exchange_refuses_tampered_or_foreign_keys_and_answers_a_repeat_the_same_w
 /// A first session answered by a computer the test controls (its host key is `host`), with
 /// `answer` as its half of the exchange: what a dishonest or buggy computer could send.
 fn answer_from(host: &HostIdentity, keys: &DeviceKeys, answer: Value) -> (SessionClient, Joined) {
+    answer_from_at(host, keys, answer, 1)
+}
+
+/// [`answer_from`], granting `generation` (and the same envelope epoch).
+fn answer_from_at(
+    host: &HostIdentity,
+    keys: &DeviceKeys,
+    answer: Value,
+    generation: u64,
+) -> (SessionClient, Joined) {
     use tamma_saqr::noise::{prologue, Responder};
     let (m1, pending) =
         open_pairing_session(keys, host.host_id(), host.noise_public(), T0, &json!({})).unwrap();
@@ -480,9 +524,9 @@ fn answer_from(host: &HostIdentity, keys: &DeviceKeys, answer: Value) -> (Sessio
     let grant = json!({
         "t": "session.ok",
         "sessionId": "session-forged-0001",
-        "generation": 1,
+        "generation": generation,
         "bindingNonce": "nonce-forged-0001",
-        "envelope": {"epoch": 1, "secret": b64url(&[5; 32])},
+        "envelope": {"epoch": generation, "secret": b64url(&[5; 32])},
         "reciprocal": answer,
     });
     let (m2, _) = responder
@@ -510,7 +554,9 @@ fn the_exchange_needs_the_same_account_on_both_sides() {
     let (a, _) = open_host(dir_a.path(), Some(ALICE));
     let (b, _) = open_host(dir_b.path(), Some(ALICE));
     let joined = join(&a, &b, T0);
-    let offer = a.peer_pairing_offer().unwrap();
+    let offer = a
+        .peer_pairing_offer(&joined.remote_host_id, &joined.keys)
+        .unwrap();
 
     // An offer claiming another account.
     let mut other = offer.clone();
@@ -545,7 +591,9 @@ fn the_exchange_needs_the_same_account_on_both_sides() {
         codes::SIGN_IN_REQUIRED
     );
     assert_eq!(
-        a.peer_pairing_offer().unwrap_err().code,
+        a.peer_pairing_offer(&joined.remote_host_id, &joined.keys)
+            .unwrap_err()
+            .code,
         codes::SIGN_IN_REQUIRED
     );
     a.set_owner_subject(Some(account_subject(ALICE)));
@@ -559,7 +607,9 @@ fn a_late_or_replayed_offer_is_refused() {
     let (a, _) = open_host(dir_a.path(), Some(ALICE));
     let (b, _, b_clock) = open_host_at(dir_b.path(), Some(ALICE), T0);
     let joined = join(&a, &b, T0);
-    let offer = a.peer_pairing_offer().unwrap();
+    let offer = a
+        .peer_pairing_offer(&joined.remote_host_id, &joined.keys)
+        .unwrap();
 
     // A replayed first message (same DPoP proof) is refused, the offer with it.
     let (m1, _pending) = open_pairing_session(
@@ -583,8 +633,13 @@ fn a_late_or_replayed_offer_is_refused() {
     let late = join(&a, &b, T0);
     let later = T0 + tamma_saqr::qr::PAIRING_TTL_MS + 1;
     b_clock.store(later, Ordering::SeqCst);
+    let late_offer = a
+        .peer_pairing_offer(&late.remote_host_id, &late.keys)
+        .unwrap();
     assert_eq!(
-        first_session(&b, &late, later, &offer).unwrap_err().code,
+        first_session(&b, &late, later, &late_offer)
+            .unwrap_err()
+            .code,
         codes::INVITATION_EXPIRED
     );
     assert!(!b.peer_is_two_way(&late.keys.device_id).unwrap());
@@ -641,9 +696,15 @@ fn rows_paired_one_way_must_pair_again_and_phones_never_offer() {
         remote_host_id: host_id,
     };
     assert_eq!(
-        first_session(&b, &joined, T0, &a.peer_pairing_offer().unwrap())
-            .unwrap_err()
-            .code,
+        first_session(
+            &b,
+            &joined,
+            T0,
+            &a.peer_pairing_offer(&joined.remote_host_id, &joined.keys)
+                .unwrap()
+        )
+        .unwrap_err()
+        .code,
         codes::PEER_OWNER_MISMATCH
     );
 }
@@ -655,7 +716,14 @@ fn debug_output_of_the_registration_carries_no_secret() {
     let (a, _) = open_host(dir_a.path(), Some(ALICE));
     let (b, _) = open_host(dir_b.path(), Some(ALICE));
     let joined = join(&a, &b, T0);
-    let session = first_session(&b, &joined, T0, &a.peer_pairing_offer().unwrap()).unwrap();
+    let session = first_session(
+        &b,
+        &joined,
+        T0,
+        &a.peer_pairing_offer(&joined.remote_host_id, &joined.keys)
+            .unwrap(),
+    )
+    .unwrap();
     let shown = format!(
         "{:?}",
         OutboundDesktopPeer {
@@ -675,4 +743,176 @@ fn debug_output_of_the_registration_carries_no_secret() {
         assert!(!shown.contains(&secret), "{shown}");
     }
     assert!(shown.contains(&joined.keys.device_id));
+}
+
+/// `(remote_signing_public, remote_noise_public, brain_device_id)` of a row.
+fn pins(
+    dir: &std::path::Path,
+    device_id: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    rusqlite::Connection::open(dir.join("saqr.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT remote_signing_public, remote_noise_public, brain_device_id FROM devices WHERE device_id = ?1",
+            [device_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_restored_identity_drops_every_pin_and_key_of_the_pair() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let (a, _) = open_host(dir_a.path(), Some(ALICE));
+    let (b, _) = open_host(dir_b.path(), Some(ALICE));
+    let b = with_brain_id(b, "dev-bbbb-0002");
+    let a = with_brain_id(a, "dev-aaaa-0001");
+    let (keys, _) = pair(&a, &b);
+    assert!(pins(dir_b.path(), &keys.device_id).2.is_some());
+    let pass = "correct horse battery staple";
+    let container = b
+        .call(
+            "backup.export",
+            json!({"passphrase": pass, "includeRegistry": true}),
+        )
+        .unwrap()["container"]
+        .clone();
+    b.call(
+        "backup.restore",
+        json!({"container": container, "passphrase": pass, "confirm": true}),
+    )
+    .unwrap();
+    assert_eq!(pins(dir_b.path(), &keys.device_id), (None, None, None));
+    assert!(!b.peer_is_two_way(&keys.device_id).unwrap());
+    assert_eq!(
+        b.open_peer_session(&keys.device_id, Some(&account_subject(ALICE)), None)
+            .unwrap_err()
+            .code,
+        codes::DEVICE_REPAIR_REQUIRED
+    );
+}
+
+/// The half of the exchange a computer the test controls would send for `device_id`.
+fn answer_for(host: &HostIdentity, device_id: &str) -> Value {
+    json!({
+        "v": 1,
+        "hostId": host.host_id(),
+        "deviceId": device_id,
+        "accountSubject": account_subject(ALICE),
+        "jwk": {"kty": "OKP", "crv": "Ed25519", "x": b64url(&DeviceKeys::generate().signing_public())},
+        "noisePublic": b64url(&DeviceKeys::generate().noise_public()),
+    })
+}
+
+#[test]
+fn registration_refuses_this_computers_own_keys_and_never_overwrites_another_row() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let (a, _) = open_host(dir_a.path(), Some(ALICE));
+    let bundle: HostKeyBundle =
+        serde_json::from_value(a.call("saqr.host.bundle", json!({})).unwrap()).unwrap();
+    let own = VerifiedHostKeys {
+        signing: b64url_decode(&bundle.signing_key)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        noise: b64url_decode(&bundle.noise_key)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    };
+    let keys = DeviceKeys::generate();
+    let other = HostIdentity::generate();
+    let refused = |host: &HostIdentity, answer: Value, remote: Option<VerifiedHostKeys>| {
+        let (session, mut joined) = answer_from(host, &keys, answer);
+        if let Some(remote) = remote {
+            joined.remote = remote;
+        }
+        register(&a, &joined, &session).unwrap_err().code
+    };
+
+    // The answer's device key is this computer's own host key.
+    let mut echo = answer_for(&other, &keys.device_id);
+    echo["noisePublic"] = json!(bundle.noise_key);
+    assert_eq!(refused(&other, echo, None), codes::PAIRING_KEY_MISMATCH);
+    let mut echo = answer_for(&other, &keys.device_id);
+    echo["jwk"]["x"] = json!(bundle.signing_key);
+    assert_eq!(refused(&other, echo, None), codes::PAIRING_KEY_MISMATCH);
+    // The "other" computer is this one: its host id, or its pinned host keys.
+    let mirror = HostIdentity::from_secrets(&a.host_id().unwrap(), &[7; 32], &[8; 32]);
+    let answer = answer_for(&mirror, &keys.device_id);
+    assert_eq!(refused(&mirror, answer, None), codes::PAIRING_KEY_MISMATCH);
+    let answer = answer_for(&other, &keys.device_id);
+    assert_eq!(
+        refused(&other, answer, Some(own)),
+        codes::PAIRING_KEY_MISMATCH
+    );
+    // A grant with no generation or envelope epoch.
+    let (session, joined) = answer_from_at(&other, &keys, answer_for(&other, &keys.device_id), 0);
+    assert_eq!(
+        register(&a, &joined, &session).unwrap_err().code,
+        codes::INVALID_PARAMS
+    );
+    assert!(!a.peer_is_two_way(&keys.device_id).unwrap());
+
+    // Registered once; a retry with the same answer is fine, other keys are refused.
+    let answer = answer_for(&other, &keys.device_id);
+    let (session, joined) = answer_from(&other, &keys, answer.clone());
+    register(&a, &joined, &session).unwrap();
+    let (session, joined) = answer_from(&other, &keys, answer.clone());
+    register(&a, &joined, &session).unwrap();
+    let mut swapped = answer.clone();
+    swapped["noisePublic"] = json!(b64url(&DeviceKeys::generate().noise_public()));
+    assert_eq!(refused(&other, swapped, None), codes::PAIRING_KEY_MISMATCH);
+    let mut swapped = answer.clone();
+    swapped["jwk"]["x"] = json!(b64url(&DeviceKeys::generate().signing_public()));
+    assert_eq!(refused(&other, swapped, None), codes::PAIRING_KEY_MISMATCH);
+
+    // Revoked here: a retried completion never brings it back.
+    a.call("device.revoke", json!({"deviceId": keys.device_id}))
+        .unwrap();
+    assert_eq!(pins(dir_a.path(), &keys.device_id), (None, None, None));
+    assert_eq!(refused(&other, answer, None), codes::ALREADY_PAIRED);
+    assert!(!row(dir_a.path(), &keys.device_id).7);
+    let status: String = rusqlite::Connection::open(dir_a.path().join("saqr.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT status FROM devices WHERE device_id = ?1",
+            [&keys.device_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "revoked");
+
+    // A phone paired here is never turned into a computer under the same id.
+    let phone = DeviceKeys::generate();
+    let start = a.call("device.pair.start", json!({})).unwrap();
+    let qr = PairingQr::parse(start["uri"].as_str().unwrap(), T0).unwrap();
+    let pbundle: HostKeyBundle = serde_json::from_value(start["bundle"].clone()).unwrap();
+    let (m1, _) = PairingClient::new(&phone, qr, &pbundle, "Phone", "ios")
+        .unwrap()
+        .request(T0)
+        .unwrap();
+    let hs = a
+        .call("remote.pair.handshake", json!({"message": b64url(&m1)}))
+        .unwrap();
+    a.call(
+        "device.pair.approve",
+        json!({"requestId": hs["requestId"], "sas": hs["sas"]}),
+    )
+    .unwrap();
+    let (session, joined) = answer_from(&other, &phone, answer_for(&other, &phone.device_id));
+    assert_eq!(
+        register(&a, &joined, &session).unwrap_err().code,
+        codes::ALREADY_PAIRED
+    );
+    let kind: String = rusqlite::Connection::open(dir_a.path().join("saqr.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT device_kind FROM devices WHERE device_id = ?1",
+            [&phone.device_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kind, "phone");
 }
