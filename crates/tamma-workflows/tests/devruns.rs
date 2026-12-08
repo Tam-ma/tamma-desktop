@@ -1410,10 +1410,10 @@ enum Active {
     Fail,
     /// The server's open runs.
     List(Vec<tamma_workflows::requirements::ActiveRun>),
-    /// A bounded device-wide list, and what a thread's own list holds.
+    /// A bounded device-wide list, and what a thread's own list answers.
     Split {
         device: Vec<tamma_workflows::requirements::ActiveRun>,
-        thread: Vec<tamma_workflows::requirements::ActiveRun>,
+        thread: Box<Active>,
     },
 }
 
@@ -1604,17 +1604,24 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             .lock()
             .unwrap()
             .push(thread_id.map(str::to_owned));
-        match &*self.active.lock().unwrap() {
-            Active::Unsupported => Ok(None),
-            Active::Fail => Err(tamma_workflows::WorkflowError::conflict(
-                "Tamma AI unreachable",
-            )),
-            Active::List(runs) => Ok(Some(runs.clone())),
-            Active::Split { device, thread } => Ok(Some(match thread_id {
-                None => device.clone(),
-                Some(_) => thread.clone(),
-            })),
+        fn answer(
+            a: &Active,
+            thread_id: Option<&str>,
+        ) -> tamma_workflows::Result<Option<Vec<tamma_workflows::requirements::ActiveRun>>>
+        {
+            match a {
+                Active::Unsupported => Ok(None),
+                Active::Fail => Err(tamma_workflows::WorkflowError::conflict(
+                    "Tamma AI unreachable",
+                )),
+                Active::List(runs) => Ok(Some(runs.clone())),
+                Active::Split { device, thread } => match thread_id {
+                    None => Ok(Some(device.clone())),
+                    Some(_) => answer(thread, thread_id),
+                },
+            }
         }
+        answer(&self.active.lock().unwrap(), thread_id)
     }
 }
 
@@ -1875,7 +1882,7 @@ fn a_run_missing_from_the_device_list_but_open_on_its_thread_is_kept() {
     // A bounded device-wide list left it out; its own thread lists it, so nothing ends.
     *brains[0].active.lock().unwrap() = Active::Split {
         device: Vec::new(),
-        thread: vec![server_entry(&before, 0)],
+        thread: Box::new(Active::List(vec![server_entry(&before, 0)])),
     };
     wf.devruns_resume(json!({})).unwrap();
     assert_eq!(brains[0].active_calls.lock().unwrap().len(), 2);
@@ -1883,6 +1890,175 @@ fn a_run_missing_from_the_device_list_but_open_on_its_thread_is_kept() {
     assert_eq!(r["status"], "active", "{r}");
     assert_eq!(r["waiting_for_you"], true, "{r}");
     assert!(brains[0].cancels.lock().unwrap().is_empty());
+}
+
+fn state_db(f: &Fx) -> rusqlite::Connection {
+    rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap()
+}
+
+#[test]
+fn a_thread_list_that_fails_or_is_unsupported_ends_nothing() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    for thread in [Active::Fail, Active::Unsupported] {
+        *brains[0].active.lock().unwrap() = Active::Split {
+            device: Vec::new(),
+            thread: Box::new(thread),
+        };
+        wf.devruns_resume(json!({})).unwrap();
+        let r = get(&wf, &id);
+        assert_eq!(r["status"], "active", "{r}");
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+    }
+    assert!(brains[0].cancels.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_coding_run_waiting_on_its_debug_hand_off_is_not_ended_by_a_missing_server_run() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    // The same shape as a coding run whose `needs_debug` wait went to a debug hand-off.
+    state_db(&f)
+        .execute(
+            "UPDATE dev_runs SET waiting_for = 'debug' WHERE run_id = ?1",
+            [&id],
+        )
+        .unwrap();
+    *brains[0].active.lock().unwrap() = Active::List(Vec::new());
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert!(brains[0].cancels.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_stop_this_computer_made_for_a_broken_shell_is_in_step_with_the_server() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    let db = state_db(&f);
+    db.execute(
+        "UPDATE dev_runs SET wait = json_set(wait, '$.reason_code', ?2) WHERE run_id = ?1",
+        rusqlite::params![&id, tamma_workflows::devruns::shell::CANNOT_RUN_COMMANDS],
+    )
+    .unwrap();
+    let before = get(&wf, &id);
+    // The server still holds the step this computer stopped at.
+    let mut entry = server_entry(&before, 0);
+    entry.waiting_for = "step".into();
+    entry.wait = None;
+    *brains[0].active.lock().unwrap() = Active::List(vec![entry]);
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert!(r["last_error"].is_null(), "{r}");
+    assert_eq!(r["wait"]["wait_id"], before["wait"]["wait_id"]);
+    assert!(brains[0].cancels.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_run_that_moves_on_while_its_end_is_asked_for_keeps_its_new_server_run() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    *brains[0].active.lock().unwrap() = Active::List(Vec::new());
+    let (gate, arrived, go) = Gate::new();
+    *brains[0].cancel_hold.lock().unwrap() = Some(gate);
+    std::thread::scope(|s| {
+        let resume = s.spawn(|| wf.devruns_resume(json!({})));
+        arrived.recv_timeout(GATE_WAIT).unwrap();
+        // Meanwhile the person answered and the run restarted onto a new server run.
+        state_db(&f)
+            .execute(
+                "UPDATE dev_runs SET remote_run_id = 'srv-2', bookmark_token = 'tok-2'
+                 WHERE run_id = ?1",
+                [&id],
+            )
+            .unwrap();
+        go.send(()).unwrap();
+        resume.join().unwrap().unwrap();
+    });
+    assert_eq!(brains[0].cancels.lock().unwrap().len(), 1);
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    let (remote, token): (String, Option<String>) = state_db(&f)
+        .query_row(
+            "SELECT remote_run_id, bookmark_token FROM dev_runs WHERE run_id = ?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(remote, "srv-2");
+    assert_eq!(token.as_deref(), Some("tok-2"));
+}
+
+#[test]
+fn a_waiting_run_tamma_ai_pruned_restarts_instead_of_ending() {
+    use tamma_workflows::devruns::DevDecision;
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    *brains[0].active.lock().unwrap() = Active::List(Vec::new());
+    *brains[0].cancel_answer.lock().unwrap() = Some(DevDecision::Halt {
+        code: "unknown_instance".into(),
+        message: String::new(),
+    });
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(brains[0].cancels.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_run_ended_here_but_open_on_the_server_is_cancelled_there_for_its_own_kind_only() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let (wf, id) = waiting_debug_on_brain(&f, &brains);
+    let before = get(&wf, &id);
+    // Two runs ended here (a debug and a coding one) whose server run `srv-zombie` stayed open.
+    let db = state_db(&f);
+    for (run, kind, token) in [
+        ("zombie-debug", "debug", "tok-zd"),
+        ("zombie-coding", "coding", "tok-zc"),
+    ] {
+        db.execute(
+            "CREATE TEMP TABLE z AS SELECT * FROM dev_runs WHERE run_id = ?1",
+            [&id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE z SET run_id = ?1, kind = ?2, remote_run_id = 'srv-zombie',
+                 bookmark_token = ?3, status = 'halted', phase = 'done', waiting_for = 'none',
+                 wait = NULL, work_stage = NULL, work_workflow_id = NULL",
+            rusqlite::params![run, kind, token],
+        )
+        .unwrap();
+        db.execute("INSERT INTO dev_runs SELECT * FROM z", [])
+            .unwrap();
+        db.execute("DROP TABLE z", []).unwrap();
+    }
+    let zombie = |workflow: &str| tamma_workflows::requirements::ActiveRun {
+        remote_run_id: "srv-zombie".into(),
+        workflow_id: workflow.into(),
+        waiting_for: "step".into(),
+        wait: None,
+        ..server_entry(&before, 0)
+    };
+    // Only the debug list names the zombie; a coding entry in it is another workflow's.
+    *brains[0].active.lock().unwrap() = Active::List(vec![
+        server_entry(&before, 0),
+        zombie(Kind::Debug.brain_workflow_id()),
+        zombie(Kind::Coding.brain_workflow_id()),
+    ]);
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(
+        *brains[0].cancels.lock().unwrap(),
+        vec!["tok-zd".to_owned()]
+    );
+    assert!(brains[1].cancels.lock().unwrap().is_empty());
+    assert_eq!(get(&wf, &id)["status"], "active");
 }
 
 #[test]
