@@ -81,6 +81,7 @@ import {
   recordRepoHygiene,
   recordCommitPush,
   recordRemoteRouteSelected,
+  placeNewRow,
   type DaemonState,
   type Effect,
 } from "./reducer";
@@ -964,7 +965,21 @@ export function pushThread(state: DaemonState, projectId: string, item: OrcItem)
   const thread = state.threads[projectId];
   const i = thread.findIndex((x) => x.id === item.id);
   if (i >= 0) thread[i] = item;
-  else thread.push(item);
+  else placeNewRow(thread, item);
+}
+
+/**
+ * Posts `item` at the end of the project's timeline, removing an earlier row with its id: a
+ * row updated by a later event (the start card going from "Approve and start" to "Tamma started
+ * work") is news, so it sits below the latest message, ordered by its latest event.
+ */
+export function repostThread(state: DaemonState, projectId: string, item: OrcItem): void {
+  const thread = state.threads[projectId];
+  if (thread) {
+    const i = thread.findIndex((x) => x.id === item.id);
+    if (i >= 0) thread.splice(i, 1);
+  }
+  pushThread(state, projectId, item);
 }
 
 function meter(v: unknown): UsageMeter | null {
@@ -1256,7 +1271,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const label = dryRun
         ? i18n.t("chat.start.dryRun")
         : labels[ev.type] ?? TOOL_ACTIVITY[String(p["tool"])] ?? "Tamma completed an action";
-      pushThread(state, projectId, {
+      // The start card is (re)posted below the latest message each time it changes.
+      repostThread(state, projectId, {
         kind: "activity", id: proposalId ?? ev.event_id, at: at(ev), label, projectId,
         proposalId: pending ? proposalId : null, details, runId: str(p, "workflowId"),
       });
@@ -1271,9 +1287,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const row = projectId && proposalId
         ? state.threads[projectId]?.find((x) => x.kind === "activity" && x.id === proposalId)
         : undefined;
-      if (row?.kind === "activity") {
-        row.proposalId = null;
-        row.label = i18n.t("chat.start.dismissed");
+      if (row?.kind === "activity" && projectId) {
+        repostThread(state, projectId, { ...row, at: at(ev), proposalId: null, label: i18n.t("chat.start.dismissed") });
       }
       return;
     }

@@ -566,9 +566,12 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     let repo = fx.home.dir.path().join("shop");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    // The lint script's `prelint` hook runs another runner (`npm`), which Tamma does not read:
+    // the project's own lint check still needs the person's OK on the start card (P0 v0.1.61:
+    // a declared check whose every body is a plain local run would start without one).
     std::fs::write(
         repo.join("package.json"),
-        r#"{"scripts":{"test":"node regression.js","lint":"node --check sum.js"} }"#,
+        r#"{"scripts":{"test":"node regression.js","prelint":"npm --version","lint":"node --check sum.js"} }"#,
     )
     .unwrap();
     let folder = tamma_core::paths::canonicalize(&repo).unwrap();
