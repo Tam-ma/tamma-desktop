@@ -147,6 +147,13 @@ impl Connectors {
                 "push requires an active github.com binding",
             ));
         }
+        // Never push a secret: the commits being published pass the secret commit guard.
+        tamma_git::secret_guard::guard_range(
+            git,
+            wt,
+            (!base.is_empty() && is_full_oid(base)).then_some(base),
+            head,
+        )?;
         self.with_api(
             &account,
             Some(&format!("https://github.com/{slug}.git")),
@@ -268,7 +275,7 @@ mod tests {
             auth: Auth::Basic {
                 username: "fixture".into(),
             },
-            secret: &Secret::new("fixture").unwrap(),
+            secret: &Secret::new("fixture-push-token-0001").unwrap(),
             budgets: &Budgets::new(),
             budget_key: "fixture".into(),
         };
@@ -287,13 +294,23 @@ mod tests {
         let repo = tmp.path();
         let git = Git::system().unwrap();
         git.cmd(repo).args(["init", "-b", "main"]).run().unwrap();
+        // Plain git, as a person might commit outside Tamma: Tamma's own commits are already
+        // refused by the commit guard, so only the push check stands between this and the remote.
         let commit = |msg: &str| {
-            git.cmd(repo)
-                .checkpoint_identity()
+            let ok = tamma_core::process::Cmd::new("git")
+                .current_dir(repo)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
                 .args(["-c", "commit.gpgsign=false", "commit", "--no-verify", "-q"])
                 .args(["--allow-empty", "-m", msg])
-                .run()
+                .status()
                 .unwrap()
+                .success();
+            assert!(ok, "commit {msg}");
         };
         commit("base");
         git.cmd(repo)
@@ -317,7 +334,7 @@ mod tests {
             auth: Auth::Basic {
                 username: "fixture".into(),
             },
-            secret: &Secret::new("fixture").unwrap(),
+            secret: &Secret::new("git-push-fixture-token-8806").unwrap(),
             budgets: &Budgets::new(),
             budget_key: "fixture".into(),
         };

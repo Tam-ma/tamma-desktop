@@ -1,5 +1,5 @@
 <!--
-  Settings → Agents → Prompts: the prompt each kind of work starts from, by
+  Settings → Automation → Prompts: the prompt each kind of work starts from, by
   role and action, with where it comes from. With no project picked, Edit
   writes your own copy on this computer and Reset removes it. With a project
   picked, both act on that project's edit, which Tamma keeps in its own

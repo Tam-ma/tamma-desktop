@@ -206,14 +206,11 @@ describe("Wave 8A — Quiet Studio, Usage & Limits, D5-4 / D5-5 / D9-4", () => {
     ui.showSettings("advanced", "layers");
     const layers = await screen.findByTestId("config-layers");
     await waitFor(() => expect(within(layers).getAllByTestId("provenance-badge").some((b) => b.textContent !== "unset")).toBe(true));
-    const dry = screen.getByTestId("dry-run");
-    await userEvent.selectOptions(within(dry).getByRole("combobox", { name: "Role to simulate" }), "reviewer");
-    await userEvent.click(within(dry).getByRole("button", { name: "Simulate" }));
-    await within(dry).findByTestId("dry-run-step");
-    for (let i = 0; i < 3; i++) await userEvent.click(within(dry).getByRole("button", { name: "Next step" }));
-    expect(within(dry).getByTestId("dry-run-step")).toHaveTextContent(/Step 3|Step 4/);
+    // The routing preview lives on AI accounts → When one runs out, not here too.
+    expect(screen.queryByTestId("dry-run")).toBeNull();
 
-    await userEvent.click(screen.getByRole("button", { name: /Import…/ }));
+    ui.showSettings("advanced", "import");
+    await userEvent.click(await screen.findByRole("button", { name: /Import…/ }));
     const modal = await screen.findByTestId("legacy-import");
     await userEvent.type(within(modal).getByRole("textbox", { name: "Export archive path" }), "/exports/team.tamma-export");
     await userEvent.click(within(modal).getByRole("button", { name: "Verify & dry run" }));

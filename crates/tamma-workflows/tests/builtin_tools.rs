@@ -252,10 +252,11 @@ fn at_the_maximum_dial_tools_run_and_a_person_can_confirm_below_it() {
 }
 
 #[test]
-fn a_disabled_tool_is_denied_and_never_runs() {
+fn saved_per_action_levels_are_ignored_and_built_in_levels_apply() {
     let h = Harness::new();
     let (wf, issues) = open_with_issues(&h);
     let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    // An older Tamma could save a per-action "off"; per-action custom levels were removed.
     let mut policy = tamma_workflows::governance::AutonomyPolicy::default();
     policy
         .action_assignments
@@ -270,30 +271,33 @@ fn a_disabled_tool_is_denied_and_never_runs() {
         [serde_json::to_string(&policy).unwrap()],
     )
     .unwrap();
-    let out = wf
-        .builtin_tool_call(&agent("proj-a"), "issue.read", json!({"issue": "#12"}))
-        .unwrap();
-    assert_eq!(out["status"], "denied", "{out}");
     let person = ToolCaller::Person {
         project_id: "proj-a".into(),
         principal: "local-uid:501".into(),
         confirmed: true,
     };
+    // The built-in level decides: a person's confirmed call runs.
     let out = wf
         .builtin_tool_call(&person, "issue.read", json!({"issue": "#12"}))
         .unwrap();
-    assert_eq!(
-        out["status"], "denied",
-        "a person cannot confirm a disabled tool"
-    );
-    assert!(issues.reads().is_empty());
-    // A lowered per-action level lets it run without changing the dial.
-    let mut policy = tamma_workflows::governance::AutonomyPolicy::default();
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(issues.reads().len(), 1);
+    // A saved lower level does not let an agent skip the built-in level either: at dial 0 a
+    // saved level of 0 would have let it run, but tracker.read's built-in level (3) asks.
+    dial(&wf, 0);
+    let mut policy: tamma_workflows::governance::AutonomyPolicy = serde_json::from_str(
+        &conn
+            .query_row("SELECT body FROM policy WHERE id = 1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+    )
+    .unwrap();
     policy
         .action_assignments
         .push(tamma_workflows::governance::ActionAssignment {
             action_key: "tool:issue.read".into(),
-            min_autonomy: Some(60),
+            min_autonomy: Some(0),
             enabled: None,
         });
     conn.execute(
@@ -301,11 +305,11 @@ fn a_disabled_tool_is_denied_and_never_runs() {
         [serde_json::to_string(&policy).unwrap()],
     )
     .unwrap();
-    let out = wf
+    let agent_out = wf
         .builtin_tool_call(&agent("proj-a"), "issue.read", json!({"issue": "#12"}))
         .unwrap();
-    assert_eq!(out["status"], "completed", "{out}");
-    assert_eq!(issues.reads(), vec![("proj-a".into(), "#12".into())]);
+    assert_eq!(agent_out["status"], "needs_you", "{agent_out}");
+    assert_eq!(issues.reads().len(), 1, "the agent's call read nothing");
 }
 
 #[test]
@@ -456,7 +460,8 @@ fn person(confirmed: bool) -> ToolCaller {
     }
 }
 
-fn disable(h: &Harness, action_key: &str) {
+/// Stores a per-action "off" the way an older Tamma saved it (custom levels are now ignored).
+fn save_legacy_off(h: &Harness, action_key: &str) {
     let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
     let mut policy = tamma_workflows::governance::AutonomyPolicy::default();
     policy
@@ -576,15 +581,16 @@ fn issue_create_and_find_are_gated_like_issue_update() {
     }
     assert_eq!(issues.creates().len(), 2);
 
-    // Turned off: even a person cannot confirm it.
-    disable(&h, "tool:issue.create");
+    // A saved per-action "off" from an older Tamma is ignored (built-in levels only), and it
+    // never opens anything up: an agent still can never file or look for an issue.
+    save_legacy_off(&h, "tool:issue.create");
     let out = wf
-        .builtin_tool_call(&person(true), "issue.create", create)
+        .builtin_tool_call(&agent("proj-a"), "issue.create", create)
         .unwrap();
     assert_eq!(out["status"], "denied", "{out}");
-    disable(&h, "tool:issue.find");
+    save_legacy_off(&h, "tool:issue.find");
     let out = wf
-        .builtin_tool_call(&person(true), "issue.find", json!({"kind": "ready"}))
+        .builtin_tool_call(&agent("proj-a"), "issue.find", json!({"kind": "ready"}))
         .unwrap();
     assert_eq!(out["status"], "denied", "{out}");
     assert_eq!(issues.creates().len(), 2);
@@ -1378,6 +1384,44 @@ fn an_alert_watcher_for_another_repository_is_refused_when_created() {
     assert_eq!(ok["status"], "completed");
 }
 
+#[test]
+fn a_held_secret_never_leaves_through_a_builtin_tool() {
+    let h = Harness::new();
+    let (wf, issues) = open_with_issues(&h);
+    dial(&wf, 100);
+    let _held = tamma_secrets::SecretValue::new("builtin-tool-held-value-77").unwrap();
+    let err = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "issue.update",
+            json!({"issue": "acme/app#12", "comment": "token is builtin-tool-held-value-77"}),
+        )
+        .unwrap_err();
+    assert!(err.message.contains("secret value"));
+    assert!(issues.updates().is_empty(), "nothing was posted");
+    assert!(!h
+        .events_of("ORC.TOOL.COMPLETED")
+        .iter()
+        .any(|e| e.to_string().contains("builtin-tool-held-value")));
+}
+
+#[test]
+fn a_short_held_password_in_tool_arguments_is_refused() {
+    let h = Harness::new();
+    let (wf, issues) = open_with_issues(&h);
+    dial(&wf, 100);
+    let _pw = tamma_secrets::SecretValue::new("h7w2").unwrap();
+    let err = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "issue.update",
+            json!({"issue": "acme/app#12", "comment": "use \"h7w2\" to log in"}),
+        )
+        .unwrap_err();
+    assert!(err.message.contains("secret value"));
+    assert!(issues.updates().is_empty());
+}
+
 /// A fixed account-limits reading (the daemon wires the provider hub).
 struct FixedLimits;
 
@@ -1638,7 +1682,12 @@ fn provider_switch_uses_the_admitted_accounts_governance_level_and_resumes_its_s
     );
     assert!(supplied.findings.is_empty(), "{supplied:?}");
 
-    let mut policy = tamma_workflows::governance::AutonomyPolicy::default();
+    // A saved per-action "off" from an older Tamma is no longer a lever: the built-in level
+    // still decides, so below 65 the outside switch asks (it is neither denied nor run).
+    let mut policy = tamma_workflows::governance::AutonomyPolicy {
+        global_dial: 64,
+        ..Default::default()
+    };
     policy
         .action_assignments
         .push(tamma_workflows::governance::ActionAssignment {
@@ -1651,13 +1700,12 @@ fn provider_switch_uses_the_admitted_accounts_governance_level_and_resumes_its_s
         [serde_json::to_string(&policy).unwrap()],
     )
     .unwrap();
-    assert_eq!(
-        call(json!({
-            "target_kind": "self", "account_id": "outside", "allow_outside_fallback": true
-        }))
-        .unwrap()["status"],
-        "denied"
-    );
+    let asked = call(json!({
+        "target_kind": "self", "account_id": "outside", "allow_outside_fallback": true
+    }))
+    .unwrap();
+    assert_eq!(asked["status"], "needs_you", "{asked}");
+    assert_eq!(asked["action_id"], "tool:provider.switch.outside_fallback");
 }
 
 #[derive(Default)]

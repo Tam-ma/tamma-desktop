@@ -11,27 +11,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::docs::parse;
-use crate::documents::DocumentTypeKey;
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::{
-    action_levels_list, dial_summary, resolve_document_acceptance, resolve_threshold,
-    resolve_threshold_with, shipped_catalog, shipped_matrix, validate_dial, validate_policy,
-    AutonomyPolicy, Decision, DocumentOverride, LevelResolver, ResolvedThreshold, ShippedLevels,
-    ALWAYS_HUMAN, DIAL_MAX, DIAL_MIN,
+    action_levels_list, dial_summary, resolve_threshold, resolve_threshold_with, shipped_catalog,
+    shipped_matrix, validate_dial, validate_policy, AutonomyPolicy, Decision, LevelResolver,
+    ResolvedThreshold, ShippedLevels, ALWAYS_HUMAN, DIAL_MAX, DIAL_MIN,
 };
 use crate::service::{receipt_lookup, receipt_store, Workflows};
 use crate::tasks::{create_task, open_bookmark, Gate, NewTask};
 
-/// The policy every routing decision uses: the stored policy, made to act as automation level
-/// 0 until the automation tutorial is finished ([`crate::tutorial`], owner decision 19).
+/// `meta` key holding when saved per-action custom levels were dropped (the one-time notice).
+pub(crate) const CUSTOM_LEVELS_REMOVED_KEY: &str = "policy.custom_levels_removed_at";
+
+/// Why a stranded per-document approval card was closed (shown on the card).
+pub(crate) const CUSTOM_LEVELS_REMOVED_NOTE: &str =
+    "Per-action custom levels were removed; Tamma now uses its built-in levels.";
+
+/// The policy every routing decision uses: the stored policy with Tamma's built-in levels only
+/// (per-action custom levels were removed, so any still stored are ignored), made to act as
+/// automation level 0 until the automation tutorial is finished ([`crate::tutorial`], owner
+/// decision 19).
 ///
-/// While the tutorial is unfinished, the level is 0, per-document levels are dropped and
-/// per-action and per-group levels fall back to the shipped ones, so nothing runs by itself and
-/// every action that can wait for a person waits in Needs you. The stored choice is kept, and
+/// While the tutorial is unfinished, the level is 0, so nothing runs by itself and every
+/// action that can wait for a person waits in Needs you. The stored choice is kept, and
 /// applies again once the tutorial is done.
 pub(crate) fn load_policy(conn: &Connection) -> Result<AutonomyPolicy> {
-    let policy = load_stored_policy(conn)?;
+    let policy = load_built_in_policy(conn)?;
     if crate::tutorial::automation_allowed(conn)? {
         return Ok(policy);
     }
@@ -67,9 +73,105 @@ pub fn tutorial_gated_resolver(
     }
 }
 
-/// The stored policy as the person set it (the shipped default until the first write). Only
-/// the dial controls read and write this; routing decisions use [`load_policy`].
-pub(crate) fn load_stored_policy(conn: &Connection) -> Result<AutonomyPolicy> {
+/// The stored policy as the person set it, with any saved per-action custom levels ignored
+/// (Tamma uses its built-in levels only). Not tutorial-gated: the dial controls show this.
+pub(crate) fn load_built_in_policy(conn: &Connection) -> Result<AutonomyPolicy> {
+    Ok(load_stored_policy(conn)?.without_custom_levels())
+}
+
+/// Drops saved per-action custom levels from the stored policy (at open) and records when,
+/// so Desktop can show a one-time notice. The removal is audited with a metadata-only
+/// `POLICY.CUSTOM_LEVELS.DROPPED` event (counts, never the dropped values). Pending approval
+/// cards that asked for a per-document level can no longer be applied, so they are closed
+/// with a plain note. Returns whether saved levels were dropped.
+pub(crate) fn drop_custom_levels(conn: &Connection, now: &str) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let stored = load_stored_policy(&tx)?;
+    let counts = [
+        stored.document_overrides.len(),
+        stored.group_assignments.len(),
+        stored.action_assignments.len(),
+        stored.custom_floors(),
+    ];
+    // Only a real removal migrates, audits and raises the notice.
+    let dropped = counts.iter().any(|n| *n > 0);
+    if dropped {
+        let mut next = stored.clone().without_custom_levels();
+        next.policy_generation += 1;
+        store_policy(&tx, &next, now)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![CUSTOM_LEVELS_REMOVED_KEY, now],
+        )?;
+        ev(
+            "POLICY.CUSTOM_LEVELS.DROPPED",
+            json!({
+                "value": next.global_dial,
+                "policyGeneration": next.policy_generation,
+                "documentOverrides": counts[0],
+                "groupAssignments": counts[1],
+                "actionAssignments": counts[2],
+                "addedFloors": counts[3],
+                "changedBy": "tamma:migration",
+            }),
+        )
+        .tag("policy", "autonomy")
+        .emit(&tx)?;
+    }
+    close_stranded_level_requests(&tx, now)?;
+    tx.commit()?;
+    Ok(dropped)
+}
+
+/// Cancels pending `governance_change` cards that asked for a per-document level: accepting
+/// one could only fail now.
+fn close_stranded_level_requests(tx: &Connection, now: &str) -> Result<usize> {
+    let pending: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT task_id, bookmark_id, subject FROM tasks
+             WHERE kind = 'governance_change' AND state = 'pending'",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut closed = 0;
+    for (task_id, bookmark_id, subject) in pending {
+        let subject: Value = serde_json::from_str(&subject).unwrap_or(Value::Null);
+        if requested_dial(&subject["requested"]).is_ok() {
+            continue;
+        }
+        tx.execute(
+            "UPDATE tasks SET state = 'cancelled', revision = revision + 1, updated_at = ?2
+             WHERE task_id = ?1 AND state = 'pending'",
+            params![task_id, now],
+        )?;
+        crate::tasks::consume_bookmark(
+            tx,
+            &bookmark_id,
+            "tamma:migration",
+            &json!({"decision": "closed", "reason": CUSTOM_LEVELS_REMOVED_NOTE}),
+            now,
+        )?;
+        ev(
+            "TASK.GATE.CANCELLED",
+            json!({
+                "task_id": task_id,
+                "status": "cancelled",
+                "workflow_id": "",
+                "reason": CUSTOM_LEVELS_REMOVED_NOTE,
+            }),
+        )
+        .tag("projectId", "default")
+        .emit(tx)?;
+        closed += 1;
+    }
+    Ok(closed)
+}
+
+/// The policy row exactly as stored (the shipped default until the first write). Routing
+/// decisions use [`load_policy`]; the dial controls use [`load_built_in_policy`].
+fn load_stored_policy(conn: &Connection) -> Result<AutonomyPolicy> {
     let body: Option<String> = conn
         .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
         .optional()?;
@@ -103,29 +205,15 @@ fn store_policy(conn: &Connection, p: &AutonomyPolicy, now: &str) -> Result<()> 
     Ok(())
 }
 
-/// Maps either `document-type:<wire>` or v2 `doc.accept.<snake>` to its [`DocumentTypeKey`].
-fn document_type_from_action_key(action_key: &str) -> Option<DocumentTypeKey> {
-    if let Some(wire) = action_key.strip_prefix("document-type:") {
-        return DocumentTypeKey::parse(wire).ok();
-    }
-    if let Some(snake) = action_key.strip_prefix("doc.accept.") {
-        let wire = snake.replace('_', "-");
-        return DocumentTypeKey::parse(&wire).ok();
-    }
-    None
-}
-
 /// Routing decision for `action_key` under the current policy (accepts both v2 IDs and
-/// legacy v1 aliases; `document-type:*` / `doc.accept.*` honor any saved document override).
+/// legacy v1 aliases; built-in levels at the global dial).
 pub(crate) fn decide(conn: &Connection, action_key: &str) -> Result<ResolvedThreshold> {
     decide_with_resolver(conn, action_key, &ShippedLevels)
 }
 
 /// [`decide`] with `action_key` at `level` instead of its shipped level (an action whose level
-/// is worked out from what it would do). Every other rule is the action's own: the person's
-/// level or switch for it or its group, a locked action, the tutorial. A `level` of
-/// [`ALWAYS_HUMAN`] always asks a person, whatever level the person set for the action or its
-/// group.
+/// is worked out from what it would do). Every other rule is the action's own: a locked
+/// action, a floor, the tutorial. A `level` of [`ALWAYS_HUMAN`] always asks a person.
 pub(crate) fn decide_at_level(
     conn: &Connection,
     action_key: &str,
@@ -185,16 +273,13 @@ pub fn decide_with_resolver(
     resolver: &dyn LevelResolver,
 ) -> Result<ResolvedThreshold> {
     let allowed = crate::tutorial::automation_allowed(conn)?;
-    let stored = load_stored_policy(conn)?;
+    let stored = load_built_in_policy(conn)?;
     let policy = if allowed {
         stored
     } else {
         tutorial_gated(stored)
     };
     let effective_resolver = tutorial_gated_resolver(allowed, resolver);
-    if let Some(key) = document_type_from_action_key(action_key) {
-        return Ok(resolve_document_acceptance(shipped_catalog(), &policy, key).0);
-    }
     Ok(resolve_threshold_with(
         shipped_catalog(),
         &policy,
@@ -247,14 +332,30 @@ pub(crate) struct DialRequestParams {
     #[serde(default)]
     pub value: Option<i64>,
     #[serde(default)]
-    pub document_type: Option<String>,
-    #[serde(default)]
-    pub document_overrides: Option<Vec<DocumentOverride>>,
-    #[serde(default)]
     pub command_id: Option<String>,
 }
 
-/// Applies a validated dial or per-document override change inside an open SQLite transaction.
+/// The dial request stored on a `governance_change` card. Cards opened before per-action
+/// custom levels were removed carry empty `document_type` / `document_overrides` keys; those
+/// are dropped, and a card that asked for a custom level is refused.
+pub(crate) fn requested_dial(stored: &Value) -> Result<Value> {
+    let mut v = stored.clone();
+    if let Some(obj) = v.as_object_mut() {
+        for key in ["document_type", "document_overrides"] {
+            match obj.remove(key) {
+                None | Some(Value::Null) => {}
+                Some(_) => {
+                    return Err(WorkflowError::invalid(
+                        "per-action custom levels were removed; Tamma now uses its built-in levels",
+                    ))
+                }
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// Applies a validated dial change inside an open SQLite transaction.
 pub(crate) fn apply_requested_dial_tx(
     tx: &Connection,
     req: &DialRequestParams,
@@ -272,37 +373,10 @@ pub(crate) fn apply_requested_dial_tx(
         })?),
         None => None,
     };
-    let current = load_stored_policy(tx)?;
+    let current = load_built_in_policy(tx)?;
     let mut next = current.clone();
-    if let Some(doc_type) = req.document_type.as_deref() {
-        let Some(d) = dial else {
-            return Err(WorkflowError::invalid(
-                "pass `value` when setting a document_type override",
-            ));
-        };
-        let key = DocumentTypeKey::parse(doc_type)
-            .map_err(|_| WorkflowError::invalid(format!("unknown document_type `{doc_type}`")))?;
-        if let Some(existing) = next
-            .document_overrides
-            .iter_mut()
-            .find(|o| o.document_type == key)
-        {
-            existing.autonomy = Some(d);
-        } else {
-            next.document_overrides.push(DocumentOverride {
-                document_type: key,
-                autonomy: Some(d),
-                acceptor: None,
-                routing_guidance: None,
-            });
-        }
-    } else {
-        if let Some(d) = dial {
-            next.global_dial = d;
-        }
-        if let Some(overrides) = &req.document_overrides {
-            next.document_overrides = overrides.clone();
-        }
+    if let Some(d) = dial {
+        next.global_dial = d;
     }
     next.policy_generation = current.policy_generation + 1;
     let next = with_shipped_floors(next);
@@ -323,7 +397,6 @@ pub(crate) fn apply_requested_dial_tx(
             "previous": current.global_dial,
             "surface": req.surface.unwrap_or(PolicySurface::Cli).as_str(),
             "policyGeneration": next.policy_generation,
-            "documentOverrides": next.document_overrides.len(),
             "changedBy": principal,
         }),
     )
@@ -343,9 +416,6 @@ struct DialSetParams {
     surface: Option<PolicySurface>,
     #[serde(default)]
     value: Option<i64>,
-    /// Replaces the per-document override set when present.
-    #[serde(default)]
-    document_overrides: Option<Vec<DocumentOverride>>,
     #[serde(default)]
     expected_generation: Option<u64>,
     #[serde(default)]
@@ -361,13 +431,30 @@ struct CheckParams {
     dial: Option<i64>,
 }
 
-fn resolved_json(r: &ResolvedThreshold, override_row: Option<&DocumentOverride>) -> Value {
+fn resolved_json(r: &ResolvedThreshold) -> Value {
     let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
     v["explanation"] = json!(explain(r));
-    if let Some(o) = override_row {
-        v["document_override"] = serde_json::to_value(o).unwrap_or(Value::Null);
-    }
     v
+}
+
+/// The built-in level of every action, with a plain label, for the read-only "what runs at
+/// your level" view (`built_in_levels` on `governance.dial.get`). `level` is null for actions
+/// that always ask a person.
+fn built_in_levels() -> Vec<Value> {
+    shipped_catalog()
+        .descriptors
+        .iter()
+        .map(|d| {
+            json!({
+                "key": d.key,
+                "group": d.group,
+                "label": crate::governance_labels::plain_label(&d.key).unwrap_or(&d.description),
+                "kind": if crate::governance_labels::is_document_acceptance(&d.key) { "document" } else { "action" },
+                "level": (d.shipped_min_autonomy < ALWAYS_HUMAN).then_some(d.shipped_min_autonomy),
+                "escalatable": d.escalatable,
+            })
+        })
+        .collect()
 }
 
 fn explain(r: &ResolvedThreshold) -> String {
@@ -404,7 +491,7 @@ impl Workflows {
     }
 
     /// Resolves `action_key` through the full autonomy policy resolver (respecting the tutorial
-    /// gate, global dial, per-action overrides, per-group overrides, and `always_escalate` floors).
+    /// gate, global dial, built-in levels, and `always_escalate` floors).
     pub fn decide_action(&self, action_key: &str) -> Result<ResolvedThreshold> {
         self.read(|c| decide(c, action_key))
     }
@@ -420,14 +507,16 @@ impl Workflows {
 
     /// `governance.dial.get`.
     pub fn governance_dial_get(&self) -> Result<Value> {
-        let (policy, tutorial) = self.read(|c| {
+        let (policy, tutorial, removed_at) = self.read(|c| {
             Ok((
-                load_stored_policy(c)?,
+                load_built_in_policy(c)?,
                 crate::tutorial::automation_allowed(c)?,
+                crate::db::meta(c, CUSTOM_LEVELS_REMOVED_KEY)?,
             ))
         })?;
         Ok(json!({
             "value": policy.global_dial,
+            "custom_levels_removed_at": removed_at,
             // Until the tutorial is finished, every decision is made at level 0.
             "effective_value": if tutorial { policy.global_dial } else { DIAL_MIN },
             "automation_paused_for_tutorial": !tutorial,
@@ -439,6 +528,7 @@ impl Workflows {
             "matrix_version": shipped_matrix().version,
             "levels": action_levels_list(),
             "dial_summary": dial_summary(),
+            "built_in_levels": built_in_levels(),
         }))
     }
 
@@ -447,10 +537,8 @@ impl Workflows {
     pub fn governance_dial_set(&self, raw: Value, principal: &str) -> Result<Value> {
         let normalized = raw.clone();
         let p: DialSetParams = parse(raw)?;
-        if p.value.is_none() && p.document_overrides.is_none() {
-            return Err(WorkflowError::invalid(
-                "pass `value` and/or `document_overrides`",
-            ));
+        if p.value.is_none() {
+            return Err(WorkflowError::invalid("pass `value`"));
         }
         let dial = match p.value {
             Some(v) => Some(validate_dial(v).map_err(|code| {
@@ -472,7 +560,7 @@ impl Workflows {
             if let Some((_, (_, Some(previous)))) = &receipt {
                 return Ok(previous.clone());
             }
-            let current = load_stored_policy(tx)?;
+            let current = load_built_in_policy(tx)?;
             if let Some(expected) = p.expected_generation {
                 if expected != current.policy_generation {
                     return Err(WorkflowError::conflict("the policy changed since it was read").with_data(json!({
@@ -484,9 +572,6 @@ impl Workflows {
             let mut next = current.clone();
             if let Some(d) = dial {
                 next.global_dial = d;
-            }
-            if let Some(overrides) = &p.document_overrides {
-                next.document_overrides = overrides.clone();
             }
             next.policy_generation = current.policy_generation + 1;
             let next = with_shipped_floors(next);
@@ -505,7 +590,6 @@ impl Workflows {
                 "previous": current.global_dial,
                 "surface": p.surface.unwrap_or(PolicySurface::Desktop).as_str(),
                 "policyGeneration": next.policy_generation,
-                "documentOverrides": next.document_overrides.len(),
                 "changedBy": principal,
             }))
             .tag("policy", "autonomy")
@@ -529,10 +613,8 @@ impl Workflows {
     ) -> Result<Value> {
         let normalized = raw.clone();
         let p: DialRequestParams = parse(raw)?;
-        if p.value.is_none() && p.document_overrides.is_none() {
-            return Err(WorkflowError::invalid(
-                "pass `value` and/or `document_overrides`",
-            ));
+        if p.value.is_none() {
+            return Err(WorkflowError::invalid("pass `value`"));
         }
         let dial = match p.value {
             Some(v) => Some(validate_dial(v).map_err(|code| {
@@ -545,16 +627,6 @@ impl Workflows {
             })?),
             None => None,
         };
-        if let Some(doc_type) = p.document_type.as_deref() {
-            if dial.is_none() {
-                return Err(WorkflowError::invalid(
-                    "pass `value` when setting a document_type override",
-                ));
-            }
-            DocumentTypeKey::parse(doc_type).map_err(|_| {
-                WorkflowError::invalid(format!("unknown document_type `{doc_type}`"))
-            })?;
-        }
         let now = self.now();
         let req_id = p
             .command_id
@@ -571,7 +643,7 @@ impl Workflows {
             if let Some((_, (_, Some(previous)))) = &receipt {
                 return Ok(previous.clone());
             }
-            let current = load_stored_policy(tx)?;
+            let current = load_built_in_policy(tx)?;
             // Dedupe & cap pending `governance_change` cards to at most 1: a new CLI dial
             // request supersedes any existing pending `governance_change` card instead of
             // flooding the Desktop approval inbox.
@@ -608,31 +680,12 @@ impl Workflows {
                 .tag("projectId", "default")
                 .emit(tx)?;
             }
-            let (title, summary) = match (dial, p.document_type.as_deref()) {
-                (Some(v), Some(doc)) => (
-                    format!(
-                        "The command line asks to change the {doc} automation level to {v}"
-                    ),
-                    format!(
-                        "Allow or deny setting the {doc} automation level override to {v} (global level is currently {}).",
-                        current.global_dial
-                    ),
-                ),
-                (Some(v), None) => (
-                    format!("The command line asks to change the automation level to {v}"),
-                    format!(
-                        "Allow or deny changing the automation level from {} to {v}.",
-                        current.global_dial
-                    ),
-                ),
-                (None, _) => (
-                    "The command line asks to change automation level overrides".into(),
-                    format!(
-                        "Allow or deny updating automation level overrides (global level is currently {}).",
-                        current.global_dial
-                    ),
-                ),
-            };
+            let v = dial.unwrap_or(current.global_dial);
+            let title = format!("The command line asks to change the automation level to {v}");
+            let summary = format!(
+                "Allow or deny changing the automation level from {} to {v}.",
+                current.global_dial
+            );
             let subject = json!({
                 "kind": "governance_change",
                 "requested": p,
@@ -710,7 +763,7 @@ impl Workflows {
         })?;
         let now = self.now();
         let record = self.tx(|tx| {
-            let current = load_stored_policy(tx)?;
+            let current = load_built_in_policy(tx)?;
             let mut next = current.clone();
             next.global_dial = level;
             next.policy_generation = current.policy_generation + 1;
@@ -732,7 +785,6 @@ impl Workflows {
                     "previous": current.global_dial,
                     "surface": PolicySurface::Tutorial.as_str(),
                     "policyGeneration": next.policy_generation,
-                    "documentOverrides": next.document_overrides.len(),
                     "changedBy": principal,
                 }),
             )
@@ -777,7 +829,7 @@ impl Workflows {
         let p: CheckParams = parse(raw)?;
         // A what-if check shows what the level would do once automation is on.
         let mut policy = if p.dial.is_some() {
-            self.read(load_stored_policy)?
+            self.read(load_built_in_policy)?
         } else {
             self.read(load_policy)?
         };
@@ -785,13 +837,6 @@ impl Workflows {
             policy.global_dial = validate_dial(d).map_err(|_| {
                 WorkflowError::invalid(format!("dial {d} is outside [{DIAL_MIN}, {DIAL_MAX}]"))
             })?;
-            for o in &mut policy.document_overrides {
-                o.autonomy = None;
-            }
-        }
-        if let Some(key) = document_type_from_action_key(&p.action_key) {
-            let (r, ov) = resolve_document_acceptance(shipped_catalog(), &policy, key);
-            return Ok(resolved_json(&r, ov.as_ref()));
         }
         let r = resolve_threshold(
             shipped_catalog(),
@@ -799,6 +844,31 @@ impl Workflows {
             &p.action_key,
             policy.global_dial,
         );
-        Ok(resolved_json(&r, None))
+        Ok(resolved_json(&r))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_approval_cards_apply_only_when_they_asked_for_the_dial() {
+        // Cards from before the removal carry empty override keys: they still apply.
+        let old = json!({"surface": "cli", "value": 80, "document_type": null, "document_overrides": null, "command_id": "c-1"});
+        let cleaned = requested_dial(&old).unwrap();
+        assert_eq!(
+            cleaned,
+            json!({"surface": "cli", "value": 80, "command_id": "c-1"})
+        );
+        assert!(serde_json::from_value::<DialRequestParams>(cleaned).is_ok());
+        // A card that asked for a per-document level is refused with a plain reason.
+        for asked in [
+            json!({"value": 80, "document_type": "plan"}),
+            json!({"document_overrides": [{"documentType": "plan", "acceptor": "human"}]}),
+        ] {
+            let err = requested_dial(&asked).unwrap_err().to_string();
+            assert!(err.contains("built-in levels"), "{err}");
+        }
     }
 }

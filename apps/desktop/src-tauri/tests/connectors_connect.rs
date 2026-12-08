@@ -1,8 +1,8 @@
 //! End-to-end host + daemon connector onboarding tests:
 //! - GitHub, GitHub Enterprise, GitLab, Gitea, Linear and Jira connect flows store credentials
-//!   in the connector vault (never SQLite) and list the bound account.
+//!   in the keychain (never SQLite or disk) and list the bound account.
 //! - Bad token returns a plain error that never contains the token (even if the remote echoes it).
-//! - Disconnect (`connector_account_remove`) removes the account and deletes its vault credential.
+//! - Disconnect (`connector_account_remove`) removes the account and deletes its keychain credential.
 //! - Resource discovery (`connector_account_resources`) lists repos/projects to sync and
 //!   `connector_sync_run` syncs them immediately.
 #![allow(clippy::disallowed_types)]
@@ -350,17 +350,23 @@ async fn all_six_connectors_bind_discover_sync_and_disconnect_via_host_ipc() {
         assert_eq!(acct["principal"]["login"], *expected_login, "{name}");
         assert_eq!(acct["host"], *expected_host, "{name}");
 
-        // Credential must be stored in the 0600 file vault, never in SQLite.
-        let cred_file = home
-            .dir
-            .path()
-            .join("connectors/vault")
-            .join(&account_id)
-            .join("cred-1.secret");
+        // Credential must be stored in this computer's keychain, never in SQLite or on disk.
+        assert_eq!(acct["vault"]["backend"], "keychain", "{name}");
+        let key = format!("connector.{account_id}.1");
+        let stored = home.secrets.stored_reference(&key).unwrap();
         assert!(
-            cred_file.is_file(),
-            "{name}: expected vault credential at {}",
-            cred_file.display()
+            home.secrets.resolve(&stored).is_ok(),
+            "{name}: not in the keychain"
+        );
+        assert!(
+            !home
+                .dir
+                .path()
+                .join("connectors/vault")
+                .join(&account_id)
+                .join("cred-1.secret")
+                .exists(),
+            "{name}: credential must not be written to disk"
         );
 
         // Discover resources and sync immediately.
@@ -456,10 +462,13 @@ async fn all_six_connectors_bind_discover_sync_and_disconnect_via_host_ipc() {
     .await
     .unwrap();
     assert_eq!(removed["removed"], true);
-    let removed_dir = home.dir.path().join("connectors/vault").join(first_id);
+    let stored = home
+        .secrets
+        .stored_reference(&format!("connector.{first_id}.1"))
+        .unwrap();
     assert!(
-        !removed_dir.join("cred-1.secret").exists(),
-        "vault credential still exists after Disconnect"
+        home.secrets.resolve(&stored).is_err(),
+        "keychain credential still exists after Disconnect"
     );
     let after = host_call(&client, json!({"op": "connector_account_list"}))
         .await

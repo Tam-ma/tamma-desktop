@@ -40,6 +40,7 @@ fn rig() -> Rig {
                 clock: Arc::new(ManualClock::new(T0)),
                 ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
                 default_mcp_servers: Vec::new(),
+                secrets: None,
                 env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
                 sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
             },

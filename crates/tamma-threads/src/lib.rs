@@ -33,6 +33,7 @@ pub use error::{Result, ThreadsError};
 pub use events::{null_sink, store_sink, EventSink, ThreadEvent};
 pub use failure::FailureCode;
 pub use import::TrustedKey;
+pub use messaging::AgentIdentity;
 pub use messaging::{AgentCheckout, AgentSessionInfo};
 pub use projects::WorktreeThreadLink;
 pub use providers::{HubProviders, NoProviders, ProviderPort, TurnRequest, TurnResult};

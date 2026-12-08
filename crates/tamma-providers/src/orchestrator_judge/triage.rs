@@ -71,7 +71,8 @@ pub fn prompt(ask: &Ask<'_>, reason: AskReason) -> Result<String, JudgeOutcome> 
         .unwrap_or("current");
     let role = ask.asked_by.role.as_deref().unwrap_or("agent");
     let why = guard_words(reason);
-    Ok(format!(
+    // Checked as sent: the tool's name, role and step are the agent's words too.
+    super::withhold_held_secrets(format!(
         "You are the Orchestrator for Tamma. The {role} agent in the {step} step asked you to \
          run the tool call below. Tamma's rules hold it because {why}. You cannot allow it: \
          Tamma's rules hold it either way. Decide only one of two things: refuse it, with short \

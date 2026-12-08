@@ -11,7 +11,7 @@ import SettingsView from "./SettingsView.svelte";
 beforeEach(() => {
   daemon.state = initialDaemonState();
   ui.openSettings();
-  ui.setSettingsSection("agents", "autonomy");
+  ui.setSettingsSection("automation", "autonomy");
   tutorial.status = null;
   vi.spyOn(daemon, "call").mockResolvedValue({});
 });
@@ -53,13 +53,13 @@ it("links from Tamma AI settings to the provider accounts editor", async () => {
   ui.setSettingsSection("tamma-ai");
   render(SettingsView);
   await fireEvent.click(screen.getByTestId("tamma-ai-providers-link"));
-  expect(screen.getByTestId("settings-page-providers-accounts")).toHaveAttribute("aria-current", "page");
+  expect(screen.getByTestId("settings-page-ai-accounts-accounts")).toHaveAttribute("aria-current", "page");
   expect(screen.getByTestId("providers-settings")).toBeVisible();
 });
 
 it.each(["altKey", "ctrlKey", "metaKey"])("retains focus when a modified arrow key belongs to the OS (%s)", async modifier => {
   render(SettingsView);
-  const agents = screen.getByTestId("settings-nav-agents");
+  const agents = screen.getByTestId("settings-nav-automation");
   agents.focus();
   await fireEvent.keyDown(agents, { key: "ArrowDown", [modifier]: true });
   expect(agents).toHaveFocus();

@@ -1,5 +1,5 @@
 <!--
-  Settings → Agents → Environments: label each server, cluster, database and
+  Settings → Automation → Environments: label each server, cluster, database and
   connector account with where it runs. Anything without a label counts as
   production. Labels are kept in Tamma's own state, so agents can't change them.
   Below them sit the approval decisions Tamma remembers per project, which never

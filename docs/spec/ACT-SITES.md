@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 400 | 386 |
+| fs_write | 432 | 417 |
 | network | 107 | 107 |
-| durable_state | 660 | 259 |
-| **all** | **1170** | **752** |
+| durable_state | 663 | 260 |
+| **all** | **1205** | **784** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -208,13 +208,13 @@ acts **Tamma itself** performs outside a turn.
 | `orc/asks.rs` | `answer_escalation`: 1 durable_state | LAWH.DECISION.LOCKED, TASK.GATE.RESOLVED |
 | `orc/peer.rs` | `dispatch_outbound_peer`: 1 durable_state; `orc_peer_receive`: 1 durable_state; `orc_peer_send`: 2 durable_state; `record_and_deliver_reply`: 1 durable_state; `save_inbound`: 1 durable_state; `save_outbound`: 1 durable_state | (event via helper) [ORC.PEER.APPROVAL_REQUIRED, ORC.PEER.QUEUED, ORC.PEER.RECEIVED, ORC.PEER.REJECTED, ORC.PEER.REPLIED, ORC.PEER.SENT, …] |
 | `orc/subthreads.rs` | `finish_side_quest`: 1 durable_state | (event via helper) [ORC.CONTEXT.READ, ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
-| `policy.rs` | `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state | POLICY.DIAL.OUT_OF_RANGE, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
+| `policy.rs` | `close_stranded_level_requests`: 1 durable_state; `drop_custom_levels`: 1 durable_state; `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state | POLICY.CUSTOM_LEVELS.DROPPED, POLICY.DIAL.OUT_OF_RANGE, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
 | `ports.rs` | `implement`: 2 fs_write | none |
 | `repo_hygiene.rs` | `hygiene_apply`: 1 durable_state; `hygiene_approve`: 2 durable_state; `hygiene_check`: 2 durable_state; `hygiene_store_proposal`: 1 durable_state; `repo_hygiene_keep`: 3 durable_state; `repo_hygiene_replaced`: 1 durable_state | (event via helper) [REPO.HYGIENE.RECORDED] |
 | `requirements/driver.rs` | `release_work`: 1 durable_state; `requirements_chat`: 1 durable_state; `requirements_error`: 1 durable_state; `requirements_respond`: 1 durable_state; `salt`: 1 durable_state | (event via helper), ORC.MESSAGE.APPENDED, REQUIREMENTS.ROUTE.ASKED [REQUIREMENTS.ROUTE.RESOLVED, REQUIREMENTS.RUN.ANSWERED, REQUIREMENTS.RUN.CANCELLED, REQUIREMENTS.RUN.COMPLETED, REQUIREMENTS.RUN.ESCALATED, REQUIREMENTS.RUN.HALTED, …] |
 | `requirements/store.rs` | `forget_token`: 1 durable_state; `insert`: 2 durable_state; `save`: 1 durable_state; `save_data`: 1 durable_state | none |
 | `schedule.rs` | `claim`: 1 durable_state; `dispatch`: 6 durable_state; `schedule_create`: 1 durable_state; `schedule_recover`: 2 durable_state; `schedule_tick`: 2 durable_state; `set_enabled`: 1 durable_state | (event via helper), SCHEDULE.DEFINITION.CREATED, SCHEDULE.DEFINITION.PAUSED, SCHEDULE.DEFINITION.RESUMED, SCHEDULE.OCCURRENCE.CLAIMED, SCHEDULE.OCCURRENCE.DENIED, SCHEDULE.OCCURRENCE.DISPATCHED, SCHEDULE.OCCURRENCE.EXPIRED, SCHEDULE.OCCURRENCE.FAILED, SCHEDULE.OCCURRENCE.MISSED, SCHEDULE.OCCURRENCE.QUEUED, SCHEDULE.OCCURRENCE.SKIPPED, SCHEDULE.OCCURRENCE.UNKNOWN, SCHEDULE.VERSION.CONFLICT, WORKFLOW.DEFINITION.UNKNOWN [SCHEDULE.CRON.INVALID, SCHEDULE.TZ.UNSUPPORTED] |
-| `service.rs` | `open`: 1 fs_write; `receipt_store`: 1 durable_state | none [TAMMA_AI.RUN.ENGINE] |
+| `service.rs` | `open`: 1 fs_write; `receipt_store`: 1 durable_state | (event via helper) [TAMMA_AI.RUN.ENGINE] |
 | `tasks.rs` | `cancel_task_for_bookmark`: 1 durable_state; `cancel_tasks`: 1 durable_state; `consume_bookmark`: 1 durable_state; `create_task`: 1 durable_state; `open_bookmark`: 1 durable_state; `task_respond_from`: 6 durable_state | LAWH.DECISION.LOCKED, LAWH.DECISION.PUBLISHED, TASK.GATE.CANCELLED, TASK.GATE.ESCALATED, TASK.GATE.OPENED, TASK.GATE.RESOLVED, TASK.REVISION.CONFLICT, WORKFLOW.BOOKMARK.CONSUMED, WORKFLOW.BOOKMARK.OPENED |
 | `test_command.rs` | `clear_unconfirmed`: 1 durable_state; `note_lint_skipped`: 1 durable_state; `resolve`: 1 durable_state; `test_command_gate`: 2 durable_state; `test_command_resume`: 1 durable_state | (event via helper), LAWH.DECISION.LOCKED, TASK.GATE.RESOLVED, TEST_COMMAND.CARD.ANSWERED, TEST_COMMAND.LINT.SKIPPED [TEST_COMMAND.CARD.ASKED, TEST_COMMAND.RUN.NOT_DONE, TEST_COMMAND.START.CONFIRMED] |
 | `triage_markers.rs` | `reconcile_triage_marker`: 1 durable_state; `triage_marker_clear`: 1 durable_state; `triage_marker_set`: 1 durable_state | TRIAGE.MARKER.CLEANED |
@@ -256,12 +256,13 @@ acts **Tamma itself** performs outside a turn.
 | `service/accounts.rs` | `account_bind`: 3 durable_state; `account_remove`: 4 durable_state | CONNECTOR.ACCOUNT.CHANGED |
 | `service/forge.rs` | `create_one_pr`: 2 durable_state; `ingest_checks`: 1 durable_state; `merge_one`: 1 durable_state; `reconcile_outbox_row`: 6 durable_state; `upsert_pr`: 1 durable_state | (event via helper), PR.LINK.CHANGED, PR.MERGE.SETTLED, PR.READINESS.CHANGED [CI.ATTEMPT.CHANGED, CI.RERUN.REQUESTED, CONNECTOR.SYNC.COMMITTED, PR.REPLY.POSTED, PR.REVIEW.POSTED] |
 | `service/linear.rs` | `ingest_node`: 1 durable_state | none [CONNECTOR.SYNC.COMMITTED, TASK.ISSUE.SYNCED, TRACKER.LINEAR.PAGE_COMMITTED, TRACKER.MUTATION.SETTLED] |
-| `service/mod.rs` | `mark_auth`: 1 durable_state; `mutate`: 5 durable_state; `open`: 1 fs_write; `recover`: 2 durable_state | CONNECTOR.ACCOUNT.CHANGED, CONNECTOR.MUTATION.ADMITTED, CONNECTOR.MUTATION.SETTLED |
+| `service/mod.rs` | `mark_auth`: 1 durable_state; `migrate_account`: 1 durable_state; `mutate`: 5 durable_state; `open`: 1 fs_write; `recover`: 2 durable_state | CONNECTOR.ACCOUNT.CHANGED, CONNECTOR.MUTATION.ADMITTED, CONNECTOR.MUTATION.SETTLED |
 | `service/publish.rs` | `linear_doc_publish`: 2 durable_state; `linear_doc_reconcile`: 3 durable_state; `publish_create`: 1 durable_state; `publish_update`: 1 durable_state; `push_update`: 1 durable_state; `retain_proposal`: 2 durable_state | (event via helper) [TRACKER.LINEAR.DOCUMENT_CHANGED] |
 | `service/stacks.rs` | `save_legs`: 2 durable_state; `stack_create`: 2 durable_state | BRANCH_STACK.STATE.CHANGED [BRANCH_STACK.MERGE.PROGRESSED, PR.LINK.CHANGED] |
 | `stack.rs` | `restack_leg`: 4 fs_write | none |
 | `testing/juice.rs` | `<module>`: 1 network | none |
 | `vault.rs` | `prune`: 2 fs_write; `secure_dir`: 3 fs_write; `stage`: 3 fs_write | none |
+| `vault/keychain.rs` | `write_index`: 3 fs_write | none |
 
 ## Cloud client: auth, device keys, sync
 
@@ -357,6 +358,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
+| `decisions/keychain.rs` | `record`: 4 fs_write | none |
 | `ipc/gateway/mod.rs` | `<module>`: 1 network; `gateway_rpc_ws`: 1 network; `listen`: 1 network | none |
 | `ipc/gateway/peer_relay.rs` | `<module>`: 1 network; `send_peer_via_relay`: 1 network | none |
 | `ipc/gateway/relay.rs` | `<module>`: 1 network; `connect`: 1 network | none |
@@ -367,6 +369,8 @@ acts **Tamma itself** performs outside a turn.
 | `logging.rs` | `open_log`: 2 fs_write | none |
 | `mcp_servers.rs` | `save`: 3 fs_write | none [MCP.OAUTH.DISCONNECTED, MCP.OAUTH.STARTED, MCP.SERVER.ADDED, MCP.SERVER.DISABLED, MCP.SERVER.ENABLED, MCP.SERVER.REMOVED, …] |
 | `parent_watch.rs` | `unpublish_own_pid`: 1 fs_write | none |
+| `secrets.rs` | `create_private_dir`: 2 fs_write; `delete_once`: 2 fs_write; `remove`: 1 fs_write; `secure_dir`: 4 fs_write; `startup_sweep`: 3 fs_write; `write_delivery`: 1 fs_write; `write_owner_only`: 4 fs_write | none [SECRET.REQUEST.CLOSED, SECRET.REQUEST.OPENED, SECRET.STORE.COMPLETED, SECRET.STORE.FAILED] |
+| `secrets/targets.rs` | `restore`: 1 fs_write; `write`: 4 fs_write | none |
 | `storage/walk.rs` | `remove_item`: 3 fs_write; `truncate_log`: 1 fs_write | (event via helper) |
 
 ## CLI
@@ -375,6 +379,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
+| `secrets_guard.rs` | `install_hook`: 3 fs_write | none |
 | `session.rs` | `open_lock_file`: 1 fs_write | none |
 
 ## Desktop shell: daemon service, CLI install, project create, consent, connectors

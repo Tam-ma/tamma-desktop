@@ -419,8 +419,6 @@ pub struct Dial {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<Seq>,
-    #[serde(rename = "documentType", skip_serializing_if = "Option::is_none")]
-    pub document_type: Option<String>,
 }
 
 impl Dial {
@@ -429,35 +427,20 @@ impl Dial {
             value: DEFAULT_DIAL,
             source: "default".into(),
             seq: None,
-            document_type: None,
         }
     }
 }
 
-/// Extracts a dial update from an event, if it is one for `document_type`.
-pub fn dial_from_event(event: &StoredEvent, document_type: Option<&str>) -> Option<Dial> {
-    if event.event_type.as_str() == GOVERNANCE_POLICY_EVENT {
-        if document_type.is_some() {
-            return None;
-        }
-        let value = event.payload.get("value").and_then(Value::as_u64)?;
-        let value = u8::try_from(value)
-            .ok()
-            .filter(|v| DIAL_RANGE.contains(v))?;
-        return Some(Dial {
-            value,
-            source: "daemon".into(),
-            seq: Some(event.seq),
-            document_type: None,
-        });
-    }
-    if event.event_type.as_str() != POLICY_EVENT
-        || event.payload.get("policy").and_then(Value::as_str) != Some(DIAL_POLICY)
-    {
-        return None;
-    }
-    let scope = event.payload.get("document_type").and_then(Value::as_str);
-    if scope != document_type {
+/// Extracts a global dial update from an event. Events scoped to one document type (written
+/// before per-action custom levels were removed) are ignored.
+pub fn dial_from_event(event: &StoredEvent) -> Option<Dial> {
+    let is_policy = event.event_type.as_str() == POLICY_EVENT
+        && event.payload.get("policy").and_then(Value::as_str) == Some(DIAL_POLICY)
+        && event
+            .payload
+            .get("document_type")
+            .is_none_or(Value::is_null);
+    if event.event_type.as_str() != GOVERNANCE_POLICY_EVENT && !is_policy {
         return None;
     }
     let value = event.payload.get("value").and_then(Value::as_u64)?;
@@ -468,7 +451,6 @@ pub fn dial_from_event(event: &StoredEvent, document_type: Option<&str>) -> Opti
         value,
         source: "daemon".into(),
         seq: Some(event.seq),
-        document_type: document_type.map(str::to_owned),
     })
 }
 
@@ -489,84 +471,34 @@ fn has_workflows(client: &Client) -> bool {
         .is_some_and(|a| a.capabilities.features.iter().any(|f| f == "workflows"))
 }
 
-/// Reads the effective dial (global, or a per-document override falling back to global).
-/// Uses `governance.dial.get` as the single source of truth when workflows are enabled.
-pub async fn read_dial(client: &mut Client, document_type: Option<&str>) -> Result<Dial, CliError> {
+/// Reads the effective (global) dial. Uses `governance.dial.get` as the single source of truth
+/// when workflows are enabled.
+pub async fn read_dial(client: &mut Client) -> Result<Dial, CliError> {
     if has_workflows(client) {
         if let Ok(v) = client.call("governance.dial.get", json!({})).await {
-            let global_val = v["value"]
+            let value = v["value"]
                 .as_u64()
                 .and_then(|n| u8::try_from(n).ok())
                 .filter(|n| DIAL_RANGE.contains(n))
                 .unwrap_or(DEFAULT_DIAL);
             let generation = v["policy_generation"].as_u64().unwrap_or(0);
-            let global = Dial {
-                value: global_val,
+            return Ok(Dial {
+                value,
                 source: if generation > 0 { "daemon" } else { "default" }.into(),
                 seq: None,
-                document_type: None,
-            };
-            if let Some(dt) = document_type {
-                if let Some(overrides) = v
-                    .pointer("/policy/documentOverrides")
-                    .or_else(|| v.pointer("/policy/document_overrides"))
-                    .and_then(Value::as_array)
-                {
-                    for row in overrides {
-                        let key = row
-                            .get("documentType")
-                            .or_else(|| row.get("document_type"))
-                            .and_then(Value::as_str);
-                        if key == Some(dt) {
-                            if let Some(val) = row
-                                .get("autonomy")
-                                .and_then(Value::as_u64)
-                                .and_then(|n| u8::try_from(n).ok())
-                                .filter(|n| DIAL_RANGE.contains(n))
-                            {
-                                return Ok(Dial {
-                                    value: val,
-                                    source: "daemon".into(),
-                                    seq: None,
-                                    document_type: Some(dt.to_owned()),
-                                });
-                            }
-                        }
-                    }
-                }
-                // Check legacy scoped event for non-contract document types.
-                let mut scoped = None;
-                replay_pages(client, policy_filter()?, Seq::ZERO, None, None, |page| {
-                    for e in &page.events {
-                        if let Some(d) = dial_from_event(e, Some(dt)) {
-                            scoped = Some(d);
-                        }
-                    }
-                })
-                .await?;
-                if let Some(d) = scoped {
-                    return Ok(d);
-                }
-            }
-            return Ok(global);
+            });
         }
     }
     let mut global = None;
-    let mut scoped = None;
     replay_pages(client, policy_filter()?, Seq::ZERO, None, None, |page| {
         for e in &page.events {
-            if let Some(d) = dial_from_event(e, None) {
+            if let Some(d) = dial_from_event(e) {
                 global = Some(d);
-            }
-            if let Some(dt) = document_type {
-                if let Some(d) = dial_from_event(e, Some(dt)) {
-                    scoped = Some(d);
-                }
             }
         }
     })
     .await?;
-    Ok(scoped.or(global).unwrap_or_else(Dial::default_value))
+    Ok(global.unwrap_or_else(Dial::default_value))
 }
 
 /// Builds the `command.submit` params for one event with a fresh UUIDv7 receipt id.
@@ -587,11 +519,7 @@ pub fn submit_params(
 
 /// Submits a pending automation-level change request (`governance.dial.request`) that Tamma
 /// Desktop presents as an approval card (`Allow` / `Deny`). Never mutates policy directly.
-pub async fn request_dial_change(
-    client: &mut Client,
-    value: u8,
-    document_type: Option<&str>,
-) -> Result<Value, CliError> {
+pub async fn request_dial_change(client: &mut Client, value: u8) -> Result<Value, CliError> {
     if !DIAL_RANGE.contains(&value) {
         return Err(CliError::usage(format!(
             "dial must be between {} and {} (got {value})",
@@ -600,91 +528,12 @@ pub async fn request_dial_change(
         )));
     }
     let command_id = CommandId::generate().to_string();
-    let mut params = json!({
+    let params = json!({
         "value": value,
         "surface": "cli",
         "command_id": command_id,
     });
-    if let Some(dt) = document_type {
-        params["document_type"] = json!(dt);
-    }
     Ok(client.call("governance.dial.request", params).await?)
-}
-
-/// Persists a new autonomy dial value through the daemon (`governance.dial.set`).
-pub async fn set_dial(
-    client: &mut Client,
-    value: u8,
-    document_type: Option<&str>,
-) -> Result<Value, CliError> {
-    if !DIAL_RANGE.contains(&value) {
-        return Err(CliError::usage(format!(
-            "dial must be between {} and {} (got {value})",
-            DIAL_RANGE.start(),
-            DIAL_RANGE.end()
-        )));
-    }
-    if has_workflows(client) {
-        if let Some(dt) = document_type {
-            let current = client.call("governance.dial.get", json!({})).await?;
-            let mut overrides = current
-                .pointer("/policy/documentOverrides")
-                .or_else(|| current.pointer("/policy/document_overrides"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if let Some(existing) = overrides.iter_mut().find(|row| {
-                row.get("documentType")
-                    .or_else(|| row.get("document_type"))
-                    .and_then(Value::as_str)
-                    == Some(dt)
-            }) {
-                existing["autonomy"] = json!(value);
-            } else {
-                overrides.push(json!({"documentType": dt, "autonomy": value}));
-            }
-            let command_id = CommandId::generate().to_string();
-            match client
-                .call(
-                    "governance.dial.set",
-                    json!({
-                        "document_overrides": overrides,
-                        "surface": "cli",
-                        "command_id": command_id,
-                    }),
-                )
-                .await
-            {
-                Ok(v) => return Ok(v),
-                Err(e) if e.rpc().is_some_and(|r| r.code == -32602) => {
-                    // Non-contract document type key; fall through to legacy scoped event.
-                }
-                Err(e) => return Err(CliError::from(e)),
-            }
-        } else {
-            let command_id = CommandId::generate().to_string();
-            return Ok(client
-                .call(
-                    "governance.dial.set",
-                    json!({
-                        "value": value,
-                        "surface": "cli",
-                        "command_id": command_id,
-                    }),
-                )
-                .await?);
-        }
-    }
-    let mut payload = json!({"policy": DIAL_POLICY, "value": value, "source": "cli"});
-    if let Some(dt) = document_type {
-        payload["document_type"] = json!(dt);
-    }
-    let mut event = NewEvent::new(EventType::parse(POLICY_EVENT)?, payload);
-    if let Some(dt) = document_type {
-        event = event.with_tag("documentType", dt)?;
-    }
-    let (_, params) = submit_params(event, None)?;
-    Ok(client.call("command.submit", params).await?)
 }
 
 /// A human decision on a pending approval.
@@ -868,19 +717,20 @@ mod tests {
             POLICY_EVENT,
             json!({"policy": DIAL_POLICY, "value": 70, "document_type": "prd"}),
         );
-        assert_eq!(dial_from_event(&global, None).unwrap().value, 92);
-        assert!(dial_from_event(&global, Some("prd")).is_none());
-        assert_eq!(dial_from_event(&scoped, Some("prd")).unwrap().value, 70);
-        assert!(dial_from_event(&scoped, None).is_none());
+        assert_eq!(dial_from_event(&global).unwrap().value, 92);
+        assert!(
+            dial_from_event(&scoped).is_none(),
+            "per-document levels were removed"
+        );
         let zero = event(7, POLICY_EVENT, json!({"policy": DIAL_POLICY, "value": 0}));
-        assert_eq!(dial_from_event(&zero, None).unwrap().value, 0);
+        assert_eq!(dial_from_event(&zero).unwrap().value, 0);
         let out_of_range = event(
             8,
             POLICY_EVENT,
             json!({"policy": DIAL_POLICY, "value": 101}),
         );
-        assert!(dial_from_event(&out_of_range, None).is_none());
+        assert!(dial_from_event(&out_of_range).is_none());
         let negative = event(9, POLICY_EVENT, json!({"policy": DIAL_POLICY, "value": -1}));
-        assert!(dial_from_event(&negative, None).is_none());
+        assert!(dial_from_event(&negative).is_none());
     }
 }

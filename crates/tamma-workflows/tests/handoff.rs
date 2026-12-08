@@ -635,7 +635,8 @@ fn project_create_makes_a_git_repository_only_when_asked() {
     assert!(!f.h.base.join("Asked").exists());
 }
 
-/// Sets one action's level (`min`) or turns it off, keeping the rest of the policy.
+/// Saves one action's level (`min`) or an "off" the way an older Tamma did (now ignored),
+/// keeping the rest of the policy.
 fn set_action(f: &Fx, key: &str, min: Option<u8>, enabled: Option<bool>) {
     let conn =
         rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
@@ -660,38 +661,44 @@ fn set_action(f: &Fx, key: &str, min: Option<u8>, enabled: Option<bool>) {
 }
 
 #[test]
-fn project_create_with_git_waits_on_git_init_alone() {
+fn project_create_with_git_is_decided_on_built_in_levels_not_saved_ones() {
     let f = fx();
-    // The dial is high enough for project_create itself; only git.init holds it back.
+    // At 90 both project_create (85) and git.init (25) run by themselves.
     f.wf.governance_dial_set(json!({"value": 90}), "local:test")
         .unwrap();
+    // A per-action level saved by an older Tamma neither holds git.init back...
     set_action(&f, "git.init", Some(100), None);
-    let plain = turn(&f, "web", "project_create", json!({"title": "Free"}));
-    assert_eq!(plain["status"], "completed", "{plain}");
-    let asked = turn(
+    let held = turn(
         &f,
         "web",
         "project_create",
         json!({"title": "Held", "git": true}),
     );
-    assert_eq!(asked["status"], "approval_required", "{asked}");
-    assert_eq!(asked["action_key"], "tool:git.init", "{asked}");
-    assert!(!f.h.base.join("Held").exists());
-
-    // Turned off: refused, and the key says why.
+    assert_eq!(held["status"], "completed", "{held}");
+    assert!(f.h.base.join("Held/.git").exists(), "{held}");
+    // ...nor does a saved "off" refuse it: custom levels are ignored.
     set_action(&f, "git.init", None, Some(false));
-    let denied = turn(
+    let off = turn(
         &f,
         "web",
         "project_create",
         json!({"title": "Off", "git": true}),
     );
-    assert_eq!(denied["status"], "denied", "{denied}");
-    assert_eq!(denied["action_key"], "tool:git.init", "{denied}");
-    assert!(!f.h.base.join("Off").exists());
-    // Without `git` the same call still runs.
-    let free = turn(&f, "web", "project_create", json!({"title": "Free-too"}));
-    assert_eq!(free["status"], "completed", "{free}");
+    assert_eq!(off["status"], "completed", "{off}");
+    assert!(f.h.base.join("Off/.git").exists(), "{off}");
+    // ...and a saved low level never lets the call run below its built-in level.
+    set_action(&f, "git.init", Some(0), None);
+    set_action(&f, "project.create", Some(0), None);
+    f.wf.governance_dial_set(json!({"value": 84}), "local:test")
+        .unwrap();
+    let asked = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Asked", "git": true}),
+    );
+    assert_eq!(asked["status"], "approval_required", "{asked}");
+    assert!(!f.h.base.join("Asked").exists());
 }
 
 #[test]

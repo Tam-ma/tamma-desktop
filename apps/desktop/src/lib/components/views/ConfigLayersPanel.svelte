@@ -1,16 +1,15 @@
 <!--
-  D9-4 daemon-side Config Studio rail: the 4-layer catalog as tammad resolves
-  it with per-field provenance badges, validation of the current TOML by
-  tammad (`config.validate`, line-numbered), a step-by-step dry-run routing
-  walk (`provider.routing.simulate`) and the Legacy Export v1 importer.
+  D9-4 Settings → Advanced → Where each value comes from: the 4-layer catalog
+  as Tamma resolves it with per-field provenance badges, and validation of the
+  current TOML (`config.validate`, line-numbered). The routing preview lives on
+  AI accounts → When one runs out; importing lives on its own page.
 -->
 <script lang="ts">
   import { fromToml } from "../../config/studio";
   import { untrack } from "svelte";
-  import { LAYER_LABEL, LAYERS, normalizeProvenance, normalizeResolved, normalizeSimulation, normalizeValidation, PROVENANCE_FIELDS, type Provenance, type ResolvedConfig, type RouteSimulation, type ValidationResult } from "../../config/layers";
+  import { LAYER_LABEL, LAYERS, normalizeProvenance, normalizeResolved, normalizeValidation, PROVENANCE_FIELDS, type Provenance, type ResolvedConfig, type ValidationResult } from "../../config/layers";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
-  import LegacyImportModal from "./LegacyImportModal.svelte";
 
   let { toml }: { toml: string } = $props();
   let resolved = $state<ResolvedConfig | null>(null);
@@ -18,10 +17,6 @@
   let validation = $state<ValidationResult | null>(null);
   let validating = $state(false);
   let error = $state<string | null>(null);
-  let sim = $state<RouteSimulation | null>(null);
-  let simRole = $state("coder");
-  let simStep = $state(0);
-  let importOpen = $state(false);
 
   async function load(): Promise<void> {
     try {
@@ -59,15 +54,6 @@
     }
   }
 
-  async function simulate(): Promise<void> {
-    try {
-      sim = normalizeSimulation(await daemon.request("daemon_call", { op: { op: "routing_simulate", role: simRole } }));
-      simStep = 0;
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
-    }
-  }
-  const current = $derived(sim ? (sim.steps[simStep] ?? null) : null);
 </script>
 
 <section class="card p-4" aria-label="Layers and provenance" data-testid="config-layers">
@@ -108,33 +94,3 @@
   </div>
   {#if error}<p class="mt-2 text-xs text-warn" role="alert">{error}</p>{/if}
 </section>
-
-<section class="card p-4" aria-label="Dry-run routing" data-testid="dry-run">
-  <h3 class="mb-2 flex items-center gap-1.5 text-sm font-semibold"><Icon name="route" size={14} class="text-faint" />Dry-run routing</h3>
-  <div class="flex items-center gap-2">
-    <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={simRole} aria-label="Role to simulate" data-testid="layers-sim-role">
-      <option value="coder">coder</option><option value="reviewer">reviewer</option><option value="planner">planner</option>
-    </select>
-    <button type="button" class="btn btn-sm" onclick={() => void simulate()} data-testid="layers-simulate">Simulate</button>
-  </div>
-  {#if sim && current}
-    <div class="mt-2 rounded-lg bg-surface-2 p-2 text-xs" data-testid="dry-run-step">
-      <p class="text-2xs text-faint">Step {simStep + 1} of {sim.steps.length} · position {current.position}</p>
-      <p class="font-medium">{current.account} <span class="font-mono text-2xs text-muted">{current.model}</span></p>
-      <p class={current.chosen ? "text-accent-2" : current.eligible ? "text-ok" : "text-faint"}>{current.chosen ? "Selected — routing stops here" : current.eligible ? "Eligible" : `Skipped: ${current.reasons.join(", ") || "excluded"}`}</p>
-    </div>
-    <div class="mt-2 flex gap-1.5">
-      <button type="button" class="btn btn-sm" disabled={simStep === 0} onclick={() => (simStep -= 1)} data-testid="layers-sim-back">Back</button>
-      <button type="button" class="btn btn-sm" disabled={simStep >= sim.steps.length - 1} onclick={() => (simStep += 1)} data-testid="layers-sim-next">Next step</button>
-      <span class="ml-auto self-center text-2xs text-faint">{sim.status}</span>
-    </div>
-  {/if}
-</section>
-
-<section class="card p-4" aria-label="Legacy import">
-  <h3 class="mb-1 text-sm font-semibold">Legacy Export v1</h3>
-  <p class="mb-2 text-xs text-muted">Bring projects, roles and settings from a signed v1 export.</p>
-  <button type="button" class="btn btn-sm" onclick={() => (importOpen = true)} data-testid="layers-import"><Icon name="upload" size={13} />Import…</button>
-</section>
-
-<LegacyImportModal bind:open={importOpen} />

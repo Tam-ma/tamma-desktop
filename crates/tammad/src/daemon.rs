@@ -118,6 +118,10 @@ pub struct DaemonConfig {
     /// Inject the `tamma mcp` control-plane bridge into every provider turn when
     /// `providers.default_mcp_servers` is empty and the `tamma` CLI can be located (Wave 13D).
     pub inject_tamma_mcp: bool,
+    /// Secret providers: this computer's keychain (writable) and 1Password (read-only). Shared
+    /// by connector credentials, the Fast decisions key, account credentials and secret
+    /// requests.
+    pub secrets: Arc<tamma_secrets::SecretRegistry>,
     /// The bundled `tamma` CLI that the default-on pre-commit secret check runs in local
     /// projects (default: the `tamma` next to this executable, never `PATH` or
     /// `TAMMA_CLI_BIN`). `None` installs no hook.
@@ -257,6 +261,13 @@ impl DaemonConfig {
         }
         // A test binary never reaches the real keychain: its secrets stay in memory.
         let test_harness = tamma_core::os_keychain::is_test_harness();
+        // Secret providers (this computer's keychain through `os_store`, and 1Password), shared
+        // by connector credentials, the Fast-decisions key, account keys and secret requests.
+        let secrets = Arc::new(crate::secret_providers::registry(
+            &secret_scope(&state_root),
+            test_harness,
+        ));
+        connectors.secrets = Some(secrets.clone());
         let env_secrets: Arc<dyn tamma_providers::env_secrets::EnvSecretStore> = if test_harness {
             Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default())
         } else {
@@ -310,6 +321,7 @@ impl DaemonConfig {
             providers: tamma_providers::HubConfig {
                 env_secrets,
                 sign_in_keychain,
+                secrets: Some(secrets.clone()),
                 ..tamma_providers::HubConfig::for_state_root(&state_root)
             },
             // Placeholder registry on the config template; `tammad::start` always binds
@@ -349,9 +361,17 @@ impl DaemonConfig {
             sandbox_probe: default_sandbox_probe(),
             sandbox_home: default_sandbox_home(),
             brain,
+            secrets,
             state_root,
         }
     }
+}
+
+/// Separates Tamma's keychain entries per state folder (a short hash of its path).
+pub fn secret_scope(root: &StateRoot) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(root.path().as_os_str().as_encoded_bytes());
+    hex::encode(&digest[..8])
 }
 
 fn default_sandbox_probe() -> Option<PathBuf> {
@@ -392,12 +412,22 @@ fn start_keychain_check(
     let jev = config.connectors.vault.is_none() && config.decision_vault.is_none();
     let env = config.providers.env_secrets.backend() == "os-keychain";
     let saqr = config.saqr.root_key.is_none() && config.saqr_vault.is_none();
-    if !(jev || env || saqr) {
+    // Entries Tamma's secret providers saved (`tamma_secrets`): only with the OS keychain.
+    let secrets = (!tamma_core::os_keychain::is_test_harness())
+        .then(|| format!("{}:", secret_scope(&config.state_root)));
+    if !(jev || env || saqr || secrets.is_some()) {
         return false;
     }
     let scope = crate::decisions::keychain::scope(config.state_root.path());
     let check = move || {
-        crate::keychain_acl::sweep_login(&scope, jev.then_some(consent), saqr, env, unattended);
+        crate::keychain_acl::sweep_login(
+            &scope,
+            jev.then_some(consent),
+            saqr,
+            env,
+            secrets.as_deref(),
+            unattended,
+        );
     };
     let then = move || {
         if let (true, Some(service)) = (load, decisions) {
@@ -608,6 +638,35 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     pty.set_event_sink(crate::ipc::terminal_event_sink(store.clone()));
     server_state.pty = pty;
     server_state.workspace = workspace;
+    server_state.secret_registry = config.secrets.clone();
+    {
+        let store = store.clone();
+        let registry = config.secrets.clone();
+        let files = config.state_root.path().join("secrets").join("delivery");
+        let secrets = tokio::task::spawn_blocking(move || {
+            Arc::new(crate::secrets::SecretRequests::new(
+                files,
+                store,
+                registry,
+                Arc::new(crate::secrets::targets::SystemRunner),
+            ))
+        })
+        .await
+        .map_err(|e| StartError::Publish(std::io::Error::other(e.to_string())))?;
+        server_state.turns.set_tool_observer(secrets.clone());
+        let sweeper = secrets.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tick.tick() => sweeper.sweep(),
+                }
+            }
+        });
+        server_state.secrets = Some(secrets);
+    }
     let mut provider_config = config.providers.clone();
     if config.inject_tamma_mcp && provider_config.default_mcp_servers.is_empty() {
         let cli = resolve_tamma_cli(
@@ -1538,6 +1597,12 @@ async fn open_connectors(
             wf.set_design_service(svc.juice().clone());
         }
         let report = svc.recover()?;
+        // Move older file credentials into the keychain; failures leave them working.
+        match svc.migrate_credentials() {
+            Ok(0) => {}
+            Ok(moved) => tracing::info!(moved, "connector credentials moved to the keychain"),
+            Err(e) => tracing::warn!(code = ?e.code, "moving connector credentials to the keychain failed"),
+        }
         svc.flush();
         Ok::<_, tamma_connectors::ConnectorError>((svc, report))
     })

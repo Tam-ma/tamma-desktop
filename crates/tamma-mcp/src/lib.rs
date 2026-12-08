@@ -630,6 +630,59 @@ pub static TOOLS: &[ToolDef] = &[
         ],
         route: |_| "mcp.call",
     },
+    ToolDef {
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: true,
+        name: "tamma_request_secret",
+        description: "Ask the user for one secret (token, password, API key) in a private card in Tamma; never ask in chat. You never see the value. Default: a single-use `secret_ref` for a Tamma tool. `delivery: file`: an owner-only file for exactly ONE command that reads it through stdin (`gh secret set NAME < FILE`), deleted when that command finishes. To save it somewhere instead, give `target` (github_secret, github_env_secret, cloudflare_secret, keychain, file) and `name`; Tamma saves it and you get only the outcome.",
+        args: &[
+            req("label", "Card title, e.g. 'Cloudflare API token'."),
+            req("reason", "What it is for and where to get it."),
+            s("url", "https link to the page where the user can get it."),
+            s("placeholder", "Input hint, e.g. 'ghp_…'."),
+            s("delivery", "secret_ref (default) or file."),
+            s("target", "Save to: github_secret, github_env_secret, cloudflare_secret, keychain or file."),
+            s("name", "Secret name at the target, e.g. API_TOKEN."),
+            s("repo", "GitHub repository owner/name."),
+            s("org", "GitHub organization (github_secret without repo)."),
+            s("environment", "GitHub environment, or Cloudflare environment."),
+            s("worker", "Cloudflare Worker name."),
+            s("path", "Project file for target file, e.g. .env.local (must be git-ignored)."),
+            s("client_request_id", "Retry key: the same key returns the same request."),
+            Arg {name: "timeout_ms", description: "How long to wait for the user.", ..LIMIT},
+        ],
+        route: |_| "orc.agent.secret.request",
+    },
+    ToolDef {
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: true,
+        name: "tamma_store_secret",
+        description: "Save a secret you hold as a single-use `secret_ref` to a target (github_secret, github_env_secret, cloudflare_secret, keychain, file). The user approves in a private card; the value is piped through stdin only. You get only the outcome.",
+        args: &[
+            req("secret_ref", "The single-use ref from tamma_request_secret."),
+            req("target", "github_secret, github_env_secret, cloudflare_secret, keychain or file."),
+            req("name", "Secret name at the target."),
+            s("repo", "GitHub repository owner/name."),
+            s("org", "GitHub organization."),
+            s("environment", "GitHub or Cloudflare environment."),
+            s("worker", "Cloudflare Worker name."),
+            s("path", "Project file for target file."),
+            s("reason", "Why, shown on the card."),
+            Arg {name: "timeout_ms", description: "How long to wait for the user.", ..LIMIT},
+        ],
+        route: |_| "orc.agent.secret.store_to",
+    },
+];
+
+const DELIVERIES: &[&str] = &["secret_ref", "file"];
+const TARGETS: &[&str] = &[
+    "github_secret",
+    "github_env_secret",
+    "cloudflare_secret",
+    "keychain",
+    "file",
 ];
 
 fn valid_help_options(v: &Value) -> bool {
@@ -700,6 +753,12 @@ impl ToolDef {
             let ty = match a.ty {
                 ArgType::Str if a.name == "mode" => {
                     json!({"type":"string","enum":["auto","queue","steer"]})
+                }
+                ArgType::Str if a.name == "delivery" => {
+                    json!({"type":"string","enum": DELIVERIES, "description": a.description})
+                }
+                ArgType::Str if a.name == "target" => {
+                    json!({"type":"string","enum": TARGETS, "description": a.description})
                 }
                 ArgType::Str => json!({"type": "string", "description": a.description}),
                 ArgType::Int => {
@@ -776,12 +835,17 @@ impl ToolDef {
                 ArgType::Str if k == "mode" => {
                     matches!(v.as_str(), Some("auto" | "steer" | "queue"))
                 }
+                ArgType::Str if k == "delivery" => {
+                    v.as_str().is_some_and(|s| DELIVERIES.contains(&s))
+                }
+                ArgType::Str if k == "target" => v.as_str().is_some_and(|s| TARGETS.contains(&s)),
                 ArgType::Str => v.as_str().is_some_and(|s| {
                     !s.is_empty()
                         && s.len()
                             <= match k.as_str() {
                                 "text" | "comment" => 32768,
                                 "message" => 16384,
+                                "reason" | "url" => 2048,
                                 "context" => 8000,
                                 "question" => 4000,
                                 _ => 256,
@@ -927,7 +991,16 @@ pub fn scrub(v: Value) -> Value {
         Value::Object(m) => Value::Object(
             m.into_iter()
                 .map(|(k, v)| {
-                    let v = if sensitive_key(&k) && !v.is_null() && !v.is_boolean() {
+                    // A single-use secret handle is not a secret: the agent must receive it.
+                    let handle = k == "secret_ref"
+                        && v.as_str().is_some_and(|s| {
+                            s.strip_prefix("secret-ref:").is_some_and(|h| {
+                                h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                        });
+                    let v = if handle {
+                        v
+                    } else if sensitive_key(&k) && !v.is_null() && !v.is_boolean() {
                         json!(tamma_core::redact::REDACTED)
                     } else {
                         scrub(v)
@@ -1562,6 +1635,45 @@ mod tests {
         assert_eq!(
             prov.plan(&json!({"instance_id": "c"})).unwrap().0,
             "provider.account.status"
+        );
+    }
+
+    #[test]
+    fn secret_tools_route_and_keep_only_the_handle() {
+        let t = tool("tamma_request_secret").unwrap();
+        let (m, p) = t
+            .plan(&json!({"label": "Token", "reason": "Deploy", "delivery": "file"}))
+            .unwrap();
+        assert_eq!(m, "orc.agent.secret.request");
+        assert_eq!(p["delivery"], "file");
+        assert!(t
+            .plan(&json!({"label": "x", "reason": "y", "delivery": "chat"}))
+            .is_err());
+        assert!(
+            t.plan(&json!({"label": "x", "reason": "y", "value": "pasted"}))
+                .is_err(),
+            "no paste path"
+        );
+        assert!(t
+            .plan(&json!({"label": "x", "reason": "y", "target": "s3"}))
+            .is_err());
+        let st = tool("tamma_store_secret").unwrap();
+        assert_eq!(
+            st.plan(&json!({"secret_ref": "secret-ref:ab", "target": "keychain", "name": "K"}))
+                .unwrap()
+                .0,
+            "orc.agent.secret.store_to"
+        );
+        // Agent profile only; never offered without an agent token.
+        assert!(!ToolPolicy::read_only().allows("tamma_request_secret"));
+        assert!(ToolPolicy::agent().allows("tamma_request_secret"));
+        let handle = format!("secret-ref:{}", "a".repeat(32));
+        let v = scrub(json!({"status": "saved", "secret_ref": handle, "secret": "x"}));
+        assert_eq!(v["secret_ref"], handle.as_str());
+        assert_eq!(v["secret"], tamma_core::redact::REDACTED);
+        assert_eq!(
+            scrub(json!({"secret_ref": "raw-value"}))["secret_ref"],
+            tamma_core::redact::REDACTED
         );
     }
 

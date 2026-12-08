@@ -19,7 +19,7 @@ afterEach(() => { cleanup(); usage.reset(); ui.closeView(); vi.restoreAllMocks()
 it("opens provider setup from the empty account list", async () => {
   render(LimitsTab, { now: 1 });
   await fireEvent.click(screen.getByRole("button", { name: "Configure AI providers" }));
-  expect([ui.view, ui.settingsSection, ui.settingsPage]).toEqual(["preferences", "providers", "accounts"]);
+  expect([ui.view, ui.settingsSection, ui.settingsPage]).toEqual(["preferences", "ai-accounts", "accounts"]);
 });
 
 function loadAccounts() {

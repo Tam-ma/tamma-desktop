@@ -635,6 +635,29 @@ mod tests {
         }
     }
 
+    fn outside_commit(dir: &std::path::Path, msg: &str) {
+        let ok = tamma_core::process::Cmd::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-qm",
+                msg,
+            ])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "commit {msg}");
+    }
+
     #[test]
     fn a_push_blocked_against_the_advertised_base_keeps_the_run_branch() {
         let fx = setup_pr_mode();
@@ -650,10 +673,8 @@ mod tests {
         let secret = fx.repo.join(".env");
         std::fs::write(&secret, "test fixture").unwrap();
         git.cmd(&fx.repo).args(["add", ".env"]).run().unwrap();
-        git.cmd(&fx.repo)
-            .args(["commit", "-qm", "fixture addition"])
-            .run()
-            .unwrap();
+        // Plain git, as a person might commit outside Tamma: Tamma's own commits refuse it.
+        outside_commit(&fx.repo, "fixture addition");
         git.cmd(&fx.repo).args(["rm", ".env"]).run().unwrap();
         git.cmd(&fx.repo)
             .args(["commit", "-qm", "fixture removal"])
@@ -701,10 +722,8 @@ mod tests {
         let wt = fx.ws.active_path(&fx.wt_id).unwrap();
         std::fs::write(wt.join(".env"), "test fixture").unwrap();
         git.cmd(&wt).args(["add", ".env"]).run().unwrap();
-        git.cmd(&wt)
-            .args(["commit", "-qm", "fixture addition"])
-            .run()
-            .unwrap();
+        // Plain git, as a person might commit outside Tamma: Tamma's own commits refuse it.
+        outside_commit(&wt, "fixture addition");
         git.cmd(&wt).args(["rm", ".env"]).run().unwrap();
         std::fs::write(wt.join("reviewed.txt"), "reviewed change").unwrap();
         git.cmd(&wt).args(["add", "reviewed.txt"]).run().unwrap();

@@ -1,5 +1,5 @@
 /**
- * Settings → Agents → Environments: labels for the environment access floor.
+ * Settings → Automation → Environments: labels for the environment access floor.
  *
  * Each target Tamma can reach (a connector account, an SSH host, a kube context or a
  * database) gets an environment and two profile flags. Anything without a label counts as

@@ -931,6 +931,30 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-cli/src/secrets_guard.rs",
+      "function": "install_hook",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-cli/src/secrets_guard.rs",
+      "function": "install_hook",
+      "kind": "fs_write",
+      "site": "std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-cli/src/secrets_guard.rs",
+      "function": "install_hook",
+      "kind": "fs_write",
+      "site": "std::fs::write(&hook, \"#!/bin/sh\\n# Added by Tamma: block commits that add a secret.\\nexec tamma secrets check-staged\\n\")?;"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-cli/src/session.rs",
       "function": "open_lock_file",
       "kind": "fs_write",
@@ -1367,6 +1391,14 @@
     },
     {
       "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/service/mod.rs",
+      "function": "migrate_account",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
       "events": [
         "CONNECTOR.MUTATION.ADMITTED",
         "CONNECTOR.MUTATION.SETTLED"
@@ -1605,6 +1637,30 @@
       "function": "stage",
       "kind": "fs_write",
       "site": "let mut opts = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/vault/keychain.rs",
+      "function": "write_index",
+      "kind": "fs_write",
+      "site": "let mut f = std::fs::File::create(&tmp)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/vault/keychain.rs",
+      "function": "write_index",
+      "kind": "fs_write",
+      "site": "match std::fs::remove_file(&path) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/vault/keychain.rs",
+      "function": "write_index",
+      "kind": "fs_write",
+      "site": "std::fs::rename(&tmp, &path)?;"
     },
     {
       "count": 1,
@@ -7640,6 +7696,26 @@
     {
       "count": 1,
       "events": [
+        "TASK.GATE.CANCELLED"
+      ],
+      "file": "crates/tamma-workflows/src/policy.rs",
+      "function": "close_stranded_level_requests",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "POLICY.CUSTOM_LEVELS.DROPPED"
+      ],
+      "file": "crates/tamma-workflows/src/policy.rs",
+      "function": "drop_custom_levels",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
         "POLICY.DIAL.OUT_OF_RANGE",
         "TASK.GATE.CANCELLED"
       ],
@@ -7948,7 +8024,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/service.rs",
       "function": "open",
       "kind": "fs_write",
@@ -8269,6 +8347,38 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tammad/src/decisions/keychain.rs",
+      "function": "record",
+      "kind": "fs_write",
+      "site": "None => match std::fs::remove_file(&self.path) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/decisions/keychain.rs",
+      "function": "record",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/decisions/keychain.rs",
+      "function": "record",
+      "kind": "fs_write",
+      "site": "std::fs::rename(&tmp, &self.path)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/decisions/keychain.rs",
+      "function": "record",
+      "kind": "fs_write",
+      "site": "std::fs::write(&tmp, serde_json::to_vec(r)?)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tammad/src/ipc/gateway/mod.rs",
       "function": "<module>",
       "kind": "network",
@@ -8537,6 +8647,174 @@
       "function": "unpublish_own_pid",
       "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(root.pid_path());"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "create_private_dir",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir(path)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "create_private_dir",
+      "kind": "fs_write",
+      "site": "std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "delete_once",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::set_permissions(path, perms);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "delete_once",
+      "kind": "fs_write",
+      "site": "match std::fs::remove_file(path) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "remove",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_dir(folder);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "secure_dir",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(path)"
+    },
+    {
+      "count": 2,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "secure_dir",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(path)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "secure_dir",
+      "kind": "fs_write",
+      "site": "std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o300))"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "startup_sweep",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_dir_all(&p);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "startup_sweep",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&p);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "startup_sweep",
+      "kind": "fs_write",
+      "site": "std::fs::set_permissions(&self.files_dir, std::fs::Permissions::from_mode(0o700));"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "write_delivery",
+      "kind": "fs_write",
+      "site": "let mut f = std::fs::OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "write_owner_only",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&tmp);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "write_owner_only",
+      "kind": "fs_write",
+      "site": "let mut open = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "write_owner_only",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets.rs",
+      "function": "write_owner_only",
+      "kind": "fs_write",
+      "site": "std::fs::rename(&tmp, path)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets/targets.rs",
+      "function": "restore",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(p);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets/targets.rs",
+      "function": "write",
+      "kind": "fs_write",
+      "site": "if let Ok(existing) = OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets/targets.rs",
+      "function": "write",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&tmp);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets/targets.rs",
+      "function": "write",
+      "kind": "fs_write",
+      "site": "let mut f = OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/secrets/targets.rs",
+      "function": "write",
+      "kind": "fs_write",
+      "site": "std::fs::rename(&tmp, p)"
     },
     {
       "count": 1,

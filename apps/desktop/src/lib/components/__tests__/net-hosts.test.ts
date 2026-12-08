@@ -1,6 +1,6 @@
 /**
  * H6 secret scan in Desktop: the approval card's "Allow and remember", the caller-info
- * card, and Settings → Agents → Sites and secrets. Only the person's clicks send the
+ * card, and Settings → Automation → Sites and secrets. Only the person's clicks send the
  * `governance_hosts_*` ops.
  */
 import { cleanup, render, screen, waitFor } from "@testing-library/svelte";

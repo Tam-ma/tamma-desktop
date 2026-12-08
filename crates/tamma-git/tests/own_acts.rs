@@ -46,6 +46,9 @@ fn a_checkpoint_commit_by_tamma_is_recorded_as_git_commit_without_its_message() 
         vec![
             ("init", "git.init"),
             ("add", "fs.write"),
+            // The secret commit guard reads the staged names and patch before every commit.
+            ("diff", "git.read"),
+            ("diff", "git.read"),
             ("commit", "git.commit"),
             ("status", "git.read"),
         ]

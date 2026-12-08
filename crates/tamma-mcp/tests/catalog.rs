@@ -62,6 +62,8 @@ fn route(name: &str) -> &'static str {
         "tamma_mcp_list_servers" => "mcp.list_servers",
         "tamma_mcp_list_tools" => "mcp.list_tools",
         "tamma_mcp_call" => "mcp.call",
+        "tamma_request_secret" => "orc.agent.secret.request",
+        "tamma_store_secret" => "orc.agent.secret.store_to",
         _ => panic!("new tool {name} needs a routing expectation"),
     }
 }
@@ -73,7 +75,7 @@ fn every_advertised_tool_routes_its_arguments_and_rejects_invalid_inputs() {
         .handle(json!({"id":1,"method":"tools/list"}))
         .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 40);
+    assert_eq!(tools.len(), 42);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         // Only the Juice tools and a call to an added MCP server may leave this computer, and
@@ -95,6 +97,8 @@ fn every_advertised_tool_routes_its_arguments_and_rejects_invalid_inputs() {
         for (key, spec) in props {
             args[key] = match spec["type"].as_str().unwrap() {
                 "string" if spec["enum"].is_array() => spec["enum"][0].clone(),
+                // A single-use secret handle, the only form the reply keeps unredacted.
+                "string" if key == "secret_ref" => json!(format!("secret-ref:{}", "a".repeat(32))),
                 "string" => json!(format!("fixture-{key}")),
                 "boolean" => json!(false),
                 "integer" => spec["maximum"].clone(),

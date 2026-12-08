@@ -71,6 +71,7 @@ tamma-store = { path = "../../../crates/tamma-store" }
 tamma-brain-client = { path = "../../../crates/tamma-brain-client", features = ["mock"] }
 tamma-decide = { path = "../../../crates/tamma-decide", features = ["test-fixtures"] }
 tamma-connectors = { path = "../../../crates/tamma-connectors", features = ["test-fixtures"] }
+tamma-secrets = { path = "../../../crates/tamma-secrets" }
 tammad = { path = "../../../crates/tammad" }
 tamma-providers = { path = "../../../crates/tamma-providers" }
 tamma-workflows = { path = "../../../crates/tamma-workflows" }
