@@ -368,7 +368,7 @@ pub(crate) struct NewTask {
 
 /// Task kind of the retired "Who should review this work?" question (see
 /// `engine::close_reviewer_question`).
-pub(crate) const REVIEWER_TASK: &str = "reviewer";
+pub const REVIEWER_TASK: &str = "reviewer";
 
 fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str, reason: &str) -> Value {
     if subject["kind"] == crate::done_gates::NOT_DONE {
