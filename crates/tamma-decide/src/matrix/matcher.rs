@@ -3902,6 +3902,32 @@ struct StrippedCommand {
     stripped_wrapper: bool,
     chdir_override: Option<String>,
     repeated_chdir: bool,
+    /// `npm exec --offline -- CMD …` was taken off: `CMD` may be a binary of the project's own
+    /// `node_modules/.bin`, so the command runs code the run may have written
+    /// ([`npm_exec_offline_args`]).
+    npm_exec: bool,
+}
+
+/// Where the command of `npm exec --offline [-q|--no] -- CMD …` starts, after `argv[at] ==
+/// "npm"`: the run's own binaries (or `PATH`'s), never a package fetched from the registry.
+/// `--offline` is required (it refuses any network request) and `--` must end npm's own options;
+/// any other option (`--package`, `--call`, `--yes`, a config like `--registry`) is not read.
+fn npm_exec_offline_args(argv: &[String], at: usize) -> Option<usize> {
+    if argv.get(at + 1).map(String::as_str) != Some("exec") {
+        return None;
+    }
+    let mut offline = false;
+    let mut i = at + 2;
+    while let Some(word) = argv.get(i) {
+        i += 1;
+        match word.as_str() {
+            "--" => return (offline && i < argv.len()).then_some(i),
+            "--offline" => offline = true,
+            "--no" | "-q" | "--quiet" | "--silent" | "-s" => {}
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn split_env_assignment(word: &str) -> Option<(&str, &str)> {
@@ -3967,7 +3993,37 @@ pub fn is_harmless_env_var(name: &str) -> bool {
                 | "PORT"
                 | "NO_UPDATE_NOTIFIER"
                 | "WRANGLER_SEND_METRICS"
+                // How Node's test runner reports from a child run (`child`, `child-v8`): the
+                // output's format only.
+                | "NODE_TEST_CONTEXT"
         )
+}
+
+/// A program that runs a script or inline code of the run's own (`node`, `python3`, `sh` and
+/// the other shells): with a script in the run folder, its command-map forms are
+/// `shell.run.local`, which runs only inside a verified sandbox.
+fn is_local_code_runtime(program: &str) -> bool {
+    matches!(
+        program,
+        "node" | "python" | "python3" | "sh" | "bash" | "zsh" | "dash"
+    )
+}
+
+/// An environment setting in front of a [`is_local_code_runtime`] program inside a verified
+/// sandbox that only the run's own code reads (`NODE_TEST_CONTEXT=child-v8 node --test`,
+/// `DEBUG_RETRIES=1 sh scripts/x.sh`): a plain value, under a name no runtime, loader, shell,
+/// package manager or tool reads to choose what runs, where it reads or writes, or where it
+/// connects. Any name that could, and any value that expands,
+/// keeps the prefix disqualifying, as before ([`super::command_map::env_name_is_inert`]).
+fn is_inert_runtime_env(name: &str, value: &str) -> bool {
+    let plain_value = value.len() <= 256
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b',' | b':' | b'+' | b'@')
+        });
+    plain_value
+        && super::command_map::env_name_is_inert(name)
+        && !is_git_code_exec_env_var(name)
+        && !is_command_value_env_var(name)
 }
 
 /// Git environment variables that redirect config, hooks, diff/pager/editor execution, or repo
@@ -4197,6 +4253,7 @@ fn strip_wrappers_argv(
             stripped_wrapper: false,
             chdir_override: None,
             repeated_chdir: false,
+            npm_exec: false,
         };
     }
 
@@ -4213,6 +4270,7 @@ fn strip_wrappers_argv(
     let mut wrapper_opaque = false;
     let mut chdir_override: Option<String> = None;
     let mut repeated_chdir = false;
+    let mut npm_exec = false;
 
     while i < argv.len() {
         let word = argv[i].as_str();
@@ -4225,6 +4283,17 @@ fn strip_wrappers_argv(
             }
         }
         let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+
+        // `npm exec --offline -- CMD …` runs `CMD` as written (from the project's
+        // `node_modules/.bin` first): the command is `CMD`, floored where it is classified.
+        if base == "npm" {
+            if let Some(at) = npm_exec_offline_args(&argv, i) {
+                npm_exec = true;
+                stripped_wrapper = true;
+                i = at;
+                continue;
+            }
+        }
 
         // `su -c "<cmd>"` (or `su -lc`, `su -ec`, etc.)
         if base == "su" && elevate_set.contains("su -c") {
@@ -4254,6 +4323,7 @@ fn strip_wrappers_argv(
                 if sub.chdir_override.is_none() {
                     sub.chdir_override = chdir_override;
                 }
+                sub.npm_exec |= npm_exec;
                 return sub;
             }
         }
@@ -4517,6 +4587,7 @@ fn strip_wrappers_argv(
         stripped_wrapper,
         chdir_override,
         repeated_chdir,
+        npm_exec,
     }
 }
 
@@ -9826,7 +9897,10 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
             if arg.starts_with('-') {
                 continue;
             }
-            if let Some((k, v)) = split_env_assignment(arg) {
+            // A name only the run's own code reads changes nothing a later program runs.
+            if let Some((k, v)) = split_env_assignment(arg)
+                .filter(|(k, _)| !super::command_map::env_name_is_inert(k))
+            {
                 exported.push((k.to_owned(), v.to_owned()));
             }
         }
@@ -13995,6 +14069,19 @@ fn unknown_value_picks_action(
     if matches!(cmd0, "" | "echo" | "true" | "false" | ":") {
         return Unknown::Nothing;
     }
+    // `export NAME=$(…)`: a value not known here, stored under a name the line typed that no
+    // runtime, loader, shell or tool reads to pick what runs or where ([`is_inert_runtime_env`]
+    // without the value): it picks nothing. Any other word, or a steering name, still picks.
+    if cmd0 == "export"
+        && argv.len() > 1
+        && argv.iter().enumerate().skip(1).all(|(idx, w)| {
+            let name = w.split_once('=').map_or(w.as_str(), |(n, _)| n);
+            let typed = !w.starts_with(['$', '`']) && !flag(words.starts_with_var, idx);
+            typed && w.contains('=') && is_inert_runtime_env(name, "x")
+        })
+    {
+        return Unknown::Nothing;
+    }
     // `printf` takes no option after its format: past a typed format every word is data.
     let data_from = if cmd0 == "printf" && printf_format_is_typed_text(argv, words) {
         2
@@ -14046,6 +14133,18 @@ struct MatcherFormHost<'a> {
 }
 
 impl MatcherFormHost<'_> {
+    /// A read form's operand that names an installed toolchain's own files (`ls
+    /// ~/.nvm/versions/node/`, `cat /usr/include/stdio.h`): every path it can be is
+    /// `fs.read.toolchain`, never a secret. The form then matches, and the read-path pass raises
+    /// the part to `fs.read.toolchain` (20); any other path outside the run still fails the form.
+    fn names_toolchain(&self, value: &str) -> bool {
+        !value.is_empty()
+            && !value.starts_with('-')
+            && !has_glob_meta(value)
+            && classify_read(self.matrix, self.eff_ctx, value, &super::ShippedLevels).action_id
+                == "fs.read.toolchain"
+    }
+
     fn repo_top_for_cwd(&self, allow_read_roots: bool) -> Option<PathBuf> {
         if allow_read_roots {
             if let Some(cwd) = self.eff_ctx.cwd.as_deref() {
@@ -14148,7 +14247,10 @@ impl MatcherFormHost<'_> {
 impl FormValidationHost for MatcherFormHost<'_> {
     fn validate_arg(&self, kind: &ArgKind, value: &str, read_only: bool) -> bool {
         match kind {
-            ArgKind::PathInProject => self.validate_path_in_project(value, false, false, read_only),
+            ArgKind::PathInProject => {
+                self.validate_path_in_project(value, false, false, read_only)
+                    || (read_only && self.names_toolchain(value))
+            }
             ArgKind::GitConfigFileInProject => {
                 !value.starts_with('-') && self.validate_path_in_project(value, false, true, false)
             }
@@ -14320,6 +14422,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
+            ArgKind::InertEnvAssignment => super::command_map::inert_env_assignment(value),
         }
     }
 
@@ -14592,8 +14695,15 @@ fn classify_bash_segment_inner(
     let raw_argv0_full = stripped.argv.first().map(String::as_str).unwrap_or("");
     let raw_cmd0_pre = raw_argv0_full.rsplit(['/', '\\']).next().unwrap_or("");
     let shadowed_by_def = !raw_cmd0_pre.is_empty() && defined_names.contains(raw_cmd0_pre);
+    // A setting for a program that runs the run's own code in a verified sandbox
+    // ([`is_inert_runtime_env`]) changes only what that code sees.
+    let runs_own_code = ctx.sandbox_verified
+        && !stripped.stripped_wrapper
+        && is_local_code_runtime(raw_cmd0_pre)
+        && raw_argv0_full == raw_cmd0_pre;
     let has_non_harmless_env = stripped.env_assignments.iter().any(|(k, v)| {
         !is_harmless_env_var(k)
+            && !(runs_own_code && is_inert_runtime_env(k, v))
             && !is_safe_read_ifs_prefix(
                 raw_cmd0_pre,
                 raw_argv0_full,
@@ -15047,7 +15157,9 @@ fn classify_bash_segment_inner(
         || opt_inject
         || peeled_git_unsafe
         || git_remote_disqualified
-        || stripped.saw_nohup;
+        || stripped.saw_nohup
+        // `npm exec` may run a binary of the project's own: only inside a verified sandbox.
+        || (stripped.npm_exec && !eff_ctx.sandbox_verified);
 
     // H6: the secret scan reads every `curl`/`wget` part: where it goes, what it sends that
     // was typed, what rides along, and what Tamma cannot read.
@@ -15260,6 +15372,7 @@ fn classify_bash_segment_inner(
         .iter()
         .filter(|(k, v)| {
             !is_safe_read_ifs_prefix(cmd0, raw_argv0_full, stripped.stripped_wrapper, k, v)
+                && !(runs_own_code && is_inert_runtime_env(k, v))
         })
         .cloned()
         .collect();
@@ -15267,6 +15380,22 @@ fn classify_bash_segment_inner(
         evaluate_env_assignments(matrix, ctx, &eval_envs, stripped.elevated, resolver, depth)
     {
         consider(env_cls);
+    }
+    // `npm exec --offline -- CMD` may run a binary of the project's own `node_modules/.bin`
+    // whatever `CMD` is named: the run's own code, so never less than a local run.
+    if stripped.npm_exec {
+        if let Some(act) = matrix.action_by_id("shell.run.local") {
+            consider(build_classification(
+                matrix,
+                act,
+                resolver,
+                MatchedBy::Rule,
+                0,
+                1,
+                stripped.elevated,
+                false,
+            ));
+        }
     }
 
     // Classify any extra scripts extracted by wrappers (`env -S '...'`, `env --split-string=...`).
