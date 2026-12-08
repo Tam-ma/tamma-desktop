@@ -737,7 +737,9 @@ fn classify(mut e: CliError) -> CliError {
         tammad::CODE_AGENT_FORBIDDEN => Exit::Governance,
         // `jev-reasoning on` for a project whose Tamma settings have errors.
         c if c.starts_with("CONFIG.") => Exit::Config,
-        tammad::CODE_KEYCHAIN_UNAVAILABLE => Exit::Keychain,
+        tammad::CODE_KEYCHAIN_UNAVAILABLE | crate::exit::BRAIN_KEYCHAIN_UNAVAILABLE => {
+            Exit::Keychain
+        }
         "BRAIN.INVALID_INPUT"
         | "BRAIN.UNAUTHORIZED"
         | "BRAIN.FORBIDDEN"
@@ -896,6 +898,10 @@ mod tests {
         };
         assert_eq!(with(tammad::CODE_USER_SESSION_REQUIRED), Exit::Governance);
         assert_eq!(with(tammad::CODE_KEYCHAIN_UNAVAILABLE), Exit::Keychain);
+        assert_eq!(with("DECISION.KEYCHAIN_UNAVAILABLE"), Exit::Keychain);
+        // A device registration that failed on the keychain after sign-in
+        // (`auto_register_error`).
+        assert_eq!(with("BRAIN.KEYCHAIN_UNAVAILABLE"), Exit::Keychain);
         assert_eq!(with("BRAIN.INVALID_INPUT"), Exit::Auth);
         assert_eq!(with("BRAIN.UNREACHABLE"), Exit::Network);
         assert_eq!(with("BRAIN.UNAVAILABLE"), Exit::Network);

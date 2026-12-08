@@ -650,6 +650,22 @@ impl BrainService {
         crate::github_app::seat_key(&session.brain_origin, &session.seat_jwt)
     }
 
+    /// Whether a Tamma account is signed in for the effective Brain origin (never reads or
+    /// returns the seat value).
+    pub fn is_signed_in(&self) -> bool {
+        self.signed_in()
+    }
+
+    /// The current seat value for another Tamma service bound to the same seat (hosted Lawh),
+    /// renewed silently when it is close to expiry. `NotSignedIn` when signed out. Callers
+    /// send it only with a DPoP proof from [`Self::device`] and never log it.
+    pub async fn seat_bearer(&self) -> BrainResult<zeroize::Zeroizing<String>> {
+        if self.current_session()?.is_none() {
+            return Err(BrainClientError::NotSignedIn);
+        }
+        self.seat_auth()?.bearer().await
+    }
+
     /// Stable account identity (`sub` or `user_id`) for the currently signed-in session, if any.
     /// Email-only sessions without a stable subject return `None` so peer verification fails closed.
     /// Never returns tokens.
@@ -710,7 +726,8 @@ impl BrainService {
         };
         let session = self.current_session();
         // A locked keychain reads as signed out, and says so.
-        let keychain_unavailable = matches!(session, Err(BrainClientError::KeychainUnavailable));
+        let mut keychain_unavailable =
+            matches!(session, Err(BrainClientError::KeychainUnavailable));
         let session = session.ok().flatten();
         let entitled = session
             .as_ref()
@@ -727,10 +744,10 @@ impl BrainService {
         // With Tamma AI on, the identity is loaded (made on first use); Free mode reads only
         // the public `device.json`, never the device key. A locked keychain shows the public
         // record too.
-        let device = s
-            .tamma_ai_enabled
-            .then(|| self.device.current().ok())
-            .flatten()
+        let loaded = s.tamma_ai_enabled.then(|| self.device.current());
+        keychain_unavailable |= matches!(loaded, Some(Err(BrainClientError::KeychainUnavailable)));
+        let device = loaded
+            .and_then(Result::ok)
             .map(|d| (d.device_id().to_owned(), d.thumbprint()))
             .or_else(|| self.device.public());
         let route = s.route();
@@ -973,6 +990,9 @@ impl BrainService {
         brain_source: &'static str,
         label: Option<String>,
     ) -> BrainResult<Value> {
+        // The sign-in ends bound to the device key: a locked keychain fails here, before a
+        // browser sign-in is opened.
+        self.device.current()?;
         let vault = self.issuer_vault();
         let login_id = format!("login-{}", uuid::Uuid::new_v4().simple());
         let (start, view) = if client.stored_refresh(vault.as_ref()).is_some() {
@@ -1167,7 +1187,7 @@ impl BrainService {
         Ok(v)
     }
 
-    /// `brain.auth.set_session`. Stores the bearer `0600`; returns status only.
+    /// `brain.auth.set_session`. Stores the bearer in the OS keychain; returns status only.
     pub async fn set_session(&self, p: SetSessionParams) -> BrainResult<Value> {
         let (origin, _) = self.brain_url()?;
         let previous = self.session.load_any()?;
@@ -1439,7 +1459,8 @@ impl BrainService {
         registered: impl Fn(&crate::store::BrainSettings) -> bool,
     ) -> BrainResult<()> {
         self.require_enabled()?;
-        if !self.signed_in() {
+        // A locked keychain is said as such, not as "signed out".
+        if self.current_session()?.is_none() {
             return Err(BrainClientError::NotSignedIn);
         }
         if !registered(&self.store.settings()?) {

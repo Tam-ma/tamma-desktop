@@ -53,6 +53,7 @@ pub mod env_secrets;
 pub mod error;
 pub mod events;
 pub mod handoff;
+pub mod health;
 pub mod hub;
 pub mod ids;
 pub mod launch_env;

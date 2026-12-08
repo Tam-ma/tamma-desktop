@@ -337,6 +337,9 @@ pub enum DaemonOp {
         source_message_id: Option<String>,
     },
     ProviderTurnList,
+    /// `daemon.health.check` (never `deep`, always `quiet`): Desktop reads
+    /// `APPROVAL_RECORDS_PENDING` from it.
+    DaemonHealthCheck,
     ActivityList {
         project_id: String,
         #[serde(default)]
@@ -1172,6 +1175,48 @@ pub enum DaemonOp {
         idempotency_key: Option<String>,
         #[serde(default)]
         workspace: Option<String>,
+    },
+    /// Hosted Lawh (Tamma account only): mirror state, the in-app view of a hosted page,
+    /// a one-time browser sign-in link, a sync now, and in-app comments.
+    LawhHostedStatus {},
+    LawhHostedView {
+        page: String,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        workspace: Option<String>,
+    },
+    LawhHostedOpen {
+        #[serde(default)]
+        page: Option<String>,
+        #[serde(default)]
+        project: Option<String>,
+    },
+    LawhHostedSync {},
+    /// The account's hosted Lawh opt-in (default off).
+    LawhHostedConsent {
+        enabled: bool,
+    },
+    /// Saves everything the hosted workspace holds to the Downloads folder.
+    LawhHostedExport {},
+    /// Hard-deletes the hosted workspace (or the person's data in it): the UI confirms first.
+    LawhHostedDeleteWorkspace {
+        #[serde(default)]
+        confirmed: bool,
+    },
+    LawhHostedDeleteAccount {
+        #[serde(default)]
+        confirmed: bool,
+    },
+    LawhCommentPost {
+        page: String,
+        body: String,
+        #[serde(default)]
+        project: Option<String>,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        client_id: Option<String>,
     },
     // -- D11 native consent (kernel-verified; see `native_consent`) --------------
     // Each of these is consent-gated in tammad. The host attaches the consent attestation
@@ -2256,6 +2301,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "orc.steer_mirror"
         }
         DaemonOp::ProviderTurnList => "provider.turn.list",
+        DaemonOp::DaemonHealthCheck => {
+            // Desktop polls it: report only, never recorded as `DAEMON.HEALTH.DEGRADED`.
+            m.insert("quiet".into(), json!(true));
+            "daemon.health.check"
+        }
         DaemonOp::ActivityList {
             project_id,
             run_id,
@@ -3894,6 +3944,60 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "workspace", opt_id("workspace", workspace)?);
             "lawh.decision_answer"
         }
+        DaemonOp::LawhHostedStatus {} => "lawh.hosted_status",
+        DaemonOp::LawhHostedSync {} => "lawh.hosted_sync",
+        DaemonOp::LawhHostedConsent { enabled } => {
+            m.insert("enabled".into(), json!(enabled));
+            "lawh.hosted_consent"
+        }
+        DaemonOp::LawhHostedExport {} => "lawh.hosted_export",
+        DaemonOp::LawhHostedDeleteWorkspace { confirmed } => {
+            if !confirmed {
+                return Err(bad("deleting hosted Lawh data needs confirmation"));
+            }
+            "lawh.hosted_delete_workspace"
+        }
+        DaemonOp::LawhHostedDeleteAccount { confirmed } => {
+            if !confirmed {
+                return Err(bad("deleting hosted Lawh data needs confirmation"));
+            }
+            "lawh.hosted_delete_account"
+        }
+        DaemonOp::LawhHostedView {
+            page,
+            project,
+            workspace,
+        } => {
+            m.insert("page".into(), json!(id("page", page)?));
+            put(&mut m, "project", opt_id("project", project)?);
+            put(&mut m, "workspace", opt_id("workspace", workspace)?);
+            "lawh.hosted_view"
+        }
+        DaemonOp::LawhHostedOpen { page, project } => {
+            put(&mut m, "page", opt_id("page", page)?);
+            put(&mut m, "project", opt_id("project", project)?);
+            "lawh.hosted_open"
+        }
+        DaemonOp::LawhCommentPost {
+            page,
+            body,
+            project,
+            workspace,
+            client_id,
+        } => {
+            if body.trim().is_empty() || body.chars().count() > 4000 {
+                return Err(bad("comment must be 1 to 4000 characters"));
+            }
+            m.insert("page".into(), json!(id("page", page)?));
+            m.insert("body".into(), json!(text("body", body, MAX_BODY)?));
+            put(&mut m, "project", opt_id("project", project)?);
+            put(&mut m, "workspace", opt_id("workspace", workspace)?);
+            m.insert(
+                "client_id".into(),
+                json!(opt_id("client_id", client_id)?.unwrap_or_else(new_command_id)),
+            );
+            "lawh.comment_post"
+        }
         DaemonOp::ComputerUseLeaseAcquire {
             thread_id,
             window_id,
@@ -4434,7 +4538,7 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 14] = [
+const SURFACED_CODE_FAMILIES: [&str; 15] = [
     // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
     "PROJECT.",
     "ROLES.",
@@ -4453,6 +4557,8 @@ const SURFACED_CODE_FAMILIES: [&str; 14] = [
     "TEST_COMMAND.",
     // Settings → Storage: a clear refused because the thing is in use or kept for good.
     "STORAGE.",
+    // Settings → Decisions on the web: export / delete outcomes (e.g. nothing on the web yet).
+    "LAWH.HOSTED.",
 ];
 
 fn surfaced_code(e: &ClientError) -> Option<String> {

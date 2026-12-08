@@ -9,7 +9,7 @@
 //!   traded once for a seat (`/api/v1/device/oidc/exchange`). The service's refresh token is
 //!   kept only in the OS keychain.
 //! * The `device_code`, seat value and refresh value live only in `Zeroizing` buffers inside
-//!   this process and in the `0600` session file. Nothing here returns them: the sign-in view
+//!   this process and in the OS keychain. Nothing here returns them: the sign-in view
 //!   ([`LoginView`]) carries the user code and verification link only.
 //! * [`SeatAuth`] is the managed bearer used for every Brain request: it refreshes the seat
 //!   value shortly before expiry (and once after a `401`), persisting the rotated refresh
@@ -855,6 +855,9 @@ impl SeatAuth {
         if !unchanged {
             return Err(BrainClientError::Cancelled);
         }
+        // The device key first: a locked keychain must fail before the refresh value is taken
+        // off the stored session, or the unused value would be lost.
+        let identity = self.device.current()?;
         let Some(out_gen) = self.session.save_session_if(gen, &s.without_refresh())? else {
             return Err(BrainClientError::Cancelled);
         };
@@ -867,6 +870,7 @@ impl SeatAuth {
             out_gen,
             session: self.session.clone(),
             store: self.store.clone(),
+            identity,
             device: self.device.clone(),
         };
         self.tasks
@@ -890,6 +894,8 @@ struct Flight {
     out_gen: u64,
     session: SessionStore,
     store: Arc<BrainStore>,
+    /// The device key the refresh is proven with (read before the flight started).
+    identity: Arc<DeviceIdentity>,
     device: DeviceSlot,
 }
 
@@ -897,7 +903,7 @@ impl Flight {
     async fn run(self) -> BrainResult<Zeroizing<String>> {
         let s = &self.s;
         let out_gen = self.out_gen;
-        let device = self.device.current()?;
+        let device = self.identity.clone();
         let mut r = match self.auth.refresh(&self.current, &device).await {
             Ok(r) => r,
             Err(e) if nothing_used_up(&e) => {
@@ -1498,7 +1504,7 @@ impl LoginFlow {
         }
     }
 
-    /// Stores the approved seat (origin-bound, `0600`) and, when Tamma AI is ON and the seat
+    /// Stores the approved seat (origin-bound, in the OS keychain) and, when Tamma AI is ON and the seat
     /// includes it, registers this device with the Brain.
     async fn complete(
         &self,
@@ -1709,6 +1715,55 @@ mod tests {
             matches!(got, Some(Err(BrainClientError::Cancelled))),
             "A's request must fail, not carry B's value"
         );
+    }
+
+    /// A device key that can't be read (a keychain locked after the sign-in was read) fails the
+    /// refresh before the refresh value leaves the stored session: nothing is sent, nothing lost.
+    #[tokio::test]
+    async fn a_locked_device_key_keeps_the_unused_refresh_value() {
+        let Ok(dir) = tempfile::tempdir() else { return };
+        let session_vault: Arc<dyn SeatVault> = Arc::new(crate::seat_vault::MemorySeatVault::new());
+        let locked = Arc::new(crate::seat_vault::MemorySeatVault::new());
+        locked.set_locked(true);
+        let device = DeviceSlot::new(dir.path().to_path_buf(), locked.clone());
+        let session = SessionStore::new(dir.path(), session_vault);
+        let store = Arc::new(BrainStore::open_in_memory().unwrap_or_else(|_| unreachable!()));
+        let (origin, portal) = ("https://brain.example", "https://127.0.0.1:9");
+        let fixture_r = ["rt-", "unused"].concat();
+        assert!(session
+            .save_session(&SeatSession {
+                brain_origin: origin.into(),
+                auth_origin: Some(portal.into()),
+                seat_jwt: Zeroizing::new("h.e30.s".into()),
+                refresh_token: Some(Zeroizing::new(fixture_r.clone())),
+                // Expired, so the refresh's own error comes back.
+                expires_at_ms: Some(now_ms().saturating_sub(1)),
+                seat_tier: None,
+                tamma_ai_enabled: Some(true),
+                email: None,
+            })
+            .is_ok());
+        let auth = SeatAuth::new(
+            session.clone(),
+            origin.into(),
+            Some(DeviceAuthClient::new(reqwest::Client::new(), portal.into())),
+            device,
+            store,
+            Arc::new(tokio::sync::Mutex::new(())),
+            tokio_util::task::TaskTracker::new(),
+        );
+        assert!(matches!(
+            auth.bearer().await,
+            Err(BrainClientError::KeychainUnavailable)
+        ));
+        let kept = session.load_any().ok().flatten();
+        assert_eq!(
+            kept.and_then(|s| s.refresh_token)
+                .as_deref()
+                .map(String::as_str),
+            Some(fixture_r.as_str())
+        );
+        assert!(!session.refreshing());
     }
 
     #[test]

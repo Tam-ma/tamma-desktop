@@ -228,7 +228,15 @@ fn needs_ranking_message(data: Option<&serde_json::Value>) -> String {
 }
 
 /// Refines the exit code from a daemon machine code (design §9).
+/// The Brain client's own code for a locked or unavailable OS keychain
+/// (`tamma_brain_client::KEYCHAIN_UNAVAILABLE`), as `auto_register_error` carries it.
+pub const BRAIN_KEYCHAIN_UNAVAILABLE: &str = "BRAIN.KEYCHAIN_UNAVAILABLE";
+
 pub fn exit_for_code(code: &str) -> Option<Exit> {
+    // A locked or unavailable OS keychain (the daemon's code, or the Brain client's own).
+    if code == tammad::CODE_KEYCHAIN_UNAVAILABLE || code == BRAIN_KEYCHAIN_UNAVAILABLE {
+        return Some(Exit::Keychain);
+    }
     let family = code.split('.').next().unwrap_or_default();
     match family {
         "GOVERNANCE" => Some(Exit::Governance),
@@ -303,7 +311,13 @@ mod tests {
             ("ENTITLEMENT.TAMMA_AI_REQUIRED", Exit::Auth),
             ("BRAIN.NOT_SIGNED_IN", Exit::Auth),
             ("CELL.UNAVAILABLE", Exit::Unavailable),
+            ("DECISION.KEYCHAIN_UNAVAILABLE", Exit::Keychain),
+            ("BRAIN.KEYCHAIN_UNAVAILABLE", Exit::Keychain),
         ];
+        assert_eq!(
+            BRAIN_KEYCHAIN_UNAVAILABLE,
+            tamma_brain_client::KEYCHAIN_UNAVAILABLE
+        );
         for (code, exit) in cases {
             let rpc = RpcError::new(ErrorCode::InvalidParams, "x")
                 .with_data(serde_json::json!({ "code": code }));

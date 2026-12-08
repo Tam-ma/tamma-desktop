@@ -130,6 +130,9 @@ enrollment code for an existing seat, list seats, or revoke them from `/admin`
 - `2` the code was given on the command line. It is not echoed.
 - `9` not an unattended data folder, or setup is closed.
 - `13` the identity portal could not be reached.
+- `14` the OS keychain is locked or unavailable. The device key and seat are
+  kept only there, so nothing is stored; unlock it (or set up the Secret
+  Service) and run `enroll` again.
 
 ## How it works
 

@@ -548,6 +548,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-brain-client/src/device.rs",
+      "function": "open_regular",
+      "kind": "fs_write",
+      "site": "let mut options = OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/device.rs",
       "function": "restrict",
       "kind": "fs_write",
       "site": "let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));"
@@ -575,14 +583,6 @@
       "function": "wipe_file",
       "kind": "fs_write",
       "site": "fs::remove_file(path)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-brain-client/src/device.rs",
-      "function": "wipe_file",
-      "kind": "fs_write",
-      "site": "if let Ok(mut f) = OpenOptions::new().write(true).open(path) {"
     },
     {
       "count": 1,
@@ -2904,6 +2904,166 @@
     },
     {
       "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "apply_answer",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_apply",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_apply",
+      "kind": "durable_state",
+      "site": "tx.execute(\"UPDATE hosted_links SET cursor = MAX(cursor, ?2) WHERE tenant_id = ?1\", params![tenant_id, seq])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_finish",
+      "kind": "durable_state",
+      "site": "c.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKSPACE.HOSTED.ERASED"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_forget",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKSPACE.HOSTED.ERASED"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_forget",
+      "kind": "durable_state",
+      "site": "tx.execute(&format!(\"DELETE FROM {table} WHERE tenant_id = ?1\"), [t])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_link",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_link",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM hosted_decisions WHERE tenant_id = ?1\", [&tenant.tenant_id])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_link",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM hosted_links WHERE tenant_id = ?1\", [&tenant.tenant_id])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_link",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM hosted_pages WHERE tenant_id = ?1\", [&tenant.tenant_id])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_link",
+      "kind": "durable_state",
+      "site": "tx.execute(\"UPDATE hosted_links SET remote_account = ?2 WHERE tenant_id = ?1\", params![tenant.tenant_id, remote_account])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_link",
+      "kind": "durable_state",
+      "site": "tx.execute(\"UPDATE hosted_outbox SET state = 'failed', last_error = 'LAWH.HOSTED.RELINKED', updated_at = ?2 WHERE tenant_id = ?1 AND state = 'pending'\", params!"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_sent",
+      "kind": "durable_state",
+      "site": "c.execute("
+    },
+    {
+      "count": 4,
+      "events": [],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_sent",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "hosted_sent",
+      "kind": "durable_state",
+      "site": "tx.execute(\"UPDATE hosted_outbox SET state = 'done', last_error = NULL, updated_at = ?2 WHERE op_key = ?1\", params![op.op_key, now])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "insert_op",
+      "kind": "durable_state",
+      "site": "conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKSPACE.HOSTED.CONSENT_CHANGED"
+      ],
+      "file": "crates/tamma-lawh/src/hosted.rs",
+      "function": "set_hosted_consent",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
       "events": [],
       "file": "crates/tamma-lawh/src/live.rs",
       "function": "live_attach",
@@ -4518,9 +4678,17 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-store/src/append.rs",
+      "function": "link_blobs",
+      "kind": "durable_state",
+      "site": "stmt.execute(params![digest, scope])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-store/src/append.rs",
       "function": "pin_blobs",
       "kind": "durable_state",
-      "site": ".execute([digest])?;"
+      "site": ".execute(params![digest, delta])?;"
     },
     {
       "count": 1,
@@ -4625,6 +4793,92 @@
       "function": "apply",
       "kind": "durable_state",
       "site": ".execute(params![spec.table, REDUCER_VERSION, seq])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": ".execute(params![principal, command_id])? as u64;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "let key_destroyed = tx.execute(\"DELETE FROM shred_keys WHERE scope_hash = ?1\", [&hash])? > 0;"
+    },
+    {
+      "count": 2,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM blob_scopes WHERE scope_hash = ?1\", [&hash])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM blobs WHERE digest = ?1\", [&digest])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute(\"DELETE FROM projection_cursors\", [])?;"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "commit",
+      "kind": "durable_state",
+      "site": "tx.execute(&format!(\"DELETE FROM {}\", spec.table), [])?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "compact",
+      "kind": "durable_state",
+      "site": "conn.execute_batch(\"VACUUM\")?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-store/src/shred.rs",
+      "function": "create_key",
+      "kind": "durable_state",
+      "site": ".execute(params!["
     },
     {
       "count": 1,
@@ -7990,6 +8244,54 @@
       "function": "connect",
       "kind": "network",
       "site": "connect_async_with_config(req, Some(limits()), true),"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/ipc/lawh_hosted.rs",
+      "function": "<module>",
+      "kind": "network",
+      "site": "http: reqwest::Client,"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/ipc/lawh_hosted.rs",
+      "function": "live_once",
+      "kind": "network",
+      "site": "tokio_tungstenite::connect_async(req),"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/ipc/lawh_hosted.rs",
+      "function": "new",
+      "kind": "network",
+      "site": ".redirect(reqwest::redirect::Policy::none())"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/ipc/lawh_hosted.rs",
+      "function": "new",
+      "kind": "network",
+      "site": "let http = reqwest::Client::builder()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/ipc/lawh_hosted.rs",
+      "function": "read_capped",
+      "kind": "network",
+      "site": "async fn read_capped(mut res: reqwest::Response, cap: usize) -> Result<Vec<u8>, Fail> {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/ipc/lawh_hosted.rs",
+      "function": "write_private",
+      "kind": "fs_write",
+      "site": "let mut opts = std::fs::OpenOptions::new();"
     },
     {
       "count": 1,

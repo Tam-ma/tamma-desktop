@@ -361,12 +361,52 @@ fn decode_seed(value: &str) -> Option<Zeroizing<[u8; 32]>> {
     Some(seed)
 }
 
-/// The raw 32-byte seed an earlier build left in `device.key`, if there is one.
-fn read_legacy_seed(path: &Path) -> BrainResult<Option<Zeroizing<[u8; 32]>>> {
-    let raw = match fs::read(path) {
-        Ok(raw) => Zeroizing::new(raw),
+/// Largest legacy `session.dat` read (a session is far smaller); also the most a wipe writes.
+const MAX_LEGACY_FILE_BYTES: u64 = (2 * (MAX_BEARER_CHARS + MAX_ORIGIN_CHARS) + 1024) as u64;
+
+/// Opens `path` only if it is a regular file, never following a symlink (`O_NOFOLLOW` on Unix,
+/// and the opened file is checked again). `None` for anything else.
+fn open_regular(path: &Path, write: bool) -> std::io::Result<Option<fs::File>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let mut options = OpenOptions::new();
+    options.read(!write).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = match options.open(path) {
+        Ok(f) => f,
+        // Replaced by a symlink (`ELOOP`) or removed meanwhile.
+        Err(_) => return Ok(None),
+    };
+    Ok(f.metadata()?.is_file().then_some(f))
+}
+
+/// The bytes of a legacy regular file (at most [`MAX_LEGACY_FILE_BYTES`] + 1, so an oversized
+/// one is recognised); `None` when there is none or it is not a regular file.
+fn read_legacy(path: &Path) -> BrainResult<Option<Zeroizing<Vec<u8>>>> {
+    use std::io::Read as _;
+    let Some(f) = open_regular(path, false)? else {
+        return Ok(None);
+    };
+    let mut bytes = Zeroizing::new(Vec::new());
+    f.take(MAX_LEGACY_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// The raw 32-byte seed an earlier build left in `device.key`, if there is one (a symlink or
+/// any other non-regular file is not read).
+fn read_legacy_seed(path: &Path) -> BrainResult<Option<Zeroizing<[u8; 32]>>> {
+    let Some(raw) = read_legacy(path)? else {
+        return Ok(None);
     };
     if raw.len() != 32 {
         return Err(BrainClientError::Local(
@@ -378,24 +418,32 @@ fn read_legacy_seed(path: &Path) -> BrainResult<Option<Zeroizing<[u8; 32]>>> {
     Ok(Some(seed))
 }
 
-/// Overwrites a file with zeros, then deletes it. Returns whether it existed.
+/// Removes a legacy secret file: a regular file is overwritten with zeros first; a symlink,
+/// FIFO or other entry is only unlinked (its target is never opened or changed). A folder is
+/// left alone. Returns whether something was removed.
 fn wipe_file(path: &Path) -> BrainResult<bool> {
-    match fs::metadata(path) {
-        Ok(meta) => {
-            let len = usize::try_from(meta.len())
-                .unwrap_or(0)
-                .min(2 * (MAX_BEARER_CHARS + MAX_ORIGIN_CHARS) + 1024);
-            if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
-                let _ = f.write_all(&vec![0u8; len]);
-                let _ = f.sync_all();
-            }
-            fs::remove_file(path)?;
-            sync_parent(path);
-            Ok(true)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_dir() {
+        return Ok(false);
     }
+    if meta.file_type().is_file() {
+        if let Ok(Some(mut f)) = open_regular(path, true) {
+            let len = f
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(0)
+                .min(MAX_LEGACY_FILE_BYTES);
+            let _ = f.write_all(&vec![0u8; usize::try_from(len).unwrap_or(0)]);
+            let _ = f.sync_all();
+        }
+    }
+    fs::remove_file(path)?;
+    sync_parent(path);
+    Ok(true)
 }
 
 /// One stored seat sign-in: the EdDSA seat value plus (for browser sign-in) its rotating
@@ -750,8 +798,12 @@ impl SessionStore {
             return Ok(());
         }
         if self.read_item()?.is_none() {
-            let bytes = Zeroizing::new(fs::read(&self.legacy)?);
-            let parsed = std::str::from_utf8(&bytes).ok().and_then(parse_session);
+            // Only a regular file is read (never through a symlink), and only so much of it.
+            let bytes = read_legacy(&self.legacy)?.unwrap_or_default();
+            let parsed = (bytes.len() as u64 <= MAX_LEGACY_FILE_BYTES)
+                .then(|| std::str::from_utf8(&bytes).ok())
+                .flatten()
+                .and_then(parse_session);
             if let Some(session) = parsed {
                 // The same session, so the generation does not move.
                 self.write_session(&session)?;
@@ -1358,6 +1410,48 @@ mod tests {
         s.clear().unwrap();
         assert!(!legacy_path.exists());
         assert!(names(dir.path()).is_empty());
+    }
+
+    /// A symlink in place of a legacy file is unlinked; its target is never read, zeroed or
+    /// changed, and nothing is migrated from it.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_legacy_files_are_unlinked_without_touching_their_targets() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("precious.txt");
+        let body = b"https://brain.example.test\nh.target.s\n".repeat(4);
+        fs::write(&target, &body).unwrap();
+        let seed_target = outside.path().join("seed-target");
+        fs::write(&seed_target, [5u8; 32]).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let v = vault();
+        let session_link = dir.path().join(LEGACY_SESSION_FILE);
+        let seed_link = dir.path().join(LEGACY_DEVICE_SEED_FILE);
+        std::os::unix::fs::symlink(&target, &session_link).unwrap();
+        std::os::unix::fs::symlink(&seed_target, &seed_link).unwrap();
+        // A dangling one too, in a second folder.
+        let dangling_dir = tempfile::tempdir().unwrap();
+        let dangling = dangling_dir.path().join(LEGACY_SESSION_FILE);
+        std::os::unix::fs::symlink(outside.path().join("missing"), &dangling).unwrap();
+
+        let store = store(dir.path(), &v);
+        assert!(store.load_any().unwrap().is_none(), "not read through");
+        assert!(!v.contains(SESSION_ITEM));
+        let identity = DeviceIdentity::load_or_create(dir.path(), &*v).unwrap();
+        assert_ne!(
+            identity.thumbprint(),
+            key_thumbprint(&SigningKey::from_bytes(&[5u8; 32]).verifying_key())
+        );
+        assert!(fs::symlink_metadata(&session_link).is_err());
+        assert!(fs::symlink_metadata(&seed_link).is_err());
+        assert_eq!(fs::read(&target).unwrap(), body);
+        assert_eq!(fs::read(&seed_target).unwrap(), [5u8; 32]);
+
+        let other = SessionStore::new(dangling_dir.path(), vault());
+        assert!(other.load_any().unwrap().is_none());
+        assert!(fs::symlink_metadata(&dangling).is_err());
+        assert!(!outside.path().join("missing").exists());
     }
 
     #[test]

@@ -181,6 +181,42 @@ pub struct DevStart {
     pub base_oid: Option<String>,
 }
 
+/// A run waiting on the person that the server no longer lists, as it was when its cancel was
+/// sent: the server's answer is recorded only while the run is still exactly there.
+#[derive(Debug)]
+struct MissingWait {
+    remote_run_id: String,
+    wait_id: String,
+    token: String,
+}
+
+impl MissingWait {
+    /// The run, if it waits on the person on a server run (not a hand-off, no answer pending).
+    fn of(row: &DevRunRow) -> Option<MissingWait> {
+        if row.status != status::ACTIVE
+            || row.engine == "local"
+            || row.phase != phase::HUMAN
+            || row.waiting_for != "human"
+            || row.pending_choice.is_some()
+        {
+            return None;
+        }
+        Some(MissingWait {
+            remote_run_id: row.remote_run_id.clone().filter(|id| !id.is_empty())?,
+            wait_id: row.wait.as_ref()?.wait_id.clone(),
+            token: row.bookmark_token.clone()?,
+        })
+    }
+
+    fn holds(&self, row: &DevRunRow) -> bool {
+        MissingWait::of(row).is_some_and(|now| {
+            now.remote_run_id == self.remote_run_id
+                && now.wait_id == self.wait_id
+                && now.token == self.token
+        })
+    }
+}
+
 /// What a finished transaction leaves to do.
 #[derive(Debug)]
 enum After {
@@ -2954,14 +2990,33 @@ impl Workflows {
     }
 
     /// Records one backend answer: the token, the new stage or wait, or the run's end.
-    fn devrun_apply(&self, run_id: &str, mut advance: DevAdvance) -> Result<()> {
+    fn devrun_apply(&self, run_id: &str, advance: DevAdvance) -> Result<()> {
+        self.devrun_apply_if(run_id, advance, None).map(|_| ())
+    }
+
+    /// [`Workflows::devrun_apply`], only while the run is still exactly at `expect` (checked in
+    /// the transaction that records the answer). Returns whether it was recorded.
+    fn devrun_apply_if(
+        &self,
+        run_id: &str,
+        mut advance: DevAdvance,
+        expect: Option<&MissingWait>,
+    ) -> Result<bool> {
         // Codes and ids from Tamma AI land in events and the run row: only closed values pass.
         advance.decision = closed_decision(advance.decision);
         let now_ms = self.now_ms();
         let now = self.now();
+        let mut applied = true;
         let (after, is_done, retry_delay_ms) = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
+            if let Some(e) = expect {
+                if !e.holds(&row) {
+                    applied = false;
+                    return Ok((After::Nothing, false, None));
+                }
+            }
             let from_start = row.phase == phase::START;
+            let was_waiting = row.phase == phase::HUMAN;
             let kind = kind_of(&row);
             if row.status != status::ACTIVE {
                 if row.status != status::CANCELLED || advance.decision.is_terminal() || row.engine == "local" {
@@ -3237,6 +3292,14 @@ impl Workflows {
                     }
                 }
             }
+            // A run that stops waiting on the person here: its stage sub-thread says so.
+            if was_waiting && row.phase != phase::HUMAN {
+                resync = true;
+            }
+            // The server's own end (an answer to a cancel): nothing is left to cancel there.
+            if expect.is_some() && row.status != status::ACTIVE {
+                row.bookmark_token = None;
+            }
             store::save(tx, &row)?;
             if resync {
                 self.sync_work_sub_thread(tx, &row)?;
@@ -3251,7 +3314,7 @@ impl Workflows {
         if let Some(delay_ms) = retry_delay_ms {
             self.kick_after(run_id, delay_ms);
         }
-        Ok(())
+        Ok(applied)
     }
 
     fn devrun_after(&self, after: After) {
@@ -3757,6 +3820,11 @@ impl Workflows {
                 200,
             )
         })?;
+        // The server wins: what it still holds refreshes the runs here, and a run it ended
+        // (or that another device took over) is settled here instead of waiting forever.
+        for kind in [Kind::Debug, Kind::Coding] {
+            self.devruns_reconcile_remote(kind, p.thread_id.is_some(), &open)?;
+        }
         // Hand-offs first: a coding run's hand-off answer reads its debug run.
         let (children, roots): (Vec<&DevRunRow>, Vec<&DevRunRow>) =
             open.iter().partition(|r| r.parent_run_id.is_some());
@@ -3773,6 +3841,181 @@ impl Workflows {
             }
         }
         self.devruns_list(json!({"project_id": p.project_id, "thread_id": p.thread_id}))
+    }
+
+    /// Reconciles this computer's open `kind` runs on Tamma AI with the server's
+    /// `/workflows/active`. Offline, signed out or without Tamma AI, nothing changes: the runs
+    /// resume from what is stored here.
+    fn devruns_reconcile_remote(
+        &self,
+        kind: Kind,
+        by_thread: bool,
+        open: &[DevRunRow],
+    ) -> Result<()> {
+        // A coding child an issue cycle spawned is no root on the server: its cycle settles it.
+        let on_brain: Vec<&DevRunRow> = open
+            .iter()
+            .filter(|r| r.engine != "local" && r.kind == kind.as_str())
+            .filter(|r| r.remote_run_id.as_deref().is_some_and(|id| !id.is_empty()))
+            .filter(|r| {
+                !r.work_stage
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("child/"))
+            })
+            .collect();
+        let Some(first) = on_brain.first() else {
+            return Ok(());
+        };
+        let Ok(backend) = self.dev_backend(kind, "brain") else {
+            return Ok(());
+        };
+        let wire_thread = (by_thread
+            && on_brain
+                .iter()
+                .all(|r| r.wire_thread_id == first.wire_thread_id))
+        .then(|| first.wire_thread_id.clone());
+        let workflow_id = backend.workflow_id();
+        let active = match backend.active(wire_thread.as_deref()) {
+            Ok(Some(active)) => active
+                .into_iter()
+                .filter(|a| a.workflow_id == workflow_id && !a.remote_run_id.is_empty())
+                .collect::<Vec<_>>(),
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "could not list the server's open debug and coding runs"
+                );
+                return Ok(());
+            }
+        };
+        let mut missing = Vec::new();
+        for row in on_brain {
+            let found = row
+                .remote_run_id
+                .as_deref()
+                .and_then(|id| active.iter().find(|a| a.remote_run_id == id));
+            match found {
+                Some(a) => self.devrun_reconcile(row, a)?,
+                // A run working on a step is settled by its next call; one waiting on the
+                // person makes no call until the person answers. A coding run waiting on its
+                // debug hand-off is settled with that hand-off, never here.
+                None if MissingWait::of(row).is_some() => missing.push(row),
+                None => {}
+            }
+        }
+        // A device-wide list is bounded, so a run missing from it may only have been left
+        // out: ask for its own thread before ending anything.
+        for row in missing {
+            let gone = wire_thread.is_some()
+                || matches!(
+                    backend.active(Some(&row.wire_thread_id)),
+                    Ok(Some(list)) if !list.iter().any(|a| a.workflow_id == workflow_id && Some(a.remote_run_id.as_str()) == row.remote_run_id.as_deref())
+                );
+            if gone {
+                self.devrun_end_missing(&backend, row)?;
+            }
+        }
+        // Runs ended here whose server run is still open (a cancel that did not reach the
+        // server): end them there now.
+        for a in &active {
+            let stale = self.read(|c| store::by_remote(c, kind.as_str(), &a.remote_run_id))?;
+            if let Some(r) = stale.filter(|r| r.status != status::ACTIVE) {
+                if let Some(token) = r.bookmark_token.clone() {
+                    self.devrun_after(After::CancelRemote(r.run_id, kind, r.engine, token));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The server's view of an open run refreshes the stage and round this computer shows for
+    /// the step or wait it holds a token for. A pending call is replayed instead, and a server
+    /// that moved past that step is not adopted (the token would not continue it): the run says
+    /// so and its next call settles it.
+    fn devrun_reconcile(&self, row: &DevRunRow, a: &crate::requirements::ActiveRun) -> Result<()> {
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE
+                || r.remote_run_id != row.remote_run_id
+                || r.pending_receipt.is_some()
+                || r.pending_choice.is_some()
+            {
+                return Ok(());
+            }
+            let held = r.wait.as_ref().map(|w| w.wait_id.as_str());
+            // A stop this computer made on its own (the agent's shell refuses every command):
+            // the server still holds the step it stopped at.
+            let local_stop = r.phase == phase::HUMAN
+                && r.wait.as_ref().and_then(|w| w.reason_code.as_deref())
+                    == Some(shell::CANNOT_RUN_COMMANDS);
+            match (a.waiting_for.as_str(), &a.wait) {
+                ("human", Some(w)) if r.phase == phase::HUMAN && held == Some(w.wait_id.as_str()) => {
+                    if r.round == a.round {
+                        return Ok(());
+                    }
+                    r.round = a.round;
+                }
+                ("step", _)
+                    if (r.phase == phase::STEP || local_stop) && r.stage == a.stage_id =>
+                {
+                    if r.round == a.round {
+                        return Ok(());
+                    }
+                    r.round = a.round;
+                }
+                // Not started here yet, or a hand-off this computer waits on: its own calls
+                // settle it.
+                _ if r.phase != phase::HUMAN && r.phase != phase::STEP => return Ok(()),
+                _ if r.waiting_for == "debug" => return Ok(()),
+                _ => {
+                    let note = "This run is out of step with Tamma AI. It continues when Tamma AI answers.";
+                    if r.last_error.as_deref() == Some(note) {
+                        return Ok(());
+                    }
+                    r.last_error = Some(note.into());
+                }
+            }
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)
+        })
+    }
+
+    /// The server no longer holds a run this computer waits on the person for: it ended there,
+    /// or another device took it over. The server wins: its cancel answer says how the run
+    /// ended (idempotent for a run that already ended), and that end is recorded here, in the
+    /// same transaction that checks the run is still at that wait with that token (an answer
+    /// given meanwhile moved it on, and the server's end is then not this run's). A run the
+    /// server pruned past retention (`unknown_instance`) restarts from what is stored here, as
+    /// any of its calls would. When the server cannot be reached, nothing changes until the
+    /// next resume.
+    fn devrun_end_missing(&self, backend: &Arc<dyn DevBackend>, row: &DevRunRow) -> Result<()> {
+        let now = self.read(|c| store::load(c, &row.run_id))?;
+        let Some(expect) = MissingWait::of(&now).filter(|_| now.remote_run_id == row.remote_run_id)
+        else {
+            return Ok(());
+        };
+        match backend.cancel(&expect.token) {
+            Ok(a) if a.decision.is_terminal() => {
+                if !self.devrun_apply_if(&row.run_id, a, Some(&expect))? {
+                    tracing::info!(run_id = %row.run_id, "the run moved on while its end was asked for");
+                }
+                Ok(())
+            }
+            Ok(_) => {
+                tracing::warn!(run_id = %row.run_id, "the server did not end a run it no longer lists");
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!(
+                    run_id = %row.run_id,
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "could not settle a run the server no longer lists; trying again on resume"
+                );
+                Ok(())
+            }
+        }
     }
 }
 

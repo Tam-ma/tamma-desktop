@@ -237,3 +237,42 @@ fn sign_out_clears_the_keychain_sign_in_and_leaves_no_secret_file() {
         false
     );
 }
+
+#[test]
+fn a_locked_keychain_is_never_reported_as_signed_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("brain");
+    prepare(&dir);
+    let vault = Arc::new(MemorySeatVault::new());
+    vault.set_locked(true);
+    let svc = open(&dir, vault.clone());
+    // `check_can_run` (every run's gate) names the keychain, not a missing sign-in.
+    assert_eq!(
+        svc.check_can_run().unwrap_err(),
+        BrainClientError::KeychainUnavailable
+    );
+
+    // The sign-in was read while the keychain was open; the device key was not yet.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("brain");
+    prepare(&dir);
+    let vault = Arc::new(MemorySeatVault::new());
+    let svc = open(&dir, vault.clone());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(svc.set_session(SetSessionParams {
+        seat_jwt: "h.e30.read-seat".into(),
+        seat_tier: None,
+        auto_register_device: None,
+    }))
+    .unwrap();
+    drop(svc);
+    let svc = open(&dir, vault.clone());
+    assert_eq!(
+        svc.check_can_run().unwrap_err(),
+        BrainClientError::DeviceNotRegistered
+    );
+    vault.set_locked(true);
+    let st = svc.status().unwrap();
+    assert_eq!(st["signed_in"], true);
+    assert_eq!(st["keychain_unavailable"], true, "{st}");
+}

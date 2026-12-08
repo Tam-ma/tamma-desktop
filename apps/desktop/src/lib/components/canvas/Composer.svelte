@@ -1,6 +1,6 @@
 <!--
-  Main message box (visual system §5.3): one rounded surface floating at the
-  bottom of the conversation column that grows with its text. The draft clears on send. The local message and the
+  Main message box (visual system §5.3): docked to the bottom of the conversation
+  column, edge to edge across the centre pane under one top divider, and grows with its text. The draft clears on send. The local message and the
   durable event share a command id.
 
   Typing `/` opens the local command menu. `/usage-limits` is never sent: it
@@ -182,35 +182,41 @@
 </script>
 
 <form
-  class="relative shrink-0 bg-bg pb-3"
+  class="relative shrink-0"
   onsubmit={(e) => {
     e.preventDefault();
     void send();
   }}
   aria-label={i18n.t("chat.message")}
 >
-  <!-- The full width of the centre pane, on the same 24 px gutters as the rest of the pane. -->
-  <div class="relative w-full px-6">
-    {#if consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent}
-      <section class="card mb-2 p-3 text-sm" aria-live="polite">
-        <TammaAiSentNotice place="composer-consent" />
-        <button class="btn btn-sm mt-2" type="button" disabled={sending || !draft.trim()} onclick={() => void send(true)} data-testid="composer-accept-send">{i18n.t("tammaAi.acceptSend")}</button>
-      </section>
-    {/if}
-    {#if ui.usageCard}
-      <section class="card mb-2 p-3" aria-label="Usage limits snapshot" data-testid="usage-limits-card">
-        <div class="mb-2 flex items-center gap-2">
-          <Icon name="usage" size={14} class="text-faint" />
-          <span class="text-[13px] font-semibold">Usage limits</span>
-          <span class="font-mono text-2xs text-faint">/usage-limits</span>
-          <button type="button" class="btn btn-sm btn-ghost ms-auto" onclick={() => ui.openUsage("limits")} data-testid="usage-card-open">Open full view</button>
-          <button type="button" class="icon-btn" aria-label="Dismiss usage limits card" onclick={() => (ui.usageCard = false)} data-testid="usage-card-dismiss"><Icon name="x" size={14} /></button>
-        </div>
-        <div class="max-h-72 overflow-y-auto"><LimitsSnapshot showContext /></div>
-      </section>
-    {/if}
+  {#if (consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent) || ui.usageCard}
+    <!-- Cards opened from the box sit above its divider, on the pane's 24 px gutters, and push the thread up rather than cover it. -->
+    <div class="flex flex-col gap-2 px-6 pb-2" data-testid="composer-notices">
+      {#if consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent}
+        <section class="card p-3 text-sm" aria-live="polite">
+          <TammaAiSentNotice place="composer-consent" />
+          <button class="btn btn-sm mt-2" type="button" disabled={sending || !draft.trim()} onclick={() => void send(true)} data-testid="composer-accept-send">{i18n.t("tammaAi.acceptSend")}</button>
+        </section>
+      {/if}
+      {#if ui.usageCard}
+        <section class="card p-3" aria-label="Usage limits snapshot" data-testid="usage-limits-card">
+          <div class="mb-2 flex items-center gap-2">
+            <Icon name="usage" size={14} class="text-faint" />
+            <span class="text-[13px] font-semibold">Usage limits</span>
+            <span class="font-mono text-2xs text-faint">/usage-limits</span>
+            <button type="button" class="btn btn-sm btn-ghost ms-auto" onclick={() => ui.openUsage("limits")} data-testid="usage-card-open">Open full view</button>
+            <button type="button" class="icon-btn" aria-label="Dismiss usage limits card" onclick={() => (ui.usageCard = false)} data-testid="usage-card-dismiss"><Icon name="x" size={14} /></button>
+          </div>
+          <div class="max-h-72 overflow-y-auto"><LimitsSnapshot showContext /></div>
+        </section>
+      {/if}
+    </div>
+  {/if}
+  <!-- The box: docked to the bottom of the pane, edge to edge under one top divider. No outer
+       radius, side border, shadow or gap; padding only around the text and the toolbar. -->
+  <div class="relative w-full border-t border-line bg-surface px-3 transition-colors duration-150 focus-within:border-t-accent" data-testid="composer-box">
     {#if matches.length}
-      <div class="pop-surface absolute inset-x-6 bottom-full z-10 mb-1 p-1" role="listbox" aria-label="Commands" data-testid="slash-menu">
+      <div class="pop-surface absolute inset-x-6 bottom-full z-10 mb-2 p-1" role="listbox" aria-label="Commands" data-testid="slash-menu">
         {#each matches as c, i (c.name)}
           <button
             type="button"
@@ -226,13 +232,12 @@
         {/each}
       </div>
     {/if}
-    <div class="rounded-composer border border-border bg-surface shadow-composer transition-colors duration-150 hover:border-border-strong focus-within:border-accent">
       <textarea {...plainText}
         bind:this={box}
         id="workflow-composer"
         data-testid="composer-input"
         rows="1"
-        class="block max-h-60 min-h-11 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-sm leading-6 placeholder:text-faint focus:outline-none disabled:cursor-not-allowed"
+        class="block max-h-60 min-h-11 w-full resize-none bg-transparent px-3 pt-3 pb-1 text-sm leading-6 placeholder:text-faint focus:outline-none disabled:cursor-not-allowed"
         placeholder={placeholder ?? i18n.t("chat.message")}
         aria-label={i18n.t("chat.message")}
         value={draft}
@@ -240,7 +245,7 @@
         onkeydown={onKeydown}
         disabled={!projectId}
       ></textarea>
-      <div class="flex items-center gap-1 ps-2 pe-2 pb-2 text-2xs text-muted">
+      <div class="flex items-center gap-1 pb-2 text-2xs text-muted">
         <button type="button" class="icon-btn" aria-label="Commands" title={draft ? "Clear the message to use a command" : "Commands · type /"} disabled={!projectId || draft.length > 0} onclick={openCommands} data-testid="composer-commands"><Icon name="slash" size={15} /></button>
         <ComposerModelPicker {projectId} fallbackLabel={providerLabel || i18n.t("chat.chooseProvider")} disabled={!projectId || sending} />
         {#if error}<span class="ms-1 min-w-0 truncate text-danger" role="alert">{error}</span>{/if}
@@ -256,6 +261,5 @@
           disabled={!draft.trim() || sending || !!session || !projectId}
         ><Icon name="arrowUp" size={16} stroke={2.25} /></button>
       </div>
-    </div>
   </div>
 </form>
