@@ -4,20 +4,37 @@
  *    `lawh_decision_answer`) with zero optimistic state updates and honest CAS conflicts.
  * 2. Tamma AI connection settings and one-time consent in the main composer.
  */
-import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
-import { guidanceFor, parseLabels, runStatusKey } from "../../brain/tamma-ai";
+import { guidanceFor, runStatusKey } from "../../brain/tamma-ai";
 import { i18n } from "../../i18n/i18n.svelte";
 import { TransportError } from "../../ipc/transport";
 import type { LawhDecision } from "../../ipc/types";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../../lawh/decisions";
 import { daemon } from "../../stores/daemon.svelte";
+import { ui } from "../../stores/ui.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import Composer from "../canvas/Composer.svelte";
 import DecisionCard from "../lawh/DecisionCard.svelte";
 import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
+import QuitDialog from "../shell/QuitDialog.svelte";
+
+const notDoneDecision: LawhDecision = {
+  id: "task-not-done",
+  projectId: "tamma-desktop",
+  title: "Not done: ask_completed",
+  summary: "",
+  url: "",
+  status: "pending",
+  at: 0,
+  severity: "normal",
+  options: [{ id: "request_revision", label: "Check again", votes: 0 }],
+  myVote: null,
+  lockedOption: null,
+  notDone: true,
+};
 
 function opsSent(spy: ReturnType<typeof vi.spyOn>): Record<string, unknown>[] {
   return spy.mock.calls.filter((c: unknown[]) => c[0] === "daemon_call").map((c: unknown[]) => (c[1] as { op: Record<string, unknown> }).op);
@@ -75,8 +92,45 @@ describe("DecisionCard + DaemonStore wired to lawh_decision_answer", () => {
   });
   afterEach(() => {
     cleanup();
+    ui.quitCount = null;
     daemon.stop();
     vi.restoreAllMocks();
+  });
+
+  it("closes More actions with Escape even when focus is outside the menu", async () => {
+    const user = userEvent.setup();
+    render(DecisionCard, { props: { decision: notDoneDecision } });
+    const more = screen.getByRole("button", { name: /More actions for Not done: Your requests/ });
+    const checkAgain = screen.getByRole("button", { name: "Check again" });
+    await user.click(more);
+    expect(await screen.findByRole("menu", { hidden: true })).toHaveAttribute("data-state", "open");
+    expect(more).toHaveAttribute("aria-expanded", "true");
+
+    checkAgain.focus();
+    expect(checkAgain).toHaveFocus();
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu", { hidden: true })).not.toBeInTheDocument());
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    await user.click(checkAgain);
+    expect(screen.getByRole("textbox", { name: "Optional note before checking again" })).toBeEnabled();
+  });
+
+  it("lets Escape dismiss the quit dialog while More actions is open", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(daemon, "request").mockResolvedValue(undefined);
+    render(DecisionCard, { props: { decision: notDoneDecision } });
+    const more = screen.getByRole("button", { name: /More actions for Not done: Your requests/ });
+    await user.click(more);
+    expect(more).toHaveAttribute("aria-expanded", "true");
+
+    ui.quitCount = 1;
+    render(QuitDialog);
+    const dialog = await screen.findByRole("alertdialog");
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    await fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(daemon.request).toHaveBeenCalledWith("quit_ui", { choice: "cancel" });
   });
 
   it("sends lawh_decision_answer with confirmed revision/expected_seq and never mutates optimistically on error", async () => {
@@ -159,10 +213,7 @@ describe("Tamma AI workflow start UI", () => {
     vi.restoreAllMocks();
   });
 
-  it("parses labels within protocol bounds and maps extra guidance codes", () => {
-    expect(parseLabels(" bug , backend, bug , ")).toEqual({ ok: true, labels: ["bug", "backend"] });
-    expect(parseLabels(Array.from({ length: 17 }, (_, i) => `l${i}`).join(","))).toEqual({ ok: false, reason: "tooMany" });
-    expect(parseLabels("x".repeat(65))).toEqual({ ok: false, reason: "tooLong" });
+  it("maps extra guidance codes", () => {
     expect(guidanceFor("BRAIN.RATE_LIMITED")).toBe("rateLimited");
     expect(guidanceFor("BRAIN.FORBIDDEN")).toBe("forbidden");
     expect(guidanceFor("BRAIN.RESTRICTIONS_UNENFORCED")).toBe("providerRestrictions");
@@ -181,7 +232,7 @@ describe("Tamma AI workflow start UI", () => {
     const box = screen.getByRole("textbox");
     await userEvent.type(box, "Fix the counter");
     await userEvent.click(screen.getByRole("button", {name: "Send"}));
-    expect(await screen.findByText(i18n.t("tammaAi.workflowNotice"))).toBeVisible();
+    expect(await screen.findByText(i18n.t("tammaAi.sent.intro"))).toBeVisible();
     expect(send).not.toHaveBeenCalled();
     expect(box).toHaveValue("Fix the counter");
     await userEvent.click(screen.getByRole("button", {name: "Accept and send"}));
@@ -198,9 +249,9 @@ describe("Tamma AI workflow start UI", () => {
     render(Composer);
     await userEvent.type(screen.getByRole("textbox"), "Fix the counter");
     await userEvent.click(screen.getByRole("button", {name: "Send"}));
-    expect(await screen.findByText(i18n.t("tammaAi.workflowNotice"))).toBeVisible();
+    expect(await screen.findByText(i18n.t("tammaAi.sent.intro"))).toBeVisible();
     await tammaAi.setEnabled(false);
-    await waitFor(() => expect(screen.queryByText(i18n.t("tammaAi.workflowNotice"))).toBeNull());
+    await waitFor(() => expect(screen.queryByText(i18n.t("tammaAi.sent.intro"))).toBeNull());
     await userEvent.click(screen.getByRole("button", {name: "Send"}));
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
   });

@@ -55,9 +55,18 @@ pub fn validate_servers(specs: &[McpServerSpec]) -> Result<(), ProviderError> {
             )));
         }
         for (k, v) in &s.env {
+            // Tamma's own server may pass its own settings (`TAMMA_HOME`, ...), never a name
+            // the launcher owns or a credential other than its agent token.
+            let tamma_setting = s.name == "tamma"
+                && k.to_ascii_uppercase().starts_with("TAMMA_")
+                && !crate::launch_env::is_launcher_name(k)
+                && !crate::launch_env::looks_like_credential(k);
             if (crate::launch_env::is_forbidden_override(k)
                 && !(s.name == "tamma"
-                    && (k == "TAMMA_AGENT_TOKEN" || k == tamma_core::AGENT_SESSION_ENV)))
+                    && (k == "TAMMA_AGENT_TOKEN"
+                        || k == "TAMMA_TURN_TOKEN"
+                        || k == tamma_core::AGENT_SESSION_ENV))
+                && !tamma_setting)
                 || k.is_empty()
                 || bad(k)
             {
@@ -79,15 +88,28 @@ pub fn validate_servers(specs: &[McpServerSpec]) -> Result<(), ProviderError> {
 
 /// The `{"mcpServers": {...}}` document understood by Claude Code and the Agent SDK.
 pub fn mcp_servers_json(specs: &[McpServerSpec]) -> Value {
+    mcp_servers_json_with_internal_tamma_env(specs, &[])
+}
+
+fn mcp_servers_json_with_internal_tamma_env(
+    specs: &[McpServerSpec],
+    internal_tamma_env: &[(&str, &str)],
+) -> Value {
     let mut servers = Map::new();
     for s in specs {
+        let mut env = s.env.clone();
+        if s.name == "tamma" {
+            for (k, v) in internal_tamma_env {
+                env.insert((*k).to_owned(), (*v).to_owned());
+            }
+        }
         servers.insert(
             s.name.clone(),
             json!({
                 "type": "stdio",
                 "command": s.command,
                 "args": s.args,
-                "env": s.env,
+                "env": env,
             }),
         );
     }
@@ -100,14 +122,16 @@ pub(crate) fn private_agent_config(
     root: &Path,
     servers: &mut [McpServerSpec],
 ) -> Result<Option<McpConfigFile>, ProviderError> {
-    let Some(server) = servers
-        .iter_mut()
-        .find(|s| s.name == "tamma" && s.env.contains_key("TAMMA_AGENT_TOKEN"))
-    else {
+    let Some(server) = servers.iter_mut().find(|s| {
+        s.name == "tamma"
+            && (s.env.contains_key("TAMMA_AGENT_TOKEN") || s.env.contains_key("TAMMA_TURN_TOKEN"))
+    }) else {
         return Ok(None);
     };
     let file = McpConfigFile::write(root, std::slice::from_ref(server))?;
     server.env.remove("TAMMA_AGENT_TOKEN");
+    server.env.remove("TAMMA_TURN_TOKEN");
+    server.env.remove("TAMMA_TURN_ID");
     server.env.insert(
         "TAMMA_AGENT_CONFIG".into(),
         file.path().to_string_lossy().into_owned(),
@@ -124,6 +148,17 @@ pub struct McpConfigFile {
 impl McpConfigFile {
     /// Writes `specs` to a fresh owner-only file under `<private_root>/run/`.
     pub fn write(private_root: &Path, specs: &[McpServerSpec]) -> Result<Self, ProviderError> {
+        Self::write_with_internal_tamma_env(private_root, specs, &[])
+    }
+
+    /// Writes `specs` after validating all caller-supplied entries, then injects internal
+    /// daemon-only environment variables (such as the per-turn sandbox MCP bypass secret) strictly
+    /// into Tamma's own `"tamma"` server entry inside the owner-only config file.
+    pub(crate) fn write_with_internal_tamma_env(
+        private_root: &Path,
+        specs: &[McpServerSpec],
+        internal_tamma_env: &[(&str, &str)],
+    ) -> Result<Self, ProviderError> {
         validate_servers(specs)?;
         let dir = private_root.join("run");
         let io = |e: std::io::Error| {
@@ -134,8 +169,10 @@ impl McpConfigFile {
         };
         std::fs::create_dir_all(&dir).map_err(io)?;
         let path = dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4().simple()));
-        let body = serde_json::to_vec_pretty(&json!({ "mcpServers": mcp_servers_json(specs) }))
-            .map_err(|e| ProviderError::new(ErrorKind::Unknown, e.to_string()))?;
+        let body = serde_json::to_vec_pretty(&json!({
+            "mcpServers": mcp_servers_json_with_internal_tamma_env(specs, internal_tamma_env)
+        }))
+        .map_err(|e| ProviderError::new(ErrorKind::Unknown, e.to_string()))?;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -215,10 +252,50 @@ mod tests {
         assert!(validate_servers(&[McpServerSpec::new("bad name", "x")]).is_err());
         assert!(validate_servers(&[McpServerSpec::new("ok", "x").env("API_TOKEN", "v")]).is_err());
         assert!(validate_servers(&[McpServerSpec::new("ok", "")]).is_err());
+        // Only Tamma's own server passes its own settings, never the launcher's names.
+        let tamma = |k: &str| validate_servers(&[McpServerSpec::new("tamma", "tamma").env(k, "v")]);
+        assert!(tamma("TAMMA_HOME").is_ok());
+        assert!(tamma("TAMMA_AGENT_TOKEN").is_ok());
+        for k in [
+            "TAMMA_USER_SESSION_SECRET",
+            "TAMMA_CONSENT_EXECUTABLE",
+            "TAMMA_OTHER_SECRET",
+            crate::sandbox::MCP_BYPASS_TOKEN_ENV,
+            "HOME",
+        ] {
+            assert!(tamma(k).is_err(), "{k}");
+        }
+        assert!(validate_servers(&[McpServerSpec::new("ok", "x").env("TAMMA_HOME", "v")]).is_err());
         let a = McpServerSpec::new("t", "a");
         let b = McpServerSpec::new("t", "b");
         let merged = merge_servers(&[a], &[b]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].command, "b");
+    }
+
+    #[test]
+    fn internal_tamma_env_injects_only_into_tamma_server_after_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let specs = vec![
+            McpServerSpec::new("tamma", "/bin/tamma")
+                .arg("--no-bootstrap")
+                .arg("mcp")
+                .env(tamma_core::AGENT_SESSION_ENV, "1"),
+            McpServerSpec::new("other", "/bin/other"),
+        ];
+        let file = McpConfigFile::write_with_internal_tamma_env(
+            dir.path(),
+            &specs,
+            &[(crate::sandbox::MCP_BYPASS_TOKEN_ENV, "secret-bypass")],
+        )
+        .unwrap();
+        let doc: Value = serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+        assert_eq!(
+            doc["mcpServers"]["tamma"]["env"][crate::sandbox::MCP_BYPASS_TOKEN_ENV],
+            "secret-bypass"
+        );
+        assert!(doc["mcpServers"]["other"]["env"]
+            .get(crate::sandbox::MCP_BYPASS_TOKEN_ENV)
+            .is_none());
     }
 }

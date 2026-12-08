@@ -271,19 +271,6 @@ impl SecretRegistry {
         }
     }
 
-    /// The built-in providers: this computer's credential store (writable) and 1Password.
-    ///
-    /// `scope` separates Tamma's own entries per state folder (two `TAMMA_HOME`s on one machine
-    /// never share an entry).
-    pub fn system(scope: &str) -> Self {
-        Self {
-            providers: vec![
-                Arc::new(keychain::KeychainProvider::system(scope)),
-                Arc::new(onepassword::OnePasswordProvider::system()),
-            ],
-        }
-    }
-
     pub fn find(&self, id: &str) -> Option<&Arc<dyn SecretProvider>> {
         self.providers.iter().find(|p| p.id() == id)
     }
@@ -318,10 +305,8 @@ impl SecretRegistry {
     pub fn validate_user_reference(&self, r: &SecretReference) -> Result<()> {
         self.validate(r)?;
         let tamma_entry = r.provider == keychain::ID
-            && keychain::parse_reference(&r.reference).is_some_and(|(service, _)| {
-                service == keychain::TAMMA_SERVICE_PREFIX
-                    || service.starts_with(&format!("{}.", keychain::TAMMA_SERVICE_PREFIX))
-            });
+            && keychain::parse_reference(&r.reference)
+                .is_some_and(|(service, _)| keychain::is_tamma_service(service));
         if tamma_entry {
             return Err(SecretError::invalid(
                 "choose your own keychain item or a 1Password item; Tamma's own saved secrets can't be used here",
@@ -481,6 +466,26 @@ mod tests {
         assert!(reg
             .validate(&SecretReference::new("os_keychain", "no-slash").unwrap())
             .is_err());
+    }
+
+    #[test]
+    fn tamma_entries_cannot_be_named_in_another_case() {
+        let (reg, mem) = registry();
+        mem.insert("app.tamma.desktop.secrets", "a:k", "tamma-owned-value-77");
+        // Windows Credential Manager matches names without case: every spelling is Tamma's.
+        for service in [
+            "app.tamma.desktop.secrets",
+            "APP.TAMMA.DESKTOP.SECRETS",
+            "App.Tamma.Desktop.Jev",
+            "APP.TAMMA.DESKTOP",
+        ] {
+            let r = SecretReference::new("os_keychain", format!("{service}/a:k")).unwrap();
+            assert!(reg.validate_user_reference(&r).is_err(), "{service}");
+            assert!(reg.resolve_user_reference(&r).is_err(), "{service}");
+        }
+        // A name that only starts the same way is the person's.
+        let other = SecretReference::new("os_keychain", "app.tamma.desktopper/x").unwrap();
+        assert!(reg.validate_user_reference(&other).is_ok());
     }
 
     #[test]

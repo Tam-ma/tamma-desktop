@@ -43,8 +43,21 @@ fn env_files_are_blocked_even_after_gitignore_changes() {
         .args(["add", "-f", ".env", ".gitignore"])
         .run()
         .unwrap();
-    let err = commit(&git, dir.path(), "oops").unwrap_err().to_string();
-    assert!(err.contains(".env"), "the block names the secret file");
+    // Tamma's own commit: the shared blocked-secret error (step and counts, never a name).
+    let err = commit(&git, dir.path(), "oops").unwrap_err();
+    assert_eq!(err.stable_code(), Some("REPO.BLOCKED_SECRET"));
+    assert!(
+        !err.to_string().contains(".env"),
+        "the error never names the file"
+    );
+    // The person's own hook check names it.
+    let named = tamma_git::secret_guard::check_staged(&git, dir.path(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        named.contains(".env"),
+        "the hook check names the secret file"
+    );
     // Un-ignoring it does not help.
     std::fs::write(dir.path().join(".gitignore"), "").unwrap();
     git.cmd(dir.path())
@@ -122,11 +135,11 @@ fn outgoing_commits_are_checked_before_a_push() {
     .to_owned();
     // Commit a key file with plumbing that bypasses the guard (as a user might, outside Tamma).
     std::fs::write(dir.path().join("deploy.pem"), "k\n").unwrap();
-    let _ = std::process::Command::new("git")
+    let _ = tamma_core::process::Cmd::new("git")
         .current_dir(dir.path())
         .args(["add", "deploy.pem"])
         .status();
-    let _ = std::process::Command::new("git")
+    let _ = tamma_core::process::Cmd::new("git")
         .current_dir(dir.path())
         .args([
             "-c",
@@ -147,8 +160,88 @@ fn outgoing_commits_are_checked_before_a_push() {
         .args(["push", "origin", "HEAD"])
         .run()
         .unwrap_err();
+    assert_eq!(push.stable_code(), Some("REPO.BLOCKED_SECRET"));
+    assert_eq!(push.data().unwrap()["step_id"], "push");
     assert!(
-        push.to_string().contains("deploy.pem"),
-        "the push block names the key file"
+        !push.to_string().contains("deploy.pem"),
+        "Tamma's push block names no file"
     );
+}
+
+fn plain_git(dir: &Path, args: &[&str]) {
+    // Plumbing outside Tamma's guarded runner, as a person might run it.
+    let ok = tamma_core::process::Cmd::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn head(git: &Git, dir: &Path) -> String {
+    String::from_utf8(
+        git.cmd(dir)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned()
+}
+
+#[test]
+fn a_secret_added_only_in_a_merge_or_under_an_unusual_name_is_found() {
+    let (dir, git) = repo();
+    let base = head(&git, dir.path());
+    plain_git(dir.path(), &["checkout", "-q", "-b", "side"]);
+    std::fs::write(dir.path().join("side.txt"), "side\n").unwrap();
+    plain_git(dir.path(), &["add", "side.txt"]);
+    plain_git(dir.path(), &["commit", "-qm", "side"]);
+    plain_git(dir.path(), &["checkout", "-q", "-"]);
+    std::fs::write(dir.path().join("main.txt"), "main\n").unwrap();
+    plain_git(dir.path(), &["add", "main.txt"]);
+    plain_git(dir.path(), &["commit", "-qm", "main"]);
+    // The merge itself adds a key file and a saved value that neither parent has.
+    plain_git(
+        dir.path(),
+        &["merge", "-q", "--no-commit", "--no-ff", "side"],
+    );
+    std::fs::write(dir.path().join(".env.production"), "A=1\n").unwrap();
+    tamma_secrets::guard::add_fingerprint("evil-merge-saved-value-5150");
+    std::fs::write(
+        dir.path().join("README.md"),
+        "evil-merge-saved-value-5150\n",
+    )
+    .unwrap();
+    plain_git(dir.path(), &["add", "-f", ".env.production", "README.md"]);
+    plain_git(dir.path(), &["commit", "-qm", "merge", "--no-verify"]);
+    let named = tamma_git::secret_guard::check_range(&git, dir.path(), Some(&base), "HEAD")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        named.contains(".env.production"),
+        "the merge's own file is seen"
+    );
+    assert!(
+        named.contains("saved secret value"),
+        "the merge's own lines are seen"
+    );
+    assert!(!named.contains("evil-merge-saved"));
+    let err =
+        tamma_git::secret_guard::guard_range(&git, dir.path(), Some(&base), "HEAD").unwrap_err();
+    assert_eq!(err.stable_code(), Some("REPO.BLOCKED_SECRET"));
+
+    // A key file whose name git would quote (non-ASCII) is still recognised.
+    let base = head(&git, dir.path());
+    std::fs::write(dir.path().join("clé.pem"), "k\n").unwrap();
+    plain_git(dir.path(), &["add", "clé.pem"]);
+    plain_git(dir.path(), &["commit", "-qm", "key", "--no-verify"]);
+    let named = tamma_git::secret_guard::check_range(&git, dir.path(), Some(&base), "HEAD")
+        .unwrap_err()
+        .to_string();
+    assert!(named.contains("clé.pem"), "named as written, not quoted");
 }

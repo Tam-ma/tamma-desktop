@@ -9,6 +9,7 @@
  */
 import { en } from "../i18n/catalog.en";
 import type { IconName } from "../components/primitives/Icon.svelte";
+import { roleNameKey, WORK_ROLE_IDS } from "./roles";
 
 export type SettingsSectionId =
   | "ai-accounts"
@@ -20,6 +21,7 @@ export type SettingsSectionId =
   | "updates"
   | "appearance"
   | "keybindings"
+  | "storage"
   | "tamma-ai"
   | "advanced"
   | "about";
@@ -60,6 +62,11 @@ export interface SettingsSectionDef {
   pages: readonly SettingsPageDef[];
 }
 
+/** The names of the kinds of work on the Roles page (display labels), so search finds a role card by its name. */
+const ROLE_NAMES = WORK_ROLE_IDS.map((id) => en[roleNameKey(id)])
+  .join(" ")
+  .toLowerCase();
+
 export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
   {
     id: "ai-accounts",
@@ -96,11 +103,14 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
       {
         // Roles is the only place that ranks accounts and models; nothing else in Settings
         // edits rankings or role rules.
-        id: "work-roles",
+        id: "roles",
         label: en["roles.page.label"],
         summary: en["roles.page.summary"],
-        keywords: "roles ranking order rank priority developer tester qa architect reviewer writer ux designer lead chat accounts models fallback first next drag allow deny",
-        settings: [{ key: "roles.rankings", label: "Which accounts and models do each kind of work", keywords: "ranking order priority" }],
+        keywords: `roles routing ranking order rank priority orch orchestrator chat qa accounts models model picker default fallback first next drag rules allow deny policy task ${ROLE_NAMES}`,
+        settings: [
+          { key: "roles.rankings", label: "Which accounts and models do each kind of work", keywords: "ranking order priority" },
+          { key: "roles.rules", label: "Accounts and models a kind of work may not use", keywords: "rules allow deny policy" },
+        ],
       },
     ],
   },
@@ -119,6 +129,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
           { key: "autonomy.level", label: "Autonomy level", keywords: "dial slider" },
           { key: "autonomy.preset", label: "Start from a preset", keywords: "presets defaults configuration ready-made" },
           { key: "autonomy.built-in", label: "What runs at your automation level", keywords: "built-in levels actions thresholds always ask" },
+          { key: "autonomy.tutorial", label: en["tutorial.settings.title"], keywords: "tutorial learn paused start review" },
         ],
       },
       {
@@ -154,6 +165,44 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
           { key: "fast-decisions.points", label: "Decision points", keywords: "mode small large model role" },
         ],
       },
+      {
+        id: "environments",
+        label: en["environments.page.label"],
+        summary: en["environments.page.summary"],
+        keywords: "environments production prod staging qa dev local ssh hosts kubernetes kubectl context database db server label read-only redacted access remembered approvals always allow always refuse decisions shape orchestrator remove",
+        settings: [
+          { key: "environments.labels", label: "Where each server, cluster and database runs", keywords: "label production staging dev ssh kubernetes database read-only redacted" },
+          { key: "environments.remembered", label: en["approvalMemory.title"], keywords: "remembered approvals always allow always refuse shape remove" },
+        ],
+      },
+      {
+        id: "net-hosts",
+        label: en["netHosts.page.label"],
+        summary: en["netHosts.page.summary"],
+        keywords: "sites secrets hosts curl wget token api key approved allow remember revoke cookie redirect sign in warn block list caller network",
+        settings: [
+          { key: "net-hosts.approved", label: en["netHosts.approved"], keywords: "secrets token api key allow revoke" },
+          { key: "net-hosts.listed", label: en["netHosts.listed"], keywords: "caller warn block list" },
+          { key: "net-hosts.local-servers", label: en["localServer.title"], keywords: "local server listen port localhost" },
+        ],
+      },
+      {
+        id: "design-budget",
+        label: en["designBudget.page.label"],
+        summary: en["designBudget.page.summary"],
+        keywords: "juice budget credits spend design designer month limit ask approve automation",
+        settings: [{ key: "design-budget.limit", label: "Monthly design budget", keywords: "juice credits spend limit month" }],
+      },
+      {
+        id: "prompts",
+        label: en["prompts.page.label"],
+        summary: en["prompts.page.summary"],
+        keywords: "prompts prompt templates system instructions role action plan implement fix test review docs triage acceptance developer tester architect senior writer edit reset override project built-in",
+        settings: [
+          { key: "prompts.edit", label: "Edit the prompt a kind of work starts from", keywords: "template instructions role action" },
+          { key: "prompts.reset", label: "Reset a prompt to the built-in one", keywords: "reset built-in" },
+        ],
+      },
     ],
   },
   {
@@ -178,7 +227,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         id: "worktrees",
         label: "Git & worktrees",
         summary: "The working copies Tamma has created, with their branches.",
-        keywords: "git worktrees working copies branches checkout",
+        keywords: "git worktrees working copies branches checkout gitignore hygiene",
         settings: [{ key: "project.worktrees", label: "Working copies", keywords: "worktrees branches" }],
       },
     ],
@@ -304,6 +353,24 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     ],
   },
   {
+    id: "storage",
+    label: "Storage",
+    icon: "layers",
+    group: "App",
+    pages: [
+      {
+        id: "main",
+        label: "Storage",
+        summary: "How much space each part of what Tamma keeps takes, and what can be cleared.",
+        keywords: "storage disk space size full clear free cache logs worktrees events attachments artifacts checkpoints scratch temp sandbox cleanup",
+        settings: [
+          { key: "storage.usage", label: "Space Tamma uses", keywords: "disk size total" },
+          { key: "storage.clear", label: "Clear what can be cleared", keywords: "free cache logs scratch cleanup" },
+        ],
+      },
+    ],
+  },
+  {
     id: "tamma-ai",
     label: "Tamma AI",
     icon: "sparkles",
@@ -313,20 +380,23 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         id: "connection",
         label: en["tammaAi.connection"],
         summary: "Your sign-in to the optional online planning service, and this computer's connection to it.",
-        keywords: "account sign in cloud tamma ai optional register",
+        keywords: "account sign in cloud tamma ai optional register link github app updates webhooks events issues installation repositories privacy download data delete account web decisions hosted",
         settings: [
           { key: "tamma-ai.sign-in", label: "Sign in to Tamma AI", keywords: "account login plan" },
-          { key: "tamma-ai.register", label: en["tammaAi.register"], keywords: "register revoke disconnect" },
+          { key: "tamma-ai.register", label: "Link or unlink this computer", keywords: "register link revoke disconnect" },
+          { key: "tamma-ai.web-decisions", label: en["webDecisions.title"], keywords: "web hosted decisions opt in upload export delete data" },
+          { key: "tamma-ai.github-updates", label: "GitHub updates", keywords: "github app webhooks events issues installation repositories connect disconnect" },
         ],
       },
       {
         id: "planning",
         label: en["tammaAi.mode"],
-        summary: "Whether Tamma AI plans how work gets split up, and the latest planned run.",
-        keywords: "planning free tamma ai mode workflow run",
+        summary: "Whether Tamma AI plans how work gets split up, which engine it uses, and runs waiting on you.",
+        keywords: "planning free tamma ai mode workflow run engine full lite waits",
         settings: [
           { key: "tamma-ai.mode", label: "Plan with Tamma AI", keywords: "free paid mode" },
-          { key: "tamma-ai.last-run", label: en["tammaAi.run.statusHeading"], keywords: "run status" },
+          { key: "tamma-ai.engine", label: en["tammaAi.engine"], keywords: "full lite engine" },
+          { key: "tamma-ai.waits", label: "Runs waiting on an answer", keywords: "run waits questions" },
         ],
       },
     ],
@@ -365,8 +435,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         id: "cli",
         label: "Command-line tool",
         summary: "Install the tamma command on your PATH to use it from any terminal.",
-        keywords: "cli command line terminal path install tamma symlink",
-        settings: [{ key: "advanced.cli", label: "Install the tamma command", keywords: "cli terminal path" }],
+        keywords: "cli command line tool tools terminal path install tamma symlink git node npm gh",
+        settings: [
+          { key: "advanced.cli", label: "Install the tamma command", keywords: "cli terminal path" },
+          { key: "advanced.system-tools", label: en["tool.system.title"], keywords: "git node npm gh missing install" },
+        ],
       },
     ],
   },
@@ -380,8 +453,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         id: "main",
         label: "About",
         summary: "Which version of Tamma you are running.",
-        keywords: "about build support",
-        settings: [{ key: "about.version", label: "Version", keywords: "build" }],
+        keywords: "about build support privacy policy terms legal",
+        settings: [
+          { key: "about.version", label: "Version", keywords: "build" },
+          { key: "about.service", label: "Background service details", keywords: "support service running connected" },
+          { key: "about.legal", label: "Privacy policy and terms", keywords: "privacy terms legal" },
+        ],
       },
     ],
   },
@@ -397,8 +474,11 @@ const LEGACY_TARGETS: Readonly<Record<string, { section: SettingsSectionId; page
   providers: { section: "ai-accounts" },
   agents: { section: "automation" },
   git: { section: "projects" },
-  "providers/task-models": { section: "ai-accounts", page: "work-roles" },
-  "providers/roles": { section: "ai-accounts", page: "work-roles" },
+  "providers/task-models": { section: "ai-accounts", page: "roles" },
+  "providers/work-roles": { section: "ai-accounts", page: "roles" },
+  // Roles lived under Agents for a while.
+  "agents/roles": { section: "ai-accounts", page: "roles" },
+  "automation/roles": { section: "ai-accounts", page: "roles" },
   "git/projects": { section: "projects", page: "projects" },
   "advanced/presets": { section: "automation", page: "autonomy" },
   // Ask Tamma is now the "Describe a change…" box at the top of every page; its old link

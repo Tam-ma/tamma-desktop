@@ -3,7 +3,7 @@
  * presentation state (never daemon truth) and persists the user's layout
  * preferences — including the right pane's Auto-open toggle.
  */
-import { addProjectFromWindow } from "../shell/add-project";
+import { openAddProject } from "../shell/new-project.svelte";
 import { requestQuit } from "../shell/quit";
 import { KeybindingRegistry, type SetBindingResult, type ShortcutAction } from "../keybindings";
 import type { HandoffReceipt } from "../shell/handoff";
@@ -13,6 +13,8 @@ import type { RightTab } from "./reducer";
 
 import { resolveSettingsTarget, type LegacySettingsSection, type SettingsSectionId } from "../settings/pages";
 import { i18n } from "../i18n/i18n.svelte";
+import { DESIGN_BUDGET_SETTING } from "../lawh/escalation";
+import { lawhAccess } from "../lawh/access.svelte";
 
 export type DockMode = "open" | "collapsed" | "maximized";
 export type DockPanel = "threads" | "terminal" | "tree";
@@ -21,6 +23,13 @@ export type ResolvedTheme = "dark" | "light" | "high-contrast";
 export type UsageTab = "usage" | "limits";
 export type UsageRange = "24h" | "7d" | "30d" | "90d";
 /** A Settings section: the two-level map's ids, plus the older ids that still resolve to a page. */
+/** A short message in the corner, optionally with one action (e.g. "Open Roles"). */
+export interface Notice {
+  level: "info" | "error";
+  message: string;
+  action?: { label: string; run: () => void };
+}
+
 export type SettingsSection = SettingsSectionId | LegacySettingsSection;
 
 export const LAYOUT_STORAGE_KEY = "tamma.desktop.layout.v1";
@@ -67,19 +76,17 @@ const DOCK_MODES: readonly DockMode[] = ["open", "collapsed", "maximized"];
 
 /** Returns true when `tab` is visible for the active host experimental flags. */
 export function isRightTabEnabled(tab: RightTab, experimental: readonly string[] = i18n.experimental): boolean {
+  // Lawh is only for signed-in people who turned it on: otherwise, no Decisions tab.
+  if (tab === "lawh" && !lawhAccess.on) return false;
   const flag = EXPERIMENTAL_RIGHT_TABS[tab];
   if (!flag) return true;
   return experimental.some((f) => f.trim().toLowerCase() === flag);
 }
 
-/** Visible right-pane tabs in display order for the active host experimental flags. */
-export function visibleRightTabs(experimental: readonly string[] = i18n.experimental): RightTab[] {
-  return RIGHT_TABS.filter((tab) => isRightTabEnabled(tab, experimental));
-}
-
 /** Resolve a requested or persisted right-pane tab to a visible tab. */
 export function resolveRightTab(tab: RightTab, experimental: readonly string[] = i18n.experimental): RightTab {
-  return isRightTabEnabled(tab, experimental) ? tab : "lawh";
+  if (isRightTabEnabled(tab, experimental)) return tab;
+  return RIGHT_TABS.find((t) => isRightTabEnabled(t, experimental)) ?? "diff";
 }
 
 function sanitize(raw: unknown): Persisted {
@@ -106,8 +113,8 @@ function safeStorage(): Storage | null {
 }
 
 /** Global views open in the center zone; the 4-zone shell stays intact. */
-export type GlobalView = "orc" | "config" | "providers" | "tasks" | "inbox" | "keybindings" | "welcome" | "connectors" | "lineage" | "preferences" | "activity";
-export const GLOBAL_VIEWS: readonly GlobalView[] = ["orc", "config", "providers", "tasks", "inbox", "keybindings", "welcome", "connectors", "lineage", "preferences", "activity"];
+export type GlobalView = "orc" | "config" | "providers" | "tasks" | "inbox" | "keybindings" | "welcome" | "connectors" | "lineage" | "preferences" | "activity" | "tutorial";
+export const GLOBAL_VIEWS: readonly GlobalView[] = ["orc", "config", "providers", "tasks", "inbox", "keybindings", "welcome", "connectors", "lineage", "preferences", "activity", "tutorial"];
 
 /** `true` when the OS asks for reduced motion (animations are also disabled in CSS). */
 export function prefersReducedMotion(): boolean {
@@ -156,11 +163,17 @@ export class UiStore {
   /** The open Settings section and page (docs/design/DESKTOP-VISUAL-SYSTEM.md §5.5). */
   settingsSection = $state<SettingsSectionId>("ai-accounts");
   settingsPage = $state<string>("accounts");
+  /** A provider whose add-account dialog Settings opens next (`addProviderAccount`), then clears. */
+  pendingProviderAdd = $state<string | null>(null);
+  /** The project whose Juice budget Settings shows next (`openDesignBudget`), then clears. */
+  pendingBudgetProject = $state<string | null>(null);
   /** Non-null when a `tamma://pair` deep link (or explicit action) asked to start/focus phone pairing. */
   pairingLaunch = $state<{ sessionId: string | null; nonce: number } | null>(null);
   private pairingNonce = 0;
   pendingNewWorkflow = $state<PendingRoute | null>(null);
-  notice = $state<{ level: "info" | "error"; message: string } | null>(null);
+  notice = $state<Notice | null>(null);
+  /** Bumped when saved role rankings changed outside the Roles page (it reloads). */
+  rolesRevision = $state(0);
 
   /** Selected sub-thread tabs (primary + 2-up split partner). */
   dockTab = $state<string | null>(null);
@@ -171,6 +184,8 @@ export class UiStore {
   focusCheckpointRequest = $state(0);
   /** Lawh decision to highlight in the Reading Room / right pane. */
   focusDecision = $state<string | null>(null);
+  /** Bumped on every request to show `focusDecision`, so asking for the same card again scrolls to it again. */
+  focusDecisionRequest = $state(0);
 
   /** Orc stream row to scroll to (⌘K task jump); cleared once handled. */
   jumpTarget = $state<string | null>(null);
@@ -352,6 +367,15 @@ export class UiStore {
     this.setRightTab(tab);
   }
 
+  /** Open the Decisions pane on this decision's card. */
+  openDecision(decisionId: string): void {
+    // Signed out (or turned off) the decision is answered inline in the chat; no pane to open.
+    if (!lawhAccess.on) return;
+    this.focusDecision = decisionId;
+    this.focusDecisionRequest += 1;
+    this.openRight("lawh");
+  }
+
   openCheckpoint(checkpointId: string): void {
     this.focusCheckpoint = checkpointId;
     this.focusCheckpointRequest += 1;
@@ -383,6 +407,24 @@ export class UiStore {
       return;
     }
     this.showSettings(section, page);
+  }
+
+  /**
+   * Settings → AI accounts with the add-account dialog open for `driver`: where a tool Tamma
+   * didn't find is chosen by its file (Welcome's "Choose the file…").
+   */
+  addProviderAccount(driver: string): void {
+    this.pendingProviderAdd = driver;
+    this.showSettings("ai-accounts", "accounts");
+  }
+
+  /**
+   * Settings → Automation → Juice budget for `projectId`: where a card that asked before a design
+   * links, so the budget shown is the card's project's, whichever project is active.
+   */
+  openDesignBudget(projectId: string): void {
+    this.pendingBudgetProject = projectId;
+    this.showSettings(DESIGN_BUDGET_SETTING.section, DESIGN_BUDGET_SETTING.page);
   }
 
   /** Go to a Settings page without the toggle behaviour (navigation inside Settings, deep links). */
@@ -484,7 +526,7 @@ export class UiStore {
   dispatch(action: ShortcutAction): void {
     switch (action) {
       case "addProject":
-        void addProjectFromWindow();
+        openAddProject("folder");
         return;
       case "quit":
         void requestQuit();

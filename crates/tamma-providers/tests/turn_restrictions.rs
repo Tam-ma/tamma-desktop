@@ -2,6 +2,7 @@
 //! turn only to accounts whose driver genuinely enforces it, plumbs the restrictions into the
 //! `TurnRequest`, and fails closed (`provider_turn.restrictions_unenforced`) when no account
 //! can — never running a restricted turn unrestricted.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -32,6 +33,8 @@ fn hub(dir: &std::path::Path, ids: &[&str]) -> (Arc<ScriptedFactory>, Arc<Provid
                 ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
                 default_mcp_servers: Vec::new(),
                 secrets: None,
+                env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+                sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
             },
             sink,
             tamma_core::agent_pids::AgentPidRegistry::new(),
@@ -81,7 +84,7 @@ fn turns_without_a_saved_ranking_ask_and_never_run() {
     );
     assert_eq!(data["roles"], json!(["chat"]), "{data}");
     assert!(
-        error.message.contains("Settings → Providers → Roles"),
+        error.message.contains("Settings → AI accounts → Roles"),
         "{error:?}"
     );
     assert_eq!(factory.account("only").counters().turns, 0);
@@ -198,6 +201,7 @@ fn scripted_interactive_turns_enforce_the_allowlist_and_turn_budget() {
         approval_tool: Some(tool.into()),
         wait_for_steer: false,
         text_after: "b".into(),
+        ..Default::default()
     };
 
     // A tool outside the allowlist is denied by the driver even though the operator allows all.
@@ -264,13 +268,16 @@ fn default_chain_fails_closed_and_reviews_stay_on_enforcing_accounts() {
                 clock: Arc::new(SystemClock),
                 ambient: AmbientEnv::Fixed(vec![
                     ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("HOME".into(), dir.path().join("home").display().to_string()),
                     (
-                        "CODEX_HOME".into(),
-                        dir.path().join("codex-home").display().to_string(),
+                        "USERPROFILE".into(),
+                        dir.path().join("home").display().to_string(),
                     ),
                 ]),
                 default_mcp_servers: Vec::new(),
                 secrets: None,
+                env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+                sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
             },
             sink,
             tamma_core::agent_pids::AgentPidRegistry::new(),

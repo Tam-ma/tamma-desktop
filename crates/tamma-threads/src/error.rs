@@ -35,6 +35,9 @@ pub mod codes {
     pub const STEER_UNSUPPORTED: &str = "THREAD.STEER_UNSUPPORTED";
     pub const STALE_GENERATION: &str = "THREAD.STALE_GENERATION";
     pub const WORKSPACE: &str = "THREAD.WORKSPACE_UNAVAILABLE";
+    pub const NOT_REPO_ROOT: &str = "PROJECT.NOT_REPO_ROOT";
+    pub const FOLDER_REFUSED: &str = "PROJECT.FOLDER_REFUSED";
+    pub const GIT_UNREADABLE: &str = "PROJECT.GIT_UNREADABLE";
     pub const NOT_MERGEABLE: &str = "THREAD.NOT_MERGEABLE";
     pub const APPROVAL_STATE: &str = "THREAD.APPROVAL_NOT_PENDING";
     pub const CONCURRENCY: &str = "THREAD.ROLE_CONCURRENCY";
@@ -48,6 +51,9 @@ pub mod codes {
     pub const CONFIG_STALE: &str = "CONFIG.STALE_GENERATION";
     pub const CONFIG_FLOOR: &str = "CONFIG.GOVERNANCE_FLOOR";
     pub const CONFIG_SECRET: &str = "CONFIG.SECRET_FORBIDDEN";
+    pub const PROMPT_NOT_FOUND: &str = "PROMPT.NOT_FOUND";
+    pub const PROMPT_UNKNOWN: &str = "PROMPT.UNKNOWN_ROLE_ACTION";
+    pub const PROMPT_TEMPLATE: &str = "PROMPT.TEMPLATE_INVALID";
     pub const IMPORT_FORMAT: &str = "IMPORT.UNSUPPORTED_FORMAT";
     pub const IMPORT_ARCHIVE: &str = "IMPORT.ARCHIVE_UNSAFE";
     pub const IMPORT_SIGNATURE: &str = "IMPORT.SIGNATURE_INVALID";
@@ -74,12 +80,14 @@ impl ThreadsError {
         self
     }
 
-    /// Merges extra fields into `data` (keeps `data.code`).
+    /// Merges extra fields into `data`, reserving `data.code` for the stable machine code.
     pub fn with_detail(mut self, detail: Value) -> Self {
         let mut data = self.data.take().unwrap_or_else(|| json!({}));
         if let (Some(obj), Value::Object(extra)) = (data.as_object_mut(), detail) {
             for (k, v) in extra {
-                obj.insert(k, v);
+                if k != "code" {
+                    obj.insert(k, v);
+                }
             }
         }
         self.data = Some(data);
@@ -105,6 +113,10 @@ impl ThreadsError {
 
     pub fn conflict(stable: &str, message: impl Into<String>) -> Self {
         Self::coded(ErrorCode::Conflict, stable, message)
+    }
+
+    pub fn denied(message: impl Into<String>) -> Self {
+        Self::coded(ErrorCode::InvalidRequest, codes::SCOPE, message)
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
@@ -145,7 +157,12 @@ impl From<tamma_git::GitError> for ThreadsError {
             tracing::error!(error = %e, "thread workspace git failure");
             "internal git error".to_owned()
         };
-        ThreadsError::new(e.code(), message).with_data(json!({"code": codes::WORKSPACE}))
+        // A blocked secret keeps its own code and counts (never a name).
+        let data = match &e {
+            tamma_git::GitError::SecretBlocked(b) => b.data(),
+            _ => json!({"code": codes::WORKSPACE}),
+        };
+        ThreadsError::new(e.code(), message).with_data(data)
     }
 }
 
@@ -154,5 +171,22 @@ impl From<tamma_providers::HubError> for ThreadsError {
         let mut err = ThreadsError::new(e.code, e.message);
         err.data = e.data;
         err
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merging_details_reserves_the_machine_code() {
+        let detail = json!({"code": "detail", "generation": 2});
+        let coded =
+            ThreadsError::conflict(codes::TERMINAL, "already ended").with_detail(detail.clone());
+        let uncoded = ThreadsError::invalid("invalid").with_detail(detail);
+
+        assert_eq!(coded.stable_code(), Some(codes::TERMINAL));
+        assert_eq!(coded.data.unwrap()["generation"], 2);
+        assert_eq!(uncoded.data.unwrap(), json!({"generation": 2}));
     }
 }

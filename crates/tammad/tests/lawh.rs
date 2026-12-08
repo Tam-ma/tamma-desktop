@@ -1,6 +1,7 @@
 //! Epic D10 release demo over JSON-RPC: an offline Design publication is bound to a workflow
 //! acceptance gate, a human answers in Lawh, the daemon restarts before delivery, and the
 //! workflow resumes exactly once. Also covers the external Lawh link lifecycle.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -93,7 +94,14 @@ async fn task(c: &mut Client, workflow: &str, state: &str) -> Value {
         json!({"workflow_id": workflow, "state": state}),
     )
     .await;
-    inbox["tasks"][0].clone()
+    // The not-done question a finished run may open is not a gate task.
+    inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["subject"]["kind"] != "not_done")
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 #[tokio::test]
@@ -104,7 +112,8 @@ async fn design_gate_resumes_once_across_restart() {
     let hello = c.ack.clone().unwrap().capabilities.features;
     assert!(hello.iter().any(|f| f == "lawh"), "lawh feature advertised");
 
-    // A workflow waiting on a human acceptance gate.
+    // A workflow waiting on a human acceptance gate (dial 40 < doc.accept.plan 45).
+    call(&mut c, "governance.dial.set", json!({"value": 40})).await;
     let s = call(
         &mut c,
         "workflow.start",
@@ -169,11 +178,12 @@ async fn design_gate_resumes_once_across_restart() {
     let mut c = client(&daemon).await;
     let resolved = task(&mut c, &wf, "resolved").await;
     assert_eq!(resolved["task_id"], t["task_id"], "resumed at startup");
+    assert_eq!(resolved["response"]["decision"], "accept");
     assert!(task(&mut c, &wf, "pending").await.is_null());
     let gates = call(&mut c, "lawh.gates", json!({})).await;
     assert_eq!(gates["gates"][0]["state"], "consumed", "{gates}");
     let status = call(&mut c, "workflow.status", json!({"workflow_id": wf})).await;
-    assert_eq!(status["status"], "completed", "{status}");
+    common::assert_ended(&status);
     daemon.shutdown().await;
 
     // A second restart never resumes again.
@@ -268,7 +278,8 @@ async fn decision_vote_and_lock_through_host_op_path_resumes_gated_workflow() {
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
 
-    // 1. Start a workflow that blocks on a human acceptance gate.
+    // 1. Start a workflow that blocks on a human acceptance gate (dial 40 < doc.accept.plan 45).
+    call(&mut c, "governance.dial.set", json!({"value": 40})).await;
     let started = call(
         &mut c,
         "workflow.start",
@@ -414,7 +425,7 @@ async fn decision_vote_and_lock_through_host_op_path_resumes_gated_workflow() {
     let resolved = task(&mut c, &wf, "resolved").await;
     assert_eq!(resolved["task_id"], pending_task["task_id"]);
     let wf_status = call(&mut c, "workflow.status", json!({"workflow_id": wf})).await;
-    assert_eq!(wf_status["status"], "completed", "{wf_status}");
+    common::assert_ended(&wf_status);
 
     // 8. Verify committed DCB store events came from real Lawh + Workflows (never journal-only).
     let types = store_types(&mut c).await;
@@ -476,5 +487,30 @@ async fn decision_vote_and_lock_through_host_op_path_resumes_gated_workflow() {
     assert_eq!(outbox_opt, "accept");
     assert_eq!(outbox_resp, "accept");
 
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn both_spellings_of_every_lawh_route_preserve_workspace_errors() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    for canonical in tamma_lawh::METHODS {
+        let alias = canonical.replacen("lawh.", "reading_room.", 1);
+        for method in [*canonical, alias.as_str()] {
+            let err = c.call(method, json!({"workspace": []})).await.unwrap_err();
+            let rpc = err.rpc().unwrap();
+            assert_eq!(
+                rpc.kind(),
+                Some(tamma_core::ErrorCode::InvalidParams),
+                "{method}"
+            );
+            assert_eq!(
+                rpc.data.as_ref().unwrap()["code"],
+                "LAWH.REQUEST.INVALID",
+                "{method}"
+            );
+        }
+    }
     daemon.shutdown().await;
 }

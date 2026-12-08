@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use serde_json::{json, Value};
 use tamma_connectors::Connectors;
-use tamma_git::{repo_lock::RepoIdentity, GitError, Workspace};
+use tamma_git::{repo_lock::RepoIdentity, GitError, Landing, RootUpdate, Workspace};
 use tamma_workflows::ports::{EffectRequest, Forge, PortError};
 
 #[derive(Debug)]
@@ -13,19 +13,88 @@ pub(crate) struct WorkflowForge {
 }
 
 fn git_error(e: GitError) -> PortError {
-    PortError::fatal(e.to_string())
+    match &e {
+        // The staged-secret guard: its code, step and counts (never a name).
+        GitError::SecretBlocked(b) => PortError {
+            reason: Some(tamma_git::hygiene::BLOCKED_SECRET_CODE.into()),
+            message: e.to_string(),
+            retryable: false,
+            outcome_unknown: false,
+            data: Some(b.data()),
+        },
+        _ => PortError::fatal(e.to_string()),
+    }
 }
 
 fn connector_error(e: tamma_connectors::ConnectorError) -> PortError {
+    let blocked = e.stable_code() == Some(tamma_git::hygiene::BLOCKED_SECRET_CODE);
     PortError {
         reason: e.stable_code().map(str::to_owned),
         message: e.to_string(),
         retryable: false,
-        outcome_unknown: e.is_uncertain(),
+        outcome_unknown: !blocked && e.is_uncertain(),
+        data: blocked.then(|| e.data.clone()).flatten(),
+    }
+}
+
+impl WorkflowForge {
+    /// The project's GitHub origin and its project-bound GitHub account, when work lands there.
+    fn github_binding(
+        &self,
+        repo: &std::path::Path,
+        project_id: &str,
+    ) -> Result<Option<(Arc<Connectors>, String, String)>, PortError> {
+        let git = self.workspace.git();
+        let remotes = git.cmd(repo).arg("remote").run().map_err(git_error)?.text();
+        if !remotes.lines().any(|r| r.trim() == "origin") {
+            return Ok(None);
+        }
+        // Exactly one push URL, or nothing is pushed (fail closed).
+        let origin = tamma_git::hygiene::push_url(git, repo, "origin").map_err(git_error)?;
+        let Some(slug) = origin
+            .strip_prefix("https://github.com/")
+            .or_else(|| origin.strip_prefix("git@github.com:"))
+            .map(|s| s.trim_end_matches(".git").to_owned())
+        else {
+            return Ok(None);
+        };
+        let Some(svc) = self.connectors.get().and_then(Weak::upgrade) else {
+            return Ok(None);
+        };
+        let result = svc
+            .call(
+                "connector.account.list",
+                "workflow",
+                json!({"kind": "github"}),
+            )
+            .map_err(connector_error)?;
+        let account = result["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| {
+                b["scope_kind"] == "project"
+                    && b["scope_id"] == project_id
+                    && b["purpose"] == "forge"
+            })
+            .and_then(|b| {
+                result["accounts"]
+                    .as_array()?
+                    .iter()
+                    .find(|a| a["account_id"] == b["account_id"])
+            })
+            .and_then(|a| a["account_id"].as_str())
+            .map(str::to_owned);
+        Ok(account.map(|id| (svc, slug, id)))
     }
 }
 
 impl Forge for WorkflowForge {
+    fn lands_remotely(&self, project_id: &str, repo: &std::path::Path) -> bool {
+        self.github_binding(repo, project_id)
+            .is_ok_and(|b| b.is_some())
+    }
+
     fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
         if matches!(
             req.action_key.as_str(),
@@ -68,10 +137,11 @@ impl Forge for WorkflowForge {
                         .or_insert_with(|| json!(rec.worktree_id));
                     obj.entry("worktree_path".to_owned())
                         .or_insert_with(|| json!(rec.worktree_path.display().to_string()));
-                    let base = rec
-                        .requested_base_ref
-                        .strip_prefix("refs/heads/")
+                    let requested = rec
+                        .resolved_base_ref
+                        .as_deref()
                         .unwrap_or(&rec.requested_base_ref);
+                    let base = requested.strip_prefix("refs/heads/").unwrap_or(requested);
                     if !base.is_empty() && base != "HEAD" {
                         obj.entry("base".to_owned()).or_insert_with(|| json!(base));
                     }
@@ -120,89 +190,124 @@ impl Forge for WorkflowForge {
             .as_deref()
             .filter(|h| tamma_git::runner::is_full_oid(h))
             .ok_or_else(|| PortError::fatal("missing reviewed commit"))?;
-        if git
+        // `-q`: a detached HEAD prints nothing and exits 1, rather than git's own error.
+        let on = git
             .cmd(&wt)
-            .args(["symbolic-ref", "HEAD"])
-            .run()
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .run_allow_fail()
             .map_err(git_error)?
-            .text()
-            != branch
-        {
+            .text();
+        if on.is_empty() {
+            return Err(PortError::fatal(
+                "implementation worktree is on a detached HEAD, not the run's branch",
+            ));
+        }
+        if on != branch {
             return Err(PortError::fatal(
                 "implementation worktree switched branches",
             ));
         }
-        if matches!(
+        // The run worktree's own git: its settings as recorded, no hook, no filter.
+        let guarded = ws.guarded_git(&record).map_err(git_error)?;
+        if req.action_key == "effect:git.push" {
+            // Every commit the push would carry over the base goes through the staged-secret
+            // guard before the run's branch moves (the push itself checks again, against what
+            // the remote has).
+            let base_tip = guarded
+                .resolve_commit(&wt, &format!("refs/heads/{base}"))
+                .ok()
+                .map(|r| r.oid);
+            tamma_git::hygiene::range_changes(&guarded, &wt, base_tip.as_deref(), head)
+                .and_then(|set| tamma_git::hygiene::guard(&set, tamma_git::hygiene::Guarded::Push))
+                .map_err(git_error)?;
+        }
+        let parent = if matches!(
             req.action_key.as_str(),
             "effect:git.push" | "effect:forge.pr.merge"
-        ) {
-            // Advance from the sealed checkout only if its worktree and index still match review.
-            // Advance only that branch, using compare-and-swap, then align its index.
-            if git.head(&wt).map_err(git_error)?.as_deref() != Some(head) {
-                let tree = git
-                    .cmd(&wt)
-                    .args(["rev-parse", &format!("{head}^{{tree}}")])
-                    .run()
-                    .map_err(git_error)?
-                    .text();
-                let current = ws.snapshot(&wt).map_err(git_error)?;
-                let checkpoint = ws
-                    .checkpoints(wt_id)
-                    .into_iter()
-                    .filter_map(|cp| cp.after)
-                    .find(|snap| {
-                        snap.tree == tree
-                            && snap.head == current.head
-                            && snap.index_tree == current.index_tree
-                    });
-                if current.tree != tree
-                    || current.conflicted
-                    || !current.skipped.is_empty()
-                    || checkpoint.is_none()
-                {
-                    return Err(PortError::fatal(format!(
-                        "The checkout changed after review. Your work is at {}.",
-                        wt.display()
-                    )));
-                }
-                let parent = current
+        ) && guarded.head(&wt).map_err(git_error)?.as_deref() != Some(head)
+        {
+            // Validate the sealed checkout before publishing its pinned commit.
+            let tree = guarded
+                .cmd(&wt)
+                .args(["rev-parse", &format!("{head}^{{tree}}")])
+                .run()
+                .map_err(git_error)?
+                .text();
+            let current = ws.snapshot_with_git(&guarded, &wt).map_err(git_error)?;
+            let checkpoint = ws
+                .checkpoints(wt_id)
+                .into_iter()
+                .filter_map(|cp| cp.after)
+                .find(|snap| {
+                    snap.tree == tree
+                        && snap.head == current.head
+                        && snap.index_tree == current.index_tree
+                });
+            if current.tree != tree
+                || current.conflicted
+                || !current.skipped.is_empty()
+                || checkpoint.is_none()
+            {
+                return Err(PortError::fatal(format!(
+                    "The checkout changed after review. Your work is at {}.",
+                    wt.display()
+                )));
+            }
+            Some(
+                current
                     .head
-                    .ok_or_else(|| PortError::fatal("Missing worktree HEAD"))?;
-                git.cmd(&wt)
-                    .args(["update-ref", branch, head, &parent])
+                    .ok_or_else(|| PortError::fatal("Missing worktree HEAD"))?,
+            )
+        } else {
+            None
+        };
+        let advance_branch = || -> Result<(), PortError> {
+            // Advance only the run branch, using compare-and-swap, then align its index.
+            if let Some(parent) = parent.as_deref() {
+                guarded
+                    .cmd(&wt)
+                    .args(["update-ref", branch, head, parent])
                     .run()
                     .map_err(git_error)?;
-                git.cmd(&wt)
+                guarded
+                    .cmd(&wt)
                     .args(["read-tree", head])
                     .run()
                     .map_err(git_error)?;
             }
-        }
-        let pr_prev = req
-            .previous
-            .as_ref()
-            .filter(|_| req.action_key == "effect:forge.pr.merge");
-        let is_pr_merge =
-            pr_prev.is_some_and(|v| v["mode"] == "github" || v["pr"]["number"].as_u64().is_some());
-        if req.action_key == "effect:forge.pr.merge" && !is_pr_merge {
-            let target = git
-                .cmd(repo)
-                .args(["symbolic-ref", "--short", "HEAD"])
-                .run()
-                .map_err(git_error)?
-                .text();
-            if target != base {
-                return Err(PortError::fatal(format!(
-                    "check out the pinned base branch {base} to merge locally"
-                )));
+            Ok(())
+        };
+        // A merge whose previous output is a pull request merges that PR on the forge.
+        let pr_prev = req.previous.as_ref().filter(|v| {
+            req.action_key == "effect:forge.pr.merge"
+                && (v["mode"] == "github" || v["pr"]["number"].as_u64().is_some())
+        });
+        if req.action_key == "effect:forge.pr.merge" && pr_prev.is_none() {
+            // The base ref moves only when nothing has it checked out. The one write in the
+            // person's checkout (#217): when the merge gate allowed the merge and the
+            // project root has the base checked out, clean, the root fast-forwards with
+            // `git merge --ff-only`. Otherwise the work waits on its own branch.
+            let (landing, root) = if req.merge_allowed {
+                ws.land_local_into_root(repo, base, head)
+            } else {
+                ws.land_local(repo, base, head).map(|l| (l, None))
             }
-            git.cmd(repo)
-                .args(["merge", "--ff-only", head])
-                .run()
-                .map_err(git_error)?;
-            return Ok(
-                json!({"worktree_id":wt_id, "worktree_path":wt, "merged": true, "mode": "local", "base": base, "head": head}),
-            );
+            .map_err(git_error)?;
+            advance_branch()?;
+            let mut out = json!({"worktree_id":wt_id, "worktree_path":wt, "merged": landing == Landing::Merged, "mode": "local", "base": base, "head": head});
+            if let Some(root) = root {
+                out["root_fast_forward"] = root.to_json();
+            }
+            if landing == Landing::ReadyToMerge {
+                let mut message = tamma_git::ready_to_merge_message(branch, base);
+                if let Some(RootUpdate::Blocked(why)) = root {
+                    message = format!("{message} (Not merged automatically: {}.)", why.reason());
+                }
+                out["ready_to_merge"] = json!(true);
+                out["branch"] = json!(branch.trim_start_matches("refs/heads/"));
+                out["message"] = json!(message);
+            }
+            return Ok(out);
         }
         // A later binding change must never publish a PR for an unpushed branch.
         let push = req
@@ -214,45 +319,7 @@ impl Forge for WorkflowForge {
                 json!({"mode":"local","skipped":req.action_key,"reason":"push was local only"}),
             );
         }
-        let remote = git
-            .cmd(repo)
-            .args(["remote", "get-url", "--push", "origin"])
-            .run_allow_fail()
-            .map_err(git_error)?;
-        let origin = remote.text();
-        let slug = origin
-            .strip_prefix("https://github.com/")
-            .or_else(|| origin.strip_prefix("git@github.com:"))
-            .map(|s| s.trim_end_matches(".git"));
-        let svc = self.connectors.get().and_then(Weak::upgrade);
-        let binding = if let (Some(svc), Some(slug)) = (&svc, slug) {
-            let result = svc
-                .call(
-                    "connector.account.list",
-                    "workflow",
-                    json!({"kind": "github"}),
-                )
-                .map_err(connector_error)?;
-            result["bindings"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|b| {
-                    b["scope_kind"] == "project"
-                        && b["scope_id"] == req.project_id
-                        && b["purpose"] == "forge"
-                })
-                .and_then(|b| {
-                    result["accounts"]
-                        .as_array()?
-                        .iter()
-                        .find(|a| a["account_id"] == b["account_id"])
-                })
-                .and_then(|a| a["account_id"].as_str())
-                .map(|id| (svc, slug, id.to_owned()))
-        } else {
-            None
-        };
+        let binding = self.github_binding(repo, &req.project_id)?;
         if let Some(pushed) = push.filter(|v| v["mode"] == "github") {
             if !binding.as_ref().is_some_and(|(_, slug, id)| {
                 pushed["repo"] == *slug && pushed["account_id"] == *id && pushed["head"] == head
@@ -262,13 +329,13 @@ impl Forge for WorkflowForge {
                 ));
             }
         }
-        if is_pr_merge {
+        if let Some(prev) = pr_prev {
+            advance_branch()?;
             let Some((svc, slug, account)) = binding else {
                 return Err(PortError::fatal(
                     "GitHub binding is required to merge a pull request",
                 ));
             };
-            let prev = pr_prev.ok_or_else(|| PortError::fatal("missing pull request output"))?;
             if let Some(prev_repo) = prev["repo"].as_str() {
                 if prev_repo != slug {
                     return Err(PortError::fatal(
@@ -303,7 +370,7 @@ impl Forge for WorkflowForge {
             // Reconcile the local connector PR cache from the forge after merging.
             let fresh_pr = svc
                 .call(
-                    "forge.pr.get",
+                    "forge.pr.read",
                     "workflow",
                     json!({
                         "account_id": account,
@@ -312,6 +379,9 @@ impl Forge for WorkflowForge {
                         "refresh": true,
                     }),
                 )
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, pr_number, "could not re-read the PR after merging")
+                })
                 .ok()
                 .and_then(|v| v.get("pr").cloned())
                 .unwrap_or_else(|| merged["pr"].clone());
@@ -331,14 +401,20 @@ impl Forge for WorkflowForge {
             }));
         }
         let Some((svc, slug, account)) = binding else {
+            if req.action_key == "effect:git.push" {
+                advance_branch()?;
+            }
             return Ok(
                 json!({"mode": "local", "skipped": req.action_key, "reason": "no GitHub origin with a project-bound GitHub account", "head": head}),
             );
         };
         match req.action_key.as_str() {
             "effect:git.push" => {
-                svc.push_workflow_branch(&account, slug, &wt, branch, head, base)
+                svc.push_workflow_branch(&account, &slug, &guarded, &wt, branch, head, base)
                     .map_err(connector_error)?;
+                // The connector checks the advertised range, which can differ from the
+                // local base range. A blocked push leaves the run branch at its old tip.
+                advance_branch()?;
                 Ok(
                     json!({"mode": "github", "repo":slug, "account_id":account, "pushed": branch, "head": head}),
                 )
@@ -374,8 +450,10 @@ impl Forge for WorkflowForge {
 
 #[cfg(test)]
 mod tests {
+    mod effect_receipts;
     use super::*;
     use std::path::PathBuf;
+    use tamma_connectors::http::{HttpRequest, HttpResponse, HttpTransport, TransportError};
     use tamma_connectors::testing::FakeProviders;
     use tamma_connectors::vault::MemoryVault;
     use tamma_connectors::{ConnectorsConfig, Decision, Governance};
@@ -400,9 +478,52 @@ mod tests {
         branch: String,
         base_oid: String,
         head_oid: String,
+        pr_reads_fail_after_merge: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[derive(Debug)]
+    struct ForgeTransport {
+        fake: Arc<FakeProviders>,
+        advertised_base: String,
+        /// Once set, GitHub refuses every pull-request read after a merge has gone through.
+        pr_reads_fail_after_merge: Arc<std::sync::atomic::AtomicBool>,
+        merged: std::sync::atomic::AtomicBool,
+    }
+
+    impl HttpTransport for ForgeTransport {
+        fn send(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            if req.url.ends_with("/info/refs?service=git-receive-pack") {
+                let line = format!("{} refs/heads/main\n", self.advertised_base);
+                return Ok(HttpResponse::new(
+                    200,
+                    format!("{:04x}{line}0000", line.len() + 4).into_bytes(),
+                ));
+            }
+            assert!(
+                !req.url.ends_with("/git-receive-pack"),
+                "blocked push sent a pack"
+            );
+            use std::sync::atomic::Ordering;
+            if req.method == "GET"
+                && req.url.contains("/pulls/")
+                && self.merged.load(Ordering::SeqCst)
+                && self.pr_reads_fail_after_merge.load(Ordering::SeqCst)
+            {
+                return Ok(HttpResponse::new(503, b"{}".to_vec()));
+            }
+            let res = self.fake.send(req)?;
+            if req.method == "PUT" && req.url.ends_with("/merge") {
+                self.merged.store(true, Ordering::SeqCst);
+            }
+            Ok(res)
+        }
     }
 
     fn setup_pr_mode() -> PrModeFixture {
+        setup_forge_fixture(true)
+    }
+
+    fn setup_forge_fixture(with_origin: bool) -> PrModeFixture {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -425,10 +546,12 @@ mod tests {
             .args(["config", "commit.gpgsign", "false"])
             .run()
             .unwrap();
-        git.cmd(&repo)
-            .args(["remote", "add", "origin", "https://github.com/acme/app.git"])
-            .run()
-            .unwrap();
+        if with_origin {
+            git.cmd(&repo)
+                .args(["remote", "add", "origin", "https://github.com/acme/app.git"])
+                .run()
+                .unwrap();
+        }
         std::fs::write(repo.join("README.md"), "base\n").unwrap();
         git.cmd(&repo).args(["add", "-A"]).run().unwrap();
         git.cmd(&repo)
@@ -443,6 +566,7 @@ mod tests {
                 workflow_id: "wf-pr-1".into(),
                 base_ref: "refs/heads/main".into(),
                 mode: CheckoutMode::default(),
+                start_from_origin: false,
             })
             .unwrap();
         let wt = ws.active_path(&rec.worktree_id).unwrap();
@@ -461,8 +585,14 @@ mod tests {
         fake.gh_set_branch("acme/app", "main", &base_oid);
         fake.gh_set_branch("acme/app", &short_branch, &head_oid);
 
+        let pr_reads_fail_after_merge = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut cfg = ConnectorsConfig::new(dir.path().join("connectors"));
-        cfg.transport = fake.clone();
+        cfg.transport = Arc::new(ForgeTransport {
+            fake: fake.clone(),
+            advertised_base: base_oid.clone(),
+            pr_reads_fail_after_merge: pr_reads_fail_after_merge.clone(),
+            merged: std::sync::atomic::AtomicBool::new(false),
+        });
         cfg.vault = Some(Arc::new(MemoryVault::new()));
         cfg.governance = Arc::new(AllowAll);
         let svc = Arc::new(Connectors::open(cfg, tamma_connectors::null_sink()).unwrap());
@@ -501,7 +631,327 @@ mod tests {
             branch,
             base_oid,
             head_oid,
+            pr_reads_fail_after_merge,
         }
+    }
+
+    fn outside_commit(dir: &std::path::Path, msg: &str) {
+        let ok = tamma_core::process::Cmd::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-qm",
+                msg,
+            ])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "commit {msg}");
+    }
+
+    #[test]
+    fn a_push_blocked_against_the_advertised_base_keeps_the_run_branch() {
+        let fx = setup_pr_mode();
+        let git = fx.ws.git();
+        let wt = fx.ws.active_path(&fx.wt_id).unwrap();
+        let checkpoint = fx.ws.checkpoint_begin(&fx.wt_id, "run", "turn").unwrap();
+        let snap = fx
+            .ws
+            .checkpoint_end(&checkpoint.checkpoint_id)
+            .unwrap()
+            .after
+            .unwrap();
+        let secret = fx.repo.join(".env");
+        std::fs::write(&secret, "test fixture").unwrap();
+        git.cmd(&fx.repo).args(["add", ".env"]).run().unwrap();
+        // Plain git, as a person might commit outside Tamma: Tamma's own commits refuse it.
+        outside_commit(&fx.repo, "fixture addition");
+        git.cmd(&fx.repo).args(["rm", ".env"]).run().unwrap();
+        git.cmd(&fx.repo)
+            .args(["commit", "-qm", "fixture removal"])
+            .run()
+            .unwrap();
+        let main = git.head(&fx.repo).unwrap().unwrap();
+        let candidate = git
+            .cmd(&wt)
+            .args(["commit-tree", &snap.tree, "-p", &main, "-m", "reviewed"])
+            .run()
+            .unwrap()
+            .text();
+
+        let err = fx
+            .forge
+            .perform(&EffectRequest {
+                repo_path: Some(fx.repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(fx.wt_id.clone()),
+                effect_key: "wf-pr-1:push:g1".into(),
+                action_key: "effect:git.push".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(fx.branch.clone()),
+                head: Some(candidate),
+                title: "Ship feature".into(),
+                previous: None,
+                merge_allowed: false,
+            })
+            .unwrap_err();
+        assert_eq!(err.reason.as_deref(), Some("REPO.BLOCKED_SECRET"));
+        let data = err.data.unwrap();
+        assert_eq!(data["step_id"], "push");
+        assert!(!data.to_string().contains(".env"));
+        assert_eq!(
+            git.head(&wt).unwrap().as_deref(),
+            Some(fx.head_oid.as_str())
+        );
+    }
+
+    #[test]
+    fn a_blocked_local_merge_keeps_the_run_branch_and_index() {
+        let fx = setup_forge_fixture(false);
+        let git = fx.ws.git();
+        let wt = fx.ws.active_path(&fx.wt_id).unwrap();
+        std::fs::write(wt.join(".env"), "test fixture").unwrap();
+        git.cmd(&wt).args(["add", ".env"]).run().unwrap();
+        // Plain git, as a person might commit outside Tamma: Tamma's own commits refuse it.
+        outside_commit(&wt, "fixture addition");
+        git.cmd(&wt).args(["rm", ".env"]).run().unwrap();
+        std::fs::write(wt.join("reviewed.txt"), "reviewed change").unwrap();
+        git.cmd(&wt).args(["add", "reviewed.txt"]).run().unwrap();
+        git.cmd(&wt)
+            .args(["commit", "-qm", "fixture removal and change"])
+            .run()
+            .unwrap();
+        let candidate = git.head(&wt).unwrap().unwrap();
+        git.cmd(&wt)
+            .args(["reset", "--mixed", &fx.head_oid])
+            .run()
+            .unwrap();
+        let cp = fx.ws.checkpoint_begin(&fx.wt_id, "run", "turn").unwrap();
+        let sealed = fx.ws.checkpoint_end(&cp.checkpoint_id).unwrap();
+        let index = sealed.after.unwrap().index_tree.unwrap();
+        let err = fx
+            .forge
+            .perform(&EffectRequest {
+                repo_path: Some(fx.repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(fx.wt_id.clone()),
+                effect_key: "wf-pr-1:merge:g1".into(),
+                action_key: "effect:forge.pr.merge".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(fx.branch.clone()),
+                head: Some(candidate),
+                title: "Ship feature".into(),
+                previous: Some(json!({"mode": "local"})),
+                merge_allowed: false,
+            })
+            .unwrap_err();
+        assert_eq!(err.reason.as_deref(), Some("REPO.BLOCKED_SECRET"));
+        assert_eq!(
+            git.head(&wt).unwrap().as_deref(),
+            Some(fx.head_oid.as_str())
+        );
+        assert_eq!(git.cmd(&wt).arg("write-tree").run().unwrap().text(), index);
+        assert_eq!(
+            git.head(&fx.repo).unwrap().as_deref(),
+            Some(fx.base_oid.as_str())
+        );
+    }
+
+    /// An agent may check out any commit in its own worktree (`git.switch.ref`). Work it
+    /// commits on a detached `HEAD` is on no branch, so the merge step refuses to merge until
+    /// the worktree is back on the run's branch: nothing off the branch is merged or dropped.
+    #[test]
+    fn a_merge_refuses_a_worktree_left_off_its_branch() {
+        let fx = setup_forge_fixture(false);
+        let git = fx.ws.git();
+        let wt = fx.ws.active_path(&fx.wt_id).unwrap();
+        git.cmd(&wt)
+            .args(["checkout", "-q", "--detach", &fx.base_oid])
+            .run()
+            .unwrap();
+        std::fs::write(wt.join("detached.txt"), "work on no branch\n").unwrap();
+        git.cmd(&wt).args(["add", "-A"]).run().unwrap();
+        git.cmd(&wt)
+            .args(["commit", "-q", "--no-verify", "-m", "detached work"])
+            .run()
+            .unwrap();
+        let detached = git.head(&wt).unwrap().unwrap();
+        for head in [detached, fx.head_oid.clone()] {
+            let result = fx.forge.perform(&EffectRequest {
+                repo_path: Some(fx.repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(fx.wt_id.clone()),
+                effect_key: "wf-pr-1:merge:g1".into(),
+                action_key: "effect:forge.pr.merge".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(fx.branch.clone()),
+                head: Some(head.clone()),
+                title: "Ship feature".into(),
+                previous: Some(json!({"mode": "local"})),
+                merge_allowed: true,
+            });
+            let err = result.expect_err(&head).to_string();
+            assert!(err.contains("detached HEAD"), "{head}: {err}");
+            let main = git.resolve_commit(&fx.repo, "refs/heads/main").unwrap().oid;
+            assert_eq!(main, fx.base_oid);
+            let run_branch = git.resolve_commit(&fx.repo, &fx.branch).unwrap().oid;
+            assert_eq!(run_branch, fx.head_oid);
+        }
+    }
+
+    #[test]
+    fn local_merge_never_writes_in_the_checkout() {
+        let PrModeFixture {
+            _dir,
+            repo,
+            ws,
+            forge,
+            wt_id,
+            branch,
+            base_oid,
+            head_oid,
+            ..
+        } = setup_pr_mode();
+        let git = ws.git();
+        let short = branch.trim_start_matches("refs/heads/").to_owned();
+        let merge = || {
+            forge.perform(&EffectRequest {
+                repo_path: Some(repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(wt_id.clone()),
+                effect_key: "wf-pr-1:merge:g1".into(),
+                action_key: "effect:forge.pr.merge".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(branch.clone()),
+                head: Some(head_oid.clone()),
+                title: "Ship feature".into(),
+                previous: Some(json!({"mode": "local"})),
+                merge_allowed: false,
+            })
+        };
+        std::fs::write(repo.join("README.md"), "unsaved\n").unwrap();
+        let untouched = |head: &str| {
+            assert_eq!(git.head(&repo).unwrap().as_deref(), Some(head));
+            assert_eq!(
+                std::fs::read_to_string(repo.join("README.md")).unwrap(),
+                "unsaved\n"
+            );
+            assert!(!repo.join("change.txt").exists());
+        };
+
+        // `main` is checked out in the person's checkout: the work waits on its branch.
+        let out = merge().unwrap();
+        assert_eq!(out["merged"], false, "{out}");
+        assert_eq!(out["ready_to_merge"], true);
+        assert_eq!(
+            out["message"],
+            format!(
+                "Your work is on branch {short}. Merge it into main when ready: git merge {short}"
+            )
+        );
+        untouched(&base_oid);
+
+        // Once nothing has `main` checked out, only its ref fast-forwards.
+        git.cmd(&repo)
+            .args(["checkout", "-q", "-b", "side"])
+            .run()
+            .unwrap();
+        let out = merge().unwrap();
+        assert_eq!(out["merged"], true, "{out}");
+        let main = git.resolve_commit(&repo, "refs/heads/main").unwrap().oid;
+        assert_eq!(main, head_oid);
+        untouched(&base_oid);
+    }
+
+    #[test]
+    fn an_allowed_local_merge_fast_forwards_a_clean_root() {
+        let PrModeFixture {
+            _dir,
+            repo,
+            ws,
+            forge,
+            wt_id,
+            branch,
+            base_oid,
+            head_oid,
+            ..
+        } = setup_pr_mode();
+        let git = ws.git();
+        let short = branch.trim_start_matches("refs/heads/").to_owned();
+        let merge = |merge_allowed: bool| {
+            forge.perform(&EffectRequest {
+                repo_path: Some(repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(wt_id.clone()),
+                effect_key: "wf-pr-1:merge:g1".into(),
+                action_key: "effect:forge.pr.merge".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(branch.clone()),
+                head: Some(head_oid.clone()),
+                title: "Ship feature".into(),
+                previous: Some(json!({"mode": "local"})),
+                merge_allowed,
+            })
+        };
+
+        // Without an allowed merge, a clean root still waits, as in #199.
+        let out = merge(false).unwrap();
+        assert_eq!(out["ready_to_merge"], true, "{out}");
+        assert!(out.get("root_fast_forward").is_none(), "{out}");
+        assert_eq!(git.head(&repo).unwrap().as_deref(), Some(base_oid.as_str()));
+
+        // Allowed, but a tracked file has changes: waits, and says why without naming files.
+        std::fs::write(repo.join("README.md"), "unsaved\n").unwrap();
+        let out = merge(true).unwrap();
+        assert_eq!(out["merged"], false, "{out}");
+        assert_eq!(out["ready_to_merge"], true);
+        assert_eq!(out["root_fast_forward"]["fast_forwarded"], false);
+        assert_eq!(
+            out["root_fast_forward"]["blocked_by"],
+            "uncommitted_changes"
+        );
+        assert_eq!(
+            out["message"],
+            format!(
+                "Your work is on branch {short}. Merge it into main when ready: git merge {short} \
+                 (Not merged automatically: the project folder has uncommitted changes.)"
+            )
+        );
+        assert!(!out.to_string().contains("README"), "{out}");
+        assert_eq!(git.head(&repo).unwrap().as_deref(), Some(base_oid.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md")).unwrap(),
+            "unsaved\n"
+        );
+
+        // Allowed and clean: the root fast-forwards and the work has landed.
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        let out = merge(true).unwrap();
+        assert_eq!(out["merged"], true, "{out}");
+        assert!(out.get("ready_to_merge").is_none(), "{out}");
+        assert_eq!(out["root_fast_forward"], json!({"fast_forwarded": true}));
+        assert_eq!(git.head(&repo).unwrap().as_deref(), Some(head_oid.as_str()));
+        // Checked out by Git, so `core.autocrlf` may have turned the line ending into CRLF.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("change.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "feature\n"
+        );
     }
 
     #[test]
@@ -517,6 +967,7 @@ mod tests {
             branch,
             base_oid,
             head_oid,
+            ..
         } = setup_pr_mode();
 
         // Step 1: PR create via WorkflowForge.
@@ -538,9 +989,14 @@ mod tests {
                 "pushed": branch,
                 "head": head_oid,
             })),
+            merge_allowed: false,
         };
         let pr_out = forge.perform(&pr_req).unwrap();
         let pr_number = pr_out["pr"]["number"].as_u64().unwrap();
+        let recovered = forge.reconcile(&pr_req.effect_key).unwrap();
+        assert_eq!(recovered["base"], "main");
+        assert_eq!(recovered["worktree_id"], wt_id);
+        assert_eq!(recovered["head"], head_oid);
 
         // Step 2: Merge in PR mode — must call forge API, NOT local `git merge --ff-only`.
         let merge_req = EffectRequest {
@@ -555,6 +1011,7 @@ mod tests {
             head: Some(head_oid.clone()),
             title: "Ship feature".into(),
             previous: Some(pr_out),
+            merge_allowed: false,
         };
         let merge_out = forge.perform(&merge_req).unwrap();
         assert_eq!(
@@ -616,6 +1073,7 @@ mod tests {
                     "pushed": branch,
                     "head": head_oid,
                 })),
+                merge_allowed: false,
             })
             .unwrap();
         let pr_number = pr_out["pr"]["number"].as_u64().unwrap();
@@ -635,6 +1093,7 @@ mod tests {
                 head: Some(head_oid.clone()),
                 title: "Ship feature".into(),
                 previous: Some(pr_out),
+                merge_allowed: false,
             })
             .unwrap_err();
         assert!(
@@ -669,7 +1128,7 @@ mod tests {
         assert!(ws
             .git()
             .cmd(&repo)
-            .args(["branch", "--list", "tamma/wf/*"])
+            .args(["branch", "--list", "tamma/*"])
             .run()
             .unwrap()
             .text()

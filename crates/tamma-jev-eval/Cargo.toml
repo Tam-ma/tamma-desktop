@@ -1,0 +1,43 @@
+[package]
+name = "tamma-jev-eval"
+description = "Offline eval harness for Jev (Fast decisions): per-point accuracy, coverage, calibration, order sensitivity, adversarial flips and frozen per-point thresholds."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tamma-jev-eval"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+hex.workspace = true
+indexmap = { version = "2", features = ["serde"] }
+rand = "0.9"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tamma-connectors.workspace = true
+tamma-core.workspace = true
+tamma-decide.workspace = true
+tamma-providers.workspace = true
+time.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", features = ["apple-native"] }
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
+[dev-dependencies]
+tamma-connectors = { workspace = true, features = ["test-fixtures"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

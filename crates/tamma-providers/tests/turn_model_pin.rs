@@ -1,6 +1,7 @@
 //! A turn pinned from the message box (`TurnSpec::model`) runs on that account for that turn
 //! only, follows the configured order when the account cannot run, and names only a model the
 //! account discovered.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -39,6 +40,8 @@ fn pinned_hub_with(
                 ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
                 default_mcp_servers: Vec::new(),
                 secrets: None,
+                env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+                sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
             },
             sink,
             tamma_core::agent_pids::AgentPidRegistry::new(),
@@ -68,8 +71,9 @@ fn chat(wf: &str, pin: Option<Value>) -> tamma_providers::hub::TurnSpec {
     }))
 }
 
+/// Out of usage until well after the test (a passed reset time is re-checked right away).
 fn quota() -> ProviderError {
-    ProviderError::quota("weekly", WindowKind::Weekly, Some(1))
+    ProviderError::quota("weekly", WindowKind::Weekly, Some(i64::MAX / 2))
 }
 
 #[test]
@@ -138,7 +142,7 @@ fn an_exhausted_pinned_account_falls_back_to_the_order_and_says_so() {
     assert_eq!(fallback["reason"], "quota_exhausted");
     assert_eq!(
         fallback["note"],
-        "Your chosen account Tool (second) is out of quota; used Tool (first) m instead."
+        "Your chosen account Tool (second) is out of quota; switched to Tool (first) m instead."
     );
     // Already blocked by that failure: a later pin to the same account falls back at admission.
     let r = hub
@@ -364,7 +368,7 @@ fn a_fallback_drops_options_its_model_lacks_and_says_so() {
     assert_eq!(r["pin_fallback"]["dropped_options"], json!(["Fast mode"]));
     assert_eq!(
         r["pin_fallback"]["note"],
-        "Your chosen account Tool (second) is out of quota; used Tool (first) sonnet instead; Fast mode isn't available there."
+        "Your chosen account Tool (second) is out of quota; switched to Tool (first) sonnet instead; Fast mode isn't available there."
     );
     // Opus was asked with the explicit Off; Sonnet was asked with no option at all.
     let second_requests = factory.account("second").requests();
@@ -421,4 +425,152 @@ fn a_fallback_drops_options_its_model_lacks_and_says_so() {
         ))
         .unwrap_err();
     assert!(err.message.contains("not an option of this model"), "{err}");
+}
+
+/// A hub with `first` and `second` (models `m` and `m2`) and the given Orchestrator chain and
+/// decision engine.
+fn hub_with(
+    dir: &std::path::Path,
+    chain: Value,
+    decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>,
+) -> Arc<ProviderHub> {
+    let sink: EventSink = Arc::new(|_| {});
+    let mut hub = ProviderHub::open(
+        HubConfig {
+            secrets: None,
+            providers_dir: dir.join("providers"),
+            factory: ScriptedFactory::new(),
+            clock: Arc::new(SystemClock),
+            ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+            default_mcp_servers: Vec::new(),
+            env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+            sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+        },
+        sink,
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    )
+    .unwrap();
+    if let Some(d) = decisions {
+        hub.decisions = d;
+    }
+    let hub = Arc::new(hub);
+    for id in ["first", "second"] {
+        hub.register(spec(json!({
+            "instance_id": id, "driver": "claude", "account": id, "account_home": "isolated",
+            "display_name": "Tool", "models": ["m", "m2"],
+            "credential": {"source": "inline", "value": "test-token"},
+        })))
+        .unwrap();
+    }
+    hub.set_chain(spec(json!({ "chain": chain }))).unwrap();
+    hub
+}
+
+fn strict(wf: &str, instance: &str, model: &str) -> tamma_providers::hub::TurnSpec {
+    let mut s = chat(wf, Some(json!({"instance_id": instance, "model": model})));
+    s.strict_pin = true;
+    s
+}
+
+/// A strict pin (a settle vote) runs on its account and model even when the Orchestrator
+/// chain's role policy would not admit them: no other role's chain filters it.
+#[test]
+fn a_strict_pin_is_not_filtered_by_the_orchestrator_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub_with(
+        dir.path(),
+        json!({
+            "id": "desktop-orchestrator", "scope": {"role": "orchestrator"},
+            "policy": {"role_models": {"allow": [], "deny": ["claude/m2"]}},
+            "entries": [{"instance_id": "first", "model": "m"}]
+        }),
+        None,
+    );
+    // Without strict, the policy keeps the turn off `second/m2`.
+    let loose = hub.run_turn(chat(
+        "loose",
+        Some(json!({"instance_id": "second", "model": "m2"})),
+    ));
+    assert!(
+        loose
+            .as_ref()
+            .map_or(true, |v| v["selected"]["model"] != "m2"),
+        "{loose:?}"
+    );
+    let v = hub.run_turn(strict("vote", "second", "m2")).unwrap();
+    assert_eq!(
+        (&v["selected"]["instance_id"], &v["selected"]["model"]),
+        (&json!("second"), &json!("m2")),
+        "{v}"
+    );
+}
+
+/// P3 model sizing in Act mode: Jev always judges the task small.
+#[derive(Debug)]
+struct SizesSmall;
+
+impl tamma_decide::DecisionEngine for SizesSmall {
+    fn configure(&self, point: &mut tamma_decide::DecisionPoint) {
+        if point.id == "P3" {
+            point.mode = tamma_decide::DecisionMode::Act;
+            point.thresholds = [("small".into(), 0.9), ("large".into(), 0.9)].into();
+        }
+    }
+
+    fn role_model_pair(&self, role: &str) -> Option<(String, String)> {
+        (role == "orchestrator").then(|| ("m".into(), "m2".into()))
+    }
+
+    fn evaluate(
+        &self,
+        point: &tamma_decide::DecisionPoint,
+        state: &tamma_decide::DecisionState,
+    ) -> tamma_decide::Evaluation {
+        let small = 0.99;
+        let mut result = tamma_decide::RulesEngine.evaluate(point, state);
+        result.answers.insert(
+            "complexity".into(),
+            tamma_decide::Answer::Score {
+                score: 1.0 - small,
+                confidence: small,
+                probabilities: [("0".into(), small), ("1".into(), 1.0 - small)].into(),
+            },
+        );
+        let candidate = point.map_action.unwrap()(point, &result.answers).unwrap();
+        result.engine = "jev".into();
+        result.fallback_reason = None;
+        result.chosen_action = candidate.action;
+        result
+    }
+}
+
+/// Model sizing never moves a pinned turn off its model: a strict pin to `m2` stays on `m2`
+/// while the same unpinned turn is sized down to `m`.
+#[test]
+fn model_sizing_never_swaps_a_pinned_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub_with(
+        dir.path(),
+        json!({
+            "id": "desktop-orchestrator", "scope": {"role": "orchestrator"},
+            "entries": [{"instance_id": "first", "model": "m2"}, {"instance_id": "first", "model": "m"}]
+        }),
+        Some(Arc::new(SizesSmall)),
+    );
+    let sized = hub.run_turn(chat("sized", None)).unwrap();
+    assert_eq!(sized["selected"]["model"], "m", "sizing is active: {sized}");
+    let v = hub.run_turn(strict("vote", "first", "m2")).unwrap();
+    assert_eq!(
+        (&v["selected"]["instance_id"], &v["selected"]["model"]),
+        (&json!("first"), &json!("m2")),
+        "{v}"
+    );
+    // A message-box pin (not strict) keeps its model too.
+    let v = hub
+        .run_turn(chat(
+            "picked",
+            Some(json!({"instance_id": "first", "model": "m2"})),
+        ))
+        .unwrap();
+    assert_eq!(v["selected"]["model"], "m2", "{v}");
 }

@@ -15,6 +15,8 @@ export type EscalatedRunTarget =
       optionId: string;
       notes?: string;
       idempotencyKey?: string;
+      /** A clarity check's answers, sent with `accept`. */
+      answers?: { questionId: string; answer: string }[];
     }
   | {
       kind: "tamma_ai";
@@ -36,6 +38,7 @@ export async function resumeEscalatedRun(target: EscalatedRunTarget): Promise<Es
     const result = await daemon.answerDecision(target.decisionId, target.optionId, {
       ...(target.notes ? { notes: target.notes } : {}),
       ...(target.idempotencyKey ? { idempotencyKey: target.idempotencyKey } : {}),
+      ...(target.answers?.length ? { answers: target.answers } : {}),
     });
     return {
       supported: true,

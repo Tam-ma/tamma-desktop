@@ -3,6 +3,10 @@
  * fixtures, so it must stay under `src/test/` and out of the product bundle.
  */
 import { mount } from "svelte";
+// Load the add-project target before the App graph: the dev server evaluates modules in import
+// order, and the App imports reach `new-project.svelte.ts` (which reads `THIS_COMPUTER` at
+// construction) before this module would otherwise have run.
+import "../../lib/shell/new-project.svelte";
 import App from "../../App.svelte";
 import "../../app.css";
 import { i18n } from "../../lib/i18n/i18n.svelte";

@@ -5,6 +5,7 @@
 //! | `orc.agent.secret.request` / `store_to` / `release` | a **running** agent, identified by its live `turn_id` or its `agent_token` (never by caller-supplied ids) |
 //! | `secret.request.list` / `secret.request.answer` | Tamma Desktop only (user-session gate in `governance.rs`) |
 //! | `secret.providers.list` | anyone (provider names and status only) |
+//! | `secret.guard.check_staged` | a local non-agent client (the pre-commit hook); never an agent |
 //!
 //! Results never contain a secret value.
 
@@ -99,8 +100,15 @@ fn caller(state: &ServerState, root: Option<u32>, raw: &mut Value) -> Result<Cal
             .ok_or_else(refused)?;
         let project = Some(id.project_id.clone()).filter(|p| !p.is_empty());
         let folder = project_root(&project);
-        // Tie the request to the agent's live turn when there is one (file deletion follows it).
-        let turn = state.turns.running_turn_for_thread(&id.thread_id);
+        // Tie the request to the agent's live turn when there is one (file deletion follows it),
+        // but only when this very process was started for that turn.
+        let running = state.turns.running_turn_for_thread(&id.thread_id);
+        let turn = tie_to_turn(
+            running,
+            |t| t.turn_id.as_str(),
+            state.agent_pids.turn_of(root).as_deref(),
+        )
+        .ok_or_else(refused)?;
         return Ok(Caller {
             owner: turn.as_ref().map_or_else(
                 || format!("agent:{}@{root}", id.attempt_id),
@@ -114,6 +122,21 @@ fn caller(state: &ServerState, root: Option<u32>, raw: &mut Value) -> Result<Cal
         });
     }
     Err(refused())
+}
+
+/// The live turn an agent-token call is tied to. `Some(None)`: no turn (the process was not
+/// started for one). `None`: refused, because the process was started for a different turn
+/// than the token's thread is running (or for one while that thread runs none).
+fn tie_to_turn<T>(
+    running: Option<T>,
+    id_of: impl Fn(&T) -> &str,
+    process_turn: Option<&str>,
+) -> Option<Option<T>> {
+    match (running, process_turn) {
+        (Some(t), Some(mine)) if id_of(&t) == mine => Some(Some(t)),
+        (_, Some(_)) => None,
+        (_, None) => Some(None),
+    }
 }
 
 pub(crate) async fn dispatch(
@@ -186,7 +209,11 @@ pub(crate) async fn dispatch(
     }
 }
 
-/// Methods whose credential fields accept a single-use `{"secret_ref": …}` from a secret request.
+/// Methods whose credential accepts a single-use `{"secret_ref": …}` from a secret request (at
+/// `credential.secret` only). `connector.account.bind` with a ref is the person's
+/// (`governance.rs`); the others are Desktop-only and refuse agents, so a ref (spendable only
+/// by the agent that asked) never reaches them, and any other credential call carrying one is
+/// refused here.
 pub(crate) fn accepts_secret_refs(method: &str) -> bool {
     matches!(
         method,
@@ -284,5 +311,22 @@ mod tests {
         // An unknown process with no turn record is refused too.
         let mut raw = json!({"turn_id": "turn-b", "label": "x"});
         assert!(refused(caller(&state, Some(4_100_002), &mut raw)));
+    }
+
+    #[test]
+    fn an_agent_token_is_tied_only_to_the_turn_its_process_was_started_for() {
+        let tie = |running: Option<&str>, process: Option<&str>| {
+            tie_to_turn(running.map(str::to_owned), String::as_str, process)
+        };
+        let some = |t: &str| Some(Some(t.to_owned()));
+        // The thread's running turn is this process's turn: tied to it.
+        assert_eq!(tie(Some("turn-a"), Some("turn-a")), some("turn-a"));
+        // A process started for another turn cannot borrow this thread's turn ...
+        assert_eq!(tie(Some("turn-a"), Some("turn-b")), None);
+        // ... nor speak for a thread running no turn.
+        assert_eq!(tie(None, Some("turn-b")), None);
+        // A process started for no turn gets no turn (its files are not deleted with one).
+        assert_eq!(tie(Some("turn-a"), None), Some(None));
+        assert_eq!(tie(None, None), Some(None));
     }
 }

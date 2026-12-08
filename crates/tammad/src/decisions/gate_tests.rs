@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 use tamma_connectors::{testing::Scripted, vault::MemoryVault};
 use tamma_core::{Seq, StateRoot};
 use tamma_decide::{
-    ModelSizeState, Question, RoleKind, SizeBucket, DECISION_EVENT_TYPE, POINT_IDS,
+    point_context::PointContext, ChatIntentState, ClarityState, ContextMode, ModelSizeState,
+    Question, RoleKind, SizeBucket, DECISION_EVENT_TYPE, POINT_IDS,
 };
 use tamma_workflows::ports::{
     Agent, AgentOutput, AgentRequest, ChatModel, ChatReply, ChatRequest, PortError, ScriptedAgent,
@@ -20,14 +21,26 @@ struct Turns {
     chat: ScriptedChat,
 }
 impl Turns {
+    /// Calls each point the way its real caller does: P1 and P2 carry their text as
+    /// context (they are never sent without it), the others a model-size state.
     fn probe(&self, ids: &[&str], request: &str) {
-        let state = DecisionState::ModelSize(ModelSizeState {
-            role: RoleKind::Implementer,
-            task_size: SizeBucket::from_chars(request.chars().count()),
-            line_count_bucket: SizeBucket::from_lines(request.lines().count()),
-        });
         for id in ids {
             let mut point = DecisionPoint::new(*id);
+            let state = match *id {
+                "P1" => {
+                    point.context = PointContext::p1(ContextMode::Full, request);
+                    DecisionState::ChatIntent(ChatIntentState::of(request))
+                }
+                "P2" => {
+                    point.context = PointContext::p2(ContextMode::Full, request);
+                    DecisionState::Clarity(ClarityState::of(request, false))
+                }
+                _ => DecisionState::ModelSize(ModelSizeState {
+                    role: RoleKind::Implementer,
+                    task_size: SizeBucket::from_chars(request.chars().count()),
+                    line_count_bucket: SizeBucket::from_lines(request.lines().count()),
+                }),
+            };
             point.mode = DecisionMode::Act;
             point.questions.insert(
                 "ready".into(),
@@ -52,6 +65,11 @@ impl ChatModel for Turns {
     }
 }
 
+/// These tests are about what the decision gate lets through, so automation is on.
+fn finished_tutorial(root: &StateRoot) {
+    tamma_workflows::tutorial::testing::seed_finished(&root.path().join("workflows")).unwrap();
+}
+
 #[tokio::test]
 async fn workflow_and_chat_send_zero_requests_without_consent_or_key() {
     for (consent, has_key, reason) in [
@@ -60,6 +78,7 @@ async fn workflow_and_chat_send_zero_requests_without_consent_or_key() {
     ] {
         let dir = tempfile::Builder::new().prefix("dj").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
+        finished_tutorial(&root);
         let mut config = DaemonConfig::new(root.clone());
         let vault = Arc::new(MemoryVault::default());
         if has_key {
@@ -107,6 +126,10 @@ async fn workflow_and_chat_send_zero_requests_without_consent_or_key() {
             .call("config.resolve", json!({"section":"decisions"}))
             .await
             .unwrap();
+        // Giving consent stamps the current consent text version.
+        if consent {
+            settings["consent_version"] = json!(tamma_decide::CONSENT_VERSION);
+        }
         assert_eq!(resolved["value"], settings);
         let plan =
             json!({"definition_id":"adl.plan","project_id":"shop","title":"Plan a small change"});
@@ -154,6 +177,7 @@ async fn workflow_and_chat_can_call_typesafe_with_consent_and_key_without_flag()
 
     let dir = tempfile::Builder::new().prefix("dj").tempdir().unwrap();
     let root = StateRoot::open(dir.path()).unwrap();
+    finished_tutorial(&root);
     let mut config = DaemonConfig::new(root.clone());
     let vault = Arc::new(MemoryVault::default());
     vault
@@ -218,14 +242,25 @@ async fn workflow_and_chat_can_call_typesafe_with_consent_and_key_without_flag()
         )
         .await
         .unwrap();
+    // Withdrawing consent changes the next evaluation immediately without deleting earlier receipts.
+    settings["consent"] = json!(false);
+    client
+        .call(
+            "config.set_local",
+            json!({"path":"decisions","value":settings}),
+        )
+        .await
+        .unwrap();
+    let sent_before = wire.requests().len();
+    turns.probe(&["P1"], "Check the revised notes");
+    assert_eq!(wire.requests().len(), sent_before);
     drop(client);
     daemon.shutdown().await;
-    let expected = turns.agent.calls().len() * (POINT_IDS.len() - 1) + turns.chat.calls().len();
-    assert!(expected >= POINT_IDS.len());
-    assert_eq!(wire.requests().len(), expected);
+    // The real P1 and P2 callers run too, so count what reached Jev from the records.
     let store = Store::open(&root, Default::default()).unwrap();
     let mut query = tamma_store::EventQuery::after(Seq::ZERO);
     let mut seen = std::collections::BTreeSet::new();
+    let mut sent = 0;
     loop {
         let page = store.read_page(&query).unwrap();
         for event in page
@@ -233,13 +268,21 @@ async fn workflow_and_chat_can_call_typesafe_with_consent_and_key_without_flag()
             .into_iter()
             .filter(|e| e.event_type.as_str() == DECISION_EVENT_TYPE)
         {
-            assert_eq!(event.payload["engine"], "jev");
-            seen.insert(event.payload["point_id"].as_str().unwrap().to_owned());
+            let reason = event.payload["fallback_reason"].as_str();
+            assert_ne!(reason, Some("context_required"));
+            if reason.is_none() {
+                assert_eq!(event.payload["engine"], "jev");
+            }
+            if !reason.is_some_and(|r| NOT_SENT.contains(&r)) {
+                sent += 1;
+                seen.insert(event.payload["point_id"].as_str().unwrap().to_owned());
+            }
         }
         if !page.has_more {
             break;
         }
         query.after_seq = page.next_after_seq;
     }
+    assert_eq!(wire.requests().len(), sent);
     assert_eq!(seen, POINT_IDS.into_iter().map(str::to_owned).collect());
 }

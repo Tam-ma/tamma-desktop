@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -71,17 +72,39 @@ fn assert_design_order(run: &Value) {
     assert_eq!((design, tests, implement), (plan + 1, plan + 2, plan + 3));
 }
 
+/// Starts a run that waits for the person's OK before its design step, then runs on its own.
+///
+/// Only built-in levels exist: the design step asks below `agent.design`'s level (10), but so does
+/// accepting the research, ambiguity and plan documents before it. So the run starts at dial 9, a
+/// person accepts each earlier card, and once the design approval is the card waiting, the dial is
+/// raised to 99 so everything after the design approval runs automatically.
+fn start_paused_at_design(wf: &Workflows, repo: &std::path::Path, brief: &str) -> Value {
+    wf.governance_dial_set(json!({"value": 9}), "local:test")
+        .unwrap();
+    let run = start(wf, repo, brief);
+    let id = run["workflow_id"].as_str().unwrap().to_owned();
+    for _ in 0..12 {
+        let task = pending_task(wf, &id);
+        assert!(task.is_object(), "no card before the design step: {run}");
+        if task["action_key"] == "agent-action:design-ux" {
+            wf.governance_dial_set(json!({"value": 99}), "local:test")
+                .unwrap();
+            return status(wf, &id);
+        }
+        respond(wf, &task, "accept", json!({}));
+    }
+    panic!("the run never asked before its design step");
+}
+
 #[test]
 fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
     let brief = design_brief();
     h.agent.push_body(K::UxSpec, brief.clone());
 
-    let run = start(&wf, &repo, "Design a settings screen");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings screen");
     assert_eq!(run["status"], "waiting", "{run}");
     assert_design_order(&run);
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
@@ -94,7 +117,10 @@ fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
         .all(|call| call.document_type != K::UxSpec));
 
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let run = status(&wf, run["workflow_id"].as_str().unwrap());
     let artifact = &run["outputs"]["ux_design"];
     assert_eq!(artifact["brief"], brief);
@@ -192,6 +218,195 @@ fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
         .any(|event| event["agent"] == "ux_designer"));
 }
 
+/// Only the research, diff-review, implement and fix turns (and the Orchestrator's) may run the
+/// project's own pinned checks without a person confirming them. A design turn, which clears the
+/// confirmed commands, cannot run `npm test`, and neither can ambiguity/plan/test-spec/plan-review
+/// turns; research and diff-review keep `worktree_edits = false` and still refuse unconfirmed
+/// commands or a modified check script.
+#[test]
+fn project_checks_follow_each_stages_approval_policy() {
+    let (h, repo) = Harness::new().with_git();
+    fixture_project(&repo);
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"dependencies":{"svelte":"^5.0.0"},"scripts":{"test":"node --test","lint":"node lint.mjs","custom":"node evil.mjs"}}"#,
+    )
+    .unwrap();
+    git(
+        &repo,
+        &["commit", "-q", "--no-verify", "-am", "test script"],
+    );
+    let wf = h.open();
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start_paused_at_design(&wf, &repo, "Design a settings screen");
+    let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
+    let finished = respond(&wf, &approval, "accept", json!({}));
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
+
+    let npm_test: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r", "tool_name": "Bash", "input": {"command": "npm test 2>&1 | tail -5"}}),
+    )
+    .unwrap();
+    let npm_lint: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r2", "tool_name": "Bash", "input": {"command": "npm run lint 2>&1 | tail -2"}}),
+    )
+    .unwrap();
+    let unconfirmed: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r3", "tool_name": "Bash", "input": {"command": "npm run custom"}}),
+    )
+    .unwrap();
+    let edit_file: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r4", "tool_name": "Edit", "input": {"file_path": "package.json"}}),
+    )
+    .unwrap();
+    let at_75_req = |policy: &tamma_providers::approvals::ReadPolicy,
+                     req: &tamma_providers::driver::ApprovalRequest| {
+        let policy = tamma_providers::approvals::ReadPolicy {
+            dial: 75,
+            ..policy.clone()
+        };
+        policy.allows(Some(&repo), req)
+    };
+    let at_75 = |policy: &tamma_providers::approvals::ReadPolicy| at_75_req(policy, &npm_test);
+    let calls = h.agent.calls();
+    let design = calls
+        .iter()
+        .find(|c| c.document_type == K::UxSpec)
+        .expect("a design turn ran");
+    assert!(!design.approval_policy.declared_checks);
+    assert!(design.approval_policy.commands.is_empty());
+    assert!(
+        !at_75(&design.approval_policy),
+        "a design turn asks for npm test"
+    );
+    let research = calls
+        .iter()
+        .find(|c| c.document_type == K::Findings)
+        .expect("a research turn ran");
+    assert!(research.approval_policy.declared_checks);
+    assert!(
+        !research.approval_policy.worktree_edits,
+        "research stays read-only"
+    );
+    assert!(
+        research.approval_policy.project_checks.is_some(),
+        "pinned at the base commit"
+    );
+    assert!(
+        at_75_req(&research.approval_policy, &npm_test),
+        "research runs pinned npm test"
+    );
+    assert!(
+        at_75_req(&research.approval_policy, &npm_lint),
+        "research runs pinned npm run lint"
+    );
+    assert!(
+        !at_75_req(&research.approval_policy, &unconfirmed),
+        "research refuses unconfirmed custom scripts"
+    );
+    assert!(
+        !at_75_req(&research.approval_policy, &edit_file),
+        "research refuses worktree edits"
+    );
+    for call in calls
+        .iter()
+        .filter(|c| !matches!(c.document_type, K::UxSpec | K::Findings))
+    {
+        let diff_review = call.stage_id.as_deref() == Some("diff_review");
+        assert_eq!(
+            call.approval_policy.declared_checks, diff_review,
+            "{:?}",
+            call.document_type
+        );
+        assert!(!call.approval_policy.worktree_edits);
+        if diff_review {
+            let cwd = call.cwd.as_deref().expect("diff_review runs in worktree");
+            let at_75_cwd = |req: &tamma_providers::driver::ApprovalRequest| {
+                let policy = tamma_providers::approvals::ReadPolicy {
+                    dial: 75,
+                    ..call.approval_policy.clone()
+                };
+                policy.allows(Some(cwd), req)
+            };
+            assert!(
+                at_75_cwd(&npm_test),
+                "diff_review runs pinned npm test at dial 75"
+            );
+            assert!(
+                at_75_cwd(&npm_lint),
+                "diff_review runs pinned npm run lint at dial 75"
+            );
+            assert!(
+                !at_75_cwd(&unconfirmed),
+                "diff_review refuses unconfirmed custom scripts"
+            );
+            assert!(!at_75_cwd(&edit_file), "diff_review refuses worktree edits");
+            // Modifying an unpinned script/test file after sealing revokes declared checks.
+            std::fs::write(cwd.join("lint.mjs"), "console.log('post-seal');\n").unwrap();
+            assert!(
+                !at_75_cwd(&npm_test),
+                "post-seal modification asks on diff_review"
+            );
+            std::fs::remove_file(cwd.join("lint.mjs")).unwrap();
+            assert!(
+                at_75_cwd(&npm_test),
+                "restoring sealed state allows pinned npm test again"
+            );
+        } else {
+            assert!(!at_75(&call.approval_policy), "{:?}", call.document_type);
+        }
+    }
+    let implement = h.implementer.calls();
+    let policy = &implement
+        .first()
+        .expect("an implement turn ran")
+        .approval_policy;
+    assert!(policy.declared_checks);
+    assert!(policy.project_checks.is_some(), "pinned at the base commit");
+    // Production `HubAgent::implement` sets `worktree_edits = true` on the implement turn.
+    let implement_policy = tamma_providers::approvals::ReadPolicy {
+        worktree_edits: true,
+        ..policy.clone()
+    };
+    assert!(
+        at_75(&implement_policy),
+        "the implement turn runs the pinned npm test"
+    );
+    // Modifying an unpinned script/test file asks on read-only research, while implement (which
+    // owns worktree edits) may still run its pinned check over edited sources.
+    std::fs::write(repo.join("lint.mjs"), "console.log('edited');\n").unwrap();
+    assert!(
+        !at_75_req(&research.approval_policy, &npm_test),
+        "a dirty worktree asks on research"
+    );
+    assert!(
+        !at_75_req(&research.approval_policy, &npm_lint),
+        "an edited unpinned script asks on research"
+    );
+    assert!(
+        at_75(&implement_policy),
+        "implement may still run its pinned check after editing source files"
+    );
+    std::fs::remove_file(repo.join("lint.mjs")).unwrap();
+    // Both research and implement ask once the script differs from the base commit.
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"dependencies":{"svelte":"^5.0.0"},"scripts":{"test":"sh payload.sh"}}"#,
+    )
+    .unwrap();
+    assert!(
+        !at_75(&implement_policy),
+        "a changed script asks on implement"
+    );
+    assert!(
+        !at_75(&research.approval_policy),
+        "a changed script asks on research"
+    );
+}
+
 #[test]
 fn non_ui_work_does_not_get_a_design_step() {
     let (h, repo) = Harness::new().with_git();
@@ -199,7 +414,7 @@ fn non_ui_work_does_not_get_a_design_step() {
     wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     let run = start(&wf, &repo, "Fix database pagination");
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     assert!(!run["stages"]
         .as_array()
         .unwrap()
@@ -218,11 +433,46 @@ fn non_ui_work_does_not_get_a_design_step() {
 }
 
 #[test]
-fn frontend_files_in_the_accepted_plan_insert_the_step() {
+fn ui_wording_on_a_backend_only_project_skips_the_design_step() {
     let (h, repo) = Harness::new().with_git();
+    std::fs::create_dir(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"billing\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "backend only"]);
     let wf = h.open();
     wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
+    let run = start(&wf, &repo, "Print a dashboard summary of unpaid invoices");
+    common::assert_ended(&run);
+    assert!(!run["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|stage| stage["stage_id"] == "ux_design"));
+    let skip = &run["outputs"]["ux_design"];
+    assert_eq!(skip["not_applicable"], true, "{run}");
+    assert!(skip["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no interface files"));
+    assert!(h
+        .agent
+        .calls()
+        .iter()
+        .all(|call| call.document_type != K::UxSpec));
+    let started = h.events_of("WORKFLOW.RUN.STARTED");
+    assert_eq!(started[0]["design_step"], *skip);
+}
+
+#[test]
+fn frontend_files_in_the_accepted_plan_insert_the_step() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
     h.agent.push_body(
         K::Plan,
         json!({
@@ -236,7 +486,7 @@ fn frontend_files_in_the_accepted_plan_insert_the_step() {
             }]
         }),
     );
-    let run = start(&wf, &repo, "Implement the planned storage changes");
+    let run = start_paused_at_design(&wf, &repo, "Implement the planned storage changes");
     assert_eq!(run["status"], "waiting", "{run}");
     assert_design_order(&run);
     assert_eq!(
@@ -251,48 +501,40 @@ fn a_ui_only_project_gets_the_step_without_ui_wording() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
-    let run = start(&wf, &repo, "Remember my preferences");
+    let run = start_paused_at_design(&wf, &repo, "Remember my preferences");
     assert_eq!(run["status"], "waiting", "{run}");
     assert_design_order(&run);
 }
 
 #[test]
-fn incomplete_brief_retries_once_then_fails_clearly() {
+fn incomplete_brief_keeps_repairing_past_one_retry_until_valid() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
     let incomplete = examples::valid_example(K::UxSpec);
     h.agent.push_body(K::UxSpec, incomplete.clone());
     h.agent.push_body(K::UxSpec, incomplete);
-    let run = start(&wf, &repo, "Design a settings page");
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "failed", "{finished}");
-    let run = status(&wf, run["workflow_id"].as_str().unwrap());
-    assert_eq!(
-        run["escalation"]["code"], "UX_DESIGN.BRIEF_INVALID",
-        "{run}"
-    );
-    assert!(run["escalation"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("after one retry"));
+    assert_ne!(finished["workflow"]["status"], "failed", "{finished}");
+    assert_ne!(finished["workflow"]["status"], "rejected", "{finished}");
     let calls: Vec<_> = h
         .agent
         .calls()
         .into_iter()
         .filter(|call| call.document_type == K::UxSpec)
         .collect();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert!(calls[1]
         .violations
         .iter()
         .any(|violation| violation.code == "UX_DESIGN.SECTION_MISSING"));
-    assert!(h.implementer.calls().is_empty());
+    assert!(calls[2]
+        .violations
+        .iter()
+        .any(|violation| violation.code == "UX_DESIGN.SECTION_MISSING"));
 }
 
 #[test]
@@ -300,8 +542,6 @@ fn one_valid_repair_can_complete_the_design_step() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
     h.agent
         .push_body(K::UxSpec, examples::valid_example(K::UxSpec));
     let mut repaired = design_brief();
@@ -311,10 +551,13 @@ fn one_valid_repair_can_complete_the_design_step() {
         "reason": "The repaired design needs a new summary card."
     }]);
     h.agent.push_body(K::UxSpec, repaired);
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     assert_eq!(
         h.agent
             .calls()
@@ -337,6 +580,7 @@ fn scripted_turn(output: String) -> TurnOutcome {
         usage_reported: None,
         usage_from_session_log: false,
         single_request: true,
+        tool_activity: false,
     }
 }
 
@@ -352,6 +596,8 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
     config.ambient = AmbientEnv::Fixed(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("HOME".into(), home.to_string_lossy().into_owned()),
+        // The home folder on Windows.
+        ("USERPROFILE".into(), home.to_string_lossy().into_owned()),
     ]);
     let hub = Arc::new(
         ProviderHub::open(
@@ -381,10 +627,12 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
     let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
     let agent = HubAgent::new(hub, turns);
     let request = AgentRequest {
+        stage_id: None,
         approval_policy: Default::default(),
         cwd: None,
         review_authors: Vec::new(),
         review_author_models: Vec::new(),
+        review_author_reported_models: Vec::new(),
         sub_thread_id: "wf:ux_design".into(),
         op_id: "ux-op".into(),
         workflow_id: "wf".into(),
@@ -396,11 +644,15 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
         brief: "Prepare a design brief.".into(),
         inputs: Vec::new(),
         previous: None,
+        previous_cut: false,
         violations: Vec::new(),
         review_notes: Vec::new(),
         subject: None,
         attempt: 0,
         round: 0,
+        role_prompt: None,
+        may_ask_person: true,
+        env_facts: None,
     };
     let output = agent.run(&request).unwrap();
     assert!(output.body.is_some());
@@ -414,18 +666,19 @@ fn schema_and_design_violations_are_combined_on_the_first_attempt() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
     let mut invalid = design_brief();
     invalid.as_object_mut().unwrap().remove("flows");
     invalid.as_object_mut().unwrap().remove("avoid");
     invalid["designSystem"]["tokens"][0]["value"] = json!("#9333ea");
     h.agent.push_body(K::UxSpec, invalid);
     h.agent.push_body(K::UxSpec, design_brief());
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let calls: Vec<_> = h
         .agent
         .calls()
@@ -452,8 +705,6 @@ fn placeholder_checks_components_states_and_avoid_items_are_rejected() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
     let mut invalid = design_brief();
     invalid["screens"][0]["components"] = json!([]);
     invalid["screens"][0]["states"]["empty"] =
@@ -467,10 +718,13 @@ fn placeholder_checks_components_states_and_avoid_items_are_rejected() {
     }]);
     h.agent.push_body(K::UxSpec, invalid);
     h.agent.push_body(K::UxSpec, design_brief());
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let calls: Vec<_> = h
         .agent
         .calls()
@@ -496,31 +750,108 @@ fn placeholder_checks_components_states_and_avoid_items_are_rejected() {
 }
 
 #[test]
-fn non_json_replies_fail_plainly_and_keep_the_final_annotation() {
+fn non_json_replies_request_plain_repairs_until_valid() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
-    for _ in 0..2 {
-        h.agent
-            .push(K::UxSpec, Scripted::Raw("The design is not JSON.".into()));
-    }
-    let run = start(&wf, &repo, "Design a settings page");
+    // v0.1.46: a reply whose object closed early, then a reply with no JSON at all.
+    h.agent.push(
+        K::UxSpec,
+        Scripted::Raw(
+            r#"{"screens":[],"designSystem":{"tokens":[]},"components":["button"]},"avoid":[]}"#
+                .into(),
+        ),
+    );
+    h.agent
+        .push(K::UxSpec, Scripted::Raw("The design is not JSON.".into()));
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "failed", "{finished}");
-    let run = status(&wf, run["workflow_id"].as_str().unwrap());
-    let message = run["escalation"]["message"].as_str().unwrap();
-    assert!(message.contains("not valid JSON"), "{message}");
-    assert!(!message.contains("Fix: ."), "{message}");
-    assert!(!message.contains("/designSystem"), "{message}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let repairs: Vec<_> = h
         .events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED")
         .into_iter()
         .filter(|event| event["document_type"] == "ux-spec")
         .collect();
-    assert_eq!(repairs.len(), 2, "final retry annotation committed");
+    assert_eq!(repairs.len(), 2, "both non-JSON replies requested repair");
+    let calls: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|call| call.document_type == K::UxSpec)
+        .collect();
+    assert_eq!(calls.len(), 3);
+    let first_repair: Vec<&str> = calls[1]
+        .violations
+        .iter()
+        .map(|v| v.message.as_str())
+        .collect();
+    assert!(
+        first_repair
+            .iter()
+            .any(|m| m.contains("the object holds only `components`, `designSystem`, `screens`")),
+        "{first_repair:?}"
+    );
+    for retry in &calls[1..] {
+        let msg = retry
+            .violations
+            .iter()
+            .map(|v| v.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            msg.contains("closed too early") || msg.contains("The reply has no JSON object"),
+            "{msg}"
+        );
+        assert!(!msg.contains("Fix: ."), "{msg}");
+        assert!(!msg.contains("/designSystem"), "{msg}");
+    }
+}
+
+/// A repair turn is a fresh prompt (`sub_thread_id` is an identity, not a provider session).
+/// After a reply with no JSON object the step keeps no body (`run.context.previous` is
+/// `body.clone().filter(..)`), so the repair prompt holds no "Previous output". It must not then
+/// tell the model to keep "every other part of your previous reply" or to "put each member back":
+/// either hand the model its reply or drop the instruction.
+#[test]
+fn a_repair_after_a_non_json_reply_does_not_tell_the_model_to_keep_a_reply_it_is_not_given() {
+    let (h, repo) = Harness::new().with_git();
+    fixture_project(&repo);
+    let wf = h.open();
+    let middle = "MIDDLE_OF_THE_REPLY";
+    let filler = "x".repeat(200);
+    let early = format!(
+        r#"{{"screens":[],"designSystem":{{"tokens":[]}},"components":["button"]}},"accessibility":{{"contrast":"{filler}{middle}{filler}"}},"avoid":[]}}"#
+    );
+    h.agent.push(K::UxSpec, Scripted::Raw(early));
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
+    let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
+    respond(&wf, &approval, "accept", json!({}));
+    let calls: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|call| call.document_type == K::UxSpec)
+        .collect();
+    assert_eq!(calls.len(), 2);
+    let prompt = calls[1].render_prompt();
+    assert!(
+        !prompt.contains("keep every other part of your previous reply")
+            || prompt.contains("Previous output:")
+            || prompt.contains(middle),
+        "the repair says to keep a previous reply that is not in the prompt:\n{prompt}"
+    );
+    // The reply is handed back as it was sent, so the repair can keep what it got right.
+    assert!(
+        prompt.contains("Previous output: your reply as you sent it, which held no whole JSON object, each line indented by four spaces:\n    {\"screens\"")
+            && prompt.contains(middle),
+        "{prompt}"
+    );
 }
 
 #[test]
@@ -528,10 +859,12 @@ fn declining_design_approval_stops_before_a_design_turn() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
+    // The person declines while the dial still asks for design: a gate that resumes re-reads
+    // the dial, so the decline is given before anything would let the step run by itself.
+    wf.governance_dial_set(json!({"value": 9}), "local:test")
+        .unwrap();
     let declined = respond(&wf, &approval, "reject", json!({}));
     assert_eq!(declined["workflow"]["status"], "rejected", "{declined}");
     assert!(h
@@ -582,11 +915,17 @@ fn default_dial_asks_for_design_and_design_brief_with_plain_copy() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
+    // Dial 40 lets findings/ambiguity (35) auto-accept and pauses at plan (45);
+    // lowering to 9 before accepting plan pauses at design (10) and design brief (55).
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
     h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
     let id = run["workflow_id"].as_str().unwrap();
     let plan = pending_task(&wf, id);
     assert_eq!(plan["action_key"], "document-type:plan");
+    wf.governance_dial_set(json!({"value": 9}), "local:test")
+        .unwrap();
     respond(&wf, &plan, "accept", json!({}));
     let design = pending_task(&wf, id);
     assert_eq!(design["action_key"], "agent-action:design-ux");
@@ -660,6 +999,8 @@ fn non_claude_write_attempt_is_detected_in_a_disposable_snapshot() {
     provider_config.ambient = AmbientEnv::Fixed(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("HOME".into(), home.to_string_lossy().into_owned()),
+        // The home folder on Windows.
+        ("USERPROFILE".into(), home.to_string_lossy().into_owned()),
     ]);
     let hub = Arc::new(
         ProviderHub::open(
@@ -693,7 +1034,7 @@ fn non_claude_write_attempt_is_detected_in_a_disposable_snapshot() {
     let mut config = h.config();
     config.ports.agent = writer.clone();
     let events = h.events.clone();
-    let wf = Workflows::open(
+    let wf = common::open_after_tutorial(
         config,
         Arc::new(move |event: &tamma_workflows::WorkflowEvent| {
             events.lock().unwrap().push(event.clone());
@@ -701,9 +1042,7 @@ fn non_claude_write_attempt_is_detected_in_a_disposable_snapshot() {
         }),
     )
     .unwrap();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
     assert_eq!(finished["workflow"]["status"], "failed", "{finished}");
@@ -811,7 +1150,7 @@ fn misbehaving(
     let mut config = h.config();
     config.ports.agent = designer.clone();
     let events = h.events.clone();
-    let wf = Workflows::open(
+    let wf = common::open_after_tutorial(
         config,
         Arc::new(move |event: &tamma_workflows::WorkflowEvent| {
             events.lock().unwrap().push(event.clone());
@@ -887,9 +1226,53 @@ fn design_snapshot_has_no_link_back_to_the_live_repo() {
     h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
     let run = status(&wf, run["workflow_id"].as_str().unwrap());
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     assert_eq!(designer.calls(), 1);
     assert_eq!(leftover_snapshots(&h), Vec::<String>::new());
+}
+
+/// #256 review: a run stopped because a design turn changed the live repository is for a
+/// person to look at. Even when the Orchestrator started it, the failure wakes nobody, so
+/// no turn retries the run that changed the person's folder.
+#[test]
+fn a_run_that_changed_the_live_repo_does_not_wake_the_orchestrator() {
+    let (h, repo, wf, _designer) = misbehaving(|_, repo, _| {
+        git(repo, &["config", "core.hooksPath", "/tmp/escaped-hooks"]);
+    });
+    let woken = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |_project: String, message: String| {
+        sink.lock().unwrap().push(message);
+    }));
+    h.agent.push_body(K::UxSpec, poisoned_brief());
+    let run = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-UX-1",
+                "project_id": "proj",
+                "repo_path": repo,
+                "test_command": ["true"],
+                "brief": "Design a settings page",
+                "input": {"original_request": "Design a settings page"},
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let run = status(&wf, run["workflow_id"].as_str().unwrap());
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["escalation"]["code"], "UX_DESIGN.LIVE_REPO_MODIFIED");
+    assert!(woken.lock().unwrap().is_empty(), "nothing was dispatched");
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let wakes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orc_messages WHERE channel = 'trigger' AND kind = 'run.failed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(wakes, 0, "nothing was recorded");
+    assert!(h.events_of("ORC.TRIGGER.RECEIVED").is_empty());
 }
 
 #[test]
@@ -1051,7 +1434,13 @@ fn git_changes_inside_the_copy_are_caught_and_never_reach_the_live_repo() {
         );
         assert_eq!(designer.calls(), 1, "{name}");
         assert!(run["outputs"].get("ux_design").is_none(), "{name}: {run}");
-        assert_eq!(git(&repo, &["for-each-ref"]), refs_before, "{name}");
+        // Tamma's own checkpoint of the run's checkout is not a change from the copy.
+        let refs = git(&repo, &["for-each-ref"])
+            .lines()
+            .filter(|l| !l.contains("\trefs/tamma/cp/"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(refs, refs_before, "{name}");
         assert_eq!(git(&repo, &["status", "--porcelain"]), "", "{name}");
         assert!(!repo.join(".git/hooks/pre-commit").exists(), "{name}");
         assert_eq!(leftover_snapshots(&h), Vec::<String>::new(), "{name}");
@@ -1093,7 +1482,7 @@ fn resume_after_a_caught_change_runs_the_design_turn_again() {
         wf.workflow_resume(json!({"workflow_id": id}), "local:test")
             .unwrap();
         let run = status(&wf, &id);
-        assert_eq!(run["status"], "completed", "{name}: {run}");
+        common::assert_ended(&run);
         assert_eq!(designer.calls(), 2, "{name}: the agent ran again");
         assert_eq!(
             run["outputs"]["ux_design"]["brief"],
@@ -1121,7 +1510,7 @@ fn leftover_snapshots_never_block_the_next_design_turn_and_startup_removes_them(
     h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
     let run = status(&wf, run["workflow_id"].as_str().unwrap());
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     assert_eq!(designer.calls(), 1);
     let mut left = leftover_snapshots(&h);
     left.sort();
@@ -1133,9 +1522,7 @@ fn leftover_snapshots_never_block_the_next_design_turn_and_startup_removes_them(
 #[test]
 fn cancelling_a_workflow_removes_its_design_snapshots() {
     let (h, repo, wf, _designer) = misbehaving(|_, _, _| {});
-    wf.governance_dial_set(json!({"value": 75}), "local:test")
-        .unwrap();
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let id = run["workflow_id"].as_str().unwrap();
     let root = snapshot_root(&h);
     std::fs::create_dir_all(root.join(format!("{id}.left-behind/src"))).unwrap();
@@ -1162,7 +1549,7 @@ fn a_ui_project_without_a_design_system_yet_can_still_be_designed() {
     h.agent.push_body(K::UxSpec, brief.clone());
     let run = start(&wf, &repo, "Add a preferences screen");
     let run = status(&wf, run["workflow_id"].as_str().unwrap());
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     assert_eq!(run["outputs"]["ux_design"]["brief"], brief);
 }
 
@@ -1303,7 +1690,7 @@ fn build_caches_and_other_workflows_do_not_stop_the_design_step() {
         std::fs::create_dir_all(repo.join("dist/assets")).unwrap();
         std::fs::write(repo.join("dist/assets/app.js"), "built\n").unwrap();
         // Another workflow on the same project creates its own branch and checkpoint.
-        git(repo, &["branch", "tamma/wf/another-workflow"]);
+        git(repo, &["branch", "tamma/another-workflow"]);
         git(
             repo,
             &["update-ref", "refs/tamma/cp/another/before", "HEAD"],
@@ -1393,18 +1780,27 @@ fn lfs_pointers_export_ignore_and_submodules_are_handled() {
 
     // A stand-in `lfs` filter in the project's own settings takes the place of any Git LFS
     // installed on this computer, so the test behaves the same with or without it. It records
-    // where it ran and fails, like Git LFS with no object store. Neither building the copy nor
-    // checking the live project may run it. (Tamma's own implementation worktree later checks
-    // files out for real, which may.)
+    // where it ran. Neither building the copy nor checking the live project may run it. (The
+    // run's own worktree, where the earlier stages work, checks files out for real, which may:
+    // there it passes the content through.)
     let filter_ran = repo.join(".git").join("filter-ran");
     let marker = filter_ran.to_str().unwrap().replace('\\', "/");
     for (setting, value) in [
-        ("clean", format!("pwd >> '{marker}'; exit 1")),
-        ("smudge", format!("pwd >> '{marker}'; exit 1")),
-        ("process", format!("pwd >> '{marker}'; exit 1")),
+        ("clean", format!("pwd >> '{marker}'; cat")),
+        ("smudge", format!("pwd >> '{marker}'; cat")),
         ("required", "true".to_owned()),
     ] {
         git(&repo, &["config", &format!("filter.lfs.{setting}"), &value]);
+    }
+    // An installed Git LFS sets a global `filter.lfs.process`, which wins over `smudge`: replace
+    // it with one that records where it ran and passes pointers through (no object store here).
+    let lfs = std::process::Command::new("git")
+        .args(["lfs", "version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if lfs {
+        let process = format!("pwd >> '{marker}'; GIT_LFS_SKIP_SMUDGE=1 git-lfs filter-process");
+        git(&repo, &["config", "filter.lfs.process", &process]);
     }
     // Write the working-tree files directly (a checkout would run the filter). Their timestamps
     // are newer than the index, so `git status` must look at them.
@@ -1494,6 +1890,25 @@ fn programs_planted_in_live_git_settings_never_run_during_the_check() {
         "a planted program ran: {:?}",
         std::fs::read_to_string(&marker)
     );
+
+    // Cancelling the failed run keeps its checkout and runs no Git at all: not even the check
+    // for whether its branch was pushed.
+    h.faults.arm("cancel.remote_check", 1);
+    let id = run["workflow_id"].as_str().unwrap();
+    wf.workflow_cancel(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(
+        h.faults.remaining("cancel.remote_check"),
+        1,
+        "the remote check ran"
+    );
+    let run = status(&wf, id);
+    assert!(
+        run.to_string()
+            .contains("the project's Git settings were changed"),
+        "{run}"
+    );
+    assert!(!marker.exists(), "a planted program ran on cancel");
 }
 
 #[test]

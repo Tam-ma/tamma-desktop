@@ -9,7 +9,7 @@
   import { ui } from "../../stores/ui.svelte";
   import { dockStatusLabel, isLeadAllDone, plainDockErrorReason } from "../../workflows/completion";
   import StatusDot from "../primitives/StatusDot.svelte";
-  import Approvals from "../canvas/Approvals.svelte";
+  import WaitingOnOrchestrator from "./WaitingOnOrchestrator.svelte";
   import SubThreadView from "./SubThreadView.svelte";
   import TerminalPane from "./TerminalPane.svelte";
   import ThreadTreeInspector from "./ThreadTreeInspector.svelte";
@@ -56,7 +56,7 @@
   <div class="flex h-10 shrink-0 items-center gap-1 bg-chrome px-2">
     <div class="seg me-1.5" role="radiogroup" aria-label="Panel">
       {#each PANELS as p (p.id)}
-        <button type="button" role="radio" aria-checked={ui.dockPanel === p.id} aria-label={p.label} title={p.label} onclick={() => ui.setDockPanel(p.id)}><Icon name={p.icon} size={13} /></button>
+        <button type="button" role="radio" aria-checked={ui.dockPanel === p.id} aria-label={p.label} title={p.label} onclick={() => ui.setDockPanel(p.id)} data-testid="dock-panel-{p.id}"><Icon name={p.icon} size={13} /></button>
       {/each}
     </div>
     {#if ui.dockPanel === "threads"}
@@ -66,6 +66,7 @@
         type="button"
         role="tab"
         aria-selected={primary?.id === sub.id}
+        data-testid="dock-tab-{sub.id}"
         class="flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2.5 text-xs font-medium transition-colors {primary?.id === sub.id ? 'bg-active text-fg' : 'text-muted hover:bg-hover hover:text-fg'}"
         onclick={(e) => select(sub.id, e)}
       >
@@ -90,13 +91,13 @@
 
     <div class="ml-auto flex items-center gap-1">
       <DropdownMenu.Root>
-        <DropdownMenu.Trigger class="flex h-7 items-center gap-1 rounded-control px-2 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-40" disabled={done.length === 0 || ui.dockPanel !== "threads"} aria-label="Done sub-threads ({done.length})">
+        <DropdownMenu.Trigger class="flex h-7 items-center gap-1 rounded-control px-2 text-xs font-medium text-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-40" disabled={done.length === 0 || ui.dockPanel !== "threads"} aria-label="Done sub-threads ({done.length})" data-testid="dock-done-menu">
           {#if hasLeadAllDone}<TamStamp size={14} animate={false} interactive={false} />{:else}<Icon name="checkCircle" size={13} />{/if}Done {done.length}<Icon name="chevronDown" size={12} />
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
-          <DropdownMenu.Content class="pop-surface z-50 min-w-56 p-1 text-xs" sideOffset={4}>
+          <DropdownMenu.Content preventScroll={false} class="pop-surface z-50 min-w-56 p-1 text-xs" sideOffset={4}>
             {#each done as sub (sub.id)}
-              <DropdownMenu.Item class="flex cursor-default items-center gap-1.5 rounded-control px-2 py-1.5 data-highlighted:bg-active" onSelect={() => (ui.dockTab = sub.id)}>
+              <DropdownMenu.Item class="flex cursor-default items-center gap-1.5 rounded-control px-2 py-1.5 data-highlighted:bg-active" onSelect={() => (ui.dockTab = sub.id)} data-testid="dock-done-{sub.id}">
                 {#if isLeadAllDone(sub, all, daemon.state.completions)}
                   <TamStamp size={16} animate={false} interactive={false} />
                 {:else}
@@ -109,13 +110,13 @@
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
       <span class="mx-0.5 h-5 w-px bg-line" aria-hidden="true"></span>
-      <button type="button" class="icon-btn" aria-pressed={ui.dockSplit} aria-label="2-up split" title="Show two side by side (Alt-click a tab to fill the second)" onclick={() => ui.toggleDockSplit()}><Icon name="split" size={16} /></button>
-      <button type="button" class="icon-btn" aria-pressed={ui.dockMode === "maximized"} aria-label="Maximize panel" title={ui.dockMode === "maximized" ? "Restore" : "Maximize"} onclick={() => ui.toggleDockMaximize()}><Icon name={ui.dockMode === "maximized" ? "minimize" : "maximize"} size={16} /></button>
-      <button type="button" class="icon-btn" aria-label="Collapse panel ({SHORTCUT_LABELS.toggleDock})" title="Collapse · {SHORTCUT_LABELS.toggleDock}" onclick={() => ui.setDockMode("collapsed")}><Icon name="chevronDown" size={16} /></button>
+      <button type="button" class="icon-btn" aria-pressed={ui.dockSplit} aria-label="2-up split" title="Show two side by side (Alt-click a tab to fill the second)" onclick={() => ui.toggleDockSplit()} data-testid="dock-split"><Icon name="split" size={16} /></button>
+      <button type="button" class="icon-btn" aria-pressed={ui.dockMode === "maximized"} aria-label="Maximize panel" title={ui.dockMode === "maximized" ? "Restore" : "Maximize"} onclick={() => ui.toggleDockMaximize()} data-testid="dock-maximize"><Icon name={ui.dockMode === "maximized" ? "minimize" : "maximize"} size={16} /></button>
+      <button type="button" class="icon-btn" aria-label="Collapse panel ({SHORTCUT_LABELS.toggleDock})" title="Collapse · {SHORTCUT_LABELS.toggleDock}" onclick={() => ui.setDockMode("collapsed")} data-testid="dock-collapse"><Icon name="chevronDown" size={16} /></button>
     </div>
   </div>
 
-  <div class="max-h-[35%] overflow-auto px-3"><Approvals projectId={daemon.chatProjectId} /></div>
+  <div class="max-h-[35%] overflow-auto px-3"><WaitingOnOrchestrator projectId={daemon.chatProjectId} /></div>
   <div class="min-h-0 flex-1">
     {#if ui.dockPanel === "terminal"}
       <TerminalPane />
@@ -126,7 +127,7 @@
     {:else if ui.dockSplit && secondary}
       <PaneGroup direction="horizontal">
         <Pane defaultSize={50} minSize={20}>{#key primary.id}<SubThreadView sub={primary} />{/key}</Pane>
-        <PaneResizer />
+        <PaneResizer aria-label={i18n.t("pane.resize.split")} data-testid="resize-dock-split" />
         <Pane defaultSize={50} minSize={20}>{#key secondary.id}<SubThreadView sub={secondary} />{/key}</Pane>
       </PaneGroup>
     {:else}

@@ -52,7 +52,7 @@
         <span class="text-2xs text-faint">across all your accounts</span>
       </div>
       <div class="min-h-0 flex-1 overflow-y-auto pr-0.5"><LimitsSnapshot /></div>
-      <button type="button" class="btn btn-sm mt-2.5 justify-center" onclick={openFull}>Open Usage & Limits <span class="kbd">{SHORTCUT_LABELS.openUsage}</span></button>
+      <button data-testid="quota-open-full" type="button" class="btn btn-sm mt-2.5 justify-center" onclick={openFull}>Open Usage & Limits <span class="kbd">{SHORTCUT_LABELS.openUsage}</span></button>
     </Popover.Content>
   </Popover.Portal>
 </Popover.Root>

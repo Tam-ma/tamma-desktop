@@ -1,6 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  ACCOUNT_FOLDER_FALLBACK,
+  accountFolderErrorMessage,
   getProviderIdentityDraft,
+  normalFolderFor,
+  normalFolderOwner,
+  systemTool,
   resolveWizardNavigation,
   updateProviderIdentityDraft,
 } from "./AddProviderInstanceDialog.logic";
@@ -60,5 +65,61 @@ describe("AddProviderInstanceDialog.logic", () => {
       kind: "navigate",
       step: 2,
     });
+  });
+});
+
+describe("account folder helpers", () => {
+  const accounts = [
+    { instanceId: "claude", driver: "claudeAgent", displayName: "Claude Code", accountHome: "system" as const, accountFolder: "~/.claude" },
+    { instanceId: "codex-work", driver: "codex", displayName: "Work", accountHome: { custom: "/x/codex-work" }, accountFolder: "/x/codex-work" },
+    { instanceId: "codex-iso", driver: "codex", displayName: "Iso", accountHome: "isolated" as const },
+  ];
+
+  it("finds the account on a tool's normal folder, including registry adapters of the same tool", () => {
+    expect(normalFolderOwner(accounts, "claudeAgent")?.instanceId).toBe("claude");
+    expect(normalFolderOwner(accounts, "acpRegistry:claude-acp")?.instanceId).toBe("claude");
+    expect(normalFolderOwner(accounts, "claudeAgent", "CLAUDE")).toBeNull();
+    expect(normalFolderOwner(accounts, "codex")).toBeNull();
+    expect(systemTool("acpRegistry:kimi-code")).toBe("kimi-code");
+  });
+
+  it("names the folder and the account using it, with that account's own tool", () => {
+    const err = (id: string) => ({ code: "DAEMON.CONFLICT", message: `Tamma reported an error -32010: Account folder already used by ${id}` });
+    expect(accountFolderErrorMessage(err("claude"), "Claude", accounts)).toBe(
+      "~/.claude is already used by your Claude account 'Claude Code'. Choose 'Separate account' to sign in fresh, or pick a different folder.");
+    // A custom Claude folder that collides with a Codex account names Codex, not Claude.
+    expect(accountFolderErrorMessage(err("codex-work"), "Claude", accounts)).toBe(
+      "/x/codex-work is already used by your Codex account 'Work'. Choose 'Separate account' to sign in fresh, or pick a different folder.");
+    expect(accountFolderErrorMessage(err("gone"), "Codex", accounts)).toBe(
+      "This folder is already used by another account. Choose 'Separate account' to sign in fresh, or pick a different folder.");
+  });
+
+  it("names the backend's Normal sign-in folder, falling back to the account using it", () => {
+    const backend = { claudeAgent: { folder: "~/.claude", source: null }, opencode: { folder: "~/data/opencode", source: "XDG_DATA_HOME" } };
+    expect(normalFolderFor([], "claudeAgent", backend)).toEqual({ folder: "~/.claude", source: null });
+    expect(normalFolderFor([], "acpRegistry:claude-acp", backend)).toEqual({ folder: "~/.claude", source: null });
+    expect(normalFolderFor([], "opencode", backend)).toEqual({ folder: "~/data/opencode", source: "XDG_DATA_HOME" });
+    expect(normalFolderFor(accounts, "claudeAgent", {})).toEqual({ folder: "~/.claude", source: null });
+    expect(normalFolderFor([], "acpRegistry:goose", {})).toBeNull();
+    expect(normalFolderOwner(accounts, "claudeAgent", undefined, "api")).toBeNull();
+  });
+
+  it("keeps readable guidance and hides raw codes", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(accountFolderErrorMessage({ code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32602: Choose an account folder outside a Git repository" }, "Claude", []))
+      .toBe("Choose an account folder outside a Git repository");
+    expect(accountFolderErrorMessage({ code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32602: Account folder must not traverse a symbolic link" }, "Claude", []))
+      .toBe("Account folder must not traverse a symbolic link");
+    const stillClearing = "The files of a removed account with this name couldn't be cleared yet. Try again, or use a different name.";
+    expect(accountFolderErrorMessage({ code: "DAEMON.CONFLICT", message: `Tamma reported an error -32010: ${stillClearing}` }, "Claude", []))
+      .toBe(stillClearing);
+    expect(accountFolderErrorMessage({ code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32602: XDG_DATA_HOME must contain an absolute folder path" }, "OpenCode", []))
+      .toBe("XDG_DATA_HOME must contain an absolute folder path");
+    expect(accountFolderErrorMessage({ code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32603: boom" }, "Claude", []))
+      .toBe(ACCOUNT_FOLDER_FALLBACK);
+    expect(accountFolderErrorMessage({ code: "DAEMON.TIMEOUT", message: "Tamma took too long to respond" }, "Claude", []))
+      .toBe("Tamma took too long to respond");
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
   });
 });

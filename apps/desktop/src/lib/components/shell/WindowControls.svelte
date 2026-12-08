@@ -5,6 +5,7 @@
   about running agents; it never destroys the window or exits the app.
 -->
 <script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
   import { windowChrome } from "../../shell/window-chrome.svelte";
   import { ui } from "../../stores/ui.svelte";
 
@@ -13,18 +14,19 @@
       ui.notice = { level: "error", message: e instanceof Error ? e.message : String(e) };
     });
   }
+  const maximizeLabel = $derived(i18n.t(windowChrome.maximized ? "window.restore" : "window.maximize"));
 </script>
 
 {#if windowChrome.customControls}
-  <div class="window-controls" role="group" aria-label="Window" data-testid="window-controls">
-    <button type="button" class="wc-btn" aria-label="Minimize" title="Minimize" data-testid="window-minimize" onclick={() => run(() => windowChrome.minimize())}>
+  <div class="window-controls" role="group" aria-label={i18n.t("window.controls")} data-testid="window-controls">
+    <button type="button" class="wc-btn" aria-label={i18n.t("window.minimize")} title={i18n.t("window.minimize")} data-testid="window-minimize" onclick={() => run(() => windowChrome.minimize())}>
       <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" /></svg>
     </button>
     <button
       type="button"
       class="wc-btn"
-      aria-label={windowChrome.maximized ? "Restore" : "Maximize"}
-      title={windowChrome.maximized ? "Restore" : "Maximize"}
+      aria-label={maximizeLabel}
+      title={maximizeLabel}
       data-testid="window-maximize"
       data-maximized={windowChrome.maximized}
       onclick={() => run(() => windowChrome.toggleMaximize())}
@@ -35,7 +37,7 @@
         <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" data-glyph="maximize"><rect x="0.5" y="0.5" width="9" height="9" /></svg>
       {/if}
     </button>
-    <button type="button" class="wc-btn wc-close" aria-label="Close" title="Close" data-testid="window-close" onclick={() => run(() => windowChrome.close())}>
+    <button type="button" class="wc-btn wc-close" aria-label={i18n.t("window.close")} title={i18n.t("window.close")} data-testid="window-close" onclick={() => run(() => windowChrome.close())}>
       <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" /></svg>
     </button>
   </div>

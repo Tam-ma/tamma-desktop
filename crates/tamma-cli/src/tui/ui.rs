@@ -217,10 +217,10 @@ fn render_inbox(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn thread_icon(status: &str) -> &'static str {
-    if model::is_resolved(status) {
-        "✓"
-    } else if status.contains("fail") {
+    if status.contains("fail") {
         "✗"
+    } else if model::is_resolved(status) {
+        "✓"
     } else if status.contains("wait") || status.contains("pause") || status.contains("pending") {
         "⏸"
     } else {
@@ -415,6 +415,21 @@ mod tests {
         assert!(screen.contains("wf-2 ⏸ waiting"));
         assert!(screen.contains("wf-1 ▶ running"));
         assert!(screen.contains("/help for commands"));
+    }
+
+    #[test]
+    fn workflow_failure_event_uses_error_icon_for_derived_status() {
+        let mut app = App::new(None);
+        app.on_net(NetEvent::Sync(SyncResponse::Delta {
+            events: vec![event(
+                1,
+                "WORKFLOW.STEP.FAILED",
+                json!({"workflow_id": "wf-1"}),
+                "wf-1",
+            )],
+            high_water: Seq::new(1).unwrap(),
+        }));
+        assert!(draw(&app, 120, 24).contains("wf-1 ✗ step_failed"));
     }
 
     #[test]

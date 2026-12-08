@@ -70,7 +70,7 @@
     /* Title bar row height and the macOS traffic-light inset (section 6 of the spec). */
     --titlebar-height: 40px;
     --traffic-light-inset: 78px;
-    /* Conversation column (section 4.2). */
+    /* Reading measure of running text in the conversation (section 4.2). */
     --thread-max-width: 46rem;
   }
   :root[data-theme="light"] {
@@ -297,7 +297,9 @@ button:not(:disabled),
   z-index: 5;
 }
 [data-pane-resizer][data-direction="horizontal"]::after {
-  inset: 0 -3px;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inset-inline-end: -4px;
 }
 [data-pane-resizer][data-direction="vertical"]::after {
   inset: -3px 0;
@@ -510,12 +512,17 @@ button:not(:disabled),
     color: var(--color-muted);
   }
 
-  /* Conversation column: every thread row and the composer share this measure. */
+  /*
+   * Conversation row: the full width of the centre pane on 24 px gutters, the same edges as
+   * the composer, so cards, messages and the message box line up from edge to edge.
+   */
   .thread-col {
     width: 100%;
-    max-width: var(--thread-max-width);
-    margin-inline: auto;
     padding-inline: 1.5rem;
+  }
+  /* Running text inside a row keeps a comfortable reading measure. */
+  .thread-measure {
+    max-width: var(--thread-max-width);
   }
 
   /* Sidebar / list row. */

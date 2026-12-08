@@ -1,7 +1,8 @@
 //! Loopback integration suite for the Tamma AI Brain client: Free-mode zero network I/O, the
-//! full paid flow (device registration → start → orc/decide → all four ExactCall kinds →
+//! full paid flow (device registration → start → all four ExactCall kinds →
 //! recursive sub-workflows with completion-proof fan-in → complete), disk forensics for the
 //! compiled brief, and structured error handling.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::{Arc, Mutex};
@@ -9,13 +10,12 @@ use std::time::Duration;
 
 use serde_json::json;
 use tamma_brain_client::mock::MockBrain;
-use tamma_brain_client::protocol::{
-    DocumentKind, ErrorCode, ExactCall, ModelOffer, ModelTier, ProviderOffer,
-};
+use tamma_brain_client::protocol::{DocumentKind, ErrorCode, ExactCall};
 use tamma_brain_client::{
     Artifact, BrainClientError, BrainConfig, BrainService, CallOutcome, CallStatus,
-    ConfigureParams, ExactCallExecutor, RegisterParams, RetryPolicy, RevokeParams, RunIdParams,
-    RunListParams, RunStartParams, SetSessionParams, StepContext,
+    ConfigureParams, ExactCallExecutor, RegisterParams, RetryPolicy, RevokeParams, RunEventsParams,
+    RunIdParams, RunListParams, RunPendingParams, RunRespondParams, RunStartParams,
+    SetSessionParams, StepContext,
 };
 use zeroize::Zeroizing;
 
@@ -26,44 +26,20 @@ const MARKER: &str = "SENTINEL-7f3c9a1e-BRIEF-IP";
 #[derive(Default)]
 struct Recorder {
     calls: Mutex<Vec<String>>,
-    selections: Mutex<Vec<Option<String>>>,
 }
 
 impl ExactCallExecutor for Recorder {
-    fn provider_offers(&self) -> Vec<ProviderOffer> {
-        vec![ProviderOffer {
-            provider: "claude-work".into(),
-            healthy: true,
-            models: vec![ModelOffer {
-                model_id: "sonnet".into(),
-                tier: ModelTier::Balanced,
-                cost_weight: Some(0.5),
-            }],
-        }]
-    }
-
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
         self.calls.lock().unwrap().push(call.kind().to_owned());
         match call {
-            ExactCall::ProviderTurn { .. } => {
-                self.selections
-                    .lock()
-                    .unwrap()
-                    .push(ctx.selection.map(|s| s.provider.clone()));
-                CallOutcome {
-                    artifacts: vec![Artifact {
-                        kind: DocumentKind::Plan,
-                        bytes: Zeroizing::new(ctx.directive.compiled_brief.as_bytes().to_vec()),
-                        summary: format!("provider output: {MARKER}"),
-                    }],
-                    provider: Some(if ctx.directive.step_seq == 2 {
-                        "claude-work".into()
-                    } else {
-                        format!("provider diagnostic: {MARKER}")
-                    }),
-                    ..Default::default()
-                }
-            }
+            ExactCall::ProviderTurn { .. } => CallOutcome {
+                artifacts: vec![Artifact {
+                    kind: DocumentKind::Plan,
+                    bytes: Zeroizing::new(ctx.directive.compiled_brief.as_bytes().to_vec()),
+                    summary: format!("provider output: {MARKER}"),
+                }],
+                ..Default::default()
+            },
             ExactCall::VerifyGate { .. } => CallOutcome {
                 note: Some(format!("command stderr: {MARKER}")),
                 tests_passed: Some(true),
@@ -86,6 +62,7 @@ fn config(dir: &std::path::Path) -> BrainConfig {
         base: Duration::from_millis(5),
         max: Duration::from_millis(20),
     };
+    cfg.event_poll = Duration::from_millis(20);
     cfg
 }
 
@@ -112,6 +89,7 @@ async fn paid(
     svc.configure(ConfigureParams {
         tamma_ai_enabled: Some(true),
         brain_url: Some(mock.url()),
+        engine: None,
     })
     .unwrap();
     svc.accept_workflow_consent().unwrap();
@@ -134,6 +112,7 @@ async fn free_mode_makes_zero_network_requests() {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: None,
         brain_url: Some(mock.url()),
+        engine: None,
     })
     .unwrap();
     svc.set_session(
@@ -177,7 +156,9 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
     let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let exec = Arc::new(Recorder::default());
-    let svc = paid(dir.path(), &mock, &fixture, exec.clone()).await;
+    let original = Arc::new(Recorder::default());
+    let svc = paid(dir.path(), &mock, &fixture, original.clone()).await;
+    svc.set_executor(exec.clone());
     let st = svc.status().unwrap();
     assert_eq!(st["mode"], "paid_tamma_ai");
     assert_eq!(st["device_registered"], true);
@@ -190,6 +171,7 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
         .run_start(start_params("feature.v1", true))
         .await
         .unwrap();
+    assert!(original.calls.lock().unwrap().is_empty());
     assert_eq!(v["status"], "completed", "{v}");
     assert_eq!(v["outcome"], "completed");
     assert_eq!(v["depth"], 0);
@@ -215,13 +197,8 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
         3,
         "parent + 2 children"
     );
-    assert!(mock.orc_calls() >= 1);
-    assert!(exec
-        .selections
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|s| s.as_deref() == Some("claude-work")));
+    assert_eq!(mock.orc_calls(), 0);
+    assert!(mock.seen().iter().all(|s| !s.path.contains("orc/decide")));
     assert_eq!(mock.count("/v1/devices/register"), 1);
     assert_eq!(mock.count("/v1/workflows/start"), 1);
     // 1 parent step + 2 child steps + 1 fan-in.
@@ -230,7 +207,8 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
     // Receipts are compact: digests and flags, never the brief or artifact bytes.
     for body in mock.request_bodies() {
         assert!(!body.to_string().contains(MARKER), "executor text escaped");
-        assert!(body.pointer("/providers/0/models/0/cost_weight").is_none());
+        assert!(body.get("providers").is_none());
+        assert!(body.get("previous_provider").is_none());
         assert!(body.get("budget").is_none());
         assert!(body["issue"].get("language").is_none());
     }
@@ -428,6 +406,7 @@ async fn cancellation_and_status_lookups() {
         .configure(ConfigureParams {
             tamma_ai_enabled: Some(false),
             brain_url: None,
+            engine: None,
         })
         .unwrap();
     assert_eq!(st["mode"], "free_basic_local");
@@ -470,6 +449,7 @@ fn urls_are_validated_on_configure() {
             .configure(ConfigureParams {
                 tamma_ai_enabled: None,
                 brain_url: Some(bad.into()),
+                engine: None,
             })
             .unwrap_err();
         assert_eq!(e.stable_code(), "BRAIN.INVALID_URL", "{bad}");
@@ -478,6 +458,7 @@ fn urls_are_validated_on_configure() {
         .configure(ConfigureParams {
             tamma_ai_enabled: None,
             brain_url: Some("http://[::1]:8443".into()),
+            engine: None,
         })
         .unwrap();
     assert_eq!(st["brain_url"], "http://[::1]:8443");
@@ -501,6 +482,7 @@ async fn repointing_the_brain_url_signs_out_and_never_forwards_the_session() {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: None,
         brain_url: Some(other.url()),
+        engine: None,
     })
     .unwrap();
     let st = svc.status().unwrap();
@@ -525,6 +507,7 @@ async fn repointing_the_brain_url_signs_out_and_never_forwards_the_session() {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: None,
         brain_url: Some(trusted.url()),
+        engine: None,
     })
     .unwrap();
     assert_eq!(svc.status().unwrap()["signed_in"], false);
@@ -552,6 +535,7 @@ async fn chat_consent_is_persistent_and_precedes_the_first_workflow_request() {
     service
         .configure(ConfigureParams {
             brain_url: Some(mock.url()),
+            engine: None,
             tamma_ai_enabled: Some(true),
         })
         .unwrap();
@@ -593,24 +577,62 @@ async fn chat_consent_is_persistent_and_precedes_the_first_workflow_request() {
     assert_eq!(mock.count("/v1/workflows/start"), 1);
 }
 
+/// Regression: provider turns are routed locally and never contact `/v1/orc/decide`.
 #[tokio::test]
-async fn repeated_provider_turns_only_send_known_provider_ids() {
+async fn provider_turns_never_call_orc_decide() {
     let dir = tempfile::tempdir().unwrap();
     let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
-    let svc = paid(dir.path(), &mock, "h.e30.s", Arc::new(Recorder::default())).await;
-    let run = svc
+    let exec = Arc::new(Recorder::default());
+    let svc = paid(dir.path(), &mock, "h.e30.s", exec.clone()).await;
+
+    let single = svc
+        .run_start(start_params("provider_turn.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(single["status"], "completed");
+
+    let repeated = svc
         .run_start(start_params("repeat-provider.v1", true))
         .await
         .unwrap();
-    assert_eq!(run["status"], "completed");
+    assert_eq!(repeated["status"], "completed");
+
+    assert_eq!(
+        exec.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| *k == "provider_turn")
+            .count(),
+        4,
+        "1 restricted turn + 3 repeated default turns"
+    );
+    assert_eq!(mock.orc_calls(), 0);
+    assert_eq!(mock.count("/v1/orc/decide"), 0);
+    for req in mock.seen() {
+        assert!(
+            !req.path.contains("orc/decide"),
+            "unexpected orc/decide request: {req:?}"
+        );
+        assert!(
+            matches!(
+                req.path.as_str(),
+                "/v1/devices/register" | "/v1/workflows/start" | "/v1/workflows/next-step"
+            ),
+            "unexpected Brain route during provider turns: {req:?}"
+        );
+    }
     let bodies = mock.request_bodies();
-    let decisions = bodies
-        .iter()
-        .filter(|r| r.get("providers").is_some())
-        .collect::<Vec<_>>();
-    assert_eq!(decisions.len(), 3);
-    assert!(decisions[1].get("previous_provider").is_none());
-    assert_eq!(decisions[2]["previous_provider"], "claude-work");
+    for body in &bodies {
+        assert!(
+            body.get("providers").is_none(),
+            "unexpected providers: {body}"
+        );
+        assert!(
+            body.get("previous_provider").is_none(),
+            "unexpected previous_provider: {body}"
+        );
+    }
     assert!(!serde_json::to_string(&bodies).unwrap().contains(MARKER));
 }
 
@@ -640,17 +662,10 @@ async fn every_endpoint_checks_consent_and_evaluation_receipts_are_sanitized_on_
         stage_id: "test".into(),
         receipt: req.receipt.clone().unwrap(),
     };
-    let decide = OrcDecideRequest {
-        run_token: "test".into(),
-        providers: vec![],
-        budget: None,
-        previous_provider: None,
-    };
     assert!(client.healthz().await.is_err());
     assert!(client.register_device(None, None).await.is_err());
     assert!(client.revoke_device("device").await.is_err());
     assert!(client.next_step(&next).await.is_err());
-    assert!(client.orc_decide(&decide).await.is_err());
     assert!(client.evaluate(&req).await.is_err());
     assert_eq!(mock.request_count(), 0);
     store.accept_workflow_consent().unwrap();
@@ -663,4 +678,1494 @@ async fn every_endpoint_checks_consent_and_evaluation_receipts_are_sanitized_on_
         "child"
     );
     assert!(!serde_json::to_string(&bodies).unwrap().contains(MARKER));
+}
+
+/// Starts one run with the given issue and returns the `issue` object the mock Tamma AI server
+/// received, plus every request body it saw.
+async fn sent_issue(title: &str, summary: &str, labels: &[String]) -> (serde_json::Value, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let svc = paid(dir.path(), &mock, "h.e30.s", Arc::new(Recorder::default())).await;
+    let params: RunStartParams = serde_json::from_value(json!({
+        "workflow_id": "feature.v1",
+        "issue": {"title": title, "summary": summary, "labels": labels},
+        "wait": true,
+    }))
+    .unwrap();
+    let run = svc.run_start(params).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    let bodies = mock.request_bodies();
+    let issue = bodies
+        .iter()
+        .find_map(|b| b.get("issue").cloned())
+        .expect("start request");
+    // Random key material (the device public key and run tokens) is random text and can spell a short
+    // name like "Jr" by chance, so it is blanked before the leak checks scan the wire text.
+    let mut bodies = serde_json::Value::Array(bodies);
+    blank_random_fields(&mut bodies);
+    (issue, serde_json::to_string(&bodies).unwrap())
+}
+
+fn blank_random_fields(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                // Exact names only, so a future user-text field can never be blanked by accident.
+                if val.is_string() && matches!(k.as_str(), "public_key" | "run_token") {
+                    *val = serde_json::Value::String(String::new());
+                } else {
+                    blank_random_fields(val);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(blank_random_fields),
+        _ => {}
+    }
+}
+
+/// Key- and path-shaped values are assembled at runtime so the source holds neither.
+fn fake_key() -> String {
+    format!(
+        "{}{}",
+        ["sk", "ant", "api03"].join("-"),
+        "-Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9"
+    )
+}
+
+fn mac_users() -> String {
+    ["", "Users", ""].join("/")
+}
+
+/// User names that broke earlier shape rules: lower case, particles, initials, apostrophes,
+/// four words, Arabic and Japanese (written as escapes so the source stays ASCII).
+fn leak_names() -> Vec<String> {
+    vec![
+        "john doe".into(),
+        "Mary van der Berg".into(),
+        "Dr. Smith".into(),
+        "John A. Doe".into(),
+        "Maria De La Cruz".into(),
+        "O'Brien".into(),
+        "Pat O'Brien".into(),
+        "\u{645}\u{62d}\u{645}\u{62f} \u{62f}\u{631}\u{648}\u{64a}\u{634}".into(),
+        "\u{5c71}\u{7530} \u{592a}\u{90ce}".into(),
+    ]
+}
+
+/// Regression: a typed request reaches Tamma AI without pasted credentials or the computer's
+/// user name (home folders become `~`), whichever caller built it.
+#[tokio::test]
+async fn the_request_sent_never_carries_credentials_or_home_folders() {
+    let user = "privacyprobeuser";
+    let mac_home = format!("{}{user}", mac_users());
+    let win_home = ["D:", "Users", user].join("\\");
+    let key = fake_key();
+    let (issue, wire) = sent_issue(
+        &format!("Fix {mac_home}/acme/src/lib.rs"),
+        &format!("Fails in {win_home}\\acme\\main.rs with key {key}"),
+        &[format!("{mac_home}/x")],
+    )
+    .await;
+    assert_eq!(issue["title"], "Fix ~/acme/src/lib.rs");
+    assert_eq!(
+        issue["summary"],
+        "Fails in ~\\acme\\main.rs with key [REDACTED]"
+    );
+    assert_eq!(issue["labels"], json!(["~/x"]));
+    assert!(!wire.contains(user), "{wire}");
+    assert!(!wire.contains(&key), "{wire}");
+}
+
+/// Regression: chat and scheduled runs cut one typed request into a title (first 256
+/// characters) and a summary. A key or a home folder straddling that cut must still be removed.
+#[tokio::test]
+async fn a_key_or_home_folder_straddling_the_title_cut_never_reaches_the_wire() {
+    let key = fake_key();
+    let home = format!("{}straddleprobe/acme", mac_users());
+    // Assembled at runtime so no key-shaped literal sits in the source.
+    let pem = [
+        ["-----BEGIN", "PRIVATE", "KEY-----"].join(" "),
+        "UEVNcHJvYmVQRU1wcm9iZQ".to_owned(),
+        ["-----END", "PRIVATE", "KEY-----"].join(" "),
+    ]
+    .join("\n");
+    let jwt = [
+        "eyJhbGciOiJub25lIn0",
+        "cGF5bG9hZHByb2Jl",
+        "c2lnbmF0dXJlcHJvYmU",
+    ]
+    .join(".");
+    for (lead, secret, needle) in [
+        (245, key.as_str(), "Zq9Zq9"),
+        (252, key.as_str(), "Zq9Zq9"),
+        (250, home.as_str(), "straddleprobe"),
+        (230, pem.as_str(), "UEVNcHJvYmVQRU1wcm9iZQ"),
+        (215, pem.as_str(), "UEVNcHJvYmVQRU1wcm9iZQ"),
+        (220, jwt.as_str(), "cGF5bG9hZHByb2Jl"),
+        (240, jwt.as_str(), "c2lnbmF0dXJlcHJvYmU"),
+    ] {
+        let request = format!("{} {secret} and more", "a".repeat(lead));
+        let (title, summary) = tamma_brain_client::scrub::split_request(&request);
+        let (issue, wire) = sent_issue(&title, &summary, &[]).await;
+        assert!(!wire.contains(needle), "lead {lead}: {wire}");
+        let sent = [
+            issue["title"].as_str().unwrap(),
+            issue["summary"].as_str().unwrap(),
+        ]
+        .concat();
+        // Each field is trimmed, so a space at the cut may go; the words after the secret stay.
+        assert!(sent.replace(' ', "").ends_with("andmore"), "{sent}");
+    }
+}
+
+/// Regression: every way a Windows, Linux or macOS home folder is pasted loses its user name on
+/// the wire, including this computer's own home folder (`USERPROFILE` / `HOME`), while routes,
+/// web addresses and kebab-case names stay exactly as typed.
+#[tokio::test]
+async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
+    let u = mac_users();
+    let cases: Vec<(String, String)> = vec![
+        (
+            ["C:", "Users", "John Doe", "proj", "a.rs"].join("\\"),
+            "~\\proj\\a.rs".into(),
+        ),
+        (["c:", "users", "alice", "proj"].join("/"), "~/proj".into()),
+        (
+            ["C:", "Users", "alice", "proj"].join("\\\\"),
+            "~\\\\proj".into(),
+        ),
+        (format!("/c{u}alice/proj"), "~/proj".into()),
+        (format!("/mnt/c{u}alice/proj"), "~/proj".into()),
+        ("/home/carol/w/x.py".into(), "~/w/x.py".into()),
+        // Git Bash and WSL in lower case, and with a name that has a space.
+        (
+            ["", "c", "users", "frank", "proj"].join("/"),
+            "~/proj".into(),
+        ),
+        (
+            ["", "mnt", "c", "users", "frank", "proj"].join("/"),
+            "~/proj".into(),
+        ),
+        (
+            ["", "c", "Users", "Grace Hopper", "proj"].join("/"),
+            "~/proj".into(),
+        ),
+        // Extended-length paths, plain and JSON-escaped, and file:/// addresses.
+        (
+            format!(
+                r"\\?\{}",
+                ["C:", "Users", "frank", "proj", "main.rs"].join("\\")
+            ),
+            r"\\?\~\proj\main.rs".into(),
+        ),
+        (
+            format!(r"\\\\?\\{}", ["C:", "Users", "frank", "x"].join("\\\\")),
+            r"\\\\?\\~\\x".into(),
+        ),
+        (
+            format!("file:///{}", ["c:", "users", "frank", "x"].join("/")),
+            "file:///~/x".into(),
+        ),
+        (
+            format!("file:///{}", ["C:", "Users", "Grace Hopper", "x"].join("/")),
+            "file:///~/x".into(),
+        ),
+        // A name with a space, followed by punctuation or a line break.
+        (["C:", "Users", "Grace Hopper."].join("\\"), "~.".into()),
+        // A comma may be part of a Windows name, so it goes with it.
+        (["C:", "Users", "Grace Hopper,"].join("\\"), "~".into()),
+        (
+            ["C:", "Users", "Grace Hopper\nnext"].join("\\"),
+            "~\nnext".into(),
+        ),
+        (
+            [&["C:", "Users", "frank"].join("\\"), " and foo/bar"].concat(),
+            // Over-redaction is preferred to leaking part of a name.
+            "~/bar".into(),
+        ),
+        ("cd /home/erin".into(), "cd ~".into()),
+        (
+            "scp build:/home/erin/out.log".into(),
+            "scp build:~/out.log".into(),
+        ),
+        // A random key whose body holds a dash is still a key.
+        (
+            ["sk", "Ab3x", "9KqZ_t7Lm2Np4Rs"].join("-"),
+            "[REDACTED]".into(),
+        ),
+        (format!("{u}dave/src"), "~/src".into()),
+        ("GET /users/me".into(), "GET /users/me".into()),
+        ("/users/123/orders".into(), "/users/123/orders".into()),
+        ("/home/hero.tsx".into(), "/home/hero.tsx".into()),
+        (
+            "https://example.test/Users/guide".into(),
+            "https://example.test/Users/guide".into(),
+        ),
+        (
+            "sk-adapter-cloudflare".into(),
+            "sk-adapter-cloudflare".into(),
+        ),
+        ("sk-loading-skeleton.".into(), "sk-loading-skeleton.".into()),
+    ];
+    // Names that broke earlier shape rules, in every Windows spelling (round-3 review).
+    let mut cases = cases;
+    for name in leak_names() {
+        for (path, want) in [
+            (["C:", "Users", &name, "proj"].join("\\"), "~\\proj"),
+            (["", "c", "users", &name, "proj"].join("/"), "~/proj"),
+            (["", "mnt", "c", "users", &name, "proj"].join("/"), "~/proj"),
+            (
+                format!(r"\\?\{}", ["C:", "Users", &name, "proj"].join("\\")),
+                r"\\?\~\proj",
+            ),
+            (
+                format!("FILE:///{}", ["c:", "users", &name, "proj"].join("/")),
+                "FILE:///~/proj",
+            ),
+        ] {
+            cases.push((path, want.into()));
+        }
+        cases.push((
+            format!("{}.", ["C:", "Users", &name].join("\\")),
+            "~.".into(),
+        ));
+    }
+    cases.extend([
+        (format!("{u}O'Brien/proj"), "~/proj".into()),
+        ("/home/o'brien/proj".into(), "~/proj".into()),
+        (format!("File://{u}frank/x"), "File://~/x".into()),
+        (format!("file://localhost{u}frank/x"), "file:~/x".into()),
+        (
+            format!(
+                "cannot open {}: Permission denied",
+                ["C:", "Users", "Grace Hopper"].join("\\")
+            ),
+            "cannot open ~: Permission denied".into(),
+        ),
+    ]);
+    // UNC shares, device and extended-length prefixes, encoded drive colons, dotted Linux homes,
+    // quotes and Unicode line breaks (round-4 review).
+    cases.extend([
+        (
+            format!(r"\\{}", ["s1", "c$", "Users", "frank", "proj"].join("\\")),
+            "~\\proj".into(),
+        ),
+        (
+            format!(
+                r"\\\\{}",
+                ["s1", "c$", "Users", "frank", "proj"].join(r"\\")
+            ),
+            r"~\\proj".into(),
+        ),
+        (
+            format!("//{}", ["s1", "Users", "frank", "proj"].join("/")),
+            "~/proj".into(),
+        ),
+        (
+            format!(
+                r"\\?\UNC\{}",
+                ["s1", "c$", "Users", "Grace Hopper", "proj"].join("\\")
+            ),
+            "~\\proj".into(),
+        ),
+        (
+            format!(
+                "file://{}",
+                ["s1", "c$", "Users", "frank", "proj"].join("/")
+            ),
+            "file:~/proj".into(),
+        ),
+        (
+            format!(r"\\.\{}", ["C:", "Users", "frank", "proj"].join("\\")),
+            r"\\.\~\proj".into(),
+        ),
+        (
+            format!("file:///{}", ["c%3A", "Users", "frank", "proj"].join("/")),
+            "file:///~/proj".into(),
+        ),
+        ("/home/john.doe".into(), "~".into()),
+        ("/home/hero.tsx".into(), "/home/hero.tsx".into()),
+        (
+            format!(
+                "'{}' ok",
+                ["C:", "Users", "Mary Ann van der Berg (Work), Jr"].join("\\")
+            ),
+            "'~' ok".into(),
+        ),
+        (
+            format!("{}\u{2028}ok", ["C:", "Users", "Grace Hopper"].join("\\")),
+            "~\u{2028}ok".into(),
+        ),
+    ]);
+    // A second path on the same line, every opening quote or bracket, PowerShell quoting, diffs,
+    // Markdown and dotted Linux homes after `file:` or `host:` (round-5 review).
+    let win = |parts: &[&str]| parts.join("\\");
+    cases.extend([
+        (
+            format!(
+                "PATH={};{}",
+                win(&["C:", "Users", "alice"]),
+                win(&["C:", "Users", "bob", "bin"])
+            ),
+            "PATH=~;~\\bin".into(),
+        ),
+        (
+            format!(
+                "{} and my repo is {}",
+                win(&["C:", "Users", "alice"]),
+                win(&["C:", "Users", "alice", "repo"])
+            ),
+            "~ ~\\repo".into(),
+        ),
+        (
+            format!(
+                "{} and {}",
+                win(&["C:", "Users", "alice"]),
+                ["C%3A", "Users", "bob", "proj"].join("/")
+            ),
+            "~ ~/proj".into(),
+        ),
+        (
+            format!(
+                "see ({}) when running tests",
+                win(&["C:", "Users", "alice"])
+            ),
+            "see (~) when running tests".into(),
+        ),
+        (
+            format!("({}) ok", win(&["C:", "Users", "Bob (Work)", "x"])),
+            "(~\\x) ok".into(),
+        ),
+        (
+            format!(
+                "\u{201C}{}\u{201D} is mine",
+                win(&["C:", "Users", "Grace Hopper"])
+            ),
+            "\u{201C}~\u{201D} is mine".into(),
+        ),
+        (
+            format!(
+                "\u{2018}{}\u{2019} ok",
+                win(&["C:", "Users", "Grace Hopper", "x"])
+            ),
+            "\u{2018}~\\x\u{2019} ok".into(),
+        ),
+        (
+            format!("\u{AB}{}\u{BB} ok", win(&["C:", "Users", "Grace Hopper"])),
+            "\u{AB}~\u{BB} ok".into(),
+        ),
+        (
+            format!(
+                "\u{300C}{}\u{300D} ok",
+                win(&["C:", "Users", "Grace Hopper"])
+            ),
+            "\u{300C}~\u{300D} ok".into(),
+        ),
+        (
+            format!(
+                "\u{FF08}{}\u{FF09} ok",
+                win(&["C:", "Users", "Grace Hopper"])
+            ),
+            "\u{FF08}~\u{FF09} ok".into(),
+        ),
+        (
+            format!("'{}' ok", win(&["C:", "Users", "O''Brien", "proj"])),
+            "'~\\proj' ok".into(),
+        ),
+        (
+            format!("'{}' ok", win(&["C:", "Users", "James' Office", "proj"])),
+            "'~\\proj' ok".into(),
+        ),
+        (
+            format!("+{}", win(&["D:", "Users", "frank", "x"])),
+            "+~\\x".into(),
+        ),
+        ("-/home/erin/x".into(), "-~/x".into()),
+        ("_/home/erin/x_".into(), "_~/x_".into()),
+        (
+            format!("_{}_", win(&["C:", "Users", "first_last", "x"])),
+            "_~\\x_".into(),
+        ),
+        ("/home/John.Swift".into(), "~".into()),
+        ("file:///home/hero.tsx".into(), "file://~".into()),
+        ("build:/home/main.rs".into(), "build:~".into()),
+    ]);
+    let mut summary = cases
+        .iter()
+        .map(|(input, _)| input.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut want = cases
+        .iter()
+        .map(|(_, out)| out.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // This computer's own home folder, read the same way the scrubber reads it.
+    let local = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(|h| h.trim_end_matches(['/', '\\']).to_owned())
+        .filter(|h| h.len() > 2 && h.contains(['/', '\\']));
+    if let Some(home) = &local {
+        summary.push_str(&format!(" ; {home}/proj"));
+        want.push_str(" ; ~/proj");
+    }
+    let (issue, wire) = sent_issue("Check home folders", &summary, &[]).await;
+    assert_eq!(issue["summary"], want.as_str());
+    for name in [
+        "John Doe",
+        "alice",
+        "carol",
+        "dave",
+        "erin",
+        "frank",
+        "Grace",
+        "Hopper",
+        "john.doe",
+        "Jr",
+        "Work",
+        "Berg",
+        "Smith",
+        "Cruz",
+        "Brien",
+        "brien",
+        "\u{62f}\u{631}\u{648}\u{64a}\u{634}",
+        "\u{592a}\u{90ce}",
+        "Doe",
+        "9KqZ_t7Lm2Np4Rs",
+        "bob",
+        "Bob",
+        "James",
+        "Office",
+        "first_last",
+        "Swift",
+    ] {
+        assert!(!wire.contains(name), "{name}: {wire}");
+    }
+    if let Some(home) = local {
+        let name = home.rsplit(['/', '\\']).next().unwrap();
+        assert!(!wire.contains(&home), "{wire}");
+        assert!(!issue["summary"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{name}/proj")));
+    }
+}
+
+#[tokio::test]
+async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
+    use tamma_brain_client::protocol::{Role, TriageReceipt};
+    use tamma_brain_client::triage::{
+        ALLOWED_RECEIPT_FIELDS, DESKTOP_TRIAGE_WORKFLOW_ID, SAFE_TRIAGE_ISSUE_TITLE,
+    };
+
+    const TITLE_CANARY: &str = "CANARY-TRIAGE-TITLE-9a7c2b";
+    const BODY_CANARY: &str = "CANARY-TRIAGE-BODY-/home/alice/repo/src/billing.rs";
+    const HUMAN_LABEL: &str = "team-billing-human-label";
+
+    struct TriageExecutor;
+    impl ExactCallExecutor for TriageExecutor {
+        fn execute(&self, ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            let triage = match ctx.directive.stage_id.as_str() {
+                "ambiguity.score" => Some(TriageReceipt {
+                    clarity: Some("clear".into()),
+                    // Must be dropped on `ambiguity.score` and because "enhancement" is invalid.
+                    kind: Some("enhancement".into()),
+                    ..Default::default()
+                }),
+                "decision.draft" => Some(TriageReceipt {
+                    kind: Some("tamma:backend-bug".into()),
+                    priority: Some("HIGH".into()),
+                    automation: Some("tamma-auto".into()),
+                    split: Some(false),
+                    clarity: Some(TITLE_CANARY.into()),
+                    child_count: None,
+                    cause_unknown: None,
+                }),
+                _ => Some(TriageReceipt {
+                    kind: Some(BODY_CANARY.into()),
+                    priority: Some("not-a-priority".into()),
+                    ..Default::default()
+                }),
+            };
+            CallOutcome {
+                status: CallStatus::Succeeded,
+                artifacts: vec![Artifact {
+                    kind: DocumentKind::Plan,
+                    bytes: Zeroizing::new(format!("{TITLE_CANARY}\n{BODY_CANARY}").into_bytes()),
+                    summary: format!("leaked {TITLE_CANARY}"),
+                }],
+                tests_passed: Some(true),
+                lint_passed: Some(true),
+                review_approved: Some(true),
+                note: Some(format!("note {BODY_CANARY}")),
+                triage,
+                changed: None,
+                action_outcome: None,
+            }
+        }
+    }
+
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    mock.set_playbook(
+        DESKTOP_TRIAGE_WORKFLOW_ID,
+        vec![
+            ("ambiguity.score", Role::Planner, vec![]),
+            ("decision.draft", Role::Planner, vec![]),
+            ("decision.review.developer", Role::Reviewer, vec![]),
+            ("triage.unmark", Role::Orchestrator, vec![]),
+        ],
+        MARKER,
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(config(dir.path()), Arc::new(TriageExecutor)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    svc.set_session(session(fixture)).await.unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+
+    let params: RunStartParams = serde_json::from_value(json!({
+        "workflow_id": DESKTOP_TRIAGE_WORKFLOW_ID,
+        "issue": {
+            "title": TITLE_CANARY,
+            "summary": BODY_CANARY,
+            "labels": [HUMAN_LABEL, "bug", "tamma:p2", "tamma:unknown-label"],
+            "language": "rust"
+        },
+        "wait": true
+    }))
+    .unwrap();
+    let result = svc.run_start(params).await.unwrap();
+    assert_eq!(result["status"], "completed", "{result}");
+
+    let bodies = mock.request_bodies();
+    let all_wire = serde_json::to_string(&bodies).unwrap();
+    assert!(!all_wire.contains(TITLE_CANARY), "title leaked: {all_wire}");
+    assert!(!all_wire.contains(BODY_CANARY), "body leaked: {all_wire}");
+    assert!(
+        !all_wire.contains("billing.rs"),
+        "file name leaked: {all_wire}"
+    );
+    assert!(
+        !all_wire.contains(HUMAN_LABEL),
+        "human label leaked: {all_wire}"
+    );
+    assert!(
+        !all_wire.contains("enhancement"),
+        "unknown kind leaked: {all_wire}"
+    );
+    assert!(
+        !all_wire.contains("not-a-priority"),
+        "unknown priority leaked: {all_wire}"
+    );
+    assert!(
+        !all_wire.contains("tamma:unknown-label"),
+        "unknown tamma label leaked: {all_wire}"
+    );
+
+    // Start request carries only the placeholder title and allowlisted tamma: labels.
+    let start_body = &bodies[1];
+    assert_eq!(start_body["issue"]["title"], SAFE_TRIAGE_ISSUE_TITLE);
+    assert_eq!(start_body["issue"]["summary"], "");
+    assert_eq!(start_body["issue"]["labels"], json!(["tamma:p2"]));
+
+    // Every step receipt carries only allowlisted fields and closed label values.
+    let receipts = mock.receipts();
+    assert_eq!(receipts.len(), 4);
+    for r in &receipts {
+        for key in r.as_object().unwrap().keys() {
+            assert!(
+                ALLOWED_RECEIPT_FIELDS.contains(&key.as_str()),
+                "unexpected receipt field {key}: {r}"
+            );
+        }
+    }
+    assert_eq!(
+        receipts[0],
+        json!({"status": "succeeded", "triage": {"clarity": "clear"}})
+    );
+    assert_eq!(
+        receipts[1],
+        json!({
+            "status": "succeeded",
+            "triage": {
+                "kind": "backend-bug",
+                "priority": "p1",
+                "automation": "auto",
+                "split": false
+            }
+        })
+    );
+    assert_eq!(
+        receipts[2],
+        json!({"status": "succeeded", "review_approved": true})
+    );
+    assert_eq!(receipts[3], json!({"status": "succeeded"}));
+}
+
+#[tokio::test]
+async fn cell_run_presence_reports_exists_missing_and_unknown() {
+    use tamma_brain_client::protocol::{AutonomyLevel, EvaluateKind, EvaluateRequest};
+    use tamma_brain_client::store::{NewRun, RunUpdate};
+    use tamma_brain_client::{
+        BrainClientError, CellRunPresence, DeviceIdentity, RemoteWorkflowBrain,
+        DESKTOP_TRIAGE_WORKFLOW_ID,
+    };
+
+    // Bare proxy/route 404 (no structured `not_found` code) and expired step tokens are NOT missing.
+    assert!(!BrainClientError::Api {
+        status: 404,
+        code: None,
+        message: "HTTP 404".into(),
+        retry_after_ms: None,
+    }
+    .is_run_missing());
+    assert!(!BrainClientError::Api {
+        status: 401,
+        code: Some(ErrorCode::RunTokenExpired),
+        message: "step token expired".into(),
+        retry_after_ms: None,
+    }
+    .is_run_missing());
+    assert!(BrainClientError::Api {
+        status: 404,
+        code: Some(ErrorCode::NotFound),
+        message: "unknown_instance".into(),
+        retry_after_ms: None,
+    }
+    .is_run_missing());
+
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+
+    // Mock matches `BrainCellBridgeService.EvaluateAsync`: Gate without a receipt returns 400.
+    let raw_client = RemoteWorkflowBrain::new(
+        tamma_brain_client::client::build_http(&Default::default()).unwrap(),
+        mock.url(),
+        Arc::new(DeviceIdentity::load_or_create(&dir.path().join("brain")).unwrap()),
+        Some(Zeroizing::new(fixture.to_owned())),
+        svc.store().clone(),
+    );
+    let gate_err = raw_client
+        .evaluate(&EvaluateRequest {
+            run_token: "tok-live".into(),
+            kind: EvaluateKind::Gate,
+            autonomy: AutonomyLevel::Supervised,
+            issue: None,
+            receipt: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(gate_err.http_status(), Some(400));
+    assert_eq!(gate_err.code(), Some(ErrorCode::BadRequest));
+
+    svc.store()
+        .insert_run(&NewRun {
+            run_id: "triage-run-1",
+            parent_run_id: None,
+            depth: 0,
+            workflow_id: DESKTOP_TRIAGE_WORKFLOW_ID,
+            pack_version: "p@1",
+            workflow_version: "1",
+            stage_id: "ambiguity.ask",
+            step_seq: 3,
+            run_token: "tok-live",
+        })
+        .unwrap();
+    svc.store()
+        .update_run(
+            "triage-run-1",
+            &RunUpdate {
+                status: Some("interrupted"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Probe uses `EvaluateKind::Ambiguity` with no issue/receipt so it reaches `LoadOwnedAsync`.
+    assert_eq!(
+        svc.cell_run_presence("triage-run-1").await.unwrap(),
+        CellRunPresence::Exists
+    );
+    let probe_body = mock.request_bodies().last().cloned().unwrap();
+    assert_eq!(probe_body["kind"], "ambiguity");
+    assert!(probe_body.get("issue").is_none());
+    assert!(probe_body.get("receipt").is_none());
+
+    // Gateway 401 `run_token_expired` (step TTL ~1h) -> Unknown, never Missing.
+    mock.inject("/v1/workflows/evaluate", 401, ErrorCode::RunTokenExpired);
+    assert_eq!(
+        svc.cell_run_presence("triage-run-1").await.unwrap(),
+        CellRunPresence::Unknown
+    );
+
+    // Stored `BRAIN.RUN_TOKEN_EXPIRED` last_error_code also does NOT count as Missing.
+    svc.store()
+        .insert_run(&NewRun {
+            run_id: "triage-run-expired-token",
+            parent_run_id: None,
+            depth: 0,
+            workflow_id: DESKTOP_TRIAGE_WORKFLOW_ID,
+            pack_version: "p@1",
+            workflow_version: "1",
+            stage_id: "ambiguity.ask",
+            step_seq: 3,
+            run_token: "tok-old",
+        })
+        .unwrap();
+    svc.store()
+        .update_run(
+            "triage-run-expired-token",
+            &RunUpdate {
+                status: Some("failed"),
+                last_error_code: Some("BRAIN.RUN_TOKEN_EXPIRED"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    mock.inject("/v1/workflows/evaluate", 401, ErrorCode::RunTokenExpired);
+    assert_eq!(
+        svc.cell_run_presence("triage-run-expired-token")
+            .await
+            .unwrap(),
+        CellRunPresence::Unknown
+    );
+
+    // Transient cell outage -> Unknown (do not strip markers).
+    mock.inject("/v1/workflows/evaluate", 503, ErrorCode::CellUnavailable);
+    assert_eq!(
+        svc.cell_run_presence("triage-run-1").await.unwrap(),
+        CellRunPresence::Unknown
+    );
+
+    // Cell reports structured `not_found` (purged under 48h retention / unknown) -> Missing.
+    mock.inject("/v1/workflows/evaluate", 404, ErrorCode::NotFound);
+    assert_eq!(
+        svc.cell_run_presence("triage-run-1").await.unwrap(),
+        CellRunPresence::Missing
+    );
+}
+
+// ── protocol v2: await_human → respond → resume, run events, delivery outcomes ─────────────
+
+/// Polls `brain.run.pending` for `run_id` until a wait shows up.
+async fn first_wait(svc: &BrainService, run_id: &str) -> serde_json::Value {
+    for _ in 0..500 {
+        let v = svc
+            .run_pending(RunPendingParams {
+                run_id: Some(run_id.to_owned()),
+            })
+            .unwrap();
+        if v["count"] == 1 {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the run never paused on a question");
+}
+
+/// Polls `brain.run.status` until the run is no longer live.
+async fn finished(svc: &BrainService, run_id: &str) -> serde_json::Value {
+    for _ in 0..800 {
+        let v = svc
+            .run_status(RunIdParams {
+                run_id: run_id.to_owned(),
+            })
+            .unwrap();
+        if v["active"] == false && v["status"] != "running" && v["status"] != "awaiting_human" {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the run never finished");
+}
+
+fn respond_params(run_id: &str, wait_id: &str, choice: &str, answer: &str) -> RunRespondParams {
+    serde_json::from_value(json!({
+        "run_id": run_id, "wait_id": wait_id, "choice": choice, "answer": answer,
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn await_human_pauses_the_run_and_the_answer_resumes_it() {
+    const ANSWER: &str = "ANSWER-CANARY-5d1e go with the smaller plan";
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+
+    let started = svc
+        .run_start(start_params("await-human.v1", false))
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+    let pending = first_wait(&svc, &run_id).await;
+    assert_eq!(pending["status"], "awaiting_human");
+    let wait = &pending["pending"][0];
+    assert_eq!(wait["run_id"], run_id.as_str());
+    assert_eq!(wait["wait_id"], "wait-1");
+    assert_eq!(wait["kind"], "plan_decision");
+    assert_eq!(wait["reason_code"], "plan.confirm");
+    assert!(wait["question"].as_str().unwrap().starts_with("Go ahead"));
+    assert_eq!(wait["options"][0]["id"], "approve");
+    // Listed with every other paused run too.
+    let all = svc.run_pending(RunPendingParams::default()).unwrap();
+    assert_eq!(all["count"], 1);
+
+    // A wrong wait or a choice that was not offered is refused locally; the run keeps waiting.
+    let e = svc
+        .run_respond(respond_params(&run_id, "wait-9", "approve", ""))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, BrainClientError::NotFound(_)), "{e:?}");
+    let e = svc
+        .run_respond(respond_params(&run_id, "wait-1", "maybe", ""))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, BrainClientError::Invalid(_)), "{e:?}");
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
+
+    let v = svc
+        .run_respond(respond_params(&run_id, "wait-1", "approve", ANSWER))
+        .await
+        .unwrap();
+    assert_eq!(v["responded"], true);
+    assert_eq!(v["answered_by"], "user");
+    assert!(!v.to_string().contains("ANSWER-CANARY"));
+
+    let done = finished(&svc, &run_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+
+    // The start asked for protocol v2 in a header, never in the body (a v1-only server refuses
+    // unknown body fields); respond carried the ids, the choice and the answer.
+    let requests = mock.requests();
+    let start = &requests
+        .iter()
+        .find(|(p, _)| p == "/v1/workflows/start")
+        .unwrap()
+        .1;
+    assert!(start.get("protocol_version").is_none(), "{start}");
+    let responds: Vec<_> = requests
+        .iter()
+        .filter(|(p, _)| p == "/v1/workflows/respond")
+        .collect();
+    assert_eq!(responds.len(), 1);
+    let body = &responds[0].1;
+    assert_eq!(body["wait_id"], "wait-1");
+    assert_eq!(body["choice"], "approve");
+    assert_eq!(body["answer"], ANSWER);
+    assert_eq!(body["answered_by"], "user");
+    assert!(body["client_request_id"]
+        .as_str()
+        .is_some_and(|c| c.starts_with("respond-")));
+    // plan → await_human, then the step the answer released → complete.
+    assert_eq!(mock.count("/v1/workflows/next-step"), 2);
+    assert_eq!(mock.receipts().len(), 2);
+
+    // The run's events read back through the Brain, ids and outcomes only.
+    let events = svc
+        .run_events(RunEventsParams {
+            run_id: run_id.clone(),
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    let kinds: Vec<&str> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "run.started",
+            "run.awaiting_human",
+            "run.resumed",
+            "run.finished"
+        ]
+    );
+    let resumed = &events["events"][2];
+    assert_eq!(resumed["wait_id"], "wait-1");
+    assert_eq!(resumed["choice"], "approve");
+    assert_eq!(resumed["answered_by"], "user");
+    let later = svc
+        .run_events(RunEventsParams {
+            run_id: run_id.clone(),
+            after_seq: Some(3),
+        })
+        .await
+        .unwrap();
+    assert_eq!(later["count"], 1);
+
+    // The answer went to respond and nowhere else: no other request, no event, no status.
+    for (path, body) in &requests {
+        if path != "/v1/workflows/respond" {
+            assert!(
+                !body.to_string().contains("ANSWER-CANARY"),
+                "{path}: {body}"
+            );
+        }
+    }
+    for shown in [&events, &done] {
+        assert!(!shown.to_string().contains("ANSWER-CANARY"), "{shown}");
+    }
+    drop(svc);
+    for entry in std::fs::read_dir(dir.path().join("brain")).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        for needle in ["ANSWER-CANARY", MARKER] {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                "{needle} in {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wait_the_cell_expires_stops_the_run_through_its_events() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let started = std::time::Instant::now();
+    let v = svc
+        .run_start(start_params("await-human-expire.v1", true))
+        .await
+        .unwrap();
+    // The cell's events closed it well before the local grace period would have.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(v["status"], "halted", "{v}");
+    assert_eq!(v["escalation_code"], "wait_expired");
+    assert!(mock.count("/v1/workflows/events") >= 1);
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_waiting_run_closes_its_wait() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let started = svc
+        .run_start(start_params("await-human.v1", false))
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+    first_wait(&svc, &run_id).await;
+    let c = svc
+        .run_cancel(RunIdParams {
+            run_id: run_id.clone(),
+        })
+        .unwrap();
+    assert_eq!(c["cancelled"], true);
+    let done = finished(&svc, &run_id).await;
+    assert_eq!(done["status"], "cancelled");
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+    let e = svc
+        .run_respond(respond_params(&run_id, "wait-1", "approve", ""))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, BrainClientError::NotFound(_)), "{e:?}");
+}
+
+/// Delivery stages report what happened to their action: one `done`, one `needs_approval`,
+/// one `denied`, with only the action key and the outcome on the wire.
+#[tokio::test]
+async fn delivery_receipts_carry_each_action_outcome() {
+    use tamma_brain_client::protocol::Role;
+    struct Delivery;
+    impl ExactCallExecutor for Delivery {
+        fn execute(&self, _ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+            match call {
+                ExactCall::GitAction { action_key } => match action_key.as_str() {
+                    "push" => CallOutcome::default(),
+                    "open_pull_request" => CallOutcome::blocked("git_action.requires_approval"),
+                    "merge" => CallOutcome::blocked("governance.denied"),
+                    _ => CallOutcome::default(),
+                },
+                _ => CallOutcome::default(),
+            }
+        }
+    }
+    let git = |k: &str| {
+        vec![ExactCall::GitAction {
+            action_key: k.into(),
+        }]
+    };
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    mock.set_playbook(
+        "deliver.v2",
+        vec![
+            ("implement", Role::Implementer, git("commit")),
+            ("push", Role::Orchestrator, git("push")),
+            (
+                "open_pull_request",
+                Role::Orchestrator,
+                git("open_pull_request"),
+            ),
+            ("merge", Role::Orchestrator, git("merge")),
+        ],
+        MARKER,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(config(dir.path()), Arc::new(Delivery)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    svc.set_session(session(fixture)).await.unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let v = svc
+        .run_start(start_params("deliver.v2", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "completed", "{v}");
+    let receipts = mock.receipts();
+    assert_eq!(receipts.len(), 4);
+    assert!(receipts[0].get("action_key").is_none(), "{}", receipts[0]);
+    assert!(receipts[0].get("action_outcome").is_none());
+    assert_eq!(
+        receipts[1],
+        json!({"status": "succeeded", "action_outcome": "done", "action_key": "push"})
+    );
+    assert_eq!(
+        receipts[2],
+        json!({"status": "blocked", "notes": "git_action.requires_approval",
+               "action_outcome": "needs_approval", "action_key": "open_pull_request"})
+    );
+    assert_eq!(
+        receipts[3],
+        json!({"status": "blocked", "notes": "governance.denied",
+               "action_outcome": "denied", "action_key": "merge"})
+    );
+    // The cell recorded one `action.outcome` event per delivery stage.
+    let run_id = v["run_id"].as_str().unwrap();
+    let outcomes: Vec<(String, String)> = mock
+        .events(run_id)
+        .iter()
+        .filter(|e| e["kind"] == "action.outcome")
+        .map(|e| {
+            (
+                e["action_key"].as_str().unwrap().to_owned(),
+                e["action_outcome"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("push".to_owned(), "done".to_owned()),
+            ("open_pull_request".to_owned(), "needs_approval".to_owned()),
+            ("merge".to_owned(), "denied".to_owned()),
+        ]
+    );
+}
+
+/// The leak scan over the v2 requests: next-step receipts, respond and events carry no home
+/// folder, file name, issue text, email or key, and the answer text is only in respond. Events the cell returns with a non-id value
+/// (a path) are cut down to ids before they reach the person.
+#[tokio::test]
+async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
+    use tamma_brain_client::protocol::Role;
+    const EMAIL: &str = "leakprobe.person@example.test";
+    const ANSWER: &str = "ANSWER-CANARY-77aa";
+    let user = "v2leakprobeuser";
+    let home = format!("{}{user}/acme/src/billing.rs", mac_users());
+    let key = fake_key();
+    // The answer carries a home folder and a key too: both are scrubbed before respond.
+    let answer = format!("{ANSWER} see {home} and use {key}");
+    struct Noisy(String);
+    impl ExactCallExecutor for Noisy {
+        fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            CallOutcome {
+                artifacts: vec![Artifact {
+                    kind: DocumentKind::Patch,
+                    bytes: Zeroizing::new(self.0.clone().into_bytes()),
+                    summary: self.0.clone(),
+                }],
+                note: Some(self.0.clone()),
+                action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Done),
+                ..Default::default()
+            }
+        }
+    }
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    // A delivery stage after the question, so a receipt carrying an outcome is scanned too.
+    mock.set_playbook(
+        "await-human.v1",
+        vec![
+            ("plan", Role::Planner, vec![]),
+            (
+                "push",
+                Role::Orchestrator,
+                vec![ExactCall::GitAction {
+                    action_key: "push".into(),
+                }],
+            ),
+        ],
+        MARKER,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let noise = format!("{home} {EMAIL} {key}");
+    let svc = BrainService::open(config(dir.path()), Arc::new(Noisy(noise))).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    svc.set_session(session(fixture)).await.unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let params: RunStartParams = serde_json::from_value(json!({
+        "workflow_id": "await-human.v1",
+        "issue": {"title": format!("Fix {home}"), "summary": format!("by {EMAIL} key {key}")},
+    }))
+    .unwrap();
+    let run_id = svc.run_start(params).await.unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    first_wait(&svc, &run_id).await;
+    mock.push_event(
+        &run_id,
+        json!({"kind": "stage.changed", "from_stage": "plan", "to_stage": home,
+               "reason_code": EMAIL}),
+    );
+    let events = svc
+        .run_events(RunEventsParams {
+            run_id: run_id.clone(),
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    let changed = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "stage.changed")
+        .unwrap();
+    assert_eq!(changed["from_stage"], "plan");
+    assert!(changed.get("to_stage").is_none(), "{changed}");
+    assert!(changed.get("reason_code").is_none(), "{changed}");
+    svc.run_respond(respond_params(&run_id, "wait-1", "reject", &answer))
+        .await
+        .unwrap();
+    assert_eq!(finished(&svc, &run_id).await["status"], "completed");
+
+    let mut requests: Vec<serde_json::Value> = mock
+        .requests()
+        .into_iter()
+        .map(|(path, mut body)| {
+            if path == "/v1/workflows/respond" {
+                let sent = body["answer"].as_str().unwrap();
+                assert!(sent.starts_with(ANSWER), "{sent}");
+                assert!(!sent.contains(user) && !sent.contains("Zq9Zq9"), "{sent}");
+                assert!(sent.contains("~/") && sent.contains("[REDACTED]"), "{sent}");
+                body["answer"] = json!("");
+            }
+            // The typed request itself goes out at start (scrubbed; covered above). Everything
+            // after it carries ids and outcomes only.
+            if path == "/v1/workflows/start" {
+                let issue = body["issue"].to_string();
+                assert!(
+                    !issue.contains(user) && !issue.contains("Zq9Zq9"),
+                    "{issue}"
+                );
+                body["issue"] = json!(null);
+            }
+            json!({"path": path, "body": body})
+        })
+        .collect();
+    assert!(requests.iter().any(|r| r["path"] == "/v1/workflows/events"));
+    let mut all = serde_json::Value::Array(std::mem::take(&mut requests));
+    blank_random_fields(&mut all);
+    let wire = all.to_string();
+    for needle in [
+        user,
+        "billing.rs",
+        "leakprobe",
+        "example.test",
+        "Zq9Zq9",
+        "ANSWER-CANARY",
+    ] {
+        assert!(!wire.contains(needle), "{needle}: {wire}");
+    }
+    // Only the delivery stage reports an action (its key and outcome), whatever the executor
+    // says for the others.
+    let with_action: Vec<_> = mock
+        .receipts()
+        .into_iter()
+        .filter(|r| r.get("action_key").is_some() || r.get("action_outcome").is_some())
+        .collect();
+    assert_eq!(with_action.len(), 1, "{with_action:?}");
+    assert_eq!(with_action[0]["action_key"], "push");
+    assert_eq!(with_action[0]["action_outcome"], "done");
+    assert!(!events.to_string().contains(user));
+    assert!(!events.to_string().contains(EMAIL));
+}
+
+/// A v1-only server never saw the v2 header: the same workflow runs straight through without
+/// a question, and the start body carries nothing a strict v1 server would refuse.
+#[tokio::test]
+async fn a_v1_only_server_runs_the_workflow_without_waits() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    mock.set_v1_only();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let v = svc
+        .run_start(start_params("await-human.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "completed", "{v}");
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+}
+
+/// A child run's question that nobody answers fails the child (and so the parent): the child
+/// has no server-signed final token, so nothing is sent to the fan-in as a completion proof.
+#[tokio::test]
+async fn an_unanswered_child_question_fails_the_run_without_a_fan_in() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let v = svc
+        .run_start(start_params("await-human-child-expire.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "failed", "{v}");
+    assert_eq!(v["last_error_code"], "BRAIN.WAIT_EXPIRED", "{v}");
+    assert!(!mock.fan_in_verified());
+    let fan_ins = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, b)| p == "/v1/workflows/next-step" && b["stage_id"] == "fan-in")
+        .count();
+    assert_eq!(
+        fan_ins, 0,
+        "a non-terminal token went out as a completion proof"
+    );
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+}
+
+/// Cancelling a child run by its own id stops the root's driver and closes the child's wait.
+#[tokio::test]
+async fn cancelling_a_child_run_cancels_its_root_and_closes_the_wait() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let started = svc
+        .run_start(start_params("await-human-child.v1", false))
+        .await
+        .unwrap();
+    let root_id = started["run_id"].as_str().unwrap().to_owned();
+    let pending = first_wait(&svc, &root_id).await;
+    let child_id = pending["pending"][0]["run_id"].as_str().unwrap().to_owned();
+    assert_ne!(child_id, root_id);
+    let c = svc
+        .run_cancel(RunIdParams {
+            run_id: child_id.clone(),
+        })
+        .unwrap();
+    assert_eq!(c["cancelled"], true, "{c}");
+    assert_eq!(c["root_run_id"], root_id.as_str(), "{c}");
+    let done = finished(&svc, &root_id).await;
+    assert_eq!(done["status"], "cancelled", "{done}");
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+    assert!(!mock.fan_in_verified());
+}
+
+/// Answering a child run's question resumes the child, and the parent's fan-in completes.
+#[tokio::test]
+async fn answering_a_child_question_completes_the_parent() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let started = svc
+        .run_start(start_params("await-human-child.v1", false))
+        .await
+        .unwrap();
+    let root_id = started["run_id"].as_str().unwrap().to_owned();
+    let pending = first_wait(&svc, &root_id).await;
+    let child_id = pending["pending"][0]["run_id"].as_str().unwrap().to_owned();
+    svc.run_respond(respond_params(&child_id, "wait-1", "approve", ""))
+        .await
+        .unwrap();
+    let done = finished(&svc, &root_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(mock.fan_in_verified());
+}
+
+#[tokio::test]
+async fn direct_driver_start_persists_the_directive_cursor_and_device_identity() {
+    use tamma_brain_client::{BrainStore, DeviceIdentity, RemoteRunDriver, RemoteWorkflowBrain};
+    let dir = tempfile::tempdir().unwrap();
+    let device = Arc::new(DeviceIdentity::load_or_create(dir.path()).unwrap());
+    let restored = DeviceIdentity::load_or_create(dir.path()).unwrap();
+    assert_eq!(device.created_at(), restored.created_at());
+    assert_eq!(device.device_id(), restored.device_id());
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    store.accept_workflow_consent().unwrap();
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let client = RemoteWorkflowBrain::new(
+        reqwest::Client::new(),
+        mock.url(),
+        device.clone(),
+        Some(Zeroizing::new(fixture.into())),
+        store.clone(),
+    );
+    assert_eq!(client.base_url(), mock.url());
+    assert_eq!(client.device().thumbprint(), device.thumbprint());
+    let second = DeviceIdentity::ephemeral().unwrap();
+    let proof = client
+        .authorize_device(second.device_id(), &second.thumbprint())
+        .await
+        .unwrap();
+    let claims: tamma_brain_client::device::DpopClaims = serde_json::from_slice(
+        &tamma_brain_client::device::b64d(proof.split_once('.').unwrap().0).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claims.device_id, device.device_id());
+    let approved = claims.authorize.unwrap();
+    assert_eq!(approved.device_id, second.device_id());
+    assert_eq!(approved.jkt, second.thumbprint());
+    client.register_device(None, None).await.unwrap();
+    let driver = RemoteRunDriver::new(
+        client,
+        store.clone(),
+        Arc::new(Recorder::default()),
+        Default::default(),
+    );
+    let request =
+        serde_json::from_value(json!({"workflow_id":"feature.v1","issue":{"title":"fixture"}}))
+            .unwrap();
+    let (started, inserted) = driver.start(&request).await.unwrap();
+    assert!(inserted);
+    let row = store.run(&started.run_id).unwrap().unwrap();
+    assert_eq!(row.run_token.as_deref(), Some(started.run_token.as_str()));
+    assert_eq!(
+        row.stage_id.as_deref(),
+        Some(started.directive.stage_id.as_str())
+    );
+    assert_eq!(row.step_seq, started.directive.step_seq);
+}
+
+#[tokio::test]
+async fn events_require_both_a_local_run_and_an_events_token_before_contacting_brain() {
+    let dir = tempfile::tempdir().unwrap();
+    let seat = "h.e30.s";
+    let mock = MockBrain::start(seat, MARKER).await.unwrap();
+    let svc = paid(dir.path(), &mock, seat, Arc::new(Recorder::default())).await;
+    let before = mock.request_count();
+    let read = |id: &str| RunEventsParams {
+        run_id: id.to_owned(),
+        after_seq: None,
+    };
+    let missing = svc.run_events(read("absent")).await;
+    assert!(matches!(missing,Err(BrainClientError::NotFound(m)) if m.contains("absent")));
+    let db = rusqlite::Connection::open(dir.path().join("brain/brain.sqlite")).unwrap();
+    db.execute("INSERT INTO brain_runs(run_id,workflow_id,status,created_at,updated_at) VALUES('old-run','workflow','completed','now','now')",[]).unwrap();
+    let no_events = svc.run_events(read("old-run")).await;
+    assert!(matches!(no_events,Err(BrainClientError::NotFound(m)) if m.contains("has no events")));
+    assert_eq!(mock.request_count(), before);
+}
+
+#[tokio::test]
+async fn an_interrupted_executor_persists_a_failure_for_the_person_monitoring_the_run() {
+    struct Interrupted {
+        child: bool,
+    }
+    impl ExactCallExecutor for Interrupted {
+        fn execute(&self, _: &StepContext<'_>, _: &ExactCall) -> CallOutcome {
+            assert!(self.child, "fixture step interrupted");
+            CallOutcome::default()
+        }
+        fn takes_child(&self, _: &str) -> bool {
+            self.child
+        }
+        fn run_child(
+            &self,
+            _: &str,
+            _: tamma_brain_client::protocol::SubWorkflowSpawn,
+            _: &tokio_util::sync::CancellationToken,
+        ) -> tamma_brain_client::BrainResult<tamma_brain_client::driver::ChildRun> {
+            panic!("fixture child interrupted")
+        }
+    }
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let fixture = ["h.", &claims, ".s"].concat();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, &fixture, Arc::new(Recorder::default())).await;
+    for (child, code) in [(false, "BRAIN.LOCAL_STATE"), (true, "BRAIN.PROTOCOL")] {
+        svc.set_executor(Arc::new(Interrupted { child }));
+        let run = svc
+            .run_start(start_params("feature.v1", true))
+            .await
+            .unwrap();
+        let saved = svc
+            .run_status(RunIdParams {
+                run_id: run["run_id"].as_str().unwrap().to_owned(),
+            })
+            .unwrap();
+        assert!(
+            saved["status"] == "failed"
+                && saved["last_error_code"] == code
+                && run["outcome"] == "failed"
+        );
+    }
 }

@@ -5,7 +5,8 @@
 //! * `tracker.issue.update` — state, labels, a comment and a pull request link, through the
 //!   governed mutation protocol (idempotent by `command_id`).
 //! * `tracker.issue.search` — issues (or open security alerts) matching a small query, for
-//!   alert watchers. Returns keys and update times only.
+//!   alert watchers and for finding work. Returns keys, titles, labels and update times (and
+//!   an alert's severity), never body text.
 //!
 //! GitHub reads go to the provider; Linear reads come from the offline cache. Linear updates
 //! are not offered here yet (the Linear tools take provider ids, not names).
@@ -88,6 +89,18 @@ struct IssueSearchParams {
     /// Linear: limit to this team id.
     #[serde(default)]
     team_id: Option<String>,
+}
+
+/// `tracker.github.repo_id`: a repository named `owner/name`, read with the project's
+/// GitHub account.
+#[derive(Debug, Deserialize)]
+struct RepoIdParams {
+    #[serde(flatten)]
+    sel: Sel,
+    repo: String,
+    /// The remote's host (`github.com` unless a GitHub Enterprise server).
+    #[serde(default)]
+    host: Option<String>,
 }
 
 /// Which tracker a request addresses.
@@ -201,6 +214,38 @@ fn gh_linked_prs(api: &Api<'_>, repo: &str, number: u64) -> Result<Vec<Value>> {
         out.push(json!({"reference": reference, "url": s(src, "html_url"), "state": state}));
     }
     Ok(out)
+}
+
+fn linear_closed(e: &cache::Entity) -> bool {
+    matches!(e.state.as_deref(), Some("completed" | "canceled"))
+}
+
+/// A cached Linear issue's open sub-issues, milestone name and parent key.
+fn linear_relations(
+    c: &rusqlite::Connection,
+    account_id: &str,
+    issue: &cache::Entity,
+) -> Result<(u64, Option<String>, Option<String>)> {
+    let mut open_children = 0u64;
+    for id in cache::sources(c, account_id, &issue.external_id, "parent")? {
+        if cache::get(c, account_id, "issue", &id)?
+            .is_some_and(|child| !child.tombstone && !linear_closed(&child))
+        {
+            open_children += 1;
+        }
+    }
+    let live = |kind: &str, id: &str| -> Result<Option<cache::Entity>> {
+        Ok(cache::get(c, account_id, kind, id)?.filter(|e| !e.tombstone))
+    };
+    let mut milestone = None;
+    if let Some(id) = cache::targets(c, account_id, &issue.external_id, "milestone")?.first() {
+        milestone = live("milestone", id)?.map(|m| m.title);
+    }
+    let mut parent = None;
+    if let Some(id) = cache::targets(c, account_id, &issue.external_id, "parent")?.first() {
+        parent = live("issue", id)?.and_then(|p| p.key);
+    }
+    Ok((open_children, milestone, parent))
 }
 
 impl Connectors {
@@ -350,6 +395,7 @@ impl Connectors {
                 confirmed: p.confirmed,
                 account: &account,
                 target,
+                metadata: None,
             },
             || {
                 let (after, comment_id) = self.with_api(&account, None, |api| {
@@ -417,6 +463,96 @@ impl Connectors {
         )
     }
 
+    /// `tracker.github.repo_id`: the repository's numeric id (stable across renames), read
+    /// with the user's own GitHub sign-in. Only the id is returned.
+    pub(super) fn github_repo_id(&self, raw: Value) -> Result<Value> {
+        let p: RepoIdParams = parse(raw)?;
+        validate_repo(&p.repo)?;
+        let host = p
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .unwrap_or("github.com")
+            .to_ascii_lowercase();
+        validate_remote_id("host", &host)?;
+        let owner = p.repo.split('/').next().unwrap_or_default().to_owned();
+        let account = self.github_account_for(&p.sel, &host, &owner)?;
+        let repo = p.repo;
+        let v = self.with_api(&account, None, |api| {
+            api.json("GET", &format!("/repos/{repo}"), None)
+        })?;
+        let id = v["id"]
+            .as_u64()
+            .ok_or_else(|| ConnectorError::invalid("GitHub did not return a repository id"))?;
+        Ok(json!({"repo_id": id}))
+    }
+
+    /// The GitHub account for a repository on `host` owned by `owner`, chosen among GitHub
+    /// accounts on that host only (a GitLab or Gitea account never makes it ambiguous): the
+    /// project's binding, then a binding for the owner's org, then the only such account.
+    fn github_account_for(&self, sel: &Sel, host: &str, owner: &str) -> Result<Account> {
+        let fits = |a: &Account| {
+            a.kind == ConnectorKind::Github
+                && a.status == "active"
+                && a.host.eq_ignore_ascii_case(host)
+        };
+        if let Some(id) = &sel.account_id {
+            let a = self.require_account(id)?;
+            require_github(&a)?;
+            if !fits(&a) {
+                return Err(ConnectorError::invalid(format!(
+                    "account `{id}` is not a GitHub account on {host}"
+                )));
+            }
+            return Ok(a);
+        }
+        let scopes = [("project", sel.project_id.as_deref()), ("org", Some(owner))];
+        let bound: Vec<String> = self.read(|c| {
+            let mut out = Vec::new();
+            for (kind, scope) in scopes {
+                let Some(scope) = scope else { continue };
+                let mut stmt = c.prepare_cached(
+                    "SELECT account_id FROM project_bindings
+                     WHERE scope_kind = ?1 AND scope_id = ?2 COLLATE NOCASE
+                       AND purpose IN ('forge', 'github_projects')
+                     ORDER BY purpose",
+                )?;
+                let ids = stmt
+                    .query_map(rusqlite::params![kind, scope], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                out.extend(ids);
+            }
+            Ok(out)
+        })?;
+        for id in bound {
+            if let Ok(a) = self.require_account(&id) {
+                if fits(&a) {
+                    return Ok(a);
+                }
+            }
+        }
+        let candidates: Vec<Account> = self
+            .read(super::accounts::active)?
+            .into_iter()
+            .filter(|a| fits(a))
+            .collect();
+        match <[Account; 1]>::try_from(candidates) {
+            Ok([only]) => Ok(only),
+            Err(candidates) if candidates.is_empty() => Err(ConnectorError::coded(
+                tamma_core::ErrorCode::NotFound,
+                crate::error::codes::ACCOUNT_NOT_FOUND,
+                format!("no GitHub account is connected for {host}"),
+            )),
+            Err(candidates) => Err(ConnectorError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                crate::error::codes::ACCOUNT_AMBIGUOUS,
+                format!("several GitHub accounts on {host} could read `{owner}`; bind one to the project or org"),
+            )
+            .with_detail(json!({"candidates": candidates.iter().map(|a| a.account_id.clone()).collect::<Vec<_>>()}))),
+        }
+    }
+
     pub(super) fn issue_search(&self, raw: Value) -> Result<Value> {
         let p: IssueSearchParams = parse(raw)?;
         let labels = clean_labels(&p.labels)?;
@@ -446,8 +582,17 @@ impl Connectors {
                     .flatten()
                     .filter(|i| !i["pull_request"].is_object())
                     .map(|i| {
+                        // Open sub-issues, from GitHub's sub-issue summary when it has one.
+                        let sub = &i["sub_issues_summary"];
+                        let open_children = sub["total"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .saturating_sub(sub["completed"].as_u64().unwrap_or(0));
                         json!({"key": format!("#{}", i["number"].as_u64().unwrap_or(0)),
-                               "updated_at": s(i, "updated_at"), "labels": gh_labels(i)})
+                               "title": s(i, "title"),
+                               "updated_at": s(i, "updated_at"), "labels": gh_labels(i),
+                               "milestone": i["milestone"]["title"].as_str(),
+                               "open_children": open_children})
                     })
                     .collect();
                 Ok(json!({"items": items}))
@@ -468,7 +613,11 @@ impl Connectors {
                     .into_iter()
                     .flatten()
                     .map(|a| {
-                        json!({"key": format!("alert:{}", a["number"].as_u64().unwrap_or(0)),
+                        let number = a["number"].as_u64().unwrap_or(0);
+                        json!({"key": format!("alert:{number}"), "number": number,
+                               "title": s(&a["security_advisory"], "summary"),
+                               "severity": a["security_advisory"]["severity"].as_str(),
+                               "url": s(a, "html_url"),
                                "updated_at": s(a, "updated_at"), "labels": []})
                     })
                     .collect();
@@ -491,10 +640,10 @@ impl Connectors {
                     limit: 500,
                 };
                 let (rows, _) = self.read(|c| cache::query(c, &acct, &filter))?;
-                let items: Vec<Value> = rows
+                let matching: Vec<cache::Entity> = rows
                     .into_iter()
                     .filter(|e| {
-                        let closed = matches!(e.state.as_deref(), Some("completed" | "canceled"));
+                        let closed = linear_closed(e);
                         match state.as_str() {
                             "open" => !closed,
                             "closed" => closed,
@@ -512,12 +661,26 @@ impl Connectors {
                             .iter()
                             .all(|l| have.iter().any(|h| h.eq_ignore_ascii_case(l)))
                     })
-                    .map(|e| {
-                        json!({"key": e.key.clone().unwrap_or(e.external_id.clone()),
-                               "updated_at": e.source_version,
-                               "labels": e.fields["labels"].as_array().cloned().unwrap_or_default()})
-                    })
                     .collect();
+                // One read of the cache for every item's relations.
+                let items: Vec<Value> = self.read(|c| {
+                    matching
+                        .iter()
+                        .map(|e| {
+                            let (open_children, milestone, parent) =
+                                linear_relations(c, &acct, e)?;
+                            Ok(
+                                json!({"key": e.key.clone().unwrap_or(e.external_id.clone()),
+                                   "title": e.title,
+                                   "updated_at": e.source_version,
+                                   "labels": e.fields["labels"].as_array().cloned().unwrap_or_default(),
+                                   "open_children": open_children,
+                                   "milestone": milestone,
+                                   "parent": parent}),
+                            )
+                        })
+                        .collect()
+                })?;
                 Ok(json!({"items": items}))
             }
             (None, "security_alerts") => Err(ConnectorError::invalid(

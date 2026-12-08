@@ -8,7 +8,7 @@ import { initialDaemonState } from "../../stores/reducer";
 import { projectStoredEvent } from "../../stores/projection";
 import StatusBar from "../status/StatusBar.svelte";
 import SubThreadView from "../dock/SubThreadView.svelte";
-import Approvals from "../canvas/Approvals.svelte";
+import Approvals from "../../../test/components/ProjectApprovals.svelte";
 
 afterEach(() => {
   cleanup();

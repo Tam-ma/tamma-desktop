@@ -12,7 +12,8 @@ use tamma_core::CommandId;
 
 use crate::cli::{
     AccountsAction, AiAction, AiDeviceAction, AiRunAction, ConfigAction, CostArgs, DevicesAction,
-    ImportArgs, LawhAction, PairArgs, QuotasArgs, RespondOption, RunArgs, StopArgs, ThreadsAction,
+    ImportArgs, LawhAction, PairArgs, QuotasArgs, RespondOption, RunArgs, StopArgs, StorageAction,
+    StorageArgs, ThreadsAction,
 };
 use crate::commands::{Ctx, Outcome};
 use crate::exit::{CliError, Exit};
@@ -122,10 +123,12 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
             params[key] = json!(parsed);
         }
     }
+    // The test command is never confirmed here: the run asks the person with the project's
+    // card (`--test-command` only suggests one). The lint command is still confirmed here.
     if args.definition == "adl.issue-to-pr"
         && args.repo.is_some()
         && !args.dry_run
-        && (args.test_command.is_empty() || args.lint_command.is_empty())
+        && args.lint_command.is_empty()
     {
         let config = s
             .client
@@ -134,28 +137,21 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
                 json!({"repo_path": params["repo_path"], "section": "project"}),
             )
             .await?;
-        for key in ["test_command", "lint_command"] {
-            // Let workflow.start report its typed preflight error before asking about checks.
-            if config["git_identity_warning"].is_string() {
-                break;
-            }
-            if params[key].is_null()
-                && !config["value"][key]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty())
-            {
-                if let Some(argv) = config["suggested"][key].as_array() {
-                    if std::io::stdin().is_terminal() {
-                        if confirm(&format!("Use detected {key} {} for this run?", json!(argv)))? {
-                            params[key] = json!(argv);
-                        } else if key == "test_command" {
-                            return Err(CliError::usage(
-                                "supply --test-command to run this workflow",
-                            ));
-                        }
-                    } else if key == "test_command" {
-                        return Err(CliError::usage(format!("Detected test command {}. Confirm it with --test-command or project.test_command.", json!(argv))));
-                    }
+        // Let workflow.start report its typed preflight error before asking about checks.
+        if !config["git_identity_warning"].is_string()
+            && params["lint_command"].is_null()
+            && !config["value"]["lint_command"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            if let Some(argv) = config["suggested"]["lint_command"].as_array() {
+                if std::io::stdin().is_terminal()
+                    && confirm(&format!(
+                        "Use detected lint_command {} for this run?",
+                        json!(argv)
+                    ))?
+                {
+                    params["lint_command"] = json!(argv);
                 }
             }
         }
@@ -165,6 +161,9 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
     }
     if args.dry_run {
         params["dry_run"] = json!(true);
+    }
+    if args.no_person {
+        params["person"] = json!(false);
     }
     let status = s.client.call("workflow.start", params).await?;
     let wf = cell(&status, &["workflow_id"]);
@@ -190,7 +189,9 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
     // A workflow legitimately waiting on a human exits 9 so CI can tell it from success.
     let exit = if state == "waiting" && !pending.is_empty() {
         Exit::Governance
-    } else if state == "failed" {
+    } else if state == "failed" || state == "rejected" {
+        // Not done: a failed run, or one that ended not done (such as a project with no
+        // confirmed test command and nobody to confirm one).
         Exit::ExecutionFailed
     } else {
         Exit::Ok
@@ -204,10 +205,15 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
 
 /// Reads one confirmation line from the terminal. Non-interactive callers must pass `--yes`.
 fn confirm(prompt: &str) -> Result<bool, CliError> {
+    confirm_or(
+        prompt,
+        "refusing to stop a workflow without confirmation; pass --yes in scripts",
+    )
+}
+
+fn confirm_or(prompt: &str, refusal: &str) -> Result<bool, CliError> {
     if !std::io::stdin().is_terminal() {
-        return Err(CliError::usage(
-            "refusing to stop a workflow without confirmation; pass --yes in scripts",
-        ));
+        return Err(CliError::usage(refusal));
     }
     eprint!("{prompt} [y/N] ");
     let _ = std::io::stderr().flush();
@@ -442,7 +448,7 @@ pub async fn threads_action(ctx: &Ctx, action: &ThreadsAction) -> Result<Outcome
             );
             Ok(Outcome::ok("thread.wait", v.clone(), v.to_string()))
         }
-        ThreadsAction::List => unreachable_list(),
+        ThreadsAction::List => unreachable!("`threads list` is served by commands::threads"),
         ThreadsAction::Tree { thread_id } => {
             let v = format::redacted(
                 &s.client
@@ -499,12 +505,6 @@ pub async fn threads_action(ctx: &Ctx, action: &ThreadsAction) -> Result<Outcome
             ))
         }
     }
-}
-
-fn unreachable_list() -> Result<Outcome, CliError> {
-    Err(CliError::internal(
-        "`threads list` is served by commands::threads",
-    ))
 }
 
 // ── inbox respond ───────────────────────────────────────────────────────────────────────────
@@ -926,6 +926,171 @@ pub async fn cost(ctx: &Ctx, args: &CostArgs) -> Result<Outcome, CliError> {
     ))
 }
 
+// ── storage ─────────────────────────────────────────────────────────────────────────────────
+
+/// Daemon feature that serves `storage.*`.
+pub const STORAGE_FEATURE: &str = "storage";
+
+/// `1.5 GB`, `320 KB`, `12 B` (powers of 1024).
+pub(crate) fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// The report as text: the total, then each section's rows with what clears them.
+pub(crate) fn format_storage_human(v: &Value) -> String {
+    let report = &v["report"];
+    if report.is_null() {
+        return "Measuring now; run `tamma storage` again in a moment.".into();
+    }
+    let mut out = format!(
+        "Total {} (measured {}{})\n",
+        human_bytes(report["total_bytes"].as_u64().unwrap_or(0)),
+        format::clean(report["measured_at"].as_str().unwrap_or("")),
+        if v["measuring"] == true {
+            "; measuring again now"
+        } else {
+            ""
+        },
+    );
+    for section in array(report, "sections") {
+        let id = section["id"].as_str().unwrap_or("");
+        let _ = write!(
+            out,
+            "\n{id}  {}",
+            human_bytes(section["bytes"].as_u64().unwrap_or(0))
+        );
+        match section["status"].as_str() {
+            Some("planned") => out.push_str("  (planned)"),
+            Some("unavailable") => out.push_str("  (unavailable)"),
+            _ => {}
+        }
+        if section["kept_forever"] == true {
+            out.push_str("  kept forever: Tamma's long-term memory, append-only");
+        }
+        out.push('\n');
+        for row in array(&section, "rows") {
+            let name = match (row["group"].as_str(), row["label"].as_str()) {
+                (Some(g), Some(l)) => format!("{g} · {l}"),
+                (None, Some(l)) => format!("{} {l}", row["kind"].as_str().unwrap_or("")),
+                _ => row["kind"].as_str().unwrap_or("").to_owned(),
+            };
+            let clear = match row["clear_action"].as_str() {
+                Some(_) => format!(
+                    "clear: tamma storage clear {id} {}",
+                    format::clean(row["id"].as_str().unwrap_or(""))
+                ),
+                None => "kept".into(),
+            };
+            let _ = writeln!(
+                out,
+                "  {:<40} {:>10}  {}{}",
+                format::clean(&name),
+                human_bytes(row["bytes"].as_u64().unwrap_or(0)),
+                clear,
+                row["note"]
+                    .as_str()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    out
+}
+
+/// What a clear freed, and what it couldn't remove.
+pub(crate) fn format_cleared_human(v: &Value) -> String {
+    let mut out = format!(
+        "{}: freed {}",
+        format::clean(v["action"].as_str().unwrap_or("")),
+        human_bytes(v["bytes_freed"].as_u64().unwrap_or(0))
+    );
+    let failed = v["items_failed"].as_u64().unwrap_or(0);
+    if failed > 0 {
+        out.push_str(&format!("; {failed} couldn't be removed:"));
+        for e in array(v, "errors") {
+            out.push_str(&format!("\n  {}", format::clean(e.as_str().unwrap_or(""))));
+        }
+    }
+    out
+}
+
+pub async fn storage(ctx: &Ctx, args: &StorageArgs, json_mode: bool) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, STORAGE_FEATURE, "`tamma storage`")?;
+    match &args.action {
+        None => {
+            let v = s.client.call("storage.report", json!({})).await?;
+            let human = format_storage_human(&v);
+            Ok(Outcome::ok("storage", v, human))
+        }
+        Some(StorageAction::Refresh) => {
+            let v = s.client.call("storage.refresh", json!({})).await?;
+            Ok(Outcome::ok(
+                "storage.refresh",
+                v,
+                "Measuring in the background; run `tamma storage` to see the numbers.".into(),
+            ))
+        }
+        Some(StorageAction::Clear { section, row, yes }) => {
+            if json_mode && !yes {
+                return Err(CliError::usage(
+                    "`tamma storage clear --json` requires --yes",
+                ));
+            }
+            let target = json!({"section": section, "row": row});
+            let plan = s
+                .client
+                .call("storage.clear.preview", target.clone())
+                .await?;
+            let bytes = human_bytes(plan["bytes"].as_u64().unwrap_or(0));
+            if !yes {
+                eprintln!(
+                    "{} will remove:",
+                    format::clean(plan["action"].as_str().unwrap_or(""))
+                );
+                for p in array(&plan, "paths") {
+                    eprintln!("  {}", format::clean(p.as_str().unwrap_or("")));
+                }
+                let ok = confirm_or(
+                    &format!("Clear {bytes}?"),
+                    "refusing to clear without confirmation; pass --yes in scripts",
+                )?;
+                if !ok {
+                    return Ok(Outcome::with_exit(
+                        "storage.clear",
+                        json!({"cleared": false, "plan": plan}),
+                        "nothing cleared".into(),
+                        Exit::Interrupted,
+                    ));
+                }
+            }
+            // The clear confirms this preview: only what it listed may go.
+            let confirmed = json!({
+                "section": section,
+                "row": row,
+                "token": plan["token"].as_str().unwrap_or(""),
+            });
+            let v = s.client.call("storage.clear", confirmed).await?;
+            Ok(Outcome::ok(
+                "storage.clear",
+                v.clone(),
+                format_cleared_human(&v),
+            ))
+        }
+    }
+}
+
 // ── pair / devices ──────────────────────────────────────────────────────────────────────────
 
 /// Daemon feature that serves pairing and the device registry (`tamma-saqr`).
@@ -1195,6 +1360,51 @@ fn read_seat_value(from_stdin: bool) -> Result<zeroize::Zeroizing<String>, CliEr
     Ok(trimmed)
 }
 
+/// Largest answer text `tamma ai run respond` reads (Tamma AI accepts 4000 characters).
+const MAX_ANSWER_BYTES: u64 = 16 * 1024;
+
+/// Reads the answer text for `tamma ai run respond` from a file or stdin (never from argv).
+fn read_answer(
+    file: Option<&Path>,
+    from_stdin: bool,
+) -> Result<Option<zeroize::Zeroizing<String>>, CliError> {
+    use std::io::Read as _;
+    let mut buf = zeroize::Zeroizing::new(String::new());
+    match (file, from_stdin) {
+        (Some(path), _) => {
+            std::fs::File::open(path)
+                .and_then(|f| f.take(MAX_ANSWER_BYTES + 1).read_to_string(&mut buf))
+                .map_err(|e| CliError::usage(format!("reading the answer file: {e}")))?;
+        }
+        (None, true) => {
+            std::io::stdin()
+                .take(MAX_ANSWER_BYTES + 1)
+                .read_to_string(&mut buf)
+                .map_err(|e| CliError::usage(format!("reading stdin: {e}")))?;
+        }
+        (None, false) => return Ok(None),
+    }
+    if buf.len() as u64 > MAX_ANSWER_BYTES {
+        return Err(CliError::usage("the answer is too long"));
+    }
+    let trimmed = zeroize::Zeroizing::new(buf.trim().to_owned());
+    Ok((!trimmed.is_empty()).then_some(trimmed))
+}
+
+fn pending_rows(pending: &[Value]) -> String {
+    table_of(
+        pending,
+        &[
+            ("RUN", &["run_id"]),
+            ("WAIT", &["wait_id"]),
+            ("KIND", &["kind"]),
+            ("STAGE", &["stage_id"]),
+            ("ACTION", &["action_key"]),
+        ],
+        "nothing is waiting",
+    )
+}
+
 fn run_rows(runs: &[Value]) -> String {
     table_of(
         runs,
@@ -1213,7 +1423,11 @@ fn run_rows(runs: &[Value]) -> String {
 
 fn run_exit(status: &str) -> Exit {
     match status {
-        "completed" | "running" | "awaiting_children" => Exit::Ok,
+        "completed"
+        | "running"
+        | "awaiting_children"
+        | "awaiting_human"
+        | "awaiting_test_command" => Exit::Ok,
         "escalated" => Exit::Governance,
         "suspended" => Exit::Unavailable,
         "cancelled" => Exit::Interrupted,
@@ -1275,9 +1489,18 @@ async fn ai_browser_login(
                     .or_else(|| login["verification_uri"].as_str())
                     .map(format::clean)
                     .unwrap_or_default();
-                eprintln!("To sign in to Tamma Desktop, open this link in your browser:\n\n    {link}\n\nand confirm the code:  {user_code}\n");
-                if !no_wait && !status_only {
-                    eprintln!("Waiting for approval… (check later with `tamma ai login --status`)");
+                if user_code.is_empty() || link.is_empty() {
+                    // A silent sign-in with the stored sign-in: there is no link or code yet.
+                    if !no_wait && !status_only {
+                        eprintln!("Signing in…");
+                    }
+                } else {
+                    eprintln!("To sign in to Tamma Desktop, open this link in your browser:\n\n    {link}\n\nand confirm the code:  {user_code}\n");
+                    if !no_wait && !status_only {
+                        eprintln!(
+                            "Waiting for approval… (check later with `tamma ai login --status`)"
+                        );
+                    }
                 }
             }
         }
@@ -1428,6 +1651,7 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                 labels,
                 language: _,
                 wait,
+                no_person,
             } => {
                 let mut issue = json!({"title": title});
                 if let Some(sm) = summary {
@@ -1445,11 +1669,27 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                             "issue": issue,
                             "client_request_id": CommandId::generate().to_string(),
                             "wait": wait,
+                            "person": !no_person,
                         }),
                     )
                     .await?;
                 let st = cell(&v, &["status"]);
-                let mut human = format!("run {} · {st}", cell(&v, &["run_id"]));
+                let mut human = match st.as_str() {
+                    "awaiting_test_command" => format!(
+                        "waiting for the test command · task {}\nConfirm, edit or decline the command that checks work in this project in Tamma Desktop. The run starts once it is confirmed.",
+                        cell(&v["test_command"], &["task_id"])
+                    ),
+                    _ => format!("run {} · {st}", cell(&v, &["run_id"])),
+                };
+                if v["failed_checks"]
+                    .as_array()
+                    .is_some_and(|f| f.iter().any(|c| c == "test_command"))
+                {
+                    let _ = write!(
+                        human,
+                        "\nThis project has no confirmed test command, so Tamma could not check the work. Confirm one in Tamma Desktop."
+                    );
+                }
                 if let Some(detail) = ai_run_error_detail(v["last_error_code"].as_str()) {
                     let _ = write!(human, "\n{detail}");
                 }
@@ -1489,6 +1729,111 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                     format!("{} is not running", format::clean(run_id))
                 };
                 Ok(Outcome::ok("ai.run.cancel", v, human))
+            }
+            AiRunAction::Pending { run_id } => {
+                let mut p = json!({});
+                if let Some(id) = run_id {
+                    p["run_id"] = json!(id);
+                }
+                let v = s.client.call("brain.run.pending", p).await?;
+                let pending = array(&v, "pending");
+                let mut human = pending_rows(&pending);
+                for p in &pending {
+                    let _ = write!(
+                        human,
+                        "\n\n{} · {}\n{}",
+                        cell(p, &["wait_id"]),
+                        cell(p, &["kind"]),
+                        format::clean(p["question"].as_str().unwrap_or_default())
+                    );
+                    for o in array(p, "options") {
+                        let _ =
+                            write!(human, "\n  {}  {}", cell(&o, &["id"]), cell(&o, &["label"]));
+                    }
+                }
+                Ok(Outcome::ok("ai.run.pending", v, human))
+            }
+            AiRunAction::Respond {
+                run_id,
+                wait_id,
+                choice,
+                answer_file,
+                answer_stdin,
+                answered_by,
+            } => {
+                crate::governance::refuse_agent_session("answer a Tamma AI question or approval")?;
+                let answer = read_answer(answer_file.as_deref(), *answer_stdin)?;
+                let mut p = json!({
+                    "run_id": run_id,
+                    "wait_id": wait_id,
+                    "choice": choice,
+                    "answered_by": match answered_by {
+                        crate::cli::AnsweredByArg::User => "user",
+                        crate::cli::AnsweredByArg::Auto => "auto",
+                    },
+                });
+                if let Some(a) = &answer {
+                    p["answer"] = json!(a.as_str());
+                }
+                drop(answer);
+                let res = s.client.call("brain.run.respond", p).await;
+                let v = res?;
+                let human = format!(
+                    "answered {} on {} with {}",
+                    format::clean(wait_id),
+                    format::clean(run_id),
+                    format::clean(choice)
+                );
+                Ok(Outcome::ok("ai.run.respond", v, human))
+            }
+            AiRunAction::JevCalls { run_id } => {
+                let v = s
+                    .client
+                    .call("decision.jev_calls", json!({"run_id": run_id}))
+                    .await?;
+                let mut human = table_of(
+                    &array(&v, "calls"),
+                    &[
+                        ("POINT", &["point"]),
+                        ("MODE", &["mode"]),
+                        ("CONTEXT", &["context_mode"]),
+                        ("ACTION", &["chosen_action"]),
+                        ("CHANGED", &["changed_outcome"]),
+                        ("FALLBACK", &["fallback_reason"]),
+                        ("TOKENS", &["input_tokens"]),
+                    ],
+                    "no Jev calls",
+                );
+                let t = &v["totals"];
+                let _ = write!(
+                    human,
+                    "\n{} calls, {} changed the outcome, {} input tokens, ${:.6}",
+                    cell(t, &["calls"]),
+                    cell(t, &["changed"]),
+                    cell(t, &["input_tokens"]),
+                    t["cost_usd"].as_f64().unwrap_or(0.0)
+                );
+                Ok(Outcome::ok("ai.run.jev_calls", v, human))
+            }
+            AiRunAction::Events { run_id, after } => {
+                let mut p = json!({"run_id": run_id});
+                if let Some(a) = after {
+                    p["after_seq"] = json!(a);
+                }
+                let v = s.client.call("brain.run.events", p).await?;
+                let human = table_of(
+                    &array(&v, "events"),
+                    &[
+                        ("SEQ", &["seq"]),
+                        ("KIND", &["kind"]),
+                        ("STAGE", &["stage_id", "to_stage"]),
+                        ("ACTION", &["action_key"]),
+                        ("OUTCOME", &["action_outcome", "outcome"]),
+                        ("WAIT", &["wait_id"]),
+                    ],
+                    "no events",
+                );
+                Ok(Outcome::ok("ai.run.events", v, human))
             }
         },
     }

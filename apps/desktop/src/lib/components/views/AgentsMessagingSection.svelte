@@ -42,6 +42,7 @@
     <p class="text-xs text-muted">Thread-to-thread agent messaging (<code class="font-mono">agents.messaging</code>, local layer).</p>
   </div>
   <Toggle
+    testId="agents-messaging-enabled"
     label="Let agents message other threads"
     hint="Injects tamma_thread_send and tamma_thread_wait into agent turns (default on)."
     checked={daemon.state.agentMessaging.enabled}
@@ -49,6 +50,7 @@
     onchange={(v) => void update("enabled", v)}
   />
   <Toggle
+    testId="agents-messaging-cross-project"
     label="Allow cross-project messages"
     hint="Permits agent sends across different projects when governance also allows them (default off)."
     checked={daemon.state.agentMessaging.crossProject}

@@ -6,7 +6,9 @@
 
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+
+use tamma_core::process::Cmd;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,11 +29,11 @@ impl Target {
     /// Governance catalog action id (all always ask the user).
     pub fn action_key(self) -> &'static str {
         match self {
-            Target::GithubSecret => "effect:secret.store.github_secret",
-            Target::GithubEnvSecret => "effect:secret.store.github_env_secret",
-            Target::CloudflareSecret => "effect:secret.store.cloudflare_secret",
-            Target::Keychain => "effect:secret.store.keychain",
-            Target::File => "effect:secret.store.file",
+            Target::GithubSecret => "secret.store.github_secret",
+            Target::GithubEnvSecret => "secret.store.github_env_secret",
+            Target::CloudflareSecret => "secret.store.cloudflare_secret",
+            Target::Keychain => "secret.store.keychain",
+            Target::File => "secret.store.file",
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -56,7 +58,7 @@ impl Target {
 }
 
 /// Action id for adding a secret file to `.gitignore` (a separate, always-ask action).
-pub const GITIGNORE_ADD_KEY: &str = "effect:secret.gitignore.add";
+pub const GITIGNORE_ADD_KEY: &str = "secret.gitignore.add";
 
 /// Where to save, as the agent asked. Every field is non-secret metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,17 +107,17 @@ impl Destination {
                     if safe_word(o, 100, b".") && safe_word(n, 100, b"."))
             })
         };
+        let github = matches!(self.target, Target::GithubSecret | Target::GithubEnvSecret);
+        if github && self.name.to_ascii_uppercase().starts_with("GITHUB_") {
+            // GitHub refuses these for repository, organization and environment secrets alike.
+            return Err("GitHub secret names cannot start with GITHUB_".into());
+        }
         match self.target {
-            Target::GithubSecret => {
-                if self.name.to_ascii_uppercase().starts_with("GITHUB_") {
-                    return Err("GitHub secret names cannot start with GITHUB_".into());
-                }
-                match (&self.repo, &self.org) {
-                    (Some(_), None) if repo_ok(&self.repo) => {}
-                    (None, Some(o)) if safe_word(o, 100, b".") => {}
-                    _ => return Err("give either repo (owner/name) or org".into()),
-                }
-            }
+            Target::GithubSecret => match (&self.repo, &self.org) {
+                (Some(_), None) if repo_ok(&self.repo) => {}
+                (None, Some(o)) if safe_word(o, 100, b".") => {}
+                _ => return Err("give either repo (owner/name) or org".into()),
+            },
             Target::GithubEnvSecret => {
                 if !repo_ok(&self.repo)
                     || !self
@@ -153,6 +155,17 @@ impl Destination {
                 {
                     return Err("give a path inside the project, like .env.local".into());
                 }
+                // Never into git's own folder (hooks, config) or a .gitignore, which Tamma
+                // edits itself to keep the file out of commits. Case-insensitive file systems
+                // (macOS, Windows) treat `.GIT` as `.git`.
+                let gitty = |c: Component<'_>| {
+                    let n = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+                    let n = n.trim_end_matches(['.', ' ']);
+                    n == ".git" || n == ".gitignore"
+                };
+                if rel.components().any(gitty) {
+                    return Err("a secret can't be written into .git or a .gitignore".into());
+                }
             }
         }
         Ok(())
@@ -175,9 +188,11 @@ impl Destination {
 
 /// Runs a CLI with the secret on stdin. Swappable for tests.
 pub trait Runner: Send + Sync + std::fmt::Debug {
-    /// Returns success and a short, already-scrubbed error description.
+    /// Returns success and a short, already-scrubbed error description. `action` is the save's
+    /// action id, recorded with the run.
     fn run(
         &self,
+        action: &'static str,
         program: &str,
         args: &[String],
         cwd: Option<&Path>,
@@ -194,13 +209,15 @@ pub struct SystemRunner;
 impl Runner for SystemRunner {
     fn run(
         &self,
+        action: &'static str,
         program: &str,
         args: &[String],
         cwd: Option<&Path>,
         stdin: &SecretValue,
     ) -> std::io::Result<(bool, String)> {
-        let mut cmd = Command::new(program);
+        let mut cmd = Cmd::new(program);
         cmd.args(args)
+            .act_as(action)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -257,12 +274,16 @@ pub struct Context<'a> {
 
 fn cli(
     ctx: &Context<'_>,
+    action: &'static str,
     program: &str,
     label: &str,
     args: Vec<String>,
     value: &SecretValue,
 ) -> Result<Value, String> {
-    match ctx.runner.run(program, &args, ctx.project_root, value) {
+    match ctx
+        .runner
+        .run(action, program, &args, ctx.project_root, value)
+    {
         Ok((true, _)) => Ok(json!({})),
         Ok((false, err)) if err.is_empty() => Err(format!("{label} did not save the secret")),
         Ok((false, err)) => Err(format!("{label} did not save the secret: {err}")),
@@ -285,7 +306,14 @@ pub fn store(dest: &Destination, value: &SecretValue, ctx: &Context<'_>) -> Resu
                 (None, Some(o)) => args.extend(["--org".into(), o.clone()]),
                 _ => return Err("give either repo or org".into()),
             }
-            cli(ctx, "gh", "The GitHub CLI", args, value)
+            cli(
+                ctx,
+                dest.target.action_key(),
+                "gh",
+                "The GitHub CLI",
+                args,
+                value,
+            )
         }
         Target::GithubEnvSecret => {
             let args = vec![
@@ -297,7 +325,14 @@ pub fn store(dest: &Destination, value: &SecretValue, ctx: &Context<'_>) -> Resu
                 "--env".into(),
                 dest.environment.clone().unwrap_or_default(),
             ];
-            cli(ctx, "gh", "The GitHub CLI", args, value)
+            cli(
+                ctx,
+                dest.target.action_key(),
+                "gh",
+                "The GitHub CLI",
+                args,
+                value,
+            )
         }
         Target::CloudflareSecret => {
             let mut args = vec!["secret".into(), "put".into(), name];
@@ -307,7 +342,14 @@ pub fn store(dest: &Destination, value: &SecretValue, ctx: &Context<'_>) -> Resu
             if let Some(e) = &dest.environment {
                 args.extend(["--env".into(), e.clone()]);
             }
-            cli(ctx, "wrangler", "Wrangler", args, value)
+            cli(
+                ctx,
+                dest.target.action_key(),
+                "wrangler",
+                "Wrangler",
+                args,
+                value,
+            )
         }
         Target::Keychain => {
             let reference = ctx
@@ -374,7 +416,8 @@ fn resolve_inside(root: &Path, rel: &str) -> Result<(PathBuf, PathBuf), String> 
 
 fn git_ignores(root: &Path, path: &Path) -> bool {
     let rel = path.strip_prefix(root).unwrap_or(path);
-    Command::new("git")
+    Cmd::new("git")
+        .foldable()
         .arg("-C")
         .arg(root)
         .args(["check-ignore", "-q", "--"])
@@ -782,7 +825,7 @@ mod tests {
 
     fn git_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let ok = Command::new("git")
+        let ok = Cmd::new("git")
             .args(["init", "-q"])
             .current_dir(dir.path())
             .status()
@@ -987,5 +1030,31 @@ mod tests {
         let mut f = d(Target::File);
         f.path = Some("../up".into());
         assert!(f.validate().is_err());
+        for p in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "sub/.git/config",
+            ".GIT/config",
+            ".git./config",
+            ".gitignore",
+            "sub/.GitIgnore",
+        ] {
+            f.path = Some(p.into());
+            assert!(f.validate().is_err(), "{p}");
+        }
+        for p in [
+            ".env.local",
+            ".github/env",
+            "config/.gitkeep.env",
+            ".gitignored/x",
+        ] {
+            f.path = Some(p.into());
+            assert!(f.validate().is_ok(), "{p}");
+        }
+        let mut e = d(Target::GithubEnvSecret);
+        e.repo = Some("acme/app".into());
+        e.environment = Some("production".into());
+        e.name = "github_token".into();
+        assert!(e.validate().is_err(), "GITHUB_ names are GitHub's own");
     }
 }

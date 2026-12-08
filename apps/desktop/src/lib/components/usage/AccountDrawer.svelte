@@ -14,23 +14,26 @@
 
   let { account, now, onClose }: { account: LimitAccount | null; now: number; onClose: () => void } = $props();
   let busy = $state<string | null>(null);
-  let error = $state<string | null>(null);
+  // A failed reset belongs to the account that asked for it: another account's drawer never shows it.
+  let failure = $state<{ accountId: string; message: string } | null>(null);
+  const error = $derived(account && failure?.accountId === account.id ? failure.message : null);
 
   async function useReset(creditId: string, windowId: string | null): Promise<void> {
     if (!account) return;
+    const accountId = account.id;
     busy = creditId;
-    error = null;
+    failure = null;
     try {
-      await usage.redeem(account.id, creditId, windowId);
+      await usage.redeem(accountId, creditId, windowId);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      failure = { accountId, message: e instanceof Error ? e.message : String(e) };
     } finally {
       busy = null;
     }
   }
 </script>
 
-<Dialog.Root open={account !== null} onOpenChange={(o) => !o && onClose()}>
+<Dialog.Root open={account !== null} onOpenChange={(o) => { if (!o) { failure = null; onClose(); } }}>
   <Dialog.Portal>
     <Dialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
     <Dialog.Content class="fixed top-0 right-0 z-50 flex h-full w-[360px] max-w-[92vw] flex-col border-l border-line bg-pop shadow-pop" data-testid="account-drawer">

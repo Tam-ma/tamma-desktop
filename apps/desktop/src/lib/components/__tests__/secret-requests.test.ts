@@ -117,6 +117,49 @@ describe("SecretRequestCard", () => {
   });
 });
 
+describe("a failed save", () => {
+  it("stays on screen with its message until dismissed", async () => {
+    vi.spyOn(daemon, "request").mockImplementation((async (_: unknown, args: { op: { op: string } }) =>
+      args.op.op === "secret_request_answer"
+        ? { request_id: "sr_1", status: "failed", message: "gh is not signed in." }
+        : { requests: [] }) as never);
+    daemon.secretRequests = [card()];
+    daemon.failedSecretRequests = [];
+    render(SecretRequestCard, { request: card() });
+    await userEvent.type(screen.getByLabelText("Cloudflare API token"), MARKER);
+    await userEvent.click(screen.getByRole("button", { name: "Send to the agent" }));
+    await waitFor(() => expect(daemon.failedSecretRequests).toHaveLength(1));
+    expect(daemon.secretRequests).toHaveLength(0);
+    // The pane renders the kept card in place of the closed one.
+    cleanup();
+    render(SecretRequestCard, { request: daemon.failedSecretRequests[0]! });
+    expect(screen.getByRole("alert").textContent).toBe("gh is not signed in.");
+    expect(screen.getByText("Not saved")).toBeTruthy();
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(document.body.textContent).not.toContain(MARKER);
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(daemon.failedSecretRequests).toHaveLength(0);
+  });
+});
+
+describe("a failed save while the list refreshes", () => {
+  it("keeps the card even when the failure event emptied the list first", async () => {
+    vi.spyOn(daemon, "request").mockImplementation((async (_: unknown, args: { op: { op: string } }) => {
+      if (args.op.op !== "secret_request_answer") return { requests: [] };
+      // SECRET.STORE.FAILED refreshed the list before the answer came back.
+      daemon.secretRequests = [];
+      return { request_id: "sr_1", status: "failed", message: "wrangler is not signed in." };
+    }) as never);
+    daemon.secretRequests = [card()];
+    daemon.failedSecretRequests = [];
+    const out = await daemon.answerSecretRequest("sr_1", { value: MARKER });
+    expect(out.status).toBe("failed");
+    expect(daemon.failedSecretRequests.map((r) => [r.id, r.failure])).toEqual([["sr_1", "wrangler is not signed in."]]);
+    expect(JSON.stringify(daemon.failedSecretRequests)).not.toContain(MARKER);
+    daemon.dismissSecretRequest("sr_1");
+  });
+});
+
 describe("AccountSecrets", () => {
   it("shows only set and the last 4, and replaces through a masked field", async () => {
     vi.spyOn(daemon, "accountSecrets").mockResolvedValue([{ name: "GLM_API_KEY", set: true, readable: true, last4: "4321", provider: "os_keychain" }]);
@@ -135,5 +178,23 @@ describe("AccountSecrets", () => {
     expect(set).toHaveBeenCalledWith("glm", "GLM_API_KEY", { value: MARKER });
     expect(document.body.textContent).not.toContain(MARKER);
     expect(document.querySelector('input[type="password"]')).toBeNull();
+  });
+
+  it("stays in step with the Environment list both ways", async () => {
+    const list = vi
+      .spyOn(daemon, "accountSecrets")
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([{ name: "GLM_API_KEY", set: true, readable: true, last4: null, provider: "os_keychain" }]);
+    vi.spyOn(daemon, "removeAccountSecret").mockResolvedValue([]);
+    const onchange = vi.fn();
+    const view = render(AccountSecrets, { instanceId: "glm", revision: "", onchange });
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    // A key added in the Environment list shows here.
+    await view.rerender({ instanceId: "glm", revision: "GLM_API_KEY", onchange });
+    await screen.findByText("Set");
+    expect(list).toHaveBeenCalledTimes(2);
+    // A key removed here tells the card, which reloads the Environment list.
+    await userEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(onchange).toHaveBeenCalledTimes(1));
   });
 });

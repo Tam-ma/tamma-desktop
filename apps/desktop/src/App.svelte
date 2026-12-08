@@ -14,15 +14,18 @@
   import { Pane, PaneGroup, PaneResizer } from "paneforge";
   import { openExternal } from "./lib/shell/open-external";
   import { wireEffects } from "./lib/app-effects";
+  import { onWindowFocus } from "./lib/components/settings/providers/toolRefresh";
   import CenterCanvas from "./lib/components/canvas/CenterCanvas.svelte";
   import LeftNav from "./lib/components/nav/LeftNav.svelte";
   import RightPane from "./lib/components/right/RightPane.svelte";
   import Icon from "./lib/components/primitives/Icon.svelte";
   import CommandPalette from "./lib/components/shell/CommandPalette.svelte";
   import NewWorkflowConfirm from "./lib/components/shell/NewWorkflowConfirm.svelte";
+  import AddProjectDialog from "./lib/components/shell/AddProjectDialog.svelte";
   import QuitDialog from "./lib/components/shell/QuitDialog.svelte";
   import RolesPrompt from "./lib/components/settings/RolesPrompt.svelte";
   import { rolesPrompt } from "./lib/stores/rolesPrompt.svelte";
+  import { tutorial } from "./lib/stores/tutorial.svelte";
   import TitleBar from "./lib/components/shell/TitleBar.svelte";
   import LiveRegion from "./lib/components/a11y/LiveRegion.svelte";
   import ActionHistoryDrawer from "./lib/components/status/ActionHistoryDrawer.svelte";
@@ -35,6 +38,9 @@
   import type { Transport } from "./lib/ipc/transport";
   import { isMacPlatform } from "./lib/keybindings";
   import { daemon } from "./lib/stores/daemon.svelte";
+  import { tammaAi } from "./lib/brain/brain.svelte";
+  import { requirements } from "./lib/requirements/requirements.svelte";
+  import { devruns } from "./lib/devruns/devruns.svelte";
   import { LOCKED_SIZES, ui } from "./lib/stores/ui.svelte";
   import { nativeWindowController, windowChrome, type WindowController } from "./lib/shell/window-chrome.svelte";
 
@@ -60,6 +66,27 @@
     if (daemon.isLive) return daemon.watchApprovals();
   });
 
+  // Questions and approvals paused Tamma AI runs wait on (local reads; shown in Settings).
+  $effect(() => {
+    if (daemon.isLive) return untrack(() => tammaAi.watchWaits());
+  });
+
+  // Requirements runs survive a restart in tammad: on connecting, pick every open run up where
+  // it stopped (tammad reconciles with Tamma AI) so the sidebar lists them.
+  // A restart of tammad (a new pid or store) is a new instance: resume again.
+  const daemonInstance = $derived.by(() => {
+    if (daemon.connection.phase !== "connected") return "";
+    const live = daemon.state.live;
+    if (live && live.state !== "connected") return "";
+    return `${live?.daemon?.storeId ?? "local"}:${live?.daemon?.pid ?? ""}`;
+  });
+  $effect(() => {
+    const instance = daemonInstance;
+    if (instance) untrack(() => void requirements.connected(instance));
+    // Debug and coding runs too: each picks up at the step it was at.
+    if (instance) untrack(() => void devruns.connected(instance));
+  });
+
   // After an upgrade set up new kinds of work from the person's choices, say so once.
   $effect(() => {
     if (daemon.isLive) untrack(() => void rolesPrompt.announceSetup());
@@ -67,6 +94,19 @@
 
   $effect(() => {
     if (daemon.isLive && daemon.state.lifecycle === "ready") return untrack(() => usage.startChecks());
+  });
+
+  // Nothing runs by itself until the automation tutorial is finished. On connecting, read
+  // whether it is, and open it once if it is not and nothing else is open.
+  $effect(() => {
+    const instance = daemonInstance;
+    if (instance) untrack(() => void tutorial.refresh().then(() => tutorial.autoOpen()));
+  });
+
+  // The macOS traffic lights are native; name them in the UI's language (#240).
+  $effect(() => {
+    const labels = { close: i18n.t("window.close"), minimize: i18n.t("window.minimize"), zoom: i18n.t("window.zoom") };
+    if (windowChrome.platform === "macos") untrack(() => void windowChrome.labelNativeButtons(labels));
   });
 
   onMount(() => {
@@ -83,7 +123,11 @@
       if (!loadProgress(storage).finished) ui.openView("welcome");
     }
     void daemon.start(transport ?? selectTransport());
+    // A tool installed while Tamma was in the background is found when it comes back.
+    const onFocus = () => onWindowFocus();
+    window.addEventListener("focus", onFocus);
     return () => {
+      window.removeEventListener("focus", onFocus);
       offEffects();
       offChrome();
       daemon.stop();
@@ -123,7 +167,7 @@
         <Pane id="zone-left" order={1} defaultSize={leftPct} minSize={10} maxSize={35}>
           <div class="h-full" data-focus-region="left" aria-label="Left navigation" role="region" tabindex="-1"><LeftNav /></div>
         </Pane>
-        <PaneResizer />
+        <PaneResizer aria-label={i18n.t("pane.resize.left")} data-testid="resize-left" />
       {/if}
       <Pane id="zone-main" order={2} minSize={mainMinPct}>
         <div class="flex h-full min-h-0 min-w-0 flex-col">
@@ -178,13 +222,22 @@
               {/if}
             </div>
           {/if}
+          {#if tutorial.paused && ui.view !== "tutorial"}
+            <div class="flex flex-wrap items-center gap-2 border-b border-warn/40 bg-warn/10 px-3 py-2 text-xs text-fg" role="status" data-testid="tutorial-banner">
+              <Icon name="shield" size={14} class="shrink-0 text-warn" />
+              <span class="min-w-0 flex-1">{i18n.t(tutorial.status?.needsUpdate ? "tutorial.banner.update" : "tutorial.banner.paused")}</span>
+              <button type="button" class="btn btn-sm btn-primary" data-testid="tutorial-banner-open" onclick={() => tutorial.open()}>
+                {i18n.t(tutorial.status?.needsUpdate ? "tutorial.banner.update.action" : tutorial.index > 0 ? "tutorial.banner.continue" : "tutorial.banner.start")}
+              </button>
+            </div>
+          {/if}
           <div class="min-h-0 flex-1">
             <PaneGroup direction="horizontal">
               <Pane id="zone-center" order={1} minSize={centerMinPct}>
                 <CenterCanvas heightPx={innerHeight} />
               </Pane>
               {#if ui.showRight}
-                <PaneResizer />
+                <PaneResizer aria-label={i18n.t("pane.resize.right")} data-testid="resize-right" />
                 <Pane id="zone-right" order={2} defaultSize={rightPct} minSize={15} maxSize={55}>
                   <div class="h-full" data-focus-region="right" aria-label="Right inspector" role="region" tabindex="-1"><RightPane /></div>
                 </Pane>
@@ -196,18 +249,52 @@
     </PaneGroup>
   </div>
 
-  <StatusBar />
   <CustomLevelsNotice />
 
-  {#if ui.notice}
+  {#if ui.policyToast || ui.notice}
     <div
-      class="pop-surface fixed end-4 bottom-10 z-50 flex max-w-sm items-start gap-2 px-3 py-2.5 text-xs {ui.notice.level === 'error' ? 'text-danger' : ''}"
-      role={ui.notice.level === "error" ? "alert" : "status"}
+      class="flex shrink-0 flex-col gap-1.5 border-t border-line bg-chrome px-3 py-1.5"
+      data-testid="toast-stack"
     >
-      <span class="flex-1">{ui.notice.message}</span>
-      <button type="button" class="icon-btn -m-1 !size-6" aria-label="Dismiss" onclick={() => (ui.notice = null)}><Icon name="x" size={14} /></button>
+      {#if ui.policyToast}
+        {@const toast = ui.policyToast}
+        <div
+          class="pop-surface flex items-start gap-2 px-3 py-2 text-xs"
+          role="status"
+          data-testid="policy-toast"
+        >
+          <Icon name="sliders" size={14} class="mt-px shrink-0 text-faint" />
+          <div class="min-w-0 flex-1">
+            <p class="font-medium">{i18n.t("policy.toastTitle", { old: toast.change.old ?? "—", new: toast.change.new, surface: toast.change.surface })}</p>
+            <p class="mt-0.5 text-muted">{i18n.t("policy.toastBody", { list: toast.workflows.join(", ") })}</p>
+          </div>
+          <button
+            type="button"
+            class="-m-1 flex size-6 shrink-0 items-center justify-center rounded text-muted hover:bg-surface-2"
+            aria-label={i18n.t("common.dismiss")}
+            onclick={() => (ui.policyToast = null)}
+            data-testid="policy-toast-dismiss"
+          ><Icon name="x" size={13} /></button>
+        </div>
+      {/if}
+      {#if ui.notice}
+        <div
+          class="pop-surface flex items-start gap-2 px-3 py-2 text-xs {ui.notice.level === 'error' ? 'text-danger' : ''}"
+          role={ui.notice.level === "error" ? "alert" : "status"}
+          data-testid="notice-toast"
+        >
+          <span class="min-w-0 flex-1">{ui.notice.message}</span>
+          {#if ui.notice.action}
+            {@const action = ui.notice.action}
+            <button type="button" class="shrink-0 font-medium text-accent underline underline-offset-2" data-testid="notice-action" onclick={() => { const run = action.run; ui.notice = null; run(); }}>{action.label}</button>
+          {/if}
+          <button type="button" class="icon-btn -m-1 !size-6 shrink-0" aria-label={i18n.t("common.dismiss")} onclick={() => (ui.notice = null)} data-testid="notice-toast-dismiss"><Icon name="x" size={14} /></button>
+        </div>
+      {/if}
     </div>
   {/if}
+
+  <StatusBar />
 </div>
 
 <LiveRegion />
@@ -217,3 +304,4 @@
 <QuitDialog />
 <RolesPrompt />
 <NewWorkflowConfirm />
+<AddProjectDialog />

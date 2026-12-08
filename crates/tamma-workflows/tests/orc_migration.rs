@@ -1,6 +1,7 @@
 //! Schema 2 (docs/design/ORCHESTRATOR-PER-PROJECT.md §12.2): a schema-1 database with one
 //! daemon-wide Tamma agent opens cleanly; every project it knows gets its own agent, every
 //! message keeps its project, id and sequence, and the old totals are recorded, not reassigned.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -85,7 +85,7 @@ describe("Settings: one home, two levels", () => {
     // A multi-page section shows every page as a tab at the top of the page body.
     ui.setSettingsSection("automation", "messaging");
     const tabs = await screen.findByTestId("settings-tabs");
-    expect(within(tabs).getAllByRole("tab").map((t) => t.textContent?.trim())).toEqual(["Autonomy", "Approvals", "Messaging", "Fast decisions (TypeSafe Jev)"]);
+    expect(within(tabs).getAllByRole("tab").map((t) => t.textContent?.trim())).toEqual(["Autonomy", "Approvals", "Messaging", "Fast decisions (TypeSafe Jev)", "Environments", "Sites and secrets", "Juice budget", "Prompts"]);
     expect(within(tabs).getByTestId("settings-tab-automation-messaging")).toHaveAttribute("aria-selected", "true");
     await userEvent.click(within(tabs).getByTestId("settings-tab-automation-approvals"));
     at("automation", "approvals");
@@ -111,12 +111,12 @@ describe("Settings: one home, two levels", () => {
     expect(tab("approvals")).toHaveAttribute("aria-selected", "true");
     expect(tab("autonomy")).toHaveAttribute("tabindex", "-1");
     await userEvent.keyboard("{End}");
-    at("automation", "fast-decisions");
-    await waitFor(() => expect(tab("fast-decisions")).toHaveFocus());
+    at("automation", "prompts");
+    await waitFor(() => expect(tab("prompts")).toHaveFocus());
     await userEvent.keyboard("{ArrowRight}");
     at("automation", "autonomy");
     await userEvent.keyboard("{ArrowLeft}");
-    at("automation", "fast-decisions");
+    at("automation", "prompts");
     await userEvent.keyboard("{Home}");
     at("automation", "autonomy");
     expect(panel).toHaveAttribute("aria-labelledby", tab("autonomy").id);
@@ -282,6 +282,7 @@ describe("Settings: one home, two levels", () => {
     expect(first("shortcuts")).toContain("keybindings/main");
     expect(first("toml")).toContain("advanced/file");
     expect(first("sign in")).toContain("ai-accounts/accounts");
+    expect(first("roles")).toContain("ai-accounts/roles");
     expect(first("version")).toEqual(expect.arrayContaining(["updates/main", "about/main"]));
   });
 
@@ -301,13 +302,63 @@ describe("Settings: one home, two levels", () => {
     expect(keys("zzzz-nothing")).toEqual([]);
   });
 
+  it("search finds Roles under AI accounts, by its name, what it does and each role's name", async () => {
+    const first = (q: string) => searchSettings(q).map((h) => `${h.section}/${h.page}`);
+    for (const q of ["roles", "routing", "ranking", "orch", "orchestrator", "chat", "Orchestrator", "ux designer"]) {
+      expect(first(q), q).toContain("ai-accounts/roles");
+      expect(first(q), q).not.toContain("automation/roles");
+    }
+    expect(searchSettings("roles").find((h) => h.page === "roles")).toMatchObject({ section: "ai-accounts", sectionLabel: "AI accounts", pageLabel: "Roles" });
+
+    await renderShell();
+    ui.openSettings();
+    const hub = await screen.findByTestId("settings-hub");
+    await userEvent.type(within(hub).getByTestId("settings-search"), "orchestrator");
+    const hit = within(hub).getByTestId("settings-hit-ai-accounts-roles");
+    expect(hit).toHaveTextContent("Roles");
+    expect(hit).toHaveTextContent("AI accounts");
+    await userEvent.click(hit);
+    at("ai-accounts", "roles");
+    const crumbs = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
+    expect(crumbs.getByText("AI accounts")).toBeInTheDocument();
+    expect(crumbs.getByText("Roles")).toBeInTheDocument();
+    expect(within(hub).getByTestId("settings-page-ai-accounts-roles")).toHaveAttribute("aria-current", "page");
+    expect(within(hub).queryByTestId("settings-page-automation-roles")).toBeNull();
+  });
+
+  it("the old Providers and Agents → Roles deep links land on AI accounts → Roles", async () => {
+    expect(resolveSettingsTarget("providers", "work-roles")).toEqual({ section: "ai-accounts", page: "roles" });
+    expect(resolveSettingsTarget("agents", "roles")).toEqual({ section: "ai-accounts", page: "roles" });
+
+    await renderShell();
+    ui.showSettings("providers", "work-roles");
+    await screen.findByTestId("settings-hub");
+    at("ai-accounts", "roles");
+    expect(await screen.findByTestId("settings-roles")).toBeInTheDocument();
+
+    // The toggle launcher treats the redirected page as the one already showing.
+    ui.openSettings("providers", "work-roles");
+    await waitFor(() => expect(screen.queryByTestId("settings-hub")).toBeNull());
+  });
+
+  it("AI accounts keeps the accounts and links to its Roles page", async () => {
+    await renderShell();
+    ui.showSettings("providers", "accounts");
+    const hub = await screen.findByTestId("settings-hub");
+    const link = await within(hub).findByTestId("providers-open-roles");
+    expect(link).toHaveTextContent("Roles");
+    await userEvent.click(link);
+    at("ai-accounts", "roles");
+    expect(await screen.findByTestId("settings-roles")).toBeInTheDocument();
+  });
+
   it("older section ids and the former standalone views land on the right page", async () => {
     expect(resolveSettingsTarget("routing")).toEqual({ section: "automation", page: "autonomy" });
     expect(resolveSettingsTarget("general")).toEqual({ section: "appearance", page: "theme" });
     expect(resolveSettingsTarget("projects")).toEqual({ section: "projects", page: "projects" });
     expect(resolveSettingsTarget("git", "worktrees")).toEqual({ section: "projects", page: "worktrees" });
     expect(resolveSettingsTarget("providers", "fallback")).toEqual({ section: "ai-accounts", page: "fallback" });
-    expect(resolveSettingsTarget("providers", "task-models")).toEqual({ section: "ai-accounts", page: "work-roles" });
+    expect(resolveSettingsTarget("providers", "task-models")).toEqual({ section: "ai-accounts", page: "roles" });
     expect(resolveSettingsTarget("agents", "messaging")).toEqual({ section: "automation", page: "messaging" });
     expect(resolveSettingsTarget("advanced", "presets")).toEqual({ section: "automation", page: "autonomy" });
     expect(resolveSettingsTarget("tamma-ai", "main")).toEqual({ section: "tamma-ai", page: "connection" });
@@ -406,7 +457,7 @@ describe("Settings: one home, two levels", () => {
     expect(within(studio).queryByRole("region", { name: "Role policy" })).toBeNull();
     expect(within(studio).queryByRole("radiogroup", { name: "Smart presets" })).toBeNull();
 
-    ui.setSettingsSection("ai-accounts", "work-roles");
+    ui.setSettingsSection("ai-accounts", "roles");
     await waitFor(() => expect(screen.getByTestId("settings-roles")).toBeInTheDocument());
     expect(within(studio).queryByRole("region", { name: "Model switching" })).toBeNull();
 
@@ -433,7 +484,7 @@ describe("Settings: one home, two levels", () => {
       }
     }
     expect(editors).toEqual([]);
-    expect(SETTINGS_SECTIONS.flatMap((s) => s.pages.map((p) => `${s.id}/${p.id}`))).toContain("ai-accounts/work-roles");
+    expect(SETTINGS_SECTIONS.flatMap((s) => s.pages.map((p) => `${s.id}/${p.id}`))).toContain("ai-accounts/roles");
   });
 
   it("autonomy has one control: Automation → Approvals carries no slider", async () => {

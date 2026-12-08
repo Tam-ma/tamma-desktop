@@ -5,14 +5,69 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  # PRs share a group per PR (superseded runs cancel); every other run gets its own group.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # On PRs, decides which heavy jobs run. Pushes to main skip the filter and run
+  # everything. Gated jobs are skipped (reported as passing), never removed, so
+  # the check names stay stable.
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      # rust implies code, so a docs/spec-only change still runs the Rust jobs.
+      code: ${{ steps.code.outputs.code == 'true' || steps.rust.outputs.rust == 'true' }}
+      rust: ${{ steps.rust.outputs.rust }}
+    steps:
+      # code: anything except docs, Markdown and the mobile apps (they have their own workflows).
+      - uses: dorny/paths-filter@v3
+        id: code
+        if: github.event_name == 'pull_request'
+        with:
+          predicate-quantifier: every
+          filters: |
+            code:
+              - '**'
+              - '!docs/**'
+              - '!**/*.md'
+              - '!apps/android/**'
+              - '!apps/ios/**'
+      # rust: platform code. cfg(windows)/cfg(unix) code is spread across nearly every
+      # crate and the Tauri host, so any Rust change runs the Windows jobs on PRs.
+      # docs/spec/** is here because Rust tests read it (e.g. secret-paths.v1.json).
+      - uses: dorny/paths-filter@v3
+        id: rust
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'apps/desktop/src-tauri/**'
+              - 'docs/spec/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'clippy.toml'
+              - 'rustfmt.toml'
+              - 'rust-toolchain*'
+              - '.cargo/**'
+              - '.github/workflows/ci-and-security.yml'
+
   secret-and-instance-guard:
     name: No-Secret & No-Instance Guard
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,9 +89,35 @@ jobs:
           fi
           echo "No-secret & no-instance check passed."
 
+  saas-prompts-sync:
+    name: SaaS Prompt Store Pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # Fails when crates/tamma-threads/prompts differs from the commit pinned in
+      # saas-prompts.lock (Tam-ma/tamma is public, so no token is needed), or from the
+      # committed hash manifest.
+      - name: Vendored prompts match the pinned Tam-ma/tamma commit
+        run: |
+          python3 scripts/test-sync-saas-prompts.py
+          python3 scripts/sync-saas-prompts.py check --upstream
+
+  unread-shell-query:
+    name: Unread Shell Watch Query
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # The query a release check runs over a run's event store to list the shell commands
+      # Tamma could not read (scripts/unread-shell.py).
+      - name: Watch query tests
+        run: python3 -I scripts/test-unread-shell.py
+
   docs-link-audit:
     name: Docs Relative Link Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Verify Intra-Repo Relative Markdown Links
@@ -76,7 +157,10 @@ jobs:
 
   ts-contracts:
     name: TypeScript & Contracts Gate
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Check pnpm Workspace
@@ -102,9 +186,52 @@ jobs:
           pnpm test
           pnpm schemas:check
 
+  coverage:
+    name: Test coverage (macOS)
+    needs: changes
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - run: cargo install cargo-llvm-cov --version 0.9.3 --locked
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @tamma/desktop build
+      - name: Run Vitest with V8 coverage
+        run: pnpm coverage
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+      - name: Measure the workspace and Tauri host
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/coverage-rust.sh
+        env:
+          TMPDIR: /tmp
+      - name: Write coverage tables
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/coverage-summary.py >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: lcov-macos
+          path: |
+            target/coverage/*.lcov
+            target/coverage/typescript/lcov.info
+          if-no-files-found: error
+
   rust-workspace:
     name: Rust Build, Clippy & Tests
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Check Cargo Workspace
@@ -129,6 +256,20 @@ jobs:
             sudo apt-get install -y --no-install-recommends chromium-browser || sudo apt-get install -y --no-install-recommends chromium
           fi
           command -v google-chrome || command -v chromium || command -v chromium-browser
+      # A project's check command never runs a program from a folder anyone can write to (as on
+      # a person's computer, where tool folders are not world-writable). The runner image
+      # ships some world-writable tool folders, so make them private for the tests.
+      - name: Keep tool folders private
+        if: steps.check.outputs.has_cargo == 'true'
+        run: |
+          command -v node || true
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            if [ -d "$d" ] && [ -n "$(find "$d" -maxdepth 0 -perm -0002)" ]; then
+              echo "world-writable tool folder: $d"
+              sudo chmod o-w "$d"
+            fi
+          done
       - name: Format, Clippy & Test
         if: steps.check.outputs.has_cargo == 'true'
         env:
@@ -136,12 +277,74 @@ jobs:
           TAMMA_HEADLESS_ALLOW_NO_SANDBOX: "1"
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+      # #316: the Linux sandbox's escape tests must run, not skip. First as the runner comes
+      # (no bubblewrap: the Landlock + seccomp mechanism), then with bubblewrap installed and
+      # unprivileged user namespaces allowed, where the full level must pass too.
+      - name: Linux sandbox escape tests (both levels)
+        if: steps.check.outputs.has_cargo == 'true'
+        run: |
+          TAMMA_SANDBOX_REQUIRE=reduced cargo test -p tamma-sandbox --test linux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          # Ubuntu 24.04's default first (AppArmor restricting unprivileged user namespaces to
+          # bwrap): the full level, the turn's own network (a holder bwrap makes, joined with
+          # setns) and the agent's commands through the real launcher must work as they come.
+          echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+          TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
+          # The agent's commands through the real launcher under bubblewrap, including local
+          # servers and local connections across a turn's commands.
+          TAMMA_SANDBOX_REQUIRE_VERIFIED=1 cargo test -p tamma-providers --test agent_shell_commands
+
+  # tamma-shell-reader/1 ships as one static musl binary (release.yml): build it the same way and
+  # run the contract tests against that binary, not the debug build.
+  shell-reader-musl:
+    name: Shell Reader (static musl)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: shell-reader-musl
+      - name: Build the static reader and test it
+        env:
+          TAMMA_SHELL_READER_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/tamma-shell-reader
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p tamma-shell-reader
+          file "$TAMMA_SHELL_READER_BIN"
+          file "$TAMMA_SHELL_READER_BIN" | grep -Eq 'static(ally|-pie) linked'
+          if ldd "$TAMMA_SHELL_READER_BIN" 2>&1 | grep -q '=>'; then
+            echo "::error::tamma-shell-reader links shared libraries"
+            exit 1
+          fi
+          # Nothing that reaches the network or a database is in the reader.
+          if cargo tree --locked -p tamma-shell-reader -e normal --target x86_64-unknown-linux-musl --prefix none \
+              | grep -E '^(tokio|reqwest|hyper|rusqlite|libsqlite3-sys|rustls|ring|openssl|tamma-connectors|tamma-providers|tamma-store) '; then
+            echo "::error::tamma-shell-reader pulls in a network, provider or DB crate"
+            exit 1
+          fi
+          cargo test --locked -p tamma-shell-reader
 
   connectors-windows:
     name: Connector HTTPS (Windows)
+    needs: changes
+    # Windows on PRs only when Rust (platform) code changed; always on main.
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -149,36 +352,132 @@ jobs:
       - run: cargo test --locked -p tamma-connectors --lib http::https
       - run: cargo test --locked -p tamma-connectors --lib vault::windows_acl
       - run: cargo test --locked -p tamma-decide --test replay
+      # The sandboxed check-redirect relaxation of S1 is off here: the floor stays. A `/` after
+      # the verbatim scratch path can't be placed and is never Tamma's own state.
+      - run: cargo test --locked -p tamma-decide --test run_private_temp -- a_sandboxed_check_redirect_then_read_stays_in_the_run a_check_redirect_typed_with_a_slash_after_the_scratch_path_is_not_tammas_state a_check_that_runs_what_the_line_writes_after_it_still_floors_the_read an_unverified_sandbox_floors_the_check_redirect_and_says_so
+      - run: cargo test --locked -p tamma-decide --lib -- an_unplaceable_path_is_not_in_the_state_root_by_its_rebuilt_spelling a_slash_after_a_verbatim_prefix_is_part_of_the_name a_verbatim_path_that_cannot_be_parsed_is_kept_as_typed a_verbatim_path_is_recognised_on_every_os
 
   daemon-windows:
     name: Daemon & Core (Windows)
+    needs: changes
+    # Windows on PRs only when Rust (platform) code changed; always on main.
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked -p tamma-core -p tammad --all-targets -- -D warnings
+      - run: cargo clippy --locked -p tamma-core -p tammad -p tamma-context --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-core
       - run: cargo test --locked -p tammad --lib
+      # Store B on Windows: its lock, rename over an existing file, the no-op folder sync, the
+      # reparse-point open flag and the profile-ACL test; and B beside A in the daemon.
+      - run: cargo test --locked -p tamma-context
+      - run: cargo test --locked -p tammad --test context_store
+      # Windows tool lookup: install folders, PATHEXT, .cmd shims and their argument escaping.
+      - run: cargo test --locked -p tamma-providers --lib detect::tests::windows
+      # Every approval ask names why, including a generic shell that is not POSIX on Windows.
+      - run: cargo test --locked -p tamma-providers --lib approvals::ask_reasons
+      # ACP model lists: the Kimi Code replays and session catalogs, and the reason an account
+      # shows when its list is missing (never the agent's own words, in the log or the reason).
+      - run: cargo test --locked -p tamma-providers --test codex_and_acp acp_models
+      - run: cargo test --locked -p tamma-providers --lib -- model_metadata_tests probers::tests::an_acp_session
+      - run: cargo test --locked -p tamma-providers --test account_limits an_agents_error_text
+      # Removing an account waits for the model refresh working in its folder: a file still
+      # open there can't be deleted on Windows.
+      - run: cargo test --locked -p tamma-providers --lib -- --exact hub::account_reuse_tests::removal_waits_for_the_model_refresh_running_in_the_account_folder
+      - run: cargo test --locked -p tamma-providers --test hub_setup_contract -- --exact removal_checks_share_the_same_generation_as_the_account_folder
+      # A Desktop-launched daemon stops with its app on Windows (real binary, real parent).
+      - run: cargo test --locked -p tammad --test process_windows
+      # The command sandbox's AppContainer backend (#316): real AppContainer processes, Job
+      # Objects and ACEs in temp folders.
+      # TEST_PROFILES: Windows only starts processes in a registered AppContainer profile, so
+      # the spawn tests register profiles (in this throwaway runner's registry hive) and delete
+      # them; they skip on machines without it.
+      # REQUIRE_VERIFIED: a runner whose firewall lets the container reach loopback fails, never
+      # skips.
+      - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
+      - run: cargo test --locked -p tamma-sandbox -- --nocapture
+        env:
+          TAMMA_SANDBOX_TEST_PROFILES: "1"
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
+      # Headless Chrome over its DevTools pipe, never a port: the handle-list spawner (in the
+      # tamma-sandbox tests above), the CDP client, and the runner's real Chrome answering on
+      # `--remote-debugging-io-pipes` with no DevToolsActivePort written.
+      - run: cargo clippy --locked -p tamma-computer-use --all-targets -- -D warnings
+      - run: "cargo test --locked -p tamma-computer-use --lib browser::"
+      - run: cargo test --locked -p tamma-computer-use --test headless_pipe
+        env:
+          TAMMA_REQUIRE_HEADLESS_CHROME: "1"
+      # Tamma's own services refuse a caller without their secret on Windows, where agent
+      # commands run without an OS sandbox: the daemon's per-launch Desktop capability (none, or
+      # a wrong one), the gateway's pairing invitations and device keys, the sign-in callback's
+      # state, and the GitHub link ticket.
+      - run: cargo test --locked -p tammad --test governance_access
+      - run: cargo test --locked -p tamma-saqr --test lifecycle
+      - run: cargo test --locked -p tamma-connectors --lib juice::oauth
+      - run: cargo test --locked -p tamma-brain-client --test github_app
+      # No OS sandbox for agent commands on Windows: the shell suite asserts it (local servers
+      # unsupported, no verified turn, no launcher) rather than skipping.
+      - run: cargo test --locked -p tamma-providers --test agent_shell_commands
+        env:
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
 
-  desktop-tauri:
-    name: Desktop Host (${{ matrix.os }})
-    # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
-    # Windows runs too so the named-pipe client (cfg(windows)) is compiled and linted.
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  sandbox-macos:
+    name: Command Sandbox (macOS)
+    needs: changes
+    # macOS on PRs only when Rust (platform) code changed; always on main.
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Seatbelt end to end: self-test, confined spawns, the per-spawn report (#316).
+      - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
+      - run: cargo test --locked -p tamma-sandbox
+      # The agent's commands through the real launcher, and the local test server tickets
+      # (`net.listen.local`): only an approved, ticketed run of the exact command listens.
+      - run: cargo test --locked -p tamma-providers --test agent_shell_commands
+        env:
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
+
+  precommit-hook-windows:
+    name: Pre-commit secret check (Windows)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Install, chain and remove with Windows paths (LF only, quoted forward-slash path).
+      - run: cargo test --locked -p tamma-git --test secret_hook
+      # Real `git commit`s run the hook through Git for Windows' sh and the built tamma.exe.
+      - run: cargo test --locked -p tamma-cli --test hook_pre_commit
+
+  # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
+  # Two static jobs (not a matrix) so the Windows check is always created and
+  # reports as skipped when it doesn't run.
+  desktop-tauri-linux:
+    name: Desktop Host (ubuntu-latest)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Install Tauri Linux system deps
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -198,10 +497,85 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/src-tauri
+          workspaces: |
+            apps/desktop/src-tauri
+            . -> target
+      # As in the Rust job: a check never runs a program from a world-writable folder.
+      - name: Keep tool folders private
+        run: |
+          command -v node || true
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            if [ -d "$d" ] && [ -n "$(find "$d" -maxdepth 0 -perm -0002)" ]; then
+              echo "world-writable tool folder: $d"
+              sudo chmod o-w "$d"
+            fi
+          done
       - name: Format, Clippy & Test (incl. live socket round-trip)
         working-directory: apps/desktop/src-tauri
         run: |
           cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      # The desktop host against a real tammad process, not one started inside the test.
+      - name: Smoke test against a real tammad
+        run: |
+          cargo build --locked -p tammad --bin tammad
+          scripts/ci/real-tammad-smoke.sh
+
+  desktop-tauri-windows:
+    name: Desktop Host (windows-latest)
+    # Builds so the named-pipe client (cfg(windows)) is compiled and linted:
+    # always on main, and on PRs when Rust (platform) code changed.
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Build frontend (generate_context! embeds ../dist)
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @tamma/desktop build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            apps/desktop/src-tauri
+            . -> target
+      # Tamma drops folders other accounts can change from the PATH it gives the programs it
+      # starts. The runner's tool cache is one (under C:\, Authenticated Users may modify it),
+      # so the fake provider's `python` and the fixture checks' `node` run from per-user copies,
+      # as a person's installs in Program Files or their profile would.
+      - name: Run node and python from per-user folders
+        shell: pwsh
+        run: |
+          foreach ($tool in 'node', 'python') {
+            $from = Split-Path (Get-Command $tool).Source
+            # Already in the runner's profile: nothing to copy.
+            if ($from -like "$env:USERPROFILE*") { continue }
+            $to = Join-Path $env:LOCALAPPDATA "Tamma CI\$tool"
+            Copy-Item $from $to -Recurse
+            $to >> $env:GITHUB_PATH
+          }
+      - name: Format, Clippy & Test (incl. live socket round-trip)
+        working-directory: apps/desktop/src-tauri
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      # The desktop host against a real tammad process, not one started inside the test.
+      - name: Smoke test against a real tammad
+        run: |
+          cargo build --locked -p tammad --bin tammad
+          scripts/ci/real-tammad-smoke.sh

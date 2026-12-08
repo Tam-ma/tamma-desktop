@@ -3,6 +3,7 @@
   change in plain words and Tamma proposes it in chat (the former Ask Tamma page).
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { startFailureMessage } from "../../ipc/transport";
   import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
@@ -41,7 +42,7 @@
   <div class="flex items-center gap-2">
     <div class="relative min-w-0 flex-1">
       <Icon name="sparkles" size={13} class="pointer-events-none absolute top-1/2 start-2.5 -translate-y-1/2 text-faint" />
-      <input
+      <input {...plainText}
         class="field !h-8 !ps-8 text-xs"
         placeholder={i18n.t("settings.describeChange")}
         aria-label={i18n.t("settings.describeChange")}

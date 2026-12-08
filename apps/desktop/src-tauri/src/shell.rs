@@ -2,11 +2,11 @@
 //! navigation guard that keeps remote content out of the privileged webview.
 
 use crate::ipc::{self, BridgeState, MenuAction, ShellEvent};
-use crate::lifecycle::{CloseBehavior, LifecycleEvent};
+use crate::lifecycle::LifecycleEvent;
 #[cfg(target_os = "macos")]
 use tauri::menu::Submenu;
 use tauri::menu::{IsMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Manager, RunEvent, Runtime, Window, WindowEvent};
 use url::Url;
 
@@ -29,7 +29,6 @@ pub fn navigation_guard<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
 
 /// Actions exposed by the tray icon.
 fn tamma_items<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Vec<MenuItemKind<R>>> {
-    use MenuAction as A;
     let item = |a: MenuAction| -> tauri::Result<MenuItemKind<R>> {
         Ok(MenuItemKind::MenuItem(MenuItem::with_id(
             manager,
@@ -44,6 +43,14 @@ fn tamma_items<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Vec<Menu
             manager,
         )?))
     };
+    tray_items_with(item, sep)
+}
+
+fn tray_items_with<T, E>(
+    item: impl Fn(MenuAction) -> Result<T, E>,
+    sep: impl Fn() -> Result<T, E>,
+) -> Result<Vec<T>, E> {
+    use MenuAction as A;
     Ok(vec![
         item(A::Open)?,
         item(A::NewWorkflow)?,
@@ -58,7 +65,11 @@ fn as_refs<R: Runtime>(items: &[MenuItemKind<R>]) -> Vec<&dyn IsMenuItem<R>> {
     items.iter().map(|i| i as &dyn IsMenuItem<R>).collect()
 }
 
-fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
+pub(crate) fn on_menu_event<R: Runtime>(app: &AppHandle<R>, event: tauri::menu::MenuEvent) {
+    on_menu(app, event.id().as_ref());
+}
+
+pub(crate) fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
     let Some(action) = MenuAction::from_id(id) else {
         return;
     };
@@ -138,10 +149,69 @@ fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// macOS keeps the app icon it has always used; elsewhere a small dedicated
+/// image so the tray never depends on which bundle icon became the default.
+fn tray_icon<R: Runtime>(app: &App<R>) -> Option<tauri::image::Image<'_>> {
+    if cfg!(target_os = "macos") {
+        app.default_window_icon().cloned()
+    } else {
+        Some(tauri::include_image!("icons/32x32.png"))
+    }
+}
+
+/// Outside macOS, a left click or double click on the tray icon opens Tamma.
+fn opens_window_on_tray_event(mac: bool, event: &TrayIconEvent) -> bool {
+    !mac && matches!(
+        event,
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } | TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        }
+    )
+}
+
+fn install_native_menus<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
+    // Tray status is generic: never prompt/code content (D5-1 AC4).
+    let tray_items = tamma_items(app)?;
+    let menu = Menu::with_items(app, &as_refs(&tray_items))?;
+    // macOS opens the menu on left click; Windows and Linux follow their own
+    // convention: left click opens Tamma, right click shows the menu.
+    let mut tray = TrayIconBuilder::with_id("tamma-tray")
+        .tooltip("Tamma")
+        .menu(&menu)
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
+        .on_tray_icon_event(|tray, event| {
+            if opens_window_on_tray_event(cfg!(target_os = "macos"), &event) {
+                ipc::show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = tray_icon(app) {
+        tray = tray.icon(icon);
+    }
+    // The in-app actions remain available on desktops without a tray, and
+    // closing the window then quits instead of hiding Tamma out of reach.
+    match tray.build(app) {
+        Ok(_) => app.state::<BridgeState>().set_tray_available(true),
+        Err(e) => eprintln!("tray unavailable on this desktop: {e}"),
+    }
+    configure_window_menu(app)
+}
+
 pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Error>> {
+    setup_with_menus(app, install_native_menus)
+}
+
+pub(crate) fn setup_with_menus<R: Runtime>(
+    app: &mut App<R>,
+    install_menus: impl FnOnce(&App<R>) -> tauri::Result<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     app.state::<BridgeState>().load_preferences(&handle);
-    app.on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+    app.on_menu_event(on_menu_event);
 
     // Attach to a running tammad in the background so the first paint never
     // waits on the socket; the UI's `daemon_status` joins this same attempt.
@@ -155,27 +225,28 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
         });
     }
 
-    // Tray status is generic: never prompt/code content (D5-1 AC4).
-    let tray_items = tamma_items(app)?;
-    let menu = Menu::with_items(app, &as_refs(&tray_items))?;
-    let mut tray = TrayIconBuilder::with_id("tamma-tray")
-        .tooltip("Tamma")
-        .menu(&menu)
-        .show_menu_on_left_click(true);
-    if let Some(icon) = app.default_window_icon().cloned() {
-        tray = tray.icon(icon);
+    install_menus(app)?;
+    // Windows: the taskbar and Alt+Tab icon come from the app icon, not the shell's cache.
+    if let Some(window) = app.get_webview_window("main") {
+        crate::taskbar_identity::set_window_icons(&window);
     }
-    // The in-app actions remain available on desktops without a tray.
-    if let Err(e) = tray.build(app) {
-        eprintln!("tray unavailable on this desktop: {e}");
-    }
-    configure_window_menu(app)?;
+    crate::taskbar_identity::refresh_shell_icons_once(
+        app.path().app_config_dir().ok(),
+        app.package_info().version.to_string(),
+    );
 
     {
         use tauri_plugin_deep_link::DeepLinkExt;
+        // Only the copy on the default home claims `tamma://`; another home's copy (the
+        // benchmark build) runs alongside it and must not redirect the person's links.
         #[cfg(any(windows, target_os = "linux"))]
-        if let Err(e) = app.deep_link().register_all() {
-            eprintln!("tamma:// registration failed: {e}");
+        if crate::single_instance::is_default_home(
+            std::env::var("TAMMA_HOME").ok().as_deref(),
+            crate::daemon_link::user_home().as_deref(),
+        ) {
+            if let Err(e) = app.deep_link().register_all() {
+                eprintln!("tamma:// registration failed: {e}");
+            }
         }
         let h = handle.clone();
         app.deep_link().on_open_url(move |event| {
@@ -193,14 +264,17 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// Second launches (and their deep links, forwarded by the single-instance
-/// plugin's `deep-link` feature) focus the existing instance.
+/// Second launches on the same Tamma home (their deep links already handed to the
+/// deep-link plugin by [`crate::single_instance`]) focus the existing instance.
 pub fn on_second_instance<R: Runtime>(app: &AppHandle<R>, _argv: Vec<String>, _cwd: String) {
     ipc::show_main_window(app);
 }
 
 /// Intercept the native close button before the webview disappears.
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+        crate::taskbar_identity::release_window_icons();
+    }
     if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
         let app = window.app_handle();
         let tokens = app.state::<BridgeState>().remember_drop(paths);
@@ -214,17 +288,19 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
             return;
         };
         api.prevent_close();
-        if background_on_close(cfg!(target_os = "macos"), state.close_behavior()) {
+        if state.background_on_close() {
             let _ = state.apply(app, LifecycleEvent::WindowCloseRequested);
+            // Closing to the background is not quitting: a quit prompt left open would hold
+            // automatic restarts forever.
+            if let Some(link) = app.try_state::<std::sync::Arc<crate::daemon_link::DaemonLink>>() {
+                link.quit_dismissed();
+            }
+            ipc::emit(app, &ShellEvent::QuitPromptClosed);
             let _ = window.hide();
         } else {
             tauri::async_runtime::spawn(ipc::request_quit(app.clone(), None));
         }
     }
-}
-
-fn background_on_close(mac: bool, setting: CloseBehavior) -> bool {
-    setting == CloseBehavior::Background || (mac && setting == CloseBehavior::Platform)
 }
 
 pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
@@ -248,14 +324,36 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn close_uses_platform_default_or_background_preference() {
-        assert!(background_on_close(true, CloseBehavior::default()));
-        assert!(!background_on_close(false, CloseBehavior::default()));
-        for mac in [false, true] {
-            assert!(background_on_close(mac, CloseBehavior::Background));
-            assert!(!background_on_close(mac, CloseBehavior::Quit));
+    fn click(button: MouseButton, button_state: MouseButtonState) -> TrayIconEvent {
+        TrayIconEvent::Click {
+            id: "tamma-tray".into(),
+            position: tauri::PhysicalPosition::default(),
+            rect: tauri::Rect::default(),
+            button,
+            button_state,
         }
+    }
+
+    #[test]
+    fn left_click_opens_tamma_outside_macos_only() {
+        let left = click(MouseButton::Left, MouseButtonState::Up);
+        assert!(opens_window_on_tray_event(false, &left));
+        assert!(!opens_window_on_tray_event(true, &left));
+        assert!(!opens_window_on_tray_event(
+            false,
+            &click(MouseButton::Left, MouseButtonState::Down)
+        ));
+        assert!(!opens_window_on_tray_event(
+            false,
+            &click(MouseButton::Right, MouseButtonState::Up)
+        ));
+        let double = TrayIconEvent::DoubleClick {
+            id: "tamma-tray".into(),
+            position: tauri::PhysicalPosition::default(),
+            rect: tauri::Rect::default(),
+            button: MouseButton::Left,
+        };
+        assert!(opens_window_on_tray_event(false, &double));
     }
 
     fn u(s: &str) -> Url {
@@ -420,5 +518,44 @@ mod tests {
         assert!(!csp.contains("unsafe-eval"));
         assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
         assert_eq!(conf["app"]["withGlobalTauri"], false);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tray_menu_orders_named_actions_and_separates_quit() {
+    let items = tray_items_with(|action| Ok(Some(action.id())), || Ok::<_, ()>(None)).unwrap();
+    assert_eq!(
+        items,
+        [
+            Some("open"),
+            Some("new_workflow"),
+            Some("settings"),
+            Some("check_updates"),
+            None,
+            Some("quit_ui")
+        ]
+    );
+    assert_eq!(
+        tray_items_with(|action| Ok(Some(action.id())), || Err("separator")),
+        Err("separator")
+    );
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn tray_uses_the_bundle_image_on_macos_and_the_small_icon_on_linux() {
+    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+    context.set_default_window_icon(Some(tauri::image::Image::new_owned(
+        vec![1, 2, 3, 255],
+        1,
+        1,
+    )));
+    let app = tauri::test::mock_builder().build(context).unwrap();
+    let icon = tray_icon(&app).unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(icon.rgba(), [1, 2, 3, 255]);
+    } else {
+        assert_eq!((icon.width(), icon.height()), (32, 32));
     }
 }

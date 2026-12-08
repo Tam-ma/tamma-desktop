@@ -6,13 +6,16 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-#[cfg(test)]
-use std::sync::OnceLock;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Environment marker injected into every provider/agent process launched by `tammad`.
 /// Governance CLI commands refuse to execute whenever this marker is present, regardless of TTY.
 pub const AGENT_SESSION_ENV: &str = "TAMMA_AGENT_SESSION";
+
+/// Per pid: how many guards hold it, and the provider turn it was started for.
+type PidEntries = HashMap<u32, (usize, Option<String>)>;
 
 /// Refcounted registry of live provider/agent child OS process IDs.
 ///
@@ -21,12 +24,34 @@ pub const AGENT_SESSION_ENV: &str = "TAMMA_AGENT_SESSION";
 /// Intentionally does NOT implement `Default` (and exposes no global fallback outside `#[cfg(test)]`)
 /// so any new spawn site that forgets to thread the daemon's registry fails to compile instead of
 /// failing open.
-/// Per pid: how many guards hold it, and the provider turn it was started for.
-type PidEntries = HashMap<u32, (usize, Option<String>)>;
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentPidRegistry {
     pids: Arc<Mutex<PidEntries>>,
+    /// Set by the first [`ensure_sealed`](Self::ensure_sealed) (every launch calls it) and
+    /// never cleared, even when sealing failed.
+    ever: Arc<AtomicBool>,
+    /// The seal hook succeeded (or none is set): later launches skip it.
+    sealed: Arc<AtomicBool>,
+    seal_lock: Arc<Mutex<()>>,
+    seal_hook: Arc<OnceLock<SealHook>>,
+    /// Lets a caller stop new launches for a moment ([`hold_launches`](Self::hold_launches)).
+    gate: Arc<LaunchGate>,
+    /// False for the [`for_quiet_checks`](Self::for_quiet_checks) view: its launches are
+    /// tracked like any other but never seal, and never count as an agent having run.
+    seals: bool,
+}
+
+type SealHook = Box<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+
+impl std::fmt::Debug for AgentPidRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentPidRegistry")
+            .field("pids", &self.pids)
+            .field("ever_registered", &self.ever_registered())
+            .field("sealed", &self.sealed.load(Ordering::SeqCst))
+            .field("seals", &self.seals)
+            .finish_non_exhaustive()
+    }
 }
 
 thread_local! {
@@ -62,7 +87,75 @@ impl AgentPidRegistry {
     pub fn new() -> Self {
         Self {
             pids: Arc::new(Mutex::new(HashMap::new())),
+            ever: Arc::new(AtomicBool::new(false)),
+            sealed: Arc::new(AtomicBool::new(false)),
+            seal_lock: Arc::new(Mutex::new(())),
+            seal_hook: Arc::new(OnceLock::new()),
+            gate: Arc::default(),
+            seals: true,
         }
+    }
+
+    /// The same registry for a quiet check Tamma runs itself (a sign-in status command, a
+    /// model list, a version check): no model, no prompt, no tools. Its processes are tracked
+    /// (an agent check refuses them and their children while they run), but launching one
+    /// never seals an unattended data folder nor counts as an agent having run. Never hand
+    /// this view to anything that starts a turn, an agent or a terminal.
+    pub fn for_quiet_checks(&self) -> Self {
+        Self {
+            seals: false,
+            ..self.clone()
+        }
+    }
+
+    /// Whether launches through this handle seal (false only for
+    /// [`for_quiet_checks`](Self::for_quiet_checks)).
+    pub fn seals(&self) -> bool {
+        self.seals
+    }
+
+    /// Whether an agent launch or provider turn has ever begun here (live or since ended).
+    pub fn ever_registered(&self) -> bool {
+        self.ever.load(Ordering::SeqCst)
+    }
+
+    /// Sets the step [`ensure_sealed`](Self::ensure_sealed) runs before the first launch (at
+    /// most one; later calls are ignored). Set it before anything can launch.
+    pub fn set_seal_hook(&self, hook: impl Fn() -> std::io::Result<()> + Send + Sync + 'static) {
+        let _ = self.seal_hook.set(Box::new(hook));
+    }
+
+    /// The pre-launch step every agent process, terminal and provider turn takes **before**
+    /// it starts: the first call runs the seal hook (an unattended data folder closes its
+    /// setup); later calls return at once. On `Err` nothing may launch, and the next launch
+    /// tries again.
+    ///
+    /// A no-op on the [`for_quiet_checks`](Self::for_quiet_checks) view.
+    ///
+    /// While a [`LaunchHold`] is held this waits for it to be released, so nothing launches
+    /// while something that must not race a launch (clearing a tool's cache) runs.
+    pub fn ensure_sealed(&self) -> std::io::Result<()> {
+        self.gate.admit();
+        self.seal()
+    }
+
+    fn seal(&self) -> std::io::Result<()> {
+        if !self.seals {
+            return Ok(());
+        }
+        self.ever.store(true, Ordering::SeqCst);
+        if self.sealed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let _guard = self.seal_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if self.sealed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Some(hook) = self.seal_hook.get() {
+            hook()?;
+        }
+        self.sealed.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Returns a process-global registry for unit tests inside `tamma-core`.
@@ -76,14 +169,38 @@ impl AgentPidRegistry {
     /// guard is dropped.
     pub fn register(&self, pid: u32) -> AgentPidGuard {
         let turn = CURRENT_TURN.with(|c| c.borrow().clone());
-        let mut map = self.pids.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = map.entry(pid).or_insert((0, None));
-        entry.0 += 1;
-        if turn.is_some() {
-            entry.1 = turn;
+        {
+            let mut map = self.pids.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = map.entry(pid).or_insert((0, None));
+            entry.0 += 1;
+            if turn.is_some() {
+                entry.1 = turn;
+            }
         }
+        // Backstop for a launch that skipped the pre-launch step: the PID is already tracked,
+        // and `ever` is set even if sealing fails here, which keeps setup refused in memory.
+        // The process already runs, so this never waits for a launch hold.
+        self.gate.note_launch();
+        let _ = self.seal();
         AgentPidGuard {
             pid,
+            registry: self.clone(),
+        }
+    }
+
+    /// Stops new launches until the returned hold is dropped: every launch's pre-launch step
+    /// ([`ensure_sealed`](Self::ensure_sealed)) waits. Holds are taken one at a time.
+    pub fn hold_launches(&self) -> LaunchHold {
+        let mut state = self.gate.lock();
+        while state.held {
+            state = self
+                .gate
+                .changed
+                .wait(state)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        state.held = true;
+        LaunchHold {
             registry: self.clone(),
         }
     }
@@ -113,6 +230,67 @@ impl AgentPidRegistry {
             .keys()
             .copied()
             .collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct LaunchGate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    held: bool,
+    /// When a launch last passed its pre-launch step.
+    last_launch: Option<Instant>,
+}
+
+impl LaunchGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Waits out a hold, then notes the launch.
+    fn admit(&self) {
+        let mut state = self.lock();
+        while state.held {
+            state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+        state.last_launch = Some(Instant::now());
+    }
+
+    fn note_launch(&self) {
+        self.lock().last_launch = Some(Instant::now());
+    }
+}
+
+/// While held, nothing new launches through the registry (see
+/// [`AgentPidRegistry::hold_launches`]).
+#[derive(Debug)]
+pub struct LaunchHold {
+    registry: AgentPidRegistry,
+}
+
+impl LaunchHold {
+    /// Whether no provider or agent process runs and none started within `settle`. A launch
+    /// registers its process right after its pre-launch step; `settle` covers that gap, so a
+    /// launch that passed the step just before the hold still counts as running.
+    pub fn idle(&self, settle: Duration) -> bool {
+        let recent = self
+            .registry
+            .gate
+            .lock()
+            .last_launch
+            .is_some_and(|at| at.elapsed() < settle);
+        !recent && self.registry.snapshot().is_empty()
+    }
+}
+
+impl Drop for LaunchHold {
+    fn drop(&mut self) {
+        self.registry.gate.lock().held = false;
+        self.registry.gate.changed.notify_all();
     }
 }
 
@@ -183,6 +361,115 @@ mod tests {
     }
 
     #[test]
+    fn sealing_runs_once_before_launch_and_fails_closed() {
+        use std::sync::atomic::AtomicUsize;
+        let reg = AgentPidRegistry::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(true));
+        let (r, f) = (runs.clone(), fail.clone());
+        reg.set_seal_hook(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+            if f.load(Ordering::SeqCst) {
+                Err(std::io::Error::other("disk full"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(!reg.ever_registered());
+        // A failed seal refuses the launch, yet counts as a launch attempt.
+        assert!(reg.ensure_sealed().is_err());
+        assert!(reg.ever_registered());
+        fail.store(false, Ordering::SeqCst);
+        reg.ensure_sealed().unwrap();
+        reg.clone().ensure_sealed().unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        drop(reg.register(4_000_003));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn register_tracks_the_pid_before_the_seal_hook_runs() {
+        let reg = AgentPidRegistry::new();
+        let seen = Arc::new(Mutex::new(None));
+        let (r, s) = (reg.clone(), seen.clone());
+        reg.set_seal_hook(move || {
+            *s.lock().unwrap() = Some(r.contains(4_000_004));
+            Ok(())
+        });
+        let guard = reg.register(4_000_004);
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+        drop(guard);
+        assert!(reg.ever_registered());
+    }
+
+    #[test]
+    fn quiet_checks_are_tracked_but_never_seal() {
+        use std::sync::atomic::AtomicUsize;
+        let reg = AgentPidRegistry::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        reg.set_seal_hook(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let quiet = reg.for_quiet_checks();
+        assert!(!quiet.seals() && reg.seals());
+        quiet.ensure_sealed().unwrap();
+        let guard = quiet.register(4_000_005);
+        // Tracked in the shared registry: an agent check refuses the process and its children.
+        assert!(reg.contains(4_000_005));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert!(!reg.ever_registered());
+        drop(guard);
+        assert!(!reg.contains(4_000_005));
+        // The full registry still seals on the first real launch.
+        drop(reg.register(4_000_006));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(reg.ever_registered());
+    }
+
+    #[test]
+    fn a_launch_hold_stops_new_launches_and_sees_recent_ones() {
+        let reg = AgentPidRegistry::new();
+        let settle = Duration::from_secs(60);
+        {
+            let hold = reg.hold_launches();
+            assert!(hold.idle(settle), "nothing ran yet");
+            // A process that already started registers without waiting, and counts.
+            let guard = reg.register(4_000_010);
+            assert!(!hold.idle(settle));
+            drop(guard);
+            assert!(!hold.idle(settle), "it started within the settle time");
+            assert!(hold.idle(Duration::ZERO));
+            // A new launch waits until the hold is released.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let launcher = reg.clone();
+            let waiting = std::thread::spawn(move || {
+                launcher.ensure_sealed().unwrap();
+                tx.send(()).unwrap();
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+            // A second hold waits for the first too.
+            let (htx, hrx) = std::sync::mpsc::channel();
+            let holder = reg.clone();
+            let second = std::thread::spawn(move || {
+                let _hold = holder.hold_launches();
+                htx.send(()).unwrap();
+            });
+            assert!(hrx.recv_timeout(Duration::from_millis(200)).is_err());
+            drop(hold);
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            hrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            waiting.join().unwrap();
+            second.join().unwrap();
+        }
+        assert!(
+            !reg.hold_launches().idle(settle),
+            "the launch was just admitted"
+        );
+    }
+
+    #[test]
     fn separate_registries_are_isolated() {
         let reg_a = AgentPidRegistry::new();
         let reg_b = AgentPidRegistry::new();
@@ -209,3 +496,17 @@ mod tests {
         assert_eq!(reg.turn_of(pid), None);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn global_helpers_share_the_guard_registration() {
+    let guard = register(4_100_003);
+    assert!(contains(guard.pid()));
+    assert!(snapshot().contains(&guard.pid()));
+    drop(guard);
+    assert!(!contains(4_100_003));
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/interrupted_registration.rs"]
+mod interrupted_registration;

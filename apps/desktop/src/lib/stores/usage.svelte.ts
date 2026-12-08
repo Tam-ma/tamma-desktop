@@ -9,13 +9,16 @@
  * price book stays canonical for its own ledger).
  */
 import type { ProviderAccount } from "../ipc/types";
-import { normalizeBudget, normalizeQuotaSnapshot, poolLimits, type LedgerBuckets, type LimitAccount, type ProviderPool } from "../usage/limits";
+import { normalizeBudget, normalizeQuotaSnapshot, poolLimits, type LedgerBuckets, type LimitAccount, type ProviderPool, type QuotaReading } from "../usage/limits";
 import { loadOverrides, sanitizeOverrides, saveOverrides, type PriceOverride } from "../usage/model";
 import { normalizeTotals, type TotalsQuery, type TotalsResult } from "../usage/turn-costs";
 import { daemon, type DaemonStore } from "./daemon.svelte";
 
 const MAX_ACTIVE_PROBES = 3;
 export const AUTO_CHECK_MS = 5 * 60_000;
+
+/** What Try again found: back, still out, asked too soon (once a minute), or could not ask. */
+export type TryAgainResult = "back" | "still_out" | "too_soon" | "failed" | "resumed_work" | "next_task";
 
 /** Projected account (event-sourced meters) → limit account, when no snapshot is available. */
 export function fromProjected(a: ProviderAccount): LimitAccount {
@@ -42,6 +45,7 @@ export function fromProjected(a: ProviderAccount): LimitAccount {
     stale: false,
     unavailable: a.live.pct === null && a.passive.pct === null,
     checkedAt: a.live.observedAt,
+    limit: a.limit ?? null,
   };
 }
 
@@ -60,6 +64,9 @@ export class UsageStore {
   error = $state<string | null>(null);
   checkedAt = $state<number | null>(null);
   overrides = $state<Record<string, PriceOverride>>({});
+  /** Try again in progress, and its last answer, per account. */
+  trying = $state<Record<string, boolean>>({});
+  tried = $state<Record<string, TryAgainResult>>({});
 
   /** Snapshot accounts, or the projected accounts until the first reading lands. */
   accounts: LimitAccount[] = $derived.by(() => this.snapshot ?? this.daemon.state.accounts.map(fromProjected));
@@ -101,9 +108,9 @@ export class UsageStore {
   }
 
   /** Account timestamps come from the service. Request order breaks ties on the same reading. */
-  private freshest(row: LimitAccount, previous: LimitAccount | undefined, sequence: number): LimitAccount {
+  private freshest(row: QuotaReading, previous: LimitAccount | undefined, sequence: number): LimitAccount {
     if (previous) {
-      const generationDelta = (row.credentialGeneration ?? 0) - (previous.credentialGeneration ?? 0);
+      const generationDelta = row.credentialGeneration - (previous.credentialGeneration ?? 0);
       const timeDelta = (row.checkedAt ?? 0) - (previous.checkedAt ?? 0);
       const order = generationDelta || timeDelta || sequence - (this.applied.get(row.id) ?? 0);
       if (order < 0) return previous;
@@ -143,6 +150,34 @@ export class UsageStore {
       if (budget.status === "fulfilled") this.ledger = normalizeBudget(budget.value);
     } finally {
       if (generation === this.generation) this.loading = false;
+    }
+  }
+
+  /**
+   * Try again: asks whether an out-of-usage account is back — its quiet usage read; for an API
+   * account one tiny request; for a CLI or agent tool no request at all: the oldest work
+   * waiting on it runs as the check (`resumed_work`), or the next task will (`next_task`).
+   * At most once a minute. Work waiting on it resumes when it is back.
+   */
+  async tryAgain(id: string): Promise<TryAgainResult> {
+    const generation = this.generation;
+    this.trying[id] = true;
+    try {
+      const raw = (await this.daemon.request("daemon_call", { op: { op: "limits_try_again", instance_id: id } })) as Record<string, unknown> | null;
+      if (generation !== this.generation) return "failed";
+      const status = raw?.["status"];
+      const result: TryAgainResult =
+        status === "next_task"
+          ? raw?.["resumed"] ? "resumed_work" : "next_task"
+          : status === "back" || status === "still_out" || status === "too_soon" ? status : "failed";
+      this.tried[id] = result;
+      await this.refresh({ force: true });
+      return result;
+    } catch {
+      if (generation === this.generation) this.tried[id] = "failed";
+      return "failed";
+    } finally {
+      if (generation === this.generation) delete this.trying[id];
     }
   }
 
@@ -199,11 +234,9 @@ export class UsageStore {
 
   /** Read immediately on connection and then every five to ten minutes while connected. */
   startChecks(): () => void {
-    let stopped = false;
     let running = false;
     let timer: ReturnType<typeof setTimeout>;
     const tick = () => {
-      if (stopped) return;
       if (!running) {
         running = true;
         void this.checkAll().finally(() => { running = false; });
@@ -211,7 +244,7 @@ export class UsageStore {
       timer = setTimeout(tick, AUTO_CHECK_MS * (1 + Math.random()));
     };
     tick();
-    return () => { stopped = true; clearTimeout(timer); this.reset(); };
+    return () => { clearTimeout(timer); this.reset(); };
   }
 
   /** Per-turn usage and API-equivalent cost totals (`provider.usage.totals`), read as stored. */
@@ -251,6 +284,8 @@ export class UsageStore {
     this.applied.clear();
     this.checking = {};
     this.failures = {};
+    this.trying = {};
+    this.tried = {};
     this.snapshot = null;
     this.ledger = null;
     this.checkedAt = null;

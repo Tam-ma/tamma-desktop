@@ -4,6 +4,7 @@
  * `config.*`, `import.*`, …) so the UI's normalizers run identically against
  * demo and live data. Only used while tammad is not attached; always labelled.
  */
+import { tutorialLevelsReply } from "./tutorial-matrix";
 import type { DaemonOp } from "../../lib/ipc/daemon-ops";
 import { encodeB64 } from "../../lib/ipc/daemon-ops";
 import { TransportError } from "../../lib/ipc/transport";
@@ -11,6 +12,12 @@ import type { DaemonSnapshot, DiffLine, LawhDecision } from "../../lib/ipc/types
 import { DemoConnectors } from "./demo-connectors";
 import { DemoBrain } from "./demo-brain";
 import { DemoProviders } from "./demo-providers";
+import { DemoRequirements } from "./demo-requirements";
+import { DemoDevruns } from "./demo-devruns";
+
+/** Hosted Lawh origins in the demo (never contacted; the screenshot tool serves the frame). */
+export const DEMO_LAWH_APP = "https://lawh.example.invalid";
+export const DEMO_LAWH_CONTENT = "https://content.lawh.example.invalid";
 
 const HOUR = 3_600_000;
 /** The demo host connection id (stands in for the desktop's tammad connection). */
@@ -38,6 +45,26 @@ function lineToRow(l: DiffLine): Record<string, unknown> {
   return { kind: l.kind === "add" ? "add" : l.kind === "del" ? "delete" : "context", old_line: l.oldNo, new_line: l.newNo, text: l.text };
 }
 
+interface DemoPrompt { role: string; action: string; body: string; stages: string[] }
+const DEMO_PROMPT_COMMIT = "98f49c762dc363f56b204a7af06128138c36603e";
+const demoPrompt = (role: string, action: string, stages: string[], text: string): DemoPrompt => ({
+  role,
+  action,
+  stages,
+  body: `---\nvariables: role\nmaxTokens: 8192\nversion: 1\n---\n${text}\n`,
+});
+const DEMO_PROMPTS: readonly DemoPrompt[] = [
+  demoPrompt("product_owner", "triage-intake", ["triage"], "You are a {{role}} triaging an incoming request."),
+  demoPrompt("architect", "plan-system-design", ["plan"], "You are a {{role}} designing the change."),
+  demoPrompt("tester", "write-tests", ["test"], "You are a {{role}} writing tests."),
+  demoPrompt("developer", "implement-feature", ["implement"], "You are a {{role}} implementing a feature."),
+  demoPrompt("developer", "implement-fix", ["implement"], "You are a {{role}} implementing a bug fix."),
+  demoPrompt("senior_developer", "code-review", ["review"], "You are a {{role}} reviewing a change."),
+  demoPrompt("tech_writer", "write-user-docs", ["docs"], "You are a {{role}} writing user docs."),
+  demoPrompt("product_owner", "review-acceptance", ["accept"], "You are a {{role}} checking acceptance."),
+  demoPrompt("developer", "_system", [], "You are an expert software developer."),
+];
+
 export class DemoOps {
   private terminals: DemoTerminal[] = [];
   private nextTerm = 1;
@@ -51,12 +78,30 @@ export class DemoOps {
   private generation = 4;
   private answerSeqCounter = 0;
   private localConfig = new Map<string, unknown>();
+  /** Settings → Automation → Prompts: your own prompt edits (user layer), by `role/action`. */
+  private promptEdits = new Map<string, string>();
+  /** Per-project prompt edits Tamma keeps in its own settings, by `repo\0role/action`. */
+  private projectPromptEdits = new Map<string, string>();
+  /** `project.jev_reasoning` per project (off by default). */
+  readonly jevReasoning = new Map<string, boolean>();
   private decisionKeyPresent = false;
+  private juiceConnected = false;
   private decisionKeyLast4: string | null = null;
+  private localServerOn = true;
   private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
+  private providerTurns = new Map<string, {
+    turn_id: string;
+    workflow_id: string;
+    project_id: string | null;
+    sub_thread_id: string | null;
+    started_at_ms: number;
+    finished_at_ms: number | null;
+  }>();
   private readonly connectors: DemoConnectors;
   private readonly providers: DemoProviders;
   private readonly brain: DemoBrain;
+  private readonly requirements: DemoRequirements;
+  private readonly devruns: DemoDevruns;
 
   constructor(
     private readonly state: () => DaemonSnapshot,
@@ -70,6 +115,8 @@ export class DemoOps {
     this.connectors = new DemoConnectors(now);
     this.providers = new DemoProviders(now);
     this.brain = new DemoBrain(now);
+    this.requirements = new DemoRequirements(now);
+    this.devruns = new DemoDevruns(now);
   }
 
   private makeTerminal(program: string, cwd: string, worktreeId: string | null, holder: number | null): DemoTerminal {
@@ -107,7 +154,27 @@ export class DemoOps {
   handle(op: DaemonOp): unknown {
     switch (op.op) {
       case "worktree_list":
-        return { worktrees: [{ worktree_id: "wt-d5-1", branch: "feat/d5-1-tauri2-svelte5-shell", generation: this.generation, ownership_state: "active", workflow_id: "wf-d5-1" }] };
+        return {
+          worktrees: [
+            {
+              worktree_id: "wt-d5-1",
+              branch: "feat/d5-1-tauri2-svelte5-shell",
+              generation: this.generation,
+              ownership_state: "active",
+              workflow_id: "wf-d5-1",
+              dirty: true,
+              ahead: 2,
+              behind: 0,
+              size_bytes: 1_450_000,
+              size_approximate: false,
+              project_id: "tamma-desktop",
+              thread_id: null,
+              run_id: "wf-d5-1",
+              pr_number: 2,
+              pr_url: "https://github.com/Tam-ma/tamma-desktop/pull/2",
+            },
+          ],
+        };
       case "diff_page":
         return this.diffPage(op.checkpoint_id ?? "", op.cursor?.row ?? 0, op.max_rows ?? 400);
       case "checkpoint_restore": {
@@ -202,17 +269,62 @@ export class DemoOps {
       }
       case "quota_snapshot":
         return this.quotaSnapshot();
+      // The demo has no sign-ins on this computer to offer.
+      case "provider_signins_detect":
+        return { sign_ins: [] };
       case "provider_account_list":
       case "provider_account_register":
       case "provider_account_remove":
       case "provider_account_credential_set":
+      case "provider_account_env_set":
+      case "provider_account_env_remove":
       case "provider_account_signout":
       case "provider_setup_check":
       case "provider_login_start":
       case "provider_login_status":
       case "provider_login_cancel":
       case "provider_models_refresh":
-      case "provider_turn_start":
+        return this.providers.handle(op);
+      case "provider_turn_start": {
+        const result = this.providers.handle(op);
+        const started = result as { turn_id?: unknown; workflow_id?: unknown; started_at_ms?: unknown };
+        if (typeof started.turn_id === "string") {
+          this.providerTurns.set(started.turn_id, {
+            turn_id: started.turn_id,
+            workflow_id: typeof started.workflow_id === "string" ? started.workflow_id : op.workflow_id,
+            project_id: op.project_id ?? null,
+            sub_thread_id: null,
+            started_at_ms: typeof started.started_at_ms === "number" ? started.started_at_ms : this.now(),
+            finished_at_ms: null,
+          });
+        }
+        return result;
+      }
+      case "provider_turn_list": {
+        const turns = [...this.providerTurns.values()]
+          .sort((a, b) => a.started_at_ms - b.started_at_ms)
+          .map((meta) => {
+            const page = this.providers.handle({ op: "provider_turn_events", turn_id: meta.turn_id, limit: 0 }) as {
+              status?: string;
+              pending_approvals?: unknown[];
+            };
+            const status = page.status ?? "running";
+            if (status !== "running" && meta.finished_at_ms === null) {
+              meta.finished_at_ms = this.now();
+            }
+            return {
+              turn_id: meta.turn_id,
+              workflow_id: meta.workflow_id,
+              status,
+              project_id: meta.project_id,
+              sub_thread_id: meta.sub_thread_id,
+              started_at_ms: meta.started_at_ms,
+              finished_at_ms: meta.finished_at_ms,
+              pending_approvals: Array.isArray(page.pending_approvals) ? page.pending_approvals.length : 0,
+            };
+          });
+        return { turns };
+      }
       case "provider_turn_steer":
       case "provider_turn_cancel":
       case "provider_approval_respond":
@@ -244,12 +356,26 @@ export class DemoOps {
         };
       case "routing_switching_set":
         return { revision: 1 };
+      case "sandbox_local_server_set":
+        this.localServerOn = op.enabled;
+        return { enabled: this.localServerOn, reach: "host_loopback" };
+      case "sandbox_local_server_get":
+        return { enabled: this.localServerOn, reach: "host_loopback" };
       case "roles_set":
         for (const r of op.roles) this.rankings = [...this.rankings.filter((x) => x.role !== r.role), r];
         return { revision: 1 };
-      case "routing_order_get":
-        return {revision: this.rankings.length ? 1 : 0, automatic: !this.rankings.length, chain: this.rankings[0]};
-      case "governance_dial_get": return { value: this.state().autonomy };
+      case "routing_order_get": {
+        const chain = this.rankings.find((x) => x.role === op.role);
+        return { revision: this.rankings.length ? 1 : 0, automatic: !chain, chain };
+      }
+      case "governance_dial_get": return { value: this.state().autonomy, dial_summary: this.state().actionCatalog };
+      // Demo mode has finished the automation tutorial, so the screens open for review.
+      case "governance_tutorial_status":
+        return { version: 1, required_version: 1, completed: true, needs_update: false, completed_version: 1, completed_at: "2026-11-28T09:00:00.000Z", level: this.state().autonomy, automation_paused: false, saved_to: "this_computer" };
+      case "governance_tutorial_levels":
+        return tutorialLevelsReply();
+      case "governance_tutorial_complete":
+        return { value: op.level, status: { version: 1, required_version: 1, completed: true, needs_update: false, completed_version: 1, completed_at: "2026-11-28T09:00:00.000Z", level: op.level, automation_paused: false, saved_to: "this_computer" } };
       case "routing_simulate":
         return this.simulate(op.role ?? "coder");
       case "thread_list":
@@ -287,6 +413,8 @@ export class DemoOps {
           remote: {
             lan: {
               enabled: this.localConfig.get("remote.lan.enabled") ?? false,
+              ...(this.localConfig.has("remote.lan.bind") ? { bind: this.localConfig.get("remote.lan.bind") } : {}),
+              ...(this.localConfig.has("remote.lan.port") ? { port: this.localConfig.get("remote.lan.port") } : {}),
             },
             relay: {
               enabled: this.localConfig.get("remote.relay.enabled") ?? false,
@@ -310,6 +438,26 @@ export class DemoOps {
         return op.json ? {valid:true, diagnostics:[]} : validateDemoToml(op.content);
       case "config_provenance":
         return demoProvenance(op.path);
+      case "config_prompts":
+        return { repository: "Tam-ma/tamma", commit: DEMO_PROMPT_COMMIT, prompts: DEMO_PROMPTS.map((p) => this.promptEntry(p, op.repo_path)), stages: [] };
+      case "config_prompt_set": {
+        const p = DEMO_PROMPTS.find((x) => x.role === op.role && x.action === op.action);
+        if (!p) throw new Error(`unknown prompt ${op.role}/${op.action}`);
+        if (op.scope === "project") {
+          if (!op.repo_path) throw new Error("scope `project` needs repo_path");
+          this.projectPromptEdits.set(`${op.repo_path}\0${op.role}/${op.action}`, op.body);
+        } else this.promptEdits.set(`${op.role}/${op.action}`, op.body);
+        return this.promptEntry(p, op.repo_path);
+      }
+      case "config_prompt_reset": {
+        const p = DEMO_PROMPTS.find((x) => x.role === op.role && x.action === op.action);
+        if (!p) throw new Error(`unknown prompt ${op.role}/${op.action}`);
+        if (op.scope === "project") {
+          if (!op.repo_path) throw new Error("scope `project` needs repo_path");
+          this.projectPromptEdits.delete(`${op.repo_path}\0${op.role}/${op.action}`);
+        } else this.promptEdits.delete(`${op.role}/${op.action}`);
+        return this.promptEntry(p, op.repo_path);
+      }
       case "config_set_local": {
         this.localConfig.set(op.path, op.value);
         return { applied: true, scope: op.scope ?? "local", generation: this.generation, digest: "sha256:demo", provenance: [], diagnostics: [] };
@@ -369,12 +517,45 @@ export class DemoOps {
       case "linear_doc_reconcile":
       case "lawh_publish_document":
         return this.connectors.handle(op);
+      case "requirements_list":
+      case "requirements_get":
+      case "requirements_resume":
+      case "requirements_respond":
+      case "requirements_route":
+      case "requirements_cancel":
+        return this.requirements.handle(op);
+      case "devruns_list":
+      case "devruns_get":
+      case "devruns_resume":
+      case "devruns_respond":
+      case "devruns_cancel":
+      case "devruns_retry":
+        return this.devruns.handle(op);
       case "lawh_decisions":
         return this.lawhDecisions(op);
       case "lawh_inbox":
         return this.lawhInbox();
       case "lawh_decision_answer":
         return this.lawhDecisionAnswer(op);
+      case "lawh_hosted_status":
+      case "lawh_hosted_sync":
+        return this.lawhHostedStatus();
+      case "lawh_hosted_consent":
+        this.lawhOptedIn = op.enabled;
+        return this.lawhHostedStatus();
+      case "lawh_hosted_export":
+        return { path: "~/Downloads/tamma-lawh-export-1765000000.json", pages: 3, bytes: 48_211 };
+      case "lawh_hosted_delete_workspace":
+      case "lawh_hosted_delete_account":
+        this.lawhOptedIn = false;
+        return { erased: true, scope: op.op === "lawh_hosted_delete_workspace" ? "workspace" : "account", counts: { pages: 3, answers: 2, comments: 1 }, blobsDeleted: 4, blobsPending: 0, localQueued: 0, optedIn: false };
+      case "lawh_hosted_view":
+        return this.lawhHostedView(op);
+      case "lawh_hosted_open":
+        return { url: `${DEMO_LAWH_APP}/auth/handoff?code=w-demo.onetime`, expiresAt: Date.now() + 120_000 };
+      case "lawh_comment_post":
+        this.lawhComments += 1;
+        return { commentId: `cm-demo-${this.lawhComments}`, threadId: `cm-demo-${this.lawhComments}`, fromDecider: true };
       case "brain_status":
       case "brain_workflow_consent":
       case "brain_configure":
@@ -384,6 +565,8 @@ export class DemoOps {
       case "brain_run_status":
       case "brain_run_list":
       case "brain_run_cancel":
+      case "brain_run_pending":
+      case "brain_run_respond":
       case "brain_login_start":
       case "brain_login_status":
       case "brain_login_cancel":
@@ -415,8 +598,8 @@ export class DemoOps {
         return {
           lan: {
             enabled: this.localConfig.get("remote.lan.enabled") ?? false,
-            bind: "0.0.0.0",
-            port: 47321,
+            bind: this.localConfig.get("remote.lan.bind") ?? "0.0.0.0",
+            port: this.localConfig.get("remote.lan.port") ?? 47321,
           },
           relay: {
             enabled: this.localConfig.get("remote.relay.enabled") ?? false,
@@ -425,11 +608,20 @@ export class DemoOps {
         };
       case "remote_config_set":
         this.localConfig.set("remote.lan.enabled", op.lan_enabled);
+        if (op.lan_bind !== undefined) this.localConfig.set("remote.lan.bind", op.lan_bind);
+        if (op.lan_port !== undefined) this.localConfig.set("remote.lan.port", op.lan_port);
         this.localConfig.set("remote.relay.enabled", op.relay_enabled);
         if (op.relay_url !== undefined) this.localConfig.set("remote.relay.url", op.relay_url);
         return {
-          lan: { enabled: op.lan_enabled, bind: op.lan_bind ?? "0.0.0.0", port: op.lan_port ?? 47321 },
-          relay: { enabled: op.relay_enabled, url: op.relay_url ?? "https://tamma-relay.tamma.workers.dev" },
+          lan: {
+            enabled: op.lan_enabled,
+            bind: this.localConfig.get("remote.lan.bind") ?? "0.0.0.0",
+            port: this.localConfig.get("remote.lan.port") ?? 47321,
+          },
+          relay: {
+            enabled: op.relay_enabled,
+            url: this.localConfig.get("remote.relay.url") ?? "https://tamma-relay.tamma.workers.dev",
+          },
         };
       case "saqr_host_bundle":
         throw new TransportError("SAQR.UNAVAILABLE", "mobile pairing requires a live tammad");
@@ -458,11 +650,70 @@ export class DemoOps {
         return { present: false, last4: null };
       case "decision_key_check":
         return { present: this.decisionKeyPresent, last4: this.decisionKeyLast4 };
+      case "project_jev_reasoning_get":
+        return { project_id: op.project_id, enabled: this.jevReasoning.get(op.project_id) ?? false };
+      case "project_jev_reasoning_set":
+        this.jevReasoning.set(op.project_id, op.enabled);
+        return { project_id: op.project_id, enabled: op.enabled, generation: 1 };
+      case "connector_juice_status":
+      case "connector_juice_sign_in_cancel":
+        return this.juiceStatus();
+      case "connector_juice_sign_in_start":
+        throw new TransportError("CONNECTOR.JUICE.SIGN_IN", "Signing in to Juice needs a live tammad.");
+      case "connector_juice_key_set":
+        if (!op.key.trim().startsWith("ms_live_")) {
+          throw new TransportError("CONNECTOR.JUICE.SIGN_IN", "That is not a Juice API key. Keys start with ms_live_.");
+        }
+        this.juiceConnected = true;
+        return this.juiceStatus();
+      case "connector_juice_sign_out":
+        this.juiceConnected = false;
+        return this.juiceStatus();
+      case "storage_report":
+        return { report: demoStorageReport(), measuring: false };
+      case "storage_refresh":
+        return { measuring: true };
+      case "storage_clear_preview":
+        if (op.section !== "logs") throw new TransportError("STORAGE.NOT_CLEARABLE", "this is kept and can't be cleared");
+        return { token: "demo-preview", section: op.section, row: op.row, kind: op.row, action: "storage.clear.logs", paths: ["~/.tamma/logs/tammad.jsonl.1"], bytes: 16 * MIB, files: 1 };
+      case "storage_clear":
+        if (op.section !== "logs") throw new TransportError("STORAGE.NOT_CLEARABLE", "this is kept and can't be cleared");
+        if (op.token !== "demo-preview") throw new TransportError("STORAGE.PREVIEW_EXPIRED", "preview it again");
+        return { action: "storage.clear.logs", section: op.section, row: op.row, bytes_freed: 16 * MIB, items_removed: 1, items_failed: 0, errors: [] };
       case "decision_key_verify":
         return this.decisionKeyPresent
           ? { valid: true, status: "valid" }
           : { valid: false, status: "missing" };
     }
+  }
+
+  private juiceStatus(): Record<string, unknown> {
+    return {
+      connected: this.juiceConnected,
+      method: this.juiceConnected ? "api_key" : null,
+      sign_in: "idle",
+      sign_in_error: null,
+      sign_in_message: null,
+      store_available: true,
+    };
+  }
+
+  private promptEntry(p: DemoPrompt, repo?: string): Record<string, unknown> {
+    const key = `${p.role}/${p.action}`;
+    const edit = this.promptEdits.get(key);
+    const projectEdit = repo ? this.projectPromptEdits.get(`${repo}\0${key}`) : undefined;
+    return {
+      role: p.role,
+      action: p.action,
+      key: `roles/${key}`,
+      source: projectEdit !== undefined ? "project" : edit !== undefined ? "user" : "builtin",
+      body: projectEdit ?? edit ?? p.body,
+      builtin_body: p.body,
+      user_override: edit !== undefined,
+      project_override: projectEdit !== undefined,
+      front_matter: { variables: ["role"], maxTokens: 8192, version: 1 },
+      stages: p.stages,
+    };
   }
 
   private decisionView(d: LawhDecision): Record<string, unknown> {
@@ -501,6 +752,34 @@ export class DemoOps {
     }
     if (d.myVote) out["myVote"] = d.myVote;
     return out;
+  }
+
+  private lawhComments = 0;
+
+  /** The demo account turned web decisions on (the demo shows the Decisions tab). */
+  private lawhOptedIn = true;
+
+  /** Hosted Lawh (signed in): the demo workspace is linked, online and fully synced. */
+  private lawhHostedStatus(): unknown {
+    return { configured: true, signedIn: true, optedIn: this.lawhOptedIn, linked: this.lawhOptedIn, online: true, live: true, pending: 0, blocked: 0, failed: 0, appOrigin: DEMO_LAWH_APP, contentOrigin: DEMO_LAWH_CONTENT };
+  }
+
+  private lawhHostedView(op: Extract<DaemonOp, { op: "lawh_hosted_view" }>): unknown {
+    const d = this.state().decisions.find((x) => (x.pageId ?? `pg-${x.id}`) === op.page);
+    return {
+      state: "hosted",
+      pageId: op.page,
+      project: "default",
+      page: op.page,
+      version: d?.revision ?? 1,
+      onHosted: true,
+      online: true,
+      pending: 0,
+      blocked: 0,
+      contentOrigin: DEMO_LAWH_CONTENT,
+      contentUrl: `${DEMO_LAWH_CONTENT}/s/${op.page}/index.html`,
+      webUrl: `${DEMO_LAWH_APP}/t/w-demo/p/default/pages/${op.page}`,
+    };
   }
 
   private lawhDecisions(op: Extract<DaemonOp, { op: "lawh_decisions" }>): unknown {
@@ -787,6 +1066,49 @@ const PROVENANCE: Record<string, { layer: string; value: unknown }[]> = {
     { layer: "global", value: "frontier" },
   ],
 };
+
+const MIB = 1024 * 1024;
+
+/** Settings → Storage in demo mode: one of each kind of section. */
+function demoStorageReport(): unknown {
+  const row = (id: string, kind: string, bytes: number, extra: Record<string, unknown> = {}) => ({ id, kind, bytes, files: 1, durable: false, ...extra });
+  const kept = { durable: true };
+  return {
+    measured_at: "2026-11-28T09:00:00.000Z",
+    took_ms: 840,
+    total_bytes: 1262 * MIB,
+    sections: [
+      {
+        id: "event_store", status: "measured", kept_forever: true, bytes: 412 * MIB,
+        rows: [row("database", "event_database", 412 * MIB, { ...kept, path: "~/.tamma/tamma.db" })],
+        detail: {
+          events: 184_220,
+          growth: { days_7: { cutoff: "2026-11-21T09:00:00Z", events: 9_310, payload_bytes: 21 * MIB }, days_30: { cutoff: "2026-10-29T09:00:00Z", events: 41_877, payload_bytes: 96 * MIB } },
+          families: [
+            { family: "PROVIDER_RUN", events: 92_004, payload_bytes: 201 * MIB },
+            { family: "WORKFLOW", events: 40_118, payload_bytes: 88 * MIB },
+            { family: "GIT", events: 22_870, payload_bytes: 31 * MIB },
+          ],
+        },
+      },
+      {
+        id: "worktrees", status: "measured", kept_forever: false, bytes: 610 * MIB,
+        rows: [
+          row("worktree:wt-1", "worktree", 402 * MIB, { ...kept, label: "tamma/run-41", group: "TammaDesktop", path: "~/.tamma/worktrees/repo/run-41", note: "run_active" }),
+          row("worktree:wt-2", "worktree", 208 * MIB, { label: "tamma/run-38", group: "TammaDesktop", path: "~/.tamma/worktrees/repo/run-38", note: "run_finished", clear_action: "storage.clear.worktree" }),
+        ],
+      },
+      {
+        id: "logs", status: "measured", kept_forever: false, bytes: 240 * MIB,
+        rows: [
+          row("daemon_log", "daemon_log", 9 * MIB, { path: "~/.tamma/logs/tammad.jsonl", clear_action: "storage.clear.logs" }),
+          row("old_logs", "old_logs", 231 * MIB, { path: "~/.tamma/logs", clear_action: "storage.clear.logs" }),
+        ],
+      },
+      { id: "context_store", status: "planned", kept_forever: false, bytes: 0, rows: [], detail: { fields: ["live", "archived", "total", "size_cap"] } },
+    ],
+  };
+}
 
 export function demoProvenance(path: string): unknown {
   const chain = PROVENANCE[path] ?? [];

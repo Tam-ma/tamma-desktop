@@ -155,8 +155,20 @@ export interface WorktreeView {
   branch: string;
   generation: number;
   ownership: string;
-  dirty: boolean;
+  dirty: boolean | null;
+  ahead: number | null;
+  behind: number | null;
+  sizeBytes: number | null;
+  sizeApproximate: boolean;
+  projectId: string | null;
+  threadId: string | null;
+  runId: string | null;
+  workflowId: string | null;
+  prNumber: number | null;
+  prUrl: string | null;
 }
+
+const bOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
 
 export function normalizeWorktrees(raw: unknown): WorktreeView[] {
   return arr(obj(raw)["worktrees"]).map((w) => {
@@ -166,9 +178,79 @@ export function normalizeWorktrees(raw: unknown): WorktreeView[] {
       branch: s(o["branch"]),
       generation: n(o["generation"]),
       ownership: s(o["ownership_state"], "active"),
-      dirty: b(o["dirty"]),
+      dirty: bOrNull(o["dirty"]),
+      ahead: nOrNull(o["ahead"]),
+      behind: nOrNull(o["behind"]),
+      sizeBytes: nOrNull(o["size_bytes"]),
+      sizeApproximate: b(o["size_approximate"]),
+      projectId: sOrNull(o["project_id"]),
+      threadId: sOrNull(o["thread_id"]),
+      runId: sOrNull(o["run_id"]),
+      workflowId: sOrNull(o["workflow_id"]),
+      prNumber: nOrNull(o["pr_number"]),
+      prUrl: sOrNull(o["pr_url"]),
     };
   });
+}
+
+export function shortWorktreeBranch(branch: string): string {
+  return branch.startsWith("refs/heads/") ? branch.slice("refs/heads/".length) : branch;
+}
+
+export function formatWorktreeSize(bytes: number | null, approximate = false): string | null {
+  if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return null;
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const formatted = unit === 0 ? `${Math.round(value)} B` : `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+  return approximate ? `~${formatted}` : formatted;
+}
+
+export interface WorktreeProjectGroup {
+  key: string;
+  projectId: string | null;
+  label: string;
+  rows: WorktreeView[];
+}
+
+export function groupWorktreesByProject(
+  rows: readonly WorktreeView[],
+  projects: readonly { id: string; name: string }[],
+  unassignedLabel: string,
+): WorktreeProjectGroup[] {
+  const byProject = new Map<string, WorktreeView[]>();
+  const unassigned: WorktreeView[] = [];
+  for (const row of rows) {
+    if (!row.projectId) {
+      unassigned.push(row);
+    } else {
+      const bucket = byProject.get(row.projectId);
+      if (bucket) bucket.push(row);
+      else byProject.set(row.projectId, [row]);
+    }
+  }
+  const groups: WorktreeProjectGroup[] = [];
+  const seen = new Set<string>();
+  for (const project of projects) {
+    const bucket = byProject.get(project.id);
+    if (bucket?.length) {
+      groups.push({ key: project.id, projectId: project.id, label: project.name, rows: bucket });
+      seen.add(project.id);
+    }
+  }
+  for (const [projectId, bucket] of byProject) {
+    if (!seen.has(projectId)) {
+      groups.push({ key: projectId, projectId, label: projectId, rows: bucket });
+    }
+  }
+  if (unassigned.length) {
+    groups.push({ key: "__unassigned__", projectId: null, label: unassignedLabel, rows: unassigned });
+  }
+  return groups;
 }
 
 export interface RestoreGuard {

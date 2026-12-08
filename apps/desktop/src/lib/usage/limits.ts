@@ -14,6 +14,7 @@
  */
 import { providerLabel } from "./model";
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
+import { i18n } from "../i18n/i18n.svelte";
 
 export type WindowKind = "session" | "weekly" | "monthly" | "model";
 
@@ -26,6 +27,18 @@ export interface LimitWindow {
   resetsAt: number | null;
   modelScope: string | null;
   badge: string;
+  /** The model group sharing this limit (Antigravity: "Gemini Models"), else null. */
+  group?: string | null;
+  /** The account's model ids in `group` (empty when they couldn't be matched). */
+  groupModels?: string[];
+  /** The window's length in minutes, when known (300 = 5 hours). */
+  durationMins?: number | null;
+}
+
+/** One model group's windows (5-hour first, then weekly). */
+export interface LimitGroup {
+  name: string;
+  windows: LimitWindow[];
 }
 
 export interface ResetCredit {
@@ -52,11 +65,93 @@ export interface LimitAccount {
   checkEnabled?: boolean;
   probeSupported?: boolean;
   reason?: string;
+  /** Stable reason code when `reason` is `cannot_run` (e.g. `agy_sign_in_unconfirmed`). */
+  code?: string;
   failure?: string;
   /** Next plan renewal, where the tool exposes it. */
   renewal?: PlanRenewal | null;
   /** Why `stale` is set (`sign_in_lapsed`: a short-lived sign-in token expired). */
   staleReason?: string | null;
+  /** When the account runs out and comes back (`limits` from the hub). */
+  limit?: AccountLimit | null;
+}
+
+export type LimitState = "ok" | "near" | "out" | "unknown";
+export type ResetSource = "exact" | "estimated" | "unknown";
+
+/** One account's limits: state, binding window, reset time and how sure that time is. */
+export interface AccountLimit {
+  state: LimitState;
+  usedPct: number | null;
+  /** `5h`, `daily`, `weekly`, `monthly` or null. */
+  window: string | null;
+  /** The binding window's id (its own line is not repeated under the bar). */
+  windowId?: string | null;
+  resetsAt: number | null;
+  source: ResetSource;
+  checkedAt: number | null;
+  stale: boolean;
+  /** Tamma can find out by itself when it is back (a quiet read, or a known reset time). */
+  canAutoCheck?: boolean;
+}
+
+/** An account at or above this share is "nearly used up" (same line as the hub's). */
+export const NEARLY_USED_UP_PCT = 90;
+
+/** The hub's `limits` object (untrusted JSON). */
+export function normalizeLimit(raw: unknown): AccountLimit | null {
+  const o = obj(raw);
+  const state = oneOfState(o["state"]);
+  if (!state) return null;
+  const source = o["source"] === "exact" || o["source"] === "estimated" ? o["source"] : "unknown";
+  return {
+    state,
+    usedPct: clampPct(nOrNull(o["used_pct"])),
+    window: sOrNull(o["window"]),
+    windowId: sOrNull(o["window_id"]),
+    resetsAt: nOrNull(o["resets_at_ms"]),
+    source,
+    checkedAt: nOrNull(o["checked_at_ms"]),
+    stale: b(o["stale"]),
+    canAutoCheck: o["can_auto_check"] !== false,
+  };
+}
+
+function oneOfState(v: unknown): LimitState | null {
+  return v === "ok" || v === "near" || v === "out" || v === "unknown" ? v : null;
+}
+
+/**
+ * A reset time in local time, in the app's language: `Tue 23:39`, or `Tue 8 Dec 23:39` when it
+ * is a week or more away.
+ */
+export function formatResetTime(ms: number, now: number = Date.now(), locale: string = i18n.locale): string {
+  const d = new Date(ms);
+  const part = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(locale, options).format(d);
+  const hm = part({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const day = part({ weekday: "short" });
+  if (Math.abs(ms - now) >= 6 * 86_400_000) return `${day} ${part({ day: "numeric" })} ${part({ month: "short" })} ${hm}`;
+  return `${day} ${hm}`;
+}
+
+/**
+ * When work resumes if every account that could run it is out: the earliest known reset
+ * (null when none is known). `undefined` when some account can still run.
+ */
+/** Out-of-usage accounts that only Try again can check (no quiet read, no reset time). */
+export function onlyTryAgain(accounts: LimitAccount[]): LimitAccount[] {
+  return accounts.filter(
+    (a) => a.checkEnabled !== false && a.status !== "removed" && a.limit?.state === "out" && a.limit.canAutoCheck === false && a.limit.resetsAt === null,
+  );
+}
+
+export function workResumesAt(accounts: LimitAccount[]): number | null | undefined {
+  // An account that can't run with its tool as installed takes no work, so it never keeps
+  // "work resumes at" from showing.
+  const usable = accounts.filter((a) => a.checkEnabled !== false && a.status !== "removed" && a.status !== "cannot_run");
+  if (usable.length === 0 || !usable.every((a) => a.limit?.state === "out")) return undefined;
+  const known = usable.map((a) => a.limit?.resetsAt ?? null).filter((t): t is number => t !== null);
+  return known.length ? Math.min(...known) : null;
 }
 
 export interface PlanRenewal {
@@ -85,9 +180,12 @@ function kindOf(raw: string, modelScope: string | null): WindowKind {
 const clampPct = (v: number | null): number | null => (v === null ? null : Math.max(0, Math.min(100, v)));
 
 /** `provider.quota.snapshot` → accounts (untrusted JSON, every field checked). */
-export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
+/** An account read from the service: it always carries its credential generation. */
+export type QuotaReading = LimitAccount & { credentialGeneration: number };
+
+export function normalizeQuotaSnapshot(raw: unknown): QuotaReading[] {
   return arr(obj(raw)["accounts"])
-    .map((a): LimitAccount | null => {
+    .map((a): QuotaReading | null => {
       const o = obj(a);
       const id = sOrNull(o["instance_id"]);
       if (!id) return null;
@@ -99,6 +197,7 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
           const wid = sOrNull(x["id"]);
           if (!wid) return null;
           const modelScope = sOrNull(x["model_scope"]);
+          const group = obj(x["group"]);
           const kind = kindOf(s(x["kind"]), modelScope);
           return {
             id: wid,
@@ -108,6 +207,9 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
             resetsAt: nOrNull(x["resets_at_ms"]),
             modelScope,
             badge: s(x["badge"]),
+            group: sOrNull(group["name"]),
+            groupModels: arr(group["models"]).filter((m): m is string => typeof m === "string"),
+            durationMins: nOrNull(x["window_duration_mins"]),
           };
         })
         .filter((w): w is LimitWindow => w !== null)
@@ -135,16 +237,70 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
         probeSupported: o["probe_supported"] !== false,
         checkEnabled: o["check_enabled"] !== false,
         reason: s(obj(o["unavailable"])["reason"]),
+        code: s(obj(o["unavailable"])["code"]),
         failure: s(obj(o["unavailable"])["message"]),
         renewal: renewalOf(o["renewal"]),
         staleReason: sOrNull(o["stale_reason"]),
+        limit: normalizeLimit(o["limits"]),
       };
     })
-    .filter((a): a is LimitAccount => a !== null);
+    .filter((a): a is QuotaReading => a !== null);
 }
 
+/** A group's fullest window (null when none is readable). */
+function groupUsed(g: LimitGroup): number | null {
+  const known = g.windows.map((w) => w.usedPct).filter((p): p is number => p !== null);
+  return known.length ? Math.max(...known) : null;
+}
+
+/**
+ * The model group that stands for the account (Antigravity reports its limits per group): the
+ * one it would route to, with the most room across its 5-hour and weekly windows. Every window
+ * of the account then comes from that one group. `allOut` when every group is used up.
+ */
+export function routedGroup(a: LimitAccount): { group: LimitGroup; allOut: boolean } | null {
+  const groups = limitGroups(a.windows);
+  if (!groups.length) return null;
+  const ranked = groups.slice().sort((p, q) => (groupUsed(p) ?? 101) - (groupUsed(q) ?? 101));
+  const group = ranked[0]!;
+  return { group, allOut: groups.every((g) => (groupUsed(g) ?? 0) >= 100) };
+}
+
+/**
+ * The account's window of a kind. A window for every model wins; with only model-group windows,
+ * the window comes from the group the account routes to ([`routedGroup`]).
+ */
 function windowOf(a: LimitAccount, kind: WindowKind, scope: string | null = null): LimitWindow | undefined {
-  return a.windows.find((w) => w.kind === kind && (kind !== "model" || w.modelScope === scope));
+  const matching = a.windows.filter((w) => w.kind === kind && (kind !== "model" || w.modelScope === scope));
+  const plain = matching.find((w) => w.group == null);
+  if (plain || kind === "model") return plain;
+  const routed = routedGroup(a);
+  return routed?.group.windows.find((w) => w.kind === kind);
+}
+
+/** The account's model groups, in the order the tool reported them. */
+export function limitGroups(windows: readonly LimitWindow[]): LimitGroup[] {
+  const groups: LimitGroup[] = [];
+  for (const w of windows) {
+    const name = w.group;
+    if (name == null) continue;
+    let g = groups.find((x) => x.name === name);
+    if (!g) {
+      g = { name, windows: [] };
+      groups.push(g);
+    }
+    g.windows.push(w);
+  }
+  return groups;
+}
+
+/** The localized name of a window ("5-hour", "Weekly"), or its own label. */
+export function windowName(w: LimitWindow): string {
+  if (w.kind === "session" && w.durationMins === 300) return i18n.t("limits.window.5h");
+  if (w.kind === "session" && w.durationMins === 1440) return i18n.t("limits.window.daily");
+  if (w.kind === "weekly") return i18n.t("limits.window.weekly");
+  if (w.kind === "monthly") return i18n.t("limits.window.monthly");
+  return w.label;
 }
 
 export function weeklyExhausted(a: LimitAccount): boolean {
@@ -200,6 +356,10 @@ export interface ProviderPool {
 
 function segmentFor(a: LimitAccount, kind: WindowKind, scope: string | null): Segment {
   const w = windowOf(a, kind, scope);
+  // Every model group used up: the account is out, whichever window this card shows.
+  if (w && w.group != null && routedGroup(a)?.allOut) {
+    return { accountId: a.id, leftPct: 0, restorePct: 0, restoreAt: null, gap: false, coupled: false };
+  }
   if (!w) return { accountId: a.id, leftPct: null, restorePct: 0, restoreAt: null, gap: true, coupled: false };
   if (w.usedPct === null) return { accountId: a.id, leftPct: null, restorePct: 0, restoreAt: null, gap: false, coupled: false };
   const used = w.usedPct;
@@ -270,11 +430,6 @@ export function poolLimits(accounts: readonly LimitAccount[]): ProviderPool[] {
       return { provider, accounts: ordered, windows, stale: ordered.some((a) => a.stale) };
     })
     .sort((p, q) => p.provider.localeCompare(q.provider));
-}
-
-/** Snapshot for one provider (the `/usage-limits` card and the top-bar popover). */
-export function poolFor(pools: readonly ProviderPool[], provider: string): ProviderPool | null {
-  return pools.find((p) => p.provider === provider) ?? null;
 }
 
 export function formatCountdown(ms: number): string {

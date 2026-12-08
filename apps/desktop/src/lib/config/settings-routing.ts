@@ -2,6 +2,7 @@ import { obj, type SettingsEntry } from "../ipc/daemon-ops";
 import { TASK_KINDS, type StudioConfig, type TaskKind } from "./studio";
 
 import { getDriverMeta } from "../components/settings/providers/providerDriverMeta";
+import type { ModelPrice } from "../usage/costMark";
 
 export const ROUTING_ROLE: Record<TaskKind, string> = {
   research: "researcher",
@@ -15,7 +16,24 @@ export const ROUTING_ROLE: Record<TaskKind, string> = {
   docs: "tech-writer",
 };
 
-export interface ModelChoice extends SettingsEntry { key: string; vendor: string; accountLabel?: string; legacyKey?: string; defaultModel?: string; provider?: string }
+export interface ModelChoice extends SettingsEntry {
+  key: string;
+  vendor: string;
+  accountLabel?: string;
+  legacyKey?: string;
+  defaultModel?: string;
+  provider?: string;
+  billing?: string;
+  /** API list price of this model (the account's default model for `model: ""`), when Tamma knows it. */
+  price?: ModelPrice;
+}
+
+/** A `model_prices` value from the account view. */
+function priceOf(raw: unknown): ModelPrice | undefined {
+  const p = obj(raw);
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  return n(p["output"]) === null && n(p["input"]) === null ? undefined : { input: n(p["input"]), output: n(p["output"]) };
+}
 
 export function modelChoices(raw: unknown): ModelChoice[] {
   const rows = Array.isArray(raw) ? raw : obj(raw)["accounts"];
@@ -31,10 +49,13 @@ export function modelChoices(raw: unknown): ModelChoice[] {
     const accountLabel = `${tool} (${a["account"] || a["display_name"] || id})`;
     const provider = String(a["provider"] ?? (a["driver"] === "claudeAgent" ? "claude" : a["driver"] ?? vendor));
     const defaultModel = typeof a["default_model"] === "string" ? a["default_model"] : "";
+    const billing = typeof a["billing"] === "string" ? a["billing"] : undefined;
+    const prices = obj(a["model_prices"]);
     return models.map(model => {
       const legacyKey = model.includes("/") ? model : `${vendor}/${model || "default"}`;
       const key = `${legacyKey}#${id}${model ? "" : "#default"}`;
-      return {key, legacyKey, vendor, instance_id: id, model, accountLabel, defaultModel, provider};
+      const price = priceOf(prices[model || defaultModel]);
+      return {key, legacyKey, vendor, instance_id: id, model, accountLabel, defaultModel, provider, ...(billing ? { billing } : {}), ...(price ? { price } : {})};
     });
   });
 }

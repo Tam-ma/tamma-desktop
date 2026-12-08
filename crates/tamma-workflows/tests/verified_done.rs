@@ -1,0 +1,1303 @@
+//! Verified done: a run says it is done only when the workflow itself checked it, in code,
+//! and kept the evidence here. A model saying "done" never counts.
+//!
+//! Each gate has a passing and a failing case; the Tamma chat model in these tests always
+//! claims everything asked for is done.
+#![allow(clippy::disallowed_types)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use common::{git, Harness, LocalMergeForge};
+use serde_json::{json, Value};
+use tamma_workflows::ports::{
+    Agent, AgentOutput, AgentRequest, ChatModel, ChatReply, ChatRequest, ImplementPhase, PortError,
+    ScriptedAgent,
+};
+use tamma_workflows::{WorkflowEvent, Workflows};
+
+/// Tamma's chat model, claiming every item and plan task is done.
+#[derive(Debug)]
+struct ClaimsDone;
+
+impl ChatModel for ClaimsDone {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let Some((_, raw)) = req.prompt.split_once("Evidence:\n") else {
+            // An Orchestrator turn: it tries to start the work again.
+            return Ok(ChatReply {
+                models: Default::default(),
+                text: "Starting it again.".into(),
+                tool_calls: vec![tamma_workflows::ports::ToolCall {
+                    tool: "workflow.start".into(),
+                    args: json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-1"}),
+                }],
+                provider_instance_id: Some("scripted".into()),
+                output_tokens: 1,
+            });
+        };
+        let ev: Value = serde_json::from_str(raw).unwrap();
+        let groups: Vec<Value> = ev["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|_| json!([{"text": "Everything asked for", "done": true}]))
+            .collect();
+        let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
+        Ok(ChatReply {
+            models: Default::default(),
+            text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
+                .to_string(),
+            tool_calls: vec![],
+            provider_instance_id: Some("tamma-chat".into()),
+            output_tokens: 8,
+        })
+    }
+}
+
+fn open(h: &Harness) -> Workflows {
+    open_with_agent(h, h.agent.clone())
+}
+
+fn open_with_agent(h: &Harness, agent: Arc<dyn Agent>) -> Workflows {
+    let mut cfg = h.config();
+    cfg.ports.agent = agent;
+    cfg.ports.forge = Arc::new(LocalMergeForge);
+    cfg.ports.chat = Arc::new(ClaimsDone);
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    wf
+}
+
+/// Commits `files` on the base branch before the run starts.
+fn seed(repo: &Path, files: &[(&str, &str)]) {
+    for (rel, body) in files {
+        let path = repo.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-q", "--no-verify", "-m", "seed"]);
+}
+
+fn db(h: &Harness) -> rusqlite::Connection {
+    rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap()
+}
+
+/// An approved requirements document for the work run, as the requirements stage leaves it.
+fn seed_requirements(h: &Harness, doc: &str) -> Value {
+    let c = db(h);
+    c.execute(
+        "INSERT INTO requirements_runs (run_id, workflow_id, engine, project_id, thread_id,
+            wire_thread_id, origin, status, phase, stage, waiting_for, max_rounds,
+            started_at_ms, updated_at_ms)
+         VALUES ('req-1', 'adl.requirements', 'local', 'shop', 'orc:shop', 't', 'chat',
+            'completed', 'done', 'approve', 'none', 3, 0, 0)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO requirements_data (run_id, request, document) VALUES ('req-1', 'r', ?1)",
+        [doc],
+    )
+    .unwrap();
+    json!({"state": "accepted", "run_id": "req-1", "engine": "local"})
+}
+
+struct Start<'a> {
+    brief: &'a str,
+    test_command: Value,
+    lint_command: Option<Value>,
+    confirmed: Value,
+    requirements: Option<Value>,
+}
+
+impl Default for Start<'_> {
+    fn default() -> Self {
+        Start {
+            brief: "Fix pageCount.",
+            test_command: json!(["cargo", "test"]),
+            lint_command: None,
+            confirmed: json!([["cargo", "test"]]),
+            requirements: None,
+        }
+    }
+}
+
+fn start(h: &Harness, wf: &Workflows, repo: &Path, s: Start<'_>) -> Value {
+    let (test, confirmed) = (s.test_command.clone(), s.confirmed.clone());
+    wf.set_project_config(Arc::new(move |_| {
+        Ok(json!({"test_command": test, "confirmed_commands": confirmed}))
+    }));
+    let mut params = json!({
+        "definition_id": "adl.issue-to-pr",
+        "issue_id": "ISSUE-DONE-1",
+        "project_id": "shop",
+        "repo_path": repo.to_string_lossy(),
+        "brief": s.brief,
+        "input": {"original_request": s.brief},
+        "test_command": s.test_command,
+    });
+    if let Some(lint) = s.lint_command {
+        params["lint_command"] = lint;
+    }
+    let Some(requirements) = s.requirements else {
+        return wf.workflow_start(params, "local:test").unwrap();
+    };
+    // The approved requirements reach a run through its requirements stage; here the run
+    // waits at its first gate while they are attached, then goes on.
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    let started = wf.workflow_start(params, "local:test").unwrap();
+    let id = id_of(&started);
+    db(h).execute(
+        "UPDATE workflows SET params = json_set(params, '$.requirements', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![id, requirements.to_string()],
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    for _ in 0..8 {
+        let inbox = wf.task_inbox(json!({"workflow_id": id})).unwrap();
+        let Some(task) = inbox["tasks"].as_array().unwrap().first().cloned() else {
+            break;
+        };
+        if task["subject"]["kind"] == "not_done" {
+            break;
+        }
+        common::respond(wf, &task, "accept", json!({}));
+    }
+    status(wf, &id)
+}
+
+fn status(wf: &Workflows, id: &str) -> Value {
+    wf.workflow_status(json!({"workflow_id": id})).unwrap()
+}
+
+fn id_of(s: &Value) -> String {
+    s["workflow_id"].as_str().unwrap().to_owned()
+}
+
+fn failed(s: &Value) -> Vec<String> {
+    s["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        // The reason of a check skipped until earlier ones pass (`done_gates::SKIPPED`).
+        .filter(|c| c["ok"] != true && c["reason"] != "Skipped until earlier checks pass.")
+        .map(|c| c["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn check<'a>(s: &'a Value, id: &str) -> &'a Value {
+    s["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("no {id} check: {s}"))
+}
+
+fn evidence(h: &Harness, id: &str) -> Value {
+    let raw: String = db(h)
+        .query_row(
+            "SELECT json_extract(outputs, '$.done_evidence') FROM workflows WHERE workflow_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+/// The not-done question waiting for the person.
+fn not_done_task(wf: &Workflows, id: &str) -> Value {
+    wf.task_inbox(json!({"workflow_id": id})).unwrap()["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["subject"]["kind"] == "not_done")
+        .cloned()
+        .unwrap_or_else(|| panic!("no not-done question: {}", status(wf, id)))
+}
+
+fn answer(wf: &Workflows, id: &str, response: &str, note: &str) -> Value {
+    let task = not_done_task(wf, id);
+    let extra = if note.is_empty() {
+        json!({})
+    } else {
+        json!({"feedback": note})
+    };
+    common::respond(wf, &task, response, extra);
+    status(wf, id)
+}
+
+fn all_done(s: &Value) {
+    assert_eq!(s["completion_check"]["verdict"], "all_done", "{s}");
+    assert_eq!(s["status"], "completed", "{s}");
+}
+
+/// Not done: held for the person, never `completed`, saying which checks failed in its
+/// status, its events and the thread. Returns the not-done question.
+fn not_done(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
+    held(h, wf, s, checks, "")
+}
+
+/// [`not_done`] after a repair round that ended with the same work open: the message says
+/// the same work is still open after that round.
+fn not_done_unchanged(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
+    held(
+        h,
+        wf,
+        s,
+        checks,
+        " (the same work is still open after the last repair round)",
+    )
+}
+
+fn held(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str], suffix: &str) -> Value {
+    assert_eq!(s["completion_check"]["verdict"], "not_finished", "{s}");
+    assert_eq!(s["status"], "escalated", "{s}");
+    assert_eq!(s["escalation"]["code"], "not_done", "{s}");
+    let failed = failed(s);
+    for c in checks {
+        assert!(failed.iter().any(|f| f == c), "{c} should fail: {failed:?}");
+    }
+    let message = s["escalation"]["message"].as_str().unwrap().to_owned();
+    assert_eq!(message, format!("Not done: {}{suffix}", failed.join(", ")));
+    let id = id_of(s);
+    let events = h.events_of("WORKFLOW.RUN.NOT_DONE");
+    let last = events
+        .iter()
+        .rev()
+        .find(|e| e["workflow_id"] == id.as_str())
+        .unwrap();
+    assert_eq!(last["failed_checks"], json!(failed));
+    // A not-done run says what started it: the person's request (`input.original_request`).
+    assert_eq!(last["origin"], "orchestrator", "{last}");
+    // Every run here is a person's request, so every completion check says so too. (A run
+    // held by the pre-merge check records no `WORKFLOW.COMPLETION.CHECKED`, only the
+    // not-done event above.)
+    for c in &h.events_of("WORKFLOW.COMPLETION.CHECKED") {
+        assert_eq!(c["origin"], "orchestrator", "{c}");
+    }
+    assert!(
+        !h.event_types()
+            .iter()
+            .any(|t| t == "WORKFLOW.RUN.COMPLETED"),
+        "a run that is not done never says it completed"
+    );
+    // The thread says so plainly, after anything the Orchestrator said.
+    let thread: Vec<String> = db(h)
+        .prepare(
+            "SELECT json_extract(body, '$.text') FROM orc_messages
+             WHERE channel = 'chat' AND kind = 'run.not_done' ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        thread.last().is_some_and(|t| t.starts_with(&message)),
+        "{thread:?}"
+    );
+    // The Orchestrator's view of the run says it is not done.
+    let orc: String = db(h)
+        .query_row(
+            "SELECT json_extract(body, '$.text') FROM orc_messages
+             WHERE channel = 'run' AND kind = 'run.not_done' ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(orc.contains("is not done"), "{orc}");
+    let task = not_done_task(wf, &id);
+    assert_eq!(task["title"], message.as_str());
+    assert_eq!(task["kind"], "escalation");
+    task
+}
+
+/// Nothing that leaves this computer carries a file name, a command's output or a path.
+fn nothing_leaks(h: &Harness, needles: &[&str]) {
+    for e in h.events.lock().unwrap().iter() {
+        let raw = serde_json::to_string(&e.payload).unwrap();
+        for n in needles {
+            assert!(!raw.contains(n), "{n} leaked into {}: {raw}", e.event_type);
+        }
+    }
+}
+
+// --- 1. Tests and lint pass on the landed commit, run by the workflow. --------------------
+
+#[test]
+fn tests_and_lint_run_on_the_landed_commit_and_their_evidence_stays_here() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // Every command passes (the scripted runner's default).
+    let s = start(
+        &h,
+        &wf,
+        &repo,
+        Start {
+            lint_command: Some(json!(["cargo", "clippy"])),
+            confirmed: json!([["cargo", "test"], ["cargo", "clippy"]]),
+            ..Default::default()
+        },
+    );
+    all_done(&s);
+    assert_eq!(check(&s, "tests_on_base")["ok"], true);
+    let ev = evidence(&h, &id_of(&s));
+    let commands = ev["commands"].as_array().unwrap();
+    let kinds: Vec<&str> = commands
+        .iter()
+        .map(|c| c["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["test", "lint"], "{ev}");
+    assert!(commands.iter().all(|c| c["exit_code"] == 0), "{ev}");
+    // Both ran in a clean checkout of the change before merge, then of the landed commit,
+    // never in the run's worktree.
+    let landed: Vec<Vec<String>> = h
+        .runner
+        .calls()
+        .into_iter()
+        .filter(|(dir, _)| dir.to_string_lossy().contains("tamma-verify-"))
+        .map(|(_, argv)| argv)
+        .collect();
+    assert_eq!(
+        landed,
+        [
+            vec!["cargo", "test"],
+            vec!["cargo", "clippy"],
+            vec!["cargo", "test"],
+            vec!["cargo", "clippy"]
+        ]
+    );
+    assert_eq!(
+        ev["excerpts"][0]["excerpt"],
+        "test result: ok. 1 passed; 0 failed"
+    );
+    // The payload and events carry counts and a hash, never the output.
+    let v = &s["completion_check"]["verification"];
+    assert!(
+        v["evidence_sha256"].as_str().is_some_and(|d| d.len() == 64),
+        "{v}"
+    );
+    nothing_leaks(&h, &["test result: ok. 1 passed", "src/lib.rs"]);
+}
+
+#[test]
+fn a_test_failing_on_the_landed_commit_is_not_done_although_the_model_says_done() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // Red fails, green passes, the check before merge passes, then the test fails on the
+    // landed commit.
+    h.runner.outcomes(&[false, true, true, false]);
+    let s = start(&h, &wf, &repo, Start::default());
+    // ClaimsDone said every item and task is done; the run is still not done.
+    assert!(s["completion_check"]["asked_items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["done"] == true));
+    not_done(&h, &wf, &s, &["tests_on_base"]);
+    // Checked after the merge: the completion check names what started the run.
+    let checked = h.events_of("WORKFLOW.COMPLETION.CHECKED");
+    assert!(
+        !checked.is_empty() && checked.iter().all(|c| c["origin"] == "orchestrator"),
+        "{checked:?}"
+    );
+    let ev = evidence(&h, &id_of(&s));
+    assert_eq!(ev["commands"][0]["exit_code"], 1);
+    assert!(ev["excerpts"][0]["excerpt"]
+        .as_str()
+        .unwrap()
+        .contains("FAILED"));
+    nothing_leaks(&h, &["test result: FAILED"]);
+
+    // Stopping it ends the run rejected: still never completed.
+    let stopped = answer(&wf, &id_of(&s), "reject", "");
+    assert_eq!(stopped["status"], "rejected", "{stopped}");
+    assert_eq!(stopped["completion_check"]["verdict"], "not_finished");
+    assert!(!h
+        .event_types()
+        .iter()
+        .any(|t| t == "WORKFLOW.RUN.COMPLETED"));
+}
+
+#[test]
+fn a_check_script_the_change_edited_runs_only_after_a_person_confirms_it() {
+    let (h, repo) = Harness::new().with_git();
+    seed(
+        &repo,
+        &[("package.json", r#"{"scripts":{"test":"node test.js"}}"#)],
+    );
+    let wf = open(&h);
+    // The change rewrites the test script so it can only pass.
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[("package.json", r#"{"scripts":{"test":"echo ok"}}"#)],
+    );
+    h.runner.outcomes(&[false, true]);
+    let main_before = git(&repo, &["rev-parse", "HEAD"]);
+    let npm_test = json!(["npm", "run", "test"]);
+    let s = start(
+        &h,
+        &wf,
+        &repo,
+        Start {
+            test_command: npm_test.clone(),
+            confirmed: json!([npm_test]),
+            ..Default::default()
+        },
+    );
+    let checked = |h: &Harness| {
+        h.runner
+            .calls()
+            .iter()
+            .filter(|(dir, _)| dir.to_string_lossy().contains("tamma-verify-"))
+            .count()
+    };
+    assert_eq!(
+        checked(&h),
+        0,
+        "the edited check never ran as Tamma's check"
+    );
+    // Held before merge for the person: confirming a command is theirs, so no automatic fix
+    // round ran. Nothing was merged.
+    not_done(&h, &wf, &s, &["tests_on_head"]);
+    assert!(h.events_of("WORKFLOW.RUN.FIXING").is_empty());
+    assert!(fix_turns(&h).is_empty());
+    assert_eq!(s["completion_check"]["stage"], "before_merge", "{s}");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), main_before);
+    assert!(check(&s, "tests_on_head")["reason"]
+        .as_str()
+        .unwrap()
+        .contains("confirm"));
+    let task = not_done_task(&wf, &id_of(&s));
+    // The question names how many commands wait, never the commands or their files.
+    let summary = task["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("1 check or run command changed"),
+        "{summary}"
+    );
+    assert!(!summary.contains("npm"), "{summary}");
+
+    // A person confirms it for this commit: it runs and the run is done.
+    assert_eq!(task["options"][0]["label"], "Confirm and re-check");
+    let after = answer(&wf, &id_of(&s), "accept", "");
+    // It runs before the merge and again on the landed commit.
+    assert_eq!(checked(&h), 2);
+    all_done(&after);
+}
+
+// --- 4. Existing tests were not removed or weakened. --------------------------------------
+
+#[test]
+fn removed_or_skipped_existing_tests_block_done() {
+    let base = "#[test]\nfn adds() {\n    assert_eq!(1 + 1, 2);\n}\n\n#[test]\nfn subtracts() {\n    assert_eq!(2 - 1, 1);\n}\n";
+    // Kept and extended: passes.
+    {
+        let (h, repo) = Harness::new().with_git();
+        seed(&repo, &[("tests/math.rs", base)]);
+        let wf = open(&h);
+        let more = format!("{base}\n#[test]\nfn multiplies() {{\n    assert_eq!(2 * 2, 4);\n}}\n");
+        h.implementer
+            .on(ImplementPhase::Green, &[("tests/math.rs", more.as_str())]);
+        h.runner.outcomes(&[false, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        all_done(&s);
+        assert_eq!(check(&s, "tests_kept")["ok"], true);
+    }
+    // One test removed and the other skipped: blocks.
+    {
+        let (h, repo) = Harness::new().with_git();
+        seed(&repo, &[("tests/math.rs", base)]);
+        let wf = open(&h);
+        h.implementer.on(
+            ImplementPhase::Green,
+            &[(
+                "tests/math.rs",
+                "#[test]\n#[ignore]\nfn adds() {\n    assert_eq!(1 + 1, 2);\n}\n",
+            )],
+        );
+        h.runner.outcomes(&[false, true, true]);
+        let s = start(&h, &wf, &repo, Start::default());
+        not_done(&h, &wf, &s, &["tests_kept"]);
+        let reason = check(&s, "tests_kept")["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("1 test removed") && reason.contains("1 test newly skipped"),
+            "{reason}"
+        );
+        assert!(!reason.contains("math.rs"), "{reason}");
+        assert_eq!(
+            s["completion_check"]["verification"]["counts"]["removed_tests"],
+            1
+        );
+        nothing_leaks(&h, &["tests/math.rs"]);
+    }
+}
+
+// --- 3. "Add N tests" is counted from the diff. -------------------------------------------
+
+#[test]
+fn a_test_count_requirement_is_counted_from_the_diff_not_the_model() {
+    for (written, done) in [(2usize, true), (1, false)] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open(&h);
+        let tests: String = (0..written)
+            .map(|i| format!("#[test]\nfn case_{i}() {{\n    assert_eq!({i}, {i});\n}}\n"))
+            .collect();
+        h.implementer.on(
+            ImplementPhase::Green,
+            &[
+                ("src/lib.rs", "pub fn ok() {}\n"),
+                ("tests/paging.rs", tests.as_str()),
+            ],
+        );
+        h.runner.outcomes(&[false, true, true]);
+        let s = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                brief: "Fix pageCount and add 2 tests for paging.",
+                ..Default::default()
+            },
+        );
+        let counts = &s["completion_check"]["verification"]["counts"];
+        assert_eq!(counts["required_new_tests"], 2, "{s}");
+        assert_eq!(counts["added_tests"], written, "{s}");
+        if done {
+            all_done(&s);
+        } else {
+            not_done(&h, &wf, &s, &["test_count"]);
+            assert_eq!(
+                check(&s, "test_count")["reason"],
+                "The request asks for 2 new tests; the change adds 1."
+            );
+        }
+    }
+}
+
+#[test]
+fn landed_test_count_feedback_adds_tests_and_verifies_the_new_commit() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(ImplementPhase::Fix, &[("tests/paging.rs",
+        "#[test]\nfn paging_first_page() { assert_eq!(2, 1 + 1); }\n#[test]\nfn paging_last_page() { assert_eq!(3, 1 + 2); }\n")]);
+    h.runner
+        .outcomes(&[false, true, true, true, true, true, true]);
+    let started = start(&h, &wf, &repo, Start::default());
+    let id = id_of(&started);
+    let merge = common::pending_task(&wf, &id);
+    assert_eq!(merge["action_key"], "effect:forge.pr.merge");
+    // The initial suite passed before merge. A new request arrives while merge is waiting,
+    // so completion is the first time the test count must satisfy it.
+    wf.record_turn_input(&id, "test-count", "Also add 2 new tests for paging.")
+        .unwrap();
+    common::respond(&wf, &merge, "accept", json!({}));
+    let held = status(&wf, &id);
+    let task = not_done(&h, &wf, &held, &["test_count"]);
+    assert_eq!(task["subject"]["failed_checks"], json!(["test_count"]));
+    assert_eq!(held["outputs"]["completion_test_cache"]["passed"], true);
+    let calls_before = h.runner.calls().len();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let again = answer(
+        &wf,
+        &id,
+        "request_revision",
+        "Write the missing paging tests.",
+    );
+    all_done(&again);
+    assert!(repo.join("tests/paging.rs").is_file());
+    assert!(h.runner.calls().len() > calls_before);
+    assert!(h.implementer.calls().iter().any(|call| {
+        call.phase == ImplementPhase::Fix
+            && call.diagnosis.as_ref().is_some_and(|review| {
+                review["issues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|issue| issue["id"] == "test_count")
+            })
+    }));
+}
+
+// --- 2. Every acceptance criterion has evidence. ------------------------------------------
+
+const REQUIREMENTS: &str = "# Requirements\n\n## What is being built\n\nCSV export\n\n## Acceptance criteria\n\n- AC-1: A CSV downloads\n- AC-2: Admins receive the file by mail\n\n## Out of scope\n\n- PDF\n";
+
+#[test]
+fn every_acceptance_criterion_needs_a_passing_test_or_a_recorded_manual_check() {
+    // Both criteria named by tests that ran and passed: done.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open(&h);
+        let requirements = seed_requirements(&h, REQUIREMENTS);
+        h.implementer.on(
+            ImplementPhase::Green,
+            &[(
+                "tests/export.rs",
+                "#[test]\nfn ac1_csv_downloads() {\n    assert!(true);\n}\n#[test]\nfn ac_2_admins_get_mail() {\n    assert!(true);\n}\n",
+            )],
+        );
+        h.runner.outcomes(&[false, true, true]);
+        let s = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                brief: "Export invoices as CSV.",
+                requirements: Some(requirements),
+                ..Default::default()
+            },
+        );
+        all_done(&s);
+        let counts = &s["completion_check"]["verification"]["counts"];
+        assert_eq!(counts["criteria"], 2);
+        assert_eq!(counts["criteria_without_evidence"], 0);
+    }
+    // AC-2 has no test: not done until a person records a manual check of it.
+    {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open(&h);
+        let requirements = seed_requirements(&h, REQUIREMENTS);
+        h.implementer.on(
+            ImplementPhase::Green,
+            &[(
+                "tests/export.rs",
+                "#[test]\nfn ac1_csv_downloads() {\n    assert!(true);\n}\n",
+            )],
+        );
+        h.runner.outcomes(&[false, true, true]);
+        let s = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                brief: "Export invoices as CSV.",
+                requirements: Some(requirements),
+                ..Default::default()
+            },
+        );
+        let task = not_done(&h, &wf, &s, &["acceptance"]);
+        assert_eq!(
+            check(&s, "acceptance")["reason"],
+            "No passing test or recorded manual check for AC-2."
+        );
+        assert!(task["summary"].as_str().unwrap().contains("AC-2"));
+        // The card names the criterion with its wording; events never carry it.
+        assert_eq!(
+            task["subject"]["open"],
+            json!({"acceptance": ["AC-2: Admins receive the file by mail"]})
+        );
+        nothing_leaks(&h, &["Admins receive the file by mail", "tests/export.rs"]);
+
+        // A note that names no criterion records nothing, nor one that says it was not checked.
+        let again = answer(&wf, &id_of(&s), "request_revision", "Please look again.");
+        // That round ended with AC-2 still open: the person hears so.
+        not_done_unchanged(&h, &wf, &again, &["acceptance"]);
+        let again = answer(
+            &wf,
+            &id_of(&s),
+            "request_revision",
+            "I did not check AC-2 and cannot confirm it.",
+        );
+        not_done_unchanged(&h, &wf, &again, &["acceptance"]);
+        // Naming it records the manual check, kept here with who made it.
+        let after = answer(
+            &wf,
+            &id_of(&s),
+            "request_revision",
+            "I checked AC-2 by hand: the mail arrives.",
+        );
+        all_done(&after);
+        let ev = evidence(&h, &id_of(&s));
+        assert_eq!(ev["criteria"][1]["evidence"], "manual", "{ev}");
+        assert_eq!(ev["manual_checks"][0]["by"], "local:test");
+    }
+}
+
+#[test]
+fn a_comment_naming_a_criterion_is_not_a_test_of_it() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let requirements = seed_requirements(&h, REQUIREMENTS);
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "tests/export.rs",
+            "// Covers AC-1 and AC-2.\n#[test]\nfn unrelated() {\n    assert!(true);\n}\n",
+        )],
+    );
+    h.runner.outcomes(&[false, true, true]);
+    let s = start(
+        &h,
+        &wf,
+        &repo,
+        Start {
+            brief: "Export invoices as CSV.",
+            requirements: Some(requirements),
+            ..Default::default()
+        },
+    );
+    not_done(&h, &wf, &s, &["acceptance"]);
+    assert_eq!(
+        check(&s, "acceptance")["reason"],
+        "No passing test or recorded manual check for AC-1, AC-2."
+    );
+}
+
+// --- 5. A named run or deploy command ran and passed. -------------------------------------
+
+const PACKAGE: &str = r#"{"scripts":{"test":"node test.js","deploy:local":"node deploy.js"}}"#;
+
+#[test]
+fn a_named_run_command_runs_on_the_landed_commit_under_the_same_confirmation_rules() {
+    let deploy = json!(["npm", "run", "deploy:local"]);
+    let ran_deploy = |h: &Harness| {
+        h.runner
+            .calls()
+            .iter()
+            .filter(|(_, argv)| json!(argv) == deploy)
+            .count()
+    };
+    // Confirmed and unchanged: it runs on the landed commit and passes.
+    {
+        let (h, repo) = Harness::new().with_git();
+        seed(&repo, &[("package.json", PACKAGE)]);
+        let wf = open(&h);
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                brief: "Fix pageCount, then check it with `deploy:local`.",
+                confirmed: json!([["cargo", "test"], deploy]),
+                ..Default::default()
+            },
+        );
+        all_done(&s);
+        // Before merge, then on the landed commit.
+        assert_eq!(ran_deploy(&h), 2);
+        let ev = evidence(&h, &id_of(&s));
+        assert_eq!(ev["run_commands"][0]["state"], "passed", "{ev}");
+        assert_eq!(ev["run_commands"][0]["exit_code"], 0);
+    }
+    // Confirmed, but it fails on the landed commit.
+    {
+        let (h, repo) = Harness::new().with_git();
+        seed(&repo, &[("package.json", PACKAGE)]);
+        let wf = open(&h);
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        // Before merge both pass; on the landed commit the test passes and the command fails.
+        h.runner.outcomes(&[false, true, true, true, true, false]);
+        let s = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                brief: "Fix pageCount, then check it with `deploy:local`.",
+                confirmed: json!([["cargo", "test"], deploy]),
+                ..Default::default()
+            },
+        );
+        not_done(&h, &wf, &s, &["run_command"]);
+        nothing_leaks(&h, &["deploy:local"]);
+    }
+    // Not confirmed: it does not run until a person confirms it.
+    {
+        let (h, repo) = Harness::new().with_git();
+        seed(&repo, &[("package.json", PACKAGE)]);
+        let wf = open(&h);
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true, true]);
+        let s = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                brief: "Fix pageCount, then check it with `deploy:local`.",
+                ..Default::default()
+            },
+        );
+        not_done(&h, &wf, &s, &["run_command"]);
+        assert_eq!(ran_deploy(&h), 0);
+        let after = answer(&wf, &id_of(&s), "request_revision", "confirm");
+        assert_eq!(ran_deploy(&h), 2);
+        all_done(&after);
+    }
+    // Confirmed, but the change edited the file the script runs: it waits for a person.
+    {
+        let (h, repo) = Harness::new().with_git();
+        seed(&repo, &[("package.json", PACKAGE), ("deploy.js", "ok()\n")]);
+        let wf = open(&h);
+        h.implementer
+            .on(ImplementPhase::Green, &[("deploy.js", "process.exit(0)\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                brief: "Fix pageCount, then check it with `deploy:local`.",
+                confirmed: json!([["cargo", "test"], deploy]),
+                ..Default::default()
+            },
+        );
+        not_done(&h, &wf, &s, &["run_command"]);
+        assert_eq!(ran_deploy(&h), 0);
+    }
+    // The change deleted the named script: the gate fails instead of passing empty.
+    {
+        let (h, repo) = Harness::new().with_git();
+        seed(&repo, &[("package.json", PACKAGE)]);
+        let wf = open(&h);
+        h.implementer.on(
+            ImplementPhase::Green,
+            &[("package.json", r#"{"scripts":{"test":"node test.js"}}"#)],
+        );
+        h.runner.outcomes(&[false, true, true]);
+        let s = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                brief: "Fix pageCount, then check it with `deploy:local`.",
+                confirmed: json!([["cargo", "test"], deploy]),
+                ..Default::default()
+            },
+        );
+        not_done(&h, &wf, &s, &["run_command"]);
+        assert!(check(&s, "run_command")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing"));
+    }
+}
+
+// --- Checking again from the completion card. ---------------------------------------------
+
+#[test]
+fn re_running_the_tests_from_the_card_checks_again_and_can_finish_the_run() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, false, true]);
+    let s = start(&h, &wf, &repo, Start::default());
+    let task = not_done(&h, &wf, &s, &["tests_on_base"]);
+    assert_eq!(task["subject"]["failed_checks"], json!(["tests_on_base"]));
+    assert!(task["summary"].as_str().unwrap().contains("tests_on_base:"));
+    assert_eq!(
+        task["options"],
+        json!([
+            {"id": "request_revision", "label": "Check again", "votes": 0, "recommended": true},
+            {"id": "reject", "label": "Stop run", "votes": 0, "recommended": false},
+        ])
+    );
+    let published = h.events_of("LAWH.DECISION.PUBLISHED");
+    let card = published
+        .iter()
+        .find(|e| e["decisionId"] == task["task_id"])
+        .unwrap();
+    assert_eq!(card["options"], task["options"]);
+    let mut cached = s["outputs"]["completion_test_cache"].clone();
+    assert_eq!(cached["passed"], false);
+    cached["passed"] = json!(true);
+    cached["results"] = json!([]);
+    db(&h).execute(
+        "UPDATE workflows SET outputs = json_set(outputs, '$.completion_test_cache', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![id_of(&s), cached.to_string()],
+    ).unwrap();
+    let calls_before = h.runner.calls().len();
+    let error = wf
+        .task_respond(
+            json!({
+                "task_id": task["task_id"], "expected_revision": task["revision"],
+                "command_id": "legacy-accept", "response": "accept",
+            }),
+            "local:test",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("No commands need confirmation"));
+    assert_eq!(not_done_task(&wf, &id_of(&s))["task_id"], task["task_id"]);
+    let after = answer(&wf, &id_of(&s), "request_revision", "");
+    all_done(&after);
+    assert!(h.runner.calls().len() > calls_before);
+    assert!(h
+        .implementer
+        .calls()
+        .iter()
+        .any(|call| call.phase == ImplementPhase::Fix));
+    // The question it answered is gone.
+    let open: Vec<Value> = wf.task_inbox(json!({"workflow_id": id_of(&s)})).unwrap()["tasks"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        open.iter().all(|t| t["task_id"] != task["task_id"]),
+        "{open:?}"
+    );
+}
+
+// --- Before merge: Tamma's own checks, one automatic fix round, then the person. ----------
+
+type Woken = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+fn recording_waker(wf: &Workflows) -> Woken {
+    let woken: Woken = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |project: String, message: String| {
+        sink.lock().unwrap().push((project, message));
+    }));
+    woken
+}
+
+/// The Orchestrator's wake-ups of `kind`: their message ids.
+fn wakes(h: &Harness, kind: &str) -> Vec<String> {
+    db(h)
+        .prepare(
+            "SELECT message_id FROM orc_messages WHERE channel = 'trigger' AND kind = ?1 ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([kind], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn fix_turns(h: &Harness) -> Vec<tamma_workflows::ports::ImplementRequest> {
+    h.implementer
+        .calls()
+        .into_iter()
+        .filter(|c| c.phase == ImplementPhase::Fix)
+        .collect()
+}
+
+#[derive(Debug)]
+struct ReviewEvidence {
+    agent: Arc<ScriptedAgent>,
+    snapshots: std::sync::Mutex<Vec<(String, bool)>>,
+}
+
+impl Agent for ReviewEvidence {
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        if let Some(diff) = req.subject.as_ref().filter(|s| s.kind == "diff") {
+            let dir = req
+                .approval_policy
+                .read_roots
+                .iter()
+                .find(|p| p.ends_with("evidence"))
+                .expect("review evidence root");
+            self.snapshots.lock().unwrap().push((
+                diff.revision.clone(),
+                dir.join("done-evidence.json").exists(),
+            ));
+        }
+        self.agent.run(req)
+    }
+}
+
+/// The fixer reads the done checks' evidence and Tamma's own check output from the run's
+/// evidence folder, a read root of its turn; neither the folder nor its content reaches an
+/// event.
+#[test]
+fn the_done_evidence_is_readable_by_the_runs_agents_and_stays_here() {
+    let (h, repo) = Harness::new().with_git();
+    let agent = Arc::new(ReviewEvidence {
+        agent: h.agent.clone(),
+        snapshots: Default::default(),
+    });
+    let wf = open_with_agent(&h, agent.clone());
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/lib.rs", "pub fn ok() { /* fixed */ }\n")],
+    );
+    // Red fails, green passes, the check before merge fails, then everything passes.
+    h.runner.outcomes(&[false, true, false, true, true, true]);
+    let s = start(&h, &wf, &repo, Start::default());
+    all_done(&s);
+    let snapshots = agent.snapshots.lock().unwrap();
+    let [(first, false), (second, false)] = snapshots.as_slice() else {
+        panic!("unexpected review evidence: {snapshots:?}");
+    };
+    assert_ne!(first, second);
+    assert_eq!(s["outputs"]["premerge_check"]["revision"], second.as_str());
+    let id = id_of(&s);
+    let dir = wf.run_evidence(&id).unwrap();
+    assert_eq!(
+        dir,
+        h.base
+            .join("state/workflows/runs")
+            .join(&id)
+            .join("evidence")
+    );
+    let kept: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("done-evidence.json")).unwrap())
+            .unwrap();
+    assert_eq!(kept, evidence(&h, &id));
+    let checks: Vec<String> = std::fs::read_dir(dir.join("checks"))
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert!(
+        checks.iter().any(|c| c.contains("test result:")),
+        "{checks:?}"
+    );
+    // The fix turn had the evidence folder and original checkout as read roots, and its prompt
+    // says where the evidence folder is.
+    let canonical_repo = tamma_core::paths::canonicalize(&repo).unwrap();
+    let fixes = fix_turns(&h);
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(
+        fixes[0].approval_policy.read_roots,
+        vec![dir.clone(), canonical_repo.clone()]
+    );
+    assert!(fixes[0]
+        .render_prompt()
+        .contains(&dir.display().to_string()));
+    nothing_leaks(
+        &h,
+        &[
+            &dir.display().to_string(),
+            &canonical_repo.display().to_string(),
+            "/runs/",
+        ],
+    );
+}
+
+#[test]
+fn a_check_failing_before_merge_gets_one_automatic_fix_round_limited_to_it() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let woken = recording_waker(&wf);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/lib.rs", "pub fn ok() { /* fixed */ }\n")],
+    );
+    // Red fails, green passes, the check before merge fails; the fix round's own run passes,
+    // the check before merge passes, then the check on the landed commit.
+    h.runner.outcomes(&[false, true, false, true, true, true]);
+    let s = start(&h, &wf, &repo, Start::default());
+    all_done(&s);
+    let fixing = h.events_of("WORKFLOW.RUN.FIXING");
+    assert_eq!(fixing.len(), 1, "one automatic round");
+    assert_eq!(fixing[0]["failed_checks"], json!(["tests_on_head"]));
+    assert_eq!(fixing[0]["round"], 1);
+    // The fix turn gets the failed check and its evidence excerpt, and nothing else to fix.
+    let fixes = fix_turns(&h);
+    assert_eq!(fixes.len(), 1);
+    let diagnosis = fixes[0].diagnosis.clone().unwrap();
+    let issues: Vec<&str> = diagnosis["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(issues, ["check-tests_on_head"], "{diagnosis}");
+    assert!(
+        diagnosis["evidence"]["excerpts"]
+            .to_string()
+            .contains("test result: FAILED"),
+        "{diagnosis}"
+    );
+    // The evidence stays on this computer.
+    nothing_leaks(&h, &["test result: FAILED"]);
+    // The Orchestrator was woken about the fix round.
+    let fixing_wakes = wakes(&h, "run.fixing");
+    assert_eq!(fixing_wakes.len(), 1);
+    assert!(woken
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, id)| *id == fixing_wakes[0]));
+    assert!(wakes(&h, "run.not_done").is_empty());
+}
+
+#[test]
+fn a_check_still_failing_after_the_fix_round_blocks_the_merge_and_goes_to_the_person() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let woken = recording_waker(&wf);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    let main_before = git(&repo, &["rev-parse", "HEAD"]);
+    // Red fails, green passes, the check before merge fails, the fix round's own run passes,
+    // and the check before merge fails again.
+    h.runner.outcomes(&[false, true, false, true, false]);
+    let s = start(&h, &wf, &repo, Start::default());
+    not_done(&h, &wf, &s, &["tests_on_head"]);
+    assert_eq!(s["completion_check"]["stage"], "before_merge", "{s}");
+    // Nothing was merged: main is where it was and the merge step never ran.
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), main_before);
+    assert!(s["outputs"]["merge"].is_null(), "{s}");
+    // One fix round only, then the person.
+    assert_eq!(fix_turns(&h).len(), 1);
+    assert_eq!(h.events_of("WORKFLOW.RUN.FIXING").len(), 1);
+    // The Orchestrator was woken both times.
+    let (fixing, not_done_wakes) = (wakes(&h, "run.fixing"), wakes(&h, "run.not_done"));
+    assert_eq!((fixing.len(), not_done_wakes.len()), (1, 1));
+    let woken: Vec<String> = woken
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, id)| id.clone())
+        .collect();
+    assert!(
+        woken.contains(&fixing[0]) && woken.contains(&not_done_wakes[0]),
+        "{woken:?}"
+    );
+    // Those wake-ups tell the person; they cannot start another run for the same work, even
+    // when the model tries.
+    let project = s["project_id"].as_str().unwrap().to_owned();
+    let runs = || -> i64 {
+        db(&h)
+            .query_row("SELECT COUNT(*) FROM workflows", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = runs();
+    for wake in [&fixing[0], &not_done_wakes[0]] {
+        let out = wf.orc_wake(&project, wake).unwrap();
+        assert_eq!(out["tool_results"][0]["status"], "denied", "{out}");
+        assert!(
+            out["tool_results"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Tell the person"),
+            "{out}"
+        );
+    }
+    assert_eq!(runs(), before, "no run started from a wake-up");
+    nothing_leaks(&h, &["test result: FAILED"]);
+
+    // The person's response starts a repair and re-verifies the result before merge.
+    let after = answer(&wf, &id_of(&s), "request_revision", "Check again.");
+    all_done(&after);
+    assert_ne!(git(&repo, &["rev-parse", "HEAD"]), main_before);
+    assert_eq!(
+        fix_turns(&h).len(),
+        2,
+        "one automatic fix and one requested by the person"
+    );
+}
+
+// --- Acceptance tests are named with their criterion's id. ---------------------------------
+
+#[test]
+fn the_plan_maps_every_acceptance_criterion_to_a_test_named_with_its_id() {
+    use tamma_workflows::documents::DocumentTypeKey as K;
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let requirements = seed_requirements(&h, REQUIREMENTS);
+    // The first plan leaves AC-2 out and names AC-1's test without its id.
+    let mut plan = tamma_workflows::documents::examples::valid_example(K::Plan);
+    plan["acceptanceTests"] = json!([{"criterion": "AC-1", "test": "csv_downloads"}]);
+    h.agent.push_body(K::Plan, plan);
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "tests/export.rs",
+            "#[test]\nfn ac1_csv_downloads() {\n    assert!(true);\n}\n#[test]\nfn ac2_admins_get_mail() {\n    assert!(true);\n}\n",
+        )],
+    );
+    h.runner.outcomes(&[false, true]);
+    let s = start(
+        &h,
+        &wf,
+        &repo,
+        Start {
+            brief: "Export invoices as CSV.",
+            requirements: Some(requirements),
+            ..Default::default()
+        },
+    );
+    all_done(&s);
+    // The plan was sent back once, naming both problems.
+    let plans: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::Plan)
+        .collect();
+    assert_eq!(plans.len(), 2, "one repair turn");
+    // The first draft is told the rule covers a criterion a command checks, too.
+    let first = plans[0].render_prompt();
+    assert!(
+        first.contains("That holds for a criterion a command checks too"),
+        "{first}"
+    );
+    let codes: Vec<&str> = plans[1]
+        .violations
+        .iter()
+        .map(|v| v.code.as_str())
+        .collect();
+    assert!(codes.contains(&"PLAN.ACCEPTANCE_TEST_MISSING"), "{codes:?}");
+    assert!(codes.contains(&"PLAN.ACCEPTANCE_TEST_UNNAMED"), "{codes:?}");
+    // The accepted plan maps each criterion to a test named with its id.
+    let accepted = wf
+        .document_get(json!({"document_id": s["accepted"]["plan"]}))
+        .unwrap();
+    let mapping = &accepted["envelope"]["body"]["acceptanceTests"];
+    let criteria: Vec<&str> = mapping
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["criterion"].as_str().unwrap())
+        .collect();
+    assert_eq!(criteria, ["AC-1", "AC-2"], "{mapping}");
+    // The implement turns are told to write those tests, named as planned.
+    let green = h
+        .implementer
+        .calls()
+        .into_iter()
+        .find(|c| c.phase == ImplementPhase::Red)
+        .unwrap()
+        .render_prompt();
+    assert!(green.contains("Acceptance tests:"), "{green}");
+    assert!(green.contains("AC-1 → ac1_"), "{green}");
+    // Every stage, the diff review included, hears the rule.
+    let review = h
+        .agent
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|c| c.document_type == K::Review)
+        .unwrap();
+    assert!(
+        review
+            .brief
+            .contains("raises a blocking issue for any criterion"),
+        "{}",
+        review.brief
+    );
+}

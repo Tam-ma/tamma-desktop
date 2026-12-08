@@ -9,6 +9,7 @@ import { handleApp, provisionTenant } from "../src/app-worker.js";
 import { handleContent } from "../src/content-worker.js";
 import { liveObjectName, REVOKED_CLOSE } from "../src/live-do.js";
 import { blobKey, isTenantBlobKey, R2PathError, ScopedBucket } from "../src/r2-paths.js";
+import { euStub } from "../src/runtime.js";
 import { issueSession } from "../src/session.js";
 import { APP, CONTENT, harness, SEED, type Harness } from "./harness/runtime.js";
 
@@ -56,6 +57,39 @@ async function seed(tenant: string, owner: string) {
 
 beforeEach(() => {
   h = harness();
+});
+
+describe("version uploads", () => {
+  it("removes new blobs if a later write fails", async () => {
+    const a = await seed("tn_a", "alice");
+    const bucket = new ScopedBucket(h.r2, a.tenant);
+    const original = await bucket.list();
+    const put = h.r2.put.bind(h.r2);
+    let writes = 0;
+    h.r2.put = async (key, bytes) => {
+      if (++writes === 2) throw new Error("interrupted upload");
+      return put(key, bytes);
+    };
+    await expect(app("/api/t/tn_a/p/site/pages/home/versions", {
+      token: a.token,
+      body: { files: [{ path: "index.html", content: "new page" }, { path: "notes.txt", content: "notes" }] },
+    })).rejects.toThrow("interrupted upload");
+    expect(await bucket.list()).toEqual(original);
+  });
+
+  it("resolves the canonical signed entry URL when the stored spelling differs", async () => {
+    const a = await seed("tn_a", "alice");
+    const page = "/api/t/tn_a/p/site/pages/home";
+    const update = await app(page + "/versions", {
+      token: a.token,
+      body: { files: [{ path: "Index.html", content: "new page" }, { path: "App.css", content: "h1{}" }] },
+    });
+    expect(update.status).toBe(200);
+    const { url } = await (await app(page + "/content-url", { token: a.token, body: {} })).json();
+    expect(await (await content(url)).text()).toBe("new page");
+    expect((await content(new URL("app.css", url).href, "style")).status).toBe(404);
+    expect((await content(new URL("App.css", url).href, "style")).status).toBe(200);
+  });
 });
 
 describe("tenant A vs tenant B", () => {
@@ -222,7 +256,7 @@ describe("live objects", () => {
     expect(sa?.closed?.code).toBe(REVOKED_CLOSE);
     expect(sb?.closed).toBeNull();
     // A live object refuses a request routed under another tenant's name.
-    const stub = h.env.LIVE_DO.get(h.env.LIVE_DO.idFromName(liveObjectName("tn_a", a.projectId)));
+    const stub = euStub(h.env.LIVE_DO, liveObjectName("tn_a", a.projectId));
     const cross = await stub.fetch(new Request("https://live.internal/hint", { method: "POST", headers: { "x-lawh-internal-tenant": "tn_b", "x-lawh-internal-project": b.projectId }, body: JSON.stringify({ seq: 9 }) }));
     expect(cross.status).toBe(404);
   });

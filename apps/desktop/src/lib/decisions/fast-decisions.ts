@@ -1,15 +1,17 @@
 /**
  * Fast structured decisions (Epic D12 / Story D12-8): settings model, catalog
- * policy serialization (`decisions.consent`, `decisions.P3`..`decisions.P7`),
- * and plain-English decision explanations. P1 and P2 stay permanently local.
+ * policy serialization (`decisions.consent`, `decisions.P1`..`decisions.P7`),
+ * and plain-English decision explanations. P1 and P2 are asked only with full
+ * context: in privacy (abstract) mode they stay local and send nothing.
  *
  * All user-facing wording stays plain English and complies with the desktop
  * copy guard (no internal subsystem names).
  */
 import { en } from "../i18n/catalog.en";
+import { i18n } from "../i18n/i18n.svelte";
 import type { DecisionPointPolicyWire, DecisionRoleModelPairWire } from "../ipc/daemon-ops";
 
-export const DECISION_POINT_IDS = ["P3", "P4", "P5", "P6", "P7"] as const;
+export const DECISION_POINT_IDS = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"] as const;
 export type DecisionPointId = (typeof DECISION_POINT_IDS)[number];
 
 /** Internal wire point ID emitted for shared decision-module evaluations. */
@@ -18,8 +20,17 @@ export const DECISION_MODULE_POINT_ID = "decision_module";
 export const DECISION_MODES = ["off", "observe", "recommend", "act"] as const;
 export type DecisionMode = (typeof DECISION_MODES)[number];
 
-export const FAST_DECISIONS_CONSENT_TEXT =
-  "Fast decisions sends TypeSafe only action types, your automation level and abstract counts and categories. Never code, commands, file paths, issue text or your messages.";
+/** The consent text (English). A consent counts only under the current text version. */
+export const FAST_DECISIONS_CONSENT_TEXT = en["fastDecisions.consent.text"];
+
+/**
+ * Version of the consent text, stamped by the daemon as `decisions.consent_version` when
+ * consent is given. A consent given under an older text does not count.
+ */
+export const FAST_DECISIONS_CONSENT_VERSION = 2;
+
+/** What Jev requests may carry: real text (`full`, the default) or abstract wording only. */
+export type DecisionContextMode = "full" | "abstract";
 
 export const TYPESAFE_KEYS_URL = "https://console.typesafe.ai/settings/keys";
 
@@ -69,7 +80,12 @@ export interface DecisionPointPolicy {
 }
 
 export interface FastDecisionSettings {
+  /** Consent given under the current consent text. */
   consent: boolean;
+  /** Consent was given under an older consent text: it must be given again. */
+  consentOutdated: boolean;
+  /** `abstract` is the opt-in privacy mode. */
+  contextMode: DecisionContextMode;
   /** Experimental opt-in letting fast decisions act (tighten-only) in the shared decision module. */
   actEnabled: boolean;
   points: Record<DecisionPointId, DecisionPointPolicy>;
@@ -82,9 +98,23 @@ export interface DecisionPointMeta {
   description: string;
   /** P4 can only tighten safety checks, never skip them. */
   tightenOnly?: boolean;
+  /** Asked only with full context; in privacy (abstract) mode it sends nothing. */
+  fullOnly?: boolean;
 }
 
 export const DECISION_POINT_META: readonly DecisionPointMeta[] = [
+  {
+    id: "P1",
+    label: "Chat intent",
+    description: "Reads your chat message to tell a question from a request for work or a settings change. Starting work still needs your approval.",
+    fullOnly: true,
+  },
+  {
+    id: "P2",
+    label: "Clarity check",
+    description: "Reads an issue to judge whether it is clear enough to plan, needs one question to its author, or needs your decision.",
+    fullOnly: true,
+  },
   {
     id: "P3",
     label: "Model size per task",
@@ -139,8 +169,12 @@ export function defaultPointPolicy(): DecisionPointPolicy {
 export function defaultFastDecisionSettings(): FastDecisionSettings {
   return {
     consent: false,
+    consentOutdated: false,
+    contextMode: "full",
     actEnabled: false,
     points: {
+      P1: defaultPointPolicy(),
+      P2: defaultPointPolicy(),
       P3: defaultPointPolicy(),
       P4: defaultPointPolicy(),
       P5: defaultPointPolicy(),
@@ -192,7 +226,11 @@ export function extractFastDecisionSettings(raw: unknown): FastDecisionSettings 
   const value = asObj(root["value"]);
   const section = Object.keys(value).length > 0 ? asObj(value["decisions"]) : asObj(root["decisions"]);
   const defaults = defaultFastDecisionSettings();
-  const consent = section["consent"] === true;
+  const version = section["consent_version"];
+  const current = typeof version === "number" && version >= FAST_DECISIONS_CONSENT_VERSION;
+  const consent = section["consent"] === true && current;
+  const consentOutdated = section["consent"] === true && !current;
+  const contextMode: DecisionContextMode = section["context_mode"] === "abstract" ? "abstract" : "full";
   const actEnabled = section["act_enabled"] === true;
   const generation = typeof root["generation"] === "number" && Number.isFinite(root["generation"])
     ? root["generation"]
@@ -217,7 +255,7 @@ export function extractFastDecisionSettings(raw: unknown): FastDecisionSettings 
     };
   }
 
-  return { consent, actEnabled, points: defaults.points, generation };
+  return { consent, consentOutdated, contextMode, actEnabled, points: defaults.points, generation };
 }
 
 /** True only when at least one valid [0, 1] calibrated threshold is configured for the point. */
@@ -271,8 +309,11 @@ export type DecisionAnswer =
   | { type: "score"; score: number; confidence: number; probabilities: Record<string, number> };
 
 export interface DecisionOutcome {
-  /** Actual model used (e.g. from routing selection or turn completion for P3). */
+  /** The model the tool reported running (turn completion for P3). Never filled from the
+   *  selected or requested model; absent means unknown. */
   actualModel?: string | null;
+  /** The model routing selected for P3. Never shown as the model that ran. */
+  selectedModel?: string | null;
   /** Optional plain-English summary supplied by the caller (e.g. P3 `why_this_model`). */
   whyThisModel?: string | null;
   /** Actual action taken (e.g. `"ask"`, `"refuse"`, `"run"`, `"small"`, `"large"`). */
@@ -438,13 +479,17 @@ function judgmentPhrase(record: DecisionEvaluationRecord, evidence: ReturnType<t
   }
 }
 
+/** The selected model, but only when the model that ran is unknown. */
+function selectedOnly(record: DecisionEvaluationRecord): string | null {
+  return formatModelName(record.outcome?.actualModel) ? null : formatModelName(record.outcome?.selectedModel);
+}
+
 function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
   const modelName = formatModelName(record.outcome?.actualModel);
   switch (record.pointId) {
     case "P1":
-      if (record.chosenAction === "propose_work") return "so it picked the matching flow";
-      if (record.chosenAction === "settings") return "so it routed to settings";
-      return "so it answered directly";
+      if (record.chosenAction === "propose_work") return "so it proposed the work for your approval";
+      return "so it replied without starting work";
     case "P2":
       if (record.chosenAction === "plan") return "so it moved straight to planning";
       if (record.chosenAction === "clarify") return "so it asked a clarifying question first";
@@ -455,7 +500,9 @@ function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
         ? "so it picked your smaller model"
         : "so it picked your larger model";
     case "P4":
-      return "so it asked for your approval";
+      return record.chosenAction === "refuse" || record.outcome?.actualAction === "refuse"
+        ? "so it refused the tool call"
+        : "so it asked for your approval";
     case "P5":
       return record.chosenAction === "accept_nits"
         ? "so it skipped an extra review round"
@@ -463,7 +510,7 @@ function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
     case "P6":
       if (record.chosenAction === "retry_once") return "so it retried once";
       if (record.chosenAction === "ask") return "so it asked how you want to continue";
-      return "so it stopped the run";
+      return "so it paused the work";
     case "P7":
       return record.chosenAction === "notify"
         ? "so it sent a notification"
@@ -528,6 +575,8 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
   const pctTag = pct !== null ? ` (${pct}%)` : "";
   const judged = judgmentPhrase(record, evidence);
   const actualModel = formatModelName(record.outcome?.actualModel);
+  const selected = selectedOnly(record);
+  const judgment = `${judged}${pctTag}`;
 
   // Blocked P4 safety suggestion: TypeSafe Jev leaned toward running without asking,
   // but deterministic safety policy kept approval or refusal in place.
@@ -572,12 +621,16 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
 
   // Shadow / compare-only mode: TypeSafe answered, Tamma ran standard rules.
   if (record.mode === "observe") {
-    const suffix = actualModel ? `while Tamma used ${actualModel}.` : "while Tamma ran its standard path.";
+    const suffix = actualModel
+      ? `while Tamma used ${actualModel}.`
+      : "while Tamma ran its standard path.";
     return {
       pointLabel,
       badge: "Compared",
       tone: "shadow",
-      sentence: `Compared in the background: TypeSafe Jev judged this ${judged}${pctTag}, ${suffix}`,
+      sentence: selected
+        ? i18n.t("fastDecisions.explain.observeSelected", { judgment, model: selected })
+        : `Compared in the background: TypeSafe Jev judged this ${judgment}, ${suffix}`,
       confidencePct: pct,
     };
   }
@@ -591,7 +644,9 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
       pointLabel,
       badge: "Suggestion",
       tone: "suggestion",
-      sentence: `Suggested ${judged}${pctTag}, ${suffix}`,
+      sentence: selected
+        ? i18n.t("fastDecisions.explain.recommendSelected", { judgment, model: selected })
+        : `Suggested ${judgment}, ${suffix}`,
       confidencePct: pct,
     };
   }
@@ -605,7 +660,9 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
       pointLabel,
       badge: "Overridden",
       tone: "blocked",
-      sentence: `Tamma judged this ${judged}${pctTag}, ${instead}`,
+      sentence: selected
+        ? i18n.t("fastDecisions.explain.overriddenSelected", { judgment, model: selected })
+        : `Tamma judged this ${judgment}, ${instead}`,
       confidencePct: pct,
     };
   }
@@ -615,7 +672,10 @@ export function explainDecision(record: DecisionEvaluationRecord): DecisionExpla
       pointLabel,
       badge: "Applied",
       tone: "applied",
-      sentence: `Tamma judged this ${judged}${pctTag}, ${appliedOutcomeClause(record)}.`,
+      sentence:
+        record.pointId === "P3" && selected
+          ? i18n.t("fastDecisions.explain.appliedSelected", { judgment, model: selected })
+          : `Tamma judged this ${judgment}, ${appliedOutcomeClause(record)}.`,
       confidencePct: pct,
     };
   }

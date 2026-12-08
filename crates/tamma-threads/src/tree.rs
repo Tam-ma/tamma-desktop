@@ -108,6 +108,10 @@ pub(crate) const NEXT_TURN_START: &str = "next_turn_start";
 pub(crate) const THREAD_COLS: &str = "thread_id, parent_thread_id, root_thread_id, root_workflow_id, project_id, kind, role_id, title, task, provider_instance_id, model_id, target_instance_id, options, workspace_mode, workspace_state, repo_path, base_ref, worktree_id, worktree_path, branch, work_state, autonomy_level, depth, generation, cancel_fenced, requires_approval, one_shot, panel_id, family, fork_of, fork_point, turns, tokens, summary, last_error, created_at, updated_at";
 
 impl ThreadRow {
+    pub(crate) fn from_row_pub(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Self::from_row(r)
+    }
+
     fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
         let options: String = r.get(12)?;
         Ok(ThreadRow {
@@ -220,6 +224,32 @@ fn children(conn: &Connection, parent: &str) -> Result<Vec<ThreadRow>> {
 }
 
 /// The subtree rooted at `id` (inclusive), parents before children.
+/// The accounts an idle thread is waiting on because of their limits (its last attempt was
+/// suspended only by limits). Empty for any other wait (sign-in, budget, approval, rules).
+pub(crate) fn limits_waiting_on(conn: &Connection, row: &ThreadRow) -> Result<Vec<String>> {
+    if row.work_state != "idle" {
+        return Ok(Vec::new());
+    }
+    let output: Option<Option<String>> = conn
+        .query_row(
+            "SELECT output FROM thread_attempts WHERE thread_id = ?1 AND state = 'suspended'
+               AND ordinal = (SELECT MAX(ordinal) FROM thread_attempts WHERE thread_id = ?1)",
+            [&row.thread_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let reason: Value = output
+        .flatten()
+        .and_then(|o| serde_json::from_str(&o).ok())
+        .unwrap_or(Value::Null);
+    Ok(reason["waiting_on"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str().map(str::to_owned))
+        .collect())
+}
+
 pub(crate) fn subtree(conn: &Connection, id: &str) -> Result<Vec<ThreadRow>> {
     let mut out = vec![load_thread(conn, id)?];
     let mut i = 0;
@@ -473,12 +503,19 @@ struct CreateParams {
     autonomy: Option<u8>,
     #[serde(default)]
     command_id: Option<String>,
+    /// `worktree`: the thread works in its own new checkout from `base_ref`.
+    #[serde(default)]
+    workspace_mode: Option<String>,
+    #[serde(default)]
+    base_ref: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IdParams {
     thread_id: String,
+    #[serde(default)]
+    agent_token: Option<crate::messaging::AgentToken>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -492,11 +529,14 @@ struct ListParams {
     work_state: Option<String>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    agent_token: Option<crate::messaging::AgentToken>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MessageParams {
+    context: Option<tamma_providers::handoff::SuppliedContext>,
     agent_token: Option<crate::messaging::AgentToken>,
     thread_id: String,
     text: String,
@@ -552,6 +592,16 @@ fn bounded_text(s: &str) -> Result<String> {
         )));
     }
     Ok(t.to_owned())
+}
+
+pub(crate) fn with_supplied_context(
+    text: String,
+    context: Option<tamma_providers::handoff::SuppliedContext>,
+) -> String {
+    match context {
+        Some(context) => format!("{text}\n\n{}", context.framed()),
+        None => text,
+    }
 }
 
 fn valid_project_id(s: &str) -> Result<()> {
@@ -639,7 +689,52 @@ impl Threads {
         }
         let id = Uuid::now_v7().to_string();
         let task = p.task.clone().unwrap_or_else(|| title.clone());
-        let ws_mode = if repo.is_some() { "shared" } else { "scratch" };
+        // No explicit choice: the project's thread mode decides. `worktree` (the default) gives
+        // the thread its own managed checkout, from the fetched remote default when no base was
+        // asked for; `local` works in the project folder. The project's own thread (`orch`)
+        // works in the project's orch worktree. A thread that cannot have its checkout is
+        // refused, never sent to the project folder. A project folder without Git has no
+        // checkouts, so it works like `local`.
+        let local = repo.as_deref().is_some_and(|r| {
+            self.thread_mode_is_local(std::path::Path::new(r)) || self.without_git(r)
+        });
+        let ws_mode = match (p.workspace_mode.as_deref(), &repo) {
+            (Some("worktree"), None) => {
+                return Err(ThreadsError::invalid(
+                    "a worktree needs a project folder and the workspace service",
+                ))
+            }
+            (None | Some("orch"), Some(_)) if local => "shared",
+            (None | Some("worktree") | Some("orch"), Some(r)) => {
+                if let Some(why) = self.checkout_blocker(r) {
+                    return Err(ThreadsError::conflict(codes::WORKSPACE, why));
+                }
+                if p.workspace_mode.as_deref() == Some("orch") {
+                    "orch"
+                } else {
+                    "worktree"
+                }
+            }
+            (Some("shared"), Some(_)) => "shared",
+            (None | Some("orch"), None) => "scratch",
+            _ => {
+                return Err(ThreadsError::invalid(
+                    "workspace_mode must be worktree or shared",
+                ))
+            }
+        };
+        let ws_state = if matches!(ws_mode, "worktree" | "orch") {
+            "pending"
+        } else {
+            "ready"
+        };
+        let base_ref = match p.base_ref.as_deref().map(str::trim) {
+            Some(b) if b.is_empty() || b.starts_with('-') || b.chars().any(char::is_whitespace) => {
+                return Err(ThreadsError::invalid("base_ref is not a git ref"))
+            }
+            Some(b) if ws_mode == "worktree" => Some(b.to_owned()),
+            _ => None,
+        };
         let out = self.tx(|tx| {
             let receipt = match &p.command_id {
                 Some(cid) => Some((cid.clone(), receipt_lookup(tx, "thread.create", cid, &normalized)?)),
@@ -650,8 +745,8 @@ impl Threads {
             }
             let ts = now();
             tx.execute(
-                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, '{{}}', ?7, 'ready', ?8, NULL, NULL, NULL, NULL, 'idle', ?9, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?10, ?10)"),
-                params![id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts],
+                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, '{{}}', ?7, ?11, ?8, ?12, NULL, NULL, NULL, 'idle', ?9, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?10, ?10)"),
+                params![id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts, ws_state, base_ref],
             )?;
             ev(
                 "THREAD.CREATE.COMMITTED",
@@ -677,7 +772,88 @@ impl Threads {
             }
             Ok(response)
         })?;
-        Ok(out)
+        // An agent working in the person's own checkout: its hook setup as it is now.
+        if let (Some("shared"), Some(created), Some(repo)) = (
+            out["workspace_mode"].as_str(),
+            out["thread_id"].as_str(),
+            repo.as_deref(),
+        ) {
+            self.record_hook_baseline(created, std::path::Path::new(repo), None);
+        }
+        // The checkout is a side effect after the row committed (a restart retries it).
+        match (out["workspace_mode"].as_str(), out["thread_id"].as_str()) {
+            (Some("worktree"), Some(created)) => self.checkout(created),
+            (Some("orch"), Some(created)) => self.attach_orch(created)?,
+            _ => return Ok(out),
+        }
+        let created = out["thread_id"].as_str().unwrap_or_default();
+        self.read(|c| load_thread(c, created)).map(|r| r.view())
+    }
+
+    /// Points the project's own thread at the project's orch worktree (made when missing).
+    /// Attached once: a replay or a later call does nothing (and fetches nothing) while the
+    /// thread already has its path. A failure marks it failed; its next use tries again.
+    pub(crate) fn attach_orch(&self, thread_id: &str) -> Result<()> {
+        let row = self.read(|c| load_thread(c, thread_id))?;
+        let (Some(repo), "orch", None) = (
+            row.repo_path.as_deref(),
+            row.workspace_mode.as_str(),
+            &row.worktree_path,
+        ) else {
+            return Ok(());
+        };
+        let held = tamma_workflows::orc::workdir::acquire(
+            self.cfg.workspace.as_deref(),
+            &row.project_id,
+            std::path::Path::new(repo),
+        );
+        let path = held.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE threads SET worktree_path = ?2, workspace_state = ?3, updated_at = ?4 WHERE thread_id = ?1",
+                params![
+                    thread_id,
+                    path,
+                    if path.is_some() { "ready" } else { "failed" },
+                    now()
+                ],
+            )?;
+            Ok(())
+        })?;
+        if let Some(path) = &path {
+            self.record_hook_baseline(
+                thread_id,
+                std::path::Path::new(path),
+                Some(std::path::Path::new(repo)),
+            );
+        }
+        Ok(())
+    }
+
+    /// One thread's view, or `None` when there is no such thread.
+    pub fn thread_view(&self, id: &str) -> Result<Option<Value>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!("SELECT {THREAD_COLS} FROM threads WHERE thread_id = ?1"),
+                [id],
+                ThreadRow::from_row,
+            )
+            .optional()?
+            .map(|r| r.view()))
+        })
+    }
+
+    /// The project's own thread: its oldest top-level thread (the project chat).
+    pub fn project_thread(&self, project: &str) -> Result<Option<String>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT thread_id FROM threads WHERE project_id = ?1 AND parent_thread_id IS NULL
+                 ORDER BY created_at, thread_id LIMIT 1",
+                [project],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
     }
 
     /// The most recently registered root with a repository for this project.
@@ -692,6 +868,20 @@ impl Threads {
         let p: ListParams = parse(raw)?;
         let limit = i64::from(p.limit.unwrap_or(200).clamp(1, 1000));
         self.read(|c| {
+            let caller_project = crate::messaging::caller_project(c, p.agent_token.as_ref())?;
+            let effective_project = if let Some(project_id) = caller_project {
+                if p.project_id
+                    .as_deref()
+                    .is_some_and(|claimed| claimed != project_id)
+                {
+                    return Err(ThreadsError::denied(
+                        "agents can only list threads in their own project",
+                    ));
+                }
+                Some(project_id)
+            } else {
+                p.project_id
+            };
             let mut stmt = c.prepare(&format!(
                 "SELECT {THREAD_COLS} FROM threads
                  WHERE (?1 IS NULL OR project_id = ?1)
@@ -701,23 +891,50 @@ impl Threads {
             ))?;
             let rows = stmt
                 .query_map(
-                    params![p.project_id, p.root_thread_id, p.work_state, limit],
+                    params![effective_project, p.root_thread_id, p.work_state, limit],
                     ThreadRow::from_row,
                 )?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(json!({"threads": rows.iter().map(ThreadRow::view).collect::<Vec<_>>()}))
+            let views = rows
+                .iter()
+                .map(|r| {
+                    let mut v = r.view();
+                    v["waiting_on"] = json!(limits_waiting_on(c, r)?);
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(json!({"threads": views}))
         })
     }
 
     pub(crate) fn thread_get(&self, raw: Value) -> Result<Value> {
         let p: IdParams = parse(raw)?;
-        self.read(|c| thread_detail(c, &p.thread_id))
+        self.read(|c| {
+            let caller_project = crate::messaging::caller_project(c, p.agent_token.as_ref())?;
+            if let Some(ref project_id) = caller_project {
+                let row = load_thread(c, &p.thread_id)?;
+                if row.project_id != *project_id {
+                    return Err(ThreadsError::denied(
+                        "agents can only read threads in their own project",
+                    ));
+                }
+            }
+            thread_detail(c, &p.thread_id)
+        })
     }
 
     pub(crate) fn thread_tree(&self, raw: Value) -> Result<Value> {
         let p: IdParams = parse(raw)?;
         self.read(|c| {
+            let caller_project = crate::messaging::caller_project(c, p.agent_token.as_ref())?;
             let start = load_thread(c, &p.thread_id)?;
+            if let Some(ref project_id) = caller_project {
+                if start.project_id != *project_id {
+                    return Err(ThreadsError::denied(
+                        "agents can only read threads in their own project",
+                    ));
+                }
+            }
             fn node(c: &Connection, row: &ThreadRow) -> Result<Value> {
                 let kids = children(c, &row.thread_id)?;
                 let mut v = json!({
@@ -732,6 +949,8 @@ impl Threads {
                     "branch": row.branch,
                     "panel_id": row.panel_id,
                     "depth": row.depth,
+                    "last_error": row.last_error,
+                    "waiting_on": limits_waiting_on(c, row)?,
                 });
                 let nodes = kids
                     .iter()
@@ -745,6 +964,13 @@ impl Threads {
             } else {
                 load_thread(c, &start.root_thread_id)?
             };
+            if let Some(ref project_id) = caller_project {
+                if root.project_id != *project_id {
+                    return Err(ThreadsError::denied(
+                        "agents can only read threads in their own project",
+                    ));
+                }
+            }
             let count: i64 = c.query_row(
                 "SELECT COUNT(*) FROM threads WHERE root_thread_id = ?1",
                 [&root.thread_id],
@@ -814,7 +1040,7 @@ impl Threads {
         force: Option<&str>,
         receipt: Option<(&str, &str, &Value)>,
     ) -> Result<Value> {
-        let text = bounded_text(&p.text)?;
+        let text = with_supplied_context(bounded_text(&p.text)?, p.context);
         let requested = force.or(p.mode.as_deref()).unwrap_or("auto");
         if p.agent_token.is_some() && p.mode.as_deref() == Some("restart") {
             return Err(ThreadsError::invalid("agents cannot restart threads"));
@@ -888,7 +1114,9 @@ impl Threads {
         if requested == "auto" {
             out["requested_mode"] = json!("auto");
         }
-        if out["mode"] == "queue" {
+        // A steer joins the next turn. When nothing is driving the thread, start that turn, so
+        // the message is never left waiting for a drive that is not coming.
+        if out["mode"] == "queue" || (out["mode"] == "steer" && !running) {
             self.kick(&p.thread_id);
         }
         Ok(out)
@@ -1089,8 +1317,17 @@ impl Threads {
 
     // -------------------------------------------------------------- approvals
 
-    pub(crate) fn thread_respond(&self, raw: Value, _principal: &str) -> Result<Value> {
+    pub(crate) fn thread_respond(&self, raw: Value, principal: &str) -> Result<Value> {
+        // Only the person answers an approval, whoever calls in-process: IPC governance alone
+        // doesn't cover callers inside the daemon.
+        if tamma_workflows::is_agent_principal(principal) {
+            return Err(ThreadsError::invalid(
+                "Only the person can answer an approval.",
+            ));
+        }
         let normalized = raw.clone();
+        let answered_by = "person";
+        let on_device = self.device_of(principal);
         let p: RespondParams = parse(raw)?;
         if !matches!(p.decision.as_str(), "approve" | "reject") {
             return Err(ThreadsError::invalid("decision must be approve or reject"));
@@ -1134,12 +1371,21 @@ impl Threads {
             let mut row = load_thread(tx, &thread_id)?;
             let resolved = if p.decision == "approve" { "approved" } else { "rejected" };
             tx.execute(
-                "UPDATE thread_approvals SET state = ?2, response = ?3, resolved_at = ?4 WHERE approval_id = ?1",
-                params![approval_id, resolved, p.response.as_deref().map(|r| clip(r, 2000)), now()],
+                "UPDATE thread_approvals SET state = ?2, response = ?3, resolved_at = ?4,
+                    answered_by = ?5, answered_on_device_id = ?6 WHERE approval_id = ?1",
+                params![
+                    approval_id,
+                    resolved,
+                    p.response.as_deref().map(|r| clip(r, 2000)),
+                    now(),
+                    answered_by,
+                    on_device
+                ],
             )?;
             ev(
                 "THREAD.APPROVAL.RESOLVED",
-                json!({"threadId": thread_id, "approvalId": approval_id, "decision": resolved}),
+                json!({"threadId": thread_id, "approvalId": approval_id, "decision": resolved,
+                       "answeredBy": answered_by, "answeredOnDeviceId": on_device}),
             )
             .tag("threadId", &thread_id)
             .tag("projectId", &row.project_id)
@@ -1258,10 +1504,159 @@ impl Threads {
                 }
             }
         }
+        // Carrying on once the children finish is work nobody asked for at that moment: it
+        // waits until the automation tutorial is finished (a message from the person runs it).
+        let automation_on = !self.cfg.auto_drive || self.cfg.governance.automation_on();
         for t in kicks {
+            if !automation_on {
+                self.park_for_tutorial(&t)?;
+                continue;
+            }
             self.kick(&t);
         }
         Ok(woken)
+    }
+
+    // -------------------------------------------------------------- waiting on limits
+
+    /// Re-drives threads whose last turn waited only on account limits (the suspension names
+    /// the accounts it waits on), once `ready` says one of those accounts can run again — the
+    /// hub's answer after its re-check. Waits that need a person (sign-in, budget, approval,
+    /// role rules) never resume here. Before resuming, the thread's governance is checked again:
+    /// a floor, policy or autonomy change while it waited keeps it parked and says why (once).
+    /// Returns the threads resumed.
+    pub fn resume_waiting(&self, ready: &dyn Fn(&[String]) -> bool) -> Result<Vec<String>> {
+        let rows: Vec<(String, Option<String>)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT t.thread_id, a.output
+                 FROM threads t
+                 JOIN thread_attempts a ON a.thread_id = t.thread_id
+                 WHERE t.work_state = 'idle' AND t.cancel_fenced = 0
+                   AND a.state = 'suspended'
+                   AND a.ordinal = (SELECT MAX(ordinal) FROM thread_attempts WHERE thread_id = t.thread_id)
+                   AND EXISTS (SELECT 1 FROM thread_messages m WHERE m.thread_id = t.thread_id AND m.state = 'queued')
+                 ORDER BY t.thread_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        let mut resumed = Vec::new();
+        for (thread_id, output) in rows {
+            let reason: Value = output
+                .as_deref()
+                .and_then(|o| serde_json::from_str(o).ok())
+                .unwrap_or(Value::Null);
+            let waiting_on: Vec<String> = reason["waiting_on"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str().map(str::to_owned))
+                .collect();
+            if waiting_on.is_empty() || !ready(&waiting_on) {
+                continue;
+            }
+            if let Err(why) = self.resume_allowed(&thread_id)? {
+                self.note_resume_blocked(&thread_id, why)?;
+                continue;
+            }
+            self.kick(&thread_id);
+            resumed.push(thread_id);
+        }
+        Ok(resumed)
+    }
+
+    /// A parked thread may not resume on its own any more: say why on the thread, once.
+    /// Holds a thread until the automation tutorial is finished: nothing is driving it, so it
+    /// shows as idle (like a limit wait) with a note, and the person's next message (sent in
+    /// any mode) queues and starts a turn.
+    pub(crate) fn park_for_tutorial(&self, thread_id: &str) -> Result<()> {
+        self.tx(|tx| {
+            let mut row = load_thread(tx, thread_id)?;
+            if row.work_state == "working" {
+                set_state(tx, &mut row, "idle")?;
+            }
+            Ok(())
+        })?;
+        self.note_resume_blocked(thread_id, crate::service::TUTORIAL_WAIT)
+    }
+
+    pub(crate) fn note_resume_blocked(&self, thread_id: &str, why: &str) -> Result<()> {
+        self.tx(|tx| {
+            let mut row = load_thread(tx, thread_id)?;
+            let note = clip(&format!("waiting: {why}"), 300);
+            if row.last_error.as_deref() != Some(note.as_str()) {
+                row.last_error = Some(note.clone());
+                tx.execute(
+                    "UPDATE threads SET last_error = ?2 WHERE thread_id = ?1",
+                    params![row.thread_id, note],
+                )?;
+                ev(
+                    "THREAD.RESUME.BLOCKED",
+                    json!({"threadId": row.thread_id, "reason": why}),
+                )
+                .tag("threadId", &row.thread_id)
+                .tag("projectId", &row.project_id)
+                .emit(tx)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The thread that has waited longest on `account`'s limits: `(finished_ms, thread_id)`.
+    pub fn oldest_waiting_on(&self, account: &str) -> Result<Option<(i64, String)>> {
+        Ok(self.waiting_on(account)?.into_iter().next())
+    }
+
+    /// Threads waiting on `account`'s limits, longest-waiting first: `(finished_ms, thread_id)`.
+    pub fn waiting_on(&self, account: &str) -> Result<Vec<(i64, String)>> {
+        let rows: Vec<(String, Option<String>, Option<i64>)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT t.thread_id, a.output,
+                        CAST((julianday(a.finished_at) - 2440587.5) * 86400000 AS INTEGER)
+                 FROM threads t
+                 JOIN thread_attempts a ON a.thread_id = t.thread_id
+                 WHERE t.work_state = 'idle' AND t.cancel_fenced = 0
+                   AND a.state = 'suspended'
+                   AND a.ordinal = (SELECT MAX(ordinal) FROM thread_attempts WHERE thread_id = t.thread_id)
+                   AND EXISTS (SELECT 1 FROM thread_messages m WHERE m.thread_id = t.thread_id AND m.state = 'queued')",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, output, at)| {
+                let reason: Value = serde_json::from_str(output.as_deref()?).ok()?;
+                let waits_on = reason["waiting_on"]
+                    .as_array()?
+                    .iter()
+                    .any(|a| a.as_str().is_some_and(|i| i.eq_ignore_ascii_case(account)));
+                waits_on.then(|| (at.unwrap_or(i64::MAX), id))
+            })
+            .collect::<Vec<_>>())
+        .map(|mut v| {
+            v.sort();
+            v
+        })
+    }
+
+    /// Try again with the person's own work: resumes this one thread if its rules still let it
+    /// run on its own (else it stays parked and says why). Returns whether it was resumed.
+    pub fn resume_one(&self, thread_id: &str) -> Result<bool> {
+        let row = self.read(|c| load_thread(c, thread_id))?;
+        if row.work_state != "idle" || row.cancel_fenced {
+            return Ok(false);
+        }
+        if let Err(why) = self.resume_allowed(thread_id)? {
+            self.note_resume_blocked(thread_id, why)?;
+            return Ok(false);
+        }
+        self.kick(thread_id);
+        Ok(true)
     }
 
     // -------------------------------------------------------------- drive
@@ -1275,6 +1670,7 @@ impl Threads {
     /// Runs the thread's queued turns until the queue drains, it blocks or it is fenced.
     /// Concurrent drives of one thread coalesce (the second returns immediately).
     pub fn drive(&self, thread_id: &str) -> Result<()> {
+        self.attach_orch(thread_id)?;
         {
             let mut d = self.driving.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(rerun) = d.get_mut(thread_id) {
@@ -1309,6 +1705,13 @@ impl Threads {
             if self.faults().hit("drive.before_turn") {
                 return Ok(());
             }
+            let _orch = intent.orch.as_ref().map(|(project, repo)| {
+                tamma_workflows::orc::workdir::acquire(
+                    self.cfg.workspace.as_deref(),
+                    project,
+                    std::path::Path::new(repo),
+                )
+            });
             let result = (|| {
                 let Some((ws, id)) = self.cfg.workspace.as_ref().zip(intent.worktree_id.as_ref())
                 else {
@@ -1357,9 +1760,40 @@ impl Threads {
             let repo = self.read(|c| load_thread(c, thread_id))?.repo_path;
             self.resolve_for(repo.as_deref())?
         };
+        // A turn started by another agent's message is work nobody asked for: it waits until
+        // the automation tutorial is finished. A person's own message always runs.
+        let automation_on = self.cfg.governance.automation_on();
+        let agent_head = !automation_on
+            && self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT sender_kind FROM thread_messages WHERE thread_id = ?1 AND (state = 'queued' OR (state='pending' AND sender_kind='agent'))
+                     ORDER BY CASE WHEN mode='restart' THEN 0 WHEN state='queued' THEN 1 ELSE 2 END, ordinal LIMIT 1",
+                    [thread_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?)
+            })?
+            .is_some_and(|kind| kind == "agent")
+            // A person's waiting message (queued, or a steer for the next turn) means a person
+            // asked: the thread runs.
+            && !self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND state IN ('queued', 'pending') AND sender_kind = 'user')",
+                    [thread_id],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })?;
+        if agent_head {
+            self.park_for_tutorial(thread_id)?;
+            return Ok(None);
+        }
         self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
             if is_terminal(&row.work_state) || row.cancel_fenced || row.workspace_state == "pending" {
+                return Ok(None);
+            }
+            // The project thread waits for its orch worktree; it never runs without it.
+            if row.workspace_mode == "orch" && row.worktree_path.is_none() {
                 return Ok(None);
             }
             if matches!(row.work_state.as_str(), "waiting_for_approval" | "waiting_for_children") {
@@ -1454,7 +1888,14 @@ impl Threads {
                 None if row.panel_id.is_some() => row.provider_instance_id.clone().map(|i| (i, row.model_id.clone().unwrap_or_default())),
                 None => None,
             };
+            let cwd_now = match row.workspace_mode.as_str() {
+                "worktree" | "orch" => row.worktree_path.as_deref(),
+                "scratch" => None,
+                _ => row.worktree_path.as_deref().or(row.repo_path.as_deref()),
+            };
+            let orch = orch_of(tx, &row, cwd_now)?;
             Ok(Some(AttemptIntent {
+                orch,
                 message_id,
                 attempt_id,
                 ordinal,
@@ -1464,8 +1905,9 @@ impl Threads {
                 request: TurnRequest {
                     cwd: match row.workspace_mode.as_str() {
                         "worktree" => Some(row.worktree_path.as_ref().ok_or_else(|| ThreadsError::invalid("Missing delegated worktree"))?.into()),
+                        "orch" => row.worktree_path.as_ref().map(Into::into),
                         "scratch" => None,
-                        _ => row.repo_path.as_ref().map(Into::into),
+                        _ => cwd_now.map(Into::into),
                     },
                     agent_token,
                     execution,
@@ -1538,6 +1980,19 @@ impl Threads {
                         params![intent.attempt_id, clip(&e.message, 500), now()],
                     )?;
                     fail(tx, &mut row, &e.message)?;
+                    Ok(true)
+                }
+                Ok(r) if r.reason.as_ref().is_some_and(|v| v["reconcile_required"] == true) => {
+                    let detail = "A previous tool call may have changed the workspace. Inspect its state before starting new work.";
+                    tx.execute(
+                        "UPDATE thread_attempts SET state = 'failed', output = ?2, finished_at = ?3 WHERE attempt_id = ?1",
+                        params![intent.attempt_id, detail, now()],
+                    )?;
+                    tx.execute(
+                        "UPDATE thread_messages SET state = 'failed' WHERE message_id = ?1",
+                        [&intent.message_id],
+                    )?;
+                    fail(tx, &mut row, detail)?;
                     Ok(true)
                 }
                 Ok(r) if r.status != "completed" => {
@@ -1883,6 +2338,17 @@ impl Threads {
         let Some(parent) = child.parent_thread_id.clone() else {
             return Err(ThreadsError::invalid("merge_back needs a child thread"));
         };
+        // The project thread works in a detached orch checkout: there is no branch to merge into.
+        if self.read(|c| load_thread(c, &parent))?.workspace_mode == "orch" {
+            let branch = child.branch.as_deref().unwrap_or_default();
+            return Err(ThreadsError::conflict(
+                codes::WORKSPACE,
+                format!(
+                    "the project thread has no branch; the child's work is on {}",
+                    branch.strip_prefix("refs/heads/").unwrap_or(branch)
+                ),
+            ));
+        }
         if child.work_state != "completed" {
             return Err(ThreadsError::conflict(
                 codes::NOT_MERGEABLE,
@@ -1980,7 +2446,8 @@ impl Threads {
         let target = child.options["target_branch"]
             .as_str()
             .or(parent.branch.as_deref());
-        let oid = ws.merge_back(id, std::path::Path::new(parent_path), target)?;
+        let merged = ws.merge_back(id, std::path::Path::new(parent_path), target)?;
+        let oid = merged.commit;
         let rec = ws.get(id)?;
         let paths = ws
             .git()
@@ -2002,7 +2469,8 @@ impl Threads {
             .collect();
         Ok(
             json!({"workspace_mode":"worktree","commit":oid,"branch":rec.branch,
-            "base_oid":rec.resolved_base_oid,"files_changed":shown.len()+files.count(),"files":shown}),
+            "base_oid":rec.resolved_base_oid,"files_changed":shown.len()+files.count(),"files":shown,
+            "landing":merged.landing.as_str(),"message":merged.message}),
         )
     }
 }
@@ -2010,6 +2478,9 @@ impl Threads {
 /// An admitted attempt waiting for its provider turn.
 #[derive(Debug, Clone)]
 struct AttemptIntent {
+    /// `(project, project folder)` when the turn runs in the project's orch worktree: it is
+    /// held for the whole turn, so it is never refreshed under the turn.
+    orch: Option<(String, String)>,
     worktree_id: Option<String>,
     message_id: String,
     attempt_id: String,
@@ -2017,6 +2488,33 @@ struct AttemptIntent {
     generation: i64,
     thread_id: String,
     request: TurnRequest,
+}
+
+/// `(project, project folder)` when `path` is the orch worktree of `row`'s tree: the tree's
+/// root is the project's own thread (`orch` mode) and works there.
+pub(crate) fn orch_of(
+    c: &Connection,
+    row: &ThreadRow,
+    path: Option<&str>,
+) -> Result<Option<(String, String)>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let root = if row.root_thread_id == row.thread_id {
+        row.clone()
+    } else {
+        load_thread(c, &row.root_thread_id)?
+    };
+    Ok(
+        match (
+            root.workspace_mode.as_str(),
+            root.worktree_path,
+            root.repo_path,
+        ) {
+            ("orch", Some(wt), Some(repo)) if wt == path => Some((root.project_id, repo)),
+            _ => None,
+        },
+    )
 }
 
 pub(crate) fn guard_live(row: &ThreadRow) -> Result<()> {

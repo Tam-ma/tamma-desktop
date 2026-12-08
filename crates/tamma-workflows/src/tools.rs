@@ -19,6 +19,10 @@ use std::collections::BTreeSet;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tamma_providers::{
+    handoff::{ContextDocument, SuppliedContext},
+    hub::{SwitchKind, SwitchRouteSpec},
+};
 
 use crate::decision::{
     action_entry_from_catalog, emit_decision_audit, AbstractContext, ActionRef, AuditEvent,
@@ -30,7 +34,8 @@ use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::shipped_catalog;
 use crate::issues::{
-    AlertQuery, AlertSource, IssueChange, IssueContext, IssueRef, IssueState, Tracker,
+    AlertQuery, AlertRef, AlertSource, AlertTriageState, FindKind, FindQuery, IssueChange,
+    IssueContext, IssueRef, IssueState, NewIssue, Tracker, WorkItem, MAX_FIND,
 };
 use crate::service::{new_id, Workflows};
 use crate::watch::{alert_interval, one_off_at, validate_glob, WatchSpec};
@@ -48,6 +53,48 @@ pub struct BuiltinTool {
     pub description: &'static str,
 }
 
+pub(crate) const PROVIDER_SWITCH: &str = "provider.switch";
+pub(crate) const SWITCH_IN_FALLBACK: &str = "tool:provider.switch";
+pub(crate) const SWITCH_OUTSIDE_FALLBACK: &str = "tool:provider.switch.outside_fallback";
+pub(crate) const SWITCH_DESCRIPTION: &str = "Switch the next safe turn to an eligible account. Args: target_kind (workflow, thread, self), workflow_id, thread_id, optional stage_id, account_id (or next_fallback: true), optional model, allow_outside_fallback, reason, context (summary, conversation, documents [{id?, title, content}], findings, work_state), include_chat_history, include_workflow_documents. An outside account requires all ranked fallbacks to be unavailable.";
+
+pub trait ThreadSwitchSource: Send + Sync {
+    /// Resolve only a live sub-agent in the caller's project.
+    fn role(&self, project: &str, thread: &str) -> Result<String>;
+    fn switch(&self, spec: SwitchRouteSpec) -> Result<Value>;
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SwitchTarget {
+    Workflow,
+    Thread,
+    #[serde(rename = "self")]
+    SelfChat,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderSwitchArgs {
+    target_kind: SwitchTarget,
+    workflow_id: Option<String>,
+    stage_id: Option<String>,
+    thread_id: Option<String>,
+    account_id: Option<String>,
+    model: Option<String>,
+    context: Option<SuppliedContext>,
+    #[serde(rename = "reason")]
+    _reason: Option<String>,
+    #[serde(default)]
+    next_fallback: bool,
+    #[serde(default)]
+    allow_outside_fallback: bool,
+    #[serde(default)]
+    include_chat_history: bool,
+    #[serde(default)]
+    include_workflow_documents: bool,
+}
+
 /// The closed toolset.
 pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
     BuiltinTool {
@@ -62,7 +109,21 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
         action_id: "tool:issue.update",
         read_only: false,
         step: "Update the issue",
-        description: "Comment on an issue, open or close it, add or remove labels, or link a pull request. Args: issue, and any of comment, state (open|closed), labels_add, labels_remove, link_pr.",
+        description: "Comment on an issue, open or close it, add or remove labels, link a pull request, set or clear its parent issue, or mark it as being triaged. Args: issue, and any of comment, state (open|closed), labels_add, labels_remove, link_pr, parent, clear_parent, triaging (true|false).",
+    },
+    BuiltinTool {
+        name: "issue.create",
+        action_id: "tool:issue.create",
+        read_only: false,
+        step: "Create an issue",
+        description: "File a new issue in the project's tracker (or under a parent issue, in the parent's tracker). Args: title, and any of body, labels, parent, source_alert (dependabot:owner/repo#5).",
+    },
+    BuiltinTool {
+        name: "issue.find",
+        action_id: "tool:issue.find",
+        read_only: true,
+        step: "Find issues",
+        description: "List issues ready for Tamma to work on, or issues and security alerts nobody has triaged, across every tracker the project has. Args: kind (ready|untriaged), limit (1-50).",
     },
     BuiltinTool {
         name: "watch.file",
@@ -93,6 +154,27 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
         description: "List this project's watchers and wake-ups.",
     },
     BuiltinTool {
+        name: PROVIDER_SWITCH,
+        action_id: SWITCH_IN_FALLBACK,
+        read_only: false,
+        step: "Switch the provider account",
+        description: SWITCH_DESCRIPTION,
+    },
+    BuiltinTool {
+        name: "providers.limits",
+        action_id: "tool:providers.limits",
+        read_only: true,
+        step: "Check account limits",
+        description: "Check the limits of visible ACP, CLI and API accounts, including accounts outside the fallback list. See state (ok, near, out or unknown), used percent, window and reset time. No arguments.",
+    },
+    BuiltinTool {
+        name: "providers.models",
+        action_id: "tool:providers.models",
+        read_only: true,
+        step: "List provider models",
+        description: "List all models reported by visible provider accounts. Optional args: account_id, provider, refresh (true by default; false uses the saved catalog).",
+    },
+    BuiltinTool {
         name: "watch.cancel",
         action_id: "tool:watch.cancel",
         read_only: false,
@@ -106,11 +188,36 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
         step: "Start work on the issue",
         description: "Take on an issue: read it, check it is clear, give an up-front verdict in chat and on the issue, and start work unless the person is needed first. Args: issue.",
     },
+    BuiltinTool {
+        name: "chat.history",
+        action_id: "tool:chat.history",
+        read_only: true,
+        step: "Read project chat history",
+        description: "Read this project's chat history between the person and Tamma, newest first. Args: before_seq (optional cursor), limit (1-100, default 50).",
+    },
+    BuiltinTool {
+        name: "thread.history",
+        action_id: "tool:thread.history",
+        read_only: true,
+        step: "Read thread history",
+        description: "Read a thread's full paged transcript (messages, attempt outputs, metadata, and provider-switch lineage) in this project. Omit thread_id or set predecessor=true to read your predecessor/parent thread. Args: thread_id, predecessor, workflow_id, before_ordinal, limit (1-100, default 50).",
+    },
 ];
 
 /// The built-in tool called `name`.
 pub fn builtin_tool(name: &str) -> Option<&'static BuiltinTool> {
     BUILTIN_TOOLS.iter().find(|t| t.name == name)
+}
+
+/// How the governance gate answered a tool call.
+#[derive(Debug)]
+pub(crate) enum Governed {
+    /// The call may run: the answer's fixed fields, and the id of the decision that let it.
+    Proceed {
+        base: Value,
+        decision_id: String,
+    },
+    Stop(Value),
 }
 
 /// Who is calling. The project is always the caller's own.
@@ -187,11 +294,12 @@ impl Labels {
                     "labels must be 1–100 printable characters",
                 ));
             }
-            if !out.iter().any(|x: &String| x == l) {
+            // Label names are compared without case, as trackers do.
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(l)) {
                 out.push(l.to_owned());
             }
         }
-        if out.len() > 20 {
+        if out.len() > MAX_LABELS {
             return Err(WorkflowError::invalid("at most 20 labels at once"));
         }
         Ok(out)
@@ -225,8 +333,46 @@ struct IssueUpdateArgs {
     #[serde(default)]
     link_pr: Option<String>,
     #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    clear_parent: Option<bool>,
+    #[serde(default)]
+    triaging: Option<bool>,
+    #[serde(default)]
     command_id: Option<String>,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueCreateArgs {
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    labels: Labels,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    source_alert: Option<String>,
+    #[serde(default)]
+    command_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueFindArgs {
+    kind: String,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+/// Most labels one call adds or removes (the trackers' own limit).
+const MAX_LABELS: usize = 20;
+/// Longest issue title and body Tamma files.
+const MAX_NEW_TITLE: usize = 256;
+const MAX_NEW_BODY: usize = 32_000;
+/// Items `issue.find` returns when no limit is given.
+const DEFAULT_FIND: usize = 20;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,19 +426,77 @@ struct NoArgs {}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ModelsArgs {
+    account_id: Option<String>,
+    provider: Option<String>,
+    #[serde(default = "refresh_models_by_default")]
+    refresh: bool,
+}
+
+fn refresh_models_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CancelArgs {
     watch_id: String,
 }
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatHistoryArgs {
+    #[serde(default)]
+    before_seq: Option<i64>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadHistoryArgs {
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    predecessor: Option<bool>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    before_ordinal: Option<i64>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+const DEFAULT_HISTORY_LIMIT: usize = 50;
+const MAX_HISTORY_LIMIT: usize = 100;
+const CHAT_MESSAGE_BUDGET: usize = 16 * 1024;
+const HISTORY_PAGE_BUDGET: usize = 192 * 1024;
 
 /// Arguments validated against the tool's closed schema.
 #[derive(Debug)]
 enum Planned {
     IssueRead(IssueRef),
     IssueUpdate(IssueRef, IssueChange, Option<String>),
+    IssueCreate(NewIssue, Option<String>),
+    IssueFind(FindQuery),
     Work(IssueRef),
     Watch(WatchSpec, String),
     List,
     Cancel(String),
+    Limits,
+    Switch(Box<ProviderSwitchArgs>),
+    Models(ModelsArgs),
+    ChatHistory {
+        before_seq: Option<i64>,
+        limit: usize,
+    },
+    ThreadHistory {
+        thread_id: Option<String>,
+        predecessor: bool,
+        workflow_id: Option<String>,
+        before_ordinal: Option<i64>,
+        limit: u32,
+    },
 }
 
 impl Planned {
@@ -302,10 +506,34 @@ impl Planned {
             Planned::IssueRead(r) | Planned::IssueUpdate(r, ..) | Planned::Work(r) => {
                 Some(r.display())
             }
+            Planned::IssueCreate(new, _) => new.parent.as_ref().map(IssueRef::display),
             Planned::Cancel(id) => Some(id.clone()),
             Planned::Watch(_, label) => Some(label.clone()),
-            Planned::List => None,
+            Planned::Switch(args) => args.thread_id.clone().or_else(|| args.workflow_id.clone()),
+            Planned::ThreadHistory { thread_id, .. } => thread_id.clone(),
+            Planned::List
+            | Planned::Limits
+            | Planned::Models(_)
+            | Planned::IssueFind(_)
+            | Planned::ChatHistory { .. } => None,
         }
+    }
+
+    /// GitHub repositories this call changes, named outright (`owner/name#12`). Reads are
+    /// not listed: reading another repository is fine.
+    fn changed_repos(&self) -> Vec<&str> {
+        let refs: Vec<&IssueRef> = match self {
+            Planned::IssueUpdate(r, change, _) => std::iter::once(r)
+                .chain(change.set_parent.as_ref())
+                .collect(),
+            Planned::IssueCreate(new, _) => new.parent.iter().collect(),
+            Planned::Work(r) => vec![r],
+            _ => Vec::new(),
+        };
+        refs.into_iter()
+            .filter(|r| r.tracker == Tracker::Github)
+            .filter_map(|r| r.repo.as_deref())
+            .collect()
     }
 
     /// A watcher that starts work on the issues it finds.
@@ -367,22 +595,111 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
                 }
                 other => other,
             };
+            let set_parent = match a.parent.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(p) => Some(IssueRef::parse(p)?),
+            };
+            let clear_parent = a.clear_parent.unwrap_or(false);
+            if set_parent.is_some() && clear_parent {
+                return Err(WorkflowError::invalid(
+                    "give either `parent` or `clear_parent`, not both",
+                ));
+            }
+            let labels_add = a.labels_add.list()?;
+            let labels_remove = a.labels_remove.list()?;
+            // The triaging marker is a label on GitHub and Linear: it counts toward the cap.
+            let with_marker = |labels: &[String], marked: bool| {
+                labels.len()
+                    + usize::from(
+                        marked
+                            && !labels
+                                .iter()
+                                .any(|l| l.eq_ignore_ascii_case(crate::issues::TRIAGING_LABEL)),
+                    )
+            };
+            if with_marker(&labels_add, a.triaging == Some(true)) > MAX_LABELS
+                || with_marker(&labels_remove, a.triaging == Some(false)) > MAX_LABELS
+            {
+                return Err(WorkflowError::invalid(
+                    "at most 20 labels at once, counting the triaging marker: add or remove at most 19 with `triaging`",
+                ));
+            }
             let change = IssueChange {
                 state,
-                labels_add: a.labels_add.list()?,
-                labels_remove: a.labels_remove.list()?,
+                labels_add,
+                labels_remove,
                 comment,
                 link_pr,
+                set_parent,
+                clear_parent,
+                triaging: a.triaging,
             };
             if change.is_empty() {
                 return Err(WorkflowError::invalid(
-                    "say what to change: comment, state, labels_add, labels_remove or link_pr",
+                    "say what to change: comment, state, labels_add, labels_remove, link_pr, parent, clear_parent or triaging",
                 ));
             }
             if let Some(cid) = &a.command_id {
                 crate::service::stable_id("command_id", cid)?;
             }
             Planned::IssueUpdate(issue, change, a.command_id)
+        }
+        "issue.create" => {
+            let a: IssueCreateArgs = parse(args)?;
+            let title = a.title.trim().to_owned();
+            if title.is_empty()
+                || title.chars().count() > MAX_NEW_TITLE
+                || title.chars().any(char::is_control)
+            {
+                return Err(WorkflowError::invalid(format!(
+                    "`title` must be 1-{MAX_NEW_TITLE} characters on one line"
+                )));
+            }
+            let body = a.body.unwrap_or_default();
+            if body.chars().count() > MAX_NEW_BODY {
+                return Err(WorkflowError::invalid(format!(
+                    "`body` exceeds {MAX_NEW_BODY} characters"
+                )));
+            }
+            let parent = match a.parent.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(p) => Some(IssueRef::parse(p)?),
+            };
+            let source_alert = match a.source_alert.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(raw) => Some(AlertRef::parse(raw)?),
+            };
+            if let Some(cid) = &a.command_id {
+                crate::service::stable_id("command_id", cid)?;
+            }
+            Planned::IssueCreate(
+                NewIssue {
+                    title,
+                    body,
+                    labels: a.labels.list()?,
+                    parent,
+                    source_alert,
+                },
+                a.command_id,
+            )
+        }
+        "issue.find" => {
+            let a: IssueFindArgs = parse(args)?;
+            let kind = match a.kind.trim() {
+                "ready" => FindKind::Ready,
+                "untriaged" => FindKind::Untriaged,
+                _ => return Err(WorkflowError::invalid("`kind` must be ready or untriaged")),
+            };
+            let limit = match a.limit {
+                None => DEFAULT_FIND,
+                Some(n) if (1..=MAX_FIND as u64).contains(&n) => n as usize,
+                Some(_) => {
+                    return Err(WorkflowError::invalid(format!(
+                        "`limit` must be 1-{MAX_FIND}"
+                    )))
+                }
+            };
+            Planned::IssueFind(FindQuery { kind, limit })
         }
         "watch.file" => {
             let a: WatchFileArgs = parse(args)?;
@@ -491,18 +808,309 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
             let _: NoArgs = parse(args)?;
             Planned::List
         }
+        PROVIDER_SWITCH => Planned::Switch(Box::new(parse(args)?)),
+        "providers.limits" => {
+            let _: NoArgs = parse(args)?;
+            Planned::Limits
+        }
+        "providers.models" => {
+            let mut a: ModelsArgs = parse(args)?;
+            for (name, filter) in [
+                ("account_id", &mut a.account_id),
+                ("provider", &mut a.provider),
+            ] {
+                if let Some(value) = filter {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty()
+                        || value.len() > 128
+                        || value.chars().any(char::is_control)
+                    {
+                        return Err(WorkflowError::invalid(format!(
+                            "`{name}` must be nonblank, at most 128 bytes, and contain no control characters"
+                        )));
+                    }
+                    if trimmed.len() != value.len() {
+                        *value = trimmed.to_owned();
+                    }
+                }
+            }
+            Planned::Models(a)
+        }
         "watch.cancel" => {
             let a: CancelArgs = parse(args)?;
             Planned::Cancel(a.watch_id)
+        }
+        "chat.history" => {
+            let a: ChatHistoryArgs = parse(args)?;
+            if let Some(seq) = a.before_seq {
+                if seq <= 0 {
+                    return Err(WorkflowError::invalid("`before_seq` must be positive"));
+                }
+            }
+            let limit = match a.limit {
+                None => DEFAULT_HISTORY_LIMIT,
+                Some(n) if (1..=MAX_HISTORY_LIMIT as u64).contains(&n) => n as usize,
+                Some(_) => {
+                    return Err(WorkflowError::invalid(format!(
+                        "`limit` must be 1-{MAX_HISTORY_LIMIT}"
+                    )))
+                }
+            };
+            Planned::ChatHistory {
+                before_seq: a.before_seq,
+                limit,
+            }
+        }
+        "thread.history" => {
+            let a: ThreadHistoryArgs = parse(args)?;
+            if let Some(ord) = a.before_ordinal {
+                if ord <= 0 {
+                    return Err(WorkflowError::invalid("`before_ordinal` must be positive"));
+                }
+            }
+            let thread_id = match a.thread_id {
+                Some(id) => {
+                    let trimmed = id.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        crate::service::stable_id("thread_id", trimmed)?;
+                        Some(trimmed.to_owned())
+                    }
+                }
+                None => None,
+            };
+            let workflow_id = match a.workflow_id {
+                Some(id) => {
+                    let trimmed = id.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        crate::service::stable_id("workflow_id", trimmed)?;
+                        Some(trimmed.to_owned())
+                    }
+                }
+                None => None,
+            };
+            let limit = match a.limit {
+                None => DEFAULT_HISTORY_LIMIT as u32,
+                Some(n) if (1..=MAX_HISTORY_LIMIT as u64).contains(&n) => n as u32,
+                Some(_) => {
+                    return Err(WorkflowError::invalid(format!(
+                        "`limit` must be 1-{MAX_HISTORY_LIMIT}"
+                    )))
+                }
+            };
+            Planned::ThreadHistory {
+                thread_id,
+                predecessor: a.predecessor.unwrap_or(false),
+                workflow_id,
+                before_ordinal: a.before_ordinal,
+                limit,
+            }
         }
         other => return Err(WorkflowError::invalid(format!("unknown tool `{other}`"))),
     })
 }
 
 impl Workflows {
+    fn own_switch_workflow(&self, project: &str, id: &str) -> Result<crate::engine::WorkflowRow> {
+        let row = self.read(|conn| crate::engine::load_workflow(conn, id))?;
+        if row.project_id != project {
+            return Err(WorkflowError::invalid(
+                "Choose a workflow in the active project.",
+            ));
+        }
+        Ok(row)
+    }
+
+    fn switch_spec(
+        &self,
+        hub: &tamma_providers::ProviderHub,
+        project: &str,
+        args: &ProviderSwitchArgs,
+    ) -> Result<SwitchRouteSpec> {
+        if (args.stage_id.is_some() && !matches!(args.target_kind, SwitchTarget::Workflow))
+            || (args.thread_id.is_some() && !matches!(args.target_kind, SwitchTarget::Thread))
+        {
+            return Err(WorkflowError::invalid(
+                "The target ids do not match target_kind.",
+            ));
+        }
+        let (workflow_id, stage_id, role) = match args.target_kind {
+            SwitchTarget::SelfChat => (
+                crate::ports::chat_route(project),
+                None,
+                "orchestrator".into(),
+            ),
+            SwitchTarget::Thread => {
+                let id = args
+                    .thread_id
+                    .as_deref()
+                    .ok_or_else(|| WorkflowError::invalid("Choose a thread_id."))?;
+                let role = self.thread_switch_source()?.role(project, id)?;
+                (id.to_owned(), None, role)
+            }
+            SwitchTarget::Workflow => {
+                use crate::engine::StageDef;
+                let id = args
+                    .workflow_id
+                    .as_deref()
+                    .ok_or_else(|| WorkflowError::invalid("Choose a workflow_id."))?;
+                let wf = self.own_switch_workflow(project, id)?;
+                if !matches!(wf.status.as_str(), "running" | "waiting" | "escalated") {
+                    return Err(WorkflowError::conflict(
+                        "This workflow has no active stage to switch.",
+                    ));
+                }
+                let stage = wf.graph.get(wf.stage_index).ok_or_else(|| {
+                    WorkflowError::invalid("This workflow has no active stage to switch.")
+                })?;
+                if args.stage_id.as_deref().is_some_and(|id| id != stage.id()) {
+                    return Err(WorkflowError::conflict(
+                        "That stage is no longer the active stage.",
+                    ));
+                }
+                let initial_role = match stage {
+                    StageDef::Lifecycle { spec, review_of } => {
+                        if review_of.is_some() {
+                            "reviewer"
+                        } else {
+                            &spec.role
+                        }
+                    }
+                    StageDef::Implement { .. } => "implementer",
+                    StageDef::VisualVerify { role, .. } => role,
+                    _ => {
+                        return Err(WorkflowError::invalid(
+                            "This stage has no local stage agent to switch.",
+                        ))
+                    }
+                };
+                let role = hub
+                    .route_role(id, project, stage.id())
+                    .unwrap_or_else(|| initial_role.to_owned());
+                (id.to_owned(), Some(stage.id().to_owned()), role)
+            }
+        };
+        Ok(SwitchRouteSpec {
+            workflow_id,
+            project_id: project.to_owned(),
+            role,
+            stage_id,
+            target_instance_id: args.account_id.clone(),
+            target_model: args.model.clone(),
+            next_fallback: args.next_fallback,
+            allow_outside_fallback: args.allow_outside_fallback,
+            authorized_kind: None,
+            context: None,
+        })
+    }
+
+    fn switch_context(
+        &self,
+        project: &str,
+        args: ProviderSwitchArgs,
+    ) -> Result<Option<SuppliedContext>> {
+        if !args.include_chat_history && !args.include_workflow_documents {
+            return Ok(args.context.map(SuppliedContext::sanitize_and_bound));
+        }
+        let mut context = args.context.unwrap_or_default().sanitize_and_bound();
+        if args.include_chat_history {
+            let history = self.read(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT direction, body FROM (SELECT seq, direction, body FROM orc_messages
+                       WHERE project_id = ?1 AND channel = 'chat' AND kind IN ('user', 'orc', 'reply')
+                       ORDER BY seq DESC LIMIT 8) ORDER BY seq",
+                )?;
+                let rows = query
+                    .query_map([project], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })?;
+            let mut excerpt = context.conversation.take().unwrap_or_default();
+            for (direction, body) in history {
+                let body = serde_json::from_str::<Value>(&body).unwrap_or_default();
+                if let Some(text) = body["text"].as_str() {
+                    let snippet = SuppliedContext {
+                        summary: Some(text.to_owned()),
+                        ..Default::default()
+                    }
+                    .sanitize_and_bound()
+                    .summary
+                    .unwrap_or_default();
+                    let speaker = if direction == "inbound" {
+                        "User"
+                    } else {
+                        "Tamma"
+                    };
+                    excerpt.push_str(&format!("\n{speaker}: {snippet}"));
+                }
+            }
+            context.conversation = Some(excerpt);
+        }
+        if args.include_workflow_documents {
+            let id = args.workflow_id.as_deref().ok_or_else(|| {
+                WorkflowError::invalid("Choose a workflow_id to include its documents.")
+            })?;
+            let wf = self.own_switch_workflow(project, id)?;
+            let active = wf.graph.get(wf.stage_index);
+            let stage = active
+                .map(crate::engine::StageDef::id)
+                .unwrap_or("complete");
+            // A switch of the workflow's own step: the documents that step reads come in its
+            // own inputs, whole (or to their input cap). A 2 KiB clipped copy beside them only
+            // competes with the real one, so they are named, not repeated (#525).
+            let given = match (args.target_kind, active) {
+                (SwitchTarget::Workflow, Some(stage)) => stage_documents(stage),
+                _ => Vec::new(),
+            };
+            let state = format!(
+                "Workflow {} is {} at stage {}.",
+                wf.workflow_id, wf.status, stage
+            );
+            context.work_state = Some(match context.work_state {
+                Some(previous) => format!("{state}\n{previous}"),
+                None => state,
+            });
+            self.read(|conn| {
+                for (stage, id) in wf.accepted.iter().take(SuppliedContext::MAX_DOCUMENTS) {
+                    let document = crate::docs::require_document(conn, id)?;
+                    if document.envelope.workflow_id != wf.workflow_id {
+                        continue;
+                    }
+                    if given.iter().any(|g| g == stage) {
+                        context.documents.push(ContextDocument {
+                            id: Some(id.clone()),
+                            title: stage.clone(),
+                            content: "Given whole in this step's own inputs; not repeated here."
+                                .to_owned(),
+                        });
+                        continue;
+                    }
+                    let content = serde_json::to_string(&document.envelope.body)?;
+                    if document.envelope.document_type
+                        == crate::documents::DocumentTypeKey::Findings
+                    {
+                        context.findings.push(content.clone());
+                    }
+                    context.documents.push(ContextDocument {
+                        id: Some(id.clone()),
+                        title: stage.clone(),
+                        content,
+                    });
+                }
+                Ok(())
+            })?;
+        }
+        Ok(Some(context.sanitize_and_bound()))
+    }
+
     /// Builds the governed request for `tool` in `project_id` (abstract view only for remote
     /// deciders; the subject stays in [`LocalContext`]).
-    fn tool_request(
+    pub(crate) fn tool_request(
         &self,
         project_id: &str,
         tool: &BuiltinTool,
@@ -585,6 +1193,34 @@ impl Workflows {
             ));
         }
         let planned = plan(tool, args, self.now_ms())?;
+        if matches!(planned, Planned::Switch(_)) && matches!(caller, ToolCaller::Agent { .. }) {
+            return Ok(
+                json!({"tool": tool.name, "status": "denied", "reason": "Ask Tamma in the project chat to switch accounts."}),
+            );
+        }
+        let mut governed_tool = *tool;
+        let switch = if let Planned::Switch(args) = &planned {
+            let hub = self
+                .cfg
+                .ports
+                .hub
+                .as_ref()
+                .ok_or_else(|| WorkflowError::invalid("No provider hub is available."))?;
+            let mut spec = self.switch_spec(hub, &project_id, args)?;
+            let preview = hub.preview_switch(&spec).map_err(switch_error)?;
+            governed_tool.action_id = match preview.kind {
+                SwitchKind::InFallback => SWITCH_IN_FALLBACK,
+                SwitchKind::OutsideFallback => SWITCH_OUTSIDE_FALLBACK,
+            };
+            spec.next_fallback = false;
+            spec.target_instance_id = Some(preview.selection.instance_id);
+            spec.target_model = Some(preview.selection.model);
+            spec.authorized_kind = Some(preview.kind);
+            Some((spec, hub))
+        } else {
+            None
+        };
+        let tool = &governed_tool;
         // Issues anyone can file must not start work on their own unless the person set
         // that up themselves: only a person at Tamma Desktop creates a start-work watcher.
         if planned.starts_work() && !matches!(caller, ToolCaller::Person { .. }) {
@@ -605,8 +1241,116 @@ impl Workflows {
                 "reason": "Agents cannot take on issues. Ask Tamma in the project chat instead.",
             }));
         }
-        let (req, dial) = self.tool_request(&project_id, tool, planned.subject())?;
-        let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(&req);
+        // Filing and finding issues are not open to agents yet.
+        if matches!(planned, Planned::IssueCreate(..) | Planned::IssueFind(_))
+            && matches!(caller, ToolCaller::Agent { .. })
+        {
+            return Ok(json!({
+                "tool": tool.name,
+                "action_id": tool.action_id,
+                "status": "denied",
+                "reason": "Agents cannot file or look for issues yet. Ask Tamma in the project chat instead.",
+            }));
+        }
+        let (mut req, dial) = self.tool_request(&project_id, tool, planned.subject())?;
+        // A project's Tamma changes only its own project's issues: another project's work
+        // goes through that project's own thread.
+        if matches!(caller, ToolCaller::Tamma { .. }) {
+            let changed = planned.changed_repos();
+            if !changed.is_empty() {
+                let own = tamma_providers::own_scope::OwnScope {
+                    repos: self.project_repos(&project_id)?,
+                }
+                .github_slugs();
+                if changed
+                    .iter()
+                    .any(|r| !own.contains(&r.to_ascii_lowercase()))
+                {
+                    req.action
+                        .additional
+                        .push(tamma_providers::own_scope::refusal(
+                            tamma_providers::own_scope::TRACKER_WRITE,
+                        ));
+                }
+            }
+        }
+        let base = match self.govern_tool_call(caller, tool, &req, dial)? {
+            Governed::Proceed { base, .. } => base,
+            Governed::Stop(answer) => return Ok(answer),
+        };
+        let with = |mut v: Value, extra: Value| {
+            if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
+                o.extend(e);
+            }
+            v
+        };
+        let result = if let (Planned::Switch(args), Some((mut spec, hub))) = (&planned, switch) {
+            spec.context = self.switch_context(&project_id, (**args).clone())?;
+            let result = match args.target_kind {
+                SwitchTarget::Thread => self.thread_switch_source()?.switch(spec)?,
+                SwitchTarget::Workflow | SwitchTarget::SelfChat => {
+                    let result = hub.switch_route(spec).map_err(switch_error)?;
+                    if matches!(args.target_kind, SwitchTarget::Workflow) {
+                        self.resume_limits_wait_for_stage(
+                            result["workflow_id"].as_str().unwrap_or_default(),
+                            result["stage_id"].as_str().unwrap_or_default(),
+                        )?;
+                    }
+                    result
+                }
+            };
+            self.tool_event(caller, tool, json!({"switchKind": result["switch_kind"]}))?;
+            result
+        } else {
+            self.run_builtin(caller, tool, planned, claim)?
+        };
+        Ok(with(base, json!({"status": "completed", "result": result})))
+    }
+
+    /// Decides one governed tool call and records the decision. `Proceed` carries the answer's
+    /// fixed fields (`tool`, `action_id`, `decision_id`); `Stop` is the whole answer of a call
+    /// that was refused or is held for the person.
+    pub(crate) fn govern_tool_call(
+        &self,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        req: &DecisionRequest,
+        dial: u8,
+    ) -> Result<Governed> {
+        self.govern_tool_call_with(caller, tool, req, dial, &mut |_, _| Ok(false))
+    }
+
+    /// Decides one tool call without recording anything, so a caller can see a refusal before
+    /// it does any work of its own. [`Self::record_tool_call`] records it.
+    pub(crate) fn decide_tool_call(req: &DecisionRequest, dial: u8) -> (Decision, AuditEvent) {
+        DecisionModule::with_rules(dial).decide_with_audit(req)
+    }
+
+    /// [`Self::govern_tool_call`] where `answer` may answer an ask a person would otherwise
+    /// get. It runs only for an ask (never for a refusal or a call that may run anyway), inside
+    /// the transaction that records the ask, with that ask's decision id; it records its own
+    /// answer there and returns whether it gave one.
+    pub(crate) fn govern_tool_call_with(
+        &self,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        req: &DecisionRequest,
+        dial: u8,
+        answer: &mut dyn FnMut(&rusqlite::Connection, &AuditEvent) -> Result<bool>,
+    ) -> Result<Governed> {
+        self.record_tool_call(caller, tool, Self::decide_tool_call(req, dial), answer)
+    }
+
+    /// Records a decision made by [`Self::decide_tool_call`] (see
+    /// [`Self::govern_tool_call_with`]).
+    pub(crate) fn record_tool_call(
+        &self,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        (decision, audit): (Decision, AuditEvent),
+        answer: &mut dyn FnMut(&rusqlite::Connection, &AuditEvent) -> Result<bool>,
+    ) -> Result<Governed> {
+        let project_id = caller.project_id();
         let confirmed = matches!(
             caller,
             ToolCaller::Person {
@@ -615,14 +1359,16 @@ impl Workflows {
             }
         );
         let human = confirmed && decision.outcome == DecisionOutcome::Escalate;
-        self.tx(|tx| {
+        let answered = self.tx(|tx| {
             emit_decision_audit(tx, &audit)?;
+            let answered =
+                decision.outcome == DecisionOutcome::Escalate && !human && answer(tx, &audit)?;
             if human {
                 let resolution = AuditEvent::human_resolution(
-                    &project_id,
+                    project_id,
                     "",
                     DecisionKind::ToolApproval,
-                    tool.action_id,
+                    &audit.action_id,
                     &audit.action_label,
                     decision.level,
                     decision.dial,
@@ -631,7 +1377,7 @@ impl Workflows {
                 );
                 emit_decision_audit(tx, &resolution)?;
             }
-            Ok(())
+            Ok(answered)
         })?;
         let base = json!({
             "tool": tool.name,
@@ -645,26 +1391,23 @@ impl Workflows {
             v
         };
         match decision.outcome {
-            DecisionOutcome::Refuse => {
-                return Ok(with(
-                    base,
-                    json!({"status": "denied", "reason": decision.reason.message()}),
-                ))
-            }
-            DecisionOutcome::Escalate if !human => {
-                return Ok(with(
-                    base,
-                    json!({
-                        "status": "needs_you",
-                        "reason": decision.reason.message(),
-                        "message": format!("{} needs your OK at the current automation level.", tool.step),
-                    }),
-                ))
-            }
-            _ => {}
+            DecisionOutcome::Refuse => Ok(Governed::Stop(with(
+                base,
+                json!({"status": "denied", "reason": decision.reason.message()}),
+            ))),
+            DecisionOutcome::Escalate if !human && !answered => Ok(Governed::Stop(with(
+                base,
+                json!({
+                    "status": "needs_you",
+                    "reason": decision.reason.message(),
+                    "message": format!("{} needs your OK at the current automation level.", tool.step),
+                }),
+            ))),
+            _ => Ok(Governed::Proceed {
+                base,
+                decision_id: decision.audit_id,
+            }),
         }
-        let result = self.run_builtin(caller, tool, planned, claim)?;
-        Ok(with(base, json!({"status": "completed", "result": result})))
     }
 
     /// Runs an already governed tool call.
@@ -680,6 +1423,7 @@ impl Workflows {
             Ok(IssueContext {
                 project_id: project_id.to_owned(),
                 repo_path: self.known_project_folder(project_id)?,
+                tracked_repos: self.project_repos(project_id)?,
             })
         };
         let port = |e: crate::ports::PortError| {
@@ -700,12 +1444,25 @@ impl Workflows {
         );
         match planned {
             Planned::IssueRead(issue) => {
-                let found = self.issue_tracker().read(&ctx()?, &issue).map_err(port)?;
+                let ctx = ctx()?;
+                let sources = self.issue_sources();
+                let mut found = sources.read(&ctx, &issue).map_err(port)?;
+                // Work handed to another project holds the issue back.
+                let waiting = self.read(|c| crate::handoff::blocked_issues(c, project_id))?;
+                found.blocked |= waiting
+                    .iter()
+                    .any(|w| crate::handoff::same_issue(&sources, &ctx, w, &found.reference));
                 self.tool_event(caller, tool, json!({"issue": found.reference, "comments": found.comments.len(), "linkedPrs": found.linked_prs.len()}))?;
                 Ok(found.to_tool_json())
             }
             Planned::Work(issue) => self.intake_run(caller, &issue, claim),
             Planned::IssueUpdate(issue, change, command_id) => {
+                // A bare number means the project's own tracker; resolve it first so the
+                // intake records below use the same key as the issue they describe.
+                let issue = match ctx() {
+                    Ok(c) => self.issue_sources().resolve(&c, &issue),
+                    Err(_) => issue,
+                };
                 // Tamma and agents close an issue only with the one close a "done" completion
                 // check permits (see `crate::intake`), taken before the tracker is called. A
                 // person at Tamma Desktop may close it themselves.
@@ -733,7 +1490,7 @@ impl Workflows {
                 };
                 let out =
                     match self
-                        .issue_tracker()
+                        .issue_sources()
                         .update(&ctx, &issue, &change, &command_id, confirmed)
                     {
                         Ok(out) => out,
@@ -764,9 +1521,51 @@ impl Workflows {
                 )?;
                 Ok(out)
             }
+            Planned::IssueCreate(new, command_id) => {
+                let command_id = command_id.unwrap_or_else(|| format!("issue-create-{}", new_id()));
+                let ctx = ctx()?;
+                let created = self
+                    .issue_sources()
+                    .create(&ctx, &new, &command_id, confirmed)
+                    .map_err(port)?;
+                if let Some(alert) = &new.source_alert {
+                    self.alert_triage_mark(
+                        project_id,
+                        alert,
+                        AlertTriageState::Converted,
+                        Some(&created.reference),
+                    )?;
+                }
+                self.tool_event(
+                    caller,
+                    tool,
+                    json!({"issue": created.reference, "tracker": created.tracker, "new": new.summary()}),
+                )?;
+                Ok(json!({
+                    "tracker": created.tracker,
+                    "reference": created.reference,
+                    "url": created.url,
+                    "state": created.state,
+                    "parent": created.parent,
+                }))
+            }
+            Planned::IssueFind(query) => {
+                let found = self.issue_find(&ctx()?, &query)?;
+                let alerts = found
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i, WorkItem::Alert(_)))
+                    .count();
+                self.tool_event(
+                    caller,
+                    tool,
+                    json!({"kind": query.kind, "issues": found.items.len() - alerts, "alerts": alerts, "failedSources": found.notes.len()}),
+                )?;
+                Ok(found.to_tool_json())
+            }
             Planned::Watch(spec, label) => {
                 if let WatchSpec::Alert { query, .. } = &spec {
-                    self.issue_tracker()
+                    self.issue_sources()
                         .check_query(&ctx()?, query)
                         .map_err(port)?;
                 }
@@ -785,26 +1584,430 @@ impl Workflows {
                 self.tool_event(caller, tool, json!({"watchId": id}))?;
                 Ok(out)
             }
+            Planned::Switch(_) => Err(WorkflowError::internal("Provider switch was not planned.")),
+            Planned::Limits => {
+                let out = self.limits_source().limits(project_id);
+                let accounts = out["accounts"].as_array().map_or(0, Vec::len);
+                self.tool_event(caller, tool, json!({"accounts": accounts}))?;
+                Ok(out)
+            }
+            Planned::Models(args) => {
+                let out = self.models_source().map_or_else(
+                    || json!({"now": self.now(), "refreshed": args.refresh, "accounts": []}),
+                    |source| {
+                        source.models(
+                            project_id,
+                            args.account_id.as_deref(),
+                            args.provider.as_deref(),
+                            args.refresh,
+                        )
+                    },
+                );
+                let accounts = out["accounts"].as_array().map_or(0, Vec::len);
+                self.tool_event(caller, tool, json!({"accounts": accounts}))?;
+                Ok(out)
+            }
+            Planned::ChatHistory { before_seq, limit } => {
+                let out = self.chat_history_page(project_id, before_seq, limit)?;
+                let count = out["messages"].as_array().map_or(0, Vec::len);
+                self.tool_event(caller, tool, json!({"count": count}))?;
+                Ok(out)
+            }
+            Planned::ThreadHistory {
+                thread_id,
+                predecessor,
+                workflow_id,
+                before_ordinal,
+                limit,
+            } => {
+                let out = self.thread_history_page(
+                    caller,
+                    thread_id,
+                    predecessor,
+                    workflow_id,
+                    before_ordinal,
+                    limit,
+                )?;
+                let count = out["messages"].as_array().map_or(0, Vec::len);
+                let found = out["found"].as_bool().unwrap_or(false);
+                self.tool_event(caller, tool, json!({"found": found, "count": count}))?;
+                Ok(out)
+            }
         }
     }
 
-    /// Metadata-only record of a completed tool call.
-    fn tool_event(&self, caller: &ToolCaller, tool: &BuiltinTool, detail: Value) -> Result<()> {
-        let project_id = caller.project_id().to_owned();
-        self.tx(|tx| {
-            ev(
-                "ORC.BUILTIN_TOOL.COMPLETED",
-                json!({"projectId": project_id, "tool": tool.name, "actionId": tool.action_id, "caller": caller.kind(), "detail": detail}),
-            )
-            .tag("projectId", &project_id)
-            .emit(tx)
+    /// Reads one project-scoped page of conversational `orc_messages` (`channel = 'chat'`),
+    /// newest first, with every message redacted and bounded. Excludes internal proposal and
+    /// control rows (`start.proposal`, `tool.result`, etc.). Never accepts a caller-supplied project.
+    fn chat_history_page(
+        &self,
+        project_id: &str,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Value> {
+        let fetch_limit = i64::try_from(limit + 1).unwrap_or(101);
+        let cursor = before_seq.unwrap_or(i64::MAX);
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT seq, message_id, direction, kind, body, created_at
+                 FROM orc_messages
+                 WHERE project_id = ?1
+                   AND channel = 'chat'
+                   AND kind IN ('user', 'orc', 'reply', 'orc.unavailable')
+                   AND seq < ?2
+                 ORDER BY seq DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![project_id, cursor, fetch_limit], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?;
+            let mut messages = Vec::new();
+            let mut size = 0usize;
+            let mut has_more = false;
+            for row in rows {
+                let (seq, message_id, direction, kind, raw_body, created_at) = row?;
+                if messages.len() >= limit {
+                    has_more = true;
+                    break;
+                }
+                let text = extract_chat_text(&raw_body);
+                let item = tamma_core::redact::scrub_history_json(
+                    json!({
+                        "seq": seq,
+                        "message_id": message_id,
+                        "direction": direction,
+                        "kind": kind,
+                        "text": text,
+                        "created_at": created_at,
+                    }),
+                    CHAT_MESSAGE_BUDGET,
+                );
+                size += serde_json::to_vec(&item)?.len();
+                if size > HISTORY_PAGE_BUDGET && !messages.is_empty() {
+                    has_more = true;
+                    break;
+                }
+                messages.push(item);
+            }
+            let next_before_seq = if has_more {
+                messages.last().and_then(|m| m["seq"].as_i64())
+            } else {
+                None
+            };
+            Ok(json!({
+                "project_id": project_id,
+                "messages": messages,
+                "next_before_seq": next_before_seq,
+            }))
         })
     }
+
+    /// Reads a project-scoped full thread transcript plus any matching provider-switch
+    /// lineage for the same project.
+    fn thread_history_page(
+        &self,
+        caller: &ToolCaller,
+        thread_id: Option<String>,
+        predecessor: bool,
+        workflow_id: Option<String>,
+        before_ordinal: Option<i64>,
+        limit: u32,
+    ) -> Result<Value> {
+        let project_id = caller.project_id().to_owned();
+        let caller_thread_id = match caller {
+            ToolCaller::Agent { thread_id, .. } => Some(thread_id.clone()),
+            _ => None,
+        };
+        if let Some(ref wf_id) = workflow_id {
+            let owner = self.read(|c| crate::orc::agent::workflow_project(c, wf_id))?;
+            if owner.as_deref() != Some(project_id.as_str()) {
+                return Err(WorkflowError::new(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    "workflow does not belong to this project",
+                ));
+            }
+        }
+        let mut out = if let Some(source) = self.thread_history_source() {
+            source.thread_history(&ThreadHistoryQuery {
+                project_id: project_id.clone(),
+                caller_thread_id: caller_thread_id.clone(),
+                thread_id,
+                predecessor,
+                before_ordinal,
+                limit,
+            })?
+        } else {
+            json!({
+                "project_id": project_id,
+                "found": false,
+                "reason": "thread history is unavailable",
+                "thread": Value::Null,
+                "messages": [],
+                "next_before_ordinal": Value::Null,
+            })
+        };
+        let lineage = self.resolve_project_lineage(
+            &project_id,
+            workflow_id.as_deref(),
+            out["thread"]["thread_id"].as_str(),
+            out["thread"]["root_workflow_id"].as_str(),
+            caller_thread_id.as_deref(),
+        )?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("provider_lineage".into(), lineage.unwrap_or(Value::Null));
+        }
+        Ok(out)
+    }
+
+    fn resolve_project_lineage(
+        &self,
+        project_id: &str,
+        explicit_workflow_id: Option<&str>,
+        target_thread_id: Option<&str>,
+        target_root_workflow_id: Option<&str>,
+        caller_thread_id: Option<&str>,
+    ) -> Result<Option<Value>> {
+        let Some(hub) = self.cfg.ports.hub.as_ref() else {
+            return Ok(None);
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(wf_id) = explicit_workflow_id {
+            candidates.push(wf_id.to_owned());
+        }
+        if let Some(tid) = target_thread_id {
+            candidates.push(tid.to_owned());
+        }
+        if let Some(rw) = target_root_workflow_id {
+            if self
+                .read(|c| crate::orc::agent::workflow_project(c, rw))?
+                .as_deref()
+                == Some(project_id)
+            {
+                candidates.push(rw.to_owned());
+            }
+        }
+        if let Some(ctid) = caller_thread_id {
+            // Only fall back to caller_thread_id as a workflow route if it belongs to this
+            // project (either as a workflow row or as the agent's own verified thread).
+            let owns_workflow = self
+                .read(|c| crate::orc::agent::workflow_project(c, ctid))?
+                .as_deref()
+                == Some(project_id);
+            if owns_workflow || target_thread_id.is_none() {
+                candidates.push(ctid.to_owned());
+            }
+        }
+        for key in candidates {
+            if let Some(lineage) = hub.lineage_for_project(project_id, &key) {
+                if !lineage.runs.is_empty() || !lineage.handoffs.is_empty() {
+                    return Ok(Some(format_provider_lineage(&lineage)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Metadata-only record of a completed tool call.
+    pub(crate) fn tool_event(
+        &self,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        detail: Value,
+    ) -> Result<()> {
+        self.tx(|tx| Self::tool_event_in(tx, caller, tool, detail))
+    }
+
+    /// [`Self::tool_event`] inside a transaction the caller holds, so it is written together
+    /// with that caller's own change or not at all.
+    pub(crate) fn tool_event_in(
+        tx: &rusqlite::Connection,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        detail: Value,
+    ) -> Result<()> {
+        let project_id = caller.project_id().to_owned();
+        ev(
+            "ORC.BUILTIN_TOOL.COMPLETED",
+            json!({"projectId": project_id, "tool": tool.name, "actionId": tool.action_id, "caller": caller.kind(), "detail": detail}),
+        )
+        .tag("projectId", &project_id)
+        .emit(tx)
+    }
+}
+
+fn switch_error(error: tamma_providers::HubError) -> WorkflowError {
+    WorkflowError::new(error.code, error.message)
+}
+
+/// Where `providers.limits` reads account limits (the daemon wires the provider hub).
+pub trait LimitsSource: Send + Sync {
+    /// Metadata only, for the accounts `project_id` can use: per account its state, used
+    /// share, window, reset time and source.
+    fn limits(&self, project_id: &str) -> Value;
+}
+
+impl LimitsSource for tamma_providers::ProviderHub {
+    fn limits(&self, project_id: &str) -> Value {
+        self.limits_view_for(Some(project_id))
+    }
+}
+
+/// Where `providers.models` reads account model catalogs.
+pub trait ModelsSource: Send + Sync {
+    fn models(
+        &self,
+        project_id: &str,
+        account_id: Option<&str>,
+        provider: Option<&str>,
+        refresh: bool,
+    ) -> Value;
+}
+
+impl ModelsSource for tamma_providers::ProviderHub {
+    fn models(
+        &self,
+        project_id: &str,
+        account_id: Option<&str>,
+        provider: Option<&str>,
+        refresh: bool,
+    ) -> Value {
+        self.models_view_for(Some(project_id), account_id, provider, refresh)
+    }
+}
+
+/// No provider hub: no accounts known.
+pub(crate) struct NoLimits;
+
+impl LimitsSource for NoLimits {
+    fn limits(&self, _project_id: &str) -> Value {
+        json!({"accounts": []})
+    }
+}
+
+/// Parameters for reading one project-scoped thread transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadHistoryQuery {
+    /// Caller's project (always derived from [`ToolCaller`], never from tool arguments).
+    pub project_id: String,
+    /// Calling agent's own thread id (`None` for the Orchestrator or a person).
+    pub caller_thread_id: Option<String>,
+    /// Target thread id in `project_id`; omitted or `predecessor == true` resolves the
+    /// caller's predecessor/parent thread.
+    pub thread_id: Option<String>,
+    pub predecessor: bool,
+    pub before_ordinal: Option<i64>,
+    pub limit: u32,
+}
+
+/// Read-only port from [`Workflows`] into the thread store (`tamma-threads`) for full,
+/// project-scoped thread transcripts and predecessor lineage.
+pub trait ThreadHistorySource: Send + Sync + std::fmt::Debug {
+    fn thread_history(&self, query: &ThreadHistoryQuery) -> Result<Value>;
+}
+
+/// Extracts and redacts message text from an `orc_messages.body` JSON string.
+pub(crate) fn extract_chat_text(raw_body: &str) -> String {
+    let parsed: Value = serde_json::from_str(raw_body).unwrap_or_else(|_| json!(raw_body));
+    let raw = match parsed.get("text").and_then(Value::as_str) {
+        Some(t) => t.to_owned(),
+        None => {
+            let safe = tamma_core::redact::scrub_history_json(parsed, CHAT_MESSAGE_BUDGET);
+            match safe {
+                Value::String(s) => s,
+                other => other.to_string(),
+            }
+        }
+    };
+    tamma_core::redact::sanitize_history_text(&raw, CHAT_MESSAGE_BUDGET)
+}
+
+/// Redacted, bounded view of a [`tamma_providers::handoff::Lineage`] (never includes private
+/// native provider thread handles).
+fn format_provider_lineage(lineage: &tamma_providers::handoff::Lineage) -> Value {
+    let runs: Vec<Value> = lineage
+        .runs
+        .iter()
+        .rev()
+        .take(50)
+        .map(|r| {
+            json!({
+                "ordinal": r.ordinal,
+                "instance_id": r.instance_id,
+                "model": r.model,
+                "input": tamma_core::redact::sanitize_history_text(&r.input, 2048),
+                "output": tamma_core::redact::sanitize_history_text(&r.output, 4096),
+                "at_ms": r.at_ms,
+                "handoff_id": r.handoff_id,
+            })
+        })
+        .collect();
+    let handoffs: Vec<Value> = lineage
+        .handoffs
+        .iter()
+        .rev()
+        .take(20)
+        .map(|h| {
+            json!({
+                "handoff_id": h.handoff_id,
+                "target_instance_id": h.target_instance_id,
+                "strategy": h.strategy,
+                "covered_runs": h.covered_runs,
+                "through_ordinal": h.through_ordinal,
+                "summary": tamma_core::redact::sanitize_history_text(&h.summary, 8192),
+                "status": h.status,
+                "created_at_ms": h.created_at_ms,
+            })
+        })
+        .collect();
+    tamma_core::redact::scrub_history_json(
+        json!({
+            "workflow_id": lineage.workflow_id,
+            "branch_generation": lineage.branch_generation,
+            "runs": runs,
+            "handoffs": handoffs,
+        }),
+        8192,
+    )
 }
 
 /// The set of action ids the toolset uses (one per tool).
 pub fn builtin_action_ids() -> BTreeSet<&'static str> {
-    BUILTIN_TOOLS.iter().map(|t| t.action_id).collect()
+    BUILTIN_TOOLS
+        .iter()
+        .map(|t| t.action_id)
+        .chain([SWITCH_OUTSIDE_FALLBACK])
+        .collect()
+}
+
+/// The accepted documents (by the stage that accepted them) a workflow stage is given in its
+/// own inputs: a document stage's input stages, and a coding stage's plan, test specification
+/// and design brief.
+fn stage_documents(stage: &crate::engine::StageDef) -> Vec<String> {
+    use crate::engine::StageDef;
+    match stage {
+        StageDef::Lifecycle { spec, .. } => spec.input_stages.clone(),
+        StageDef::Implement {
+            plan_stage,
+            test_spec_stage,
+            ..
+        } => vec![
+            plan_stage.clone(),
+            test_spec_stage.clone(),
+            crate::ux_design::STAGE_ID.to_owned(),
+        ],
+        StageDef::VisualVerify {
+            plan_stage,
+            test_spec_stage,
+            ..
+        } => vec![plan_stage.clone(), test_spec_stage.clone()],
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -812,13 +2015,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_tool_has_one_catalogued_provisional_action() {
-        assert_eq!(builtin_action_ids().len(), BUILTIN_TOOLS.len());
+    fn every_tool_has_one_catalogued_v2_action() {
+        assert_eq!(builtin_action_ids().len(), BUILTIN_TOOLS.len() + 1);
         for t in BUILTIN_TOOLS {
             let d = shipped_catalog().get(t.action_id).expect("catalogued");
-            assert!(crate::governance::is_provisional(t.action_id), "{}", t.name);
+            assert!(
+                !crate::governance::is_provisional(t.action_id),
+                "{}",
+                t.name
+            );
             assert_eq!(t.read_only, d.risk == "read-only", "{}", t.name);
         }
+    }
+
+    #[test]
+    fn the_triaging_marker_counts_toward_the_label_cap() {
+        let update = builtin_tool("issue.update").unwrap();
+        let labels = |n: usize| (0..n).map(|i| format!("l{i}")).collect::<Vec<_>>();
+        let e = plan(
+            update,
+            json!({"issue": "#1", "labels_add": labels(20), "triaging": true}),
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            e.message.contains("counting the triaging marker"),
+            "{}",
+            e.message
+        );
+        assert!(plan(
+            update,
+            json!({"issue": "#1", "labels_remove": labels(20), "triaging": false}),
+            0
+        )
+        .is_err());
+        assert!(plan(
+            update,
+            json!({"issue": "#1", "labels_add": labels(19), "triaging": true}),
+            0
+        )
+        .is_ok());
+        // Naming the marker itself does not count it twice.
+        let mut with_marker = labels(19);
+        with_marker.push("TAMMA:TRIAGING".into());
+        assert!(plan(
+            update,
+            json!({"issue": "#1", "labels_add": with_marker, "triaging": true}),
+            0
+        )
+        .is_ok());
+        // Twenty without the marker is still fine, and names differing only in case are one.
+        assert!(plan(update, json!({"issue": "#1", "labels_add": labels(20)}), 0).is_ok());
+        let Planned::IssueUpdate(_, change, _) = plan(
+            update,
+            json!({"issue": "#1", "labels_add": "Bug, bug, BUG"}),
+            0,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(change.labels_add, ["Bug"]);
     }
 
     #[test]

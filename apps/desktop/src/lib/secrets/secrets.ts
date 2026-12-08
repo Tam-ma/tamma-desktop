@@ -28,6 +28,8 @@ export interface SecretRequestItem {
   destination: SecretDestination | null;
   /** For a project file: whether git already ignores it (otherwise adding it is a separate choice). */
   fileIgnored: boolean | null;
+  /** Set only on a card whose save failed: kept on screen with this message until dismissed. */
+  failure?: string;
 }
 
 export interface SecretEnvVar {

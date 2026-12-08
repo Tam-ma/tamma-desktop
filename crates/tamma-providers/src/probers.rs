@@ -108,6 +108,7 @@ fn window(
         resets_at_ms: None,
         window_duration_mins: None,
         model_scope: None,
+        group: None,
         provenance: Provenance::UpstreamProbe,
     }
 }
@@ -436,6 +437,43 @@ pub fn acp_advertised_models(initialize: &Value) -> Option<Vec<String>> {
     (!ids.is_empty()).then_some(ids)
 }
 
+/// The models an ACP session advertises (a `session/new` answer, or the options of a
+/// `config_option_update`): the `model` config select, its grouped options flattened, or on
+/// agents that use the older session API, `models.availableModels`.
+pub fn acp_session_models(session: &Value) -> Vec<String> {
+    let select = session
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|option| {
+            option["category"] == "model"
+                && option["type"] == "select"
+                && option["id"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
+        });
+    let Some(select) = select else {
+        return session
+            .pointer("/models/availableModels")
+            .map(|models| model_ids(&json!({ "data": models })))
+            .unwrap_or_default();
+    };
+    let mut ids = Vec::new();
+    for option in select["options"].as_array().into_iter().flatten() {
+        // A group (`{group, name, options}`) holds the choices themselves.
+        let choices = option["options"]
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(option), Vec::as_slice);
+        for id in choices.iter().filter_map(|choice| choice["value"].as_str()) {
+            if valid_model_id(id) && !ids.iter().any(|seen| seen == id) {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
 /// An ACP quota answer (`{windows: [{id, kind?, label?, usedPercent | remainingFraction,
 /// resetsAt?, windowDurationMins?, model?}]}`) → windows.
 pub fn acp_quota_snapshot(result: &Value, now_ms: i64) -> Result<UsageSnapshot, ProviderError> {
@@ -490,6 +528,53 @@ pub fn acp_quota_snapshot(result: &Value, now_ms: i64) -> Result<UsageSnapshot, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The model select (grouped choices flattened, each id once, unusable ids dropped); a
+    /// select without an id or a model option that isn't a select is not it, and without one
+    /// the older `models.availableModels` is the answer.
+    #[test]
+    fn an_acp_session_lists_its_model_select_else_its_available_models() {
+        let select = |id: &str, kind: &str, options: Value| json!({"type": kind, "id": id, "category": "model", "options": options});
+        let available = json!({"availableModels": [
+            {"modelId": "old-a", "name": "A"}, {"modelId": "old-b"}, {"modelId": ""}]});
+        let too_long = "m".repeat(129);
+        let cases = [
+            // The select, grouped and plain choices mixed; a repeat (in a group or across
+            // groups) and ids that can't be kept are dropped. It wins over `models`.
+            (
+                json!({"models": available, "configOptions": [
+                    {"type": "select", "id": "mode", "category": "mode",
+                     "options": [{"value": "plan"}]},
+                    select("model", "select", json!([
+                        {"value": "a"},
+                        {"group": "g", "options": [{"value": "b"}, {"value": "b"}, {"value": "a"}]},
+                        {"value": ""}, {"value": too_long}, {"value": "c\u{7}"}, {"name": "no value"},
+                    ])),
+                ]}),
+                vec!["a", "b"],
+            ),
+            // Only `models.availableModels`: it is the final answer.
+            (json!({"models": available}), vec!["old-a", "old-b"]),
+            // A model select with an empty id, or a model option that isn't a select, is not
+            // the catalog.
+            (
+                json!({"models": available, "configOptions": [
+                    select(" ", "select", json!([{"value": "x"}])),
+                    select("model", "boolean", json!([{"value": "y"}])),
+                ]}),
+                vec!["old-a", "old-b"],
+            ),
+            // Neither: no models.
+            (
+                json!({"configOptions": [select("", "select", json!([{"value": "x"}]))]}),
+                vec![],
+            ),
+            (json!({"configOptions": []}), vec![]),
+        ];
+        for (session, want) in cases {
+            assert_eq!(acp_session_models(&session), want, "{session}");
+        }
+    }
 
     #[test]
     fn openrouter_limits_map_to_a_credit_window() {

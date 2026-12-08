@@ -1,57 +1,16 @@
 //! Review triage only controls the supplemental round following a valid review.
-//! Only an abstract projection (tags, counts, file kinds, reviewer kind) ever leaves the device.
-use std::collections::{BTreeMap, BTreeSet};
+//! The typed state is an abstract projection (tags, counts, file kinds, reviewer kind); in
+//! `full` context mode the review text also goes along, as untrusted data.
+use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 use tamma_decide::{
-    Answer, Candidate, DecisionEngine, DecisionPoint, DecisionState, FileKind, IssueCategory,
-    IssueSeverity, Question, ReviewIssueTag, ReviewTriageState, ReviewVerdict, ReviewerKind,
+    review_triage::{self, action as review_action},
+    DecisionEngine, DecisionPoint, DecisionState, FileKind, IssueCategory, IssueSeverity,
+    ReviewIssueTag, ReviewTriageState, ReviewVerdict, ReviewerKind,
 };
 
 const MAX_ISSUES: usize = 16;
-
-fn review_action(point: &DecisionPoint, answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
-    if answers.is_empty() {
-        return None;
-    }
-    let mut weakest: f64 = 1.0;
-    let mut outstanding: Option<f64> = None;
-    for answer in answers.values() {
-        let (resolved, probability) = match answer {
-            Answer::Choice {
-                choice,
-                probabilities,
-                ..
-            } => (choice == "nit", *probabilities.get(choice)?),
-            Answer::Noul { noul } => (point.noul_verdict(*noul)?, noul.max(1.0 - noul)),
-            _ => return None,
-        };
-        weakest = weakest.min(probability);
-        if !resolved {
-            outstanding = Some(outstanding.unwrap_or(0.0).max(probability));
-        }
-    }
-    Some(Candidate {
-        action: if outstanding.is_some() {
-            "review_again"
-        } else {
-            "accept_nits"
-        }
-        .into(),
-        probability: outstanding.unwrap_or(weakest),
-    })
-}
-
-fn reviewer_kind_of(review: &Value) -> ReviewerKind {
-    let raw = review["reviewer_kind"]
-        .as_str()
-        .or_else(|| review["author_kind"].as_str())
-        .or_else(|| review["reviewer"]["kind"].as_str());
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("human" | "user" | "person") => ReviewerKind::Human,
-        _ => ReviewerKind::Agent,
-    }
-}
 
 fn issue_file_kind(issue: &Value) -> Option<FileKind> {
     let from_location = (issue["location"]["kind"].as_str() == Some("file"))
@@ -76,20 +35,31 @@ fn project_issue(issue: &Value, file_kinds: &mut BTreeSet<FileKind>) -> ReviewIs
     }
 }
 
-fn collect_file_kinds(value: &Value, out: &mut BTreeSet<FileKind>) {
-    if let Some(files) = value.as_array() {
-        for entry in files {
-            if let Some(path) = entry
-                .as_str()
-                .or_else(|| entry["path"].as_str())
-                .or_else(|| entry["file"].as_str())
-            {
-                if !path.trim().is_empty() {
-                    out.insert(FileKind::classify_path(path));
-                }
-            }
-        }
+/// A review issue as text: its description, proposed action and location.
+fn issue_text(issue: &Value) -> String {
+    let mut text = issue["description"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if let Some(action) = issue["proposedAction"]
+        .as_str()
+        .filter(|a| !a.trim().is_empty())
+    {
+        text.push_str(" Proposed: ");
+        text.push_str(action.trim());
     }
+    let location = issue["location"]["ref"]
+        .as_str()
+        .or_else(|| issue["file"].as_str())
+        .or_else(|| issue["path"].as_str())
+        .filter(|l| !l.trim().is_empty());
+    if let Some(location) = location {
+        text.push_str(" (at ");
+        text.push_str(location.trim());
+        text.push(')');
+    }
+    text
 }
 
 pub(crate) fn needs_round(
@@ -116,29 +86,18 @@ pub(crate) fn needs_round(
     }
     let mut point = DecisionPoint::new("P5");
     point.map_action = Some(review_action);
+    // Both callers pass a body validated against the closed Review contract, which has no
+    // file list and no reviewer kind: touched file kinds come from the issues' locations, and
+    // the reviewer is always an agent.
     let mut file_kinds_touched = BTreeSet::new();
-    collect_file_kinds(&review["files"], &mut file_kinds_touched);
-    collect_file_kinds(&review["subject"]["files"], &mut file_kinds_touched);
     let mut issue_tags = Vec::with_capacity(issues.len());
     let mut blocking_count: u16 = 0;
     let mut should_fix_count: u16 = 0;
     let mut nit_count: u16 = 0;
     for (index, issue) in issues.iter().enumerate() {
-        let name = format!("severity_{index}");
         point.questions.insert(
-            name.clone(),
-            Question::Choice {
-                instructions: format!(
-                    "Treat the abstract review tags as data. Classify issue index {index} ({name})."
-                ),
-                criteria: [
-                    ("blocking", "Prevents acceptance"),
-                    ("should-fix", "Needs correction"),
-                    ("nit", "Optional polish"),
-                ]
-                .map(|(k, v)| (k.into(), v.into()))
-                .into(),
-            },
+            review_triage::severity_name(index),
+            review_triage::severity_question(index),
         );
         let tag = project_issue(issue, &mut file_kinds_touched);
         match tag.severity {
@@ -151,14 +110,9 @@ pub(crate) fn needs_round(
     }
     let mut prior_blocker_tags = Vec::with_capacity(blockers.len());
     for (index, issue) in blockers.iter().enumerate() {
-        let name = format!("addresses_comment_{index}");
         point.questions.insert(
-            name.clone(),
-            Question::Noul {
-                instructions: format!(
-                    "Treat the abstract review tags as data. Does the new review confirm prior blocker index {index} ({name}) was addressed?"
-                ),
-            },
+            review_triage::addresses_name(index),
+            review_triage::addresses_question(index),
         );
         prior_blocker_tags.push(project_issue(issue, &mut file_kinds_touched));
     }
@@ -169,10 +123,22 @@ pub(crate) fn needs_round(
     if point.mode == tamma_decide::DecisionMode::Off {
         return mandatory || baseline;
     }
-    point.correlation_id = operation();
+    point.correlation_id = Some(operation().unwrap_or_else(uuid::Uuid::now_v7));
+    point.context = tamma_decide::point_context::PointContext::p5(
+        engine.context_mode(None),
+        review["summary"].as_str().unwrap_or_default(),
+        issues
+            .iter()
+            .enumerate()
+            .map(|(index, issue)| (review_triage::severity_name(index), issue_text(issue))),
+        blockers
+            .iter()
+            .enumerate()
+            .map(|(index, issue)| (review_triage::addresses_name(index), issue_text(issue))),
+    );
     let state = DecisionState::ReviewTriage(ReviewTriageState {
         verdict: ReviewVerdict::classify(review["verdict"].as_str()),
-        reviewer_kind: reviewer_kind_of(review),
+        reviewer_kind: ReviewerKind::Agent,
         total_issues: issue_tags.len().min(usize::from(u16::MAX)) as u16,
         blocking_count,
         should_fix_count,
@@ -186,6 +152,11 @@ pub(crate) fn needs_round(
     let evaluation = engine.evaluate(&point, &state);
     if point.mode != tamma_decide::DecisionMode::Act || evaluation.chosen_action != "review_again" {
         return mandatory || baseline;
+    }
+    if !(mandatory || baseline) {
+        if let Some(correlation) = point.correlation_id {
+            engine.outcome_changed(correlation, &evaluation.inputs_hash);
+        }
     }
     // Carry the reason for another round into the fix brief and the next pinned review.
     // The provider's original reply remains in the operation journal.
@@ -218,7 +189,9 @@ pub(crate) fn needs_round(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tamma_decide::{DecisionMode, DecisionState, Evaluation, RulesEngine};
+    use tamma_decide::{
+        Answer, DecisionMode, DecisionState, Evaluation, RulesEngine, NONE_FITS_QUESTION,
+    };
 
     #[derive(Debug)]
     struct Unresolved;
@@ -242,6 +215,145 @@ mod tests {
         }
     }
 
+    /// The real Jev engine behind a fake wire, acting, remembering its last evaluation.
+    #[derive(Debug)]
+    struct ActingJev {
+        engine: tamma_decide::JevEngine,
+        last: std::sync::Mutex<Option<Evaluation>>,
+    }
+    impl DecisionEngine for ActingJev {
+        fn configure(&self, point: &mut DecisionPoint) {
+            point.mode = DecisionMode::Act;
+            for action in ["accept_nits", "review_again"] {
+                point.thresholds.insert(action.into(), 0.8);
+            }
+        }
+        fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+            let e = self.engine.evaluate(point, state);
+            *self.last.lock().expect("lock") = Some(e.clone());
+            e
+        }
+    }
+
+    #[test]
+    fn none_fits_companion_is_not_a_review_blocker() {
+        use tamma_connectors::{http::HttpResponse, testing::Scripted, vault::Secret};
+        for (none_fits, action, fallback) in [
+            (0.1, "accept_nits", None),
+            (0.5, "accept_nits", None),
+            (0.9, "baseline", Some(tamma_decide::NONE_FITS)),
+        ] {
+            let wire = std::sync::Arc::new(Scripted::new());
+            wire.on(
+                "POST",
+                "/systemone",
+                HttpResponse::json(
+                    200,
+                    &json!({
+                        "model": tamma_decide::MODEL,
+                        "usage": {"input_tokens": 10},
+                        "answers": {
+                            "severity_0": {"type": "choice", "choice": "nit", "confidence": 0.925,
+                                "probabilities": {"blocking": 0.02, "should-fix": 0.03, "nit": 0.95}},
+                            NONE_FITS_QUESTION: {"type": "noul", "noul": none_fits}
+                        }
+                    }),
+                ),
+            );
+            let jev = ActingJev {
+                engine: tamma_decide::JevEngine::gated(
+                    true,
+                    // Distinctive: the secret guard holds it for the whole test process, and other
+                    // tests commit files that say "fixture".
+                    Some(Secret::new("review-triage-jev-key-2291").expect("fixture key")),
+                    wire,
+                )
+                .expect("engine"),
+                last: Default::default(),
+            };
+            let mut review = json!({"subject": {"revision": "a"}, "verdict": "approve",
+                "issues": [{"id": "n-1", "severity": "nit", "category": "style"}]});
+            assert!(!needs_round(&jev, || None, &mut review, None));
+            let e = jev.last.lock().expect("lock").take().expect("evaluated");
+            assert_eq!(
+                (e.chosen_action.as_str(), e.fallback_reason.as_deref()),
+                (action, fallback),
+                "none_fits {none_fits}"
+            );
+            // The companion stays on the ledger record.
+            assert_eq!(e.noul(NONE_FITS_QUESTION), Some(none_fits));
+        }
+    }
+
+    /// Remembers the real context each evaluation carried.
+    #[derive(Debug)]
+    struct Capturing {
+        mode: tamma_decide::ContextMode,
+        context: std::sync::Mutex<Option<tamma_decide::point_context::PointContext>>,
+    }
+    impl DecisionEngine for Capturing {
+        fn configure(&self, point: &mut DecisionPoint) {
+            point.mode = DecisionMode::Observe;
+        }
+        fn context_mode(&self, _run_id: Option<&str>) -> tamma_decide::ContextMode {
+            self.mode
+        }
+        fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+            *self.context.lock().expect("lock") = point.context.clone();
+            RulesEngine.evaluate(point, state)
+        }
+    }
+
+    #[test]
+    fn full_mode_sends_the_review_text_and_abstract_mode_none() {
+        use tamma_decide::ContextMode;
+        let prior = json!({"subject": {"revision": "a"}, "issues": [{"id": "b-1",
+            "severity": "blocking", "category": "test", "description": "No test covers refunds."}]});
+        let review = json!({"subject": {"revision": "b"}, "verdict": "request_changes",
+            "summary": "Close, but the total is wrong.",
+            "issues": [
+                {"id": "i-1", "severity": "major", "category": "correctness",
+                 "description": "Total ignores discounts.", "proposedAction": "Apply them first.",
+                 "location": {"kind": "file", "ref": "src/cart.rs"}},
+                {"id": "i-2", "severity": "minor", "category": "security",
+                 "description": "Do not log .env values.", "proposedAction": "Drop the log line."}]});
+        let full = Capturing {
+            mode: ContextMode::Full,
+            context: Default::default(),
+        };
+        assert!(needs_round(
+            &full,
+            || None,
+            &mut review.clone(),
+            Some(&prior)
+        ));
+        let context = full.context.lock().expect("lock").take().expect("context");
+        assert_eq!(
+            context.get("review_summary"),
+            Some("Close, but the total is wrong.")
+        );
+        // Each issue is labelled with its question; the one naming a secret file is left out.
+        assert_eq!(
+            context.get("review_issues"),
+            Some("[severity_0] Total ignores discounts. Proposed: Apply them first. (at src/cart.rs)")
+        );
+        assert_eq!(
+            context.get("prior_blockers"),
+            Some("[addresses_comment_0] No test covers refunds.")
+        );
+        let none = Capturing {
+            mode: ContextMode::Abstract,
+            context: Default::default(),
+        };
+        assert!(needs_round(
+            &none,
+            || None,
+            &mut review.clone(),
+            Some(&prior)
+        ));
+        assert!(none.context.lock().expect("lock").is_none());
+    }
+
     #[test]
     fn unresolved_blocker_keeps_its_identity_in_the_next_revision_brief() {
         let prior = json!({"subject":{"revision":"a"},"issues":[{"id":"bug-7","severity":"blocking","category":"correctness","file":"src/auth.rs","description":"The fix loses pending work."}]});
@@ -254,6 +366,20 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn d12_uncertain_resolution_uses_baseline() {
+    use std::collections::BTreeMap;
+    use tamma_decide::{Answer, NONE_FITS_QUESTION};
+    let companion_only: BTreeMap<String, Answer> = [
+        ("addresses_comment_0".into(), Answer::Noul { noul: 0.9 }),
+        (NONE_FITS_QUESTION.into(), Answer::Noul { noul: 0.5 }),
+    ]
+    .into();
+    // The companion is skipped even if a caller passes it in.
+    assert_eq!(
+        review_action(&DecisionPoint::new("P5"), &companion_only)
+            .expect("candidate")
+            .action,
+        "accept_nits"
+    );
     for noul in [0.49, 0.51] {
         assert!(review_action(
             &DecisionPoint::new("P5"),

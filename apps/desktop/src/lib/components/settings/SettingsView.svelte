@@ -15,8 +15,10 @@
 -->
 <script lang="ts">
   import { tick } from "svelte";
+  import { plainText } from "../../text-entry";
   import { version } from "../../../../package.json";
   import { i18n } from "../../i18n/i18n.svelte";
+  import { tutorial } from "../../stores/tutorial.svelte";
   import { searchSettings, settingsSection, settingsSections, type SettingsSectionDef, type SettingsSectionId } from "../../settings/pages";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -24,6 +26,9 @@
   import ConnectorsView from "../connectors/ConnectorsView.svelte";
   import PreferencesView from "../prefs/PreferencesView.svelte";
   import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
+  import WebDecisionsPanel from "../prefs/WebDecisionsPanel.svelte";
+  import GithubAppPanel from "./GithubAppPanel.svelte";
+  import LegalLinks from "../legal/LegalLinks.svelte";
   import Icon from "../primitives/Icon.svelte";
   import AgentsMessagingSection from "../views/AgentsMessagingSection.svelte";
   import ConfigStudio from "../views/ConfigStudio.svelte";
@@ -31,12 +36,19 @@
   import LegacyImportSection from "../views/LegacyImportSection.svelte";
   import BuiltInLevels from "./BuiltInLevels.svelte";
   import DevicesSettingsPanel from "./DevicesSettingsPanel.svelte";
+  import EnvironmentsPanel from "./EnvironmentsPanel.svelte";
+  import NetHostsPanel from "./NetHostsPanel.svelte";
+  import DesignBudgetPanel from "./DesignBudgetPanel.svelte";
+  import LocalServerSetting from "./LocalServerSetting.svelte";
   import CliInstallPanel from "./CliInstallPanel.svelte";
   import FastDecisionsPanel from "./FastDecisionsPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
+  import PromptsPanel from "./PromptsPanel.svelte";
   import ProvidersSettingsPanel from "./ProvidersSettingsPanel.svelte";
   import RolesPanel from "./RolesPanel.svelte";
+  import ServiceDetails from "./ServiceDetails.svelte";
   import SettingsAskBox from "./SettingsAskBox.svelte";
+  import StoragePanel from "./StoragePanel.svelte";
   import UpdatesPanel from "./UpdatesPanel.svelte";
 
   /** Pages served by the configuration studio; one instance renders them all, so its draft carries across. */
@@ -59,6 +71,12 @@
     devices: "max-w-3xl",
     keybindings: "max-w-2xl",
   };
+  /** Pages whose own layout is wider or narrower than the rest of their section. */
+  const PAGE_WIDTH: Partial<Record<string, string>> = {
+    "automation/fast-decisions": "max-w-3xl",
+    "ai-accounts/roles": "max-w-5xl",
+    "advanced/cli": "max-w-[44rem]",
+  };
   const GROUPS = ["Work", "App", "Advanced"] as const;
 
   let query = $state("");
@@ -68,7 +86,7 @@
   const page = $derived(section.pages.find((p) => p.id === ui.settingsPage) ?? section.pages[0]!);
   const key = $derived(`${section.id}/${page.id}`);
   const studioPage = $derived(key in STUDIO_PAGES ? STUDIO_PAGES[key as StudioKey] : undefined);
-  const width = $derived(studioPage ? "max-w-5xl" : key === "automation/fast-decisions" ? "max-w-3xl" : (WIDTH[section.id] ?? "max-w-[44rem]"));
+  const width = $derived(studioPage ? "max-w-5xl" : (PAGE_WIDTH[key] ?? WIDTH[section.id] ?? "max-w-[44rem]"));
   const hits = $derived(searchSettings(query, i18n.experimental));
 
   function go(target: { section: SettingsSectionId; page?: string }): void {
@@ -123,7 +141,7 @@
   <aside class="flex w-56 shrink-0 flex-col border-e border-line bg-chrome p-2.5" aria-label="Settings sections">
     <div class="relative mb-2">
       <Icon name="search" size={13} class="pointer-events-none absolute top-1/2 start-2.5 -translate-y-1/2 text-faint" />
-      <input
+      <input {...plainText}
         type="search"
         class="field !h-8 !ps-8 text-xs"
         placeholder="Search settings…"
@@ -207,6 +225,8 @@
         {/each}
       {/if}
     </nav>
+    <!-- Always in reach from every settings page. -->
+    <LegalLinks links={["privacy", "terms"]} place="settings" class="mt-2 border-t border-line px-2 pt-2" />
   </aside>
 
   <div class="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="settings-content" data-section={section.id} data-page={page.id}>
@@ -273,6 +293,19 @@
           <p class="px-1 text-xs leading-relaxed text-muted">
             {i18n.t("dial.min")} · {i18n.t("dial.max")}. The Autonomy control in the status bar changes this same value.
           </p>
+          <section class="card flex flex-wrap items-center justify-between gap-x-6 gap-y-3 p-4" data-testid="settings-tutorial">
+            <div class="min-w-0 flex-1 basis-64">
+              <p class="text-[13px] font-medium">{i18n.t("tutorial.settings.title")}</p>
+              {#if tutorial.status}
+                <p class="mt-0.5 text-xs leading-relaxed text-muted">{i18n.t(tutorial.status.completed ? "tutorial.settings.done" : "tutorial.settings.paused")}</p>
+              {:else}
+                <p class="mt-0.5 text-xs leading-relaxed text-muted" role="status">{i18n.t("tutorial.settings.loading")}</p>
+              {/if}
+            </div>
+            <button type="button" class="btn btn-sm" data-testid="settings-tutorial-open" disabled={!tutorial.status} onclick={() => tutorial.open()}>
+              <Icon name="shield" size={13} />{i18n.t(tutorial.status?.completed ? "tutorial.settings.review" : "tutorial.settings.start")}
+            </button>
+          </section>
           <BuiltInLevels />
         </div>
       {/if}
@@ -290,7 +323,7 @@
         <FastDecisionsPanel />
       {:else if key === "ai-accounts/accounts"}
         <ProvidersSettingsPanel />
-      {:else if key === "ai-accounts/work-roles"}
+      {:else if key === "ai-accounts/roles"}
         <!-- Roles is the one place that ranks accounts and models for each kind of work. -->
         <RolesPanel />
       {:else if section.id === "projects"}
@@ -299,6 +332,15 @@
         <ConnectorsView />
       {:else if key === "automation/messaging"}
         <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6"><AgentsMessagingSection /></div>
+      {:else if key === "automation/environments"}
+        <EnvironmentsPanel />
+      {:else if key === "automation/net-hosts"}
+        <NetHostsPanel />
+        <div class="mx-auto flex max-w-[44rem] flex-col px-6 pb-6"><LocalServerSetting /></div>
+      {:else if key === "automation/design-budget"}
+        <DesignBudgetPanel />
+      {:else if key === "automation/prompts"}
+        <PromptsPanel />
       {:else if section.id === "devices"}
         <DevicesSettingsPanel page={page.id === "connection" ? "connection" : "devices"} />
       {:else if section.id === "notifications"}
@@ -309,13 +351,20 @@
         <PreferencesView page={page.id === "window" ? "window" : "theme"} />
       {:else if section.id === "keybindings"}
         <KeybindingsEditor />
+      {:else if section.id === "storage"}
+        <StoragePanel />
       {:else if section.id === "tamma-ai"}
         <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6">
           <div class="rounded-card bg-surface-2 px-4 py-3 text-xs leading-relaxed text-muted">
             Tamma AI is an optional online service that plans how work gets split up. The work itself still runs on this computer through your own accounts, set up under
-            <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => go({ section: "ai-accounts", page: "accounts" })}>AI accounts</button>.
+            <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => go({ section: "ai-accounts", page: "accounts" })} data-testid="tamma-ai-providers-link">AI accounts</button>.
           </div>
           <TammaAiPanel page={page.id === "planning" ? "planning" : "connection"} />
+          {#if page.id !== "planning"}
+            <!-- The account's opt-ins: decisions on the web (hosted Lawh) and GitHub updates. -->
+            <WebDecisionsPanel />
+            <GithubAppPanel />
+          {/if}
         </div>
       {:else}
         <section class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6" data-testid="settings-about">
@@ -324,9 +373,11 @@
           </dl>
           <!-- For support only: the version of the part of Tamma that runs the work. -->
           <details class="px-1 text-xs text-muted" data-testid="about-details">
-            <summary class="cursor-pointer select-none">Details</summary>
+            <summary class="cursor-pointer select-none" aria-label="Details" data-testid="about-details-toggle">Details</summary>
             <p class="mt-1.5 font-mono">app {version} · core {daemon.state.live?.daemon?.version ?? "not running"}</p>
+            <ServiceDetails />
           </details>
+          <LegalLinks links={["privacy", "terms"]} place="about" class="px-1" />
         </section>
       {/if}
     </div>

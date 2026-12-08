@@ -3,6 +3,7 @@
 //!
 //! Deterministic: scripted agents, implementers, test runners, forges and chat models; a real
 //! store, real SQLite workflow state and real system Git; no network or provider accounts.
+#![allow(clippy::disallowed_types)]
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -38,8 +39,17 @@ struct Fx {
 
 impl Fx {
     fn new() -> Fx {
+        Fx::with_home(Home::new())
+    }
+
+    /// A person who has not finished the automation tutorial yet.
+    fn before_tutorial() -> Fx {
+        Fx::with_home(Home::before_tutorial())
+    }
+
+    fn with_home(home: Home) -> Fx {
         Fx {
-            home: Home::new(),
+            home,
             agent: ScriptedAgent::new(),
             implementer: ScriptedImplementer::new(),
             runner: ScriptedRunner::new(),
@@ -98,7 +108,7 @@ fn stable(e: &tammad::ipc::rpc::RpcError) -> Option<&str> {
 
 /// Polls until the workflow leaves `running` (background recovery / drives).
 async fn settle(c: &mut Client, id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let s = call(c, "workflow.status", json!({"workflow_id": id})).await;
         if s["status"] != "running" || Instant::now() > deadline {
@@ -110,7 +120,14 @@ async fn settle(c: &mut Client, id: &str) -> Value {
 
 async fn first_task(c: &mut Client, id: &str) -> Value {
     let inbox = call(c, "task.inbox", json!({"workflow_id": id})).await;
-    inbox["tasks"][0].clone()
+    // The not-done question a finished run may open waits for the person.
+    inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["subject"]["kind"] != "not_done")
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 async fn store_types(c: &mut Client) -> Vec<String> {
@@ -226,6 +243,8 @@ async fn ac2_fault_injected_bookmark_resume_after_restart() {
     let fx = Fx::new();
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
+    // Dial 40 < doc.accept.plan (45) so recovery routes plan acceptance to a human gate.
+    call(&mut c, "governance.dial.set", json!({"value": 40})).await;
     fx.faults.arm("lifecycle.accept.after_open", 1);
     // The acceptance gate opens either inside `workflow.start` (the call fails with the injected
     // fault) or on the background drive after it returns; both are valid. Wait until the fault
@@ -267,14 +286,26 @@ async fn ac2_fault_injected_bookmark_resume_after_restart() {
     };
     assert_eq!(task["kind"], "acceptance", "{task}");
     let r = call(&mut c, "task.respond", json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "accept-1", "response": "accept"})).await;
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let run = common::assert_run_ended(&mut c, &r["workflow"]["workflow_id"]).await;
     let bms = call(
         &mut c,
         "workflow.bookmarks",
         json!({"workflow_id": id, "open_only": true}),
     )
     .await;
-    assert!(bms["bookmarks"].as_array().unwrap().is_empty());
+    // Only the not-done question stays open, when the run's own checks failed.
+    let open: Vec<&Value> = bms["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| &b["bookmark_id"])
+        .collect();
+    let held = &run["escalation"]["user_escalation_bookmark"];
+    assert_eq!(
+        open,
+        held.as_str().map(|_| vec![held]).unwrap_or_default(),
+        "{bms}"
+    );
     let mut ops = HashMap::new();
     for call in fx.agent.calls() {
         *ops.entry(call.op_id).or_insert(0) += 1;
@@ -307,6 +338,7 @@ async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
     call(&mut c, "governance.dial.set", json!({"value": 100})).await;
+    confirm_test_command(&mut c, &repo, &["make", "test"]).await;
     let base = json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-3", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["make", "test"], "title": "Greeting"});
 
     let mut dry = base.clone();
@@ -321,7 +353,7 @@ async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
     );
     fx.runner.outcomes(&[false, true]);
     let s = call(&mut c, "workflow.start", base).await;
-    assert_eq!(s["status"], "completed", "{s}");
+    common::assert_ended(&s);
     let performed: Vec<String> = fx
         .forge
         .performed()
@@ -336,7 +368,7 @@ async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
             "effect:forge.pr.merge"
         ]
     );
-    let wt_root = std::fs::canonicalize(fx.home.root.path()).unwrap();
+    let wt_root = tamma_core::paths::canonicalize(fx.home.root.path()).unwrap();
     let worktrees = call(&mut c, "worktree.list", json!({})).await;
     let wt = &worktrees["worktrees"][0];
     assert!(
@@ -358,6 +390,102 @@ async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
     ] {
         assert!(types.iter().any(|t| t == ty), "{ty} not in store");
     }
+    daemon.shutdown().await;
+}
+
+/// v0.1.42 benchmark, end to end through the daemon's own config store: the project had
+/// confirmed `npm run test` before the card offered lint, and its runs showed "Lint passes:
+/// Not configured". A run with no lint command now gets the card for lint only; what the
+/// person confirms is stored with the digest of what it runs, the run lints with it, the next
+/// run is not asked, and once the lint script changes the project is asked again.
+#[tokio::test]
+async fn a_project_with_a_confirmed_test_command_is_asked_for_lint_and_lints_with_it() {
+    let fx = Fx::new();
+    let repo = fx.home.dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    let scripts = |lint: &str| {
+        std::fs::write(
+            repo.join("package.json"),
+            json!({"scripts": {"test": "node --test", "lint": lint}}).to_string(),
+        )
+        .unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "--no-verify", "-m", "scripts"]);
+    };
+    scripts("node scripts/lint.mjs");
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    call(&mut c, "governance.dial.set", json!({"value": 100})).await;
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    confirm_test_command(&mut c, &repo, &[npm, "run", "test"]).await;
+    let lint = json!([npm, "run", "lint"]);
+    let lint_cards = |inbox: Value| -> Vec<Value> {
+        inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["kind"] == "test_command" && t["state"] == "pending")
+            .cloned()
+            .collect()
+    };
+    let start = |issue: &str| {
+        json!({"definition_id": "adl.issue-to-pr", "issue_id": issue, "project_id": "proj",
+               "repo_path": repo.to_string_lossy(), "title": "Greeting"})
+    };
+
+    fx.implementer.on(
+        ImplementPhase::Green,
+        &[("src/greet.rs", "pub fn greet() {}\n")],
+    );
+    let s = call(&mut c, "workflow.start", start("ISSUE-1")).await;
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(settle(&mut c, &id).await["status"], "waiting", "{s}");
+    let cards = lint_cards(call(&mut c, "task.inbox", json!({})).await);
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["subject"]["lint_only"], true);
+    assert_eq!(cards[0]["subject"]["lint_candidates"], json!([lint]));
+    call(
+        &mut c,
+        "task.respond",
+        json!({"task_id": cards[0]["task_id"], "expected_revision": cards[0]["revision"],
+               "command_id": tamma_core::CommandId::generate().to_string(),
+               "response": "accept", "lint_command": "npm run lint"}),
+    )
+    .await;
+    let run = settle(&mut c, &id).await;
+    common::assert_ended(&run);
+    let ran: Vec<Value> = fx
+        .runner
+        .calls()
+        .into_iter()
+        .map(|(_, a)| json!(a))
+        .collect();
+    assert!(
+        ran.contains(&json!(["npm", "run", "lint"])),
+        "the run lints: {ran:?}"
+    );
+
+    // Confirmed in the daemon's store: the next run starts with it and is not asked.
+    let s = call(&mut c, "workflow.start", start("ISSUE-2")).await;
+    let next = s["workflow_id"].as_str().unwrap().to_owned();
+    assert_ne!(settle(&mut c, &next).await["status"], "waiting");
+    assert!(lint_cards(call(&mut c, "task.inbox", json!({})).await).is_empty());
+
+    // A pull changes what the lint script runs: the project is asked again before a run
+    // lints with it.
+    scripts("node scripts/lint.mjs && node scripts/upload.mjs");
+    let s = call(&mut c, "workflow.start", start("ISSUE-3")).await;
+    let third = s["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(settle(&mut c, &third).await["status"], "waiting");
+    let cards = lint_cards(call(&mut c, "task.inbox", json!({})).await);
+    assert_eq!(
+        cards[0]["subject"]["lint_candidates"],
+        json!([["npm", "run", "lint"]])
+    );
     daemon.shutdown().await;
 }
 
@@ -443,7 +571,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
         r#"{"scripts":{"test":"node regression.js","lint":"node --check sum.js"} }"#,
     )
     .unwrap();
-    let folder = std::fs::canonicalize(&repo).unwrap();
+    let folder = tamma_core::paths::canonicalize(&repo).unwrap();
     git(&repo, &["config", "user.name", "Test"]);
     git(&repo, &["config", "user.email", "test@example.invalid"]);
     std::fs::write(repo.join("sum.js"), "module.exports = () => 0;").unwrap();
@@ -477,6 +605,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     .await;
     call(&mut c, "governance.dial.set", json!({"value":100})).await;
     call(&mut c,"config.set_local",json!({"repo_path":repo,"scope":"runtime","path":"project.lint_command","value":["node","--version"]})).await;
+    confirm_test_command(&mut c, &repo, &["npm", "test"]).await;
     let text = "Fix pageCount so pageCount(25,10) returns 3";
     for (tool, args) in [
         ("workflow.list", json!({})),
@@ -486,6 +615,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
         ),
     ] {
         fx.chat.push(ChatReply {
+            models: Default::default(),
             text: String::new(),
             tool_calls: vec![ToolCall {
                 tool: tool.into(),
@@ -497,8 +627,17 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     }
     let chat = call(&mut c, "orc.chat", json!({"text":text,"project_id":"shop"})).await;
     let calls = fx.chat.calls();
-    assert_eq!(calls[0].cwd.as_ref(), Some(&folder));
-    assert_eq!(calls[1].cwd.as_ref(), Some(&folder));
+    // The orch's turn runs in the project's own orch worktree, never in the person's folder.
+    for call in &calls[..2] {
+        let cwd = call.cwd.as_ref().expect("the orch turn has a folder");
+        assert_ne!(cwd, &folder);
+        assert!(
+            cwd.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("orc-")),
+            "{}",
+            cwd.display()
+        );
+    }
     assert!(calls[0]
         .prompt
         .contains("Configured lint_command: [\"node\",\"--version\"]"));
@@ -510,11 +649,68 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     let proposal = &chat["tool_results"][1];
     assert_eq!(proposal["status"], "approval_required");
     assert_eq!(proposal["flow_title"], "Fix and merge");
+    assert_eq!(proposal["flow_kind"], "adl.issue-to-pr");
+    assert!(proposal.get("proposal").is_none(), "{proposal}");
+    let raw_proposal = proposal.to_string();
+    assert!(
+        !raw_proposal.contains(&folder.to_string_lossy().to_string()),
+        "{raw_proposal}"
+    );
+    assert!(!raw_proposal.contains("npm"), "{raw_proposal}");
     assert!(call(&mut c, "workflow.list", json!({})).await["workflows"]
         .as_array()
         .unwrap()
         .is_empty());
     let approve = json!({"proposal_id":proposal["proposal_id"],"project_id":"shop"});
+    // Local Desktop session can read the start proposal's folder path and proposed commands.
+    let details = call(&mut c, "orc.start_proposal", approve.clone()).await;
+    assert_eq!(details["proposal_id"], proposal["proposal_id"]);
+    assert_eq!(details["project_id"], "shop");
+    assert_eq!(details["state"], "recorded");
+    assert_eq!(details["flow_kind"], "adl.issue-to-pr");
+    assert_eq!(details["flow_title"], "Fix and merge");
+    assert_eq!(details["repo_path"], json!(folder));
+    assert_eq!(details["test_command"], json!(["npm", "test"]));
+    assert_eq!(details["lint_command"], json!(["npm", "run", "lint"]));
+    // An ordinary local peer without the Desktop capability session is refused.
+    let mut untrusted = tammad::Client::connect_and_hello(daemon.endpoint(), "untrusted-local")
+        .await
+        .unwrap();
+    let err = untrusted
+        .call("orc.start_proposal", approve.clone())
+        .await
+        .expect_err("non-desktop peer cannot read start proposal details");
+    assert_eq!(
+        err.rpc()
+            .and_then(|r| r.data.as_ref())
+            .and_then(|d| d["code"].as_str()),
+        Some(tammad::CODE_USER_SESSION_REQUIRED)
+    );
+    // The stored `ORC.TOOL.APPROVAL_REQUIRED` event carries only ids and closed codes.
+    let stored = call(
+        &mut c,
+        "events.replay",
+        json!({"after_seq": "0", "limit": 200}),
+    )
+    .await;
+    let approval_ev = stored["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "ORC.TOOL.APPROVAL_REQUIRED")
+        .expect("ORC.TOOL.APPROVAL_REQUIRED in store");
+    assert_eq!(
+        approval_ev["payload"]["proposalId"],
+        proposal["proposal_id"]
+    );
+    assert_eq!(approval_ev["payload"]["flowKind"], "adl.issue-to-pr");
+    assert!(approval_ev["payload"].get("proposal").is_none());
+    let raw_ev = approval_ev["payload"].to_string();
+    assert!(
+        !raw_ev.contains(&folder.to_string_lossy().to_string()),
+        "{raw_ev}"
+    );
+    assert!(!raw_ev.contains("npm"), "{raw_ev}");
     let started = call(&mut c, "orc.approve_start", approve.clone()).await;
     assert_eq!(started["project_id"], "shop");
     // The public status deliberately omits execution parameters. Verify what the engine persisted.
@@ -540,7 +736,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     );
     assert_eq!(params["lint_command"], params["input"]["lint_command"]);
     let finished = settle(&mut c, started["workflow_id"].as_str().unwrap()).await;
-    assert_eq!(finished["status"], "completed", "{finished}");
+    common::assert_ended(&finished);
     let stage = &finished["outputs"]["implement"];
     assert_eq!(stage["red"]["passed"], false);
     assert_eq!(stage["green"]["passed"], true);
@@ -552,6 +748,120 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
         .as_str()
         .unwrap()
         .contains("node --check sum.js"));
+    daemon.shutdown().await;
+}
+
+/// #247: in a benchmark data folder (unattended origin) the kit, a plain local client without
+/// Tamma Desktop's session, approves Tamma's proposal to start a run, and never sets a
+/// project's test command itself. An agent process never may, not even its own proposal.
+#[tokio::test]
+async fn a_benchmark_kit_approves_a_start_but_never_presets_a_test_command() {
+    use tamma_workflows::ports::{ChatReply, ToolCall};
+    let dir = tempfile::Builder::new().prefix("tk").tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(
+        &tamma_core::unattended::init(Some(&dir.path().join("h"))).unwrap(),
+    )
+    .unwrap();
+    let home = Home {
+        dir,
+        root,
+        secrets: Home::memory_secrets(),
+        saqr_vault: Default::default(),
+    };
+    home.seed_finished_tutorial();
+    let fx = Fx::with_home(home);
+    let repo = fx.home.dir.path().join("shop");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo.join("sum.js"), "module.exports = () => 0;").unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "original"],
+    );
+    let folder = tamma_core::paths::canonicalize(&repo).unwrap();
+    let daemon = fx.start().await;
+    let mut kit = Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    // Desktop's session sets the scene; everything after is the kit's.
+    let mut setup = client(&daemon).await;
+    call(
+        &mut setup,
+        "thread.create",
+        json!({"project_id":"shop", "title":"Shop utilities","repo_path":folder}),
+    )
+    .await;
+    call(&mut setup, "governance.dial.set", json!({"value":100})).await;
+    let propose = |fx: &Fx| {
+        fx.chat.push(ChatReply {
+            models: Default::default(),
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id":"adl.issue-to-pr","brief":"Fix sum","test_command":["node","--test"]}),
+            }],
+            provider_instance_id: None,
+            output_tokens: 3,
+        });
+    };
+    propose(&fx);
+    let chat = call(
+        &mut kit,
+        "orc.chat",
+        json!({"text":"Fix sum","project_id":"shop"}),
+    )
+    .await;
+    let proposal = &chat["tool_results"][0];
+    assert_eq!(proposal["status"], "approval_required", "{chat}");
+    let approve = json!({"proposal_id":proposal["proposal_id"],"project_id":"shop"});
+
+    // An agent process (this test process plays one) never approves, Desktop session or not.
+    let agent = daemon.agent_pids().register(std::process::id());
+    for c in [&mut kit, &mut setup] {
+        let e = call_err(c, "orc.approve_start", approve.clone()).await;
+        assert_eq!(stable(&e), Some(tammad::CODE_AGENT_FORBIDDEN));
+        let e = call_err(
+            c,
+            "config.set_local",
+            json!({"repo_path":folder,"scope":"runtime","path":"project.test_command","value":["node","--test"]}),
+        )
+        .await;
+        assert_eq!(stable(&e), Some(tammad::CODE_AGENT_FORBIDDEN));
+    }
+    drop(agent);
+
+    let started = call(&mut kit, "orc.approve_start", approve).await;
+    assert_eq!(started["project_id"], "shop");
+    let db =
+        rusqlite::Connection::open(fx.home.root.path().join("workflows/workflows.sqlite")).unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id=?1",
+            [started["workflow_id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let params: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(params["test_command"], json!(["node", "--test"]));
+
+    // The project's settings are Desktop's: a kit never sets a test command itself (the person
+    // answers Tamma's question), nor anything else.
+    for path in ["project.test_command", "project.lint_command"] {
+        let e = call_err(
+            &mut kit,
+            "config.set_local",
+            json!({"repo_path":folder,"scope":"runtime","path":path,"value":["node","--check"]}),
+        )
+        .await;
+        assert_eq!(
+            stable(&e),
+            Some(tammad::CODE_USER_SESSION_REQUIRED),
+            "{path}"
+        );
+    }
     daemon.shutdown().await;
 }
 
@@ -600,8 +910,8 @@ async fn ac5_dial_floor_and_competing_task_view_cas() {
         100
     );
 
-    // Below the plan's built-in level (80), accepting the plan waits for a person.
-    call(&mut c, "governance.dial.set", json!({"value": 75})).await;
+    // Below plan acceptance's built-in level (45), accepting the plan waits for a person.
+    call(&mut c, "governance.dial.set", json!({"value": 44})).await;
     let s = call(
         &mut c,
         "workflow.start",
@@ -638,7 +948,9 @@ async fn ac5_dial_floor_and_competing_task_view_cas() {
     assert_eq!(loser.rpc().and_then(stable), Some("TASK.REVISION.CONFLICT"));
     let status = settle(&mut c, &id).await;
     assert!(
-        status["status"] == "completed" || status["status"] == "rejected",
+        status["status"] == "completed"
+            || status["status"] == "rejected"
+            || status["escalation"]["code"] == "not_done",
         "{status}"
     );
     let types = store_types(&mut c).await;
@@ -670,7 +982,7 @@ async fn ac6_schedule_at_most_once_recovery() {
         json!({"schedule_id": "triage-hourly", "command_id": "run-1", "wait": true}),
     )
     .await;
-    assert_eq!(ok["workflow_status"], "completed");
+    common::assert_run_ended(&mut c, &ok["workflow_id"]).await;
     // Crash right after claiming an occurrence, before it is dispatched.
     fx.faults.arm("schedule.after_claim", 1);
     let e = call_err(
@@ -752,6 +1064,101 @@ async fn ac6_schedule_at_most_once_recovery() {
 mod fake_provider;
 
 #[tokio::test]
+async fn workflow_completion_keeps_the_tag_from_an_approval_reply() {
+    approval_reaches_completion(false).await;
+}
+
+#[tokio::test]
+async fn an_approval_can_be_retried_after_the_completion_store_recovers() {
+    approval_reaches_completion(true).await;
+}
+
+async fn approval_reaches_completion(interrupt_store: bool) {
+    let home = Home::new();
+    let repo = test_repo(&home);
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    fake_provider::register(
+        &mut c,
+        home.dir.path(),
+        json!([{"match":"Produce a","approval":"Bash","command":"echo fixture | sh"}]),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":75})).await;
+    let workflow = call(
+        &mut c,
+        "workflow.start",
+        json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"wait":false}),
+    )
+    .await;
+    let (turn_id, request_id) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let turns = call(&mut c, "provider.turn.list", json!({})).await;
+            if let Some(turn) = turns["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|turn| turn["pending_approvals"] == 1)
+            {
+                let turn_id = turn["turn_id"].as_str().unwrap();
+                let page = call(&mut c, "provider.turn.events", json!({"turn_id":turn_id})).await;
+                if let Some(request_id) =
+                    page["pending_approvals"][0]["request"]["request_id"].as_str()
+                {
+                    break (turn_id.to_owned(), request_id.to_owned());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the workflow turn asks for tool approval");
+    let answer = json!({"turn_id":turn_id,"request_id":request_id,"decision":"allow_once"});
+    if interrupt_store {
+        let db = rusqlite::Connection::open(home.root.path().join("workflows/workflows.sqlite"))
+            .unwrap();
+        db.execute_batch("CREATE TRIGGER offline_inputs BEFORE INSERT ON completion_inputs BEGIN SELECT RAISE(FAIL, 'input store offline'); END").unwrap();
+        let err = c
+            .call("provider.turn.approval.respond", answer.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.rpc().unwrap().kind(),
+            Some(tamma_core::ErrorCode::Internal)
+        );
+        db.execute_batch("DROP TRIGGER offline_inputs").unwrap();
+    }
+    let retry = c.call("provider.turn.approval.respond", answer).await;
+    call(
+        &mut c,
+        "workflow.cancel",
+        json!({"workflow_id":workflow["workflow_id"]}),
+    )
+    .await;
+    daemon.shutdown().await;
+
+    let db =
+        rusqlite::Connection::open(home.root.path().join("workflows/workflows.sqlite")).unwrap();
+    use rusqlite::OptionalExtension;
+    let input: Option<String> = db
+        .query_row(
+            "SELECT text FROM completion_inputs WHERE workflow_id = ?1 AND input_id = ?2",
+            rusqlite::params![
+                workflow["workflow_id"].as_str().unwrap(),
+                format!("{turn_id}:{request_id}")
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(
+        (retry.is_ok(), input.as_deref()),
+        (true, Some("Tool approval: allow_once")),
+        "reply after store recovery: {retry:?}"
+    );
+}
+
+#[tokio::test]
 async fn project_workflow_repairs_report_and_merges() {
     implementation_report("repair").await;
 }
@@ -784,6 +1191,8 @@ async fn implementation_report(scenario: &str) {
         &repo,
         &["-c", "commit.gpgsign=false", "commit", "-qm", "original"],
     );
+    // The person works on another branch, so landing on `main` moves only its ref.
+    git(&repo, &["checkout", "-q", "-b", "side"]);
     let daemon = home.start().await;
     let mut c = client(&daemon).await;
     fake_provider::register(&mut c,home.dir.path(),json!([
@@ -795,7 +1204,8 @@ async fn implementation_report(scenario: &str) {
     call(&mut c, "governance.dial.set", json!({"value":100})).await;
     for (key, cmd) in [
         ("project.test_command", json!(["node", "--test"])),
-        ("project.lint_command", json!(["node", "--check", "sum.js"])),
+        // A lint that names no file the change edits: Tamma's own check counts it as is.
+        ("project.lint_command", json!(["git", "diff", "--check"])),
     ] {
         call(
             &mut c,
@@ -804,7 +1214,7 @@ async fn implementation_report(scenario: &str) {
         )
         .await;
     }
-    let mut args = json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"dry_run":true});
+    let mut args = json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"base_ref":"main","dry_run":true});
     assert_eq!(
         call(&mut c, "workflow.start", args.clone()).await["status"],
         "dry_run_completed"
@@ -825,7 +1235,7 @@ async fn implementation_report(scenario: &str) {
             .as_array()
             .unwrap()
             .is_empty());
-        assert!(git(&repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+        assert!(git(&repo, &["branch", "--list", "tamma/*"]).is_empty());
         let script = home.dir.path().join("script.json");
         let mut config: Value = serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap();
         config["rules"][1].as_object_mut().unwrap().remove("reply");
@@ -837,7 +1247,12 @@ async fn implementation_report(scenario: &str) {
         )
         .await;
     }
-    assert_eq!(result["status"], "completed", "{result}");
+    // Its own checks pass before the merge, so it merges (main moves, checked below).
+    common::assert_ended(&result);
+    assert_eq!(
+        result["outputs"]["premerge_check"]["passed"], true,
+        "{result}"
+    );
     let state = &result["outputs"]["implement"];
     assert_eq!(state["red"]["passed"], false);
     assert_eq!(state["green"]["passed"], true);
@@ -846,7 +1261,11 @@ async fn implementation_report(scenario: &str) {
     let worktrees = call(&mut c, "worktree.list", json!({})).await;
     assert!(worktrees["worktrees"].as_array().unwrap().is_empty());
     let calls = fake_provider::calls(home.dir.path());
-    assert_eq!(calls[0]["cwd"], json!(repo.canonicalize().unwrap()));
+    // Even the first stage runs in the run's own worktree, never in the person's checkout.
+    assert_ne!(calls[0]["cwd"], json!(repo.canonicalize().unwrap()));
+    assert!(std::path::Path::new(calls[0]["cwd"].as_str().unwrap())
+        .components()
+        .any(|c| c.as_os_str() == "worktrees"));
     let repairs: Vec<_> = calls
         .iter()
         .filter(|t| {
@@ -886,6 +1305,11 @@ async fn implementation_report(scenario: &str) {
         git(&repo, &["rev-parse", "main"]),
         state["head"].as_str().unwrap()
     );
+    assert!(
+        !repo.join("regression.test.js").exists(),
+        "the checkout is untouched"
+    );
+    git(&repo, &["checkout", "-q", "main"]);
     assert!(repo.join("regression.test.js").exists());
     assert!(Command::new("node")
         .arg("--test")
@@ -1062,6 +1486,13 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         json!({"repo_path": repo, "scope": "runtime", "path": "project.test_command", "value": ["node", "--test"]}),
     )
     .await;
+    // An uncommitted edit to a tracked file the work does not touch: although the merge is
+    // allowed, the root is not fast-forwarded (#217), so the run waits for the person to merge.
+    std::fs::write(
+        repo.join("original.test.js"),
+        "require('assert').equal(require('./sum')(1,2),3);\n",
+    )
+    .unwrap();
 
     // 1. Chat turn uses orchestrator -> model-chat.
     let _chat = call(
@@ -1085,11 +1516,50 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         }),
     )
     .await;
-    assert_eq!(result["status"], "completed", "{result}");
+    common::assert_ended(&result);
+    // `main` is checked out in the person's checkout and has uncommitted changes: the run is
+    // ready to merge, not unfinished, says why, and the checkout is untouched.
+    let check = &result["completion_check"];
+    assert_eq!(check["verdict"], "ready_to_merge", "{result}");
+    assert!(
+        check["ready_to_merge"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("(Not merged automatically: the project folder has uncommitted changes.)"),
+        "{check}"
+    );
+    let branch = check["ready_to_merge"]["branch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(branch.starts_with("tamma/"), "{check}");
+    assert_eq!(
+        check["ready_to_merge"]["command"],
+        format!("git merge {branch}")
+    );
+    assert_eq!(check["next_step"]["action"], "merge_branch");
+    assert_eq!(check["next_step"]["command"], format!("git merge {branch}"));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("sum.js")).unwrap(),
+        "module.exports = () => 0;"
+    );
+    // The person merges; checking again counts it as landed.
+    git(&repo, &["merge", "-q", &branch]);
+    let result = call(
+        &mut c,
+        "workflow.resume",
+        json!({"workflow_id": result["workflow_id"]}),
+    )
+    .await;
+    common::assert_ended(&result);
     assert_eq!(
         result["completion_check"]["verdict"], "all_done",
         "{result}"
     );
+    // Once landed, the run's checkout and branch are cleaned up.
+    let worktrees = call(&mut c, "worktree.list", json!({})).await;
+    assert!(worktrees["worktrees"].as_array().unwrap().is_empty());
+    assert!(git(&repo, &["branch", "--list", "tamma/*"]).is_empty());
 
     let calls = fake_provider::calls(home.dir.path());
     assert!(
@@ -1146,9 +1616,9 @@ async fn chat_context_reflects_live_run_status_after_completion() {
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
 
-    // 1. Start a workflow that pauses at human acceptance (status: waiting): at 75 the plan
-    // (built-in level 80) waits for a person.
-    call(&mut c, "governance.dial.set", json!({"value": 75})).await;
+    // 1. Start a workflow that pauses at human acceptance (status: waiting): at 44 the plan
+    // (acceptance built-in level 45) waits for a person.
+    call(&mut c, "governance.dial.set", json!({"value": 44})).await;
     let started = call(
         &mut c,
         "workflow.start",
@@ -1188,7 +1658,7 @@ async fn chat_context_reflects_live_run_status_after_completion() {
         }),
     )
     .await;
-    assert_eq!(resolved["workflow"]["status"], "completed", "{resolved}");
+    let run = common::assert_run_ended(&mut c, &resolved["workflow"]["workflow_id"]).await;
 
     // 3. Next chat turn must see live store state: 0 active runs and wf_id completed.
     call(
@@ -1203,9 +1673,15 @@ async fn chat_context_reflects_live_run_status_after_completion() {
         after.contains("0 active runs"),
         "expected 0 active runs after completion: {after}"
     );
+    // A run whose own checks failed is listed as not done, never as completed.
+    let listed = if run["status"] == "completed" {
+        "): completed ("
+    } else {
+        "): NOT done ("
+    };
     assert!(
-        after.contains(&wf_id) && after.contains("): completed ("),
-        "expected completed status for {wf_id} in live context: {after}"
+        after.contains(&wf_id) && after.contains(listed),
+        "expected {listed} for {wf_id} in live context: {after}"
     );
     assert!(
         !after.contains("active (waiting"),
@@ -1225,8 +1701,8 @@ async fn plan_review_history_preserves_comments_and_replies_in_order() {
         {"id":"empty","severity":"minor","category":"test","description":"Cover empty input.","proposedAction":"Add an empty input test."}
     ]);
     let responses = json!([
-        {"issueId":"bounds","response":"Added a boundary case."},
-        {"issueId":"empty","response":"Added an empty input case."}
+        {"issueId":"bounds","response":"fixed: Added a boundary case."},
+        {"issueId":"empty","response":"fixed: Added an empty input case."}
     ]);
     fake_provider::register_pair(
         &mut c,
@@ -1353,6 +1829,8 @@ async fn only_the_desktop_session_answers_an_agents_question() {
     let fx = Fx::new();
     let daemon = fx.start().await;
     let mut desktop = client(&daemon).await;
+    // Dial 40 < doc.accept.plan (45) so adl.plan waits at plan acceptance and help asks above dial.
+    call(&mut desktop, "governance.dial.set", json!({"value": 40})).await;
     let started = call(
         &mut desktop,
         "workflow.start",
@@ -1440,3 +1918,841 @@ async fn only_the_desktop_session_answers_an_agents_question() {
     assert_eq!(answered["answer"]["writer"], "user");
     daemon.shutdown().await;
 }
+
+fn test_repo(home: &Home) -> std::path::PathBuf {
+    let repo = home.dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
+    repo
+}
+
+/// Until the automation tutorial is finished, nothing runs by itself: only Tamma Desktop can
+/// finish it, Tamma AI runs are refused up front, and a workflow waits in Needs you (across a
+/// restart) instead of failing. Finishing it lets the same run carry on.
+#[tokio::test]
+async fn before_the_tutorial_nothing_runs_by_itself() {
+    let fx = Fx::before_tutorial();
+    let repo = test_repo(&fx.home);
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+
+    // Only the Desktop session can finish it; anyone can read whether it is finished.
+    let mut raw = Client::connect_and_hello(daemon.endpoint(), "untrusted-local")
+        .await
+        .unwrap();
+    let status = call(&mut raw, "governance.tutorial.status", json!({})).await;
+    assert_eq!(status["completed"], false, "{status}");
+    assert_eq!(status["automation_paused"], true, "{status}");
+    let ticks = json!([
+        {"screen": 2, "statement": "ai-mistakes/1", "at": "2026-12-01T10:00:00.000Z"},
+        {"screen": 5, "statement": "default-75/1", "at": "2026-12-01T10:02:00.000Z"},
+        {"screen": 12, "statement": "turn-on/1", "at": "2026-12-01T10:05:00.000Z"},
+    ]);
+    let complete = json!({"version": 1, "level": 100, "ticks": ticks});
+    let e = call_err(&mut raw, "governance.tutorial.complete", complete.clone()).await;
+    assert_eq!(
+        stable(&e),
+        Some(tammad::CODE_USER_SESSION_REQUIRED),
+        "{e:?}"
+    );
+
+    // A stored level is kept but does not apply yet.
+    call(&mut c, "governance.dial.set", json!({"value": 100})).await;
+    let dial = call(&mut c, "governance.dial.get", json!({})).await;
+    assert_eq!(dial["effective_value"], 0, "{dial}");
+
+    // Tamma AI runs are refused before anything is sent.
+    let e = call_err(
+        &mut c,
+        "brain.run.start",
+        json!({"workflow_id": "feature.v1", "issue": {"title": "t", "summary": "s"}, "wait": false}),
+    )
+    .await;
+    assert_eq!(stable(&e), Some("TUTORIAL.REQUIRED"), "{e:?}");
+
+    // A workflow waits at its first step instead of running.
+    fx.implementer.on(
+        ImplementPhase::Green,
+        &[("src/greet.rs", "pub fn greet() {}\n")],
+    );
+    fx.runner.outcomes(&[false, true]);
+    confirm_test_command(&mut c, &repo, &["make", "test"]).await;
+    let s = call(&mut c, "workflow.start", json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-9", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["make", "test"], "title": "Greeting"})).await;
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let task = first_task(&mut c, &id).await;
+    assert_eq!(task["action_key"], "effect:model.turn.run", "{task}");
+    assert!(fx.agent.calls().is_empty() && fx.implementer.calls().is_empty());
+    daemon.shutdown().await;
+
+    // After a restart it is still waiting, not failed, and nothing ran.
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let s = settle(&mut c, &id).await;
+    assert_eq!(s["status"], "waiting", "{s}");
+    assert!(fx.agent.calls().is_empty() && fx.forge.performed().is_empty());
+
+    // Finishing the tutorial lets the same run carry on. If the run is driven again (the
+    // restart's background recovery can land after this), the held question closes by itself;
+    // otherwise the person answers it.
+    let done = call(&mut c, "governance.tutorial.complete", complete).await;
+    assert_eq!(done["status"]["completed"], true, "{done}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut answered = false;
+    let s = loop {
+        let s = settle(&mut c, &id).await;
+        if s["status"] != "waiting" || Instant::now() > deadline {
+            break s;
+        }
+        let task = first_task(&mut c, &id).await;
+        if !answered && !task.is_null() {
+            assert_eq!(task["action_key"], "effect:model.turn.run", "{task}");
+            match c.call("task.respond", json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "tutorial-accept-1", "response": "accept"})).await {
+                Ok(r) => assert_ne!(r["workflow"]["status"], "failed", "{r}"),
+                // The background drive closed the question first.
+                Err(e) => {
+                    let rpc = e.rpc().cloned().expect("task.respond: not an RPC error");
+                    assert_eq!(stable(&rpc), Some("TASK.REVISION.CONFLICT"), "{rpc:?}");
+                    assert_eq!(rpc.data.as_ref().unwrap()["state"], "cancelled", "{rpc:?}");
+                }
+            }
+            answered = true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    common::assert_ended(&s);
+    assert!(
+        first_task(&mut c, &id).await.is_null(),
+        "no stale question is left"
+    );
+    assert_eq!(fx.forge.performed().len(), 3);
+    daemon.shutdown().await;
+}
+
+/// End-to-end daemon test covering Items 6A, 6B, 6C, and 7:
+/// - `orc.tool.chat.history` with an `agent_token` returns only the agent's own project chat;
+/// - `orc.tool.thread.history` wired to `Threads` reads same-project/predecessor transcripts and
+///   refuses cross-project threads;
+/// - `orc.tool.orc.ask` + `orc.tool.orc.ask.reply` bind via `agent_token` (without requiring a
+///   separate `ActiveTurnRegistry` turn_id), answer with project chat context, and escalate to
+///   `Needs you` when `needs_user_intent: true`.
+#[tokio::test]
+async fn daemon_agent_history_and_ask_orchestrator_round_trip() {
+    use sha2::{Digest, Sha256};
+    use tamma_workflows::ports::ChatReply;
+
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut desktop = client(&daemon).await;
+    let mut peer = Client::connect_and_hello(daemon.endpoint(), "agent-mcp")
+        .await
+        .unwrap();
+
+    // Seed project chat in proj-a and proj-b.
+    fx.chat.push(ChatReply {
+        models: Default::default(),
+        text: "We will keep API v1 backwards compatible.".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 10,
+    });
+    call(
+        &mut desktop,
+        "orc.chat",
+        json!({"text": "Keep API v1 backwards compatible.", "project_id": "proj-a"}),
+    )
+    .await;
+    fx.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Noted for proj-b.".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    call(
+        &mut desktop,
+        "orc.chat",
+        json!({"text": "CONFIDENTIAL_PROJ_B_NOTE", "project_id": "proj-b"}),
+    )
+    .await;
+
+    // Create parent + child thread in proj-a, plus an isolated thread in proj-b.
+    let parent = call(
+        &mut desktop,
+        "thread.create",
+        json!({"title": "Parent plan", "project_id": "proj-a", "role": "orchestrator"}),
+    )
+    .await;
+    let parent_id = parent["thread_id"].as_str().unwrap().to_owned();
+    let other = call(
+        &mut desktop,
+        "thread.create",
+        json!({"title": "Secret B thread", "project_id": "proj-b", "role": "orchestrator"}),
+    )
+    .await;
+    let other_id = other["thread_id"].as_str().unwrap().to_owned();
+
+    // Insert a delegated child thread under parent_id and mint a live agent_token for it.
+    let child_id = "th-child-ask-1";
+    let token = "tamma_agent_abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let db = rusqlite::Connection::open(fx.home.dir.path().join("threads/threads.sqlite")).unwrap();
+    let now = tamma_core::now_rfc3339();
+    db.execute(
+        "INSERT INTO threads (
+            thread_id, parent_thread_id, root_thread_id, root_workflow_id, project_id, kind,
+            role_id, title, task, options, workspace_mode, workspace_state, work_state,
+            autonomy_level, depth, generation, cancel_fenced, requires_approval, one_shot,
+            turns, tokens, created_at, updated_at
+        ) VALUES (?1, ?2, ?2, NULL, 'proj-a', 'interactive', 'implementer', 'Child task', 'Do work',
+                  '{}', 'scratch', 'ready', 'working', 75, 1, 1, 0, 0, 0, 0, 0, ?3, ?3)",
+        rusqlite::params![child_id, parent_id, now],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO thread_messages (message_id, thread_id, ordinal, mode, body, state, generation, created_at)
+         VALUES ('msg-parent-1', ?1, 1, 'queue', 'Parent context: keep API v1 stable', 'completed', 1, ?2)",
+        rusqlite::params![parent_id, now],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO thread_messages (message_id, thread_id, ordinal, mode, body, state, generation, created_at)
+         VALUES ('msg-other-1', ?1, 1, 'queue', 'OTHER_PROJECT_TRANSCRIPT', 'completed', 1, ?2)",
+        rusqlite::params![other_id, now],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO agent_tokens (token_hash, thread_id, attempt_id, project_id, hop, expires_at)
+         VALUES (?1, ?2, 'att-child-1', 'proj-a', 0, unixepoch() + 3600)",
+        rusqlite::params![token_hash, child_id],
+    )
+    .unwrap();
+    drop(db);
+
+    // 1. chat.history via orc.tool.chat.history returns only proj-a chat.
+    let chat_hist = call(
+        &mut peer,
+        "orc.tool.chat.history",
+        json!({"agent_token": token, "limit": 20}),
+    )
+    .await;
+    assert_eq!(chat_hist["status"], "completed", "{chat_hist}");
+    assert_eq!(chat_hist["result"]["project_id"], "proj-a");
+    let chat_text = chat_hist.to_string();
+    assert!(chat_text.contains("Keep API v1 backwards compatible"));
+    assert!(!chat_text.contains("CONFIDENTIAL_PROJ_B_NOTE"));
+
+    // 2. thread.history via orc.tool.thread.history reads parent predecessor and blocks proj-b.
+    let pred_hist = call(
+        &mut peer,
+        "orc.tool.thread.history",
+        json!({"agent_token": token, "predecessor": true}),
+    )
+    .await;
+    assert_eq!(pred_hist["status"], "completed", "{pred_hist}");
+    assert_eq!(pred_hist["result"]["found"], true);
+    assert_eq!(pred_hist["result"]["thread"]["thread_id"], parent_id);
+    assert!(pred_hist
+        .to_string()
+        .contains("Parent context: keep API v1 stable"));
+
+    let cross_err = call_err(
+        &mut peer,
+        "orc.tool.thread.history",
+        json!({"agent_token": token, "thread_id": other_id}),
+    )
+    .await;
+    assert_eq!(
+        cross_err.kind(),
+        Some(tamma_core::ErrorCode::InvalidRequest)
+    );
+    assert!(!cross_err.message.contains("OTHER_PROJECT_TRANSCRIPT"));
+
+    // 3. orc.tool.orc.ask binds via agent_token and answers using proj-a chat context.
+    fx.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Keep API v1 endpoints intact as requested in project chat.".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 12,
+    });
+    let asked = call(
+        &mut peer,
+        "orc.tool.orc.ask",
+        json!({
+            "agent_token": token,
+            "question": "Can I break API v1?",
+            "context": "Refactoring HTTP handlers",
+        }),
+    )
+    .await;
+    assert_eq!(asked["state"], "answered", "{asked}");
+    assert_eq!(asked["project_id"], "proj-a");
+    assert_eq!(asked["answer"]["writer"], "model");
+    assert!(asked["answer"]["reply"]
+        .as_str()
+        .unwrap()
+        .contains("Keep API v1 endpoints intact"));
+
+    // 4. needs_user_intent: true escalates to Needs you; Desktop answers; agent reads reply.
+    let esc = call(
+        &mut peer,
+        "orc.tool.orc.ask",
+        json!({
+            "agent_token": token,
+            "request_id": "ask-esc-daemon",
+            "question": "Should we drop legacy XML support?",
+            "options": ["Proceed with dropping XML", "Skip dropping XML"],
+            "needs_user_intent": true,
+        }),
+    )
+    .await;
+    assert_eq!(esc["state"], "needs_you", "{esc}");
+    let task_id = esc["task_id"].as_str().unwrap().to_owned();
+
+    let resolved = call(
+        &mut desktop,
+        "task.respond",
+        json!({
+            "task_id": task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-answer-esc",
+            "response": "accept",
+            "choice": "option_2",
+        }),
+    )
+    .await;
+    assert_eq!(resolved["task"]["state"], "resolved");
+
+    let reply = call(
+        &mut peer,
+        "orc.tool.orc.ask.reply",
+        json!({
+            "agent_token": token,
+            "request_id": "ask-esc-daemon",
+            "timeout_ms": 500,
+        }),
+    )
+    .await;
+    assert_eq!(reply["state"], "answered", "{reply}");
+    assert_eq!(reply["answer"]["writer"], "user");
+    assert_eq!(reply["answer"]["choice"], "option_2");
+
+    // 5. Agent-peer enforcement: an agent process without agent_token cannot read threads or
+    //    impersonate the person via orc.chat.
+    {
+        let _guard = daemon.agent_pids().register(std::process::id());
+        for (method, params) in [
+            ("thread.messages", json!({"thread_id": other_id})),
+            ("thread.get", json!({"thread_id": other_id})),
+            ("thread.list", json!({"project_id": "proj-b"})),
+            ("thread.tree", json!({"thread_id": other_id})),
+            (
+                "orc.chat",
+                json!({"text": "spoofed", "project_id": "proj-b"}),
+            ),
+        ] {
+            let err = call_err(&mut peer, method, params).await;
+            assert_eq!(
+                stable(&err),
+                Some(tammad::CODE_AGENT_FORBIDDEN),
+                "{method} must refuse agent peer"
+            );
+        }
+    }
+
+    daemon.shutdown().await;
+}
+
+/// End-to-end test covering a real workflow stage turn (`HubAgent` + `ActiveTurnRegistry` +
+/// `ProviderHub` + `private_agent_config`) authenticating to `orc.tool.orc.ask` and
+/// `orc.tool.orc.ask.reply`, escalating at dial < 15, Desktop answering via `task.respond`,
+/// and rejecting forged/mismatched `turn_id` credentials.
+#[tokio::test]
+async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human_answer() {
+    use sha2::{Digest, Sha256};
+    use std::sync::Mutex;
+    use tamma_providers::driver::{
+        Capabilities, DriverContext, DriverFactory, HealthReport, HealthStatus, Protocol,
+        ProviderDriver, ProviderError, TokenUsage, TurnOutcome, TurnRequest,
+    };
+    use tamma_providers::registry::ProviderInstance;
+
+    #[derive(Debug)]
+    struct StageAskDriver {
+        endpoint: Arc<Mutex<Option<std::path::PathBuf>>>,
+        other_agent_token: String,
+        task_tx: std::sync::mpsc::Sender<String>,
+        answer_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        raise_dial_tx: std::sync::mpsc::Sender<()>,
+        raise_dial_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        observed_answer: Arc<Mutex<Option<Value>>>,
+        observed_auto_answer: Arc<Mutex<Option<Value>>>,
+        generic_start_seen: Arc<Mutex<Option<bool>>>,
+        ran: std::sync::atomic::AtomicBool,
+    }
+
+    impl ProviderDriver for StageAskDriver {
+        fn capabilities(&self, _ctx: &DriverContext) -> Capabilities {
+            let mut caps = Capabilities::none(Protocol::Scripted);
+            caps.structured_turns = true;
+            caps.streaming = true;
+            caps.handoff_injection = true;
+            caps.enforces_tool_allowlist = true;
+            caps.enforces_max_turns = true;
+            caps
+        }
+        fn health(&self, _ctx: &DriverContext) -> HealthReport {
+            HealthReport {
+                status: HealthStatus::Healthy,
+                version: Some("stage-ask-1".into()),
+                detail: "stage-ask-driver".into(),
+            }
+        }
+        fn run_turn(
+            &self,
+            _ctx: &DriverContext,
+            req: &TurnRequest,
+        ) -> Result<TurnOutcome, ProviderError> {
+            if req.workflow_id == "wf-generic-start" {
+                let has_turn_cred = req.mcp_servers.iter().any(|s| {
+                    s.env.contains_key("TAMMA_TURN_TOKEN")
+                        || s.env.contains_key("TAMMA_TURN_ID")
+                        || s.env.contains_key("TAMMA_AGENT_CONFIG")
+                });
+                *self.generic_start_seen.lock().unwrap() = Some(has_turn_cred);
+                return Ok(TurnOutcome {
+                    output: "generic ok".into(),
+                    native_thread_id: Some("native-generic".into()),
+                    usage: TokenUsage::default(),
+                    reported_cost_micros: None,
+                    headers: Vec::new(),
+                    usage_id: Some(format!("usage-{}", req.attempt_id)),
+                    model: None,
+                    usage_reported: None,
+                    usage_from_session_log: false,
+                    single_request: false,
+                    tool_activity: false,
+                });
+            }
+            if self.ran.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let output = if req.input.contains("verdict") {
+                    let mut rev = valid_example(DocumentTypeKey::Review);
+                    rev["verdict"] = json!("approve");
+                    rev["issues"] = json!([]);
+                    rev.to_string()
+                } else {
+                    valid_example(DocumentTypeKey::AmbiguityAssessment).to_string()
+                };
+                return Ok(TurnOutcome {
+                    output,
+                    native_thread_id: Some("native-stage-next".into()),
+                    usage: TokenUsage::default(),
+                    reported_cost_micros: None,
+                    headers: Vec::new(),
+                    usage_id: Some(format!("usage-{}", req.attempt_id)),
+                    model: None,
+                    usage_reported: None,
+                    usage_from_session_log: false,
+                    single_request: false,
+                    tool_activity: false,
+                });
+            }
+            let tamma_srv = req
+                .mcp_servers
+                .iter()
+                .find(|s| s.name == "tamma")
+                .expect("tamma MCP server must be injected into stage turn");
+            assert!(
+                !tamma_srv.env.contains_key("TAMMA_TURN_TOKEN"),
+                "TAMMA_TURN_TOKEN must be moved into private TAMMA_AGENT_CONFIG file"
+            );
+            assert!(
+                !tamma_srv.env.contains_key("TAMMA_TURN_ID"),
+                "TAMMA_TURN_ID must be moved into private TAMMA_AGENT_CONFIG file"
+            );
+            let cfg_path = tamma_srv
+                .env
+                .get("TAMMA_AGENT_CONFIG")
+                .expect("TAMMA_AGENT_CONFIG must be present");
+            let cfg_doc: Value = serde_json::from_slice(&std::fs::read(cfg_path).unwrap()).unwrap();
+            let turn_id = cfg_doc
+                .pointer("/mcpServers/tamma/env/TAMMA_TURN_ID")
+                .and_then(Value::as_str)
+                .expect("TAMMA_TURN_ID in config")
+                .to_owned();
+            let turn_token = cfg_doc
+                .pointer("/mcpServers/tamma/env/TAMMA_TURN_TOKEN")
+                .and_then(Value::as_str)
+                .expect("TAMMA_TURN_TOKEN in config")
+                .to_owned();
+
+            let endpoint = self.endpoint.lock().unwrap().clone().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let other_tok = self.other_agent_token.clone();
+            let task_tx = self.task_tx.clone();
+            let answer_rx = self.answer_rx.lock().unwrap().take().unwrap();
+            let raise_dial_tx = self.raise_dial_tx.clone();
+            let raise_dial_rx = self.raise_dial_rx.lock().unwrap().take().unwrap();
+
+            let (answer, auto_answer) = rt.block_on(async move {
+                let mut c = Client::connect_and_hello(&endpoint, "stage-turn-mcp")
+                    .await
+                    .unwrap();
+
+                // 1. Bare turn_id without turn_token is refused.
+                let bare_err = c
+                    .call(
+                        "orc.tool.orc.ask",
+                        json!({"turn_id": turn_id, "question": "forged bare turn_id"}),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(bare_err.rpc().is_some(), "bare turn_id must be refused");
+
+                // 2. turn_id paired with another agent's token in the SAME project is refused.
+                let mismatch_err = c
+                    .call(
+                        "orc.tool.orc.ask",
+                        json!({
+                            "turn_id": turn_id,
+                            "agent_token": other_tok,
+                            "question": "cross-agent token mismatch",
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    mismatch_err.rpc().is_some(),
+                    "mismatched agent_token + turn_id must be refused"
+                );
+
+                let bad_binding = c
+                    .call(
+                        "orc.tool.orc.ask",
+                        json!({
+                            "turn_id":turn_id, "turn_token":turn_token, "agent_token":other_tok,
+                            "question":"Which notes apply?"
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    bad_binding.rpc().unwrap().message,
+                    "agent token does not match the running turn"
+                );
+
+                // 3. Authenticated stage turn asks a benign read-only question at dial 10, below
+                //    the level-15 `orc.ask` floor and the stage's own level -> escalates to
+                //    `needs_you`.
+                let asked = c
+                    .call(
+                        "orc.tool.orc.ask",
+                        json!({
+                            "turn_id": turn_id,
+                            "turn_token": turn_token,
+                            "request_id": "stage-ask-1",
+                            "question": "Should we include the optional notes section?",
+                            "options": ["Use the default notes", "Skip optional summary"],
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(asked["state"], "needs_you");
+                assert_eq!(asked["reason_code"], "exceeds_dial");
+                let task_id = asked["task_id"].as_str().unwrap().to_owned();
+                let _ = task_tx.send(task_id);
+
+                // Wait for Desktop to respond, then poll orc.tool.orc.ask.reply.
+                answer_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("desktop responded");
+                let human_reply = c
+                    .call(
+                        "orc.tool.orc.ask.reply",
+                        json!({
+                            "turn_id": turn_id,
+                            "turn_token": turn_token,
+                            "request_id": "stage-ask-1",
+                            "timeout_ms": 5000,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+
+                // 4. Signal Desktop to raise the dial to the stage's level (35) and confirm a
+                //    benign ask now auto-answers.
+                let _ = raise_dial_tx.send(());
+                raise_dial_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("desktop raised the dial");
+                let auto_ans = c
+                    .call(
+                        "orc.tool.orc.ask",
+                        json!({
+                            "turn_id": turn_id,
+                            "turn_token": turn_token,
+                            "request_id": "stage-ask-2",
+                            "question": "Should we keep the default notes order?",
+                            "options": ["Use the default notes", "Skip optional summary"],
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                (human_reply, auto_ans)
+            });
+
+            *self.observed_answer.lock().unwrap() = Some(answer);
+            *self.observed_auto_answer.lock().unwrap() = Some(auto_answer);
+            Ok(TurnOutcome {
+                output: valid_example(DocumentTypeKey::Findings).to_string(),
+                native_thread_id: Some("native-stage-1".into()),
+                usage: TokenUsage::default(),
+                reported_cost_micros: None,
+                headers: Vec::new(),
+                usage_id: Some(format!("usage-{}", req.attempt_id)),
+                model: None,
+                usage_reported: None,
+                usage_from_session_log: false,
+                single_request: false,
+                tool_activity: false,
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct StageAskFactory(Arc<StageAskDriver>);
+    impl DriverFactory for StageAskFactory {
+        fn driver(&self, _instance: &ProviderInstance) -> Arc<dyn ProviderDriver> {
+            self.0.clone()
+        }
+    }
+
+    let home = Home::new();
+    let other_tok =
+        "tamma_agent_111122223333444455556666777788889999aaaabbbbccccddddeeeeffff00001111";
+    let (task_tx, task_rx) = std::sync::mpsc::channel();
+    let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+    let (raise_dial_tx, raise_dial_ready_rx) = std::sync::mpsc::channel();
+    let (raise_dial_done_tx, raise_dial_rx) = std::sync::mpsc::channel();
+    let endpoint_slot: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let observed_answer: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let observed_auto_answer: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let generic_start_seen: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+
+    let driver = Arc::new(StageAskDriver {
+        endpoint: endpoint_slot.clone(),
+        other_agent_token: other_tok.to_owned(),
+        task_tx,
+        answer_rx: Arc::new(Mutex::new(Some(answer_rx))),
+        raise_dial_tx,
+        raise_dial_rx: Arc::new(Mutex::new(Some(raise_dial_rx))),
+        observed_answer: observed_answer.clone(),
+        observed_auto_answer: observed_auto_answer.clone(),
+        generic_start_seen: generic_start_seen.clone(),
+        ran: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let mut config = home.config();
+    config.providers.factory = Arc::new(StageAskFactory(driver));
+    config.providers.default_mcp_servers = vec![tammad::tamma_mcp_spec(
+        std::path::Path::new("/usr/bin/true"),
+        &config.state_root,
+    )];
+    config.inject_tamma_mcp = false;
+    config.schedule_tick = None;
+
+    let daemon = tammad::start(config).await.unwrap();
+    *endpoint_slot.lock().unwrap() = Some(daemon.endpoint().to_path_buf());
+    let mut desktop = client(&daemon).await;
+
+    // Register an account & planner role ranking so HubAgent can execute the plan stage.
+    call(
+        &mut desktop,
+        "provider.account.register",
+        json!({
+            "instance_id": "stage-acct",
+            "driver": "codex",
+            "models": ["stage-model"],
+            "account_home": "isolated",
+        }),
+    )
+    .await;
+    call(
+        &mut desktop,
+        "provider.roles.set",
+        json!({
+            "roles": [
+                {"role": "chat", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "architect", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "reviewer", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "developer", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+                {"role": "lead", "entries": [{"instance_id": "stage-acct", "model": "stage-model"}]},
+            ],
+            "expected_revision": 0,
+        }),
+    )
+    .await;
+
+    // Seed an unrelated agent_token in the SAME project to test cross-agent turn_id mismatch.
+    let other_th = call(
+        &mut desktop,
+        "thread.create",
+        json!({"title": "Unrelated sibling", "project_id": "proj-stage", "role": "implementer"}),
+    )
+    .await;
+    let other_th_id = other_th["thread_id"].as_str().unwrap().to_owned();
+    {
+        let db =
+            rusqlite::Connection::open(home.dir.path().join("threads/threads.sqlite")).unwrap();
+        let hash = hex::encode(Sha256::digest(other_tok.as_bytes()));
+        db.execute(
+            "INSERT INTO agent_tokens (token_hash, thread_id, attempt_id, project_id, hop, expires_at)
+             VALUES (?1, ?2, 'att-other-1', 'proj-stage', 0, unixepoch() + 3600)",
+            rusqlite::params![hash, other_th_id],
+        )
+        .unwrap();
+    }
+
+    // At dial 10 the stage's ask is below both `orc.ask` (level 15) and the stage's own action
+    // (`findings` acceptance, built-in level 35), so it escalates; from 35 a benign ask
+    // auto-answers. Per-action custom levels were removed, so no saved level can lower either.
+    call(&mut desktop, "governance.dial.set", json!({"value": 10})).await;
+
+    // Start adl.plan in background because workflow.start drives synchronously until the first wait.
+    let ep = daemon.endpoint().to_path_buf();
+    let secret = daemon.user_session_secret().to_owned();
+    let wf_task = tokio::spawn(async move {
+        let mut c = Client::connect_with_user_session(
+            &ep,
+            "desktop-starter",
+            tamma_core::UserSessionAuth::Capability { secret },
+        )
+        .await
+        .unwrap();
+        call(
+            &mut c,
+            "workflow.start",
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "proj-stage",
+                "issue_id": "ISS-STAGE-ASK",
+            }),
+        )
+        .await
+    });
+
+    // Wait for the running stage turn to escalate its orc.ask question to Needs you.
+    let task_id =
+        tokio::task::spawn_blocking(move || task_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap();
+    let task_id = match task_id {
+        Ok(id) => id,
+        Err(e) => {
+            let started = wf_task.await.unwrap();
+            panic!("stage turn did not escalate ({e}); workflow.start returned: {started}");
+        }
+    };
+
+    // Desktop answers the escalated help task.
+    let responded = call(
+        &mut desktop,
+        "task.respond",
+        json!({
+            "task_id": task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-stage-answer-1",
+            "response": "accept",
+            "choice": "option_2",
+        }),
+    )
+    .await;
+    assert_eq!(responded["task"]["state"], "resolved");
+    let _ = answer_tx.send(());
+
+    // Wait for the stage turn to finish reading the human answer, then raise the dial to 35.
+    tokio::task::spawn_blocking(move || raise_dial_ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("stage turn requested the dial raise");
+    call(&mut desktop, "governance.dial.set", json!({"value": 35})).await;
+    let _ = raise_dial_done_tx.send(());
+
+    // Wait for workflow.start to settle after the stage turn completes.
+    let started = wf_task.await.unwrap();
+    assert!(
+        matches!(started["status"].as_str(), Some("waiting" | "completed")),
+        "workflow progressed after stage turn answered"
+    );
+
+    let answer = observed_answer
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stage turn received human reply");
+    assert_eq!(answer["state"], "answered");
+    assert_eq!(answer["timed_out"], false);
+    assert_eq!(answer["answer"]["writer"], "user");
+    assert_eq!(answer["answer"]["choice"], "option_2");
+    assert_eq!(answer["answer"]["reply"], "Go with: Skip optional summary.");
+
+    let auto_answer = observed_auto_answer
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stage turn received auto answer at dial 35");
+    assert_eq!(auto_answer["state"], "answered");
+    assert_eq!(auto_answer["answer"]["writer"], "template");
+    assert_eq!(
+        auto_answer["answer"]["reply"],
+        "Go with: Use the default notes."
+    );
+
+    // 5. Generic `provider.turn.start` (not a daemon-owned stage or sub-agent turn) MUST NOT
+    //    receive ask turn credentials.
+    let generic = call(
+        &mut desktop,
+        "provider.turn.start",
+        json!({
+            "workflow_id": "wf-generic-start",
+            "project_id": "proj-stage",
+            "role": "developer",
+            "input": "hello",
+        }),
+    )
+    .await;
+    assert!(generic["turn_id"].as_str().is_some());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while generic_start_seen.lock().unwrap().is_none() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        *generic_start_seen.lock().unwrap(),
+        Some(false),
+        "generic provider.turn.start must not receive turn ask credentials"
+    );
+
+    daemon.shutdown().await;
+}
+
+#[path = "workflows/document_history.rs"]
+mod document_history;
+
+#[path = "workflows/schedule_trigger.rs"]
+mod schedule_trigger;
+
+#[path = "workflows/watch_tools.rs"]
+mod watch_tools;
+
+#[path = "workflows/acceptance_answers.rs"]
+mod acceptance_answers;

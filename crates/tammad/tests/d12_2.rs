@@ -1,4 +1,5 @@
 //! Exercise the replay boundary independently of the point owners' workflow hooks.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used)]
 mod common;
 

@@ -33,8 +33,8 @@ export function dismissCustomLevelsNotice(removedAt: string, storage: NoticeStor
 }
 
 /**
- * The built-in level of each action from `governance.dial.get` (`levels`), as the dial's
- * read model. `at: null` means the action always asks a person. Actions that can never wait
+ * The built-in level of each action from `governance.dial.get` (`built_in_levels`), for
+ * Settings → Automation → Autonomy. `at: null` means the action always asks a person. Actions that can never wait
  * for a person and never run on their own are left out.
  */
 export function builtInLevels(raw: unknown): ActionClassThreshold[] {

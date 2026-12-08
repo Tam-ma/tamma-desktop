@@ -71,8 +71,24 @@ pub struct UsageWindow {
     /// Restricts the window to one model (model-scoped weekly caps).
     #[serde(default)]
     pub model_scope: Option<String>,
+    /// A limit shared by a named group of models (Antigravity reports one set of windows for
+    /// its Gemini models and another for its Claude and GPT models).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<WindowGroup>,
     #[serde(default = "default_provenance")]
     pub provenance: Provenance,
+}
+
+/// The models one limit is shared by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowGroup {
+    /// The name the tool shows for the group, e.g. "Gemini Models".
+    pub name: String,
+    /// The account's model ids in the group. Empty when they could not be matched: the limit
+    /// then counts for every model, which may hold work back but never sends it to a model
+    /// that has run out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 impl UsageWindow {
@@ -89,8 +105,19 @@ impl UsageWindow {
         Ok(())
     }
 
+    /// Whether the window counts for the whole account: it has no model group, or its group's
+    /// models are unknown.
+    pub fn counts_for_every_model(&self) -> bool {
+        self.group.as_ref().is_none_or(|g| g.models.is_empty())
+    }
+
     /// Whether the window constrains `model` (unscoped windows constrain every model).
     pub fn applies_to(&self, model: Option<&str>) -> bool {
+        if let (Some(group), Some(m)) = (&self.group, model.filter(|m| !m.is_empty())) {
+            if !group.models.is_empty() && !group.models.iter().any(|g| g == m) {
+                return false;
+            }
+        }
         match (&self.model_scope, model) {
             (None, _) => true,
             (Some(scope), Some(m)) => scope == m,
@@ -226,6 +253,7 @@ pub fn windows_from_headers(headers: &[(String, String)], now_ms: i64) -> Vec<Us
                     resets_at_ms: resets,
                     window_duration_mins: None,
                     model_scope: None,
+                    group: None,
                     provenance: Provenance::PassiveTelemetry,
                 },
             );
@@ -257,9 +285,57 @@ pub struct HardBlock {
     pub observed_at_ms: i64,
     /// `turn_error` or `upstream_probe`.
     pub source: String,
-    /// Whether the one bounded post-reset recovery trial was already used.
+    /// Whether a post-reset recovery trial was already used for this block.
     #[serde(default)]
     pub recovery_trial_used: bool,
+    /// How trustworthy `resets_at_ms` is (`None` on blocks stored before this field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_source: Option<crate::limits::ResetSource>,
+    /// When the last recovery trial ran (trials are spaced by
+    /// [`crate::limits::RECHECK_MIN_GAP_MS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trial_ms: Option<i64>,
+    /// The person pressed Try again: routing may send ONE turn of exactly this work (its
+    /// routing id: a run's workflow id, a thread id, or Try again's own check) to this account,
+    /// even before its reset time. [`ANY_WORK`] when nothing was waiting: the next task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_pass_for: Option<String>,
+}
+
+impl HardBlock {
+    /// Whether routing may send this block's one recovery trial now (routing, the dry run and
+    /// [`crate::hub::ProviderHub::ready_to_resume`] all ask this): its reset time has passed;
+    /// the account has no quiet usage read, or the provider gave that reset time exactly;
+    /// nothing was observed at or after the reset (a fresh read still at 100% wins); and no
+    /// trial ran for this reset time yet ([`crate::limits::RECHECK_MIN_GAP_MS`] apart).
+    pub fn recovery_trial_due(&self, probe_supported: Option<bool>, now_ms: i64) -> bool {
+        let Some(reset) = self.resets_at_ms else {
+            return false;
+        };
+        let exact = self.reset_source == Some(crate::limits::ResetSource::Exact);
+        let fresh_reset = self
+            .last_trial_ms
+            .is_none_or(|t| t < reset && now_ms - t >= crate::limits::RECHECK_MIN_GAP_MS);
+        reset <= now_ms
+            && (probe_supported == Some(false) || exact)
+            && self.observed_at_ms < reset
+            && fresh_reset
+    }
+}
+
+/// [`HardBlock::manual_pass_for`] when nothing was waiting: whichever task comes next.
+pub const ANY_WORK: &str = "*";
+
+/// Which limit notices are standing for an account, so each fires once per account and
+/// window: "out" when it runs out, "back" when it comes back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitNotices {
+    /// The window announced as used up (`any` when the window is unknown).
+    #[serde(default)]
+    pub out: Option<String>,
+    /// The window last seen nearly used up (shown as a warning; cleared by a reset).
+    #[serde(default)]
+    pub near: Option<String>,
 }
 
 /// Classified transient failure streak (circuit breaker input).
@@ -351,6 +427,8 @@ pub struct UsageSample {
 }
 
 const MAX_SAMPLES: usize = 20_000;
+/// At most this many observed (Tier-2) windows are kept per account.
+pub const MAX_PASSIVE: usize = 32;
 const SAMPLE_RETENTION_MS: i64 = 31 * 24 * 3_600_000;
 
 /// Result of applying one probe.
@@ -362,12 +440,18 @@ pub enum ProbeApply {
     RejectedOutOfOrder,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct ProbeEffects {
     /// A hard block was cleared by verified evidence.
     pub recovered: bool,
     /// A Tier-1 window reached 100% and created a hard block.
     pub newly_exhausted: bool,
+    /// A reset happened since the last reading (a block cleared, or a window that was nearly
+    /// used up dropped back below [`crate::limits::NEAR_PCT`]).
+    pub reset: Option<crate::limits::ResetDetection>,
+    /// The window that reset and its expected reset time, when known.
+    pub reset_window: Option<String>,
+    pub expected_reset_ms: Option<i64>,
 }
 
 /// One dashboard meter (`{pct, resetsAt, observedAt}`; `pct: null` = unknown).
@@ -400,6 +484,10 @@ pub struct UsageState {
     pub stale: bool,
     #[serde(default)]
     pub unavailable: Option<Unavailability>,
+    /// Why this account cannot run with its tool as installed (a stable code, e.g.
+    /// `agy_sign_in_unconfirmed`). Kept in memory only: it is checked again after a restart.
+    #[serde(skip)]
+    pub cannot_run: Option<String>,
     /// `Some(false)` once a probe reported unsupported.
     #[serde(default)]
     pub probe_supported: Option<bool>,
@@ -422,7 +510,25 @@ pub struct UsageState {
     /// Why `stale` is set, when known (e.g. [`STALE_SIGN_IN_LAPSED`]).
     #[serde(default)]
     pub stale_reason: Option<String>,
+    /// When the account was last re-checked because its reading was stale or its reset time
+    /// passed (see [`crate::limits`]).
+    #[serde(default)]
+    pub last_recheck_ms: Option<i64>,
+    /// Standing limit notices (de-duplication).
+    #[serde(default)]
+    pub notices: LimitNotices,
+    /// When the person last pressed Try again for this account (at most once a minute).
+    #[serde(default)]
+    pub last_manual_try_ms: Option<i64>,
+    /// Models this account said it cannot serve ("model is unavailable", HTTP 404), each until
+    /// when it is set aside ([`MODEL_UNAVAILABLE_FOR_MS`] after the failure). Routing passes
+    /// over that entry until then, so a retry never lands on the same account and model.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unavailable_models: BTreeMap<String, i64>,
 }
+
+/// How long a model an account said it cannot serve is set aside on that account.
+pub const MODEL_UNAVAILABLE_FOR_MS: i64 = 60 * 60 * 1000;
 
 impl UsageState {
     pub fn new(credential_generation: u64) -> Self {
@@ -472,6 +578,7 @@ impl UsageState {
             for w in snapshot.windows {
                 self.passive.insert(w.id.clone(), w);
             }
+            self.prune_passive(snapshot.checked_at_ms);
             // Tier 1 stays unsupported; previous readings and blocks are untouched.
             if self.upstream.is_empty() {
                 self.unavailable = Some(Unavailability::Unsupported);
@@ -485,12 +592,20 @@ impl UsageState {
             w.validate()?;
             w.provenance = Provenance::UpstreamProbe;
         }
+        // Windows that were nearly used up before this reading (reset detection).
+        let near_before: Vec<UsageWindow> = self
+            .upstream
+            .values()
+            .filter(|w| w.used_percent >= crate::limits::NEAR_PCT)
+            .cloned()
+            .collect();
         if snapshot.full {
             self.upstream.clear();
         }
         for w in &snapshot.windows {
             self.upstream.insert(w.id.clone(), w.clone());
         }
+        self.prune_passive(snapshot.checked_at_ms);
         self.last_checked_ms = Some(snapshot.checked_at_ms);
         self.last_success_ms = Some(snapshot.checked_at_ms);
         self.stale = false;
@@ -505,22 +620,109 @@ impl UsageState {
         }
 
         let mut effects = ProbeEffects::default();
+        // A full reading by model group (Antigravity) is the whole story: the block is derived
+        // from it alone. A group that is used up holds back only its models (see
+        // [`Self::group_out`]); the whole account stays out only while every group is.
+        let grouped = snapshot.full && snapshot.windows.iter().any(|w| w.group.is_some());
+        let newer = self
+            .hard_block
+            .as_ref()
+            .is_some_and(|b| snapshot.checked_at_ms > b.observed_at_ms);
+        if grouped && newer {
+            match self.account_out_window().cloned() {
+                Some(w) => {
+                    if let Some(b) = &mut self.hard_block {
+                        if b.window_id.as_deref() != Some(w.id.as_str()) {
+                            b.recovery_trial_used = false;
+                            b.last_trial_ms = None;
+                        }
+                        b.window_id = Some(w.id.clone());
+                        b.kind = Some(w.kind);
+                        b.model = None;
+                        b.resets_at_ms = w.resets_at_ms;
+                        b.reset_source = Some(if w.resets_at_ms.is_some() {
+                            crate::limits::ResetSource::Exact
+                        } else {
+                            crate::limits::ResetSource::Unknown
+                        });
+                        b.observed_at_ms = snapshot.checked_at_ms;
+                        b.source = "upstream_probe".into();
+                    }
+                }
+                None => self.clear_block(snapshot.checked_at_ms, &mut effects),
+            }
+        }
         if let Some(block) = &self.hard_block {
-            if snapshot.checked_at_ms > block.observed_at_ms
+            if !grouped
+                && snapshot.checked_at_ms > block.observed_at_ms
                 && self.block_cleared_by(block, &snapshot)
             {
-                self.hard_block = None;
-                self.transient = TransientStreak::default();
-                effects.recovered = true;
+                self.clear_block(snapshot.checked_at_ms, &mut effects);
+            }
+        }
+        // Still limited after the expected reset: keep the block, with the newer reset time. A
+        // block from an error that named no window adopts the full window that resets last.
+        if let Some(block) = &mut self.hard_block {
+            if !grouped && snapshot.checked_at_ms > block.observed_at_ms {
+                let model = block.model.clone();
+                // Another model group's window says nothing about this block's model.
+                let full = || {
+                    snapshot.windows.iter().filter(|w| {
+                        w.used_percent >= 100.0
+                            && (w.group.is_none() || w.applies_to(model.as_deref()))
+                    })
+                };
+                let unnamed = block.window_id.is_none()
+                    && matches!(block.kind, None | Some(WindowKind::Other));
+                let matched = full()
+                    .find(|w| {
+                        block.window_id.as_deref() == Some(w.id.as_str())
+                            || (!unnamed && block.kind == Some(w.kind))
+                    })
+                    .or_else(|| {
+                        unnamed
+                            .then(|| full().max_by_key(|w| w.resets_at_ms.unwrap_or(i64::MIN)))
+                            .flatten()
+                    });
+                if let Some(w) = matched {
+                    if unnamed {
+                        block.window_id = Some(w.id.clone());
+                        block.kind = Some(w.kind);
+                    }
+                    if w.resets_at_ms.is_some() {
+                        block.resets_at_ms = w.resets_at_ms;
+                        block.reset_source = Some(crate::limits::ResetSource::Exact);
+                    }
+                    block.observed_at_ms = snapshot.checked_at_ms;
+                }
+            }
+        }
+        if effects.reset.is_none() {
+            // A nearly-used-up window reset: it fell well below the line, or its reset time
+            // passed and the window moved on. A rolling window wobbling around 90% is neither.
+            let now = snapshot.checked_at_ms;
+            if let Some(before) = near_before.iter().find(|b| {
+                self.upstream.get(&b.id).is_some_and(|w| {
+                    let dropped = w.used_percent <= b.used_percent - crate::limits::RESET_DROP_PCT
+                        && w.used_percent < crate::limits::NEAR_PCT;
+                    let rolled = w.used_percent < crate::limits::NEAR_PCT
+                        && b.resets_at_ms.is_some_and(|r| r <= now)
+                        && w.resets_at_ms
+                            .zip(b.resets_at_ms)
+                            .is_some_and(|(n, o)| n > o);
+                    dropped || rolled
+                })
+            }) {
+                effects.reset = Some(crate::limits::ResetDetection::at(
+                    before.resets_at_ms,
+                    snapshot.checked_at_ms,
+                ));
+                effects.reset_window = Some(before.id.clone());
+                effects.expected_reset_ms = before.resets_at_ms;
             }
         }
         if self.hard_block.is_none() {
-            if let Some(w) = self
-                .upstream
-                .values()
-                .filter(|w| w.used_percent >= 100.0)
-                .max_by_key(|w| w.resets_at_ms.unwrap_or(i64::MAX))
-            {
+            if let Some(w) = self.account_out_window() {
                 self.hard_block = Some(HardBlock {
                     window_id: Some(w.id.clone()),
                     kind: Some(w.kind),
@@ -529,7 +731,17 @@ impl UsageState {
                     observed_at_ms: snapshot.checked_at_ms,
                     source: "upstream_probe".into(),
                     recovery_trial_used: false,
+                    reset_source: Some(if w.resets_at_ms.is_some() {
+                        crate::limits::ResetSource::Exact
+                    } else {
+                        crate::limits::ResetSource::Unknown
+                    }),
+                    last_trial_ms: None,
+                    manual_pass_for: None,
                 });
+                effects.reset = None;
+                effects.reset_window = None;
+                effects.expected_reset_ms = None;
                 effects.newly_exhausted = !effects.recovered;
                 if effects.recovered {
                     // A different window is now exhausted: not a recovery after all.
@@ -540,17 +752,105 @@ impl UsageState {
         Ok((ProbeApply::Accepted, effects))
     }
 
+    /// Verified evidence lifted the block: the account is back.
+    fn clear_block(&mut self, at_ms: i64, effects: &mut ProbeEffects) {
+        let Some(block) = self.hard_block.take() else {
+            return;
+        };
+        effects.reset = Some(crate::limits::ResetDetection::at(block.resets_at_ms, at_ms));
+        effects.reset_window = block.window_id;
+        effects.expected_reset_ms = block.resets_at_ms;
+        self.transient = TransientStreak::default();
+        effects.recovered = true;
+    }
+
+    /// Whether `model` belongs to one of the account's model groups. A model in none of them
+    /// (one the tool's model list didn't name) is held to every group's limits.
+    fn in_a_group(&self, model: &str) -> bool {
+        self.upstream.values().any(|w| {
+            w.group
+                .as_ref()
+                .is_some_and(|g| g.models.iter().any(|m| m == model))
+        })
+    }
+
+    /// Whether the window constrains `model`, with every model group in view: a model that
+    /// belongs to no group counts against all of them (fail closed).
+    pub fn window_applies(&self, w: &UsageWindow, model: Option<&str>) -> bool {
+        match model.filter(|m| !m.is_empty()) {
+            Some(m) if w.group.is_some() && !self.in_a_group(m) => {
+                w.model_scope.as_deref().is_none_or(|s| s == m)
+            }
+            _ => w.applies_to(model),
+        }
+    }
+
+    /// The used-up window that puts the whole account out: one that counts for every model
+    /// (the one that resets last), or, when every model group is used up, the group window
+    /// that comes back first. One group running out leaves the others' models running.
+    fn account_out_window(&self) -> Option<&UsageWindow> {
+        let reset = |w: &UsageWindow| w.resets_at_ms.unwrap_or(i64::MAX);
+        if let Some(w) = self
+            .upstream
+            .values()
+            .filter(|w| w.used_percent >= 100.0 && w.counts_for_every_model())
+            .max_by_key(|w| reset(w))
+        {
+            return Some(w);
+        }
+        // Each group's used-up window that resets last (`None`: the group has room).
+        let mut groups: BTreeMap<&str, Option<&UsageWindow>> = BTreeMap::new();
+        for w in self.upstream.values() {
+            let Some(g) = &w.group else { continue };
+            let slot = groups.entry(g.name.as_str()).or_insert(None);
+            if w.used_percent >= 100.0 && slot.is_none_or(|s| reset(w) > reset(s)) {
+                *slot = Some(w);
+            }
+        }
+        if groups.is_empty() || groups.values().any(Option::is_none) {
+            return None;
+        }
+        groups.into_values().flatten().min_by_key(|w| reset(w))
+    }
+
+    /// A used-up group window that still holds `model` back (its reset has not passed). Group
+    /// windows don't set [`Self::hard_block`] unless every group is used up.
+    pub fn group_out(&self, model: Option<&str>, now_ms: i64) -> Option<&UsageWindow> {
+        self.upstream
+            .values()
+            .filter(|w| {
+                w.group.is_some() && w.used_percent >= 100.0 && self.window_applies(w, model)
+            })
+            .filter(|w| w.resets_at_ms.is_none_or(|r| r > now_ms))
+            .max_by_key(|w| w.resets_at_ms.unwrap_or(i64::MAX))
+    }
+
     fn block_cleared_by(&self, block: &HardBlock, snapshot: &UsageSnapshot) -> bool {
-        let matching = snapshot.windows.iter().find(|w| {
-            block.window_id.as_deref() == Some(w.id.as_str())
-                || (block.kind.is_some()
+        let by_id = snapshot
+            .windows
+            .iter()
+            .find(|w| block.window_id.as_deref() == Some(w.id.as_str()));
+        // A window of the same kind counts only when no window has the block's id, and only
+        // one for every model: another group's window of that kind says nothing about it.
+        let matching = by_id.or_else(|| {
+            snapshot.windows.iter().find(|w| {
+                block.kind.is_some()
                     && block.kind == Some(w.kind)
-                    && w.model_scope == block.model)
+                    && w.model_scope == block.model
+                    && w.group.is_none()
+            })
         });
         match matching {
             Some(w) => w.used_percent < 100.0,
             // Only an authoritative full snapshot can clear a block it does not mention.
-            None => snapshot.full && snapshot.windows.iter().all(|w| w.used_percent < 100.0),
+            None => {
+                snapshot.full
+                    && snapshot
+                        .windows
+                        .iter()
+                        .filter(|w| w.group.is_none() || w.applies_to(block.model.as_deref()))
+                        .all(|w| w.used_percent < 100.0)
+            }
         }
     }
 
@@ -607,6 +907,13 @@ impl UsageState {
             observed_at_ms: now_ms,
             source: "turn_error".into(),
             recovery_trial_used: false,
+            reset_source: Some(if resets_at_ms.is_some() {
+                crate::limits::ResetSource::Exact
+            } else {
+                crate::limits::ResetSource::Unknown
+            }),
+            last_trial_ms: None,
+            manual_pass_for: None,
         });
     }
 
@@ -643,6 +950,39 @@ impl UsageState {
         self.transient.cooldown_until_ms.filter(|u| *u > now_ms)
     }
 
+    /// Until when `model` is set aside on this account because it said it cannot serve it.
+    pub fn model_unavailable(&self, model: &str, now_ms: i64) -> Option<i64> {
+        self.unavailable_models
+            .get(model)
+            .copied()
+            .filter(|until| *until > now_ms)
+    }
+
+    /// Records that this account cannot serve `model` now; marks that ended are dropped.
+    pub fn record_model_unavailable(&mut self, model: &str, now_ms: i64) {
+        self.unavailable_models.retain(|_, until| *until > now_ms);
+        self.unavailable_models
+            .insert(model.to_owned(), now_ms + MODEL_UNAVAILABLE_FOR_MS);
+    }
+
+    /// Drops observed windows whose reset passed and keeps at most [`MAX_PASSIVE`] (the ones
+    /// that reset last).
+    pub fn prune_passive(&mut self, now_ms: i64) {
+        self.passive
+            .retain(|_, w| w.resets_at_ms.is_none_or(|r| r > now_ms));
+        while self.passive.len() > MAX_PASSIVE {
+            let Some(first) = self
+                .passive
+                .values()
+                .min_by_key(|w| w.resets_at_ms.unwrap_or(i64::MIN))
+                .map(|w| w.id.clone())
+            else {
+                break;
+            };
+            self.passive.remove(&first);
+        }
+    }
+
     /// Tier 2: extracts rate-limit windows from response headers.
     pub fn ingest_headers(&mut self, headers: &[(String, String)], now_ms: i64) -> bool {
         let windows = windows_from_headers(headers, now_ms);
@@ -650,10 +990,121 @@ impl UsageState {
         for w in windows {
             self.passive.insert(w.id.clone(), w);
         }
+        self.prune_passive(now_ms);
         if changed {
             self.passive_observed_ms = Some(now_ms);
         }
         changed
+    }
+
+    /// The stored reset time for a limit error: the named window or a window of the same kind
+    /// (as exact as the reading that stored it), else the fullest window when it is nearly used
+    /// up (a guess, estimated). Only future times count.
+    /// The used-up window (at 100%, reset still ahead) that binds longest, from what the
+    /// provider reported: names the window of a limit error that did not say which.
+    pub fn used_up_window(&self, now_ms: i64) -> Option<(String, WindowKind)> {
+        self.upstream
+            .values()
+            .chain(self.passive.values())
+            .filter(|w| w.used_percent >= 100.0 && w.resets_at_ms.is_some_and(|r| r > now_ms))
+            .max_by_key(|w| w.resets_at_ms)
+            .map(|w| (w.id.clone(), w.kind))
+    }
+
+    pub fn stored_reset_for(
+        &self,
+        window_id: Option<&str>,
+        kind: Option<WindowKind>,
+        now_ms: i64,
+    ) -> Option<(i64, crate::limits::ResetSource)> {
+        use crate::limits::ResetSource;
+        let windows: Vec<&UsageWindow> = self
+            .upstream
+            .values()
+            .chain(self.passive.values())
+            .filter(|w| w.resets_at_ms.is_some_and(|r| r > now_ms))
+            .collect();
+        let exact = |w: &UsageWindow| {
+            let src = if w.provenance == Provenance::LocalPlanLimit {
+                ResetSource::Estimated
+            } else {
+                ResetSource::Exact
+            };
+            w.resets_at_ms.map(|r| (r, src))
+        };
+        if let Some(id) = window_id {
+            if let Some(w) = windows.iter().find(|w| w.id == id) {
+                return exact(w);
+            }
+        }
+        if let Some(k) = kind.filter(|k| !matches!(k, WindowKind::Other | WindowKind::Custom)) {
+            if let Some(w) = windows.iter().find(|w| w.kind == k) {
+                return exact(w);
+            }
+        }
+        windows
+            .into_iter()
+            .filter(|w| w.used_percent >= crate::limits::NEAR_PCT)
+            .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+            .and_then(|w| w.resets_at_ms)
+            .map(|r| (r, ResetSource::Estimated))
+    }
+
+    /// Rate-limit state a tool reported while a turn ran (Claude's `rate_limit_event`, Codex's
+    /// rate-limit snapshots, ACP quota notes). A window the quiet usage read also reports is
+    /// refreshed in place; others are kept as observed windows.
+    pub fn observe_rate_limits(&mut self, seen: &[crate::driver::ObservedRateLimit], now_ms: i64) {
+        for o in seen {
+            let used = if o.status.eq_ignore_ascii_case("rejected") {
+                Some(100.0)
+            } else {
+                o.utilization
+                    .filter(|u| u.is_finite())
+                    .map(|u| (u * 100.0).clamp(0.0, 100.0))
+            };
+            let Some(used) = used else { continue };
+            let id = o.window_id.clone().unwrap_or_else(|| "observed".into());
+            if id.is_empty() || id.len() > 64 || id.chars().any(char::is_control) {
+                continue;
+            }
+            if let Some(w) = self.upstream.get_mut(&id) {
+                w.used_percent = used;
+                if o.resets_at_ms.is_some() {
+                    w.resets_at_ms = o.resets_at_ms;
+                }
+                continue;
+            }
+            let lc = id.to_ascii_lowercase();
+            let (kind, mins) = if lc.contains("five") || lc.contains("5h") || lc == "session" {
+                (WindowKind::Session, Some(300))
+            } else if lc.contains("week") || lc.contains("seven") {
+                (WindowKind::Weekly, Some(10_080))
+            } else if lc.contains("month") {
+                (WindowKind::Monthly, Some(43_200))
+            } else if lc.contains("day") || lc.contains("daily") {
+                (WindowKind::Daily, Some(1_440))
+            } else {
+                (WindowKind::Other, None)
+            };
+            self.passive.insert(
+                id.clone(),
+                UsageWindow {
+                    label: format!("Observed ({id})"),
+                    id,
+                    kind,
+                    used_percent: used,
+                    resets_at_ms: o.resets_at_ms,
+                    window_duration_mins: mins,
+                    model_scope: None,
+                    group: None,
+                    provenance: Provenance::PassiveTelemetry,
+                },
+            );
+        }
+        self.prune_passive(now_ms);
+        if !seen.is_empty() {
+            self.passive_observed_ms = Some(now_ms);
+        }
     }
 
     /// Records one completed turn for Tier-3 plan limits (bounded retention).
@@ -701,6 +1152,7 @@ impl UsageState {
                         resets_at_ms: oldest.map(|o| o + span),
                         window_duration_mins: Some(l.period.minutes()),
                         model_scope: None,
+                        group: None,
                         provenance: Provenance::LocalPlanLimit,
                     },
                     used,
@@ -726,7 +1178,12 @@ impl UsageState {
     pub fn max_pct(&self, limits: &[PlanLimit], model: Option<&str>, now_ms: i64) -> Option<f64> {
         self.all_windows(limits, now_ms)
             .iter()
-            .filter(|w| w.applies_to(model))
+            .filter(|w| self.window_applies(w, model))
+            // A window past its reset says nothing about now (local plan caps roll by samples).
+            .filter(|w| {
+                w.provenance == Provenance::LocalPlanLimit
+                    || w.resets_at_ms.is_none_or(|r| r > now_ms)
+            })
             .map(|w| w.used_percent)
             .fold(None, |acc: Option<f64>, p| {
                 Some(acc.map_or(p, |a| a.max(p)))
@@ -787,8 +1244,18 @@ impl UsageState {
 /// Parses `retry-after`/reset header values: seconds, Go-style durations (`1m30s`, `250ms`) or
 /// RFC 3339 instants.
 pub fn parse_reset(raw: &str, now_ms: i64) -> Option<i64> {
+    let raw = raw.trim();
     if let Ok(secs) = raw.parse::<f64>() {
-        return secs.is_finite().then(|| now_ms + (secs * 1000.0) as i64);
+        // Large values are epochs (`x-ratelimit-reset: 1764650365`), not offsets.
+        return (secs.is_finite() && secs >= 0.0).then(|| {
+            if secs >= 1e12 {
+                secs as i64
+            } else if secs >= 1e9 {
+                (secs * 1000.0) as i64
+            } else {
+                now_ms + (secs * 1000.0) as i64
+            }
+        });
     }
     if let Ok(t) = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
     {
@@ -951,8 +1418,102 @@ mod tests {
             resets_at_ms: Some(10_000),
             window_duration_mins: None,
             model_scope: None,
+            group: None,
             provenance: Provenance::UpstreamProbe,
         }
+    }
+
+    /// A model group's window: `models` share it.
+    fn gw(id: &str, group: &str, models: &[&str], pct: f64, resets: i64) -> UsageWindow {
+        UsageWindow {
+            group: Some(WindowGroup {
+                name: group.into(),
+                models: models.iter().map(|m| (*m).to_owned()).collect(),
+            }),
+            resets_at_ms: Some(resets),
+            ..w(id, WindowKind::Session, pct)
+        }
+    }
+
+    /// A model the groups don't name is held to the most restrictive one (fail closed).
+    #[test]
+    fn a_model_in_no_group_counts_against_every_group() {
+        let mut u = UsageState::new(1);
+        let reading = vec![
+            gw("g", "Gemini", &["gem"], 100.0, 50_000),
+            gw("o", "Other", &["gpt"], 30.0, 60_000),
+        ];
+        u.apply_probe(snap(1_000, true, reading), 1).unwrap();
+        assert!(u.hard_block.is_none(), "one group still has room");
+        assert_eq!(
+            u.group_out(Some("gem"), 2_000).map(|w| w.id.as_str()),
+            Some("g")
+        );
+        assert!(u.group_out(Some("gpt"), 2_000).is_none());
+        assert_eq!(u.max_pct(&[], Some("gpt"), 2_000), Some(30.0));
+        // `new-model` is in no group: out while any group is, at the highest share.
+        assert_eq!(
+            u.group_out(Some("new-model"), 2_000).map(|w| w.id.as_str()),
+            Some("g")
+        );
+        assert_eq!(u.max_pct(&[], Some("new-model"), 2_000), Some(100.0));
+        assert!(u.group_out(None, 2_000).is_some());
+    }
+
+    /// (A) A limit error from a turn blocks the whole account; the next full reading by group
+    /// shows one group with room, so only the used-up group's models stay held back.
+    #[test]
+    fn a_reading_by_group_replaces_a_turn_errors_whole_account_block() {
+        let mut u = UsageState::new(1);
+        u.record_quota_error(None, None, None, Some(90_000), 1_000);
+        let reading = vec![
+            gw("g", "Gemini", &["gem"], 100.0, 50_000),
+            gw("o", "Other", &["gpt"], 10.0, 60_000),
+        ];
+        let (_, fx) = u.apply_probe(snap(2_000, true, reading), 1).unwrap();
+        assert!(fx.recovered);
+        assert!(u.hard_block.is_none());
+        assert!(u.blocks(Some("gpt")).is_none());
+        assert!(u.group_out(Some("gpt"), 3_000).is_none());
+        assert!(u.group_out(Some("gem"), 3_000).is_some());
+    }
+
+    /// (B) Every group used up blocks the account until the first comes back. When another
+    /// group recovers first, the block goes; the still-used-up group holds back its models.
+    #[test]
+    fn a_whole_account_block_ends_when_any_group_has_room() {
+        let mut u = UsageState::new(1);
+        let both = vec![
+            gw("g", "Gemini", &["gem"], 100.0, 50_000),
+            gw("o", "Other", &["gpt"], 100.0, 60_000),
+        ];
+        let (_, fx) = u.apply_probe(snap(1_000, true, both), 1).unwrap();
+        assert!(fx.newly_exhausted);
+        let b = u.hard_block.as_ref().unwrap();
+        assert_eq!(b.window_id.as_deref(), Some("g"), "the first group back");
+        assert_eq!(b.resets_at_ms, Some(50_000));
+        assert_eq!(b.model, None);
+
+        // Still both out, with a later reset for Gemini: the block follows the reading.
+        let later = vec![
+            gw("g", "Gemini", &["gem"], 100.0, 70_000),
+            gw("o", "Other", &["gpt"], 100.0, 60_000),
+        ];
+        u.apply_probe(snap(2_000, true, later), 1).unwrap();
+        let b = u.hard_block.as_ref().unwrap();
+        assert_eq!(b.window_id.as_deref(), Some("o"));
+        assert_eq!(b.resets_at_ms, Some(60_000));
+
+        // The other group recovers first (Gemini, the block's first window, is still out).
+        let other_back = vec![
+            gw("g", "Gemini", &["gem"], 100.0, 70_000),
+            gw("o", "Other", &["gpt"], 0.0, 99_000),
+        ];
+        let (_, fx) = u.apply_probe(snap(3_000, true, other_back), 1).unwrap();
+        assert!(fx.recovered);
+        assert!(u.hard_block.is_none());
+        assert!(u.group_out(Some("gpt"), 4_000).is_none());
+        assert!(u.group_out(Some("gem"), 4_000).is_some());
     }
 
     fn snap(at: i64, full: bool, windows: Vec<UsageWindow>) -> UsageSnapshot {

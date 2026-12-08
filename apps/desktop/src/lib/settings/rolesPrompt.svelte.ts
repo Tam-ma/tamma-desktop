@@ -21,7 +21,7 @@ interface Caller {
 }
 interface Navigator {
   showSettings(section: "ai-accounts", page?: string): void;
-  notice: { level: "info" | "error"; message: string } | null;
+  notice: { level: "info" | "error"; message: string; action?: { label: string; run: () => void } } | null;
 }
 
 /** Remembers, on this computer, which upgrade notice the person has already seen. */
@@ -31,6 +31,8 @@ interface Seen {
 }
 
 const SETUP_NOTICE_KEY = "tamma.roles.setupNoticeSeen";
+/** The newest roles revision whose appended accounts were announced on this computer. */
+const APPENDED_SEEN_KEY = "tamma.roles.appendedSeen";
 
 function storage(): Seen | null {
   try {
@@ -40,8 +42,8 @@ function storage(): Seen | null {
   }
 }
 
-/** The Settings page id of Providers → Roles. */
-export const ROLES_PAGE = "work-roles";
+/** The Settings page id of AI accounts → Roles. */
+export const ROLES_PAGE = "roles";
 
 export class RolesPrompt {
   open = $state(false);
@@ -59,7 +61,8 @@ export class RolesPrompt {
   /**
    * After an upgrade Tamma set up the new kinds of work from the person's existing choices:
    * says so once (on this computer), pointing to Roles. The Roles page keeps a note until
-   * they save. Never throws: a notice is not worth failing anything for.
+   * they save. Also says once when a signed-in account was added as the last fallback of
+   * saved roles. Never throws: a notice is not worth failing anything for.
    */
   async announceSetup(): Promise<void> {
     let view: RolesView;
@@ -68,19 +71,48 @@ export class RolesPrompt {
     } catch {
       return;
     }
-    if (view.setupNotice.length === 0 && view.unusedProjectOrders.length === 0) return;
+    const appended = this.appendedNotice(view);
+    if (view.setupNotice.length === 0 && view.unusedProjectOrders.length === 0) {
+      if (appended) this.ui.notice = appended;
+      return;
+    }
     const signature = `${view.setupNotice.join(",")}|${view.unusedProjectOrders.join(",")}`;
     try {
-      if (this.seen?.getItem(SETUP_NOTICE_KEY) === signature) return;
+      if (this.seen?.getItem(SETUP_NOTICE_KEY) === signature) {
+        if (appended) this.ui.notice = appended;
+        return;
+      }
       this.seen?.setItem(SETUP_NOTICE_KEY, signature);
     } catch {
       // Unreadable storage: show it this time.
     }
     const parts = [
+      ...(appended ? [appended.message] : []),
       ...(view.setupNotice.length ? [i18n.t("roles.setupNotice")] : []),
       ...(view.unusedProjectOrders.length ? [i18n.t("roles.unusedProjectsNotice")] : []),
     ];
-    this.ui.notice = { level: "info", message: parts.join(" ") };
+    this.ui.notice = { level: "info", message: parts.join(" "), ...(appended?.action ? { action: appended.action } : {}) };
+  }
+
+  /** "Added <account> as the last fallback in N roles", once per append, with a link to Roles. */
+  private appendedNotice(view: RolesView): { level: "info"; message: string; action: { label: string; run: () => void } } | null {
+    let seen = 0;
+    try {
+      seen = Number(this.seen?.getItem(APPENDED_SEEN_KEY) ?? 0) || 0;
+    } catch {
+      // Unreadable storage: show it this time.
+    }
+    const fresh = view.appended.filter((a) => a.revision > seen);
+    if (fresh.length === 0) return null;
+    try {
+      this.seen?.setItem(APPENDED_SEEN_KEY, String(Math.max(...fresh.map((a) => a.revision))));
+    } catch {
+      // Shown anyway.
+    }
+    const message = fresh
+      .map((a) => i18n.t(a.workRoles.length === 1 ? "roles.appendedOne" : "roles.appendedMany", { account: a.account, count: a.workRoles.length }))
+      .join(" ");
+    return { level: "info", message, action: { label: i18n.t("roles.openRoles"), run: () => this.ui.showSettings("ai-accounts", ROLES_PAGE) } };
   }
 
   /**
@@ -140,7 +172,7 @@ export class RolesPrompt {
     }
   }
 
-  /** Opens Settings → Providers → Roles; the run waits for the person to start it again. */
+  /** Opens Settings → AI accounts → Roles; the run waits for the person to start it again. */
   chooseInSettings(): void {
     this.ui.showSettings("ai-accounts", ROLES_PAGE);
     this.finish(false);

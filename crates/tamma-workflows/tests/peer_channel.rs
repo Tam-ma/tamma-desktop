@@ -7,6 +7,7 @@
 //! - governance action `agent-action:peer.message` asks (at default dial, and ALWAYS for other
 //!   computers even at dial 100);
 //! - secret rejection and metadata-only events on both sides.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -231,6 +232,7 @@ fn same_computer_round_trip_and_idle_project_costs_nothing() {
 
     // Waking proj-web runs exactly one model turn under proj-web and delivers the reply back.
     h.chat.push(ChatReply {
+        models: Default::default(),
         text: "We are shipping API v2 on Friday.".into(),
         tool_calls: vec![],
         provider_instance_id: Some("claude-web".into()),
@@ -330,8 +332,9 @@ fn governance_action_asks_at_default_dial_and_always_asks_for_other_computers() 
     let approved = desktop_respond(&wf, &task, "accept");
     assert_eq!(approved["peer"]["state"], "acked", "{approved}");
 
-    // 2. Even at dial 100, sending to ANOTHER computer ALWAYS asks the user!
-    dial(&wf, 100);
+    // 2. Sending to ANOTHER computer is level 95 (v2 peer.message.remote): above dial 90
+    //    (where local cross-project messaging at 80 is automated), remote sends still ask.
+    dial(&wf, 90);
     let remote_pending = wf
         .orc_peer_send(
             json!({
@@ -346,9 +349,9 @@ fn governance_action_asks_at_default_dial_and_always_asks_for_other_computers() 
         .unwrap();
     assert_eq!(
         remote_pending["state"], "needs_you",
-        "remote sends must ALWAYS ask even at dial 100: {remote_pending}"
+        "remote sends must ask at dial 90 (v2 level 95): {remote_pending}"
     );
-    assert_eq!(remote_pending["level"], 101);
+    assert_eq!(remote_pending["level"], 95);
     assert!(mock.delivered().is_empty());
 
     // User denies the remote send → refused, never delivered.
@@ -360,7 +363,7 @@ fn governance_action_asks_at_default_dial_and_always_asks_for_other_computers() 
         .find(|t| t["task_id"] == remote_pending["task_id"])
         .unwrap()
         .clone();
-    assert_eq!(remote_task["severity"], "always_escalate");
+    assert_eq!(remote_task["action_key"], "peer.message.remote");
     desktop_respond(&wf, &remote_task, "reject");
     assert!(mock.delivered().is_empty());
     let st = wf
@@ -856,4 +859,66 @@ fn offline_retry_respects_per_tick_time_budget() {
         .unwrap();
     assert_eq!(res["still_offline"], 3, "{res}");
     assert_eq!(res["stopped_early"], true, "{res}");
+}
+
+#[test]
+fn inbound_peer_messages_are_not_answered_until_the_tutorial_is_finished() {
+    let h = Harness::new();
+    let wf = h.open_before_tutorial();
+    register_projects(&wf, &["proj-b"]);
+    let receive = |id: &str| {
+        wf.orc_peer_receive(
+            json!({
+                "message_id": id,
+                "from_project_id": "proj-remote",
+                "from_computer": "Mac Studio",
+                "from_device_id": "dev-studio",
+                "to_project_id": "proj-b",
+                "text": "Which branch is live?",
+                "wake": true,
+            }),
+            "device:dev-studio",
+        )
+        .unwrap()
+    };
+    // `wake: true` with no background waker answers in place: held, still acknowledged.
+    let r = receive("pm-tutorial-1");
+    assert_eq!(r["state"], "acked", "{r}");
+    assert_eq!(r["acked"], true);
+    assert!(r["reply"].is_null(), "{r}");
+    // With a background waker, the woken message is still not answered.
+    let woken = Arc::new(Mutex::new(Vec::new()));
+    let sink = woken.clone();
+    wf.set_peer_waker(Arc::new(move |project: String, message: String| {
+        sink.lock().unwrap().push((project, message));
+    }));
+    receive("pm-tutorial-2");
+    let (project, message) = woken.lock().unwrap()[0].clone();
+    assert!(wf.wake_peer_message(&project, &message).unwrap().is_none());
+    // `orc.peer.wake` answers nothing either.
+    let out = wf.orc_peer_wake(json!({"project_id": "proj-b"})).unwrap();
+    assert_eq!(out["processed"], 0, "{out}");
+    assert!(
+        h.chat.calls().is_empty(),
+        "no model turn before the tutorial"
+    );
+    assert!(h.events_of("ORC.PEER.REPLIED").is_empty());
+
+    // Once it is finished, waking the project answers both.
+    wf.governance_tutorial_complete(
+        json!({"version": tamma_workflows::tutorial::TUTORIAL_VERSION, "level": 75, "ticks": tamma_workflows::tutorial::STATEMENTS.iter().map(|(s, st)| json!({"screen": s, "statement": st, "at": "2026-12-01T10:00:00Z"})).collect::<Vec<_>>()}),
+        "local-uid:501",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        h.chat.push(ChatReply {
+            models: Default::default(),
+            text: "main".into(),
+            tool_calls: vec![],
+            provider_instance_id: None,
+            output_tokens: 1,
+        });
+    }
+    let out = wf.orc_peer_wake(json!({"project_id": "proj-b"})).unwrap();
+    assert_eq!(out["processed"], 2, "{out}");
 }

@@ -82,6 +82,12 @@ impl StateRoot {
         self.root.join("daemon.pid")
     }
 
+    /// Store B, the context store (`tamma-context`): created and secured by B itself when it
+    /// opens, never by store A.
+    pub fn context_dir(&self) -> PathBuf {
+        self.root.join("context")
+    }
+
     pub fn blobs_dir(&self) -> PathBuf {
         self.root.join("blobs")
     }
@@ -128,7 +134,7 @@ impl StateRoot {
     }
 }
 
-fn default_root() -> Result<PathBuf, CoreError> {
+pub(crate) fn default_root() -> Result<PathBuf, CoreError> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|h| !h.is_empty())
@@ -167,6 +173,8 @@ mod tests {
         assert!(root.blobs_dir().is_dir());
         assert!(root.logs_dir().is_dir());
         assert!(root.db_path().ends_with("tamma.db"));
+        assert_eq!(root.context_dir(), root.path().join("context"));
+        assert!(!root.context_dir().exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

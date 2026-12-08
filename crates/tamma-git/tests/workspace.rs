@@ -1,4 +1,5 @@
 //! D2-3 acceptance fixtures against real system Git.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -62,10 +63,12 @@ struct Fx {
 impl Fx {
     fn new() -> Fx {
         let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let repo = base.join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
+        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+        git(&repo, &["config", "core.autocrlf", "false"]);
         git(&repo, &["config", "user.name", "Test"]);
         git(&repo, &["config", "user.email", "test@example.invalid"]);
         git(&repo, &["config", "commit.gpgsign", "false"]);
@@ -92,6 +95,7 @@ impl Fx {
             workflow_id: wf.into(),
             base_ref: base.into(),
             mode: CheckoutMode::Branch,
+            start_from_origin: false,
         })
         .unwrap()
     }
@@ -103,6 +107,7 @@ fn req(repo: &Path, wf: &str, base: &str) -> CreateRequest {
         workflow_id: wf.into(),
         base_ref: base.into(),
         mode: CheckoutMode::Branch,
+        start_from_origin: false,
     }
 }
 
@@ -150,7 +155,7 @@ fn base_ref_and_registry() {
     // Distinct paths and refs.
     assert_ne!(a.worktree_path, b.worktree_path);
     assert_ne!(a.branch, b.branch);
-    assert_eq!(a.branch.as_deref(), Some("refs/heads/tamma/wf/wf-a"));
+    assert_eq!(a.branch.as_deref(), Some("refs/heads/tamma/wf-a"));
 
     // Invalid and ambiguous refs fail clearly without creating anything.
     for bad in ["nope", "main~1", "-x", "a..b", "HEAD@{1}"] {
@@ -199,7 +204,7 @@ fn base_ref_and_registry() {
     let listed = ws.list(Some(&a.worktree_path)).unwrap();
     assert_eq!(listed.len(), 7);
     let porcelain = git(&fx.repo, &["worktree", "list", "--porcelain"]);
-    assert!(porcelain.contains("tamma/wf/wf-a"));
+    assert!(porcelain.contains("tamma/wf-a"));
     assert!(porcelain.contains("locked"));
 }
 
@@ -365,7 +370,7 @@ fn coordination_and_orphan_reconcile() {
         .unwrap();
     assert!(out.branch_retained.is_none());
     assert!(!crash.worktree_path.exists());
-    assert!(git(&fx_a.repo, &["branch", "--list", "tamma/wf/wf-crash"]).is_empty());
+    assert!(git(&fx_a.repo, &["branch", "--list", "tamma/wf-crash"]).is_empty());
 
     // Reconciling again is idempotent.
     let again = restarted.reconcile().unwrap();
@@ -539,6 +544,24 @@ fn integration_provenance_matrix() {
             .integrate(&cp.checkpoint_id, "main", IntegrationMode::FastForward)
             .unwrap();
         assert_eq!(cp_i.boundaries.len(), 1);
+        let payload = fx
+            .workspace()
+            .checkpoint(&cp.checkpoint_id)
+            .unwrap()
+            .event_payload();
+        let boundary = &payload["incoming_boundaries"][0];
+        assert_eq!(
+            boundary["target_oid"],
+            git(&fx.repo, &["rev-parse", "main"])
+        );
+        assert_eq!(boundary["target_ref"], "main");
+        assert_eq!(boundary["conflicted"], false);
+        for key in ["pre", "post"] {
+            assert_eq!(
+                git(wt, &["cat-file", "-t", boundary[key].as_str().unwrap()]),
+                "commit"
+            );
+        }
         assert!(wt.join("incoming.txt").exists());
         write(wt, "agent2.txt", "after integration\n");
         let cp = ws.checkpoint_end(&cp.checkpoint_id).unwrap();
@@ -880,7 +903,7 @@ fn prune_preserves_unmerged_and_dirty_runs() {
     write(&rec.worktree_path, "reviewed.txt", "reviewed");
     ws.prune_merged(&fx.repo).unwrap();
     assert!(!rec.worktree_path.exists());
-    assert!(git(&fx.repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+    assert!(git(&fx.repo, &["branch", "--list", "tamma/*"]).is_empty());
 }
 
 #[test]
@@ -926,3 +949,369 @@ fn removal_keeps_a_pushed_branch_and_its_checkpoint() {
         "the snapshot stays pinned for inspection"
     );
 }
+
+#[test]
+fn worktree_status_reports_dirty_ahead_behind_and_size() {
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let rec = fx.create(&ws, "wf-status", "main");
+
+    // Fresh checkout is clean, 0 ahead / 0 behind, with size matching only tracked files (no .git).
+    let clean = ws.status(&rec);
+    assert_eq!(clean.dirty, Some(false));
+    assert_eq!(clean.ahead, Some(0));
+    assert_eq!(clean.behind, Some(0));
+    assert_eq!(clean.size_bytes, Some(6)); // "hello\n"
+    assert_eq!(clean.size_approximate, Some(false));
+
+    // Uncommitted change makes it dirty and increases size_bytes.
+    write(&rec.worktree_path, "notes.txt", "1234567890");
+    let dirty = ws.status(&rec);
+    assert_eq!(dirty.dirty, Some(true));
+    assert_eq!(dirty.ahead, Some(0));
+    assert_eq!(dirty.behind, Some(0));
+    assert_eq!(dirty.size_bytes, Some(16));
+    assert_eq!(dirty.size_approximate, Some(false));
+
+    // Committing makes it clean again and ahead 1 vs its recorded base commit.
+    commit_all(&rec.worktree_path, "add notes");
+    let ahead = ws.status(&rec);
+    assert_eq!(ahead.dirty, Some(false));
+    assert_eq!(ahead.ahead, Some(1));
+    assert_eq!(ahead.behind, Some(0));
+    assert_eq!(ahead.size_bytes, Some(16));
+    assert_eq!(ahead.size_approximate, Some(false));
+
+    // Missing directory degrades every status field to None rather than erroring.
+    std::fs::remove_dir_all(&rec.worktree_path).unwrap();
+    let missing = ws.status(&rec);
+    assert_eq!(missing.dirty, None);
+    assert_eq!(missing.ahead, None);
+    assert_eq!(missing.behind, None);
+    assert_eq!(missing.size_bytes, None);
+    assert_eq!(missing.size_approximate, None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Start from origin
+// ---------------------------------------------------------------------------------------------
+
+fn origin_req(repo: &Path, wf: &str) -> CreateRequest {
+    CreateRequest {
+        start_from_origin: true,
+        ..req(repo, wf, "HEAD")
+    }
+}
+
+/// A local bare `origin` one commit ahead of local `main`, with no remote-tracking ref yet.
+fn with_origin_ahead(fx: &Fx) -> String {
+    let origin = fx.base.join("origin.git");
+    git(
+        &fx.base,
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    git(
+        &fx.repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    write(&fx.repo, "ahead.txt", "ahead\n");
+    let ahead = commit_all(&fx.repo, "ahead");
+    git(&fx.repo, &["push", "-q", "origin", "main"]);
+    git(&fx.repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    git(&fx.repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    ahead
+}
+
+#[test]
+fn start_from_origin_fetches_and_starts_from_the_remote_default() {
+    let fx = Fx::new();
+    let ahead = with_origin_ahead(&fx);
+    let ws = fx.workspace();
+    let rec = ws.create(&origin_req(&fx.repo, "fresh")).unwrap();
+    assert!(rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, ahead);
+    assert_eq!(rec.resolved_base_ref.as_deref(), Some("refs/heads/main"));
+    assert_eq!(rec.branch.as_deref(), Some("refs/heads/tamma/fresh"));
+    assert_eq!(git(&rec.worktree_path, &["rev-parse", "HEAD"]), ahead);
+    assert_eq!(
+        git(&fx.repo, &["rev-parse", "refs/remotes/origin/main"]),
+        ahead
+    );
+}
+
+#[test]
+fn start_from_origin_with_a_requested_base() {
+    // The flag is the caller's decision: with a reachable origin it wins over `base_ref`.
+    let fx = Fx::new();
+    let first = git(&fx.repo, &["rev-parse", "HEAD"]);
+    write(&fx.repo, "second.txt", "second\n");
+    commit_all(&fx.repo, "second");
+    let ahead = with_origin_ahead(&fx);
+    let ws = fx.workspace();
+    let rec = ws
+        .create(&CreateRequest {
+            start_from_origin: true,
+            ..req(&fx.repo, "flagged", &first)
+        })
+        .unwrap();
+    assert!(rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, ahead);
+    assert_eq!(rec.requested_base_ref, first);
+
+    // Without the flag the requested base is used as is.
+    let rec = ws.create(&req(&fx.repo, "chosen", &first)).unwrap();
+    assert!(!rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, first);
+
+    // When origin cannot be reached, the requested base (not HEAD) is the fallback.
+    git(
+        &fx.repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            fx.base.join("gone.git").to_str().unwrap(),
+        ],
+    );
+    let rec = ws
+        .create(&CreateRequest {
+            start_from_origin: true,
+            ..req(&fx.repo, "fallback", &first)
+        })
+        .unwrap();
+    assert!(!rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, first);
+}
+
+#[test]
+fn start_from_origin_falls_back_to_the_local_base() {
+    // No remote at all.
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let local = git(&fx.repo, &["rev-parse", "HEAD"]);
+    let rec = ws.create(&origin_req(&fx.repo, "no-remote")).unwrap();
+    assert!(!rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, local);
+
+    // A remote whose fetch fails.
+    let missing = fx.base.join("missing.git");
+    git(
+        &fx.repo,
+        &["remote", "add", "origin", missing.to_str().unwrap()],
+    );
+    let rec = ws.create(&origin_req(&fx.repo, "bad-remote")).unwrap();
+    assert!(!rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, local);
+}
+
+#[test]
+fn stacked_work_keeps_its_parents_local_base() {
+    let fx = Fx::new();
+    with_origin_ahead(&fx);
+    let ws = fx.workspace();
+    let parent = ws.create(&req(&fx.repo, "parent", "HEAD")).unwrap();
+    write(&parent.worktree_path, "parent.txt", "parent\n");
+    let parent_tip = commit_all(&parent.worktree_path, "parent work");
+    let child = ws
+        .create(&origin_req(&parent.worktree_path, "child"))
+        .unwrap();
+    assert!(!child.started_from_origin);
+    assert_eq!(child.resolved_base_oid, parent_tip);
+}
+
+#[test]
+fn prune_still_removes_branches_with_the_old_prefix() {
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let rec = fx.create(&ws, "old", "HEAD");
+    let cp = ws
+        .checkpoint_begin(&rec.worktree_id, "old", "implement-g1")
+        .unwrap();
+    write(&rec.worktree_path, "reviewed.txt", "reviewed");
+    let head = ws
+        .checkpoint_end(&cp.checkpoint_id)
+        .unwrap()
+        .after
+        .unwrap()
+        .commit;
+    git(&rec.worktree_path, &["reset", "--mixed", &head]);
+    git(&fx.repo, &["merge", "--ff-only", &head]);
+    drop(ws);
+
+    // Recast the record as one an older version made under `tamma/wf/`.
+    git(
+        &rec.worktree_path,
+        &["branch", "-m", "tamma/old", "tamma/wf/old"],
+    );
+    let registry = fx.base.join("home/worktrees/registry.json");
+    let raw = std::fs::read_to_string(&registry).unwrap();
+    std::fs::write(
+        &registry,
+        raw.replace("refs/heads/tamma/old", "refs/heads/tamma/wf/old"),
+    )
+    .unwrap();
+
+    let ws = fx.workspace();
+    assert_eq!(
+        ws.get(&rec.worktree_id).unwrap().branch.as_deref(),
+        Some("refs/heads/tamma/wf/old")
+    );
+    // While the main checkout itself is on a managed branch, old prefix or new, prune does
+    // nothing.
+    for managed in ["tamma/wf/elsewhere", "tamma/elsewhere"] {
+        git(&fx.repo, &["checkout", "-q", "-b", managed]);
+        ws.prune_merged(&fx.repo).unwrap();
+        assert!(rec.worktree_path.exists(), "pruned while on {managed}");
+        git(&fx.repo, &["checkout", "-q", "main"]);
+        git(&fx.repo, &["branch", "-q", "-D", managed]);
+    }
+    ws.prune_merged(&fx.repo).unwrap();
+    assert!(!rec.worktree_path.exists());
+    assert!(git(&fx.repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+}
+
+#[test]
+fn original_checkout_resolves_for_active_worktrees_and_fails_closed() {
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let state_root = fx.base.join("home");
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: fx.repo.clone(),
+            workflow_id: "orig-1".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let canonical_repo = tamma_core::paths::canonicalize(&fx.repo).unwrap();
+
+    // Active managed worktree resolves its canonical original checkout.
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        Some(canonical_repo.clone())
+    );
+    assert_eq!(
+        ws.original_checkout_for_path(&rec.worktree_path, Some(&state_root)),
+        Some(canonical_repo.clone())
+    );
+    // An in-place checkout (not a managed worktree) returns None.
+    assert_eq!(
+        ws.original_checkout_for_path(&fx.repo, Some(&state_root)),
+        None
+    );
+    // Unknown worktree id fails closed.
+    assert_eq!(ws.original_checkout("unknown-id", Some(&state_root)), None);
+
+    // If the original checkout sits inside state_root, fail closed.
+    let parent_as_state = fx.base.clone();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&parent_as_state)),
+        None
+    );
+    // If state_root sits inside the original checkout, fail closed.
+    let state_inside_repo = fx.repo.join(".tamma-state");
+    std::fs::create_dir_all(&state_inside_repo).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_inside_repo)),
+        None
+    );
+    std::fs::remove_dir(&state_inside_repo).unwrap();
+
+    // A stacked worktree created from another managed worktree still resolves the original
+    // main checkout (never the parent worktree inside state_root).
+    let stacked = ws
+        .create(&CreateRequest {
+            repo_path: rec.worktree_path.clone(),
+            workflow_id: "orig-stacked".into(),
+            base_ref: "HEAD".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    assert_eq!(
+        ws.original_checkout(&stacked.worktree_id, Some(&state_root)),
+        Some(canonical_repo)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn original_checkout_rejects_post_registration_symlink_and_directory_swap() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Replacing the recorded common dir (`.git`) with a symlink to another repo's `.git`
+    //    must fail closed before querying Git.
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let state_root = fx.base.join("home");
+    let rec = fx.create(&ws, "pin-common-symlink", "main");
+    let canonical_repo = tamma_core::paths::canonicalize(&fx.repo).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        Some(canonical_repo.clone())
+    );
+
+    let other = fx.base.join("other-repo");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    git(&other, &["config", "user.name", "Tamma Test"]);
+    git(&other, &["config", "user.email", "test@tamma.local"]);
+    write(&other, "secret.txt", "other\n");
+    commit_all(&other, "other-init");
+
+    let moved_git = fx.base.join("moved-git");
+    std::fs::rename(fx.repo.join(".git"), &moved_git).unwrap();
+    symlink(other.join(".git"), fx.repo.join(".git")).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        None,
+        "replacing common_dir with a symlink to another repo must fail closed"
+    );
+    std::fs::remove_file(fx.repo.join(".git")).unwrap();
+    std::fs::rename(&moved_git, fx.repo.join(".git")).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        Some(canonical_repo)
+    );
+
+    // 2. Replacing the original checkout directory with a symlink to another repo must fail closed.
+    let moved_repo = fx.base.join("moved-repo");
+    std::fs::rename(&fx.repo, &moved_repo).unwrap();
+    symlink(&other, &fx.repo).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        None,
+        "replacing original checkout with a symlink must fail closed"
+    );
+    std::fs::remove_file(&fx.repo).unwrap();
+
+    // 3. Creating a brand-new repo at the exact same path fails closed via dev/ino pin mismatch.
+    std::fs::create_dir_all(&fx.repo).unwrap();
+    git(&fx.repo, &["init", "-q", "-b", "main"]);
+    git(&fx.repo, &["config", "user.name", "Tamma Test"]);
+    git(&fx.repo, &["config", "user.email", "test@tamma.local"]);
+    write(&fx.repo, "impostor.txt", "impostor\n");
+    commit_all(&fx.repo, "impostor");
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        None,
+        "swapping original checkout for a new directory at the same path must fail closed"
+    );
+}
+
+#[path = "workspace/recovery.rs"]
+mod recovery;
+
+#[path = "workspace/checkpoint_lifecycle.rs"]
+mod checkpoint_lifecycle;
+
+#[path = "workspace/checkout_recovery.rs"]
+mod checkout_recovery;
+
+#[path = "workspace/git_inputs.rs"]
+mod git_inputs;
+
+#[cfg(unix)]
+#[path = "workspace/git_failure.rs"]
+mod git_failure;

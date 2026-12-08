@@ -17,12 +17,13 @@ name = "tamma_cli"
 path = "src/lib.rs"
 
 [dependencies]
-tamma-git.workspace = true
 tamma-secrets.workspace = true
 tamma-core.workspace = true
+tamma-git.workspace = true
 tamma-mcp.workspace = true
 tamma-store.workspace = true
 tammad.workspace = true
+tamma-workflows.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
@@ -33,11 +34,14 @@ serde_json.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 
+# Embeds the app icon on Windows (build-support/windows_resources.rs); a no-op elsewhere.
+[build-dependencies]
+embed-resource.workspace = true
+
 [dev-dependencies]
-tamma-secrets = { workspace = true, features = ["test-fixtures"] }
 portable-pty.workspace = true
-tamma-workflows.workspace = true
 tamma-brain-client = { workspace = true, features = ["mock"] }
+tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-providers.workspace = true
 tamma-saqr.workspace = true
 tempfile.workspace = true

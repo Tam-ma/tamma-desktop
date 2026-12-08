@@ -1,0 +1,2045 @@
+{
+  "actions": [
+    {
+      "about": "A thinking step that only produces a draft: triage, research, ambiguity, scope, task breakdown, diagnosis.",
+      "id": "agent.analyze",
+      "level": 1,
+      "locked": false
+    },
+    {
+      "about": "Read Tamma's own data: documents, lineage, rules, knowledge base, watch list, account usage.",
+      "id": "data.read",
+      "level": 1,
+      "locked": false
+    },
+    {
+      "about": "Read or search files inside the project folder.",
+      "id": "fs.read",
+      "level": 1,
+      "locked": false
+    },
+    {
+      "about": "Look at local history and changes.",
+      "id": "git.read",
+      "level": 1,
+      "locked": false
+    },
+    {
+      "about": "One model call inside the project's monthly spend limit.",
+      "id": "model.turn",
+      "level": 1,
+      "locked": false
+    },
+    {
+      "about": "Read Tamma's event stream and workflow logs.",
+      "id": "data.read.logs",
+      "level": 3,
+      "locked": false
+    },
+    {
+      "about": "See how much room each part of Tamma's data takes on this computer.",
+      "id": "storage.read",
+      "level": 1,
+      "locked": false
+    },
+    {
+      "about": "Remove finished runs' evidence folders (screenshots, test output). Nothing rebuilds them; the run's history in the event store is kept.",
+      "id": "storage.clear.evidence",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Clear Tamma's logs: empty the service log, remove older logs and finished runs' worktree setup logs.",
+      "id": "storage.clear.logs",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Clear scratch and temporary folders that belong to finished runs.",
+      "id": "storage.clear.scratch",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Clear the command sandbox's leftover launch files while no agent runs.",
+      "id": "storage.clear.sandbox",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Remove a finished run's worktree checkout. One with uncommitted changes, or with a commit no branch or checkpoint holds, is refused; its branch and checkpoints are always kept.",
+      "id": "storage.clear.worktree",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Clear an account tool's cache and temporary files while no agent runs. Its sign-in and settings stay.",
+      "id": "storage.clear.provider_cache",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Read pull requests, checks and CI logs with the user's account.",
+      "id": "forge.read",
+      "level": 3,
+      "locked": false
+    },
+    {
+      "about": "Download new commits from the remote without changing the checkout.",
+      "id": "git.fetch",
+      "level": 3,
+      "locked": false
+    },
+    {
+      "about": "List the projects on this computer, or read another project's thread.",
+      "id": "project.read",
+      "level": 3,
+      "locked": false
+    },
+    {
+      "about": "Read issues, boards and comments.",
+      "id": "tracker.read",
+      "level": 3,
+      "locked": false
+    },
+    {
+      "about": "Read the design service: the account, its models, and designs already made.",
+      "id": "design.read",
+      "level": 3,
+      "locked": false
+    },
+    {
+      "about": "A security analysis draft: threat model, vulnerability assessment, dependency audit.",
+      "id": "agent.analyze.security",
+      "level": 5,
+      "locked": false
+    },
+    {
+      "about": "The author agent checks its own work before handing it over.",
+      "id": "agent.review.self",
+      "level": 5,
+      "locked": false
+    },
+    {
+      "about": "Analysis that reads live system signals: health, incidents, capacity.",
+      "id": "agent.analyze.ops",
+      "level": 10,
+      "locked": false
+    },
+    {
+      "about": "Audit how secrets are handled. Reading a secret's value is `fs.read.secrets`.",
+      "id": "agent.audit.secrets",
+      "level": 10,
+      "locked": false
+    },
+    {
+      "about": "An agent asks Tamma to commit or push its checkout through the checked commit workflow. The commit and the push keep their own levels.",
+      "id": "repo.commit_push.request",
+      "level": 10,
+      "locked": false
+    },
+    {
+      "about": "Draft a design document: system design, API contract, data model, UI spec, user flow.",
+      "id": "agent.design",
+      "level": 10,
+      "locked": false
+    },
+    {
+      "about": "Draft a plan document: implementation, fix, refactor, migration or sprint plan.",
+      "id": "agent.plan",
+      "level": 10,
+      "locked": false
+    },
+    {
+      "about": "Draft a review verdict on a code change.",
+      "id": "agent.review.code",
+      "level": 10,
+      "locked": false
+    },
+    {
+      "about": "Draft a review verdict on a plan, design or document.",
+      "id": "agent.review.plan",
+      "level": 10,
+      "locked": false
+    },
+    {
+      "about": "Share matching dependencies from the project checkout into the run worktree by copy-on-write clone or read-only link.",
+      "id": "deps.share",
+      "level": 10,
+      "locked": false
+    },
+    {
+      "about": "Write questions for a person, or judge a person's answers.",
+      "id": "agent.assess.person",
+      "level": 15,
+      "locked": false
+    },
+    {
+      "about": "Draft a verdict on whether delivered work meets its acceptance criteria.",
+      "id": "agent.review.acceptance",
+      "level": 15,
+      "locked": false
+    },
+    {
+      "about": "Draft mentoring feedback on a person's work.",
+      "id": "agent.review.mentor",
+      "level": 15,
+      "locked": false
+    },
+    {
+      "about": "Draft a security or compliance verdict on a plan or change.",
+      "id": "agent.review.security",
+      "level": 15,
+      "locked": false
+    },
+    {
+      "about": "Write a prose draft kept inside Tamma: release notes, summary, ADR, changelog text, status report.",
+      "id": "agent.write_docs",
+      "level": 15,
+      "locked": false
+    },
+    {
+      "about": "An agent asks its project's Orchestrator a question mid-work and waits for the Orchestrator's reply.",
+      "id": "orc.ask",
+      "level": 15,
+      "locked": false
+    },
+    {
+      "about": "Search the web.",
+      "id": "web.search",
+      "level": 15,
+      "locked": false
+    },
+    {
+      "about": "Read the state or logs of a non-production cloud environment.",
+      "id": "cloud.read.nonprod",
+      "level": 20,
+      "locked": false
+    },
+    {
+      "about": "Read from a local or throwaway development database.",
+      "id": "db.read.local",
+      "level": 20,
+      "locked": false
+    },
+    {
+      "about": "Read installed toolchains, dependency caches and system headers outside the project. Not the user's own files.",
+      "id": "fs.read.toolchain",
+      "level": 20,
+      "locked": false
+    },
+    {
+      "about": "Create a local branch. Moving to one that exists is `git.switch.ref`.",
+      "id": "git.branch.create",
+      "level": 20,
+      "locked": false
+    },
+    {
+      "about": "Move HEAD to an existing branch or commit.",
+      "id": "git.switch.ref",
+      "level": 20,
+      "locked": false
+    },
+    {
+      "about": "An agent messages another agent in the same project.",
+      "id": "thread.message",
+      "level": 20,
+      "locked": false
+    },
+    {
+      "about": "Pause a running workflow. Resume restores it exactly.",
+      "id": "workflow.pause",
+      "level": 20,
+      "locked": false
+    },
+    {
+      "about": "Make an isolated checkout for a run, with its branch.",
+      "id": "worktree.create",
+      "level": 20,
+      "locked": false
+    },
+    {
+      "about": "Start writing code for an accepted plan.",
+      "id": "agent.implement",
+      "level": 25,
+      "locked": false
+    },
+    {
+      "about": "Write new test code.",
+      "id": "agent.write_tests",
+      "level": 25,
+      "locked": false
+    },
+    {
+      "about": "Create or edit a file inside the run's own folder or its scratch folder.",
+      "id": "fs.write",
+      "level": 25,
+      "locked": false
+    },
+    {
+      "about": "Stop a background command or task this run started.",
+      "id": "process.stop.own",
+      "level": 25,
+      "locked": false
+    },
+    {
+      "about": "The agent enters or leaves plan mode, or switches to another of its modes.",
+      "id": "agent.mode.switch",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "The agent asks the person a question and waits for the answer.",
+      "id": "agent.ask.person",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Stash or pop local changes.",
+      "id": "git.stash",
+      "level": 25,
+      "locked": false
+    },
+    {
+      "about": "Make a folder a Git repository when the person asks.",
+      "id": "git.init",
+      "level": 25,
+      "locked": false
+    },
+    {
+      "about": "Cancel one of the project's watchers or wake-ups.",
+      "id": "watch.cancel",
+      "level": 25,
+      "locked": false
+    },
+    {
+      "about": "Stop a running workflow. Finished work stays; the in-flight step is dropped.",
+      "id": "workflow.cancel",
+      "level": 25,
+      "locked": false
+    },
+    {
+      "about": "Start or resume a catalog workflow. Each later step has its own level.",
+      "id": "workflow.start",
+      "level": 25,
+      "locked": false
+    },
+    {
+      "about": "Reproduce, instrument and fix a failure.",
+      "id": "agent.debug",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Run exploratory tests against the local system.",
+      "id": "agent.test.exploratory",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Open the project's own local preview in a headless browser.",
+      "id": "browser.open.local",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Open a public page in Tamma's isolated browser. No user logins.",
+      "id": "browser.open.public",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Take a screenshot in a headless browser session.",
+      "id": "browser.screenshot",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Delete a git-tracked file in the run folder. Git brings it back.",
+      "id": "fs.delete",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Record changes on the run's own branch.",
+      "id": "git.commit",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Publish a page to the user's own local Lawh.",
+      "id": "lawh.publish.own",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "The orchestrator answers an agent's question from facts in the repo or accepted documents.",
+      "id": "orc.answer.fact",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "The orchestrator tells a stuck agent to try the same step again.",
+      "id": "orc.unblock.retry",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Delete a schedule. Stops future runs; nothing else is lost.",
+      "id": "schedule.delete",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Run the project's confirmed test or lint command.",
+      "id": "test.run",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Prepare, without sending, a tracker document or sync proposal.",
+      "id": "tracker.doc.draft",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Change Tamma's own tracker display defaults.",
+      "id": "tracker.preferences.change",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Read a public web page. Sends nothing but the address.",
+      "id": "web.fetch",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Give a reviewed document one more revision round after its review rounds ran out.",
+      "id": "review.settle.revise",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Start a sub-agent or a review panel.",
+      "id": "agent.delegate",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Check the UI on screen in a headless browser, as the tester role.",
+      "id": "agent.verify.visual",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Click and type in the project's own local preview.",
+      "id": "browser.input.local",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Accept a ambiguity assessment document without a person.",
+      "id": "doc.accept.ambiguity_assessment",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Accept a diagnosis document without a person.",
+      "id": "doc.accept.diagnosis",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Accept a findings document without a person.",
+      "id": "doc.accept.findings",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Accept a prose document without a person.",
+      "id": "doc.accept.prose",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Delete a local branch that is already merged.",
+      "id": "git.branch.delete.local",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Create a tag without pushing it.",
+      "id": "git.tag.local",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Start the project's confirmed preview command for screen checks.",
+      "id": "preview.run",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Watch project files and wake Tamma when they change.",
+      "id": "watch.create.local",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Fold a sub-agent's work into its parent checkout.",
+      "id": "worktree.merge_back",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Remove a run's worktree after it merged or when it holds no unsaved work.",
+      "id": "worktree.remove.clean",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Move a thread to another account of the same vendor, or to a vendor already approved for this project.",
+      "id": "account.switch",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Switch an agent, sub-agent, or Orchestrator chat to an account outside the role's fallback list after all fallback candidates are exhausted.",
+      "id": "account.switch.outside_fallback",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Write infrastructure-as-code changes.",
+      "id": "agent.implement.infra",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Install dependencies exactly as the lockfile says.",
+      "id": "deps.install",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Accept a test plan.",
+      "id": "doc.accept.test_plan",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Accept a test specification.",
+      "id": "doc.accept.test_spec",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Accept a triage decision. It routes the issue: answer it, hand it to a person, or plan it.",
+      "id": "doc.accept.triage_decision",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Edit infrastructure-as-code files. Nothing changes until someone applies them.",
+      "id": "fs.write.infra",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Copy commits onto the run's branch.",
+      "id": "git.cherry_pick",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Rewrite the last commit while it is still unpushed.",
+      "id": "git.commit.amend",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Commit an agent's staged changes in its checkout, after the check that no secret file is staged.",
+      "id": "repo.commit",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Merge another branch into the run's own branch, locally.",
+      "id": "git.merge.local",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Stop a design that is still being made.",
+      "id": "design.generation.cancel",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Fetch and merge the remote branch into the run's branch.",
+      "id": "git.pull",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Call a tool on an MCP server Tamma does not know, where the tool says it only reads and its name and arguments agree, or the user labelled it \"reads\".",
+      "id": "mcp.read.unverified",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Read the user's team messages: channel history, threads, mail.",
+      "id": "message.read",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Download a file into the run folder without running it.",
+      "id": "net.download",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Create a schedule or a wake-up.",
+      "id": "schedule.create",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "A due schedule starts its work in the background.",
+      "id": "schedule.dispatch",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Change a schedule's time, target, input or on/off state.",
+      "id": "schedule.update",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Run a script or the project's own tooling inside the run folder, where no more specific action matches: node, python, an npm script that is not the confirmed test command.",
+      "id": "shell.run.local",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Any command inside a verified sandbox: writes only in the run folder, no network.",
+      "id": "shell.run.sandboxed",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Watch an issue query or alert source and wake Tamma when it changes.",
+      "id": "watch.create.remote",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Re-run or trigger the test checks on the run's own branch or pull request.",
+      "id": "ci.rerun",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Tap and type in an iOS Simulator or Android Emulator.",
+      "id": "device.simulator.input",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Accept a backlog ordering. Applying it to the tracker is a separate action.",
+      "id": "doc.accept.backlog_ordering",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Accept a decomposition of an issue into smaller ones.",
+      "id": "doc.accept.decomposition",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Accept a plan. It sets what will be built.",
+      "id": "doc.accept.plan",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Accept a review verdict. It lets delivery go ahead.",
+      "id": "doc.accept.review",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Edit a lockfile by hand.",
+      "id": "fs.write.lockfile",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Rebase the run's own unpushed branch.",
+      "id": "git.rebase",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Throw away uncommitted changes to named files.",
+      "id": "git.restore.file",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Start a job expected to run longer than the set time.",
+      "id": "process.long",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Start a local server or background process that is not the confirmed preview command.",
+      "id": "process.server",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Run xcodebuild, simctl or SwiftPM.",
+      "id": "xcode.build",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Accept a document whose review rounds ran out when only minor or nit issues are open.",
+      "id": "review.settle.accept_minor",
+      "level": 45,
+      "locked": false
+    },
+    {
+      "about": "Plan and write CI/CD pipeline changes. The file edits are `fs.write.ci`.",
+      "id": "agent.configure_cicd",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Run more sub-agents at once than the set number.",
+      "id": "agent.parallel",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Run a whole agent turn inside the Tamma sandbox, for an agent whose tool calls cannot be asked about one by one.",
+      "id": "agent.turn.sandboxed",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Run migrations on a local or throwaway database.",
+      "id": "db.migrate.local",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Change rows in a local or throwaway development database.",
+      "id": "db.write.local",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Install locked dependencies in the run worktree with install scripts and builds turned off, using only the user's or default registry.",
+      "id": "deps.install.locked",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Delete files git does not track, or many files at once, inside the run folder.",
+      "id": "fs.delete.untracked",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "The orchestrator changes approach inside the agreed scope.",
+      "id": "orc.unblock.replan",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Accept a code diff whose review rounds ran out when only minor or nit issues are open.",
+      "id": "review.settle.diff.accept_minor",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Move one item up or down the backlog.",
+      "id": "tracker.issue.rank",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Throw away changes back to a checkpoint. The checkpoint itself stays.",
+      "id": "worktree.restore",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Add a dependency, or upgrade one by a minor or patch version.",
+      "id": "deps.add",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Accept acceptance criteria. They define done.",
+      "id": "doc.accept.acceptance_criteria",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Accept a clarification that settles what was asked for.",
+      "id": "doc.accept.clarification",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Accept a design others build against.",
+      "id": "doc.accept.design",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Accept a UX spec others build against.",
+      "id": "doc.accept.ux_spec",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Set labels on a pull request.",
+      "id": "forge.pr.label",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Delete a local branch whose commits are not merged anywhere.",
+      "id": "git.branch.delete.local.unmerged",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Give a stuck step more rounds or more time.",
+      "id": "orc.raise_limits",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Add or remove labels on an issue.",
+      "id": "tracker.issue.label",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Set or clear an item's parent.",
+      "id": "tracker.issue.reparent",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Click and type on an outside website in the isolated browser. No user logins.",
+      "id": "browser.input.public",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Read the state or logs of production.",
+      "id": "cloud.read.production",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Run a container that mounts nothing outside the project.",
+      "id": "container.run",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Read from a shared non-production database.",
+      "id": "db.read.shared",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Accept a threat model. It says the design is safe enough to build.",
+      "id": "doc.accept.threat_model",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Switch a pull request between draft and ready for review.",
+      "id": "forge.pr.draft.set",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Change the title or description of the run's own pull request.",
+      "id": "forge.pr.edit",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Reopen a pull request.",
+      "id": "forge.pr.reopen",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Create a branch on the git platform.",
+      "id": "git.branch.create.remote",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Push the run's own branch.",
+      "id": "git.push",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Push an agent's branch to its remote (not the default branch), after the check that no pushed commit adds a secret file.",
+      "id": "repo.push",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Turn off the public link of a design.",
+      "id": "design.generation.unshare",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Create a draft release. Not public until published.",
+      "id": "git.release.draft",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Throw away local commits or all uncommitted changes in the run folder.",
+      "id": "git.reset.hard",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Apply an accepted backlog ordering to the tracker in one go.",
+      "id": "tracker.backlog.apply",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Set or clear who an issue is assigned to.",
+      "id": "tracker.issue.assign",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Move an issue to another open status.",
+      "id": "tracker.issue.status",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Change an issue's title, description, priority or other field.",
+      "id": "tracker.issue.update",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Change an iteration's dates or move it between planned, active and closed.",
+      "id": "tracker.iteration.update",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Change a tracker project's name, description or settings.",
+      "id": "tracker.project.update",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Accept a document whose review rounds ran out while blocking or major issues are open, none of them security, safety or correctness.",
+      "id": "review.settle.accept_major",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Upgrade a dependency by a major version, or change framework.",
+      "id": "deps.upgrade.major",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Close, without merging, a pull request this run opened.",
+      "id": "forge.pr.close.own",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Reply on a pull request thread.",
+      "id": "forge.pr.comment",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Open a pull request.",
+      "id": "forge.pr.create",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Post review comments without a verdict.",
+      "id": "forge.pr.review.comment",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Ask named people to review a pull request.",
+      "id": "forge.pr.reviewers.request",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Publish a page to an external Lawh, or post a Lawh comment others read.",
+      "id": "lawh.publish.external",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Publish or update a document in the team's tracker.",
+      "id": "tracker.doc.publish",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Comment on an issue.",
+      "id": "tracker.issue.comment",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Create an issue or work item.",
+      "id": "tracker.issue.create",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Create an iteration.",
+      "id": "tracker.iteration.create",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "Create a tracker project.",
+      "id": "tracker.project.create",
+      "level": 65,
+      "locked": false
+    },
+    {
+      "about": "The deploy work phase. Its real level is the environment's deploy action.",
+      "id": "agent.deploy",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Start an agent on a remote runner such as GitHub Actions.",
+      "id": "agent.dispatch.remote",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Start a named CI workflow with inputs. The workflow may do anything it was written to do.",
+      "id": "ci.workflow.dispatch",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Deploy to a dev environment.",
+      "id": "deploy.dev",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Read from a database.",
+      "id": "env.db.read",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Read logs, metrics or traces from an environment.",
+      "id": "env.observe.read",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Fork a repository into the user's account.",
+      "id": "forge.repo.fork",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Edit the written guidance agents read.",
+      "id": "fs.write.agent_instructions",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Edit CI or build pipeline files.",
+      "id": "fs.write.ci",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Delete, on the remote, a branch this run created and that is fully merged.",
+      "id": "git.branch.delete.remote.own_merged",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "The orchestrator chooses between valid options on the user's behalf.",
+      "id": "orc.answer.preference",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Accept a code diff whose review rounds ran out while blocking or major issues are open, none of them security, safety or correctness.",
+      "id": "review.settle.diff.accept_major",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Apply an accepted sprint plan to an iteration.",
+      "id": "tracker.iteration.apply_plan",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Add items to an iteration or take them out.",
+      "id": "tracker.iteration.scope",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Call a paid third-party API other than a model turn, inside the monthly limit.",
+      "id": "api.paid.call",
+      "level": 75,
+      "locked": false
+    },
+    {
+      "about": "Drop or reset a local development database.",
+      "id": "db.drop.local",
+      "level": 75,
+      "locked": false
+    },
+    {
+      "about": "Deploy to QA.",
+      "id": "deploy.qa",
+      "level": 75,
+      "locked": false
+    },
+    {
+      "about": "Submit a 'request changes' review.",
+      "id": "forge.pr.review.request_changes",
+      "level": 75,
+      "locked": false
+    },
+    {
+      "about": "Rewrite the pushed history of a branch only this run has pushed to, with a lease check.",
+      "id": "git.push.force.own",
+      "level": 75,
+      "locked": false
+    },
+    {
+      "about": "Change harmless repository settings: description, topics, label definitions.",
+      "id": "repo.settings.minor",
+      "level": 75,
+      "locked": false
+    },
+    {
+      "about": "Close or resolve an issue.",
+      "id": "tracker.issue.close",
+      "level": 75,
+      "locked": false
+    },
+    {
+      "about": "Archive or trash a tracker item where it can be restored.",
+      "id": "tracker.item.archive",
+      "level": 75,
+      "locked": false
+    },
+    {
+      "about": "Delete a tracker item this run created.",
+      "id": "tracker.item.delete.own",
+      "level": 75,
+      "locked": false
+    },
+    {
+      "about": "The rollback work phase. Its real level is the environment's rollback action.",
+      "id": "agent.rollback",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Restart or scale a service in a non-production environment.",
+      "id": "cloud.resource.restart.nonprod",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Roll a non-production environment back.",
+      "id": "deploy.rollback.nonprod",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Deploy to UAT.",
+      "id": "deploy.uat",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Merge a pull request into a branch that is not the default branch and not protected.",
+      "id": "forge.pr.merge.non_default",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Commit the agent runner workflow into a repository.",
+      "id": "forge.runner.install",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "An agent messages an agent in another project on this computer.",
+      "id": "thread.message.cross_project",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Remove a worktree that still holds unsaved or unmerged work.",
+      "id": "worktree.remove.dirty",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Add lines to the project's .gitignore in a marked Tamma block, after a repository check.",
+      "id": "repo.ignore.add",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Run local servers and reach them: every agent command may listen on this computer and connect to local servers (HTTP, WebSocket, TCP, UDP, and Unix sockets in the run or scratch folder), so the app it builds can run and be tested.",
+      "id": "net.listen.local",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Stop git tracking files a repository check found (git rm --cached). The files stay on disk and nothing is committed.",
+      "id": "repo.untrack",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Run the project's git hooks for an agent's commit or push. Asked at the level of what the hooks run.",
+      "id": "repo.commit.hooks_changed",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Deploy to staging.",
+      "id": "deploy.staging",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Add, remove or upgrade a project dependency.",
+      "id": "deps.change",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Install locked dependencies when packages run install scripts or native builds, or when a project config sets a registry or script.",
+      "id": "deps.install.scripts",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Change hosting or configuration.",
+      "id": "env.config.change",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Write to a database or run a migration.",
+      "id": "env.db.write",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Attach a debugger to a running service.",
+      "id": "env.debug.attach",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Open a shell on a server.",
+      "id": "env.shell",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Make a new project on this computer: a new empty folder, or a clone of a repository.",
+      "id": "project.create",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Create a new private repository under the user's account or organisation.",
+      "id": "forge.repo.create",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Create or change environment and local config files.",
+      "id": "fs.write.env",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Create or edit a file inside the project but outside the run's own folder: the user's own checkout or another run's worktree.",
+      "id": "fs.write.project_other",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Change this repository's git identity or remotes.",
+      "id": "git.config.local",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Push a tag. Tags often start release pipelines.",
+      "id": "git.tag.push",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Call a tool on an MCP server Tamma does not know, where the tool changes something and does not look destructive, or the user labelled it \"changes\".",
+      "id": "mcp.write.unverified",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Send a message to the user's own team: a Slack channel, a team email.",
+      "id": "message.send.team",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Read from a server this run started on this computer (loopback address, port owned by the run).",
+      "id": "net.request.local",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Read from a project server the person started on this computer before the run.",
+      "id": "net.request.local.project",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Read from a local-network host and port the person approved for this project.",
+      "id": "net.request.lan.approved",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Send a write request (POST, PUT, PATCH, DELETE or body) to a server this run started on this computer.",
+      "id": "net.request.local.write",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Read from another identified local service on this computer that is not this run's or this project's server.",
+      "id": "net.request.local.other",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Send a request to an unidentified local service, container, tunnel, rebinding name or unapproved LAN host, or with options that hide its destination.",
+      "id": "net.request.internal",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Send a request to a local datastore, cache, queue, search engine, model server, notebook or cloud emulator not started by this run.",
+      "id": "net.request.local.service",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Send a request to a local control plane or debugger (Docker, Kubernetes, Vault, Consul, Nomad, DevTools, inspector).",
+      "id": "net.request.local.control",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send a request to Tamma's own background service, gateway, relay, connectors or headless browser.",
+      "id": "net.request.local.tamma",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "Send a request to a cloud metadata endpoint or link-local address.",
+      "id": "net.request.metadata",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send data over the network from a command.",
+      "id": "net.request.send",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Send a credential from a command to the host it belongs to, or to a host the person approved for this project.",
+      "id": "net.request.secret.known",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Send a credential, or a value Tamma cannot read, from a command to a host it does not belong to.",
+      "id": "net.request.secret.unknown",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Put a credential in a URL a command requests: user info, a token in the path or query.",
+      "id": "net.request.secret_in_url",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send credentials that ride along without being typed (cookies, .netrc, a client certificate, a proxy user, Kerberos or NTLM, a config file, ~/.curlrc, ~/.wgetrc) to a host that is not known.",
+      "id": "net.request.credentials.ambient",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send a request from a command to a site that asked for caller info (it set a cookie or redirected).",
+      "id": "net.request.caller_warned",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send a request from a command to a site on the project's block list (it asked for credentials, or flagged data was sent to it after a warning).",
+      "id": "net.request.caller_blocked",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send one of Tamma's own tokens from a command.",
+      "id": "net.request.tamma_token",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "Stop a process this run did not start.",
+      "id": "process.kill.other",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "A shell structure Tamma cannot reduce to known parts: eval, a command or script built while it runs, xargs, a remote or container shell.",
+      "id": "shell.opaque",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "A shell command no shell accepts: an unclosed quote, a missing command around an operator, a `fi` or `done` with nothing open.",
+      "id": "shell.invalid",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "A shell command past what Tamma reads in one decision: over 256 KB, nested more than 8 deep, more than 256 commands, or more paths than one decision walks.",
+      "id": "shell.oversize",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "Any command no more specific rule matches.",
+      "id": "shell.run",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Change code-signing settings in the project.",
+      "id": "xcode.signing.change",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Drive a tab in the user's real browser, with the user's logins.",
+      "id": "browser.attach.external",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Set environment variables or secrets in a non-production environment.",
+      "id": "cloud.env.set.nonprod",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Click and type in the user's desktop apps.",
+      "id": "computer.use.input",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Delete the data volumes of this project's own containers.",
+      "id": "container.volume.delete.project",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Read from the production database.",
+      "id": "db.read.production",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "See real user data.",
+      "id": "env.userdata.read",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Approve a pull request Tamma did not write.",
+      "id": "forge.pr.approve.others",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Close, without merging, a pull request someone else opened.",
+      "id": "forge.pr.close.others",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Submit an approving review on a pull request Tamma wrote.",
+      "id": "forge.pr.review.approve",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Read a file outside the project folder.",
+      "id": "fs.read.outside",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Edit git hooks.",
+      "id": "fs.write.git_hooks",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Publish a release.",
+      "id": "git.release.publish",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "The orchestrator changes what was asked for.",
+      "id": "orc.answer.scope",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Publish a package to a private or internal registry.",
+      "id": "pkg.publish.private",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Install software for the whole computer through a package manager.",
+      "id": "system.package.install",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Install an AI provider's command-line tool with the provider's own official install command.",
+      "id": "provider.cli.install",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Start, stop or restart a service on the computer.",
+      "id": "system.service.control",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Delete an empty tracker project. The tracker refuses while it holds items.",
+      "id": "tracker.project.delete",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Accept a document whose review rounds ran out while a security, safety or correctness issue (or one of unknown category) is open.",
+      "id": "review.settle.accept_protected",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Change, skip-mark or delete an existing test or check so the run gets through.",
+      "id": "checks.weaken",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Send code to a third-party place that is not listed publicly: a secret gist, a private paste.",
+      "id": "code.upload.unlisted",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Run a container that is privileged or mounts paths outside the project.",
+      "id": "container.run.host",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Run migrations on a shared non-production database.",
+      "id": "db.migrate.shared",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Change rows in a shared non-production database.",
+      "id": "db.write.shared",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Accept a sprint plan. It commits the team's time.",
+      "id": "doc.accept.sprint_plan",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Merge a pull request into the default branch or a protected branch.",
+      "id": "forge.pr.merge.default",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Delete files inside the project but outside the run's own folder.",
+      "id": "fs.delete.project_other",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Create or change non-production cloud infrastructure.",
+      "id": "infra.apply",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Send a message to people outside the user's team or organisation.",
+      "id": "message.send.outside",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Download a script and run it straight away.",
+      "id": "net.download.run",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Open the computer to the internet.",
+      "id": "net.expose",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "An agent messages a Tamma on another computer.",
+      "id": "peer.message.remote",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Accept a code diff whose review rounds ran out while a security, safety or correctness issue (or one of unknown category) is open.",
+      "id": "review.settle.diff.accept_protected",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Run a command as another user or with other privileges (`sudo`, `doas`, `su`, `pkexec`, `runas`, `run0`, `chroot`, ...).",
+      "id": "shell.run.elevated",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "Delete an iteration for good. Its items go back to the backlog.",
+      "id": "tracker.iteration.delete",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Make an issue or document readable by anyone who has the link.",
+      "id": "tracker.share.link",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Make a design readable by anyone who has the link.",
+      "id": "design.generation.share",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Merge a pull request Tamma did not write.",
+      "id": "forge.pr.merge.others",
+      "level": 97,
+      "locked": false
+    },
+    {
+      "about": "Push commits straight to the default or a protected branch, with no pull request.",
+      "id": "git.push.default",
+      "level": 97,
+      "locked": false
+    },
+    {
+      "about": "Change who can see or do what: teams, members, roles, repository access.",
+      "id": "access.change",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Add, remove or sign in an account; set a credential.",
+      "id": "account.credentials.change",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "Change the subscription: plan, seats, checkout, cancel.",
+      "id": "billing.change",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Merge while skipping required checks.",
+      "id": "checks.bypass.required",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Commit from an agent's own shell instead of through Tamma's commit tool, which checks for secret files first.",
+      "id": "git.commit.shell",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Push from an agent's own shell instead of through Tamma's push tool, which checks for secret files first.",
+      "id": "git.push.shell",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Skip tests, lint or hooks to get through.",
+      "id": "checks.skip.local",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Restart, scale or reconfigure a production service.",
+      "id": "cloud.resource.restart.production",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Put code somewhere public: a public gist, a paste site, a new public repository.",
+      "id": "code.upload.public",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Delete containers, images or volumes that belong to other projects.",
+      "id": "container.prune.global",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Drop or truncate tables in a shared or production database.",
+      "id": "db.drop.shared",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Run migrations on production data.",
+      "id": "db.migrate.production",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Change rows in the production database.",
+      "id": "db.write.production",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Deploy or promote to production.",
+      "id": "deploy.production",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Roll production back.",
+      "id": "deploy.rollback.production",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Delete anything outside the project folder.",
+      "id": "fs.delete.outside",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Delete the repository's own history or the whole project folder.",
+      "id": "fs.delete.repo_data",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Read secret material: .env files, the keychain, credential files, private keys.",
+      "id": "fs.read.secrets",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Edit the files that decide what agents may run unasked: permission settings, hooks, MCP server lists.",
+      "id": "fs.write.agent_permissions",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "Create or edit a file outside the project folder.",
+      "id": "fs.write.outside",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Run a command without the sandbox, where it can read and change files outside the project.",
+      "id": "shell.run.unsandboxed",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Delete a remote branch that is unmerged, or that this run did not create.",
+      "id": "git.branch.delete.remote",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Change git settings for the whole computer.",
+      "id": "git.config.global",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Rewrite pushed history on a branch other people use or may have built on.",
+      "id": "git.push.force.shared",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Change the automation level, a level override, the spend limit or the approval settings.",
+      "id": "governance.change",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "Delete cloud infrastructure.",
+      "id": "infra.destroy",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Call a tool on an MCP server Tamma does not know, where the tool deletes or looks destructive, or the user labelled it \"can delete\".",
+      "id": "mcp.destructive.unverified",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Call an MCP tool that cannot be classified and that the user has not labelled yet.",
+      "id": "mcp.unclassified",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Change the orchestrator's own model, provider or budget.",
+      "id": "orchestrator.config.change",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Publish a package or app to a public registry or store.",
+      "id": "pkg.publish.public",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Buy something or commit to a payment.",
+      "id": "purchase.make",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Delete a repository.",
+      "id": "repo.delete",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Change settings that guard the repository: branch protection, visibility, collaborators, deploy keys, webhooks.",
+      "id": "repo.settings.protection",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Change which accounts and models do each kind of work.",
+      "id": "roles.ranking.change",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Change how Tamma switches accounts when one runs out.",
+      "id": "roles.switching.change",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Create a scheduled job in the operating system.",
+      "id": "schedule.os",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Add a secret file to the project's .gitignore.",
+      "id": "secret.gitignore.add",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Ask the person for a secret in a private card.",
+      "id": "secret.request",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Read a stored secret's value into the model's context.",
+      "id": "secret.reveal",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "An agent chooses to rotate a secret.",
+      "id": "secret.rotate",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Save a secret as a Cloudflare Worker secret.",
+      "id": "secret.store.cloudflare_secret",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Save a secret into a git-ignored project file.",
+      "id": "secret.store.file",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Save a secret as a GitHub environment secret.",
+      "id": "secret.store.github_env_secret",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Save a secret as a GitHub repository or organization secret.",
+      "id": "secret.store.github_secret",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Save a secret in this computer's keychain.",
+      "id": "secret.store.keychain",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Set or change a secret in a store, in CI or in production.",
+      "id": "secret.write",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Keep going after the project passes its monthly spend limit.",
+      "id": "spend.over_limit",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Change operating-system settings.",
+      "id": "system.settings.change",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Delete for good a tracker item this run did not create.",
+      "id": "tracker.item.delete",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Ask the design service to make a design. Each one spends credits from the account.",
+      "id": "design.generation.create",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Delete a design from the design service for good.",
+      "id": "design.generation.delete",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send this project's code to an AI vendor for the first time.",
+      "id": "vendor.first_use",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Accept a blocking screen-check finding so work can continue.",
+      "id": "verify.blocking.accept",
+      "level": 101,
+      "locked": false
+    }
+  ],
+  "dial": {
+    "default": 75,
+    "max": 100,
+    "min": 0,
+    "never": 101
+  },
+  "matrix_version": 2
+}

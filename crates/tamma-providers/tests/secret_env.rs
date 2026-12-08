@@ -28,6 +28,7 @@ fn credential_variables_live_in_the_keychain_and_reach_only_the_launch() {
     let registry = Arc::new(
         SecretRegistry::new(vec![Arc::new(KeychainProvider::new(mem.clone(), "t"))]).unwrap(),
     );
+    let envs = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
     let factory = ScriptedFactory::new();
     let providers_dir = dir.path().join("providers");
     let hub = Arc::new(
@@ -39,6 +40,8 @@ fn credential_variables_live_in_the_keychain_and_reach_only_the_launch() {
                 ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
                 default_mcp_servers: Vec::new(),
                 secrets: Some(registry),
+                env_secrets: envs.clone(),
+                sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
             },
             Arc::new(|_| {}),
             tamma_core::agent_pids::AgentPidRegistry::new(),
@@ -63,7 +66,7 @@ fn credential_variables_live_in_the_keychain_and_reach_only_the_launch() {
     assert_eq!(status["vars"][0]["set"], true);
     assert_eq!(status["vars"][0]["last4"], "4321");
     assert!(!status.to_string().contains(MARKER));
-    assert_eq!(mem.len(), 1);
+    assert_eq!(envs.entry_names().len(), 1);
 
     // Nothing on disk and nothing in the ordinary account view carries the value.
     let mut on_disk = String::new();
@@ -71,12 +74,9 @@ fn credential_variables_live_in_the_keychain_and_reach_only_the_launch() {
         on_disk.push_str(&String::from_utf8_lossy(&std::fs::read(e).unwrap()));
     }
     assert!(!on_disk.contains(MARKER));
+    // The account view names the variable as set (Settings' environment list), never its value.
     let listed = hub.list(true);
     assert!(!listed.to_string().contains(MARKER));
-    assert!(
-        !listed.to_string().contains("GLM_API_KEY"),
-        "agents cannot list them"
-    );
 
     // Launcher-owned and code-injection names are refused.
     for bad in [
@@ -114,10 +114,25 @@ fn credential_variables_live_in_the_keychain_and_reach_only_the_launch() {
         .set_secret_env("glm", "GLM_API_KEY", &plain("glm-env-replaced-0008"))
         .unwrap();
     assert_eq!(status["vars"][0]["last4"], "0008");
-    assert_eq!(mem.len(), 1);
+    assert_eq!(envs.entry_names().len(), 1);
+    assert_eq!(status["vars"][0]["readable"], true);
+    // A short key reads fine; it only has no last 4 to show.
+    let status = hub
+        .set_secret_env("glm", "GLM_API_KEY", &plain("gq7-k2zv"))
+        .unwrap();
+    assert_eq!(
+        status["vars"][0]["readable"], true,
+        "a short key is readable"
+    );
+    assert!(status["vars"][0]["last4"].is_null());
+    assert!(!status.to_string().contains("gq7-k2zv"));
     let status = hub.remove_secret_env("glm", "GLM_API_KEY").unwrap();
     assert_eq!(status["vars"], json!([]));
-    assert!(mem.is_empty());
+    assert!(envs.entry_names().is_empty());
+    assert!(
+        mem.is_empty(),
+        "plain values never reach the provider keychain"
+    );
 }
 
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

@@ -7,7 +7,16 @@
 //! fence, so a stale callback can never mutate a workflow that has moved on. Every state change
 //! emits `PROVIDER.*` events through the [`EventSink`] in commit order.
 
+#[cfg(test)]
+mod env_tests;
 mod model_size;
+#[cfg(test)]
+#[cfg(unix)]
+mod quiet_check_tests;
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tool_lookup_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -26,23 +35,27 @@ use crate::credits::{CreditLedger, Redemption, RedemptionStatus};
 use crate::driver::{
     check_turn_options, model_options, trim_turn_options, Capabilities, DriverContext,
     DriverFactory, ErrorKind, HealthReport, McpServerSpec, ProviderError, RedeemOutcome,
-    TurnExecutionContext, TurnOptions, TurnOutcome, TurnRequest,
+    TokenUsage, TurnExecutionContext, TurnOptions, TurnOutcome, TurnRequest,
 };
 use crate::drivers::OfficialDriverFactory;
 use crate::error::HubError;
 use crate::events::{self as ev, EventSink, ProviderEvent};
-use crate::handoff::{CanonicalRun, ContextHandoff, HandoffStatus, HandoffStrategy, Lineage};
-use crate::ids::{Billing, ProviderInstanceId};
+use crate::handoff::{
+    CanonicalRun, ContextHandoff, HandoffStatus, Interruption, Lineage, SuppliedContext,
+};
+use crate::ids::{Billing, DriverKind, ProviderInstanceId};
 use crate::launch_env::LaunchEnv;
 use crate::lease::AttemptCoordinator;
 use crate::profiles::ProfileLayout;
 use crate::registry::{
     CredentialBinding, InstanceSpec, InstanceState, InstanceUpdateSpec, ProviderInstance, Registry,
 };
+use crate::roles::Standing;
 use crate::setup::{LoginOutcome, LoginRegistry, LoginView};
 use crate::usage::{PlanLimit, ProbeApply, Unavailability, UsageSample, UsageState, UsageWindow};
 
-const STATE_VERSION: u32 = 1;
+/// 2: removing an account frees its id (version 1 kept a tombstone that blocked it forever).
+const STATE_VERSION: u32 = 2;
 
 /// Where provider processes inherit their base environment from.
 #[derive(Debug, Clone)]
@@ -67,6 +80,11 @@ pub struct HubConfig {
     pub default_mcp_servers: Vec<McpServerSpec>,
     /// Secret providers for Settings credential variables (`None`: not available).
     pub secrets: Option<Arc<tamma_secrets::SecretRegistry>>,
+    /// Where accounts' secret variables are kept (the OS keychain in `tammad`).
+    pub env_secrets: Arc<dyn crate::env_secrets::EnvSecretStore>,
+    /// Checks that a saved sign-in exists in the system keychain, without reading it (the
+    /// real keychain in `tammad`; never in tests).
+    pub sign_in_keychain: Arc<dyn crate::sign_ins::KeychainItems>,
 }
 
 impl HubConfig {
@@ -78,6 +96,8 @@ impl HubConfig {
             ambient: AmbientEnv::Process,
             default_mcp_servers: Vec::new(),
             secrets: None,
+            env_secrets: Arc::new(crate::env_secrets::NoKeychain),
+            sign_in_keychain: Arc::new(crate::sign_ins::NoKeychainItems),
         }
     }
 
@@ -115,6 +135,19 @@ pub struct Suspension {
     pub proposed: Option<Selection>,
     pub decisions: Vec<CandidateDecision>,
     pub at_ms: i64,
+    /// Accounts held back only by their limits (out of usage, cooling down or nearly used up):
+    /// the work waits for one of them to come back. Empty when the wait needs a person (sign
+    /// in, budget, approval, a role or tier rule), which never resumes on its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on: Vec<String>,
+    /// [`SWITCH_OFFERED`]: this offer's id. Accepting names it, so only the offer the person
+    /// saw is taken; the same offer made again (another message while it stands) keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_id: Option<String>,
+    /// [`SWITCH_OFFERED`]: the stopped turn's output cap, so accepting checks the offered
+    /// account's budget the way that turn would have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
 }
 
 /// Per-workflow routing state.
@@ -122,8 +155,8 @@ pub struct Suspension {
 pub struct WorkflowRoute {
     #[serde(default)]
     pub review_authors: Vec<String>,
-    /// The models `review_authors` used (same order), so a later switch back still knows
-    /// which reviewer is independent.
+    /// The models Tamma asked `review_authors`' tools for (same order; their resolved models),
+    /// so a later switch back still knows which reviewer is independent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_author_models: Vec<String>,
     /// The current entry was chosen for one turn only ([`TurnSpec::start_at`]): the next
@@ -134,6 +167,11 @@ pub struct WorkflowRoute {
     /// turn only: that turn keeps it, and the one after starts from the ranking again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub picked: bool,
+    /// The person accepted Tamma's offer of the current entry ([`ProviderHub::accept_switch`]):
+    /// it is their choice, so it keeps running there, even on a weak model, until routing
+    /// moves off it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
     pub workflow_id: String,
     pub request: RoutingRequest,
     pub task: String,
@@ -151,6 +189,8 @@ pub struct WorkflowRoute {
     pub manual_model: bool,
     #[serde(default)]
     pub suspended: Option<Suspension>,
+    #[serde(default)]
+    pub stage_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,8 +261,32 @@ struct HubState {
     chains: ChainConfig,
     routes: BTreeMap<String, WorkflowRoute>,
     lineages: BTreeMap<String, Lineage>,
+    /// Last Claude cost totals by account and native session, stored alongside the ledger.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    claude_cost_totals: BTreeMap<String, BTreeMap<String, Micros>>,
+    #[serde(default)]
+    pending_switches: BTreeMap<String, PendingSwitch>,
     credits: CreditLedger,
     cost: CostLedger,
+    /// Removed accounts and key changes (history only; never shown, never blocks an id).
+    #[serde(default)]
+    history: crate::account_history::AccountHistory,
+    /// Ids of removed accounts whose profile folder still has to be deleted.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pending_purges: std::collections::BTreeSet<String>,
+    /// Keychain entries (addresses only) of removed or replaced secret variables that could
+    /// not be deleted yet; retried on start and on every account change.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pending_secret_deletes: std::collections::BTreeSet<crate::env_secrets::EnvSecretKey>,
+    /// By ranking (chain id): the entry its latest turn went to, so a fallback record names
+    /// the account the work left.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_ran: BTreeMap<String, Selection>,
+    /// The person turned local servers (`net.listen.local`) off: agent commands get the sandbox
+    /// as it was before, with no listening and no loopback beyond the run's own ports. (The
+    /// name predates local servers for every command; it is kept so saved settings still load.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_test_server_off: bool,
 }
 
 #[derive(Debug)]
@@ -230,8 +294,16 @@ struct Inner {
     probing: std::collections::BTreeSet<String>,
     state: HubState,
     attempts: AttemptCoordinator,
+    /// One gate per account name (case-folded): held by a model refresh for as long as it
+    /// works in the account's folder, and by [`ProviderHub::remove`] until the folder is gone.
+    /// Kept after a removal, so a name's gate never changes under someone waiting for it.
     catalog_locks: BTreeMap<String, Arc<Mutex<()>>>,
     observed_cli_auth: BTreeMap<String, (u64, crate::setup::AuthState)>,
+    /// Accounts last found signed in (by any check this process ran), with the credentials
+    /// checked (`credential_generation`, `instance_nonce`). Any later check that does not find
+    /// them signed in clears the entry. The only source of [`ProviderHub::known_signed_in`],
+    /// read by the Roles append, which never runs a vendor's CLI itself.
+    seen_signed_in: BTreeMap<String, (u64, String)>,
     pending_model_hints: BTreeMap<String, model_size::Hint>,
 }
 
@@ -272,10 +344,57 @@ impl std::fmt::Debug for CredentialSpec {
     }
 }
 
+/// `provider.account.env.set`: one of an account's agent variables, plain or secret.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvSetSpec {
+    pub instance_id: String,
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
+    pub name: String,
+    pub value: String,
+    /// Kept in the system keychain and never shown again.
+    #[serde(default)]
+    pub secret: bool,
+}
+
+impl std::fmt::Debug for EnvSetSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvSetSpec")
+            .field("instance_id", &self.instance_id)
+            .field("name", &self.name)
+            .field("secret", &self.secret)
+            .field("value", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// `provider.account.env.remove`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvRemoveSpec {
+    pub instance_id: String,
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
+    pub name: String,
+}
+
 /// Prepared PTY launch spec for running an instance's official CLI login in a terminal.
 #[derive(Debug, Clone)]
 pub struct LoginTerminalLaunch {
     pub instance_id: String,
+    pub cwd: PathBuf,
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// What `provider.cli.install` starts: the provider's documented command (shown to the person),
+/// and exactly the program, arguments and environment that run it.
+#[derive(Debug, Clone)]
+pub struct CliInstallLaunch {
+    pub command: String,
+    /// Installing is agreeing to the provider's terms (the person always confirms).
+    pub terms_on_install: bool,
     pub cwd: PathBuf,
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -384,14 +503,39 @@ impl RouteSpec {
             role: Some(self.role.clone().unwrap_or_else(|| "orchestrator".into())),
             task_type: self.task_type.clone(),
             phase: self.phase.clone(),
+            long_task: false,
+            work_id: self.workflow_id.clone(),
         }
     }
+}
+
+/// Where a turn sits in its run, for its usage record ([`crate::turn_usage::TurnTrace`]).
+/// Ids and role names only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnPlace {
+    /// The step inside the stage (`assess-1`, `design-1`, `produce:r0:a1`).
+    pub step_id: Option<String>,
+    /// The role that does the step, when it is not the routing role (`role`): a requirements
+    /// step is the `product_owner`'s, a coding step the `developer`'s, `tester`'s or
+    /// `senior_developer`'s, while their turns route by the `planner` or `implementer` ranking.
+    pub step_role: Option<String>,
+    /// The agent's sub-thread.
+    pub sub_thread_id: Option<String>,
+    /// The turn registry's id for the live turn (its streamed and act events' `turnId`).
+    pub live_turn_id: Option<String>,
 }
 
 /// `provider.turn.run` params.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnSpec {
+    /// Workflow stage identity, bound by the owning runtime.
+    #[serde(skip)]
+    pub stage_id: Option<String>,
+    /// The rest of the turn's place in its run, bound by the owning runtime and the turn
+    /// registry for the turn's usage record (see [`TurnPlace`]).
+    #[serde(skip)]
+    pub place: TurnPlace,
     /// A report-only follow-up belongs to the exact account and native session
     /// that made the edits. Never replay it against a fallback account.
     #[serde(skip)]
@@ -404,10 +548,16 @@ pub struct TurnSpec {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub review_authors: Vec<String>,
-    /// The model each of `review_authors` actually used (same order; missing = the account's
-    /// default). Decides whether a same-provider reviewer is a different model.
+    /// The model Tamma asked each of `review_authors`' tools for (same order; missing = the
+    /// account's default): their resolved models. Decides whether a same-provider reviewer is a
+    /// different model when a side reported nothing.
     #[serde(default)]
     pub review_author_models: Vec<String>,
+    /// The model each of `review_authors`' providers reported running (same order; empty = not
+    /// reported). When every author and the reviewer reported one, independence is judged on
+    /// these instead ([`crate::roles::check_independence`]).
+    #[serde(default)]
+    pub review_author_reported_models: Vec<String>,
     /// Start this one turn at this entry of the role's ranking (a review panel member's
     /// model family, or a person's live switch). Ignored when the entry is not in the ranking
     /// or cannot run; never saved, so the next turn follows the ranking again.
@@ -446,6 +596,15 @@ pub struct TurnSpec {
     /// over `provider.turn.run`.
     #[serde(skip)]
     pub ephemeral: bool,
+    /// Start a fresh native session: never resume the route's session or hand it the route's
+    /// earlier turns. A workflow step's prompt carries everything the step needs, so resuming
+    /// only piles earlier steps' prompts into one context until the agent compacts it and
+    /// loses the inputs it was just given (a benchmark implementer lost its acceptance
+    /// criteria that way and searched its own transcript for them). The turn is still recorded
+    /// on the route, so a follow-up that names its session (`required_session`) resumes it.
+    /// Not settable over `provider.turn.run`.
+    #[serde(skip)]
+    pub fresh_session: bool,
     /// Tool allowlist (`Some(vec![])` = no tools; `None` = unrestricted). Only accounts whose
     /// driver genuinely enforces it are routed to; with none available the turn fails closed
     /// (`provider_turn.restrictions_unenforced`).
@@ -461,6 +620,116 @@ pub struct TurnSpec {
     /// Reasoning options for that model; checked against the driver's advertised options.
     #[serde(default)]
     pub options: Option<TurnOptions>,
+    /// Long work (an agent's task): avoid an account that is nearly used up when another
+    /// account can run.
+    #[serde(default)]
+    pub long_task: bool,
+    /// Try again's check of one account: run only on the pinned account (never another one,
+    /// no ranking needed), and report its failure instead of following the order.
+    #[serde(skip)]
+    pub strict_pin: bool,
+    /// What happens when the account runs out of usage (see [`QuotaSwitch`]).
+    #[serde(default)]
+    pub quota_switch: QuotaSwitch,
+}
+
+/// The account change admitted by governance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchKind {
+    InFallback,
+    OutsideFallback,
+}
+
+/// A switch request bound to an authorized project and role by its owner.
+#[derive(Debug, Clone)]
+pub struct SwitchRouteSpec {
+    pub workflow_id: String,
+    pub project_id: String,
+    pub role: String,
+    pub stage_id: Option<String>,
+    pub target_instance_id: Option<String>,
+    pub target_model: Option<String>,
+    pub next_fallback: bool,
+    pub allow_outside_fallback: bool,
+    /// Recheck the governance classification when committing the previewed switch.
+    pub authorized_kind: Option<SwitchKind>,
+    pub context: Option<SuppliedContext>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwitchPreview {
+    pub selection: Selection,
+    pub kind: SwitchKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingSwitch {
+    id: String,
+    role: String,
+    project_id: String,
+    stage_id: Option<String>,
+    selection: Selection,
+    kind: SwitchKind,
+    context: Option<SuppliedContext>,
+}
+
+impl PendingSwitch {
+    fn matches_turn(&self, spec: &TurnSpec, request: &RoutingRequest) -> bool {
+        spec.required_session.is_none()
+            && spec.model.is_none()
+            && spec.project_id.as_ref() == Some(&self.project_id)
+            && request.role.as_ref() == Some(&self.role)
+            && self.stage_id == spec.stage_id
+    }
+}
+
+/// What a turn does when its account runs out of usage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaSwitch {
+    /// Move on to the next ranked account that has usage left, within the routing rules, and
+    /// record it ([`ev::QUOTA_FELL_BACK`]). Agents, workflows and unattended folders.
+    #[default]
+    Automatic,
+    /// Stop and offer the next ranked account ([`ev::QUOTA_SWITCH_OFFERED`]); only the person
+    /// switches, from Desktop ([`ProviderHub::accept_switch`]). Tamma's chat. In an unattended
+    /// data folder nobody is there to answer, so it is automatic there.
+    Offer,
+}
+
+/// The suspension reason of a chat turn whose account ran out: a switch is offered.
+pub const SWITCH_OFFERED: &str = "switch_offered";
+
+/// The suspension reason of a turn whose only runnable choice is a weak model
+/// ([`Standing::Weak`]): Tamma asks the person instead of running it. The turn's result also
+/// carries it as `error.kind`, with the explanation as `error.message`, so a workflow step
+/// stops and asks.
+pub const WEAKER_MODEL_ONLY: &str = "weaker_model_only";
+/// Suspension reason: no candidate can run, and some would but for the prompt not fitting its
+/// context window (and none waits for a reset). Shortening the prompt or ranking a
+/// larger-window model is the way on; nothing resumes it by itself.
+pub const CONTEXT_TOO_SMALL: &str = "context_too_small";
+
+/// Planning and coding: work a weak model never does unless the person ranked it by name.
+fn plans_or_codes(routing_role: Option<&str>) -> bool {
+    matches!(
+        crate::roles::work_role_id(routing_role),
+        "architect" | "developer"
+    )
+}
+
+/// `provider.routing.switch.accept` params: the account Tamma's chat offered.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptSwitchSpec {
+    pub workflow_id: String,
+    /// The offer's id (`quota.switch_to.offer_id`): only that offer is taken.
+    pub offer_id: String,
+    pub instance_id: String,
+    /// The offered model; missing is the empty model, never "any".
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// The account and model one turn is pinned to (`TurnSpec::model`). An empty `model` is the
@@ -472,6 +741,38 @@ pub struct ModelPin {
     pub model: String,
 }
 
+/// Standing sandbox instruction added to every tool-capable turn with a working directory.
+/// Claude's allow reply carries no message field (and a deny stops the command), so the turn
+/// starts knowing the sandbox stays on and `dangerouslyDisableSandbox` is ignored.
+pub const SANDBOX_STANDING_LINE_LOOPBACK: &str =
+    "Sandbox: the sandbox stays on for every command, dangerouslyDisableSandbox does nothing, and listening on loopback is allowed.";
+/// Standing sandbox instruction when the person has turned local servers off.
+pub const SANDBOX_STANDING_LINE_NO_LOOPBACK: &str =
+    "Sandbox: the sandbox stays on for every command, and dangerouslyDisableSandbox does nothing.";
+
+fn turn_request_input(
+    cwd: Option<&std::path::Path>,
+    tools_enabled: bool,
+    local_servers: bool,
+    input: &str,
+) -> String {
+    match cwd {
+        None => input.to_owned(),
+        Some(p) if tools_enabled => {
+            let sandbox_line = if local_servers {
+                SANDBOX_STANDING_LINE_LOOPBACK
+            } else {
+                SANDBOX_STANDING_LINE_NO_LOOPBACK
+            };
+            format!(
+                "Project working directory: {}\n{sandbox_line}\n{input}",
+                p.display()
+            )
+        }
+        Some(p) => format!("Project working directory: {}\n{input}", p.display()),
+    }
+}
+
 /// What a turn routes by. A turn without a role is Chat work: it follows the Chat ranking.
 fn turn_request(spec: &TurnSpec) -> RoutingRequest {
     RoutingRequest {
@@ -479,31 +780,63 @@ fn turn_request(spec: &TurnSpec) -> RoutingRequest {
         role: Some(spec.role.clone().unwrap_or_else(|| "orchestrator".into())),
         task_type: spec.task_type.clone(),
         phase: spec.phase.clone(),
+        long_task: spec.long_task,
+        work_id: Some(spec.workflow_id.clone()),
     }
 }
 
 /// Why a pinned account could not be admitted: the first exclusion the selection reported
 /// (`quota_exhausted`, `auth_required`, `budget_denied`, …), or `cannot_run`.
 fn pin_exclusion(err: &HubError) -> String {
-    err.data
+    let first = err
+        .data
         .as_ref()
         .and_then(|d| d["exclusions"].as_array())
-        .and_then(|xs| xs.first())
-        .and_then(|x| x["reason"].as_str())
+        .and_then(|xs| xs.first());
+    // An account that cannot run says why with its own code.
+    first
+        .and_then(|x| x["code"].as_str())
+        .or_else(|| first.and_then(|x| x["reason"].as_str()))
         .unwrap_or("cannot_run")
         .to_owned()
 }
 
-fn pin_error_reason(kind: ErrorKind) -> &'static str {
-    match kind {
+fn pin_error_reason(err: &ProviderError) -> String {
+    if err.kind == ErrorKind::CannotRun {
+        return err
+            .code
+            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+            .to_owned();
+    }
+    match err.kind {
         ErrorKind::QuotaExhausted => "quota_exhausted",
+        ErrorKind::ModelUnavailable => "model_unavailable",
         ErrorKind::AuthExpired => "auth_required",
         ErrorKind::BudgetExceeded => "budget_denied",
         ErrorKind::RateLimited | ErrorKind::Unavailable => "unavailable",
         ErrorKind::ContextOverflow => "context_overflow",
         ErrorKind::Unsupported => "unsupported",
-        ErrorKind::Cancelled | ErrorKind::Unknown => "error",
+        ErrorKind::Cancelled
+        | ErrorKind::CannotRun
+        | ErrorKind::InvalidRequest
+        | ErrorKind::Unknown => "error",
     }
+    .to_owned()
+}
+
+/// A turn is `Cancelled` only when Tamma stopped it (its control was cancelled). A tool that
+/// aborted the turn on its own (an ACP `cancelled` stop, a Codex `interrupted` turn, an
+/// OpenCode `MessageAbortedError`, a Pi `aborted` stop) failed for its own reasons: callers
+/// treat a cancelled turn as not the agent's failure and run it again.
+fn stopped_only_by_tamma(
+    mut err: ProviderError,
+    exec: Option<&crate::driver::TurnExecutionContext>,
+) -> ProviderError {
+    if err.kind == ErrorKind::Cancelled && !exec.is_some_and(|e| e.cancel.is_cancelled()) {
+        err.kind = ErrorKind::Unknown;
+        err.message = format!("the tool stopped the turn on its own: {}", err.message);
+    }
+    err
 }
 
 /// Why a pinned account could not run, in the words the chat shows.
@@ -512,16 +845,22 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
         "quota_exhausted" => "is out of quota",
         "auth_required" => "needs to sign in again",
         "budget_denied" => "is over its budget",
+        "model_unavailable" => "cannot use that model",
+        crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE => {
+            "couldn't confirm it was using its own sign-in"
+        }
         _ => "cannot run right now",
     }
 }
 
-/// "Your chosen account is out of quota; used Codex (personal) gpt-5 instead."
+/// "Your chosen account is out of quota; switched to Codex (personal) gpt-5 instead." Written
+/// before the turn runs, so it names the account and the model Tamma asks for (requested),
+/// never a model that ran.
 fn pin_fallback_note(
     inner: &Inner,
     fallback: &Value,
-    used_instance: &str,
-    used_model: &str,
+    fallback_instance: &str,
+    requested_model: &str,
 ) -> String {
     let label = |id: &str| -> String {
         inner
@@ -544,16 +883,15 @@ fn pin_fallback_note(
     };
     let chosen = fallback["instance_id"].as_str().unwrap_or_default();
     let reason = fallback["reason"].as_str().unwrap_or("cannot_run");
-    let used = label(used_instance);
     let mut note = format!(
-        "Your chosen account {} {}; used {}{} instead",
+        "Your chosen account {} {}; switched to {}{} instead",
         label(chosen),
         pin_fallback_phrase(reason),
-        used,
-        if used_model.is_empty() {
+        label(fallback_instance),
+        if requested_model.is_empty() {
             String::new()
         } else {
-            format!(" {used_model}")
+            format!(" {requested_model}")
         }
     );
     // Options the fallback model does not support were dropped: say which.
@@ -561,22 +899,14 @@ fn pin_fallback_note(
         .as_array()
         .map(|xs| xs.iter().filter_map(|x| x.as_str()).collect())
         .unwrap_or_default();
-    if !dropped.is_empty() {
-        let list = match dropped.as_slice() {
-            [one] => (*one).to_owned(),
-            [first, last] => format!("{first} and {last}"),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-            [] => String::new(),
-        };
-        note.push_str(&format!(
-            "; {} {} available there",
-            list,
-            if dropped.len() == 1 {
-                "isn't"
-            } else {
-                "aren't"
-            }
-        ));
+    match dropped.as_slice() {
+        [] => {}
+        [one] => note.push_str(&format!("; {one} isn't available there")),
+        [first, last] => note.push_str(&format!("; {first} and {last} aren't available there")),
+        [rest @ .., last] => note.push_str(&format!(
+            "; {} and {last} aren't available there",
+            rest.join(", ")
+        )),
     }
     note.push('.');
     note
@@ -594,7 +924,11 @@ fn pin_option_name(id: &str) -> &'static str {
 /// Key of one `(account, model)` entry in a turn's exclusion set (an account alone is its
 /// fold key).
 fn entry_key(inst: &ProviderInstance, model: &str) -> String {
-    format!("{}\u{0}{model}", inst.instance_id.fold_key())
+    entry_key_of(inst.instance_id.as_str(), model)
+}
+
+fn entry_key_of(instance_id: &str, model: &str) -> String {
+    format!("{}\u{0}{model}", instance_id.to_ascii_lowercase())
 }
 
 /// A review turn: it names the authors, or it is reviewer work. Reviews never resume or are
@@ -602,6 +936,87 @@ fn entry_key(inst: &ProviderInstance, model: &str) -> String {
 fn is_review(spec: &TurnSpec) -> bool {
     !spec.review_authors.is_empty()
         || crate::roles::work_role_id(spec.role.as_deref()) == "reviewer"
+}
+
+/// A review attempt that changed nothing, so its work can always be given to the next reviewer,
+/// even when its own outcome is unknown: the turn may not edit the worktree, and the attempt
+/// was allowed no call but reading files (nothing a person or a session grant let through).
+fn is_read_only_review(spec: &TurnSpec, exec: Option<&TurnExecutionContext>) -> bool {
+    is_review(spec)
+        && !spec.approval_policy.worktree_edits
+        && !exec.is_some_and(TurnExecutionContext::allowed_side_effects)
+}
+
+/// How many failed reviewers the "no reviewer is left" message names, and how long each one's
+/// account id and error may be (bytes), so the message stays short however long the ranking.
+const NO_REVIEWER_NAMED: usize = 4;
+const NO_REVIEWER_ID_BYTES: usize = 40;
+const NO_REVIEWER_ERROR_BYTES: usize = 100;
+
+/// A review turn that stopped because every reviewer it could use was set aside by its own
+/// failure in this turn (an error the hub could not name, or one that cannot take the review):
+/// a failed turn saying no reviewer is left and why. `None` when any reviewer stopped for
+/// something a person or a reset fixes (signed out, over budget, out of usage); that
+/// suspension stands.
+fn no_reviewer_left(
+    spec: &TurnSpec,
+    suspended: &Value,
+    attempts: &[Value],
+    excluded: &BTreeSet<String>,
+) -> Option<Value> {
+    let last = attempts.last()?;
+    let only_review_failures = is_review(spec)
+        && attempts.iter().all(|a| a["outcome"] == "failed")
+        && suspended["suspension"]["decisions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|d| {
+                let id = d["instance_id"].as_str().unwrap_or_default();
+                let model = d["model"].as_str().unwrap_or_default();
+                excluded.contains(&entry_key_of(id, model))
+                    && !excluded.contains(&id.to_ascii_lowercase())
+            });
+    if !only_review_failures {
+        return None;
+    }
+    let mut why: Vec<String> = attempts
+        .iter()
+        .take(NO_REVIEWER_NAMED)
+        .map(|a| {
+            format!(
+                "{}: {}",
+                tamma_core::redact::sanitize(
+                    a["instance_id"].as_str().unwrap_or_default(),
+                    NO_REVIEWER_ID_BYTES
+                ),
+                tamma_core::redact::sanitize(
+                    a["error"]["message"].as_str().unwrap_or_default(),
+                    NO_REVIEWER_ERROR_BYTES
+                )
+            )
+        })
+        .collect();
+    if let Some(more) = attempts
+        .len()
+        .checked_sub(NO_REVIEWER_NAMED)
+        .filter(|n| *n > 0)
+    {
+        why.push(format!("and {more} more"));
+    }
+    let mut error = last["error"].clone();
+    error["message"] = json!(format!(
+        "No reviewer is left to take the review; every ranked reviewer failed ({}).",
+        why.join("; ")
+    ));
+    Some(json!({
+        "workflow_id": spec.workflow_id,
+        "status": "failed",
+        "error": error,
+        "selected": Value::Null,
+        "attempts": attempts,
+        "reconcile_required": false,
+    }))
 }
 
 /// One ranked entry a single turn starts at (see [`TurnSpec::start_at`]).
@@ -616,6 +1031,35 @@ pub struct StartAt {
 /// Structured reason carried by [`HubError::data`] when no account can enforce a restricted
 /// turn.
 pub const RESTRICTIONS_UNENFORCED: &str = "provider_turn.restrictions_unenforced";
+/// A turn was refused because its route (`workflow_id`) already has a live turn: one route key
+/// holds one live turn. A caller that must not wait (a person's message to the Orchestrator)
+/// runs on a key of its own instead.
+pub const ROUTE_BUSY: &str = "route_busy";
+/// The Orchestrator's routing role: its turns start no native sub-agent.
+pub const ORCHESTRATOR_ROLE: &str = "orchestrator";
+/// Marks an Orchestrator background agent's own key: `orc-{project}:quest:{id}`.
+pub const QUEST_KEY: &str = ":quest:";
+/// Marks an Orchestrator wake-up turn's own key: `orc-{project}:wake:{message id}`.
+pub const WAKE_KEY: &str = ":wake:";
+/// Prefix of the key an agent's help reply is written on.
+pub const HELP_KEY_PREFIX: &str = "orc-help-";
+/// Prefix of the key a peer-message reply is written on.
+pub const PEER_KEY_PREFIX: &str = "orc-peer-";
+/// Prefix of the key the Orchestrator's model judges an unclear agent ask on
+/// ([`crate::orchestrator_judge::judge_key`]).
+pub const JUDGE_KEY_PREFIX: &str = "orc-judge-";
+
+/// A key the person's own messages to the Orchestrator run on: the project's chat key, or a
+/// message's own key when the chat key is busy. Background agents, wake-ups, help replies,
+/// peer replies and judge turns run on keys of their own.
+pub fn is_person_chat_key(key: &str) -> bool {
+    key.starts_with("orc-")
+        && !key.starts_with(HELP_KEY_PREFIX)
+        && !key.starts_with(PEER_KEY_PREFIX)
+        && !key.starts_with(JUDGE_KEY_PREFIX)
+        && !key.contains(QUEST_KEY)
+        && !key.contains(WAKE_KEY)
+}
 
 /// `provider.routing.chain.set` params.
 #[derive(Debug, Clone, Deserialize)]
@@ -652,7 +1096,7 @@ pub struct RoleRanking {
 
 /// No account can do the work: none is registered (or none can run).
 fn no_ready_provider() -> HubError {
-    HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → Providers.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
+    HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → AI accounts.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
 }
 
 /// `provider.roles.set` params.
@@ -738,11 +1182,17 @@ enum Outcome {
 #[derive(Debug, Clone)]
 struct Episode {
     workflow_id: String,
+    /// The routing role (`orchestrator`, `developer`, …), for the fallback record.
+    role: Option<String>,
     task: String,
     chain_id: String,
     chain_revision: u64,
     decisions: Vec<CandidateDecision>,
     outcome: Outcome,
+    /// The entry this ranking's previous turn went to, before this one.
+    ran_before: Option<Selection>,
+    /// Where each entry of the chain stands, by [`Selection::position`].
+    standing: Vec<Standing>,
 }
 
 impl Episode {
@@ -785,7 +1235,7 @@ impl Episode {
             ),
             Outcome::Suspended { suspension, .. } => ("suspended", Value::Null, json!(suspension)),
         };
-        json!({
+        let mut view = json!({
             "workflow_id": self.workflow_id,
             "status": status,
             "selected": self.selection(),
@@ -794,7 +1244,16 @@ impl Episode {
             "chain_id": self.chain_id,
             "chain_revision": self.chain_revision,
             "decisions": self.decisions,
-        })
+        });
+        if let Outcome::Suspended { suspension, .. } = &self.outcome {
+            if matches!(
+                suspension.reason.as_str(),
+                WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL
+            ) {
+                view["error"] = json!({"kind": suspension.reason, "message": suspension.detail});
+            }
+        }
+        view
     }
 }
 
@@ -817,6 +1276,15 @@ struct EpisodeInput<'a> {
     start_at: Option<&'a StartAt>,
     /// Accounts (fold keys) that cannot enforce this turn's restrictions.
     unenforcing: Option<&'a BTreeSet<String>>,
+    /// When the current account ran out, offer the next one instead of switching
+    /// ([`QuotaSwitch::Offer`]).
+    offer_switch: bool,
+    /// The offer the person accepted ([`ProviderHub::accept_switch`]): landing on it is their
+    /// choice, so a weak model they accepted runs.
+    accepted: Option<&'a Selection>,
+    /// A strict pin ([`TurnSpec::strict_pin`] with a model): the one-entry pinned chain is
+    /// authoritative; no other chain or role policy adds to it or filters it.
+    strict: bool,
 }
 
 struct StateOracle<'a> {
@@ -828,6 +1296,9 @@ struct StateOracle<'a> {
     max_output_tokens: Option<u64>,
     excluded: &'a BTreeSet<String>,
     unenforcing: Option<&'a BTreeSet<String>>,
+    /// Entries the person chose themselves (account fold key, model; `None`: any model of the
+    /// account): never skipped for their context size.
+    chosen: Vec<(String, Option<String>)>,
 }
 
 impl Oracle for StateOracle<'_> {
@@ -870,6 +1341,318 @@ impl Oracle for StateOracle<'_> {
     fn now_ms(&self) -> i64 {
         self.now
     }
+    fn context_needed(&self, entry: &ChainEntry) -> Option<u64> {
+        let chosen = self.chosen.iter().any(|(id, model)| {
+            entry.instance_id.eq_ignore_ascii_case(id)
+                && model.as_ref().is_none_or(|m| *m == entry.model)
+        });
+        (self.input_tokens > 0 && !chosen).then(|| {
+            self.input_tokens.saturating_add(
+                self.max_output_tokens
+                    .unwrap_or(crate::suggestions::REPLY_RESERVE_TOKENS),
+            )
+        })
+    }
+}
+
+fn switch_chain(state: &HubState, request: &RoutingRequest) -> Result<ProviderChain, HubError> {
+    if !state.chains.is_ranked(request) {
+        return Err(crate::roles::needs_ranking(
+            request.project.as_deref(),
+            &[crate::roles::work_role_id(request.role.as_deref())],
+        ));
+    }
+    state.resolve_turn_chain(request, None, &[], &[], false)
+}
+
+fn switch_candidates(
+    state: &HubState,
+    chain: &ProviderChain,
+    request: &RoutingRequest,
+    workflow_id: &str,
+    now: i64,
+) -> Vec<CandidateDecision> {
+    evaluate(
+        &state.chains,
+        chain,
+        request,
+        &StateOracle {
+            st: state,
+            now,
+            workflow_id,
+            project_id: request.project.as_deref(),
+            input_tokens: 0,
+            max_output_tokens: Some(if request.role.as_deref() == Some("orchestrator") {
+                4096
+            } else {
+                8192
+            }),
+            excluded: &BTreeSet::new(),
+            unenforcing: None,
+            chosen: Vec::new(),
+        },
+        None,
+    )
+}
+
+fn preview_route_switch(
+    state: &HubState,
+    spec: &SwitchRouteSpec,
+    now: i64,
+    turn: Option<(&TurnSpec, &RoutingRequest)>,
+) -> Result<SwitchPreview, HubError> {
+    if spec.workflow_id.is_empty()
+        || spec.workflow_id.len() > 128
+        || spec.next_fallback == spec.target_instance_id.is_some()
+        || (spec.next_fallback && spec.target_model.is_some())
+    {
+        return Err(HubError::invalid(
+            "Choose either an account (and optional model) or next_fallback.",
+        ));
+    }
+    let route = state.routes.get(&spec.workflow_id);
+    if route.is_some_and(|r| r.project_id.as_ref() != Some(&spec.project_id)) {
+        return Err(HubError::conflict(
+            "The route belongs to a different project.",
+        ));
+    }
+    let request = RoutingRequest {
+        project: Some(spec.project_id.clone()),
+        role: Some(spec.role.clone()),
+        ..Default::default()
+    };
+    let mut chain = switch_chain(state, &request)?;
+    let candidates = switch_candidates(state, &chain, &request, &spec.workflow_id, now);
+    // The configured ranking determines the action class. Reviewer ordering can add other
+    // models to that ranking for dispatch, so include those when comparing independence.
+    let review = turn
+        .map(|(spec, _)| {
+            (
+                spec.review_authors.as_slice(),
+                spec.review_author_models.as_slice(),
+            )
+        })
+        .or_else(|| {
+            route
+                .filter(|r| r.request.role == request.role && r.stage_id == spec.stage_id)
+                .map(|r| {
+                    (
+                        r.review_authors.as_slice(),
+                        r.review_author_models.as_slice(),
+                    )
+                })
+        })
+        .filter(|(accounts, _)| !accounts.is_empty());
+    let authors =
+        review.map(|(ids, models)| crate::roles::Authors::resolve(&state.registry, ids, models));
+    let independence = |id: &str, model: &str| {
+        let authors = authors.as_ref()?;
+        let account = state.registry.get(id)?;
+        let author_account = authors
+            .known
+            .iter()
+            .any(|a| a.account.instance_id.as_str().eq_ignore_ascii_case(id));
+        Some((
+            crate::roles::class_of(account, model, &authors.known),
+            author_account,
+        ))
+    };
+    let best_reviewer = if let Some((ids, models)) = review {
+        let review_request = turn.map_or(&request, |(_, request)| request);
+        let review_chain = state.resolve_turn_chain(review_request, None, ids, models, false)?;
+        switch_candidates(state, &review_chain, review_request, &spec.workflow_id, now)
+            .iter()
+            .filter(|d| d.hard_eligible())
+            .filter_map(|d| independence(&d.instance_id, &d.model))
+            .min()
+    } else {
+        None
+    };
+    let independent = |d: &CandidateDecision| {
+        best_reviewer.is_none_or(|best| {
+            independence(&d.instance_id, &d.model).is_some_and(|rank| rank <= best)
+        })
+    };
+    let enforce_independence = |d: &CandidateDecision| {
+        if independent(d) {
+            Ok(())
+        } else {
+            Err(HubError::conflict(
+                "A more independent reviewer is available. Choose that account or model.",
+            ))
+        }
+    };
+    let eligible = |d: &&CandidateDecision| d.hard_eligible();
+    let in_fallback = |d: &CandidateDecision| SwitchPreview {
+        selection: sel_of(d),
+        kind: SwitchKind::InFallback,
+    };
+    let Some(target) = &spec.target_instance_id else {
+        let current = route
+            .filter(|r| r.request.role == request.role && r.stage_id == spec.stage_id)
+            .and_then(|r| r.current.as_ref());
+        return candidates
+            .iter()
+            .filter(eligible)
+            .filter(|d| independent(d))
+            .find(|d| {
+                current.is_none_or(|c| {
+                    !c.instance_id.eq_ignore_ascii_case(&d.instance_id) || c.model != d.model
+                })
+            })
+            .map(in_fallback)
+            .ok_or_else(|| {
+                HubError::conflict("No other eligible fallback candidate is available.")
+            });
+    };
+    let instance = state.registry.live(target)?;
+    let requested_model = spec.target_model.as_ref().map(|model| {
+        if model.is_empty() {
+            instance.default_model.as_deref().unwrap_or("")
+        } else {
+            model
+        }
+    });
+    let mut matching = candidates.iter().filter(|d| {
+        d.instance_id.eq_ignore_ascii_case(target) && requested_model.is_none_or(|m| m == d.model)
+    });
+    if let Some(first) = matching.next() {
+        let mut entries = std::iter::once(first).chain(matching);
+        if let Some(entry) = entries.clone().filter(eligible).find(|d| independent(d)) {
+            return Ok(in_fallback(entry));
+        }
+        if let Some(entry) = entries.find(eligible) {
+            enforce_independence(entry)?;
+        }
+        return Err(
+            HubError::conflict(format!("Switch target `{target}` cannot run now."))
+                .with_data(json!({"exclusions": first.exclusions})),
+        );
+    }
+    if !spec.allow_outside_fallback {
+        return Err(HubError::conflict(format!(
+            "`{target}` is outside the role's fallback ranking."
+        ))
+        .with_data(json!({"reason": "outside_fallback"})));
+    }
+    if let Some(available) = candidates.iter().find(eligible) {
+        return Err(HubError::conflict(format!(
+            "Fallback candidate `{}` is still available.",
+            available.instance_id
+        )));
+    }
+    let ranked = state.account_rankings(request.project.as_deref());
+    if ranked.get(&instance.instance_id.fold_key()) == Some(&false) {
+        return Err(HubError::conflict(
+            "The target account is ranked only in another project.",
+        ));
+    }
+    let model = requested_model
+        .or(instance.default_model.as_deref())
+        .unwrap_or("");
+    if !model.is_empty()
+        && !instance
+            .models
+            .iter()
+            .chain(&instance.custom_models)
+            .any(|id| id == model)
+    {
+        return Err(HubError::invalid(
+            "The target account does not offer that model.",
+        ));
+    }
+    chain.entries = vec![ChainEntry {
+        instance_id: instance.instance_id.to_string(),
+        model: model.to_owned(),
+        tier: None,
+        allow_roles: Vec::new(),
+        deny_roles: Vec::new(),
+    }];
+    let target = &switch_candidates(state, &chain, &request, &spec.workflow_id, now)[0];
+    if !target.hard_eligible() {
+        return Err(HubError::conflict(format!(
+            "Switch target `{}` cannot run now.",
+            target.instance_id
+        ))
+        .with_data(json!({"exclusions": target.exclusions})));
+    }
+    enforce_independence(target)?;
+    Ok(SwitchPreview {
+        selection: sel_of(target),
+        kind: SwitchKind::OutsideFallback,
+    })
+}
+
+/// The `(account, model)` pairs a saved chain names (entries with a model), account ids folded.
+fn named_entries(chain: &ProviderChain) -> Vec<(String, String)> {
+    chain
+        .entries
+        .iter()
+        .filter(|e| !e.model.trim().is_empty())
+        .map(|e| (e.instance_id.to_ascii_lowercase(), e.model.clone()))
+        .collect()
+}
+
+/// Whether the saved ranking named `entry`'s exact model for its account.
+fn names(named: &[(String, String)], entry: &ChainEntry) -> bool {
+    named
+        .iter()
+        .any(|(id, model)| entry.instance_id.eq_ignore_ascii_case(id) && *model == entry.model)
+}
+
+/// The handoff as it may be kept on disk or shown in an event. A Tamma AI step (`ephemeral`)
+/// keeps nothing of what it was handed: no summary, no supplied context, and only runs the
+/// lineage itself keeps (`head`), never the attempts carried to it from memory.
+fn kept_handoff(h: &ContextHandoff, ephemeral: bool, head: u64) -> ContextHandoff {
+    let mut kept = h.clone();
+    if ephemeral {
+        kept.summary.clear();
+        kept.supplied_context = None;
+        kept.covered_runs.retain(|o| *o <= head);
+        kept.through_ordinal = kept.through_ordinal.min(head);
+    }
+    kept
+}
+
+/// An attempt that stopped partway, as a run of the request's lineage: what it did, for the
+/// account that takes the request next.
+fn interruption_run(
+    spec: &TurnSpec,
+    d: &Dispatch,
+    interruption: Interruption,
+    now: i64,
+) -> CanonicalRun {
+    CanonicalRun {
+        ordinal: 0,
+        instance_id: d.selection.instance_id.clone(),
+        model: d.selection.model.clone(),
+        native_thread_id: None,
+        input: String::new(),
+        output: interruption.describe(&d.selection.instance_id, &d.selection.model),
+        checkpoint_id: spec.checkpoint_id.clone(),
+        at_ms: now,
+        handoff_id: None,
+        interrupted: Some(interruption),
+    }
+}
+
+/// What a handoff tells the account that continues an interrupted attempt (for the event).
+fn continued_run(lineage: &Lineage, covered: &[u64]) -> Value {
+    lineage
+        .runs
+        .iter()
+        .rev()
+        .filter(|r| covered.contains(&r.ordinal))
+        .find_map(|r| {
+            r.interrupted.as_ref().map(|i| {
+                json!({
+                    "fromInstanceId": r.instance_id, "fromModel": r.model, "reason": i.reason,
+                    "branch": i.branch, "filesChanged": i.file_count(), "commandsRun": i.commands(),
+                    "toolCalls": i.tools.len() + i.more_tools,
+                })
+            })
+        })
+        .unwrap_or(Value::Null)
 }
 
 fn reason_from(exclusions: &[Exclusion]) -> SwitchReason {
@@ -883,6 +1666,363 @@ fn reason_from(exclusions: &[Exclusion]) -> SwitchReason {
     } else {
         SwitchReason::Error
     }
+}
+
+/// Why routing passed over the accounts ranked ahead of `position`: the first reason of the
+/// nearest one that could not run. `None` for the first account, or when every account ahead
+/// could run (a turn started further down the ranking on purpose).
+fn fallback_reason(decisions: &[CandidateDecision], position: usize) -> Option<String> {
+    decisions
+        .iter()
+        .filter(|d| d.position < position && !d.eligible)
+        .max_by_key(|d| d.position)
+        .and_then(|d| d.exclusions.first())
+        .and_then(|x| serde_json::to_value(x).ok())
+        .and_then(|v| v["reason"].as_str().map(str::to_owned))
+}
+
+/// Accounts routing passed over because of their limits, with the reason (metadata only).
+fn skipped_accounts(decisions: &[CandidateDecision]) -> Vec<Value> {
+    decisions
+        .iter()
+        .filter(|d| !d.eligible)
+        .filter_map(|d| {
+            d.exclusions.iter().find_map(|x| match x {
+                Exclusion::QuotaExhausted {
+                    window,
+                    resets_at_ms,
+                } => Some(json!({
+                    "accountId": d.instance_id, "reason": "out_of_usage",
+                    "window": window, "resetsAt": resets_at_ms,
+                })),
+                Exclusion::OverThreshold {
+                    used_pct,
+                    threshold_pct,
+                } => Some(json!({
+                    "accountId": d.instance_id, "reason": "nearly_used_up",
+                    "usedPct": used_pct.round(), "thresholdPct": threshold_pct,
+                })),
+                Exclusion::CircuitOpen { until_ms } => Some(json!({
+                    "accountId": d.instance_id, "reason": "cooling_down", "until": until_ms,
+                })),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+/// The window and reset time a candidate was passed over for running out, when it was.
+fn quota_exclusion(d: &CandidateDecision) -> Option<(Option<String>, Option<i64>)> {
+    d.exclusions.iter().find_map(|x| match x {
+        Exclusion::QuotaExhausted {
+            window,
+            resets_at_ms,
+        } => Some((window.clone(), *resets_at_ms)),
+        _ => None,
+    })
+}
+
+/// Marks `inst` out after a quota error from it: the block every later selection sees, with
+/// the best reset time known. Recorded on the first such error, whether or not the turn may
+/// have done work, so the next turn never goes to an account that just said it is out.
+fn record_quota_error(inner: &mut Inner, inst: &ProviderInstance, err: &ProviderError, now: i64) {
+    let u = inner.state.usage_mut(inst);
+    let trial_used = u.hard_block.is_some();
+    // An estimate read from error text never replaces a reading the provider
+    // gave exactly; with no time at all, the stored window's own reset is used.
+    use crate::limits::ResetSource;
+    // An error that names no window (Codex's "usage limit") is the window the
+    // provider's own rate-limit report shows used up.
+    let (window_id, window_kind) = match &err.window_id {
+        Some(w) => (Some(w.clone()), err.window_kind),
+        None => match u.used_up_window(now) {
+            Some((w, k)) => (Some(w), Some(k)),
+            None => (None, err.window_kind),
+        },
+    };
+    let stored = u.stored_reset_for(window_id.as_deref(), window_kind, now);
+    let parsed = err
+        .resets_at_ms
+        .filter(|r| *r > now)
+        .map(|r| (r, err.reset_source.unwrap_or(ResetSource::Exact)));
+    // The block this error replaces may already hold the provider's exact time.
+    let held = u.hard_block.as_ref().and_then(|b| {
+        b.resets_at_ms
+            .filter(|r| *r > now && b.reset_source == Some(ResetSource::Exact))
+            .map(|r| (r, ResetSource::Exact))
+    });
+    let stored = match (stored, held) {
+        (Some((r, ResetSource::Exact)), _) => Some((r, ResetSource::Exact)),
+        (_, Some(h)) => Some(h),
+        (other, None) => other,
+    };
+    let (resets, source) = match (parsed, stored) {
+        (Some((r, ResetSource::Exact)), _) => (Some(r), ResetSource::Exact),
+        (Some(_), Some((r, ResetSource::Exact))) => (Some(r), ResetSource::Exact),
+        (Some((r, src)), _) => (Some(r), src),
+        (None, Some((r, src))) => (Some(r), src),
+        (None, None) => (None, ResetSource::Unknown),
+    };
+    let last_trial = u.hard_block.as_ref().and_then(|b| b.last_trial_ms);
+    u.record_quota_error(window_id, window_kind, err.model.clone(), resets, now);
+    if let Some(b) = &mut u.hard_block {
+        b.recovery_trial_used = trial_used;
+        b.reset_source = Some(source);
+        b.last_trial_ms = last_trial;
+    }
+}
+
+/// About how many tokens `text` is, rounded up: four ASCII characters a token, and one token
+/// for every other character (CJK text runs near one token a character).
+fn estimate_tokens(text: &str) -> u64 {
+    let (ascii, other) = text.chars().fold((0u64, 0u64), |(a, o), c| {
+        if c.is_ascii() {
+            (a + 1, o)
+        } else {
+            (a, o + 1)
+        }
+    });
+    (ascii.div_ceil(4) + other).max(1)
+}
+
+/// A reply with no content, as an out-of-quota agent may return in place of an error: once
+/// invisible characters ([`invisible`]: controls, every format character, Hangul and Braille
+/// blanks) and ANSI escape sequences, bare code-fence lines
+/// (a fence marker with at most a language tag) and empty `<think>`/`<thinking>` blocks are
+/// taken out, nothing but whitespace, or a JSON value with nothing to read ([`blank`]). A
+/// fenced block holding only whitespace is empty too: the fences are all it says.
+fn contentless(output: &str) -> bool {
+    let mut text: String = without_ansi_escapes(output)
+        .chars()
+        .filter(|c| !invisible(*c))
+        .collect();
+    text = without_empty_think_blocks(&text);
+    let text: String = text
+        .lines()
+        .filter(|l| !bare_fence(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    text.is_empty() || serde_json::from_str::<Value>(text).is_ok_and(|v| blank(&v))
+}
+
+/// Every Unicode format character (general category Cf, Unicode 15.1), as inclusive ranges.
+pub(crate) const FORMAT_CHARS: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{202A}', '\u{202E}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{2066}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
+/// Characters that draw as nothing though they are not format characters: the combining
+/// grapheme joiner, the Hangul fillers and the Braille blank.
+pub(crate) const BLANK_CHARS: &[char] = &[
+    '\u{034F}', '\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}', '\u{2800}',
+];
+
+/// A character a reader cannot see: a control character other than whitespace (NUL, ESC), a
+/// format character, or a blank one.
+fn invisible(c: char) -> bool {
+    (c.is_control() && !c.is_whitespace())
+        || FORMAT_CHARS.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c))
+        || BLANK_CHARS.contains(&c)
+}
+
+/// `text` without terminal escape sequences: CSI (`ESC [`, parameter and intermediate bytes,
+/// then a final byte, as in a colour reset `\u{1b}[0m`), OSC (`ESC ]` up to BEL or `ESC \`,
+/// as in a window title) and a charset designation (`ESC (` and one ASCII byte, as in
+/// `ESC (B`). A CSI cut short ends at the first byte that cannot belong to it, so the text
+/// after it is kept; an OSC that meets another ESC or a line end before its end is left as
+/// text. A lone ESC is left for [`invisible`]. One forward pass: each OSC reads only up to
+/// where it stops.
+fn without_ansi_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if c != '\u{1b}' {
+            out.push(c);
+            rest = after;
+            continue;
+        }
+        let mut next = after.chars();
+        match (next.next(), next.next()) {
+            (Some('['), _) => {
+                let body = &after[1..];
+                let params = body
+                    .find(|c: char| !('\u{20}'..='\u{3f}').contains(&c))
+                    .unwrap_or(body.len());
+                let tail = &body[params..];
+                rest = match tail.chars().next() {
+                    Some(f) if ('@'..='~').contains(&f) => &tail[1..],
+                    _ => tail,
+                };
+            }
+            (Some(']'), _) => {
+                let body = &after[1..];
+                let stop = body.find(['\u{7}', '\u{1b}', '\n']);
+                let end = stop.and_then(|i| match body.as_bytes()[i] {
+                    0x07 => Some(i + 1),
+                    0x1b if body.as_bytes().get(i + 1) == Some(&b'\\') => Some(i + 2),
+                    _ => None,
+                });
+                if let Some(end) = end {
+                    rest = &body[end..];
+                } else {
+                    out.push(c);
+                    rest = after;
+                }
+            }
+            (Some('(' | ')' | '*' | '+'), Some('\u{20}'..='\u{7e}')) => rest = &after[2..],
+            _ => {
+                out.push(c);
+                rest = after;
+            }
+        }
+    }
+    out
+}
+
+/// `text` without `<think>…</think>` and `<thinking>…</thinking>` blocks (any case) that hold
+/// only whitespace, nested ones included, in one pass: a closing tag drops the matching open
+/// tag when only whitespace lies between them in what is kept so far.
+fn without_empty_think_blocks(text: &str) -> String {
+    const TAGS: [(&str, &str); 2] = [("<think>", "</think>"), ("<thinking>", "</thinking>")];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'scan: while let Some(c) = rest.chars().next() {
+        if c == '<' {
+            for (open, close) in TAGS {
+                let closes = rest
+                    .as_bytes()
+                    .get(..close.len())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(close.as_bytes()));
+                if !closes {
+                    continue;
+                }
+                let kept = out.trim_end().len();
+                let opened = kept >= open.len()
+                    && out.as_bytes()[kept - open.len()..kept]
+                        .eq_ignore_ascii_case(open.as_bytes());
+                if opened {
+                    out.truncate(kept - open.len());
+                    rest = &rest[close.len()..];
+                    continue 'scan;
+                }
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// A line that is only a code-fence marker (three or more backticks or tildes) with at most a
+/// language tag: "```", "```rust", "~~~". A fence with code on the same line is content.
+fn bare_fence(line: &str) -> bool {
+    let l = line.trim();
+    let Some(mark) = l.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+        return false;
+    };
+    let tag = l.trim_start_matches(mark);
+    l.len() - tag.len() >= 3
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '.' | '#'))
+}
+
+/// A JSON value with nothing to read: null, a blank string, or a list of such, in any
+/// nesting. A bare `null` or `[]` reply says nothing (no question was named), unlike a field
+/// set to them. An object has nothing to read only when it is `{}` or a text holder whose
+/// text is blank (`{"text": ""}`, `{"result": null}`, `{"content": []}`, `[{"type": "text",
+/// "text": ""}]`): any other field set to `null` or `[]` is a structured answer of "none" (a
+/// review's `{"verdict": null, "findings": []}`), and any other field (`{"type": "bug"}`)
+/// says something, so the caller reads it.
+fn blank(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(t) => t.trim().is_empty(),
+        Value::Array(a) => a.iter().all(blank),
+        Value::Object(m) => {
+            let part = m.contains_key("text")
+                || m.contains_key("content")
+                || m.get("type").is_some_and(|t| t == "text");
+            m.iter()
+                .all(|(k, v)| (part && k == "type") || blank_field(k, v))
+        }
+        Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// An object's field `key` with nothing to read: a blank string, or a list or an object of
+/// nothing to read. `null`, `[]` and `{}` are an answer of "none" (`{"issues": {}}` as much as
+/// `{"issues": []}`), except in a text holder (`text`, `content`, `result`), where they are
+/// text that is not there.
+fn blank_field(key: &str, v: &Value) -> bool {
+    let holder = matches!(key, "text" | "content" | "result");
+    match v {
+        Value::Array(a) if a.is_empty() => holder,
+        Value::Object(m) if m.is_empty() => holder,
+        Value::Null => holder,
+        other => blank(other),
+    }
+}
+
+/// Whether a candidate was passed over for its limits: out of usage or nearly used up.
+fn limits_exclusion(d: &CandidateDecision) -> bool {
+    d.exclusions.iter().any(|x| {
+        matches!(
+            x,
+            Exclusion::QuotaExhausted { .. } | Exclusion::OverThreshold { .. }
+        )
+    })
+}
+
+/// The record of work moving off a used-up account: account ids, model, window and reset time
+/// only (never an account label or email).
+fn fell_back_event(
+    e: &Episode,
+    from: &CandidateDecision,
+    to: &Selection,
+    mode: &str,
+) -> ProviderEvent {
+    let quota = quota_exclusion(from);
+    // Why the work left: the account ran out, or its usage passed the switching threshold.
+    let reason = if quota.is_some() {
+        "out_of_usage"
+    } else {
+        "nearly_used_up"
+    };
+    let (window, resets_at) = quota.unwrap_or_default();
+    ProviderEvent::new(
+        ev::QUOTA_FELL_BACK,
+        json!({
+            "workflowId": e.workflow_id, "role": e.role, "mode": mode,
+            "fromAccountId": from.instance_id, "fromModel": from.model, "fromReason": reason,
+            "toAccountId": to.instance_id, "toModel": to.model, "toPosition": to.position,
+            "window": window, "resetsAt": resets_at,
+            "chainId": e.chain_id, "chainRevision": e.chain_revision,
+        }),
+    )
+    .tag(ev::TAG_WORKFLOW, e.workflow_id.as_str())
+    .tag(ev::TAG_INSTANCE, to.instance_id.as_str())
 }
 
 fn exclusion_label(e: &Exclusion) -> String {
@@ -919,11 +2059,84 @@ fn exclusion_label(e: &Exclusion) -> String {
         } => {
             format!("{used_pct:.0}% used (threshold {threshold_pct:.0}%)")
         }
-        other => serde_json::to_value(other)
-            .ok()
-            .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_else(|| "unavailable".into()),
+        Exclusion::UnknownInstance => "unknown_instance".into(),
+        Exclusion::Removed => "removed".into(),
+        Exclusion::Disabled => "disabled".into(),
+        Exclusion::SignOutPending => "sign_out_pending".into(),
+        Exclusion::AuthRequired => "auth_required".into(),
+        Exclusion::UnknownDriver => "unknown_driver".into(),
+        Exclusion::ModelNotServed => "model_not_served".into(),
+        Exclusion::CannotRun { .. } => "cannot_run".into(),
+        Exclusion::ContextTooSmall {
+            needed_tokens,
+            window_tokens,
+        } => format!(
+            "the prompt needs about {needed_tokens} tokens; its context holds {window_tokens}"
+        ),
+        Exclusion::ModelUnavailable { until_ms } => {
+            format!("model unavailable until {}", rfc3339(*until_ms))
+        }
     }
+}
+
+/// How a candidate kept out by an exclusion can come back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    /// It passes on its own: a used-up window resets, a circuit closes, a model set aside
+    /// returns.
+    OnItsOwn,
+    /// A person clears it: signs in, raises the budget, switches the account on, installs or
+    /// repairs its tool.
+    Person,
+    /// Not for this turn: the account is gone or unknown, cannot serve the role, model, tier
+    /// or restrictions, is signing out, gives way to its vendor's subscription, or is too
+    /// small for the prompt.
+    Never,
+}
+
+/// Every exclusion kind in exactly one [`Recovery`] group. No catch-all arm: a new kind does
+/// not compile until it is placed.
+fn recovery(x: &Exclusion) -> Recovery {
+    match x {
+        Exclusion::QuotaExhausted { .. }
+        | Exclusion::OverThreshold { .. }
+        | Exclusion::CircuitOpen { .. }
+        | Exclusion::ModelUnavailable { .. } => Recovery::OnItsOwn,
+        Exclusion::AuthRequired
+        | Exclusion::BudgetDenied { .. }
+        | Exclusion::Disabled
+        | Exclusion::CannotRun { .. } => Recovery::Person,
+        Exclusion::UnknownInstance
+        | Exclusion::Removed
+        | Exclusion::SignOutPending
+        | Exclusion::UnknownDriver
+        | Exclusion::RoleDenied { .. }
+        | Exclusion::ModelNotServed
+        | Exclusion::TierIncompatible { .. }
+        | Exclusion::ActiveSubscriptionHasQuota { .. }
+        | Exclusion::RestrictionsUnenforced
+        | Exclusion::ContextTooSmall { .. } => Recovery::Never,
+    }
+}
+
+/// Whether the engine waits on this candidate to come back: it ran out or tripped, and
+/// nothing but its limits keeps it out (the accounts a suspension lists in `waiting_on`).
+fn waits_on_reset(d: &CandidateDecision) -> bool {
+    let limited = d.exclusions.iter().any(|x| {
+        matches!(
+            x,
+            Exclusion::QuotaExhausted { .. } | Exclusion::CircuitOpen { .. }
+        )
+    });
+    let only_limits = d.exclusions.iter().all(|x| {
+        matches!(
+            x,
+            Exclusion::QuotaExhausted { .. }
+                | Exclusion::CircuitOpen { .. }
+                | Exclusion::OverThreshold { .. }
+        )
+    });
+    limited && only_limits
 }
 
 fn suspension(
@@ -933,7 +2146,44 @@ fn suspension(
     proposed: Option<Selection>,
     now: i64,
 ) -> Suspension {
-    let next = decisions.iter().filter_map(|d| d.next_eligible_at_ms).min();
+    // Candidates whose window is too small for the prompt: (needed, window). Whatever else
+    // keeps them out, coming back would not make the prompt fit.
+    let size = |d: &CandidateDecision| {
+        d.exclusions.iter().find_map(|x| match x {
+            Exclusion::ContextTooSmall {
+                needed_tokens,
+                window_tokens,
+            } => Some((*needed_tokens, *window_tokens)),
+            _ => None,
+        })
+    };
+    // The most any too-small candidate needed, and the largest window among them.
+    let too_small = decisions
+        .iter()
+        .filter_map(size)
+        .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
+    // A candidate kept out only by what passes on its own (a used up window, a tripped circuit,
+    // a model set aside for a while) gives the retry time, and one that a person can also clear
+    // (a sign-in, a budget raise) still holds the prompt. A too-small one is neither. With none
+    // of them, the prompt is too big for every model that could run it.
+    let passes = |x: &Exclusion| recovery(x) == Recovery::OnItsOwn;
+    let person_clears = |x: &Exclusion| recovery(x) == Recovery::Person;
+    let next = decisions
+        .iter()
+        .filter(|d| d.exclusions.iter().all(passes))
+        .filter_map(|d| d.next_eligible_at_ms)
+        .min();
+    let recoverable = decisions
+        .iter()
+        .any(|d| d.exclusions.iter().all(|x| passes(x) || person_clears(x)));
+    // Too small for every model that could run it: the sizes travel with the reason.
+    let too_small_for_all =
+        too_small.filter(|_| reason == "all_candidates_unavailable" && !recoverable);
+    let reason = if too_small_for_all.is_some() {
+        CONTEXT_TOO_SMALL
+    } else {
+        reason
+    };
     let parts: Vec<String> = decisions
         .iter()
         .map(|d| {
@@ -950,67 +2200,176 @@ fn suspension(
             )
         })
         .collect();
-    let lead = match reason {
-        "approval_required" => format!(
-            "Switching is set to ask first in chain `{chain_id}`; approve {} with an explicit switch.",
-            proposed
-                .as_ref()
-                .map(|p| format!("`{}`", p.instance_id))
-                .unwrap_or_else(|| "a target".into())
-        ),
-        "pinned_never_switch" => format!(
-            "Chain `{chain_id}` is pinned (never switch) and its current account cannot run."
-        ),
-        _ => format!("All candidates in chain `{chain_id}` are unavailable."),
+    let lead = if let Some((needed, largest)) = too_small_for_all {
+        format!(
+            "The prompt needs about {needed} tokens but the largest available model in chain \
+             `{chain_id}` holds {largest}: shorten the prompt or rank a larger-window model by \
+             name in Settings → AI accounts → Roles."
+        )
+    } else {
+        match reason {
+            "approval_required" => format!(
+                "Switching is set to ask first in chain `{chain_id}`; approve {} with an explicit switch.",
+                proposed
+                    .as_ref()
+                    .map(|p| format!("`{}`", p.instance_id))
+                    .unwrap_or_else(|| "a target".into())
+            ),
+            SWITCH_OFFERED => format!(
+                "The current account in chain `{chain_id}` is out of usage; switch to {} to continue.",
+                proposed
+                    .as_ref()
+                    .map(|p| format!("`{}`", p.instance_id))
+                    .unwrap_or_else(|| "the next account".into())
+            ),
+            WEAKER_MODEL_ONLY => format!(
+                "Only a much weaker model is left in chain `{chain_id}`: {}. Tamma will not use it \
+                 without you. To let it do this work, rank it by name for this role in Settings → \
+                 Agents → Roles; or wait for a stronger account to come back, then try again.",
+                proposed
+                    .as_ref()
+                    .map(|p| if p.model.is_empty() {
+                        format!("`{}` on its default model", p.instance_id)
+                    } else {
+                        format!("`{}` on `{}`", p.instance_id, p.model)
+                    })
+                    .unwrap_or_else(|| "a weak model".into())
+            ),
+            "pinned_never_switch" => format!(
+                "Chain `{chain_id}` is pinned (never switch) and its current account cannot run."
+            ),
+            _ => format!("All candidates in chain `{chain_id}` are unavailable."),
+        }
     };
-    let action = "Redeem a reset credit, raise the budget, add or re-authenticate an account, or switch manually.";
+    let action = if reason == CONTEXT_TOO_SMALL {
+        ""
+    } else {
+        " Redeem a reset credit, raise the budget, add or re-authenticate an account, or switch manually."
+    };
     let when = next
         .map(|n| format!(" Next eligible retry: {}.", rfc3339(n)))
         .unwrap_or_default();
+    let mut waiting_on: Vec<String> = Vec::new();
+    // A question for the person never resumes on its own when an account comes back.
+    if !matches!(
+        reason,
+        "approval_required" | SWITCH_OFFERED | WEAKER_MODEL_ONLY | CONTEXT_TOO_SMALL
+    ) {
+        for d in decisions {
+            if waits_on_reset(d) && !waiting_on.contains(&d.instance_id) {
+                waiting_on.push(d.instance_id.clone());
+            }
+        }
+    }
     Suspension {
         reason: reason.into(),
-        detail: format!("{lead} {}.{when} {action}", parts.join(" | ")),
+        detail: format!("{lead} {}.{when}{action}", parts.join(" | ")),
         next_eligible_at_ms: next,
         proposed,
         decisions: decisions.to_vec(),
         at_ms: now,
+        waiting_on,
+        offer_id: None,
+        max_output_tokens: None,
     }
 }
 
+/// The role a turn is recorded under: the role that does its step, else its routing role.
+fn recorded_role(spec: &TurnSpec) -> String {
+    crate::turn_usage::canonical_role(spec.place.step_role.as_deref().or(spec.role.as_deref()))
+}
+
+/// The usage record's [`crate::turn_usage::TurnTrace`]: where the turn sat in its run and how
+/// it was routed, leaving out what is empty or usual.
+fn turn_trace(
+    spec: &TurnSpec,
+    d: &Dispatch,
+    record: &crate::turn_usage::TurnUsageRecord,
+) -> crate::turn_usage::TurnTrace {
+    let routing = crate::turn_usage::canonical_role(spec.role.as_deref());
+    let nonempty = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+    crate::turn_usage::TurnTrace {
+        live_turn_id: nonempty(&spec.place.live_turn_id),
+        sub_thread_id: nonempty(&spec.place.sub_thread_id),
+        stage_id: nonempty(&spec.stage_id),
+        step_id: nonempty(&spec.place.step_id),
+        routing_role: (recorded_role(spec) != routing).then(|| routing.clone()),
+        work_role: crate::roles::work_role_of(&routing).map(|w| w.id.to_owned()),
+        requested_model: (!d.selection.model.is_empty() && d.selection.model != record.model)
+            .then(|| d.selection.model.clone()),
+        resumed: d
+            .request
+            .native_thread_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        rank_position: (d.selection.position > 0).then_some(d.selection.position),
+        fallback_reason: d.fallback_reason.clone(),
+        person_wait_ms: (d.person_wait_ms > 0).then_some(d.person_wait_ms),
+    }
+}
+
+/// `COST.TURN.RECORDED` for one turn's usage record, tagged with its account, run and project.
+fn usage_recorded(
+    record: &crate::turn_usage::TurnUsageRecord,
+    spec: &TurnSpec,
+    inst: &ProviderInstance,
+) -> ProviderEvent {
+    let mut recorded = ProviderEvent::new(ev::TURN_USAGE_RECORDED, json!(record))
+        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+    if let Some(run) = &record.run_id {
+        recorded = recorded.tag(ev::TAG_WORKFLOW, run.clone());
+    }
+    if let Some(p) = &spec.project_id {
+        recorded = recorded.tag(ev::TAG_PROJECT, p.clone());
+    }
+    recorded
+}
+
 /// The structured fail-closed error for a restricted turn no account can enforce.
-/// Run history for one completed turn: the role, the work role it belongs to, and the account
-/// and model that actually did it (and its place in the ranking). Metadata only.
+/// Run history for one completed turn: the role, the work role it belongs to, the account
+/// that did it (and its place in the ranking) and its models by kind. Metadata only.
 fn role_resolved_event(
     spec: &TurnSpec,
     d: &Dispatch,
     inst: &ProviderInstance,
-    actual_model: &str,
-    reviewer_independence: Option<crate::roles::ReviewerIndependence>,
+    models: &crate::model_kinds::TurnModels,
+    review: Option<crate::roles::IndependenceCheck>,
+    reviewer_model_listed: Option<bool>,
 ) -> ProviderEvent {
-    let role = crate::turn_usage::canonical_role(spec.role.as_deref());
+    let routing = crate::turn_usage::canonical_role(spec.role.as_deref());
+    let role = recorded_role(spec);
     let mut e = ProviderEvent::new(
         ev::ROLE_RESOLVED,
         json!({
             "workflowId": spec.workflow_id,
             "runId": spec.run_id,
             "role": role,
-            "workRole": crate::roles::work_role_of(&role).map(|w| w.id),
+            "workRole": crate::roles::work_role_of(&routing).map(|w| w.id),
             "accountId": inst.instance_id,
             "provider": inst.driver.display_provider(),
-            "model": actual_model,
+            "requestedModel": models.requested,
+            "resolvedModel": models.resolved,
+            "actualModel": models.reported,
             "rankPosition": d.selection.position,
             "fellBack": d.selection.position > 0,
-            "reviewer_independence": reviewer_independence,
+            "reviewer_independence": review.map(|r| r.independence),
+            "reviewer_independence_basis": review.map(|r| r.basis),
+            "reviewer_independence_failed": review.map(|r| r.failed),
+            "reviewer_model_listed": reviewer_model_listed,
         }),
-    )
-    .tag(
-        ev::TAG_WORKFLOW,
-        spec.run_id
-            .clone()
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| spec.workflow_id.clone()),
-    )
-    .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+    );
+    if role != routing {
+        e.payload["routingRole"] = json!(routing);
+    }
+    e = e
+        .tag(
+            ev::TAG_WORKFLOW,
+            spec.run_id
+                .clone()
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| spec.workflow_id.clone()),
+        )
+        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
     if let Some(p) = &spec.project_id {
         e = e.tag(ev::TAG_PROJECT, p.clone());
     }
@@ -1038,6 +2397,202 @@ fn sel_of(d: &CandidateDecision) -> Selection {
 }
 
 impl HubState {
+    fn take_claude_watermark(&mut self, account: &str, session: &str) -> Option<Micros> {
+        let sessions = self.claude_cost_totals.get_mut(account)?;
+        let total = sessions.remove(session);
+        if sessions.is_empty() {
+            self.claude_cost_totals.remove(account);
+        }
+        total
+    }
+
+    fn prune_claude_watermarks(&mut self, inst: &ProviderInstance, latest: Option<&str>) {
+        const MAX_SESSIONS_PER_ACCOUNT: usize = 256;
+        let account = inst.instance_id.fold_key();
+        let Some(sessions) = self.claude_cost_totals.get_mut(&account) else {
+            return;
+        };
+        let live: std::collections::BTreeSet<_> = self
+            .lineages
+            .values()
+            .filter_map(|lineage| {
+                lineage.compatible_thread(inst.instance_id.as_str(), inst.credential_generation)
+            })
+            .map(|thread| thread.native_thread_id.as_str())
+            .collect();
+        sessions.retain(|session, _| !session.is_empty() && live.contains(session.as_str()));
+        // Keep the just-completed session when the account has more resumable threads
+        // than the cache can hold. Evicted sessions use an estimate on their next turn.
+        if sessions.len() > MAX_SESSIONS_PER_ACCOUNT {
+            let latest = latest.and_then(|session| sessions.remove_entry(session));
+            let limit = MAX_SESSIONS_PER_ACCOUNT - usize::from(latest.is_some());
+            while sessions.len() > limit {
+                sessions.pop_first();
+            }
+            sessions.extend(latest);
+        }
+        if sessions.is_empty() {
+            self.claude_cost_totals.remove(&account);
+        }
+    }
+
+    fn claude_turn_cost(
+        &mut self,
+        dispatch: &Dispatch,
+        outcome: &TurnOutcome,
+        resumable: bool,
+    ) -> Option<Micros> {
+        let inst = &dispatch.ctx.instance;
+        let resumed_session = dispatch
+            .request
+            .native_thread_id
+            .as_deref()
+            .filter(|s| !s.is_empty());
+        let result_session = outcome
+            .native_thread_id
+            .as_deref()
+            .filter(|s| !s.is_empty());
+        let total = outcome.reported_cost_micros;
+        let Some(session) = result_session.or(resumed_session) else {
+            return total;
+        };
+        let account = inst.instance_id.fold_key();
+        if let Some(total) = total.filter(|_| resumable) {
+            self.claude_cost_totals
+                .entry(account)
+                .or_default()
+                .insert(session.to_owned(), total);
+        } else {
+            // A later delta would include a turn whose total we could not retain.
+            self.take_claude_watermark(&account, session);
+        }
+        self.prune_claude_watermarks(inst, Some(session));
+        match resumed_session {
+            None => total,
+            Some(resumed) if resumed == session => total
+                .zip(dispatch.prior_watermark)
+                .and_then(|(total, prev)| total.checked_sub(prev))
+                .filter(|delta| *delta >= 0),
+            // Claude can report a different session after a reset. Seed its baseline.
+            Some(_) => None,
+        }
+    }
+
+    /// Map each ranked account to whether any of its chains is usable by this project.
+    fn account_rankings(&self, project: Option<&str>) -> BTreeMap<String, bool> {
+        let mut ranked = BTreeMap::new();
+        for chain in self.chains.chains.values() {
+            let usable =
+                project.is_none_or(|p| chain.scope.project.as_deref().is_none_or(|cp| cp == p));
+            for entry in &chain.entries {
+                *ranked
+                    .entry(entry.instance_id.to_ascii_lowercase())
+                    .or_default() |= usable;
+            }
+        }
+        ranked
+    }
+
+    /// Whether `id` is still the very account some work was started for: the same add (nonce)
+    /// and the same credentials. Late work of a removed account, or of credentials since
+    /// replaced, must not touch what is there now.
+    fn same_account(&self, id: &str, credential_generation: u64, nonce: &str) -> bool {
+        self.registry.live(id).is_ok_and(|i| {
+            i.credential_generation == credential_generation && i.instance_nonce == nonce
+        })
+    }
+
+    /// Drops everything kept for a removed account, so a new account that reuses its id starts
+    /// clean: usage and limits, a remembered ACP sign-in, its places in rankings and project
+    /// orders (and rules naming it), routing that points at it, and native sessions it could
+    /// resume. Work it authored is no longer attributed to the id (a reviewer can't claim to be
+    /// independent of an author it can't find). Returns the chain events to emit.
+    fn forget_account(&mut self, inst: &ProviderInstance) -> Vec<ProviderEvent> {
+        let id = inst.instance_id.as_str();
+        let fold = inst.instance_id.fold_key();
+        let is = |other: &str| other.eq_ignore_ascii_case(id);
+        self.usage.remove(&fold);
+        self.claude_cost_totals.remove(&fold);
+        self.verified_acp_logins.remove(&fold);
+        self.credits.by_command.retain(|_, r| !is(&r.instance_id));
+
+        let names_it = |rule: &String| {
+            rule.split_once('#')
+                .map(|(_, account)| account.strip_suffix("#default").unwrap_or(account))
+                .is_some_and(is)
+        };
+        let mut changed: Vec<(String, Option<ProviderChain>)> = Vec::new();
+        for (chain_id, chain) in &mut self.chains.chains {
+            let before = chain.clone();
+            chain.entries.retain(|e| !is(&e.instance_id));
+            if let Some(rules) = chain.policy.role_models.as_mut() {
+                rules.allow.retain(|r| !names_it(r));
+                rules.deny.retain(|r| !names_it(r));
+            }
+            if *chain != before {
+                changed.push((chain_id.clone(), Some(chain.clone())));
+            }
+        }
+        if let Some(rules) = self.chains.default_policy.role_models.as_mut() {
+            rules.allow.retain(|r| !names_it(r));
+            rules.deny.retain(|r| !names_it(r));
+        }
+        // An account added again later under this id is a new account: offer it again.
+        for offered in self.chains.role_offers.values_mut() {
+            offered.remove(&fold);
+        }
+        self.chains.roles_appended.retain(|a| !is(&a.instance_id));
+        for (chain_id, chain) in &mut changed {
+            if chain.as_ref().is_some_and(|c| c.entries.is_empty()) {
+                self.chains.chains.remove(chain_id.as_str());
+                *chain = None;
+            }
+        }
+        if !changed.is_empty() {
+            self.chains.revision += 1;
+        }
+
+        // Routing: never continue on, wait for, or count as an author an account that is gone.
+        let gone = format!("removed:{}", inst.instance_nonce);
+        for route in self.routes.values_mut() {
+            if route.current.as_ref().is_some_and(|c| is(&c.instance_id)) {
+                route.current = None;
+                route.via_failover = false;
+                route.manual_model = false;
+            }
+            for author in &mut route.review_authors {
+                if is(author) {
+                    author.clone_from(&gone);
+                }
+            }
+            if let Some(suspended) = route.suspended.as_mut() {
+                suspended.waiting_on.retain(|w| !is(w));
+                if suspended
+                    .proposed
+                    .as_ref()
+                    .is_some_and(|p| is(&p.instance_id))
+                {
+                    suspended.proposed = None;
+                }
+            }
+        }
+        // Native sessions belong to the removed account; never resume them on a new one.
+        for lineage in self.lineages.values_mut() {
+            lineage.threads.retain(|t| !is(&t.instance_id));
+        }
+
+        let revision = self.chains.revision;
+        changed
+            .into_iter()
+            .map(|(chain_id, chain)| {
+                ProviderEvent::new(
+                    ev::CHAIN_UPDATED,
+                    json!({"chainId": chain_id, "revision": revision, "chain": chain, "tiers": self.chains.tiers}),
+                )
+            })
+            .collect()
+    }
+
     fn usage_mut(&mut self, inst: &ProviderInstance) -> &mut UsageState {
         self.usage
             .entry(inst.instance_id.fold_key())
@@ -1050,9 +2605,52 @@ impl HubState {
             .or_insert_with(|| Lineage::new(wf))
     }
 
+    fn check_lineage_project(&self, wf: &str, project_id: Option<&str>) -> Result<(), HubError> {
+        let target_project = project_id.filter(|p| !p.is_empty());
+        if let Some(existing) = self.lineages.get(wf) {
+            if existing.project_id.is_some() && existing.project_id.as_deref() != target_project {
+                return Err(HubError::conflict(
+                    "workflow lineage belongs to another project",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn lineage_mut_for_project(
+        &mut self,
+        wf: &str,
+        project_id: Option<&str>,
+    ) -> Result<&mut Lineage, HubError> {
+        self.check_lineage_project(wf, project_id)?;
+        let target_project = project_id.filter(|p| !p.is_empty()).map(str::to_owned);
+        if let Some(existing) = self.lineages.get(wf) {
+            if existing.project_id.is_none() && target_project.is_some() {
+                // Never adopt unowned legacy lineage into a project; start an isolated lineage
+                // for this project if legacy history already exists.
+                let has_legacy_history = !existing.runs.is_empty()
+                    || !existing.threads.is_empty()
+                    || !existing.handoffs.is_empty();
+                if has_legacy_history {
+                    let mut fresh = Lineage::new(wf);
+                    fresh.project_id = target_project;
+                    self.lineages.insert(wf.to_owned(), fresh);
+                    return Ok(self.lineage_mut(wf));
+                }
+            }
+        }
+        let lineage = self.lineage_mut(wf);
+        if lineage.project_id.is_none() {
+            lineage.project_id = target_project;
+        }
+        Ok(lineage)
+    }
+
     fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
         let u = self.usage.get(&inst.instance_id.fold_key());
-        if u.is_some_and(|u| u.hard_block.is_some()) {
+        if u.is_some_and(|u| u.cannot_run.is_some()) {
+            "cannot_run"
+        } else if u.is_some_and(|u| u.hard_block.is_some()) {
             "exhausted"
         } else if u.is_some_and(|u| u.circuit_open_until(now).is_some()) {
             "cooldown"
@@ -1095,6 +2693,7 @@ impl HubState {
             "billing": inst.billing,
             "credentialGeneration": inst.credential_generation,
             "stale": u.is_some_and(|u| u.stale),
+            "limits": u.map(|u| crate::limits::status(u, &inst.plan_limits, now)),
         })
     }
 
@@ -1114,6 +2713,82 @@ impl HubState {
         ProviderEvent::new(ty, payload).tag(ev::TAG_INSTANCE, inst.instance_id.as_str())
     }
 
+    /// Posts the "out" notice once when an account runs out and the "back" notice once when it
+    /// comes back (de-duplicated by account and window), and records a detected reset with how
+    /// it was detected. Metadata only.
+    fn limit_notices(
+        &mut self,
+        inst: &ProviderInstance,
+        reset: Option<(crate::limits::ResetDetection, Option<String>, Option<i64>)>,
+        recovered: bool,
+        now: i64,
+    ) -> Vec<ProviderEvent> {
+        use crate::limits::LimitState;
+        let Some(u) = self.usage.get_mut(&inst.instance_id.fold_key()) else {
+            return Vec::new();
+        };
+        let status = crate::limits::status(u, &inst.plan_limits, now);
+        let key = status.window_id.clone().unwrap_or_else(|| "any".into());
+        let mut post_out = false;
+        let mut post_back = false;
+        if status.state == LimitState::Out {
+            match u.notices.out.as_deref() {
+                // One outage: an unnamed "out" that a later reading names is the same outage.
+                Some(o) if o == key || o == "any" || key == "any" => {
+                    if o == "any" {
+                        u.notices.out = Some(key);
+                    }
+                }
+                _ => {
+                    u.notices.out = Some(key);
+                    post_out = true;
+                }
+            }
+            u.notices.near = None;
+        } else {
+            // "Back" only ends an announced outage, and only when the account is known to run:
+            // usable (ok or nearly used up) or a verified recovery. A reading that merely
+            // expired (unknown) is not "back".
+            let usable = matches!(status.state, LimitState::Ok | LimitState::Near);
+            if u.notices.out.is_some() && (usable || recovered) {
+                u.notices.out = None;
+                post_back = true;
+            }
+            // Nearly used up is a badge, never a notice.
+            u.notices.near = (status.state == LimitState::Near).then_some(key);
+        }
+        let mut out = Vec::new();
+        if let Some((how, window, expected)) = &reset {
+            out.push(self.account_event(
+                ev::LIMIT_RESET_DETECTED,
+                inst,
+                now,
+                json!({
+                    "windowId": window,
+                    "detection": how,
+                    "expectedResetsAt": expected,
+                    "detectedAt": now,
+                }),
+            ));
+        }
+        if post_out || post_back {
+            out.push(self.account_event(
+                ev::LIMIT_NOTICE,
+                inst,
+                now,
+                json!({
+                    "notice": if post_out { "out" } else { "back" },
+                    "window": status.window,
+                    "windowId": status.window_id,
+                    "resetsAt": status.resets_at_ms,
+                    "resetSource": status.source,
+                    "detection": reset.as_ref().map(|(how, _, _)| *how),
+                }),
+            ));
+        }
+        out
+    }
+
     /// Current account status by id (`removed` for tombstones / unknown ids).
     fn status_of(&self, id: &str, now: i64) -> &'static str {
         match self.registry.get(id) {
@@ -1129,28 +2804,78 @@ impl HubState {
             .map(|i| self.account_event(ev::QUOTA_UPDATED, i, now, json!({})))
     }
 
-    /// A threshold can favor another company or a paid key. Within a company, only the
-    /// first runnable subscription account participates in that comparison.
+    /// A threshold can favor another company or a paid key. A company's subscription accounts
+    /// are compared together, in ranking order, at the company's earliest place: its first
+    /// runnable candidate, or `running` (the account the turn runs on, which is not a
+    /// candidate) when that ranks earlier. An account past its threshold ranks behind every
+    /// same-company account under it, and only after those does the ranking fall to another
+    /// company. An account near its limit takes no work while a sibling has room.
+    ///
+    /// A threshold never trades a model for a weaker one ([`Standing`], by position in
+    /// `standing`): an eligible candidate is passed over when an account that can still run,
+    /// ranked before it (or `staying`, where the turn already runs), stands higher. The turn
+    /// then stays on that account until it really runs out.
     fn preferred<'a>(
         &self,
         candidates: impl Iterator<Item = &'a CandidateDecision>,
+        standing: &[Standing],
+        staying: Option<Standing>,
+        running: Option<(usize, &ProviderInstance)>,
     ) -> Option<&'a CandidateDecision> {
-        let mut accounts = BTreeMap::new();
-        for candidate in candidates.filter(|d| d.hard_eligible()) {
-            let inst = self.registry.get(&candidate.instance_id)?;
-            if inst.billing == Billing::Subscription {
-                let first = accounts
-                    .entry(inst.driver.vendor())
-                    .or_insert(&inst.instance_id);
-                if *first != &inst.instance_id {
-                    continue;
-                }
+        let runnable: Vec<(&CandidateDecision, &ProviderInstance)> = candidates
+            .filter(|d| d.hard_eligible())
+            .map(|d| self.registry.get(&d.instance_id).map(|inst| (d, inst)))
+            .collect::<Option<_>>()?;
+        let subscription = |inst: &ProviderInstance| inst.billing == Billing::Subscription;
+        // Each company's subscription candidates, in ranking order.
+        let mut companies: BTreeMap<_, Vec<&CandidateDecision>> = BTreeMap::new();
+        for (d, inst) in runnable.iter().filter(|(_, inst)| subscription(inst)) {
+            companies.entry(inst.driver.vendor()).or_default().push(d);
+        }
+        // The visiting order: each company's accounts all come in at its earliest place,
+        // counting the running account's place. One past its threshold is not eligible, so it
+        // only keeps the tier floor for the rest.
+        let running = running.filter(|(_, inst)| subscription(inst));
+        let mut order: Vec<&CandidateDecision> = Vec::new();
+        let mut place = |order: &mut Vec<&'a CandidateDecision>, vendor| {
+            if let Some(group) = companies.remove(&vendor) {
+                order.extend(group);
             }
-            if candidate.eligible {
-                return Some(candidate);
+        };
+        for (d, inst) in &runnable {
+            if let Some((_, r)) = running.filter(|(at, _)| *at < d.position) {
+                place(&mut order, r.driver.vendor());
+            }
+            if subscription(inst) {
+                place(&mut order, inst.driver.vendor());
+            } else {
+                order.push(d);
             }
         }
+        let mut floor = staying;
+        for candidate in order {
+            let stands = standing[candidate.position];
+            if candidate.eligible && floor.is_none_or(|f| stands <= f) {
+                return Some(candidate);
+            }
+            floor = Some(floor.map_or(stands, |f| f.min(stands)));
+        }
         None
+    }
+
+    /// The chain a turn routes by, as saved (defaults not filled in, nothing reordered).
+    fn saved_turn_chain<'a>(
+        &'a self,
+        request: &RoutingRequest,
+        fallback: Option<&'a ProviderChain>,
+        strict: bool,
+    ) -> Option<&'a ProviderChain> {
+        // A strict pin's one-entry chain is the whole chain: no role's chain replaces it.
+        if strict {
+            fallback
+        } else {
+            self.chains.resolve(request).or(fallback)
+        }
     }
 
     /// Resolves the effective chain and applies the reviewer-independence order identically for
@@ -1162,13 +2887,33 @@ impl HubState {
         fallback: Option<&ProviderChain>,
         review_authors: &[String],
         review_author_models: &[String],
+        strict: bool,
     ) -> Result<ProviderChain, HubError> {
+        self.resolve_turn_chain_standing(
+            request,
+            fallback,
+            review_authors,
+            review_author_models,
+            strict,
+        )
+        .map(|(chain, _)| chain)
+    }
+
+    /// [`Self::resolve_turn_chain`], with where each entry stands ([`Standing`]) by position.
+    /// An entry is named when the saved ranking names its exact model.
+    fn resolve_turn_chain_standing(
+        &self,
+        request: &RoutingRequest,
+        fallback: Option<&ProviderChain>,
+        review_authors: &[String],
+        review_author_models: &[String],
+        strict: bool,
+    ) -> Result<(ProviderChain, Vec<Standing>), HubError> {
         let mut chain = self
-            .chains
-            .resolve(request)
-            .or(fallback)
+            .saved_turn_chain(request, fallback, strict)
             .cloned()
             .ok_or_else(no_ready_provider)?;
+        let named = named_entries(&chain);
         for entry in &mut chain.entries {
             if entry.model.is_empty() {
                 if let Some(model) = self
@@ -1180,37 +2925,81 @@ impl HubState {
                 }
             }
         }
-        if !review_authors.is_empty() {
+        let is_named = |e: &ChainEntry| names(&named, e);
+        let entries = std::mem::take(&mut chain.entries);
+        chain.entries = if review_authors.is_empty() {
+            crate::roles::fallback_order(&self.registry, entries, is_named)
+        } else {
             let authors = crate::roles::Authors::resolve(
                 &self.registry,
                 review_authors,
                 review_author_models,
             );
             let rules = chain.policy.role_models.clone();
-            chain.entries = crate::roles::reviewer_order(
+            crate::roles::reviewer_order(
                 &self.registry,
-                std::mem::take(&mut chain.entries),
+                entries,
                 &authors,
+                is_named,
                 |account, model| rules.as_ref().is_none_or(|r| r.permits(account, model)),
-            );
-        }
-        Ok(chain)
+            )
+        };
+        let standing = chain
+            .entries
+            .iter()
+            .map(|e| crate::roles::entry_standing(&self.registry, e, names(&named, e)))
+            .collect();
+        Ok((chain, standing))
     }
 
-    /// How independent the selected reviewer is from the authors (`None` for other turns).
-    fn reviewer_independence(
+    /// How independent the reviewer on `account` is from the turn's authors, each side judged
+    /// on its reported model where it has one and its resolved model otherwise (`None` for
+    /// other turns).
+    fn review_check(
+        &self,
+        account: &ProviderInstance,
+        resolved: &str,
+        reported: Option<&str>,
+        spec: &TurnSpec,
+        weak: bool,
+    ) -> Option<crate::roles::IndependenceCheck> {
+        if spec.review_authors.is_empty() {
+            return None;
+        }
+        let check = crate::roles::check_independence(
+            &self.registry,
+            account,
+            resolved,
+            reported,
+            &spec.review_authors,
+            &spec.review_author_models,
+            &spec.review_author_reported_models,
+        );
+        // A weak reviewer is weak whatever its company: independence is never bought with a
+        // weak model, so this comes before the company comparison.
+        Some(if weak {
+            crate::roles::IndependenceCheck {
+                independence: crate::roles::ReviewerIndependence::WeakFallback,
+                ..check
+            }
+        } else {
+            check
+        })
+    }
+
+    /// For a review: whether the selected reviewer runs a model Tamma suggests
+    /// ([`crate::suggestions::listed_model`]); `false` means no suggested model could review
+    /// and the run says so. `None` for other turns.
+    fn reviewer_model_listed(
         &self,
         selection: &Selection,
         review_authors: &[String],
-        review_author_models: &[String],
-    ) -> Option<crate::roles::ReviewerIndependence> {
+    ) -> Option<bool> {
         if review_authors.is_empty() {
             return None;
         }
         let account = self.registry.get(&selection.instance_id)?;
-        let authors =
-            crate::roles::Authors::resolve(&self.registry, review_authors, review_author_models);
-        Some(crate::roles::classify(account, &selection.model, &authors))
+        Some(crate::suggestions::listed_model(account, &selection.model))
     }
 
     /// Account preference (fold keys, best first) for a stage the user gave no order: the
@@ -1247,11 +3036,12 @@ impl HubState {
 
     /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
     fn episode(&mut self, now: i64, inp: &EpisodeInput<'_>) -> Result<Episode, HubError> {
-        let mut chain = self.resolve_turn_chain(
+        let (mut chain, mut standing) = self.resolve_turn_chain_standing(
             inp.request,
             inp.fallback,
             inp.review_authors,
             inp.review_author_models,
+            inp.strict,
         )?;
         // A pinned turn runs on its model first; the configured order follows it as fallback.
         let manual = match inp.pin {
@@ -1271,11 +3061,21 @@ impl HubState {
                             deny_roles: Vec::new(),
                         },
                     );
+                    standing.insert(0, Standing::Known);
                 }
                 Some((target, Some(model)))
             }
             None => inp.manual,
         };
+        // An entry the person picked for this turn is their choice, whatever it is.
+        if let Some((target, model)) = manual {
+            for (s, e) in standing.iter_mut().zip(&chain.entries) {
+                if e.instance_id.eq_ignore_ascii_case(target) && model.is_none_or(|m| e.model == m)
+                {
+                    *s = Standing::Known;
+                }
+            }
+        }
         let revision = self.chains.revision;
         let prev = self.routes.get(inp.workflow_id).cloned();
         let picked = prev.as_ref().is_some_and(|r| r.picked) && inp.manual.is_none();
@@ -1302,7 +3102,20 @@ impl HubState {
             current = None;
         }
         let via_failover = current.is_some() && prev.as_ref().is_some_and(|r| r.via_failover);
+        // Where the work stood before this turn: a question about a weaker model keeps it there.
+        let stood = current.clone();
 
+        // The person's own choices: models the saved ranking names, and this turn's pick or pin.
+        let mut chosen: Vec<(String, Option<String>)> = self
+            .saved_turn_chain(inp.request, inp.fallback, inp.strict)
+            .map(named_entries)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, model)| (id, Some(model)))
+            .collect();
+        if let Some((target, model)) = manual {
+            chosen.push((target.to_ascii_lowercase(), model.map(str::to_owned)));
+        }
         let oracle = StateOracle {
             st: &*self,
             now,
@@ -1312,8 +3125,21 @@ impl HubState {
             max_output_tokens: inp.max_output_tokens,
             excluded: inp.budget_excluded,
             unenforcing: inp.unenforcing,
+            chosen,
         };
-        let plain = evaluate(&self.chains, &chain, inp.request, &oracle, None);
+        // A strict pin is not filtered by any role's policy: the pinned entry is the turn.
+        let unscoped;
+        let eval_request = if inp.strict {
+            unscoped = RoutingRequest {
+                role: None,
+                task_type: None,
+                ..inp.request.clone()
+            };
+            &unscoped
+        } else {
+            inp.request
+        };
+        let plain = evaluate(&self.chains, &chain, eval_request, &oracle, None);
         let policy = &chain.policy;
         let auto = matches!(
             policy.mode,
@@ -1339,7 +3165,7 @@ impl HubState {
             });
         let started_here = start.is_some();
 
-        let outcome = if let Some(pos) = start {
+        let mut outcome = if let Some(pos) = start {
             let d = &plain[pos];
             match current {
                 Some(c) if c.position == pos => Outcome::Kept {
@@ -1394,18 +3220,35 @@ impl HubState {
                     Some(&SwitchContext {
                         from: fi,
                         from_tier: cur.tier.clone(),
-                        exhausted: curd
+                        // An account that cannot serve its model is out for this turn the
+                        // same way a used-up one is: its siblings may take over.
+                        exhausted: curd.exclusions.iter().any(|e| {
+                            matches!(
+                                e,
+                                Exclusion::QuotaExhausted { .. }
+                                    | Exclusion::ModelUnavailable { .. }
+                            )
+                        }),
+                        // A running account past its threshold yields to a sibling under
+                        // its own, the same as on a first turn.
+                        past_threshold: curd
                             .exclusions
                             .iter()
-                            .any(|e| matches!(e, Exclusion::QuotaExhausted { .. })),
+                            .any(|e| matches!(e, Exclusion::OverThreshold { .. })),
                     }),
                 ),
                 None => plain.clone(),
             };
             decisions = sw.clone();
             if curd.hard_eligible() {
+                let here = Some(standing[cur.position]);
+                // Where the turn runs: its company's accounts are compared at its place.
+                let running = self
+                    .registry
+                    .get(&cur.instance_id)
+                    .map(|inst| (cur.position, inst));
                 let back = (via_failover && policy.auto_return_on_recovery)
-                    .then(|| self.preferred(sw.iter().take(cur.position)))
+                    .then(|| self.preferred(sw.iter().take(cur.position), &standing, here, None))
                     .flatten();
                 if let Some(b) = back {
                     Outcome::Switched(SwitchInfo {
@@ -1414,7 +3257,12 @@ impl HubState {
                         reason: Some(SwitchReason::Recovered),
                     })
                 } else if !curd.eligible && auto {
-                    match self.preferred(sw.iter().filter(|d| d.position != cur.position)) {
+                    match self.preferred(
+                        sw.iter().filter(|d| d.position != cur.position),
+                        &standing,
+                        here,
+                        running,
+                    ) {
                         Some(t) => Outcome::Switched(SwitchInfo {
                             from: Some(cur),
                             to: Some(sel_of(t)),
@@ -1444,10 +3292,15 @@ impl HubState {
                         .iter()
                         .any(|d| d.eligible && sibling(d));
                 let candidate = self
-                    .preferred(sw.iter().filter(|d| {
-                        d.position != cur.position
-                            && !(advance && d.position < cur.position && sibling(d))
-                    }))
+                    .preferred(
+                        sw.iter().filter(|d| {
+                            d.position != cur.position
+                                && !(advance && d.position < cur.position && sibling(d))
+                        }),
+                        &standing,
+                        None,
+                        from.map(|inst| (cur.position, inst)),
+                    )
                     .or_else(|| {
                         sw.iter()
                             .find(|d| d.position != cur.position && d.hard_eligible())
@@ -1455,7 +3308,13 @@ impl HubState {
                     .map(sel_of);
                 match (policy.mode, candidate) {
                     (SwitchMode::PinNeverSwitch, _) => Outcome::Suspended {
-                        suspension: suspension("pinned_never_switch", &chain.id, &sw, None, now),
+                        // Pinned: only the pinned account can end this wait.
+                        suspension: {
+                            let mut held =
+                                suspension("pinned_never_switch", &chain.id, &sw, None, now);
+                            held.waiting_on.retain(|id| id == &cur.instance_id);
+                            held
+                        },
                         newly: !was_suspended,
                         blocked: Some(cur),
                     },
@@ -1464,6 +3323,15 @@ impl HubState {
                         newly: !was_suspended,
                         blocked: Some(cur),
                     },
+                    // Tamma's chat never leaves a used-up account on its own: it offers the
+                    // account ordinary routing would move to, and the person decides.
+                    (_, Some(t)) if inp.offer_switch && reason == SwitchReason::Exhausted => {
+                        Outcome::Suspended {
+                            suspension: suspension(SWITCH_OFFERED, &chain.id, &sw, Some(t), now),
+                            newly: !was_suspended,
+                            blocked: Some(cur),
+                        }
+                    }
                     (_, Some(t)) => Outcome::Switched(SwitchInfo {
                         from: Some(cur),
                         to: Some(t),
@@ -1484,9 +3352,33 @@ impl HubState {
             }
         } else {
             match self
-                .preferred(plain.iter())
+                .preferred(plain.iter(), &standing, None, None)
                 .or_else(|| plain.iter().find(|d| d.hard_eligible()))
             {
+                // Tamma's chat on its first turn, with a used-up account ranked ahead: the same
+                // offer as when it was already on that account; the person decides.
+                Some(d)
+                    if inp.offer_switch
+                        && plain[..d.position]
+                            .iter()
+                            .any(|x| quota_exclusion(x).is_some()) =>
+                {
+                    let out = plain[..d.position]
+                        .iter()
+                        .find(|x| quota_exclusion(x).is_some())
+                        .map(sel_of);
+                    Outcome::Suspended {
+                        suspension: suspension(
+                            SWITCH_OFFERED,
+                            &chain.id,
+                            &plain,
+                            Some(sel_of(d)),
+                            now,
+                        ),
+                        newly: !was_suspended,
+                        blocked: out,
+                    }
+                }
                 Some(d) => Outcome::Switched(SwitchInfo {
                     from: None,
                     to: Some(sel_of(d)),
@@ -1506,17 +3398,90 @@ impl HubState {
             }
         };
 
+        // Only a weak model is left (or reached by plain order): Tamma says so and asks the
+        // person instead of letting it run. Planning and coding never run on one the person
+        // did not rank by name; other work asks only when something stronger was ranked.
+        let weak = |sel: &Selection| standing[sel.position] == Standing::Weak;
+        let ranked_stronger = standing.iter().any(|s| *s < Standing::Weak);
+        let same = |a: &Selection, b: &Selection| {
+            a.instance_id.eq_ignore_ascii_case(&b.instance_id) && a.model == b.model
+        };
+        let accepted_before = prev
+            .as_ref()
+            .filter(|r| r.accepted)
+            .and_then(|r| r.current.clone());
+        let accepted_by_person = |sel: &Selection| {
+            inp.accepted.is_some_and(|a| same(a, sel))
+                || accepted_before.as_ref().is_some_and(|a| same(a, sel))
+        };
+        let chosen_by_person =
+            |sel: &Selection| manual.is_some() || started_here || accepted_by_person(sel);
+        let landed = match &outcome {
+            Outcome::Kept { selection, .. } => Some(selection.clone()),
+            Outcome::Switched(s) => s.to.clone(),
+            Outcome::Suspended { .. } => None,
+        };
+        if let Some(sel) = landed.filter(|sel| {
+            weak(sel)
+                && !chosen_by_person(sel)
+                && (plans_or_codes(inp.request.role.as_deref()) || ranked_stronger)
+        }) {
+            outcome = Outcome::Suspended {
+                suspension: suspension(WEAKER_MODEL_ONLY, &chain.id, &decisions, Some(sel), now),
+                newly: !was_suspended,
+                blocked: stood.filter(|s| !weak(s)),
+            };
+        }
+        let on_accepted = match &outcome {
+            Outcome::Kept { selection, .. } => accepted_by_person(selection),
+            Outcome::Switched(s) => s.to.as_ref().is_some_and(accepted_by_person),
+            Outcome::Suspended { .. } => false,
+        };
+
+        if let Outcome::Suspended {
+            suspension: offer,
+            blocked,
+            ..
+        } = &mut outcome
+        {
+            if offer.reason == SWITCH_OFFERED {
+                offer.max_output_tokens = inp.max_output_tokens;
+                let same = prev
+                    .as_ref()
+                    .filter(|r| r.current.as_ref() == blocked.as_ref())
+                    .and_then(|r| r.suspended.as_ref())
+                    .filter(|p| p.reason == SWITCH_OFFERED && p.proposed == offer.proposed)
+                    .and_then(|p| p.offer_id.clone());
+                offer.offer_id = Some(same.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
+            }
+        }
+
         // A turn pinned from the message box is a one-off: it never becomes the conversation's
         // route, so the next unpinned turn re-resolves the configured order (and the pick
         // cannot leak to another sender on the same route).
+        let ran_before = self.last_ran.get(&chain.id).cloned();
+        // Only a turn (it always carries a prompt estimate) records where the work went; an
+        // idle-route sweep or an accepted switch does not.
+        if let Some(sel) = match &outcome {
+            Outcome::Kept { selection, .. } => Some(selection),
+            Outcome::Switched(s) => s.to.as_ref(),
+            Outcome::Suspended { .. } => None,
+        }
+        .filter(|_| inp.input_tokens > 0)
+        {
+            self.last_ran.insert(chain.id.clone(), sel.clone());
+        }
         if inp.pin.is_some() {
             return Ok(Episode {
                 workflow_id: inp.workflow_id.to_owned(),
+                role: inp.request.role.clone(),
                 task: inp.task.to_owned(),
                 chain_id: chain.id,
                 chain_revision: revision,
                 decisions,
                 outcome,
+                ran_before,
+                standing,
             });
         }
         let route = self
@@ -1527,6 +3492,7 @@ impl HubState {
                 review_author_models: Vec::new(),
                 one_turn: false,
                 picked: false,
+                accepted: false,
                 workflow_id: inp.workflow_id.to_owned(),
                 request: inp.request.clone(),
                 task: String::new(),
@@ -1537,8 +3503,10 @@ impl HubState {
                 via_failover: false,
                 manual_model: false,
                 suspended: None,
+                stage_id: None,
             });
-        if let Some((_, model)) = inp.manual {
+        // An explicit model (a manual switch or a pin) is kept: model sizing leaves it alone.
+        if let Some((_, model)) = manual {
             route.manual_model = model.is_some();
         } else if route.request != *inp.request || matches!(outcome, Outcome::Switched(_)) {
             route.manual_model = false;
@@ -1548,6 +3516,7 @@ impl HubState {
         // A person's pick is never pinned: it does the next turn, then the ranking decides.
         route.one_turn = started_here || picked;
         route.picked = inp.manual.is_some();
+        route.accepted = on_accepted;
         route.request = inp.request.clone();
         route.task = inp.task.to_owned();
         route.project_id = inp.project_id.map(str::to_owned);
@@ -1583,16 +3552,125 @@ impl HubState {
         }
         Ok(Episode {
             workflow_id: inp.workflow_id.to_owned(),
+            role: inp.request.role.clone(),
             task: inp.task.to_owned(),
             chain_id: chain.id,
             chain_revision: revision,
             decisions,
             outcome,
+            ran_before,
+            standing,
         })
+    }
+
+    /// What Tamma's chat shows when an account is out of usage: the product, the window, the
+    /// reset time and the sentence, and the account it may switch to. Account ids only.
+    fn quota_notice(
+        &self,
+        workflow_id: &str,
+        account: &str,
+        window: Option<String>,
+        resets_at_ms: Option<i64>,
+        switch_to: Option<(&Selection, &str)>,
+        now: i64,
+    ) -> Value {
+        let inst = self.registry.get(account);
+        let provider = inst.map(|i| i.driver.product_name()).unwrap_or_default();
+        let block = inst
+            .and_then(|i| self.usage.get(&i.instance_id.fold_key()))
+            .and_then(|u| u.hard_block.as_ref());
+        let window = window.or_else(|| block.and_then(|b| b.window_id.clone()));
+        let kind = block.and_then(|b| b.kind);
+        let resets_at_ms = resets_at_ms
+            .or_else(|| block.and_then(|b| b.resets_at_ms))
+            .filter(|r| *r > now);
+        json!({
+            "workflow_id": workflow_id,
+            "account_id": account,
+            "provider": provider,
+            "window": window,
+            "window_word": crate::limits::usage_window_word(window.as_deref(), kind),
+            "resets_at_ms": resets_at_ms,
+            "message": crate::limits::out_of_usage_sentence(&provider, window.as_deref(), kind, resets_at_ms, now),
+            "switch_to": switch_to.map(|(t, offer_id)| json!({"instance_id": t.instance_id, "model": t.model, "position": t.position, "offer_id": offer_id})),
+        })
+    }
+
+    /// [`Self::quota_notice`] for a turn that stopped because its account (or every account)
+    /// is out of usage; `None` when it stopped for another reason.
+    fn episode_quota_notice(&self, e: &Episode, now: i64) -> Option<Value> {
+        let Outcome::Suspended {
+            suspension,
+            blocked,
+            ..
+        } = &e.outcome
+        else {
+            return None;
+        };
+        let out = blocked
+            .as_ref()
+            .and_then(|b| {
+                suspension
+                    .decisions
+                    .iter()
+                    .find(|d| d.position == b.position)
+            })
+            .filter(|d| quota_exclusion(d).is_some())
+            .or_else(|| {
+                suspension
+                    .decisions
+                    .iter()
+                    .find(|d| quota_exclusion(d).is_some())
+            })?;
+        let (window, resets_at) = quota_exclusion(out)?;
+        let offer = (suspension.reason == SWITCH_OFFERED)
+            .then(|| {
+                suspension
+                    .proposed
+                    .as_ref()
+                    .zip(suspension.offer_id.as_deref())
+            })
+            .flatten();
+        Some(self.quota_notice(
+            &e.workflow_id,
+            &out.instance_id,
+            window,
+            resets_at,
+            offer,
+            now,
+        ))
     }
 
     /// Events for an episode (`announce_recovery` turns a switch-back into the projected
     /// `PROVIDER.QUOTA.RECOVERED` with `switchedFrom`).
+    /// The account a first selection that landed on `to` moved work away from: of the
+    /// accounts ranked ahead that were passed over for their limits, the one this ranking's
+    /// previous turn went to ([`Episode::ran_before`]), else one only nearly used up (the
+    /// threshold moved the work; a used-up account was not taking it), else the first.
+    fn work_left<'e>(e: &'e Episode, to: &Selection) -> Option<&'e CandidateDecision> {
+        let passed: Vec<&CandidateDecision> = e
+            .decisions
+            .iter()
+            .filter(|d| d.position < to.position && !d.eligible && limits_exclusion(d))
+            .collect();
+        let ran_last = |d: &&CandidateDecision| {
+            e.ran_before.as_ref().is_some_and(|c| {
+                c.instance_id.eq_ignore_ascii_case(&d.instance_id) && c.model == d.model
+            })
+        };
+        passed
+            .iter()
+            .copied()
+            .find(ran_last)
+            .or_else(|| {
+                passed
+                    .iter()
+                    .copied()
+                    .find(|d| quota_exclusion(d).is_none())
+            })
+            .or(passed.first().copied())
+    }
+
     fn episode_events(&self, e: &Episode, now: i64, announce_recovery: bool) -> Vec<ProviderEvent> {
         let mut out = Vec::new();
         let wf = e.workflow_id.as_str();
@@ -1629,11 +3707,19 @@ impl HubState {
                                     "model": to.model, "tier": to.tier, "position": to.position,
                                     "chainId": e.chain_id, "chainRevision": e.chain_revision,
                                     "decisions": e.decisions,
+                                    "skipped": skipped_accounts(&e.decisions),
                                 }),
                             )
                             .tag(ev::TAG_WORKFLOW, wf)
                             .tag(ev::TAG_INSTANCE, &to.instance_id),
                         );
+                        // Routing passed over an account ranked ahead for its limits (used
+                        // up, or nearly): a fallback, from the account the work left.
+                        if s.reason.is_none() {
+                            if let Some(passed_over) = Self::work_left(e, to) {
+                                out.push(fell_back_event(e, passed_over, to, "automatic"));
+                            }
+                        }
                     }
                     (Some(from), Some(reason)) => {
                         if matches!(
@@ -1658,6 +3744,13 @@ impl HubState {
                                     .tag(ev::TAG_WORKFLOW, wf)
                                     .tag(ev::TAG_INSTANCE, &from.instance_id),
                             );
+                        }
+                        if reason == SwitchReason::Exhausted {
+                            if let Some(d) =
+                                e.decisions.iter().find(|d| d.position == from.position)
+                            {
+                                out.push(fell_back_event(e, d, to, "automatic"));
+                            }
                         }
                         match (reason, self.registry.get(&from.instance_id)) {
                             (SwitchReason::Exhausted, Some(fi)) => {
@@ -1730,6 +3823,30 @@ impl HubState {
                 newly,
                 blocked,
             } => {
+                if *newly && suspension.reason == SWITCH_OFFERED {
+                    if let (Some(b), Some(to)) = (blocked, &suspension.proposed) {
+                        let (window, resets_at) = suspension
+                            .decisions
+                            .iter()
+                            .find(|d| d.position == b.position)
+                            .and_then(quota_exclusion)
+                            .unwrap_or_default();
+                        out.push(
+                            ProviderEvent::new(
+                                ev::QUOTA_SWITCH_OFFERED,
+                                json!({
+                                    "workflowId": wf, "role": e.role,
+                                    "fromAccountId": b.instance_id, "fromModel": b.model,
+                                    "toAccountId": to.instance_id, "toModel": to.model,
+                                    "toPosition": to.position,
+                                    "window": window, "resetsAt": resets_at,
+                                }),
+                            )
+                            .tag(ev::TAG_WORKFLOW, wf)
+                            .tag(ev::TAG_INSTANCE, b.instance_id.as_str()),
+                        );
+                    }
+                }
                 if *newly {
                     if let Some(b) = blocked {
                         let quota = suspension.decisions.iter().any(|d| {
@@ -1799,6 +3916,20 @@ pub struct ProviderHub {
     identity_salt: [u8; 32],
     /// API list prices for per-turn equivalent cost (shipped table + this install's overrides).
     pricing: crate::pricing::Pricing,
+    /// Accounts' secret variables (the OS keychain in `tammad`).
+    env_secrets: Arc<dyn crate::env_secrets::EnvSecretStore>,
+    /// Secret values already read this run, by keychain entry name (each name includes the
+    /// generation, so a replaced value is never served from here). Never persisted.
+    env_secret_cache: Mutex<BTreeMap<String, String>>,
+    sign_in_keychain: Arc<dyn crate::sign_ins::KeychainItems>,
+    /// This daemon runs in a data folder of unattended origin (benchmark kits, CI): nobody is
+    /// there to accept an offered switch, so every turn falls back on its own.
+    unattended: std::sync::atomic::AtomicBool,
+    /// Startup-verified OS command sandbox (macOS Seatbelt when `tammad`'s self-test passed).
+    /// `None` on unsupported OSes or when verification failed (strict fail-closed).
+    sandbox: std::sync::RwLock<Option<Arc<crate::sandbox::CommandSandbox>>>,
+    /// Mirrors `HubState::local_test_server_off`, read at dispatch without the hub lock.
+    local_test_server_off: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -1818,10 +3949,23 @@ struct Dispatch {
     model_explanation: Option<Value>,
     selection: Selection,
     credential_generation: u64,
+    /// Taken from durable state before a Claude resume and used only on verified success.
+    prior_watermark: Option<Micros>,
     /// When the driver was handed the turn (for the usage record's duration).
     started_at_ms: i64,
-    /// For a review: how independent the selected reviewer is from the authors.
-    reviewer_independence: Option<crate::roles::ReviewerIndependence>,
+    /// The same moment, for the person-wait clock.
+    started: std::time::Instant,
+    /// Time the turn waited for a person, read from its execution context as it settles.
+    person_wait_ms: u64,
+    /// Why routing passed over the accounts ranked ahead of the selected one.
+    fallback_reason: Option<String>,
+    /// The selected entry stands [`Standing::Weak`]: a review on it records
+    /// [`crate::roles::ReviewerIndependence::WeakFallback`].
+    weak: bool,
+    /// Candidate `(sandbox, run_root, scratch)` for this dispatch when the daemon holds a
+    /// verified sandbox and the selected driver supports command wrapping. Verified outside the
+    /// hub lock right before dispatch.
+    sandbox_candidate: Option<(Arc<crate::sandbox::CommandSandbox>, PathBuf, PathBuf)>,
 }
 
 impl ProviderHub {
@@ -1836,6 +3980,13 @@ impl ProviderHub {
         let mut state: HubState = match std::fs::read(&state_path) {
             Ok(b) => {
                 let mut saved: Value = serde_json::from_slice(&b)?;
+                // Checked before reading the rest: a newer version may have changed its shape.
+                if saved["version"]
+                    .as_u64()
+                    .is_some_and(|v| v > u64::from(STATE_VERSION))
+                {
+                    return Err(newer_state_error());
+                }
                 if let Some(chains) = saved
                     .pointer_mut("/chains/chains")
                     .and_then(Value::as_object_mut)
@@ -1855,19 +4006,51 @@ impl ProviderHub {
             },
             Err(e) => return Err(e.into()),
         };
-        if state.version != STATE_VERSION {
-            return Err(HubError::internal(format!(
-                "unsupported provider state version {}",
-                state.version
-            )));
-        }
+        let migrated = match state.version {
+            1 => {
+                // Tombstones become hidden past-account records and their ids are freed.
+                let removed = state.registry.take_tombstones();
+                let mut events = Vec::new();
+                for inst in &removed {
+                    state
+                        .history
+                        .record_removed(inst, inst.removed_at_ms.unwrap_or(inst.created_at_ms));
+                    if inst.pending_cleanup {
+                        state.pending_purges.insert(inst.instance_id.to_string());
+                    }
+                    events.extend(state.forget_account(inst));
+                }
+                state.version = STATE_VERSION;
+                events
+            }
+            STATE_VERSION => {
+                state.registry.take_tombstones();
+                Vec::new()
+            }
+            other => {
+                tracing::warn!(version = other, "unsupported provider state version");
+                return Err(newer_state_error());
+            }
+        };
         // Holds from before a restart belong to effects whose outcome is unknown.
         state.cost.holds_uncertain_after_restart();
+        let accounts: Vec<_> = state.claude_cost_totals.keys().cloned().collect();
+        for account in accounts {
+            match state.registry.live(&account).cloned() {
+                Ok(inst) if inst.driver == DriverKind::ClaudeAgent => {
+                    state.prune_claude_watermarks(&inst, None);
+                }
+                _ => {
+                    state.claude_cost_totals.remove(&account);
+                }
+            }
+        }
         let identity_salt = load_identity_salt(&config.providers_dir.join("identity-salt"))?;
         let pricing = crate::pricing::Pricing::load(&config.providers_dir).unwrap_or_else(|e| {
             tracing::warn!(error = %e.message, "ignoring the price override file");
             crate::pricing::Pricing::shipped()
         });
+        let local_test_server_off = std::sync::atomic::AtomicBool::new(state.local_test_server_off);
         let hub = ProviderHub {
             decisions: Arc::new(tamma_decide::RulesEngine),
             inner: Mutex::new(Inner {
@@ -1876,6 +4059,7 @@ impl ProviderHub {
                 attempts: AttemptCoordinator::default(),
                 catalog_locks: BTreeMap::new(),
                 observed_cli_auth: BTreeMap::new(),
+                seen_signed_in: BTreeMap::new(),
                 pending_model_hints: BTreeMap::new(),
             }),
             layout,
@@ -1890,10 +4074,16 @@ impl ProviderHub {
             logins: LoginRegistry::default(),
             identity_salt,
             pricing,
+            env_secrets: config.env_secrets,
+            env_secret_cache: Mutex::new(BTreeMap::new()),
+            sign_in_keychain: config.sign_in_keychain,
+            unattended: std::sync::atomic::AtomicBool::new(false),
+            sandbox: std::sync::RwLock::new(None),
+            local_test_server_off,
         };
         {
             let mut inner = hub.lock();
-            // Retry cleanup owed by earlier removals / sign-outs.
+            // Retry cleanup owed by earlier sign-outs.
             let pending: Vec<ProviderInstanceId> = inner
                 .state
                 .registry
@@ -1909,7 +4099,14 @@ impl ProviderHub {
                     }
                 }
             }
-            let setup = Self::set_up_roles(&mut inner.state.chains);
+            // ...and by earlier removals.
+            hub.retry_purges(&mut inner);
+            hub.retry_secret_deletes(&mut inner);
+            let mut setup = migrated;
+            setup.extend(Self::set_up_roles(&mut inner.state.chains));
+            // Once: what each saved role was already offered, so only accounts in no role yet
+            // (and accounts added from now on) are appended to the saved rankings.
+            crate::roles::seed_role_offers(&mut inner.state.chains);
             hub.save(&inner)?;
             drop(inner);
             hub.emit(setup);
@@ -1993,6 +4190,39 @@ impl ProviderHub {
         self.clock.now_ms()
     }
 
+    /// Whether `project_id` has passed its monthly spend limit (B11): a paid action then
+    /// becomes `spend.over_limit`, which always asks.
+    pub fn project_spend_over_limit(&self, project_id: Option<&str>) -> bool {
+        let Some(project) = project_id.filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let now = self.now();
+        self.lock()
+            .state
+            .cost
+            .project_month_over_limit(project, now)
+    }
+
+    /// API list prices (USD per million tokens) of the models an account lists and of its
+    /// default model, keyed by the model id as the account names it. Resolved through the same
+    /// price table and aliases as every turn's equivalent cost; a model without a price is
+    /// absent (never guessed).
+    fn model_prices(&self, inst: &ProviderInstance) -> serde_json::Map<String, Value> {
+        inst.models
+            .iter()
+            .chain(&inst.custom_models)
+            .chain(inst.default_model.as_ref())
+            .filter(|m| !m.trim().is_empty())
+            .filter_map(|m| {
+                let p = self.pricing.resolve(m)?;
+                Some((
+                    m.clone(),
+                    json!({"model": p.model, "input": p.prices.input, "output": p.prices.output}),
+                ))
+            })
+            .collect()
+    }
+
     /// Redacted instance view returned over RPC.
     fn instance_view(&self, inst: &ProviderInstance) -> Value {
         let credential = match &inst.credential {
@@ -2018,15 +4248,20 @@ impl ProviderHub {
             "models": inst.models,
             "custom_models": inst.custom_models,
             "default_model": inst.default_model,
+            "model_prices": self.model_prices(inst),
             "discovered_at_ms": inst.discovered_at_ms,
             "catalog_builtin": inst.catalog_builtin,
             "discovery_error": inst.discovery_error,
             "config": inst.config,
             "env_keys": inst.env.keys().collect::<Vec<_>>(),
+            "environment": Self::environment_view(inst),
             "credential": credential,
             "account_home": inst.account_home,
             "profile_env": inst.driver.profile_env_var(),
             "account_folder": crate::account_folder::AccountFolders { layout: &self.layout, ambient: &self.ambient_vars() }.display(&inst.account_home, &inst.driver, &inst.instance_id),
+            "account_folder_source": (inst.account_home == crate::registry::AccountHome::System)
+                .then(|| crate::account_folder::AccountFolders { layout: &self.layout, ambient: &self.ambient_vars() }.normal_source(&inst.driver))
+                .flatten(),
             "plan_limits": inst.plan_limits,
             "config_generation": inst.config_generation,
             "credential_generation": inst.credential_generation,
@@ -2038,15 +4273,165 @@ impl ProviderHub {
 
     fn ambient_vars(&self) -> Vec<(String, String)> {
         match &self.ambient {
-            AmbientEnv::Process => std::env::vars_os()
-                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                .collect(),
-            AmbientEnv::Fixed(v) => v.clone(),
+            // "Normal sign-in" is the tool's default folder however Tamma was launched.
+            // Started by launchd or Finder, `USER` or `HOME` can be missing.
+            AmbientEnv::Process => {
+                let mut vars = crate::launch_env::with_user_and_home(
+                    tamma_core::tool_folders::without_tool_folder_vars(
+                        std::env::vars_os().filter_map(|(k, v)| {
+                            Some((k.into_string().ok()?, v.into_string().ok()?))
+                        }),
+                    ),
+                );
+                // The latest tool PATH (the login shell's, on a Mac started from the Dock).
+                tamma_core::tool_path::apply_to_vars(&mut vars);
+                vars
+            }
+            AmbientEnv::Fixed(v) => tamma_core::tool_folders::without_tool_folder_vars(v.clone()),
         }
+    }
+
+    /// [`Self::ambient_vars`], with the tool `PATH` refreshed when none of `names` is found in
+    /// it: a tool installed since is found before a run or a check, without restarting Tamma.
+    /// Never waits for the login shell (callers may hold the hub's lock): the install folders
+    /// are merged again at once, and the shell is read again in the background for next time.
+    fn ambient_finding(&self, names: &[&str]) -> Vec<(String, String)> {
+        let ambient = self.ambient_vars();
+        let found = names.iter().any(|n| {
+            crate::detect::resolve_executable_in_env(n, &ambient, cfg!(windows)).is_some()
+        });
+        if found || names.is_empty() || !matches!(self.ambient, AmbientEnv::Process) {
+            return ambient;
+        }
+        tamma_core::tool_path::refresh_without_waiting();
+        // Read again either way: another caller may have refreshed it meanwhile.
+        self.ambient_vars()
+    }
+
+    /// `provider.signins.detect`: sign-ins already on this computer that a new account can use
+    /// instead of signing in again, each with the account already using it, if any. Read-only:
+    /// nothing is saved, logged or put in an event, and no secret is read (see
+    /// [`crate::sign_ins`]). `inherited` holds the tool folder variables Tamma Desktop was
+    /// started with.
+    pub fn detect_sign_ins(&self, inherited: &[(String, String)]) -> Result<Value, HubError> {
+        let ambient = self.ambient_vars();
+        let env = |key: &str| {
+            ambient
+                .iter()
+                .rev()
+                .find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty())
+                .map(|(_, v)| PathBuf::from(v))
+        };
+        let Some(home) = env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else {
+            return Ok(json!({ "sign_ins": [] }));
+        };
+        let xdg = env("XDG_CONFIG_HOME").filter(|p| p.is_absolute());
+        let inherited: Vec<(String, String)> = inherited
+            .iter()
+            .filter(|(k, _)| tamma_core::tool_folders::is_tool_folder_var(k))
+            .take(16)
+            .cloned()
+            .collect();
+        let found = crate::sign_ins::detect(&crate::sign_ins::Probe {
+            home: &home,
+            xdg_config_home: xdg.as_deref(),
+            inherited: &inherited,
+            keychain: self.sign_in_keychain.as_ref(),
+        });
+        let inner = self.lock();
+        let folders = crate::account_folder::AccountFolders {
+            layout: &self.layout,
+            ambient: &ambient,
+        };
+        let same = |a: &std::path::Path, b: &std::path::Path| match (
+            crate::account_folder::resolved(a),
+            crate::account_folder::resolved(b),
+        ) {
+            (Ok(a), Ok(b)) => {
+                crate::account_folder::identity(&a) == crate::account_folder::identity(&b)
+            }
+            _ => false,
+        };
+        let rows: Vec<Value> = found
+            .iter()
+            .map(|f| {
+                // The same rule as `AccountFolders::validate`: one account per tool on the
+                // normal sign-in (a catalog adapter counts as its tool), and one account per
+                // folder whatever its tool.
+                let tool = f
+                    .driver
+                    .and_then(|d| crate::ids::DriverKind::parse(d).ok())
+                    .map(|d| d.system_tool())
+                    .or_else(|| crate::sign_ins::system_tool_of(f.variable).map(str::to_owned));
+                let used_by = inner.state.registry.list(false).into_iter().find(|other| {
+                    let same_normal = f.home == crate::registry::AccountHome::System
+                        && other.account_home == crate::registry::AccountHome::System
+                        && tool.as_deref() == Some(other.driver.system_tool().as_str());
+                    same_normal
+                        || folders
+                            .folder(&other.account_home, &other.driver, &other.instance_id)
+                            .filter(|p| p.is_absolute())
+                            .is_some_and(|folder| same(&folder, &f.folder))
+                });
+                json!({
+                    "variable": f.variable,
+                    "driver": f.driver,
+                    "account_home": f.home,
+                    "folder": crate::sign_ins::shown_folder(&f.folder, &home),
+                    "email": f.email,
+                    "saved_key": f.saved_key,
+                    "used_by": used_by.map(|o| json!({
+                        "instance_id": o.instance_id,
+                        "display_name": o.display_name,
+                    })),
+                })
+            })
+            .collect();
+        Ok(json!({ "sign_ins": rows }))
     }
 
     /// Builds the verified driver context (isolated profile, restricted env, resolved secret).
     fn context(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        self.build_context(inst, true)
+    }
+
+    /// [`Self::context`] for a quiet check only: a sign-in status command, a model list, a
+    /// version check or capabilities (no model, prompt or tools). Its processes are tracked
+    /// like any other; they don't seal an unattended data folder (#246), as reading the roles
+    /// or adding an account is still setup, unless the account could make them run something
+    /// else ([`Self::check_pids`]). Never used for a turn, a sign-in or an agent session.
+    fn quiet_context(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        let mut ctx = self.context(inst)?;
+        ctx.agent_pids = self.check_pids(inst);
+        Ok(ctx)
+    }
+
+    /// The registry a quiet check of `inst` runs its programs through: the non-sealing
+    /// [`for_quiet_checks`](tamma_core::agent_pids::AgentPidRegistry::for_quiet_checks) view
+    /// only when the account runs Tamma's built-in commands alone
+    /// ([`ProviderInstance::runs_builtin_commands`]). An account with its own program,
+    /// arguments, status command or variables could run a model or anything else: its checks
+    /// seal first, as a turn does.
+    fn check_pids(&self, inst: &ProviderInstance) -> tamma_core::agent_pids::AgentPidRegistry {
+        if inst.runs_builtin_commands() {
+            self.agent_pids.for_quiet_checks()
+        } else {
+            self.agent_pids.clone()
+        }
+    }
+
+    /// The same context without any secret: the keychain is never read, and no API key or
+    /// secret variable is in the environment. For anything that may run a program the request
+    /// names (detection) or that only signs in (the sign-in terminal).
+    fn context_without_secrets(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        self.build_context(inst, false)
+    }
+
+    fn build_context(
+        &self,
+        inst: &ProviderInstance,
+        with_secrets: bool,
+    ) -> Result<DriverContext, HubError> {
         if let crate::registry::AccountHome::Custom(path) = &inst.account_home {
             crate::account_folder::check_custom_path(path)?;
             if !path.is_dir() {
@@ -2056,14 +4441,17 @@ impl ProviderHub {
             }
         }
         let profile = self.layout.ensure(&inst.instance_id, &inst.driver)?;
-        let ambient = self.ambient_vars();
+        let ambient = match inst.config.get("binary").and_then(Value::as_str) {
+            Some(own) => self.ambient_finding(&[own]),
+            None => self.ambient_finding(crate::detect::driver_binary_candidates(&inst.driver)),
+        };
         let folders = crate::account_folder::AccountFolders {
             layout: &self.layout,
             ambient: &ambient,
         };
         folders.check_host_folder(&inst.account_home, &inst.driver)?;
         folders.prepare_codex(&inst.account_home, &inst.driver, &inst.instance_id)?;
-        let secret = match &inst.credential {
+        let secret = match inst.credential.as_ref().filter(|_| with_secrets) {
             Some(CredentialBinding::Vault { reference }) => {
                 Some(self.layout.resolve_secret(&inst.instance_id, reference)?)
             }
@@ -2081,6 +4469,11 @@ impl ProviderHub {
             ),
             None => None,
         };
+        let account_secrets = if with_secrets {
+            self.account_secrets(inst)?
+        } else {
+            Vec::new()
+        };
         // Resolve the installation against the host even for a separate login.
         // Pass the resolved program through the same override used by driver runs.
         let mut runtime = inst.clone();
@@ -2096,7 +4489,13 @@ impl ProviderHub {
             let program = agent.program(configured)?;
             // Reconstruct at launch, including accounts persisted by older builds.
             runtime.config = json!({"binary":program,"args":agent.args});
-            runtime.env.clone_from(&agent.env);
+            // The reviewed recipe's variables, then the account's own plain ones from Settings.
+            let mut env = agent.env.clone();
+            for (k, v) in &inst.env {
+                env.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+                env.insert(k.clone(), v.clone());
+            }
+            runtime.env = env;
             Some(program)
         } else {
             configured
@@ -2115,9 +4514,15 @@ impl ProviderHub {
                 runtime.config["binary"] = json!(path);
             }
         }
+        let env = LaunchEnv::build(&runtime, &profile, &ambient, secret.as_deref())
+            .with_account_secrets(&account_secrets);
+        let env = if with_secrets {
+            env
+        } else {
+            env.without_secrets(inst.secret_env.keys())
+        };
         Ok(DriverContext {
-            env: LaunchEnv::build(&runtime, &profile, &ambient, secret.as_deref())
-                .with_secret_env(self.read_secret_env(inst)?),
+            env,
             instance: runtime,
             profile_root: profile.root,
             cwd: None,
@@ -2179,8 +4584,36 @@ impl ProviderHub {
         }
         let mut inner = self.lock();
         let (mut instance_spec, credential) = spec.split();
+        self.retry_secret_deletes(&mut inner);
+        // A removed account's folder must be gone before its id is used again.
+        let parsed_id = ProviderInstanceId::parse(&instance_spec.instance_id)?;
+        if inner.state.registry.live(parsed_id.as_str()).is_err() {
+            let pending = inner
+                .state
+                .pending_purges
+                .iter()
+                .find(|p| p.eq_ignore_ascii_case(parsed_id.as_str()))
+                .cloned();
+            if let Some(pending) = pending {
+                self.layout.purge(&parsed_id).map_err(|_| {
+                    HubError::conflict(
+                        "The files of a removed account with this name couldn't be cleared yet. Try again, or use a different name.",
+                    )
+                })?;
+                inner.state.pending_purges.remove(&pending);
+            }
+        }
         let mut registry = inner.state.registry.clone();
         let ambient = self.ambient_vars();
+        // The program set when adding an account passes the same check as one chosen later.
+        self.check_chosen_binary(
+            instance_spec
+                .config
+                .as_ref()
+                .and_then(|c| c.get("binary"))
+                .and_then(Value::as_str),
+            &ambient,
+        )?;
         let folders = crate::account_folder::AccountFolders {
             layout: &self.layout,
             ambient: &ambient,
@@ -2204,6 +4637,21 @@ impl ProviderHub {
             if let Some(i) = registry.get_mut(inst.instance_id.as_str()) {
                 i.credential = Some(binding);
             }
+        }
+        // The hidden history key: an API key's fingerprint now; a login once a status check
+        // reports one; a random id for a tool that can report neither.
+        inst.account_key = match &credential {
+            Some(c) => self.credential_account_key(&inst, c),
+            None if inst.driver.family() == crate::ids::DriverFamily::LocalInference => {
+                Some(format!("random:{}", uuid::Uuid::new_v4()))
+            }
+            None => None,
+        };
+        if let Some(i) = registry.get_mut(inst.instance_id.as_str()) {
+            i.account_key.clone_from(&inst.account_key);
+        }
+        if inst.account_key.is_some() {
+            inner.state.history.record_key(&inst, now);
         }
         inner.state.registry = registry;
         inner.state.usage.insert(
@@ -2254,6 +4702,9 @@ impl ProviderHub {
     /// check says the folder is signed out). Ignored when the credentials changed meanwhile.
     fn record_identity(&self, inst: &ProviderInstance, auth: &crate::setup::AuthStatus) {
         use crate::setup::AuthState;
+        if auth.state != AuthState::Authenticated {
+            self.note_signed_in(inst, false);
+        }
         let next = match (auth.state, &auth.identity) {
             (AuthState::Authenticated, Some(key)) => Some(crate::registry::AuthIdentity {
                 hash: key.salted_hash(&self.identity_salt),
@@ -2264,17 +4715,37 @@ impl ProviderHub {
             // Unknown / not reported: keep the last known identity.
             _ => return,
         };
+        // The same login at the same provider is the same account in history, even if it is
+        // removed and added again; another login (or the same email at another provider) isn't.
+        let key = match (auth.state, &auth.identity) {
+            (AuthState::Authenticated, Some(key)) => {
+                Some(key.account_key(&self.identity_salt, &inst.driver.system_tool()))
+            }
+            _ => None,
+        };
+        let now = self.now();
         let mut inner = self.lock();
+        let inner = &mut *inner;
         let Ok(current) = inner.state.registry.live_mut(inst.instance_id.as_str()) else {
             return;
         };
+        // Generations never repeat for an id, so this also rejects work of a removed account.
         if current.credential_generation != inst.credential_generation
-            || current.auth_identity == next
+            || current.instance_nonce != inst.instance_nonce
         {
             return;
         }
+        let key_changed = key.is_some() && current.account_key != key;
+        if current.auth_identity == next && !key_changed {
+            return;
+        }
         current.auth_identity = next;
-        if self.save(&inner).is_err() {
+        if key_changed {
+            current.account_key = key;
+            let snapshot = current.clone();
+            inner.state.history.record_key(&snapshot, now);
+        }
+        if self.save(inner).is_err() {
             tracing::warn!("could not save the account sign-in identity");
         }
     }
@@ -2282,7 +4753,7 @@ impl ProviderHub {
     /// Re-reads one account's sign-in status and records its identity (after sign-in or when
     /// independence must be decided). Runs the harness's quiet status command.
     pub fn refresh_identity(&self, id: &str) {
-        let Ok((inst, ctx)) = self.live_context(id) else {
+        let Ok((inst, ctx)) = self.live_quiet_context(id) else {
             return;
         };
         if self.acp_verified(&ctx) {
@@ -2326,48 +4797,189 @@ impl ProviderHub {
                 v
             })
             .collect();
-        json!({"accounts": accounts})
+        json!({"accounts": accounts, "normal_folders": self.normal_folders()})
+    }
+
+    /// The folder "Normal sign-in" uses for each tool, and the session variable that redirects
+    /// it when one does, so the add form can name the real folder before any account exists.
+    pub fn normal_folders(&self) -> Value {
+        let ambient = self.ambient_vars();
+        let folders = crate::account_folder::AccountFolders {
+            layout: &self.layout,
+            ambient: &ambient,
+        };
+        let Ok(id) = ProviderInstanceId::parse("normal") else {
+            return json!({});
+        };
+        let mut out = serde_json::Map::new();
+        let drivers = [
+            "claudeAgent",
+            "codex",
+            "antigravity",
+            "opencode",
+            "cursor",
+            "gemini",
+            "pi",
+            "acpRegistry:codex-acp",
+            "acpRegistry:gemini",
+            "acpRegistry:glm-acp-agent",
+            "acpRegistry:kimi-code",
+            "acpRegistry:kimi",
+            "acpRegistry:qwen-code",
+        ];
+        for wire in drivers {
+            let Ok(driver) = crate::ids::DriverKind::parse(wire) else {
+                continue;
+            };
+            if let Some(folder) =
+                folders.display(&crate::registry::AccountHome::System, &driver, &id)
+            {
+                out.insert(
+                    wire.to_owned(),
+                    json!({"folder": folder, "source": folders.normal_source(&driver)}),
+                );
+            }
+        }
+        Value::Object(out)
     }
 
     /// `provider.account.remove`: tombstone, fence in-flight attempts, purge the profile.
+    /// Removes an account. Its id is free straight away: anything kept for it is dropped
+    /// ([`HubState::forget_account`]), its work in flight is fenced, and a hidden past-account
+    /// record keeps history attributable.
     pub fn remove(&self, id: &str, expected_generation: Option<u64>) -> Result<Value, HubError> {
+        // A model refresh works in the account's folder: its agent may have files open there
+        // (which Windows can't delete) or write there after the folder is gone. Wait for the
+        // one that is running, and keep the next one out until the account is gone, by holding
+        // the gate it runs under (the same one for this name before and after the removal).
+        let gate = ProviderInstanceId::parse(id).ok().map(|parsed| {
+            self.lock()
+                .catalog_locks
+                .entry(parsed.fold_key())
+                .or_default()
+                .clone()
+        });
+        let _no_refresh = gate
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
         let now = self.now();
         let mut inner = self.lock();
-        let inst = inner
-            .state
-            .registry
-            .tombstone(id, expected_generation, now)?
-            .clone();
+        let mut inst = inner.state.registry.remove(id, expected_generation)?;
+        let fold = inst.instance_id.fold_key();
         Self::fence_instance(&mut inner, inst.instance_id.as_str());
-        if self.layout.purge(&inst.instance_id).is_ok() {
-            if let Some(i) = inner.state.registry.get_mut(id) {
-                i.pending_cleanup = false;
-            }
+        let mut events = inner.state.forget_account(&inst);
+        inner.observed_cli_auth.remove(&fold);
+        inner.seen_signed_in.remove(&fold);
+        inner.probing.remove(&fold);
+        inner.state.history.record_removed(&inst, now);
+        inner
+            .state
+            .pending_secret_deletes
+            .extend(inst.secret_keys());
+        self.retry_secret_deletes(&mut inner);
+        let purged = self.layout.purge(&inst.instance_id).is_ok();
+        if !purged {
+            inner
+                .state
+                .pending_purges
+                .insert(inst.instance_id.to_string());
         }
-        inner.state.usage.remove(&inst.instance_id.fold_key());
         self.save(&inner)?;
-        let inst = inner.state.registry.get(id).cloned().unwrap_or(inst);
-        self.emit(vec![ProviderEvent::new(
-            ev::ACCOUNT_REMOVED,
-            json!({"provider_instance_id": inst.instance_id, "status": "removed", "accountId": inst.instance_id, "configGeneration": inst.config_generation, "tombstone": true, "pendingCleanup": inst.pending_cleanup}),
-        )
-        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())]);
+        drop(inner);
+        self.logins.cancel_for(inst.instance_id.as_str());
+        inst.state = crate::registry::InstanceState::Removed;
+        inst.enabled = false;
+        inst.removed_at_ms = Some(now);
+        inst.pending_cleanup = !purged;
+        events.insert(
+            0,
+            ProviderEvent::new(
+                ev::ACCOUNT_REMOVED,
+                json!({"provider_instance_id": inst.instance_id, "status": "removed", "accountId": inst.instance_id, "configGeneration": inst.config_generation, "pendingCleanup": !purged}),
+            )
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str()),
+        );
+        self.emit(events);
         Ok(self.instance_view(&inst))
     }
 
-    fn fence_instance(inner: &mut Inner, id: &str) -> Vec<String> {
-        let workflows: Vec<String> = inner
+    /// Whether `remove(id, expected_generation)` would be accepted right now (so a caller can
+    /// stop what runs in the account's folder before it is deleted).
+    pub fn check_removable(
+        &self,
+        id: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<(), HubError> {
+        let inner = self.lock();
+        inner
             .state
-            .routes
-            .keys()
-            .filter(|wf| {
-                inner
-                    .attempts
-                    .active(wf)
-                    .is_some_and(|a| a.instance_id.eq_ignore_ascii_case(id))
-            })
-            .cloned()
-            .collect();
+            .registry
+            .check_generation(id, expected_generation)?;
+        inner.state.registry.live(id).map(|_| ())
+    }
+
+    /// The private folder Tamma keeps for an account (login terminals run inside it).
+    pub fn account_dir(&self, id: &str) -> Option<std::path::PathBuf> {
+        ProviderInstanceId::parse(id)
+            .ok()
+            .map(|id| self.layout.instance_dir(&id))
+    }
+
+    /// Deletes profile folders that earlier removals could not.
+    fn retry_purges(&self, inner: &mut Inner) {
+        let pending: Vec<String> = inner.state.pending_purges.iter().cloned().collect();
+        for id in pending {
+            let done = match ProviderInstanceId::parse(&id) {
+                Ok(parsed) => {
+                    inner.state.registry.live(&id).is_ok() || self.layout.purge(&parsed).is_ok()
+                }
+                Err(_) => true,
+            };
+            if done {
+                inner.state.pending_purges.remove(&id);
+            }
+        }
+    }
+
+    /// The history key a credential gives an API-key account (never the key itself).
+    fn credential_account_key(
+        &self,
+        inst: &ProviderInstance,
+        spec: &CredentialSpec,
+    ) -> Option<String> {
+        let vendor = inst.driver.system_tool();
+        let secret = match spec {
+            CredentialSpec::Inline { value } => value.clone(),
+            CredentialSpec::Env { var } => self
+                .ambient_vars()
+                .into_iter()
+                .find(|(k, _)| k == var)
+                .map(|(_, v)| v)?,
+        };
+        Some(crate::setup::api_key_account_key(
+            &self.identity_salt,
+            &vendor,
+            &secret,
+        ))
+    }
+
+    /// The account `instance_id` meant at `at_ms` (history attribution for events that carry
+    /// only the id). Internal: the key is never returned over RPC.
+    pub fn account_at(
+        &self,
+        instance_id: &str,
+        at_ms: i64,
+    ) -> Option<crate::account_history::AccountAt> {
+        let inner = self.lock();
+        inner
+            .state
+            .history
+            .account_at(&inner.state.registry, instance_id, at_ms)
+    }
+
+    /// Fences every live attempt on `id`, including pinned turns that never had a route.
+    fn fence_instance(inner: &mut Inner, id: &str) -> Vec<String> {
+        let workflows = inner.attempts.workflows_on(id);
         for wf in &workflows {
             inner.attempts.fence(wf);
         }
@@ -2392,8 +5004,9 @@ impl ProviderHub {
         let next_gen = inst.credential_generation + 1;
         spec.validate()?;
         let binding = self.bind_credential(&inst, &spec, next_gen)?;
+        let key = self.credential_account_key(&inst, &spec);
         let fenced = Self::fence_instance(&mut inner, id);
-        let updated = {
+        let (updated, key_changed) = {
             let i = inner.state.registry.live_mut(id)?;
             i.credential = Some(binding.clone());
             i.credential_generation = next_gen;
@@ -2401,8 +5014,19 @@ impl ProviderHub {
             if i.state == InstanceState::AuthRequired {
                 i.state = InstanceState::Active;
             }
-            i.clone()
+            let key_changed = key.is_some() && i.account_key != key;
+            if key_changed {
+                i.account_key = key;
+            }
+            (i.clone(), key_changed)
         };
+        if key_changed {
+            inner.state.history.record_key(&updated, now);
+        }
+        inner
+            .state
+            .claude_cost_totals
+            .remove(&updated.instance_id.fold_key());
         inner.state.usage_mut(&updated).reauth(next_gen);
         let keep = match binding {
             CredentialBinding::Vault { reference } => Some(reference.generation),
@@ -2421,130 +5045,427 @@ impl ProviderHub {
         Ok(self.instance_view(&updated))
     }
 
+    /// The account's variables for Settings: plain ones with their values, secret ones only as
+    /// "set". Never a secret value.
+    fn environment_view(inst: &ProviderInstance) -> Value {
+        let mut rows: Vec<Value> = inst
+            .env
+            .iter()
+            .map(|(name, value)| json!({"name": name, "secret": false, "value": value}))
+            .chain(
+                inst.secret_env
+                    .keys()
+                    .map(|name| json!({"name": name, "secret": true, "set": true})),
+            )
+            .collect();
+        rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        Value::Array(rows)
+    }
+
+    /// Reads the account's secret variables for one launch. A value missing from the keychain
+    /// (or a reference that no longer reads) stops the launch with a plain message (the account
+    /// never silently runs without it). Every value is handed to the secret guard, so it is
+    /// scrubbed from turn events, logs and approvals.
+    fn account_secrets(&self, inst: &ProviderInstance) -> Result<Vec<(String, String)>, HubError> {
+        let mut out = Vec::with_capacity(inst.secret_env.len());
+        for (name, reference) in &inst.secret_env {
+            let value = self.account_secret(inst, name, reference)?;
+            tamma_secrets::guard::remember(&value);
+            tamma_secrets::guard::remember_secret_env_name(name);
+            out.push((name.clone(), value));
+        }
+        Ok(out)
+    }
+
+    /// One secret variable's value: Tamma's keychain entry (cached), or the reference the
+    /// person keeps elsewhere, read through the secret providers each time.
+    fn account_secret(
+        &self,
+        inst: &ProviderInstance,
+        name: &str,
+        reference: &crate::env_secrets::SecretEnvRef,
+    ) -> Result<String, HubError> {
+        if let Some(r) = &reference.reference {
+            return self
+                .secret_registry()?
+                .resolve(r)
+                .map(|v| v.expose().to_owned())
+                .map_err(|e| {
+                    HubError::not_found(format!(
+                        "{name} for {} could not be read from where it is kept: {}",
+                        inst.display_name, e.message
+                    ))
+                });
+        }
+        let key = inst.secret_key(name, reference.generation);
+        let entry = key.entry_name();
+        let cached = self
+            .env_secret_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&entry)
+            .cloned();
+        if let Some(v) = cached {
+            return Ok(v);
+        }
+        let v = self.env_secrets.get(&key)?.ok_or_else(|| {
+            HubError::not_found(format!(
+                "The saved value of {name} for {} is missing from the system keychain. Set it again in Settings.",
+                inst.display_name
+            ))
+        })?;
+        self.env_secret_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(entry, v.clone());
+        Ok(v)
+    }
+
     fn secret_registry(&self) -> Result<&Arc<tamma_secrets::SecretRegistry>, HubError> {
         self.secrets
             .as_ref()
-            .ok_or_else(|| HubError::invalid("this computer's keychain is not available"))
+            .ok_or_else(|| HubError::invalid("secret references are not available here"))
     }
 
-    /// Reads an account's Settings credential variables at launch (in memory only).
-    fn read_secret_env(
-        &self,
-        inst: &ProviderInstance,
-    ) -> Result<Vec<(String, tamma_secrets::SecretValue)>, HubError> {
-        if inst.secret_env.is_empty() {
-            return Ok(Vec::new());
-        }
-        let registry = self.secret_registry()?;
-        inst.secret_env
-            .iter()
-            .map(|(k, r)| {
-                tamma_secrets::guard::remember_secret_env_name(k);
-                registry.resolve(r).map(|v| (k.clone(), v)).map_err(|e| {
-                    HubError::invalid(format!(
-                        "could not read {k} for this account: {}",
-                        e.message
-                    ))
-                })
-            })
-            .collect()
-    }
-
-    /// Settings only: sets a credential environment variable for one account. The value goes
-    /// straight to this computer's keychain (or stays where the user's reference points); the
-    /// account keeps only the reference. Returns names with "set" and the last 4 characters.
+    /// Settings only (`provider.account.secret_env.set`): sets a secret variable for one
+    /// account. A typed value is saved like [`set_env`](Self::set_env) with `secret` (the
+    /// system keychain, under a new credential generation); a `{provider, reference}` (a
+    /// 1Password item, or a keychain entry of the person's own) is checked to read, and only
+    /// the reference is kept. Answers with the names, "set" and the last 4 characters.
     pub fn set_secret_env(
         &self,
         id: &str,
         name: &str,
         value: &tamma_secrets::SecretInput,
     ) -> Result<Value, HubError> {
-        if !crate::launch_env::is_allowed_secret_env(name) {
-            return Err(HubError::invalid(format!(
-                "`{name}` cannot be set here: use letters, digits and underscores, and not a variable Tamma controls"
-            )));
-        }
-        let registry = self.secret_registry()?.clone();
-        let mut inner = self.lock();
-        let inst = inner.state.registry.live(id)?.clone();
-        if !inst.secret_env.contains_key(name) && inst.secret_env.len() >= 32 {
-            return Err(HubError::invalid(
-                "at most 32 credential variables per account",
-            ));
-        }
-        let key = format!(
-            "account.{}.{}",
-            hex::encode(inst.instance_id.as_str()),
-            name
-        );
-        let reference = match value {
-            tamma_secrets::SecretInput::Plain(v) => {
-                let v = tamma_secrets::SecretValue::new(v.clone())
-                    .map_err(|e| HubError::invalid(e.message))?;
-                registry.store(&key, &v)
-            }
+        let (value, external) = match value {
+            tamma_secrets::SecretInput::Plain(v) => (v.clone(), None),
             tamma_secrets::SecretInput::Reference(r) => {
-                registry.resolve_user_reference(r).map(|_| r.clone())
+                crate::env_secrets::check_name(name.trim(), true)?;
+                self.secret_registry()?
+                    .resolve_user_reference(r)
+                    .map_err(|e| HubError::invalid(e.message))?;
+                (String::new(), Some(r.clone()))
             }
-        }
-        .map_err(|e| HubError::invalid(e.message))?;
-        let previous = {
-            let i = inner.state.registry.live_mut(id)?;
-            let previous = i.secret_env.insert(name.to_owned(), reference.clone());
-            i.config_generation += 1;
-            previous
         };
-        self.save(&inner)?;
-        drop(inner);
-        if let Some(old) = previous.filter(|old| old != &reference) {
-            let _ = registry.delete_owned(&old);
-        }
+        self.set_env_with(
+            EnvSetSpec {
+                instance_id: id.to_owned(),
+                expected_generation: None,
+                name: name.to_owned(),
+                value,
+                secret: true,
+            },
+            external,
+        )?;
         self.secret_env_status(id)
     }
 
-    /// Settings only: removes a credential variable (and the keychain entry Tamma created).
+    /// Settings only (`provider.account.secret_env.remove`): removes a secret variable (and
+    /// Tamma's keychain entry for it; a reference's item is the person's and stays).
     pub fn remove_secret_env(&self, id: &str, name: &str) -> Result<Value, HubError> {
-        let mut inner = self.lock();
-        let removed = {
-            let i = inner.state.registry.live_mut(id)?;
-            let removed = i.secret_env.remove(name);
-            if removed.is_some() {
-                i.config_generation += 1;
-            }
-            removed
-        };
-        self.save(&inner)?;
-        drop(inner);
-        if let (Some(old), Ok(registry)) = (removed, self.secret_registry()) {
-            let _ = registry.delete_owned(&old);
-        }
+        self.remove_env(EnvRemoveSpec {
+            instance_id: id.to_owned(),
+            expected_generation: None,
+            name: name.to_owned(),
+        })?;
         self.secret_env_status(id)
     }
 
-    /// Settings only: which credential variables an account has — "set" and the last 4
-    /// characters, never the value.
+    /// Settings only (`provider.account.secret_env.list`): an account's secret variables —
+    /// "set", whether the value reads, its last 4 characters and where it is kept. Never the
+    /// value.
     pub fn secret_env_status(&self, id: &str) -> Result<Value, HubError> {
         let inst = self.lock().state.registry.live(id)?.clone();
-        let registry = self.secrets.clone();
         let vars: Vec<Value> = inst
             .secret_env
             .iter()
             .map(|(name, r)| {
-                let read = registry.as_ref().map(|reg| reg.resolve(r));
+                let read = self.account_secret(&inst, name, r).ok();
+                // Readable is whether it resolved: a short key has no last 4 to show.
+                let readable = read.is_some();
                 let last4 = read
-                    .as_ref()
-                    .and_then(|v| v.as_ref().ok())
+                    .and_then(|v| tamma_secrets::SecretValue::new(v).ok())
                     .and_then(|v| v.last4());
                 json!({
                     "name": name,
                     "set": true,
-                    "readable": matches!(read, Some(Ok(_))),
+                    "readable": readable,
                     "last4": last4,
-                    "provider": r.provider,
+                    "provider": r
+                        .reference
+                        .as_ref()
+                        .map_or(tamma_secrets::keychain::ID, |r| r.provider.as_str()),
                 })
             })
             .collect();
         Ok(json!({"instance_id": inst.instance_id, "vars": vars}))
+    }
+
+    /// Deletes keychain entries owed by removed accounts and replaced values. Failures stay
+    /// queued for the next try.
+    fn retry_secret_deletes(&self, inner: &mut Inner) {
+        let pending: Vec<_> = inner.state.pending_secret_deletes.iter().cloned().collect();
+        for key in pending {
+            self.env_secret_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key.entry_name());
+            if self.env_secrets.delete(&key).is_ok() {
+                inner.state.pending_secret_deletes.remove(&key);
+            }
+        }
+    }
+
+    /// `provider.account.env.set`: sets one of an account's agent variables. A secret value is
+    /// saved in the system keychain first (under a new credential generation); only then does
+    /// the account point at it, and the value it replaces is deleted. Plain values are kept in
+    /// the account settings. Answers with the account view, which never includes a secret.
+    pub fn set_env(&self, spec: EnvSetSpec) -> Result<Value, HubError> {
+        self.set_env_with(spec, None)
+    }
+
+    /// [`set_env`](Self::set_env); with `external`, a secret variable points at that reference
+    /// (already checked to read) and nothing is saved in the keychain.
+    fn set_env_with(
+        &self,
+        spec: EnvSetSpec,
+        external: Option<tamma_secrets::SecretReference>,
+    ) -> Result<Value, HubError> {
+        let secret = spec.secret || external.is_some();
+        let now = self.now();
+        let mut inner = self.lock();
+        inner
+            .state
+            .registry
+            .check_generation(&spec.instance_id, spec.expected_generation)?;
+        let old = inner.state.registry.live(&spec.instance_id)?.clone();
+        let name = spec.name.trim().to_owned();
+        crate::env_secrets::check_name(&name, secret)?;
+        let value = if secret {
+            spec.value.trim().to_owned()
+        } else {
+            spec.value.clone()
+        };
+        if external.is_none() {
+            crate::env_secrets::check_value(&name, &value, secret)?;
+        }
+        let same = |k: &String| k.eq_ignore_ascii_case(&name);
+        let count = old
+            .env
+            .keys()
+            .chain(old.secret_env.keys())
+            .filter(|k| !same(k))
+            .count();
+        if count >= crate::env_secrets::MAX_ACCOUNT_VARS {
+            return Err(HubError::invalid(format!(
+                "An account can have at most {} variables.",
+                crate::env_secrets::MAX_ACCOUNT_VARS
+            )));
+        }
+        self.retry_secret_deletes(&mut inner);
+        let replaced: Vec<_> = old
+            .secret_env
+            .iter()
+            .filter(|(k, _)| same(k))
+            .map(|(k, r)| old.secret_key(k, r.generation))
+            .collect();
+        let credentials_change = secret || !replaced.is_empty();
+        let next_gen = old.credential_generation + 1;
+        let staged = if spec.secret && external.is_none() {
+            let key = old.secret_key(&name, next_gen);
+            self.env_secrets.set(&key, &value)?;
+            Some(key)
+        } else {
+            None
+        };
+        let updated = {
+            let i = inner.state.registry.live_mut(&spec.instance_id)?;
+            i.env.retain(|k, _| !same(k));
+            i.secret_env.retain(|k, _| !same(k));
+            match (&staged, &external) {
+                (Some(_), _) => {
+                    i.secret_env.insert(
+                        name.clone(),
+                        crate::env_secrets::SecretEnvRef {
+                            backend: self.env_secrets.backend().into(),
+                            generation: next_gen,
+                            reference: None,
+                        },
+                    );
+                }
+                (None, Some(r)) => {
+                    i.secret_env.insert(
+                        name.clone(),
+                        crate::env_secrets::SecretEnvRef {
+                            backend: "reference".into(),
+                            generation: next_gen,
+                            reference: Some(r.clone()),
+                        },
+                    );
+                }
+                (None, None) => {
+                    i.env.insert(name.clone(), value.clone());
+                }
+            }
+            if credentials_change {
+                i.credential_generation = next_gen;
+                if i.state == InstanceState::AuthRequired {
+                    i.state = InstanceState::Active;
+                }
+            }
+            i.config_generation += 1;
+            i.clone()
+        };
+        if let Err(e) = self.save_or_roll_back(&mut inner, old, &updated, &replaced) {
+            // Nothing points at the new value: take it back out and keep the old settings.
+            if let Some(key) = &staged {
+                if self.env_secrets.delete(key).is_err() {
+                    inner.state.pending_secret_deletes.insert(key.clone());
+                }
+            }
+            return Err(e);
+        }
+        if let Some(key) = &staged {
+            self.env_secret_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.entry_name(), value);
+        }
+        self.finish_env_change(&mut inner, &updated, replaced, credentials_change, now)
+    }
+
+    /// `provider.account.env.remove`: removes one of an account's agent variables (a secret
+    /// one's keychain entry too).
+    pub fn remove_env(&self, spec: EnvRemoveSpec) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        inner
+            .state
+            .registry
+            .check_generation(&spec.instance_id, spec.expected_generation)?;
+        let old = inner.state.registry.live(&spec.instance_id)?.clone();
+        let name = spec.name.trim();
+        let same = |k: &String| k.eq_ignore_ascii_case(name);
+        let replaced: Vec<_> = old
+            .secret_env
+            .iter()
+            .filter(|(k, _)| same(k))
+            .map(|(k, r)| old.secret_key(k, r.generation))
+            .collect();
+        if replaced.is_empty() && !old.env.keys().any(same) {
+            return Err(HubError::not_found(format!(
+                "{} has no variable with that name.",
+                old.display_name
+            )));
+        }
+        let credentials_change = !replaced.is_empty();
+        let updated = {
+            let i = inner.state.registry.live_mut(&spec.instance_id)?;
+            i.env.retain(|k, _| !same(k));
+            i.secret_env.retain(|k, _| !same(k));
+            if credentials_change {
+                i.credential_generation += 1;
+            }
+            i.config_generation += 1;
+            i.clone()
+        };
+        // Saved (with the entries to delete queued) before anything is deleted: if saving
+        // fails, the account keeps its value and the keychain entry is untouched.
+        self.save_or_roll_back(&mut inner, old, &updated, &replaced)?;
+        self.finish_env_change(&mut inner, &updated, replaced, credentials_change, now)
+    }
+
+    /// Saves an account's changed variables with the replaced keychain entries queued for
+    /// deletion. If saving fails, the account goes back to `old` and nothing stays queued.
+    fn save_or_roll_back(
+        &self,
+        inner: &mut MutexGuard<'_, Inner>,
+        old: ProviderInstance,
+        updated: &ProviderInstance,
+        replaced: &[crate::env_secrets::EnvSecretKey],
+    ) -> Result<(), HubError> {
+        // Invalidate the old credentials' baselines in the same write as the generation.
+        let account = old.instance_id.fold_key();
+        let watermarks = (old.credential_generation != updated.credential_generation)
+            .then(|| inner.state.claude_cost_totals.remove(&account))
+            .flatten();
+        inner
+            .state
+            .pending_secret_deletes
+            .extend(replaced.iter().cloned());
+        if let Err(e) = self.save(inner) {
+            if let Some(watermarks) = watermarks {
+                inner.state.claude_cost_totals.insert(account, watermarks);
+            }
+            if let Some(i) = inner.state.registry.get_mut(old.instance_id.as_str()) {
+                *i = old;
+            }
+            for key in replaced {
+                inner.state.pending_secret_deletes.remove(key);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// After an account's variables changed: queue and delete replaced keychain entries, stop
+    /// work still running with the old credentials, save and tell listeners (names only).
+    fn finish_env_change(
+        &self,
+        inner: &mut MutexGuard<'_, Inner>,
+        updated: &ProviderInstance,
+        replaced: Vec<crate::env_secrets::EnvSecretKey>,
+        credentials_change: bool,
+        now: i64,
+    ) -> Result<Value, HubError> {
+        inner.state.pending_secret_deletes.extend(replaced);
+        self.retry_secret_deletes(inner);
+        let mut fenced = Vec::new();
+        if credentials_change {
+            fenced = Self::fence_instance(inner, updated.instance_id.as_str());
+            inner
+                .state
+                .usage_mut(updated)
+                .reauth(updated.credential_generation);
+        } else {
+            inner.state.usage_mut(updated).probe_supported = None;
+        }
+        self.save(inner)?;
+        let status = inner.state.account_status(updated, now);
+        let mut events = vec![ProviderEvent::new(
+            ev::ACCOUNT_UPDATED,
+            json!({
+                "provider_instance_id": updated.instance_id,
+                "status": status,
+                "accountId": updated.instance_id,
+                "displayName": updated.display_name,
+                "accentColor": updated.accent_color,
+                "enabled": updated.enabled,
+                "configGeneration": updated.config_generation,
+            }),
+        )
+        .tag(ev::TAG_INSTANCE, updated.instance_id.as_str())];
+        if credentials_change {
+            events.push(
+                ProviderEvent::new(
+                    ev::CREDENTIAL_REPLACED,
+                    json!({"provider_instance_id": updated.instance_id, "status": status, "accountId": updated.instance_id, "credentialGeneration": updated.credential_generation, "fencedWorkflows": fenced}),
+                )
+                .tag(ev::TAG_INSTANCE, updated.instance_id.as_str()),
+            );
+        }
+        events.push(
+            inner
+                .state
+                .account_event(ev::QUOTA_UPDATED, updated, now, json!({})),
+        );
+        self.emit(events);
+        let mut view = self.instance_view(updated);
+        if let Some(o) = view.as_object_mut() {
+            o.insert("status".into(), json!(status));
+        }
+        Ok(view)
     }
 
     /// Signs one account out: close admission, fence its attempts, clear credentials and the
@@ -2562,6 +5483,10 @@ impl ProviderHub {
         };
         let fenced = Self::fence_instance(&mut inner, id);
         let inst = inner.state.registry.live(id)?.clone();
+        inner
+            .state
+            .claude_cost_totals
+            .remove(&inst.instance_id.fold_key());
         inner.state.usage_mut(&inst).reauth(gen);
         let cleaned = self.layout.purge(&inst.instance_id).and_then(|()| {
             self.layout
@@ -2597,7 +5522,7 @@ impl ProviderHub {
         let (inst, ctx) = {
             let inner = self.lock();
             let inst = inner.state.registry.live(id)?.clone();
-            let ctx = self.context(&inst);
+            let ctx = self.quiet_context(&inst);
             (inst, ctx)
         };
         let driver = self.factory.driver(&inst);
@@ -2651,7 +5576,11 @@ impl ProviderHub {
             "stale": u.stale,
             "stale_reason": u.stale_reason,
             "renewal": u.renewal,
-            "unavailable": u.unavailable,
+            // An account that cannot run says so (and why) instead of any older reason.
+            "unavailable": u.cannot_run.as_ref().map_or_else(
+                || json!(u.unavailable),
+                |code| json!({"reason": "cannot_run", "code": code}),
+            ),
             "probe_supported": u.probe_supported,
             "windows": windows,
             "hard_block": u.hard_block,
@@ -2662,6 +5591,7 @@ impl ProviderHub {
             "live": live,
             "passive": passive,
             "plan_cap": cap.map(|(used, cap, unit)| json!({"used": used, "cap": cap, "unit": unit})),
+            "limits": crate::limits::status(u, &inst.plan_limits, now),
             "projection": payload,
         })
     }
@@ -2683,9 +5613,469 @@ impl ProviderHub {
         Ok(json!({"accounts": accounts}))
     }
 
+    /// `provider.limits`: every account's limits — state, used share, binding window, reset
+    /// time and how sure that time is. Metadata only (no credentials, no message text).
+    pub fn limits_view(&self) -> Value {
+        self.limits_view_for(None)
+    }
+
+    /// [`ProviderHub::limits_view`] scoped to the project's own and shared rankings, plus
+    /// enabled unranked accounts. Accounts ranked exclusively for other projects are hidden.
+    pub fn limits_view_for(&self, project: Option<&str>) -> Value {
+        let inner = self.lock();
+        let now = self.now();
+        let ranked = inner.state.account_rankings(project);
+        let accounts: Vec<Value> = inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .filter_map(|inst| {
+                let in_fallback_list = account_visibility(inst, &ranked, project)?;
+                let empty = UsageState::new(inst.credential_generation);
+                let u = inner
+                    .state
+                    .usage
+                    .get(&inst.instance_id.fold_key())
+                    .unwrap_or(&empty);
+                let s = crate::limits::status(u, &inst.plan_limits, now);
+                Some(json!({
+                    "accountId": inst.instance_id,
+                    "account": account_label(inst),
+                    "provider": inst.driver.display_provider(),
+                    "driver": inst.driver.wire(),
+                    "inFallbackList": in_fallback_list,
+                    "canRun": account_can_run(&inner.state, inst),
+                    "state": s.state,
+                    "usedPct": s.used_pct.map(f64::round),
+                    "window": s.window,
+                    "resetsAt": s.resets_at_ms.map(rfc3339),
+                    "resetsAtMs": s.resets_at_ms,
+                    "resetSource": s.source,
+                    "checkedAt": s.checked_at_ms.map(rfc3339),
+                    "stale": s.stale,
+                    "canAutoCheck": s.can_auto_check,
+                }))
+            })
+            .collect();
+        json!({
+            "now": rfc3339(now),
+            "nearlyUsedUpPct": crate::limits::NEAR_PCT,
+            "accounts": accounts,
+        })
+    }
+
+    /// Model metadata for the same accounts as [`ProviderHub::limits_view_for`].
+    /// Refresh failures are reported on the affected account. The account scope is
+    /// checked again after discovery because a ranking can change while a probe is out.
+    pub fn models_view_for(
+        &self,
+        project: Option<&str>,
+        account_id: Option<&str>,
+        provider: Option<&str>,
+        refresh: bool,
+    ) -> Value {
+        let matches = |inst: &ProviderInstance| {
+            account_id.is_none_or(|id| inst.instance_id.as_str().eq_ignore_ascii_case(id))
+                && provider.is_none_or(|p| {
+                    inst.driver.display_provider().eq_ignore_ascii_case(p)
+                        || inst.driver.wire().eq_ignore_ascii_case(p)
+                })
+        };
+        let mut failed = BTreeMap::new();
+        if refresh {
+            let targets: Vec<_> = {
+                let inner = self.lock();
+                let ranked = inner.state.account_rankings(project);
+                inner
+                    .state
+                    .registry
+                    .list(false)
+                    .into_iter()
+                    .filter(|inst| {
+                        inst.enabled
+                            && inst.state == InstanceState::Active
+                            && matches(inst)
+                            && account_visibility(inst, &ranked, project).is_some()
+                    })
+                    .map(|inst| (inst.instance_id.clone(), inst.instance_nonce.clone()))
+                    .collect()
+            };
+            for (id, nonce) in targets {
+                if self
+                    .refresh_account_models(id.as_str(), Some((project, &nonce)))
+                    .is_err()
+                {
+                    failed.insert(id, nonce);
+                }
+            }
+        }
+        let inner = self.lock();
+        let ranked = inner.state.account_rankings(project);
+        let accounts: Vec<_> = inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .filter(|inst| matches(inst))
+            .filter_map(|inst| {
+                let in_fallback_list = account_visibility(inst, &ranked, project)?;
+                let refresh_failed = inst.enabled
+                    && inst.state == InstanceState::Active
+                    && failed.get(&inst.instance_id) == Some(&inst.instance_nonce);
+                let mut models: Vec<_> = inst
+                    .models
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|m| safe_model_metadata(m))
+                    .collect();
+                let use_builtin = refresh_failed && models.is_empty();
+                if use_builtin {
+                    models.extend_from_slice(known_models(&inst.driver));
+                }
+                let discovery_error = if refresh_failed {
+                    Some("the models could not be refreshed".to_owned())
+                } else {
+                    inst.discovery_error.as_deref().map(|detail| {
+                        if contains_location(detail) {
+                            "the models could not be refreshed".to_owned()
+                        } else {
+                            tamma_core::redact::sanitize(detail, 128)
+                        }
+                    })
+                };
+                Some(json!({
+                    "accountId": inst.instance_id,
+                    "account": account_label(inst),
+                    "provider": inst.driver.display_provider(),
+                    "driver": inst.driver.wire(),
+                    "canRun": account_can_run(&inner.state, inst),
+                    "inFallbackList": in_fallback_list,
+                    "models": models,
+                    "defaultModel": inst.default_model.as_deref().filter(|m| safe_model_metadata(m)),
+                    "customModels": inst.custom_models.iter().filter(|m| safe_model_metadata(m)).collect::<Vec<_>>(),
+                    "catalogBuiltin": inst.catalog_builtin || use_builtin,
+                    "discoveredAt": inst.discovered_at_ms.map(rfc3339),
+                    "discoveryError": discovery_error,
+                }))
+            })
+            .collect();
+        json!({"now": rfc3339(self.now()), "refreshed": refresh, "accounts": accounts})
+    }
+
+    /// `provider.limits.try_again`: the person asks whether an out-of-usage account is back.
+    ///
+    /// * A quiet usage read answers when the account has one (no lock-out: it costs nothing).
+    /// * An API account (HTTP) gets ONE tiny request through the normal governed turn path —
+    ///   budget reservation, usage and cost recording, streamed — on that account only.
+    /// * A CLI or agent tool gets no synthetic turn at all: its block lets the next piece of
+    ///   work through once (`manual_pass`), and the caller resumes the oldest work waiting on
+    ///   it through the normal path (`status: "next_task"`). That work, the person's own, is
+    ///   the check; if it hits the limit again the account waits again.
+    ///
+    /// The request and next-task paths run at most once a minute per account.
+    pub fn limit_try_again(&self, id: &str) -> Result<Value, HubError> {
+        let gap = crate::limits::MANUAL_TRY_GAP_MS;
+        let (inst, quiet) = {
+            let inner = self.lock();
+            let inst = inner.state.registry.live(id)?.clone();
+            if !inst.enabled || inst.state != InstanceState::Active {
+                return Err(HubError::conflict(
+                    "this account is signed out or turned off; sign in or turn it on first",
+                ));
+            }
+            let quiet = inner
+                .state
+                .usage
+                .get(&inst.instance_id.fold_key())
+                .is_none_or(|u| u.probe_supported != Some(false));
+            (inst, quiet)
+        };
+        let account = inst.instance_id.to_string();
+        if quiet {
+            let v = self.probe_with(&account, true)?;
+            // The read turned out to be unsupported: fall through to the next way to check.
+            if v["usage"]["probe_supported"] != false {
+                // A read that could not be made (network, sign-in, another check in flight)
+                // says nothing about the limit.
+                let unreadable = v["applied"].is_null()
+                    || matches!(
+                        v["usage"]["unavailable"]["reason"].as_str(),
+                        Some("probe_failed" | "auth_required" | "cannot_run")
+                    );
+                let out = v["usage"]["limits"]["state"] == "out";
+                return Ok(json!({
+                    "status": if unreadable { "failed" } else if out { "still_out" } else { "back" },
+                    "method": "usage_read",
+                    "limits": v["usage"]["limits"],
+                }));
+            }
+        }
+        let probe_id = format!("limits-try-{}", inst.instance_id.fold_key());
+        let http = matches!(
+            inst.driver.family(),
+            crate::ids::DriverFamily::ApiKey | crate::ids::DriverFamily::LocalInference
+        );
+        let model = inst
+            .default_model
+            .clone()
+            .or_else(|| inst.models.first().cloned())
+            .unwrap_or_default();
+        if http && model.is_empty() {
+            return Ok(json!({"status": "failed", "reason": "no_model",
+                "message": "Choose a default model for this account first."}));
+        }
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let now = self.now();
+            // Still the same account the check started for (not removed and added again, and
+            // not signed in again meanwhile).
+            if !inner
+                .state
+                .same_account(&account, inst.credential_generation, &inst.instance_nonce)
+            {
+                return Err(account_changed());
+            }
+            let current = inner.state.registry.live(&account)?.clone();
+            let u = inner.state.usage_mut(&current);
+            if let Some(last) = u.last_manual_try_ms.filter(|t| now - t < gap) {
+                return Ok(json!({"status": "too_soon", "retryAfterMs": last + gap - now}));
+            }
+            u.last_manual_try_ms = Some(now);
+            let Some(block) = u.hard_block.as_mut() else {
+                self.save(inner)?;
+                return Ok(json!({"status": "back", "method": "not_blocked"}));
+            };
+            // A CLI or agent tool: the caller picks the waiting work and grants it the pass
+            // ([`ProviderHub::grant_try_pass`]). An API account: the pass is for this check
+            // only, so no other turn can take it.
+            if http {
+                block.manual_pass_for = Some(probe_id.clone());
+            }
+            self.save(inner)?;
+        }
+        if !http {
+            return Ok(json!({"status": "next_task", "method": "waiting_work"}));
+        }
+        // An API account: one tiny request, governed and recorded like any turn.
+        let mut spec: TurnSpec = serde_json::from_value(json!({
+            "workflow_id": probe_id,
+            "input": "This is a quick availability check. Reply with the single word: ok",
+            "task": "Availability check",
+            "max_output_tokens": 16,
+            "model": {"instance_id": account, "model": model},
+        }))
+        .map_err(|e| HubError::internal(format!("try again spec: {e}")))?;
+        spec.ephemeral = true;
+        spec.strict_pin = true;
+        let exec = TurnExecutionContext::default();
+        let v = self.run_turn_streaming(spec, &exec);
+        // Whatever happened, the pass is spent.
+        let now = self.now();
+        let limits = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            if !inner
+                .state
+                .same_account(&account, inst.credential_generation, &inst.instance_nonce)
+            {
+                return Err(account_changed());
+            }
+            let current = inner.state.registry.live(&account)?.clone();
+            let u = inner.state.usage_mut(&current);
+            if let Some(b) = u.hard_block.as_mut() {
+                if b.manual_pass_for.as_deref() == Some(probe_id.as_str()) {
+                    b.manual_pass_for = None;
+                }
+            }
+            let limits = crate::limits::status(u, &current.plan_limits, now);
+            self.save(inner)?;
+            limits
+        };
+        let status = match &v {
+            Ok(r) if r["status"] == "completed" => "back",
+            Ok(r) if r["error"]["kind"] == "quota_exhausted" || r["status"] == "suspended" => {
+                "still_out"
+            }
+            _ => "failed",
+        };
+        let reason = match &v {
+            Err(e) => Some(tamma_core::redact::sanitize(&e.message, 300)),
+            Ok(r) if status == "failed" => r["error"]["kind"].as_str().map(str::to_owned),
+            Ok(_) => None,
+        };
+        Ok(json!({"status": status, "method": "small_request", "limits": limits, "reason": reason}))
+    }
+
+    /// Try again on a CLI or agent tool: lets ONE turn of `work` (a run's workflow id or a
+    /// thread id; `None` = whichever task comes next) through this out-of-usage account. The
+    /// pass is spent when that turn is sent.
+    pub fn grant_try_pass(&self, id: &str, work: Option<&str>) -> Result<(), HubError> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let current = inner.state.registry.live(id)?.clone();
+        if let Some(b) = inner.state.usage_mut(&current).hard_block.as_mut() {
+            b.manual_pass_for = Some(work.unwrap_or(crate::usage::ANY_WORK).to_owned());
+            self.save(inner)?;
+        }
+        Ok(())
+    }
+
+    /// Whether work waiting on these accounts (a suspension's `waiting_on`) may try again now:
+    /// one of them can run — no limit holds it back, or routing will try it once now
+    /// ([`crate::usage::HardBlock::recovery_trial_due`]). Unknown, removed, signed-out or disabled
+    /// accounts never count. Call after [`ProviderHub::recheck_stale`] so readings are fresh.
+    pub fn ready_to_resume(&self, accounts: &[String]) -> bool {
+        let inner = self.lock();
+        let now = self.now();
+        accounts.iter().any(|id| {
+            let Some(inst) = inner.state.registry.get(id) else {
+                return false;
+            };
+            if !inst.enabled || inst.state != InstanceState::Active {
+                return false;
+            }
+            let Some(u) = inner.state.usage.get(&inst.instance_id.fold_key()) else {
+                return true;
+            };
+            if u.circuit_open_until(now).is_some() {
+                return false;
+            }
+            match &u.hard_block {
+                None => true,
+                Some(b) => b.recovery_trial_due(u.probe_supported, now),
+            }
+        })
+    }
+
+    /// Re-checks every account whose "out" or "nearly used up" reading is stale or whose reset
+    /// time has passed, through its quiet usage read, at most once per
+    /// [`crate::limits::RECHECK_MIN_GAP_MS`] per account. Accounts with no quiet read are
+    /// re-checked by routing's recovery trial instead. Returns the accounts that came back.
+    pub fn recheck_stale(&self) -> Vec<String> {
+        self.recheck_stale_where(true)
+    }
+
+    /// [`Self::recheck_stale`] using only plain account reads: an account whose usage probe
+    /// starts the model (and may spend quota) is left for later. For background re-checks
+    /// before the person has finished the automation tutorial.
+    pub fn recheck_stale_without_model(&self) -> Vec<String> {
+        self.recheck_stale_where(false)
+    }
+
+    fn recheck_stale_where(&self, model_probes: bool) -> Vec<String> {
+        let due: Vec<String> = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let now = self.now();
+            let mut due = Vec::new();
+            for inst in inner.state.registry.list(false) {
+                if !inst.enabled || inst.state != InstanceState::Active {
+                    continue;
+                }
+                let key = inst.instance_id.fold_key();
+                let Some(u) = inner.state.usage.get(&key) else {
+                    continue;
+                };
+                if u.probe_supported != Some(false)
+                    && !inner.probing.contains(&key)
+                    && crate::limits::recheck_due(u, &inst.plan_limits, now)
+                    && (model_probes || !self.factory.driver(inst).probe_runs_model())
+                {
+                    due.push((key, inst.instance_id.to_string()));
+                }
+            }
+            for (key, _) in &due {
+                if let Some(u) = inner.state.usage.get_mut(key) {
+                    u.last_recheck_ms = Some(now);
+                }
+            }
+            if !due.is_empty() {
+                if let Err(e) = self.save(inner) {
+                    tracing::warn!(error = %e, "could not save limit re-check times");
+                }
+            }
+            due.into_iter().map(|(_, id)| id).collect()
+        };
+        let mut back = Vec::new();
+        for id in due {
+            match self.probe(&id) {
+                Ok(v) if v["recovered"] == true => back.push(id),
+                Ok(_) => {}
+                Err(e) => tracing::debug!(account = %id, error = %e, "limit re-check failed"),
+            }
+        }
+        back
+    }
+
+    /// Reads, quietly, the limits of each fallback account in this turn's ranking that Tamma
+    /// has never read, before the turn can go to it: an account that is already out is then
+    /// skipped instead of tried. Only a plain account read (never one that starts the model and
+    /// may spend quota), at most once per [`crate::limits::RECHECK_MIN_GAP_MS`] per account.
+    fn read_unread_fallback_limits(
+        &self,
+        req: &RoutingRequest,
+        fallback: Option<&ProviderChain>,
+        strict: bool,
+    ) {
+        let due: Vec<String> = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let now = self.now();
+            let Ok(chain) = inner
+                .state
+                .resolve_turn_chain(req, fallback, &[], &[], strict)
+            else {
+                return;
+            };
+            let mut due: Vec<ProviderInstance> = Vec::new();
+            for entry in chain.entries.iter().skip(1) {
+                let Some(inst) = inner.state.registry.get(&entry.instance_id) else {
+                    continue;
+                };
+                let key = inst.instance_id.fold_key();
+                let unread = inner.state.usage.get(&key).is_none_or(|u| {
+                    u.last_checked_ms.is_none()
+                        && u.probe_supported != Some(false)
+                        && u.last_recheck_ms
+                            .is_none_or(|t| now - t >= crate::limits::RECHECK_MIN_GAP_MS)
+                });
+                if inst.enabled
+                    && inst.state == InstanceState::Active
+                    && unread
+                    && !inner.probing.contains(&key)
+                    && !self.factory.driver(inst).probe_runs_model()
+                    && !due.iter().any(|d| d.instance_id == inst.instance_id)
+                {
+                    due.push(inst.clone());
+                }
+            }
+            for inst in &due {
+                inner.state.usage_mut(inst).last_recheck_ms = Some(now);
+            }
+            if !due.is_empty() {
+                if let Err(e) = self.save(inner) {
+                    tracing::warn!(error = %e, "could not save limit read times");
+                }
+            }
+            due.into_iter().map(|i| i.instance_id.to_string()).collect()
+        };
+        for id in due {
+            if let Err(e) = self.probe(&id) {
+                tracing::debug!(account = %id, error = %e, "limit read before first use failed");
+            }
+        }
+    }
+
     /// `provider.quota.probe`: one quiet Tier-1 probe, reduced and projected. A verified
     /// recovery switches idle fallback workflows back at this safe boundary.
     pub fn probe(&self, id: &str) -> Result<Value, HubError> {
+        self.probe_with(id, false)
+    }
+
+    /// [`Self::probe`]; `fresh` (Try again) skips any reading the tool cached.
+    fn probe_with(&self, id: &str, fresh: bool) -> Result<Value, HubError> {
         let (inst, ctx) = {
             let mut inner = self.lock();
             let inst = inner.state.registry.live(id)?.clone();
@@ -2703,17 +6093,19 @@ impl ProviderHub {
         // quota error seen meanwhile. Date it no later than the probe's start, so a reading
         // older than that error can never clear the block it caused.
         let probe_started_at = self.now();
-        let result = self
-            .factory
-            .driver(&inst)
-            .probe_usage(&ctx)
-            .map(|mut snap| {
-                snap.checked_at_ms = snap.checked_at_ms.min(probe_started_at);
-                if snap.renewal.is_none() {
-                    snap.renewal = self.plan_renewal(&inst, self.now());
-                }
-                snap
-            });
+        let driver = self.factory.driver(&inst);
+        let result = if fresh {
+            driver.probe_usage_fresh(&ctx)
+        } else {
+            driver.probe_usage(&ctx)
+        }
+        .map(|mut snap| {
+            snap.checked_at_ms = snap.checked_at_ms.min(probe_started_at);
+            if snap.renewal.is_none() {
+                snap.renewal = self.plan_renewal(&inst, self.now());
+            }
+            snap
+        });
         let now = self.now();
         let mut inner = self.lock();
         let inner = &mut *inner;
@@ -2734,6 +6126,14 @@ impl ProviderHub {
         let mut events = Vec::new();
         let mut apply = None;
         let mut recovered = false;
+        let mut reset = None;
+        // The probe got as far as the tool (whatever it answered): the account can run again,
+        // e.g. after agy was downgraded. A refusal records its reason below.
+        // An unsupported check never ran the tool, so it says nothing either way.
+        if !matches!(&result, Err(e) if matches!(e.kind, ErrorKind::CannotRun | ErrorKind::Unsupported))
+        {
+            inner.state.usage_mut(&current).cannot_run = None;
+        }
         match result {
             Ok(snap) => {
                 let full = snap.full;
@@ -2756,6 +6156,9 @@ impl ProviderHub {
                     }
                 }
                 recovered = effects.recovered;
+                reset = effects
+                    .reset
+                    .map(|how| (how, effects.reset_window.clone(), effects.expected_reset_ms));
             }
             Err(e) => match e.kind {
                 ErrorKind::Unsupported => {
@@ -2763,7 +6166,17 @@ impl ProviderHub {
                     usage.last_checked_ms = Some(now);
                     usage.probe_unsupported();
                 }
+                ErrorKind::CannotRun => {
+                    let usage = inner.state.usage_mut(&current);
+                    usage.last_checked_ms = Some(now);
+                    usage.cannot_run = Some(
+                        e.code
+                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                            .to_owned(),
+                    );
+                }
                 ErrorKind::AuthExpired => {
+                    inner.seen_signed_in.remove(&current.instance_id.fold_key());
                     inner.state.usage_mut(&current).last_checked_ms = Some(now);
                     inner.state.usage_mut(&current).auth_required();
                     if let Ok(i) = inner.state.registry.live_mut(id) {
@@ -2785,6 +6198,7 @@ impl ProviderHub {
         } else {
             events.extend(inner.state.account_update(id, now));
         }
+        events.extend(inner.state.limit_notices(&current, reset, recovered, now));
         self.save(inner)?;
         let view = self.usage_view(&inner.state, inner.state.registry.live(id)?, now);
         self.emit(events);
@@ -2833,6 +6247,9 @@ impl ProviderHub {
                 start_at: None,
                 unenforcing: None,
                 pin: None,
+                offer_switch: false,
+                accepted: None,
+                strict: false,
             };
             let Ok(e) = inner.state.episode(now, &inp) else {
                 continue;
@@ -2944,8 +6361,22 @@ impl ProviderHub {
         let now = self.now();
         let record = {
             let mut inner = self.lock();
-            let Some(r) = inner.state.credits.by_command.get_mut(&spec.command_id) else {
-                return Err(HubError::internal("redemption intent lost"));
+            let same = inner.state.same_account(
+                &spec.instance_id,
+                inst.credential_generation,
+                &inst.instance_nonce,
+            );
+            let Some(r) = inner
+                .state
+                .credits
+                .by_command
+                .get_mut(&spec.command_id)
+                .filter(|r| same && r.credential_generation == inst.credential_generation)
+            else {
+                // The account was removed (its records with it) or signed in again meanwhile.
+                return Err(HubError::conflict(
+                    "the account was removed while its credit was being used",
+                ));
             };
             match &result {
                 Ok(o) => {
@@ -2985,7 +6416,13 @@ impl ProviderHub {
             r
         };
         // Refresh after a confirmed reset (never implicit redemption, just observation).
-        let refresh = if record.status == RedemptionStatus::Reset {
+        let same_account = self
+            .lock()
+            .state
+            .registry
+            .live(&spec.instance_id)
+            .is_ok_and(|i| i.credential_generation == inst.credential_generation);
+        let refresh = if record.status == RedemptionStatus::Reset && same_account {
             self.probe(&spec.instance_id).ok()
         } else {
             None
@@ -2997,8 +6434,20 @@ impl ProviderHub {
 
     /// `provider.routing.chain.set`.
     pub fn set_chain(&self, spec: ChainSetSpec) -> Result<Value, HubError> {
+        self.write_chains(|_| Ok(spec), |_, _| {})
+    }
+
+    /// Saves the chains `plan` makes from the current state as [`Self::set_chain`] does, after
+    /// `also` has changed the same new routing config: planned, changed and saved under one
+    /// lock and in one save, so nothing reads or writes the rankings in between.
+    fn write_chains(
+        &self,
+        plan: impl FnOnce(&Inner) -> Result<ChainSetSpec, HubError>,
+        also: impl FnOnce(&Inner, &mut crate::chains::ChainConfig),
+    ) -> Result<Value, HubError> {
         let mut inner = self.lock();
         let inner = &mut *inner;
+        let spec = plan(inner)?;
         let chain_id = spec.chain.id.clone();
         let mut updated = inner.state.chains.clone();
         updated.upsert(
@@ -3015,6 +6464,7 @@ impl ProviderHub {
             ids.push(chain.id.clone());
             updated.upsert(chain, None, None, &inner.state.registry)?;
         }
+        also(inner, &mut updated);
         let revision = updated.revision;
         let previous = std::mem::replace(&mut inner.state.chains, updated);
         if let Err(error) = self.save(inner) {
@@ -3115,8 +6565,23 @@ impl ProviderHub {
 
     /// Signed-in subscription accounts in the suggested order: the project's Chat account
     /// first, then the order saved for other roles, then Claude / Codex / Gemini in the order
-    /// added (#119). Probes sign-in status without holding the hub lock.
+    /// added (#119). Each on its default model.
     fn signed_in_entries(&self, request: &RoutingRequest) -> Vec<crate::chains::ChainEntry> {
+        self.signed_in_accounts(request)
+            .into_iter()
+            .map(|inst| crate::chains::ChainEntry {
+                instance_id: inst.instance_id.to_string(),
+                model: String::new(),
+                tier: None,
+                allow_roles: vec![],
+                deny_roles: vec![],
+            })
+            .collect()
+    }
+
+    /// The signed-in subscription accounts of [`Self::signed_in_entries`], in that order.
+    /// Probes sign-in status without holding the hub lock.
+    fn signed_in_accounts(&self, request: &RoutingRequest) -> Vec<ProviderInstance> {
         let accounts: Vec<_> = {
             let inner = self.lock();
             let preferred = inner.state.default_preference(request);
@@ -3144,39 +6609,221 @@ impl ProviderHub {
         };
         accounts
             .into_iter()
-            .filter_map(|inst| {
-                let ctx = self.context(&inst).ok()?;
-                let auth = if self.acp_verified(&ctx) {
-                    None
-                } else {
-                    Some(self.factory.driver(&inst).auth_status(&ctx))
-                };
-                if let Some(auth) = &auth {
-                    self.record_identity(&inst, auth);
-                    if auth.state != crate::setup::AuthState::Authenticated {
-                        return None;
-                    }
-                }
-                Some(crate::chains::ChainEntry {
-                    instance_id: inst.instance_id.to_string(),
-                    model: String::new(),
-                    tier: None,
-                    allow_roles: vec![],
-                    deny_roles: vec![],
-                })
-            })
+            .filter(|inst| self.is_signed_in(inst))
             .collect()
     }
 
+    /// Whether a subscription account is signed in (its tool says so, or its registry agent
+    /// sign-in was verified). Probes without holding the hub lock.
+    fn is_signed_in(&self, inst: &ProviderInstance) -> bool {
+        if !inst.admissible() || inst.billing != Billing::Subscription {
+            return false;
+        }
+        let Ok(ctx) = self.quiet_context(inst) else {
+            return false;
+        };
+        let signed_in = self.acp_verified(&ctx) || {
+            let auth = self.factory.driver(inst).auth_status(&ctx);
+            self.record_identity(inst, &auth);
+            auth.state == crate::setup::AuthState::Authenticated
+        };
+        self.note_signed_in(inst, signed_in);
+        signed_in
+    }
+
+    /// Remembers what a sign-in check found for `inst`'s credentials. Signed in is kept only
+    /// while they are still the account's (same generation and nonce); anything else forgets.
+    fn note_signed_in(&self, inst: &ProviderInstance, signed_in: bool) {
+        let mut inner = self.lock();
+        Self::note_signed_in_locked(&mut inner, inst, signed_in);
+    }
+
+    fn note_signed_in_locked(inner: &mut Inner, inst: &ProviderInstance, signed_in: bool) {
+        let key = inst.instance_id.fold_key();
+        let current = inner.state.same_account(
+            inst.instance_id.as_str(),
+            inst.credential_generation,
+            &inst.instance_nonce,
+        );
+        if signed_in && current {
+            inner.seen_signed_in.insert(
+                key,
+                (inst.credential_generation, inst.instance_nonce.clone()),
+            );
+        } else {
+            inner.seen_signed_in.remove(&key);
+        }
+    }
+
+    /// Whether `inst` is known to be signed in without asking its CLI or touching its folder:
+    /// the last sign-in check this process ran on these credentials found it signed in.
+    fn known_signed_in(inner: &Inner, inst: &ProviderInstance) -> bool {
+        inner.seen_signed_in.get(&inst.instance_id.fold_key())
+            == Some(&(inst.credential_generation, inst.instance_nonce.clone()))
+    }
+
+    /// Appends signed-in accounts to the end of the saved role rankings that were never
+    /// offered them ([`crate::roles::offer_accounts`]), saves, and tells the app. Nothing else
+    /// in a saved ranking changes.
+    fn offer_accounts(&self, signed_in: &[ProviderInstance]) {
+        if signed_in.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        let events = self.offer_accounts_locked(&mut inner, signed_in);
+        drop(inner);
+        self.emit(events);
+    }
+
+    /// [`Self::offer_accounts`] under the caller's lock, returning the events to send once it
+    /// is released.
+    ///
+    /// `signed_in` was checked without the lock, so each is offered only as it stands here:
+    /// still here, choosable, and known to be signed in on its current credentials
+    /// ([`Self::known_signed_in`]). One that signed out or was disabled since is not offered
+    /// (and so not counted as offered): it is offered once it can be.
+    fn offer_accounts_locked(
+        &self,
+        inner: &mut Inner,
+        signed_in: &[ProviderInstance],
+    ) -> Vec<ProviderEvent> {
+        let known: Vec<ProviderInstance> = inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .cloned()
+            .collect();
+        let live: Vec<ProviderInstance> = signed_in
+            .iter()
+            .filter_map(|i| known.iter().find(|k| k.instance_id == i.instance_id))
+            .filter(|k| {
+                k.admissible()
+                    && k.billing == Billing::Subscription
+                    && Self::known_signed_in(inner, k)
+            })
+            .cloned()
+            .collect();
+        let before = inner.state.chains.clone();
+        let appended = crate::roles::offer_accounts(
+            &mut inner.state.chains,
+            &known,
+            &live,
+            &self.pricing,
+            |i| {
+                if i.account_label.is_empty() {
+                    i.display_name.clone()
+                } else {
+                    i.account_label.clone()
+                }
+            },
+        );
+        if inner.state.chains == before {
+            return Vec::new();
+        }
+        if self.save(inner).is_err() {
+            tracing::warn!("could not save the roles an account was added to");
+            inner.state.chains = before;
+            return Vec::new();
+        }
+        let chains = &inner.state.chains;
+        let mut events: Vec<ProviderEvent> = chains
+            .chains
+            .iter()
+            .filter(|(id, c)| before.chains.get(*id) != Some(*c))
+            .map(|(id, c)| {
+                ProviderEvent::new(
+                    ev::CHAIN_UPDATED,
+                    json!({"chainId": id, "revision": chains.revision, "chain": c, "tiers": chains.tiers}),
+                )
+            })
+            .collect();
+        events.extend(appended.iter().map(|a| {
+            ProviderEvent::new(
+                ev::ROLES_ACCOUNT_APPENDED,
+                json!({"accountId": a.instance_id, "workRoles": a.work_roles, "revision": a.revision}),
+            )
+            .tag(ev::TAG_INSTANCE, a.instance_id.as_str())
+        }));
+        events
+    }
+
+    /// After an account is added or signs in: when it is signed in, offers it to the saved
+    /// role rankings (see [`Self::offer_accounts`]).
+    ///
+    /// Only what is already known counts ([`Self::known_signed_in`]: the last sign-in check of
+    /// these credentials, or a sign-in Tamma verified): this never runs the vendor's CLI, which
+    /// may write into the person's sign-in folder. An account not known yet is offered when the
+    /// Roles page next reads the view.
+    ///
+    /// Only for the credentials `(generation, nonce)` the caller worked on: an account changed
+    /// or replaced meanwhile is left for its own check. Checked and offered under one lock.
+    fn offer_account(&self, id: &str, generation: u64, nonce: &str) {
+        let mut inner = self.lock();
+        let Ok(inst) = inner.state.registry.live(id) else {
+            return;
+        };
+        if inst.credential_generation != generation || inst.instance_nonce != nonce {
+            return;
+        }
+        let inst = inst.clone();
+        let events = self.offer_accounts_locked(&mut inner, std::slice::from_ref(&inst));
+        drop(inner);
+        self.emit(events);
+    }
+
     /// `provider.roles.get`: each kind of work with its saved ranking (or none), its allow /
-    /// deny rules, and the suggested order for roles that have none.
+    /// deny rules, and what is suggested for it (`suggested_by_role`, from the signed-in
+    /// accounts and the models they list; see [`crate::suggestions`]). `suggested` is the
+    /// signed-in order on each account's default model: what a role the rule table does not
+    /// match falls back to, kept for older readers.
     pub fn roles(&self, spec: RolesGetSpec) -> Value {
         use crate::roles::WORK_ROLES;
         let base = RoutingRequest {
             project: spec.project_id.clone(),
             ..RoutingRequest::default()
         };
-        let suggested = self.signed_in_entries(&base);
+        let accounts = self.signed_in_accounts(&base);
+        // A signed-in account no saved ranking was offered yet (added while the app was
+        // closed, or before this version) becomes their last fallback.
+        self.offer_accounts(&accounts);
+        let suggested: Vec<crate::chains::ChainEntry> = accounts
+            .iter()
+            .map(|inst| crate::chains::ChainEntry {
+                instance_id: inst.instance_id.to_string(),
+                model: String::new(),
+                tier: None,
+                allow_roles: vec![],
+                deny_roles: vec![],
+            })
+            .collect();
+        // The reviewer is suggested against the developer the person saved, when they did.
+        let saved_developer: Option<(ProviderInstance, String)> = {
+            let inner = self.lock();
+            inner
+                .state
+                .chains
+                .resolve_role_ranking(&RoutingRequest {
+                    role: WORK_ROLES
+                        .iter()
+                        .find(|w| w.id == "developer")
+                        .map(|w| w.routing_roles[0].to_owned()),
+                    ..base.clone()
+                })
+                .and_then(|c| c.entries.first())
+                .and_then(|e| {
+                    let account = inner.state.registry.get(&e.instance_id)?;
+                    Some((account.clone(), e.model.clone()))
+                })
+        };
+        let by_role = crate::suggestions::suggest(
+            crate::suggestions::SuggestionTable::shipped(),
+            &accounts,
+            &self.pricing,
+            saved_developer
+                .as_ref()
+                .map(|(account, model)| crate::suggestions::Developer { account, model }),
+        );
         let inner = self.lock();
         let chains = &inner.state.chains;
         // Only a ranking saved for the role itself counts: a chain without a role would still
@@ -3219,21 +6866,47 @@ impl ProviderHub {
             })
             .collect();
         let needs_ranking = roles.iter().any(|r| r["saved"] == false);
+        let fallback: Vec<Value> = suggested.iter().map(entry_view).collect();
+        let suggested_by_role: serde_json::Map<String, Value> = WORK_ROLES
+            .iter()
+            .map(|work| {
+                let s = by_role.get(work.id).cloned().unwrap_or_default();
+                let specific = s.family.is_some();
+                let entries = if s.entries.is_empty() {
+                    fallback.clone()
+                } else {
+                    s.entries.iter().map(|e| json!(e)).collect()
+                };
+                (
+                    work.id.to_owned(),
+                    json!({
+                        "entries": entries,
+                        "specific": specific,
+                        "family": s.family,
+                        "label": s.label,
+                        "reason": s.reason,
+                    }),
+                )
+            })
+            .collect();
         json!({
             "revision": chains.revision,
             "roles": roles,
-            "suggested": suggested.iter().map(entry_view).collect::<Vec<_>>(),
+            "suggested": fallback,
+            "suggested_by_role": suggested_by_role,
             "needs_ranking": needs_ranking,
             // Set up from the person's existing choices on upgrade: say so until they save.
             "setup_notice": chains.roles_setup_notice,
             "setup_unused_projects": chains.roles_setup_unused_projects,
+            // Accounts recently appended as the last fallback of saved roles (the app says so once).
+            "appended": chains.roles_appended,
         })
     }
 
     /// Work roles (of `only`, or all) with a step that no saved chain routes for this project.
     /// Work that needs one of them must not start: see [`crate::roles::NEEDS_RANKING`].
     /// With no account at all there is nothing to rank: the work itself reports that no
-    /// account is ready (Settings → Providers → Accounts).
+    /// account is ready (Settings → AI accounts → Accounts).
     pub fn missing_rankings(
         &self,
         project_id: Option<&str>,
@@ -3353,50 +7026,80 @@ impl ProviderHub {
         if spec.roles.is_empty() || spec.roles.len() > crate::roles::WORK_ROLES.len() {
             return Err(HubError::invalid("choose a ranking for 1-8 roles"));
         }
-        let mut chains = Vec::new();
-        {
-            let inner = self.lock();
-            for ranking in &spec.roles {
-                let work = crate::roles::work_role(&ranking.role)
-                    .ok_or_else(|| HubError::invalid(format!("unknown role `{}`", ranking.role)))?;
-                if chains
-                    .iter()
-                    .any(|c: &ProviderChain| c.scope.role.as_deref() == Some(work.routing_roles[0]))
-                {
-                    return Err(HubError::invalid("each role can be ranked once"));
-                }
-                // A first ranking takes the switching settings already chosen.
-                let mut written = crate::roles::ranking_chains(work, &ranking.entries, |id| {
-                    Some(inner.state.chains.chains.get(id).map_or_else(
-                        || inner.state.chains.default_policy.clone(),
-                        |c| c.policy.clone(),
-                    ))
-                });
-                if let Some(rules) = &ranking.rules {
-                    let any = !rules.allow.is_empty() || !rules.deny.is_empty();
-                    for chain in &mut written {
-                        chain.policy.role_models = any.then(|| rules.clone());
+        // The person has now chosen their roles: the setup notice has done its job, and every
+        // account they could choose from counts as offered (left out on purpose stays out).
+        // One they could not choose yet (not signed in, disabled, set aside for its sign-in)
+        // is offered once it can be: it was never left out.
+        //
+        // Planned from, and recorded with the rankings in, one locked state: switching
+        // settings read under an earlier lock would overwrite any changed since, and a role
+        // saved without its offers would be seen for the first time by an account appended
+        // meanwhile (a sign-in check or a catalog refresh finishing), which counts every
+        // account there as offered.
+        self.write_chains(
+            |inner| {
+                let mut chains = Vec::new();
+                for ranking in &spec.roles {
+                    let work = crate::roles::work_role(&ranking.role).ok_or_else(|| {
+                        HubError::invalid(format!("unknown role `{}`", ranking.role))
+                    })?;
+                    if chains.iter().any(|c: &ProviderChain| {
+                        c.scope.role.as_deref() == Some(work.routing_roles[0])
+                    }) {
+                        return Err(HubError::invalid("each role can be ranked once"));
                     }
+                    // A first ranking takes the switching settings already chosen.
+                    let mut written = crate::roles::ranking_chains(work, &ranking.entries, |id| {
+                        Some(inner.state.chains.chains.get(id).map_or_else(
+                            || inner.state.chains.default_policy.clone(),
+                            |c| c.policy.clone(),
+                        ))
+                    });
+                    if let Some(rules) = &ranking.rules {
+                        let any = !rules.allow.is_empty() || !rules.deny.is_empty();
+                        for chain in &mut written {
+                            chain.policy.role_models = any.then(|| rules.clone());
+                        }
+                    }
+                    chains.extend(written);
                 }
-                chains.extend(written);
-            }
-        }
-        let first = chains.remove(0);
-        let saved = self.set_chain(ChainSetSpec {
-            chain: first,
-            additional_chains: chains,
-            tiers: None,
-            expected_revision: spec.expected_revision,
-        })?;
-        // The person has now chosen their roles: the setup notice has done its job.
-        let mut inner = self.lock();
-        let chains = &mut inner.state.chains;
-        if !chains.roles_setup_notice.is_empty() || !chains.roles_setup_unused_projects.is_empty() {
-            chains.roles_setup_notice.clear();
-            chains.roles_setup_unused_projects.clear();
-            self.save(&inner)?;
-        }
-        Ok(saved)
+                let first = chains.remove(0);
+                Ok(ChainSetSpec {
+                    chain: first,
+                    additional_chains: chains,
+                    tiers: None,
+                    expected_revision: spec.expected_revision,
+                })
+            },
+            |inner, config| {
+                let choosable: Vec<String> = inner
+                    .state
+                    .registry
+                    .list(false)
+                    .into_iter()
+                    .filter(|i| {
+                        i.admissible()
+                            && (i.billing != Billing::Subscription
+                                || Self::known_signed_in(inner, i))
+                    })
+                    .map(|i| i.instance_id.fold_key())
+                    .collect();
+                config.roles_setup_notice.clear();
+                config.roles_setup_unused_projects.clear();
+                for ranking in &spec.roles {
+                    let chosen = ranking.entries.iter().filter_map(|e| {
+                        ProviderInstanceId::parse(&e.instance_id)
+                            .ok()
+                            .map(|id| id.fold_key())
+                    });
+                    config
+                        .role_offers
+                        .entry(ranking.role.clone())
+                        .or_default()
+                        .extend(choosable.iter().cloned().chain(chosen));
+                }
+            },
+        )
     }
 
     pub fn effective_chain(&self, spec: RouteSpec) -> Value {
@@ -3406,6 +7109,172 @@ impl ProviderHub {
         let configured = inner.state.chains.resolve(&req);
         let ranked = inner.state.chains.is_ranked(&req);
         json!({"chain": if ranked { configured } else { fallback.as_ref().or(configured) }, "automatic": !ranked, "revision": inner.state.chains.revision})
+    }
+
+    /// Marks this daemon's data folder as of unattended origin (benchmark kits, CI): a turn
+    /// that would offer a switch ([`QuotaSwitch::Offer`]) falls back on its own instead, and
+    /// records it the same way as an agent's ([`ev::QUOTA_FELL_BACK`]).
+    pub fn set_unattended(&self, unattended: bool) {
+        self.unattended
+            .store(unattended, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Attaches (or clears) the startup-verified OS command sandbox (`#316`). Only a verified
+    /// [`crate::sandbox::CommandSandbox`] enables per-turn confinement and `sandbox_verified`.
+    pub fn set_sandbox(&self, sandbox: Option<Arc<crate::sandbox::CommandSandbox>>) {
+        *self.sandbox.write().unwrap_or_else(|p| p.into_inner()) = sandbox;
+    }
+
+    /// `provider.sandbox.local_server`: whether agent commands may run local servers and reach
+    /// them (`net.listen.local`, on by default, never asked), and what that reaches on this
+    /// computer's sandbox (`host_loopback`, `private`, `unsupported`, or `none` when no sandbox
+    /// passed its self-test).
+    pub fn local_test_server(&self) -> Value {
+        let reach = self.sandbox().map_or("none", |sb| sb.local_server().code());
+        json!({"enabled": self.local_test_server_enabled(), "reach": reach})
+    }
+
+    fn local_test_server_enabled(&self) -> bool {
+        !self
+            .local_test_server_off
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `provider.sandbox.local_server.set`: turns local servers on or off. Off restores the
+    /// sandbox as it was before `net.listen.local`: no command listens, and none reaches this
+    /// computer's loopback beyond the run's own ports. Applies from the next turn.
+    pub fn set_local_test_server(&self, enabled: bool) -> Result<Value, HubError> {
+        let mut inner = self.lock();
+        let previous = inner.state.local_test_server_off;
+        inner.state.local_test_server_off = !enabled;
+        if let Err(error) = self.save(&inner) {
+            inner.state.local_test_server_off = previous;
+            return Err(error);
+        }
+        self.local_test_server_off
+            .store(!enabled, std::sync::atomic::Ordering::SeqCst);
+        drop(inner);
+        Ok(self.local_test_server())
+    }
+
+    /// The daemon's startup-verified OS command sandbox, if available on this host.
+    pub fn sandbox(&self) -> Option<Arc<crate::sandbox::CommandSandbox>> {
+        self.sandbox
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Whether `spec` stops and offers the next account when its account runs out.
+    fn offers_switch(&self, spec: &TurnSpec) -> bool {
+        spec.quota_switch == QuotaSwitch::Offer
+            && !spec.strict_pin
+            && !self.unattended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `provider.routing.switch.accept`: the person takes the account Tamma's chat offered
+    /// when its account ran out (Desktop only; never an agent). The conversation moves to it
+    /// as an ordinary fallback, so it returns to its first account once that one recovers.
+    /// Refused when nothing is offered or the offer no longer stands (the first account came
+    /// back, or routing would now pick another account): nothing changes then.
+    pub fn accept_switch(&self, spec: AcceptSwitchSpec) -> Result<Value, HubError> {
+        let changed = |detail: &str| {
+            HubError::conflict(detail.to_owned())
+                .with_data(json!({"reason": "switch_offer_changed"}))
+        };
+        // The offer this conversation stands on, when it is the one the person saw (its id,
+        // account and exact model): the account it offers and the stopped turn's output cap.
+        let standing =
+            |route: Option<&WorkflowRoute>| -> Result<(Selection, Option<u64>), HubError> {
+                let offer = route
+                    .and_then(|r| r.suspended.as_ref())
+                    .filter(|s| s.reason == SWITCH_OFFERED)
+                    .ok_or_else(|| {
+                        changed("No account switch is waiting for this conversation.")
+                    })?;
+                let offered = offer.proposed.clone().ok_or_else(|| {
+                    changed("No account switch is waiting for this conversation.")
+                })?;
+                if offer.offer_id.as_deref() != Some(spec.offer_id.as_str())
+                    || !offered.instance_id.eq_ignore_ascii_case(&spec.instance_id)
+                    || spec.model.as_deref().unwrap_or("") != offered.model
+                {
+                    return Err(changed(
+                        "Tamma now offers a different account; check the latest message.",
+                    ));
+                }
+                Ok((offered, offer.max_output_tokens))
+            };
+        let request = {
+            let inner = self.lock();
+            let route = inner.state.routes.get(&spec.workflow_id);
+            standing(route)?;
+            route.map(|r| r.request.clone())
+        };
+        let fallback = request.as_ref().and_then(|r| self.default_chain(r));
+        let now = self.now();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        if inner.attempts.in_flight(&spec.workflow_id) {
+            return Err(HubError::conflict(format!(
+                "workflow `{}` has a live attempt; switch when it ends",
+                spec.workflow_id
+            )));
+        }
+        // Checked again under this lock: a turn may have ended or replaced the offer while the
+        // lock was released.
+        let Some(route) = inner.state.routes.get(&spec.workflow_id).cloned() else {
+            return Err(changed(
+                "No account switch is waiting for this conversation.",
+            ));
+        };
+        let (offered, max_output_tokens) = standing(Some(&route))?;
+        if request.as_ref() != Some(&route.request) {
+            return Err(changed(
+                "Tamma now offers a different account; check the latest message.",
+            ));
+        }
+        let none = BTreeSet::new();
+        let input = EpisodeInput {
+            review_authors: &route.review_authors,
+            review_author_models: &route.review_author_models,
+            fallback: fallback.as_ref(),
+            workflow_id: &spec.workflow_id,
+            request: &route.request,
+            task: &route.task,
+            project_id: route.project_id.as_deref(),
+            input_tokens: 0,
+            max_output_tokens,
+            budget_excluded: &none,
+            manual: None,
+            start_at: None,
+            unenforcing: None,
+            pin: None,
+            offer_switch: false,
+            accepted: Some(&offered),
+            strict: false,
+        };
+        // Dry run first: the switch happens only when routing still moves to the offered account.
+        let mut copy: HubState = serde_json::from_slice(&serde_json::to_vec(&inner.state)?)?;
+        let preview = copy.episode(now, &input)?;
+        let lands = matches!(&preview.outcome, Outcome::Switched(s)
+            if s.reason == Some(SwitchReason::Exhausted)
+                && s.to.as_ref().is_some_and(|t| t.instance_id.eq_ignore_ascii_case(&offered.instance_id) && t.model == offered.model));
+        if !lands {
+            return Err(changed(
+                "The offer no longer stands: the first account may be back, or another account is next.",
+            ));
+        }
+        let e = inner.state.episode(now, &input)?;
+        let mut events = inner.state.episode_events(&e, now, false);
+        for event in &mut events {
+            if event.event_type == ev::QUOTA_FELL_BACK {
+                event.payload["mode"] = json!("accepted");
+            }
+        }
+        self.save(inner)?;
+        self.emit(events);
+        Ok(e.view())
     }
 
     /// `provider.routing.simulate`: a dry-run episode on a copy of the state.
@@ -3441,13 +7310,249 @@ impl ProviderHub {
                 start_at: None,
                 unenforcing: None,
                 pin: None,
+                offer_switch: false,
+                accepted: None,
+                strict: false,
             },
         )?;
         let mut v = e.view();
+        // The same exclusions real routing uses: which accounts are out (and until when), and
+        // the account the work would fall back to.
+        let exhausted: Vec<Value> = e
+            .decisions
+            .iter()
+            .filter_map(|d| {
+                let (window, resets_at) = quota_exclusion(d)?;
+                Some(json!({
+                    "instance_id": d.instance_id, "model": d.model, "position": d.position,
+                    "window": window, "resets_at_ms": resets_at,
+                }))
+            })
+            .collect();
+        let fallback = e.selection().and_then(|to| {
+            let out = e
+                .decisions
+                .iter()
+                .filter(|d| d.position < to.position)
+                .find(|d| quota_exclusion(d).is_some())?;
+            Some(json!({
+                "instance_id": to.instance_id, "model": to.model, "position": to.position,
+                "instead_of": out.instance_id,
+            }))
+        });
         if let Some(o) = v.as_object_mut() {
             o.insert("dry_run".into(), json!(true));
+            o.insert("exhausted".into(), json!(exhausted));
+            o.insert("fallback".into(), json!(fallback));
         }
         Ok(v)
+    }
+
+    /// Whether a configured role ranking has any account that can run now.
+    pub fn fallback_exhausted(
+        &self,
+        role: &str,
+        project_id: Option<&str>,
+    ) -> Result<bool, HubError> {
+        self.recheck_stale();
+        let request = RoutingRequest {
+            project: project_id.map(str::to_owned),
+            role: Some(role.to_owned()),
+            ..Default::default()
+        };
+        let inner = self.lock();
+        let chain = switch_chain(&inner.state, &request)?;
+        Ok(
+            !switch_candidates(&inner.state, &chain, &request, "", self.now())
+                .iter()
+                .any(CandidateDecision::hard_eligible),
+        )
+    }
+
+    /// The last stage and role on a project's route, used to identify the agent that stalled.
+    pub fn route_role(&self, id: &str, project: &str, stage: &str) -> Option<String> {
+        self.lock()
+            .state
+            .routes
+            .get(id)
+            .filter(|r| {
+                r.project_id.as_deref() == Some(project) && r.stage_id.as_deref() == Some(stage)
+            })
+            .and_then(|r| r.request.role.clone())
+    }
+
+    /// Read-only admission preview for the governing caller.
+    pub fn preview_switch(&self, spec: &SwitchRouteSpec) -> Result<SwitchPreview, HubError> {
+        self.recheck_stale();
+        preview_route_switch(&self.lock().state, spec, self.now(), None)
+    }
+
+    /// Set the route's next safe turn. Persist the switch and its context atomically; a live
+    /// attempt keeps its original fence and can never be interrupted by this operation.
+    pub fn switch_route(&self, spec: SwitchRouteSpec) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let preview = preview_route_switch(&inner.state, &spec, now, None)?;
+        if spec
+            .authorized_kind
+            .is_some_and(|kind| kind != preview.kind)
+        {
+            return Err(HubError::conflict(
+                "The fallback ranking changed. Request the switch again.",
+            ));
+        }
+        let in_flight = inner.attempts.in_flight(&spec.workflow_id);
+        let switch = PendingSwitch {
+            id: uuid::Uuid::now_v7().to_string(),
+            role: spec.role,
+            project_id: spec.project_id,
+            stage_id: spec.stage_id,
+            selection: preview.selection,
+            kind: preview.kind,
+            context: spec.context.map(SuppliedContext::sanitize_and_bound),
+        };
+        let previous = inner
+            .state
+            .pending_switches
+            .insert(spec.workflow_id.clone(), switch.clone());
+        let route_before = inner.state.routes.get(&spec.workflow_id).cloned();
+        if !in_flight {
+            if let Some(route) = inner
+                .state
+                .routes
+                .get_mut(&spec.workflow_id)
+                .filter(|route| {
+                    route.request.role.as_ref() == Some(&switch.role)
+                        && route.stage_id == switch.stage_id
+                })
+            {
+                route.suspended = None;
+                route.current = Some(switch.selection.clone());
+                route.one_turn = true;
+                route.picked = false;
+                route.via_failover = false;
+            }
+        }
+        if let Err(error) = self.save(&inner) {
+            inner.state.pending_switches.remove(&spec.workflow_id);
+            if let Some(previous) = previous {
+                inner
+                    .state
+                    .pending_switches
+                    .insert(spec.workflow_id.clone(), previous);
+            }
+            if let Some(route) = route_before {
+                inner.state.routes.insert(spec.workflow_id, route);
+            }
+            return Err(error);
+        }
+        let result = json!({
+            "workflow_id": spec.workflow_id, "stage_id": switch.stage_id,
+            "selected": switch.selection, "switch_kind": switch.kind,
+            "scheduled_for_next_turn": in_flight,
+        });
+        drop(inner);
+        self.emit(vec![ProviderEvent::new(
+            ev::ROUTE_SWITCHED,
+            json!({
+                "workflowId": spec.workflow_id, "projectId": switch.project_id,
+                "stageId": switch.stage_id, "role": switch.role,
+                "instanceId": switch.selection.instance_id, "switchKind": switch.kind,
+                "scheduledForNextTurn": in_flight,
+            }),
+        )
+        .tag(ev::TAG_WORKFLOW, &spec.workflow_id)
+        .tag(ev::TAG_INSTANCE, &switch.selection.instance_id)]);
+        Ok(result)
+    }
+
+    /// Whether `pin` can still run: its account is live (not removed) and offers the model
+    /// (an empty model is the account's default).
+    pub fn serves(&self, pin: &ModelPin) -> bool {
+        let inner = self.lock();
+        let Ok(inst) = inner.state.registry.live(&pin.instance_id) else {
+            return false;
+        };
+        let model = if pin.model.is_empty() {
+            inst.default_model.as_deref().unwrap_or_default()
+        } else {
+            pin.model.as_str()
+        };
+        model.is_empty()
+            || inst.models.iter().any(|m| m == model)
+            || inst.custom_models.iter().any(|m| m == model)
+    }
+
+    /// The account and model a route's next turn was switched to, while that switch waits.
+    pub fn pending_switch(&self, workflow_id: &str) -> Option<ModelPin> {
+        self.lock()
+            .state
+            .pending_switches
+            .get(workflow_id)
+            .map(|switch| ModelPin {
+                instance_id: switch.selection.instance_id.clone(),
+                model: switch.selection.model.clone(),
+            })
+    }
+
+    /// Where a route's next turn goes when nothing pins it: its pending switch, else the entry
+    /// it is on (unless that entry was for one turn only), else the first live entry of its
+    /// role's ranking.
+    pub fn next_turn_pin(&self, spec: RouteSpec) -> Option<ModelPin> {
+        let candidate = if let Some(wf) = spec.workflow_id.as_deref() {
+            let inner = self.lock();
+            inner
+                .state
+                .pending_switches
+                .get(wf)
+                .map(|switch| &switch.selection)
+                .or_else(|| {
+                    inner
+                        .state
+                        .routes
+                        .get(wf)
+                        .filter(|r| !r.one_turn)
+                        .and_then(|r| r.current.as_ref())
+                })
+                .map(|selection| ModelPin {
+                    instance_id: selection.instance_id.clone(),
+                    model: selection.model.clone(),
+                })
+        } else {
+            None
+        };
+        if let Some(pin) = candidate.filter(|p| self.serves(p)) {
+            return Some(pin);
+        }
+        let chain = self.effective_chain(spec);
+        chain["chain"]["entries"]
+            .as_array()?
+            .iter()
+            .filter_map(|entry| {
+                Some(ModelPin {
+                    instance_id: entry["instance_id"].as_str()?.to_owned(),
+                    model: entry["model"].as_str().unwrap_or_default().to_owned(),
+                })
+            })
+            .find(|pin| self.serves(pin))
+    }
+
+    /// Drops what the hub keeps for a key used once (a background agent's, a wake-up's or a
+    /// busy message's own key) after its turn: its route, lineage and any pending switch. A
+    /// key with a live attempt is left alone.
+    pub fn forget_route(&self, workflow_id: &str) -> Result<(), HubError> {
+        let mut inner = self.lock();
+        if inner.attempts.in_flight(workflow_id) {
+            return Ok(());
+        }
+        let route = inner.state.routes.remove(workflow_id);
+        let lineage = inner.state.lineages.remove(workflow_id);
+        let switch = inner.state.pending_switches.remove(workflow_id);
+        inner.pending_model_hints.remove(workflow_id);
+        if route.is_none() && lineage.is_none() && switch.is_none() {
+            return Ok(());
+        }
+        self.save(&inner)
     }
 
     /// `provider.routing.select`: an admission episode at a safe boundary (or an explicit
@@ -3497,6 +7602,9 @@ impl ProviderHub {
                 start_at: None,
                 unenforcing: None,
                 pin: None,
+                offer_switch: false,
+                accepted: None,
+                strict: false,
             },
         )?;
         inner.pending_model_hints.remove(&wf);
@@ -3554,6 +7662,22 @@ impl ProviderHub {
         self.lock().state.lineages.get(workflow_id).cloned()
     }
 
+    /// Canonical lineage for a workflow strictly scoped to `project_id`.
+    ///
+    /// Returns `None` if the lineage does not exist, belongs to another project, or is a legacy
+    /// lineage whose `project_id` was never recorded (fail-closed; never falls back to routes).
+    pub fn lineage_for_project(&self, project_id: &str, workflow_id: &str) -> Option<Lineage> {
+        if project_id.is_empty() {
+            return None;
+        }
+        let inner = self.lock();
+        let lineage = inner.state.lineages.get(workflow_id)?;
+        if lineage.project_id.as_deref() != Some(project_id) {
+            return None;
+        }
+        Some(lineage.clone())
+    }
+
     // ----------------------------------------------------------------- turns
 
     /// `provider.turn.run`: admission → budget hold → handoff → fenced dispatch → settle,
@@ -3580,24 +7704,56 @@ impl ProviderHub {
         spec: TurnSpec,
         exec: Option<&TurnExecutionContext>,
     ) -> Result<Value, HubError> {
+        // Every turn, with or without a subprocess (`http_api`), seals an unattended data
+        // folder before it is admitted; refuse when that fails.
+        self.agent_pids.ensure_sealed().map_err(|e| {
+            HubError::internal(format!(
+                "cannot close unattended setup before starting a turn: {e}"
+            ))
+        })?;
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
         let cwd = spec.cwd.as_deref().map(validated_turn_root).transpose()?;
+        // The commit a tool-using turn starts from: when its account stops partway, the one
+        // that continues is told what changed since (commits made partway included).
+        let step_base = cwd
+            .as_deref()
+            .filter(|_| exec.is_some() && !is_review(&spec))
+            .and_then(crate::continuation::base_commit);
         let req = turn_request(&spec);
+        // Never route on a stale "out" or "nearly used up" reading: re-check it first.
+        self.recheck_stale();
         let task = spec
             .task
             .clone()
             .unwrap_or_else(|| tamma_core::redact::sanitize(&spec.input, 120));
         let input_tokens = spec
             .estimated_input_tokens
-            .unwrap_or((spec.input.len() as u64 / 4).max(1));
+            .unwrap_or_else(|| estimate_tokens(&spec.input))
+            .max(1);
         // No ranking is saved for this kind of work: never pick an account on the person's
-        // behalf. The caller asks (Settings → Providers → Roles).
-        if let Some(e) = self.ranking_error(&req) {
-            return Err(e);
-        }
-        let fallback = self.default_chain(&req);
+        // behalf. The caller asks (Settings → AI accounts → Roles).
+        let ranking_error = (!spec.strict_pin)
+            .then(|| self.ranking_error(&req))
+            .flatten();
+        // Try again's check runs on the pinned account alone, whatever the rankings say.
+        let fallback = match (&spec.model, spec.strict_pin) {
+            (Some(pin), true) => Some(ProviderChain {
+                id: "try-again".into(),
+                scope: Default::default(),
+                entries: vec![ChainEntry {
+                    instance_id: pin.instance_id.clone(),
+                    model: pin.model.clone(),
+                    tier: None,
+                    allow_roles: Vec::new(),
+                    deny_roles: Vec::new(),
+                }],
+                policy: Default::default(),
+            }),
+            _ if ranking_error.is_none() => self.default_chain(&req),
+            _ => None,
+        };
         // A pinned turn names a live account and a model that account discovered; an empty
         // model is the account's own default. The pin holds for the first admission only: once
         // that account cannot run, the turn follows the configured order and says so.
@@ -3625,18 +7781,48 @@ impl ProviderHub {
             }
             None => None,
         };
-        let unenforcing = self.restriction_gate(&spec, &req, fallback.as_ref())?;
-        // A fast decision's model sizing never swaps a reviewer back onto the author's model.
-        let hint = if is_review(&spec) {
+        let pending = self
+            .lock()
+            .state
+            .pending_switches
+            .get(&spec.workflow_id)
+            .filter(|p| {
+                p.matches_turn(&spec, &req)
+                    || (spec.project_id.as_ref() == Some(&p.project_id)
+                        && p.stage_id.is_some()
+                        && spec.stage_id.is_some()
+                        && p.stage_id != spec.stage_id)
+            })
+            .cloned();
+        let restriction = self.restriction_gate(
+            &spec,
+            &req,
+            fallback.as_ref(),
+            pending.as_ref().filter(|p| p.matches_turn(&spec, &req)),
+        );
+        let offer = self.offers_switch(&spec);
+        let strict = spec.strict_pin && spec.model.is_some();
+        // A fast decision's model sizing never swaps a reviewer back onto the author's model,
+        // nor a pinned turn off the model it was pinned to.
+        let hint = if ranking_error.is_some()
+            || is_review(&spec)
+            || spec.strict_pin
+            || spec.model.is_some()
+            || pending.is_some()
+        {
             None
         } else {
             self.model_hint(&spec.workflow_id, &req, &task, false)
         };
         let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
         let mut attempts: Vec<Value> = Vec::new();
+        // A Tamma AI step's attempts that stopped partway: its brief and work are never kept
+        // on disk (`ephemeral`), so the next account is handed them from memory only.
+        let mut carried: Vec<CanonicalRun> = Vec::new();
         // Set when the pinned account could not run and the turn fell back to the order.
         let mut pin_fallback: Option<Value> = None;
         let pinned = pin.clone();
+        self.read_unread_fallback_limits(&req, fallback.as_ref(), strict);
         // Counted on the chain a turn really walks (a review adds other models to it).
         let max_rounds = {
             let inner = self.lock();
@@ -3647,6 +7833,7 @@ impl ProviderHub {
                     fallback.as_ref(),
                     &spec.review_authors,
                     &spec.review_author_models,
+                    strict,
                 )
                 .map_or(1, |c| c.entries.len() + 2)
         };
@@ -3659,8 +7846,47 @@ impl ProviderHub {
                     return Err(HubError::conflict(format!(
                         "workflow `{}` already has a live attempt",
                         spec.workflow_id
-                    )));
+                    ))
+                    .with_data(json!({"reason": ROUTE_BUSY})));
                 }
+                // Refuse cross-project writes to either the primary or `#review` lineage BEFORE
+                // consuming pending switches, reserving budget, or dispatching to the provider.
+                inner
+                    .state
+                    .check_lineage_project(&spec.workflow_id, spec.project_id.as_deref())?;
+                if is_review(&spec) {
+                    let review_key = format!("{}#review", spec.workflow_id);
+                    inner
+                        .state
+                        .check_lineage_project(&review_key, spec.project_id.as_deref())?;
+                }
+                // A pending pick authorizes one matching boundary. Persist its removal
+                // even if admission fails or ordinary routing runs on a different account.
+                let taken = if attempts.is_empty()
+                    && pending.as_ref().is_some_and(|p| {
+                        inner
+                            .state
+                            .pending_switches
+                            .get(&spec.workflow_id)
+                            .is_some_and(|stored| stored.id == p.id)
+                    }) {
+                    inner.state.pending_switches.remove(&spec.workflow_id)
+                } else {
+                    None
+                };
+                if let Some(taken) = &taken {
+                    if let Err(error) = self.save(inner) {
+                        inner
+                            .state
+                            .pending_switches
+                            .insert(spec.workflow_id.clone(), taken.clone());
+                        return Err(error);
+                    }
+                }
+                if let Some(error) = ranking_error {
+                    return Err(error);
+                }
+                let unenforcing = restriction.as_ref().map_err(Clone::clone)?;
                 macro_rules! episode_input {
                     ($pin:expr) => {
                         EpisodeInput {
@@ -3678,35 +7904,93 @@ impl ProviderHub {
                             start_at: spec.start_at.as_ref(),
                             unenforcing: unenforcing.as_ref(),
                             pin: $pin,
+                            offer_switch: offer,
+                            accepted: None,
+                            strict,
                         }
                     };
                 }
-                let mut e = match inner.state.episode(
+                let pending_here = taken.as_ref().filter(|pending| {
+                    pending.matches_turn(&spec, &req)
+                        && preview_route_switch(
+                            &inner.state,
+                            &SwitchRouteSpec {
+                                workflow_id: spec.workflow_id.clone(),
+                                project_id: pending.project_id.clone(),
+                                role: pending.role.clone(),
+                                stage_id: pending.stage_id.clone(),
+                                target_instance_id: Some(pending.selection.instance_id.clone()),
+                                target_model: Some(pending.selection.model.clone()),
+                                next_fallback: false,
+                                allow_outside_fallback: pending.kind == SwitchKind::OutsideFallback,
+                                authorized_kind: None,
+                                context: None,
+                            },
+                            now,
+                            Some((&spec, &req)),
+                        )
+                        .is_ok_and(|p| p.kind == pending.kind)
+                });
+                let switched_pin = pending_here
+                    .map(|p| (p.selection.instance_id.as_str(), p.selection.model.as_str()));
+                // A review left with no reviewer is a failed turn, not a suspension: the route
+                // goes back to how it stood before this round.
+                let route_before = inner.state.routes.get(&spec.workflow_id).cloned();
+                let (mut e, dispatched_switch) = match inner.state.episode(
                     now,
-                    &episode_input!(pin.as_ref().map(|(i, m)| (i.as_str(), m.as_str()))),
+                    &episode_input!(switched_pin
+                        .or_else(|| pin.as_ref().map(|(i, m)| (i.as_str(), m.as_str())))),
                 ) {
-                    Ok(e) => e,
+                    Ok(e) => (e, switched_pin.is_some()),
                     // The pinned account cannot run now (out of quota, signed out, over
                     // budget): this turn follows the configured order instead of failing.
-                    Err(err) if pin.is_some() => {
+                    Err(_) if switched_pin.is_some() => {
+                        (inner.state.episode(now, &episode_input!(None))?, false)
+                    }
+                    Err(err) if pin.is_some() && !spec.strict_pin => {
                         pin_fallback = Some(json!({
                             "instance_id": pin.as_ref().map(|(i, _)| i),
                             "model": pin.as_ref().map(|(_, m)| m),
                             "reason": pin_exclusion(&err),
                         }));
                         pin = None;
-                        inner.state.episode(now, &episode_input!(None))?
+                        (inner.state.episode(now, &episode_input!(None))?, false)
                     }
                     Err(err) => return Err(err),
                 };
                 let explanation = hint.as_ref().and_then(|h| h.apply(&mut e, &inner.state));
+                if let (Some(h), Some(payload)) = (&hint, &explanation) {
+                    if h.changed_outcome(payload) {
+                        h.report_change(self.decisions.as_ref());
+                    }
+                }
+                if !dispatched_switch && pin.is_none() {
+                    if let Some(route) = inner.state.routes.get_mut(&spec.workflow_id) {
+                        route.stage_id.clone_from(&spec.stage_id);
+                    }
+                }
                 let mut events = inner.state.episode_events(&e, now, false);
                 let Some(selection) = e.selection().cloned() else {
+                    let mut v = e.view();
+                    if let Some(failed) = no_reviewer_left(&spec, &v, &attempts, &budget_excluded) {
+                        match route_before {
+                            Some(before) => {
+                                inner.state.routes.insert(spec.workflow_id.clone(), before);
+                            }
+                            None => {
+                                inner.state.routes.remove(&spec.workflow_id);
+                            }
+                        }
+                        self.save(inner)?;
+                        return Ok(failed);
+                    }
                     self.save(inner)?;
                     self.emit(events);
-                    let mut v = e.view();
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
+                        if let Some(q) = inner.state.episode_quota_notice(&e, now) {
+                            o.insert("quota".into(), q);
+                        }
                     }
                     return Ok(v);
                 };
@@ -3744,11 +8028,6 @@ impl ProviderHub {
                         other.clone()
                     }
                 };
-                let reviewer_independence = inner.state.reviewer_independence(
-                    &selection,
-                    &spec.review_authors,
-                    &spec.review_author_models,
-                );
                 let fence = inner.attempts.begin(
                     &spec.workflow_id,
                     inst.instance_id.as_str(),
@@ -3810,8 +8089,36 @@ impl ProviderHub {
                     }
                 };
                 ctx.cwd = cwd.clone();
+                // A4: the run's scratch folder is the agent's temporary folder, so its temp
+                // files stay in the run's data; the real `/tmp` stays outside the run.
+                let scratch_dir = spec
+                    .approval_policy
+                    .scratch_dir
+                    .as_deref()
+                    .filter(|d| {
+                        d.is_absolute()
+                            && std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir())
+                    })
+                    .map(PathBuf::from);
+                if let Some(dir) = &scratch_dir {
+                    ctx.env = ctx.env.with_scratch_dir(dir);
+                }
+                if let Some(e) = exec {
+                    e.record_xdg_config_home(ctx.env.get("XDG_CONFIG_HOME"));
+                    e.record_claude_config_dir(ctx.env.get("CLAUDE_CONFIG_DIR"));
+                }
                 let driver = self.factory.driver(&inst);
                 let caps = driver.capabilities(&ctx);
+                let sandbox_candidate = if caps.supports_command_sandbox {
+                    match (self.sandbox(), &cwd, &scratch_dir) {
+                        (Some(sb), Some(run_root), Some(scratch)) => {
+                            Some((sb, run_root.clone(), scratch.clone()))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 if !caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns) {
                     // Defence in depth: routing already excluded non-enforcing accounts, but
                     // capabilities can change between the gate and dispatch. Never dispatch.
@@ -3821,21 +8128,69 @@ impl ProviderHub {
                     self.emit(events);
                     return Err(restrictions_unenforced(&attempts));
                 }
+                // A recovery trial is recorded once it will really be sent (after the budget
+                // reservation and the account's context), so a trial that then fails still
+                // counts and the next one waits for the next reset time.
+                if e.decisions
+                    .iter()
+                    .any(|d| d.position == selection.position && d.recovery_trial)
+                {
+                    if let Some(b) = inner.state.usage_mut(&inst).hard_block.as_mut() {
+                        b.recovery_trial_used = true;
+                        b.last_trial_ms = Some(now);
+                        b.manual_pass_for = None;
+                    }
+                }
                 // A review starts a fresh session: it never resumes or is handed the author's
                 // conversation, whichever account it lands on — even when the caller named no
-                // authors (any reviewer-role turn).
+                // authors (any reviewer-role turn). So does a turn that asks for one, except
+                // that it is handed what an attempt at the same step did before it stopped.
+                // Any other turn gets the lineage, with only this request's stopped attempts.
                 let lineage = if !is_review(&spec) {
-                    inner.state.lineage_mut(&spec.workflow_id).clone()
+                    match inner
+                        .state
+                        .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
+                    {
+                        Ok(l) if spec.fresh_session => {
+                            l.pending_interruptions(spec.stage_id.as_deref())
+                        }
+                        Ok(l) => l.for_request(&crate::handoff::request_key(&spec.input)),
+                        Err(err) => {
+                            let _ = inner.attempts.finish(&fence);
+                            inner.state.cost.release(&fence.attempt_id);
+                            self.save(inner)?;
+                            self.emit(events);
+                            return Err(err);
+                        }
+                    }
                 } else {
                     Lineage::new(&spec.workflow_id)
                 };
-                let handoff = lineage.plan(
+                let mut lineage = lineage;
+                // What the lineage keeps on disk ends here: anything after it was carried from
+                // memory for a Tamma AI step and never appears in a record or an event.
+                let kept_head = lineage.head();
+                for run in &carried {
+                    lineage.record_run(run.clone(), inst.credential_generation, None);
+                }
+                let mut handoff = lineage.plan(
                     uuid::Uuid::now_v7().to_string(),
                     inst.instance_id.as_str(),
                     inst.credential_generation,
                     caps.native_resume && caps.handoff_injection,
                     now,
                 );
+                let applied_switch = pending_here.filter(|pending| {
+                    dispatched_switch
+                        && selection
+                            .instance_id
+                            .eq_ignore_ascii_case(&pending.selection.instance_id)
+                        && selection.model == pending.selection.model
+                });
+                if let Some(pending) = applied_switch {
+                    handoff.generator = "orchestrator_handoff".into();
+                    handoff.supplied_context.clone_from(&pending.context);
+                }
                 if spec
                     .required_session
                     .as_ref()
@@ -3850,16 +8205,24 @@ impl ProviderHub {
                     return Err(HubError::conflict("The coding session is unavailable")
                         .with_data(json!({"reason":"report_session_unavailable"})));
                 }
-                if handoff.strategy != HandoffStrategy::None {
+                if handoff.has_prompt() {
+                    // A Tamma AI step's event names no step detail and no carried run.
+                    let shown = kept_handoff(&handoff, spec.ephemeral, kept_head);
+                    let continues = if spec.ephemeral {
+                        Value::Null
+                    } else {
+                        continued_run(&lineage, &handoff.covered_runs)
+                    };
                     events.push(
                         ProviderEvent::new(
                             ev::HANDOFF_PREPARED,
                             json!({
-                                "workflowId": spec.workflow_id, "handoffId": handoff.handoff_id,
-                                "targetInstanceId": handoff.target_instance_id, "strategy": handoff.strategy,
-                                "coveredRuns": handoff.covered_runs, "throughOrdinal": handoff.through_ordinal,
-                                "checkpointId": handoff.checkpoint_id, "resumesNativeThread": handoff.target_native_thread_id.is_some(),
-                                "summaryBytes": handoff.summary.len(), "generator": handoff.generator,
+                                "workflowId": spec.workflow_id, "handoffId": shown.handoff_id,
+                                "targetInstanceId": shown.target_instance_id, "strategy": shown.strategy,
+                                "coveredRuns": shown.covered_runs, "throughOrdinal": shown.through_ordinal,
+                                "checkpointId": shown.checkpoint_id, "resumesNativeThread": shown.target_native_thread_id.is_some(),
+                                "summaryBytes": handoff.summary.len(), "generator": shown.generator,
+                                "continues": continues,
                             }),
                         )
                         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
@@ -3869,22 +8232,27 @@ impl ProviderHub {
                 if let Some(payload) = &explanation {
                     e.explain_model(&mut events, payload.clone());
                 }
+                let local_server = self.local_test_server_enabled();
+                let tools_enabled = spec.allowed_tools.as_deref() != Some(&[]);
                 let request = TurnRequest {
                     workflow_id: spec.workflow_id.clone(),
                     attempt_id: fence.attempt_id.clone(),
                     model: selection.model.clone(),
-                    input: cwd.as_ref().map_or_else(
-                        || spec.input.clone(),
-                        |p| format!("Project working directory: {}\n{}", p.display(), spec.input),
+                    input: turn_request_input(
+                        cwd.as_deref(),
+                        tools_enabled,
+                        local_server,
+                        &spec.input,
                     ),
                     native_thread_id: handoff.target_native_thread_id.clone(),
-                    handoff: (handoff.strategy != HandoffStrategy::None).then_some(handoff),
+                    handoff: handoff.has_prompt().then_some(handoff),
                     max_output_tokens: spec.max_output_tokens,
                     mcp_servers: spec.mcp_servers.clone(),
                     fork_session: false,
                     allowed_tools: spec.allowed_tools.clone(),
                     max_turns: spec.max_turns,
                     options,
+                    no_native_agents: spec.role.as_deref() == Some(ORCHESTRATOR_ROLE),
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
@@ -3898,8 +8266,60 @@ impl ProviderHub {
                         "attempts": attempts,
                     }));
                 }
-                self.save(inner)?;
+                let route_before = applied_switch.map(|_| {
+                    inner.state.routes.insert(
+                        spec.workflow_id.clone(),
+                        WorkflowRoute {
+                            review_authors: spec.review_authors.clone(),
+                            review_author_models: spec.review_author_models.clone(),
+                            one_turn: true,
+                            picked: false,
+                            accepted: false,
+                            workflow_id: spec.workflow_id.clone(),
+                            request: req.clone(),
+                            task: task.clone(),
+                            project_id: spec.project_id.clone(),
+                            chain_id: e.chain_id.clone(),
+                            chain_revision: e.chain_revision,
+                            current: Some(selection.clone()),
+                            via_failover: false,
+                            manual_model: true,
+                            suspended: None,
+                            stage_id: spec.stage_id.clone(),
+                        },
+                    )
+                });
+                // A dispatched resume may advance Claude's total even if no result reaches
+                // settlement. Persist the invalidation before giving the driver the turn.
+                let account = inst.instance_id.fold_key();
+                let resumed_session = request
+                    .native_thread_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && inst.driver == DriverKind::ClaudeAgent);
+                let prior_watermark = resumed_session
+                    .and_then(|session| inner.state.take_claude_watermark(&account, session));
+                if let Err(error) = self.save(inner) {
+                    if let Some((session, total)) = resumed_session.zip(prior_watermark) {
+                        inner
+                            .state
+                            .claude_cost_totals
+                            .entry(account)
+                            .or_default()
+                            .insert(session.to_owned(), total);
+                    }
+                    if let Some(previous) = route_before {
+                        inner.state.routes.remove(&spec.workflow_id);
+                        if let Some(route) = previous {
+                            inner.state.routes.insert(spec.workflow_id.clone(), route);
+                        }
+                    }
+                    let _ = inner.attempts.finish(&fence);
+                    inner.state.cost.release(&fence.attempt_id);
+                    return Err(error);
+                }
                 self.emit(events);
+                let fallback_reason = fallback_reason(&e.decisions, selection.position);
+                let weak = e.standing.get(selection.position) == Some(&Standing::Weak);
                 Dispatch {
                     ctx,
                     driver,
@@ -3907,11 +8327,59 @@ impl ProviderHub {
                     fence,
                     selection,
                     credential_generation: inst.credential_generation,
+                    prior_watermark,
                     model_explanation: explanation,
                     started_at_ms: self.now(),
-                    reviewer_independence,
+                    started: std::time::Instant::now(),
+                    person_wait_ms: 0,
+                    fallback_reason,
+                    weak,
+                    sandbox_candidate,
                 }
             };
+
+            if let Some(e) = exec {
+                e.reset_tool_activity();
+                e.sandbox_controller().reset_for_attempt();
+                // The CLI this attempt runs, for its session start (its version as kept: a
+                // reading runs in the background, never on the turn's path).
+                e.record_cli(Self::turn_cli(&dispatch.ctx));
+                if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
+                    match sb.build_policy(&run_root, &scratch) {
+                        Ok((policy, read_only)) => match sb.verify_turn(&policy) {
+                            Ok(receipt) => {
+                                tracing::debug!(
+                                    backend = receipt.backend().code(),
+                                    spawn_id = receipt.spawn_id(),
+                                    "turn sandbox verified for dispatch"
+                                );
+                                let local_server = self.local_test_server_enabled();
+                                e.sandbox_controller().set_prepared(
+                                    crate::sandbox::PreparedTurnSandbox {
+                                        sandbox: sb,
+                                        policy,
+                                        read_only,
+                                        receipt,
+                                        local_server,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    code = err.code(),
+                                    "turn sandbox verification failed; staying unverified"
+                                );
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                code = err.code(),
+                                "turn sandbox policy rejected; staying unverified"
+                            );
+                        }
+                    }
+                }
+            }
 
             let result = crate::mcp_config::private_agent_config(
                 &dispatch.ctx.profile_root,
@@ -3922,17 +8390,121 @@ impl ProviderHub {
                     .driver
                     .run_turn_streaming(&dispatch.ctx, &dispatch.request, e),
                 None => dispatch.driver.run_turn(&dispatch.ctx, &dispatch.request),
-            });
+            })
+            .map_err(|e| stopped_only_by_tamma(e, exec));
 
+            // Only fail over on empty zero-work output for strictly tool-disabled turns or
+            // read-only review turns where we have positive proof that no tool activity ran.
+            // Never replay a turn that may have executed side-effecting tools.
+            let tool_events = exec.is_some_and(TurnExecutionContext::take_tool_activity)
+                || matches!(&result, Ok(o) if o.tool_activity);
+            // A call the attempt was allowed that may change something counts as work done,
+            // even when no tool event streamed before the turn ended.
+            let tool_activity =
+                tool_events || exec.is_some_and(TurnExecutionContext::allowed_side_effects);
+            // A call that may have changed something outside the worktree (a push, a post, a
+            // publish): the next account could not see it there and might do it again.
+            let reached_outside = exec.is_some_and(TurnExecutionContext::reached_outside);
+            let safe_to_replay =
+                spec.allowed_tools.as_deref() == Some(&[]) || is_read_only_review(&spec, exec);
+            // A reply with nothing in it is a failed turn, never a finished one: the step must
+            // not advance on it. It fails over when the turn provably did no work; otherwise it
+            // stops (the work may have changed files) and the caller asks.
+            // A reply that is only a tool call never fails: the turn ran tools. Output tokens
+            // with no text and no tool call is a silent reply (the budget went to hidden
+            // reasoning, or the reply was cut off or filtered).
+            // An allowed change with no tool event is not a tool-only reply: it fails, and as
+            // it may have changed something it stops rather than replays.
+            let empty_reply =
+                !tool_events && matches!(&result, Ok(outcome) if contentless(&outcome.output));
+            let empty_no_work = empty_reply && safe_to_replay;
+            let result = if empty_reply {
+                let mut err = ProviderError::new(
+                    ErrorKind::Unavailable,
+                    "provider completed with an empty reply",
+                );
+                err.outcome_uncertain = !empty_no_work;
+                Err(err)
+            } else {
+                result
+            };
+            // A tool-using attempt that stopped partway: what it did, read before the hub lock
+            // (Git runs here), for whichever account takes the request next. Not when a person
+            // cancelled it, or it failed for a reason nobody knows: nothing continues those.
+            let mut interruption = match &result {
+                Err(err)
+                    if tool_activity
+                        && !is_review(&spec)
+                        && !matches!(err.kind, ErrorKind::Cancelled | ErrorKind::Unknown) =>
+                {
+                    let tools = exec
+                        .map(TurnExecutionContext::take_tool_log)
+                        .unwrap_or_default();
+                    let workspace = cwd
+                        .as_deref()
+                        .map(|dir| crate::continuation::workspace(dir, step_base.as_deref()))
+                        .unwrap_or_default();
+                    Some(
+                        Interruption::new(
+                            err.kind,
+                            spec.stage_id.clone(),
+                            workspace.files_changed,
+                            tools,
+                        )
+                        .with_workspace(workspace.branch, step_base.clone())
+                        .for_request(&spec.input),
+                    )
+                }
+                _ => None,
+            };
+
+            let observed = exec.map(|e| e.take_rate_limits()).unwrap_or_default();
+            // Taken after every attempt, so the next attempt starts from none.
+            let spent = exec.and_then(TurnExecutionContext::take_usage);
             let now = self.now();
             let mut guard = self.lock();
             let inner = &mut *guard;
-            if inner.attempts.finish(&dispatch.fence).is_err() {
+            if !observed.is_empty() {
+                // Only the account this turn ran on (generations never repeat for an id, so a
+                // removed account's late limits never land on a new one under the same name).
+                if let Some(i) = inner
+                    .state
+                    .registry
+                    .live(&dispatch.selection.instance_id)
+                    .ok()
+                    .filter(|i| {
+                        i.credential_generation == dispatch.ctx.instance.credential_generation
+                            && i.instance_nonce == dispatch.ctx.instance.instance_nonce
+                    })
+                    .cloned()
+                {
+                    inner
+                        .state
+                        .usage_mut(&i)
+                        .observe_rate_limits(&observed, now);
+                }
+            }
+            let finished = inner.attempts.finish(&dispatch.fence).is_ok();
+            if !finished
+                || !inner.state.same_account(
+                    &dispatch.selection.instance_id,
+                    dispatch.credential_generation,
+                    &dispatch.ctx.instance.instance_nonce,
+                )
+            {
                 inner.state.cost.mark_uncertain(&dispatch.fence.attempt_id);
                 self.save(inner)?;
                 return Err(HubError::conflict(
                     "the attempt was superseded (account removed, signed out or re-fenced); its late result was discarded",
                 ));
+            }
+            // The time the attempt waited on a person, for its usage record whether it finished
+            // or failed (a failed attempt's duration includes the wait too).
+            if let Some(e) = exec {
+                let waited = e
+                    .person_wait()
+                    .waited_between(Some(dispatch.started), std::time::Instant::now());
+                dispatch.person_wait_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
             }
             match result {
                 Ok(outcome) => {
@@ -3956,7 +8528,33 @@ impl ProviderHub {
                     }
                     return Ok(v);
                 }
-                Err(err) => {
+                Err(mut err) => {
+                    // After tools ran, the request moves on only when that is safe: a read-only
+                    // review changed nothing, and an account that ran out of usage or cannot
+                    // use its model stopped cleanly — the next one continues the same task in
+                    // the same folder, told what was done. Anything else waits for a person.
+                    // A read-only review hands over even when its outcome is unknown (the
+                    // session ended without a result): it had nothing to apply. Never an
+                    // attempt that may have changed something outside the worktree.
+                    let read_only_review = is_read_only_review(&spec, exec);
+                    let hands_over = tool_activity
+                        && !reached_outside
+                        && (read_only_review
+                            || (!err.outcome_uncertain
+                                && interruption.is_some()
+                                && err.kind.hands_over_mid_work()
+                                && spec.required_session.is_none()));
+                    if !hands_over {
+                        err.outcome_uncertain |= tool_activity;
+                    }
+                    if let Some(i) = interruption.take() {
+                        let run = interruption_run(&spec, &dispatch, i, now);
+                        if spec.ephemeral {
+                            carried.push(run);
+                        } else {
+                            self.record_interruption(inner, &spec, &dispatch, run)?;
+                        }
+                    }
                     let rotate = self.settle_failure(
                         inner,
                         &spec,
@@ -3964,16 +8562,44 @@ impl ProviderHub {
                         &err,
                         now,
                         &mut budget_excluded,
+                        empty_no_work,
+                        tool_activity && !hands_over,
+                        read_only_review,
+                        spent,
                     )?;
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
                     if !rotate {
+                        let quota = (err.kind == ErrorKind::QuotaExhausted).then(|| {
+                            inner.state.quota_notice(
+                                &spec.workflow_id,
+                                &dispatch.selection.instance_id,
+                                err.window_id.clone(),
+                                err.resets_at_ms,
+                                None,
+                                now,
+                            )
+                        });
+                        let mut failed = json!({
+                            "workflow_id": spec.workflow_id,
+                            "status": "failed",
+                            "error": err,
+                            "selected": dispatch.selection,
+                            "attempts": attempts,
+                            "reconcile_required": err.outcome_uncertain || tool_activity,
+                            "quota": quota,
+                        });
+                        if reached_outside {
+                            failed["reached_outside"] = json!(true);
+                        }
+                        return Ok(failed);
+                    }
+                    if spec.strict_pin {
                         return Ok(json!({
                             "workflow_id": spec.workflow_id,
                             "status": "failed",
                             "error": err,
                             "selected": dispatch.selection,
                             "attempts": attempts,
-                            "reconcile_required": err.outcome_uncertain,
                         }));
                     }
                     // The pinned account failed mid-turn: the retry follows the configured
@@ -3982,7 +8608,7 @@ impl ProviderHub {
                         pin_fallback = Some(json!({
                             "instance_id": instance_id,
                             "model": model,
-                            "reason": pin_error_reason(err.kind),
+                            "reason": pin_error_reason(&err),
                         }));
                     }
                 }
@@ -4001,6 +8627,7 @@ impl ProviderHub {
         spec: &TurnSpec,
         req: &RoutingRequest,
         fallback: Option<&ProviderChain>,
+        pending: Option<&PendingSwitch>,
     ) -> Result<Option<BTreeSet<String>>, HubError> {
         if spec.allowed_tools.is_none() && spec.max_turns.is_none() {
             return Ok(None);
@@ -4014,27 +8641,30 @@ impl ProviderHub {
                 };
                 HubError::invalid(e.message).with_data(json!({ "reason": reason }))
             })?;
+        let strict = spec.strict_pin && spec.model.is_some();
         let (instances, candidate_ids) = {
             let inner = self.lock();
-            let candidate_ids: Vec<String> = inner
+            let mut candidate_ids: Vec<String> = inner
                 .state
                 .resolve_turn_chain(
                     req,
                     fallback,
                     &spec.review_authors,
                     &spec.review_author_models,
+                    strict,
                 )
                 .map(|c| {
                     let studio_policy = req
                         .role
                         .as_ref()
+                        .filter(|_| !strict)
                         .and_then(|role| inner.state.chains.chains.get(&format!("desktop-{role}")))
                         .and_then(|ch| ch.policy.role_models.as_ref());
                     c.entries
                         .into_iter()
                         .filter(|e| {
-                            let role_ok =
-                                [&req.role, &req.task_type]
+                            let role_ok = strict
+                                || [&req.role, &req.task_type]
                                     .into_iter()
                                     .flatten()
                                     .all(|role| {
@@ -4065,6 +8695,9 @@ impl ProviderHub {
                         .collect()
                 })
                 .unwrap_or_default();
+            if let Some(pending) = pending {
+                candidate_ids.push(pending.selection.instance_id.clone());
+            }
             let instances: Vec<ProviderInstance> = inner
                 .state
                 .registry
@@ -4102,7 +8735,7 @@ impl ProviderHub {
         inner: &mut Inner,
         spec: &TurnSpec,
         d: &Dispatch,
-        outcome: TurnOutcome,
+        mut outcome: TurnOutcome,
         now: i64,
     ) -> Result<Value, HubError> {
         let inst = inner
@@ -4111,6 +8744,54 @@ impl ProviderHub {
             .get(&d.selection.instance_id)
             .cloned()
             .ok_or_else(|| HubError::internal("instance vanished"))?;
+        if inst.driver == DriverKind::ClaudeAgent {
+            outcome.native_thread_id = outcome.native_thread_id.take().filter(|s| !s.is_empty());
+        }
+        // Record lineage before pruning watermarks so the new session is eligible to resume.
+        let run = CanonicalRun {
+            ordinal: 0,
+            instance_id: inst.instance_id.to_string(),
+            model: d.selection.model.clone(),
+            native_thread_id: outcome.native_thread_id.clone(),
+            input: if spec.ephemeral {
+                String::new()
+            } else {
+                spec.input.clone()
+            },
+            output: if spec.ephemeral {
+                String::new()
+            } else {
+                outcome.output.clone()
+            },
+            checkpoint_id: spec.checkpoint_id.clone(),
+            at_ms: now,
+            handoff_id: None,
+            interrupted: None,
+        };
+        // Reviews have their own lineage and always start a fresh session.
+        let review = is_review(spec);
+        let lineage_key = if review {
+            format!("{}#review", spec.workflow_id)
+        } else {
+            spec.workflow_id.clone()
+        };
+        let lineage = inner
+            .state
+            .lineage_mut_for_project(&lineage_key, spec.project_id.as_deref())?;
+        // A Tamma AI step keeps nothing of what it was handed (see [`kept_handoff`]).
+        let head = lineage.head();
+        let applied = d
+            .request
+            .handoff
+            .as_ref()
+            .map(|h| kept_handoff(h, spec.ephemeral, head));
+        let ordinal = lineage.record_run(run, d.credential_generation, applied.as_ref());
+        if inst.driver == DriverKind::ClaudeAgent {
+            outcome.reported_cost_micros =
+                inner
+                    .state
+                    .claude_turn_cost(d, &outcome, !review && !spec.ephemeral);
+        }
         let mut events = Vec::new();
         // Usage: Tier 2 headers, Tier 3 sample, success clears the transient streak; a
         // successful bounded recovery trial is verified recovery.
@@ -4135,46 +8816,24 @@ impl ProviderHub {
                 cost_micros: cash,
             });
             u.record_success();
-            let trial = u.hard_block.as_ref().is_some_and(|b| {
-                b.resets_at_ms.is_some_and(|r| r <= now) && u.probe_supported == Some(false)
-            });
-            if trial {
-                u.hard_block = None;
-            }
-            trial
+            // A turn that ran on a blocked account (the recovery trial) proves it is back.
+            let model = d.selection.model.as_str();
+            let cleared = u
+                .hard_block
+                .take_if(|b| b.model.as_deref().is_none_or(|m| m == model));
+            cleared.map(|b| {
+                (
+                    crate::limits::ResetDetection::at(b.resets_at_ms, now),
+                    b.window_id,
+                    b.resets_at_ms,
+                )
+            })
         };
-        // Lineage: verified consumption advances coverage.
-        let run = CanonicalRun {
-            ordinal: 0,
-            instance_id: inst.instance_id.to_string(),
-            model: d.selection.model.clone(),
-            native_thread_id: outcome.native_thread_id.clone(),
-            input: if spec.ephemeral {
-                String::new()
-            } else {
-                spec.input.clone()
-            },
-            output: if spec.ephemeral {
-                String::new()
-            } else {
-                outcome.output.clone()
-            },
-            checkpoint_id: spec.checkpoint_id.clone(),
-            at_ms: now,
-            handoff_id: None,
-        };
-        // A review's session is kept apart from the author's lineage so neither resumes the
-        // other's conversation.
-        let lineage_key = if !is_review(spec) {
-            spec.workflow_id.clone()
-        } else {
-            format!("{}#review", spec.workflow_id)
-        };
-        let ordinal = inner.state.lineage_mut(&lineage_key).record_run(
-            run,
-            d.credential_generation,
-            d.request.handoff.as_ref(),
-        );
+        let limit_events =
+            inner
+                .state
+                .limit_notices(&inst, recovered.clone(), recovered.is_some(), now);
+        let recovered = recovered.is_some();
         // Cost ledger.
         let usage_id = outcome
             .usage_id
@@ -4252,40 +8911,74 @@ impl ProviderHub {
             completed.payload["operation_id"] = payload["operation_id"].clone();
         }
         let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
-        completed.payload["actualModel"] = json!(record.model);
-        // Judged on the model that actually ran (a driver may resolve or change it).
-        let reviewer_independence = inner
-            .state
-            .reviewer_independence(
-                &Selection {
-                    model: record.model.clone(),
-                    ..d.selection.clone()
-                },
-                &spec.review_authors,
-                &spec.review_author_models,
-            )
-            .or(d.reviewer_independence);
-        if let Some(independence) = reviewer_independence {
-            completed.payload["reviewer_independence"] = json!(independence);
+        // The three kinds of model, never filled from one another (`crate::model_kinds`).
+        // `model` (kept for older readers) and `requestedModel` are what routing chose;
+        // `resolvedModel` is what Tamma asked the tool for, with `resolvedModelSource` saying
+        // how it was known (absent when nothing was: a placeholder is not a model);
+        // `actualModel` is present only when the tool reported the model it ran. `modelSource`
+        // is the source of the usage record's model (the reported model, else the resolved
+        // one or a placeholder).
+        let (resolved, resolved_source) = crate::turn_usage::resolve_model(
+            None,
+            &d.selection.model,
+            inst.default_model.as_deref(),
+            &inst.models,
+            &inst.driver.display_provider(),
+        );
+        let resolved =
+            (resolved_source != crate::turn_usage::ModelSource::Unresolved).then_some(resolved);
+        let reported = (record.model_source == crate::turn_usage::ModelSource::Reported)
+            .then(|| record.model.clone());
+        let models = crate::model_kinds::TurnModels::new(
+            Some(&d.selection.model),
+            resolved.as_deref(),
+            reported.as_deref(),
+        );
+        if let Some(m) = &models.requested {
+            completed.payload["requestedModel"] = json!(m);
+        }
+        if let Some(m) = &models.resolved {
+            completed.payload["resolvedModel"] = json!(m);
+        }
+        completed.payload["resolvedModelSource"] = json!(resolved_source);
+        if let Some(m) = &models.reported {
+            completed.payload["actualModel"] = json!(m);
+        }
+        completed.payload["modelSource"] = json!(record.model_source);
+        let review = inner.state.review_check(
+            &inst,
+            models.resolved.as_deref().unwrap_or_default(),
+            models.reported.as_deref(),
+            spec,
+            d.weak,
+        );
+        if let Some(review) = review {
+            completed.payload["reviewer_independence"] = json!(review.independence);
+            completed.payload["reviewer_independence_basis"] = json!(review.basis);
+            completed.payload["reviewer_independence_failed"] = json!(review.failed);
+        }
+        // Whether the reviewer's model is one Tamma suggests: the reported model, else the
+        // resolved one.
+        let reviewer_model_listed = inner.state.reviewer_model_listed(
+            &Selection {
+                model: models.route().unwrap_or_default().to_owned(),
+                ..d.selection.clone()
+            },
+            &spec.review_authors,
+        );
+        if let Some(listed) = reviewer_model_listed {
+            completed.payload["reviewer_model_listed"] = json!(listed);
         }
         events.push(completed);
         events.push(role_resolved_event(
             spec,
             d,
             &inst,
-            &record.model,
-            reviewer_independence,
+            &models,
+            review,
+            reviewer_model_listed,
         ));
-        let record_model = record.model.clone();
-        let mut recorded = ProviderEvent::new(ev::TURN_USAGE_RECORDED, json!(record))
-            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
-        if let Some(run) = &record.run_id {
-            recorded = recorded.tag(ev::TAG_WORKFLOW, run.clone());
-        }
-        if let Some(p) = &spec.project_id {
-            recorded = recorded.tag(ev::TAG_PROJECT, p.clone());
-        }
-        events.push(recorded);
+        events.push(usage_recorded(&record, spec, &inst));
         if let Some((bucket, amount)) = ledger {
             let mut e = ProviderEvent::new(
                 ev::COST_RECORDED,
@@ -4308,6 +9001,7 @@ impl ProviderHub {
         } else {
             events.extend(inner.state.account_update(inst.instance_id.as_str(), now));
         }
+        events.extend(limit_events);
         self.save(inner)?;
         self.emit(events);
         Ok(json!({
@@ -4319,13 +9013,19 @@ impl ProviderHub {
             "native_thread_id": outcome.native_thread_id,
             "ordinal": ordinal,
             "usage": outcome.usage,
-            "handoff": d.request.handoff,
-            "model_used": record_model,
-            "reviewer_independence": reviewer_independence,
+            "handoff": applied,
+            "model_requested": models.requested,
+            "model_resolved": models.resolved,
+            "model_reported": models.reported,
+            "reviewer_independence": review.map(|r| r.independence),
+            "reviewer_independence_basis": review.map(|r| r.basis),
+            "reviewer_independence_failed": review.map(|r| r.failed),
+            "reviewer_model_listed": reviewer_model_listed,
         }))
     }
 
-    /// The usage and equivalent-cost record for one completed turn.
+    /// The usage and equivalent-cost record for one turn: completed, or failed after it spent
+    /// tokens.
     fn turn_usage_record(
         &self,
         spec: &TurnSpec,
@@ -4357,7 +9057,7 @@ impl ProviderHub {
             Billing::Subscription => "subscription",
             Billing::Local => "local",
         };
-        price_turn(
+        let mut record = price_turn(
             &self.pricing,
             TurnFacts {
                 turn_id: d.fence.attempt_id.clone(),
@@ -4381,7 +9081,10 @@ impl ProviderHub {
                 provider_reported_cost_micros: outcome.reported_cost_micros,
                 single_request: outcome.single_request,
             },
-        )
+        );
+        record.trace = turn_trace(spec, d, &record);
+        record.role = recorded_role(spec);
+        record
     }
 
     /// The plan renewal date from the tool's own stored sign-in, where it exposes one.
@@ -4405,7 +9108,24 @@ impl ProviderHub {
         &self.pricing
     }
 
+    /// Records an attempt that stopped partway as a run of the request's lineage, so every
+    /// account that takes the request (or a later step) next is handed what it did.
+    fn record_interruption(
+        &self,
+        inner: &mut Inner,
+        spec: &TurnSpec,
+        d: &Dispatch,
+        run: CanonicalRun,
+    ) -> Result<(), HubError> {
+        inner
+            .state
+            .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())?
+            .record_run(run, d.credential_generation, None);
+        Ok(())
+    }
+
     /// Applies a failed attempt. Returns whether the coordinator should fail over.
+    #[allow(clippy::too_many_arguments)]
     fn settle_failure(
         &self,
         inner: &mut Inner,
@@ -4414,6 +9134,10 @@ impl ProviderHub {
         err: &ProviderError,
         now: i64,
         budget_excluded: &mut BTreeSet<String>,
+        force_rotate: bool,
+        tool_activity: bool,
+        read_only_review: bool,
+        spent: Option<TokenUsage>,
     ) -> Result<bool, HubError> {
         let inst = inner
             .state
@@ -4432,10 +9156,13 @@ impl ProviderHub {
             } else {
                 HandoffStatus::Failed
             };
-            inner
+            if let Ok(lineage) = inner
                 .state
-                .lineage_mut(&spec.workflow_id)
-                .record_unconsumed(h, status);
+                .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
+            {
+                let head = lineage.head();
+                lineage.record_unconsumed(&kept_handoff(h, spec.ephemeral, head), status);
+            }
         }
         let policy = inner
             .state
@@ -4451,63 +9178,83 @@ impl ProviderHub {
             )
             .map(|c| c.policy.clone())
             .unwrap_or_default();
-        let rotate = if err.outcome_uncertain {
-            // Never resubmit a possibly-applied effect elsewhere before reconciliation.
+        let rotate = if err.outcome_uncertain && !read_only_review {
+            // Never resubmit a possibly-applied effect elsewhere before reconciliation; the
+            // account that said it is out is still marked out. A read-only review has no
+            // effect to apply, so it goes on to the next reviewer below.
+            if err.kind == ErrorKind::QuotaExhausted {
+                record_quota_error(inner, &inst, err, now);
+            }
             false
         } else {
             match err.kind {
                 ErrorKind::QuotaExhausted => {
-                    let u = inner.state.usage_mut(&inst);
-                    let trial_used = u.hard_block.is_some();
-                    u.record_quota_error(
-                        err.window_id.clone(),
-                        err.window_kind,
-                        err.model.clone(),
-                        err.resets_at_ms,
-                        now,
-                    );
-                    if let Some(b) = &mut u.hard_block {
-                        b.recovery_trial_used = trial_used;
-                    }
+                    record_quota_error(inner, &inst, err, now);
                     true
                 }
                 ErrorKind::RateLimited | ErrorKind::Unavailable => {
-                    inner.state.usage_mut(&inst).record_transient(
+                    let tripped = inner.state.usage_mut(&inst).record_transient(
                         now,
                         policy.transient_failures_to_trip,
                         i64::try_from(policy.transient_window_secs).unwrap_or(300) * 1000,
                         i64::try_from(policy.cooldown_secs).unwrap_or(300) * 1000,
                         err.retry_after_ms,
-                    )
+                    );
+                    if force_rotate {
+                        budget_excluded.insert(inst.instance_id.fold_key());
+                        true
+                    } else {
+                        tripped
+                    }
                 }
                 ErrorKind::AuthExpired => {
+                    inner.seen_signed_in.remove(&inst.instance_id.fold_key());
                     inner.state.usage_mut(&inst).auth_required();
                     if let Ok(i) = inner.state.registry.live_mut(inst.instance_id.as_str()) {
                         i.state = InstanceState::AuthRequired;
                     }
                     true
                 }
+                // Set aside (not signed out): the next account takes the work.
+                ErrorKind::CannotRun => {
+                    inner.state.usage_mut(&inst).cannot_run = Some(
+                        err.code
+                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                            .to_owned(),
+                    );
+                    true
+                }
                 ErrorKind::BudgetExceeded => {
                     budget_excluded.insert(inst.instance_id.fold_key());
                     true
                 }
-                // Another model of the author's provider that cannot take the review (often one
-                // added only for a single-provider review) gives way to the next reviewer, down
-                // to the same model in a fresh session; the review never stops there.
-                ErrorKind::Unsupported | ErrorKind::Unknown
-                    if is_review(spec)
-                        && d.reviewer_independence
-                            == Some(crate::roles::ReviewerIndependence::CrossModel) =>
-                {
+                // The next model or account takes the work; this account is not offered the
+                // model again for a while (not this turn, not the next ones).
+                ErrorKind::ModelUnavailable => {
+                    inner
+                        .state
+                        .usage_mut(&inst)
+                        .record_model_unavailable(&d.selection.model, now);
+                    budget_excluded.insert(entry_key(&inst, &d.selection.model));
+                    true
+                }
+                // A reviewer that cannot take the review (a model the upstream says is
+                // unavailable, one added only for a single-provider review) gives way to the
+                // next ranked reviewer, down to the same model in a fresh session; one failing
+                // reviewer never ends the review.
+                ErrorKind::Unsupported | ErrorKind::Unknown if is_review(spec) => {
                     budget_excluded.insert(entry_key(&inst, &d.selection.model));
                     true
                 }
                 ErrorKind::ContextOverflow
+                | ErrorKind::InvalidRequest
                 | ErrorKind::Unsupported
                 | ErrorKind::Cancelled
                 | ErrorKind::Unknown => false,
             }
         };
+        // Never replay a turn on another account after tool activity it cannot hand over.
+        let rotate = rotate && !tool_activity;
         let mut events = vec![ProviderEvent::new(
             ev::TURN_FAILED,
             json!({
@@ -4517,7 +9264,31 @@ impl ProviderHub {
         )
         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())];
+        // Tokens a failed or cancelled turn already spent are recorded like a finished turn's,
+        // so every cost reader counts them with no second path.
+        if let Some(usage) = spent {
+            let outcome = TurnOutcome {
+                output: String::new(),
+                native_thread_id: None,
+                usage,
+                reported_cost_micros: None,
+                headers: Vec::new(),
+                usage_id: None,
+                model: None,
+                usage_reported: None,
+                usage_from_session_log: false,
+                single_request: false,
+                tool_activity,
+            };
+            let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
+            if record.tokens.any_reported() {
+                events.push(usage_recorded(&record, spec, &inst));
+            }
+        }
         events.extend(inner.state.account_update(inst.instance_id.as_str(), now));
+        if err.kind == ErrorKind::QuotaExhausted && !err.outcome_uncertain {
+            events.extend(inner.state.limit_notices(&inst, None, false, now));
+        }
         self.save(inner)?;
         self.emit(events);
         Ok(rotate)
@@ -4530,6 +9301,11 @@ impl ProviderHub {
         if let Some(s) = scope {
             crate::cost::validate_scope(s)?;
         }
+        Ok(self.budget_report(scope))
+    }
+
+    /// The budget report for a scope already validated (or for every scope with `None`).
+    pub fn budget_report(&self, scope: Option<&str>) -> Value {
         let inner = self.lock();
         let now = self.now();
         let (day, month) = crate::clock::period_keys(now);
@@ -4565,27 +9341,28 @@ impl ProviderHub {
                 })
             })
             .collect();
-        Ok(json!({
+        json!({
             "currency": "USD",
             "totals": totals,
             "budgets": budgets,
             "reservations": c.reservations.values().collect::<Vec<_>>(),
             "price_book_version": c.price_book.version,
             "note": "imputed_subscription_value_usd is informational and never counts against cash budgets",
-        }))
+        })
     }
 
     /// `provider.budget.set`.
     pub fn budget_set(&self, spec: BudgetSetSpec) -> Result<Value, HubError> {
         let mut inner = self.lock();
+        let mut cost = inner.state.cost.clone();
         let mut out = json!({});
         if let Some(book) = spec.prices {
             let version = book.version.clone();
-            inner.state.cost.set_price_book(book)?;
+            cost.set_price_book(book)?;
             out["price_book_version"] = json!(version);
         }
         if let Some(scope) = &spec.scope {
-            let b = inner.state.cost.set_budget(
+            let b = cost.set_budget(
                 scope,
                 spec.period.unwrap_or(Period::Monthly),
                 spec.hard_limit_micros,
@@ -4599,7 +9376,11 @@ impl ProviderHub {
                 "provide a budget `scope` and/or a `prices` price book",
             ));
         }
-        self.save(&inner)?;
+        let previous = std::mem::replace(&mut inner.state.cost, cost);
+        if let Err(err) = self.save(&inner) {
+            inner.state.cost = previous;
+            return Err(err);
+        }
         self.emit(vec![ProviderEvent::new(ev::BUDGET_UPDATED, out.clone())]);
         Ok(out)
     }
@@ -4615,6 +9396,25 @@ impl ProviderHub {
         let inner = self.lock();
         let inst = inner.state.registry.live(id)?.clone();
         let ctx = self.context(&inst)?;
+        Ok((inst, ctx))
+    }
+
+    /// [`Self::live_context`] for a quiet check (see [`Self::quiet_context`]).
+    fn live_quiet_context(&self, id: &str) -> Result<(ProviderInstance, DriverContext), HubError> {
+        let inner = self.lock();
+        let inst = inner.state.registry.live(id)?.clone();
+        let ctx = self.quiet_context(&inst)?;
+        Ok((inst, ctx))
+    }
+
+    /// [`Self::live_context`] without any secret (see [`Self::context_without_secrets`]).
+    fn live_context_without_secrets(
+        &self,
+        id: &str,
+    ) -> Result<(ProviderInstance, DriverContext), HubError> {
+        let inner = self.lock();
+        let inst = inner.state.registry.live(id)?.clone();
+        let ctx = self.context_without_secrets(&inst)?;
         Ok((inst, ctx))
     }
 
@@ -4661,6 +9461,7 @@ impl ProviderHub {
             }
             Err(e) => {
                 inner.state.verified_acp_logins.remove(&key);
+                inner.seen_signed_in.remove(&key);
                 self.save(&inner)?;
                 Err(HubError::invalid(e.message))
             }
@@ -4670,10 +9471,22 @@ impl ProviderHub {
     /// `provider.account.setup.check`: explicit binary / profile / auth / endpoint check with
     /// the recommended ToS-safe setup steps. Read-only: it never changes the instance state.
     pub fn setup_check(&self, id: &str) -> Result<Value, HubError> {
-        let (inst, ctx) = self.live_context(id)?;
+        let (inst, ctx) = self.live_quiet_context(id)?;
         let driver = self.factory.driver(&inst);
         let health = driver.health(&ctx);
-        let auth = if self.acp_verified(&ctx) {
+        let auth = if let Some(mut status) = crate::setup::own_sign_in_file_status(&ctx) {
+            // The file being there is not enough after a stop or a refused sign-in.
+            if self.own_sign_in_blocked(&inst) {
+                self.note_signed_in(&inst, false);
+                status = crate::setup::AuthStatus::new(
+                    crate::setup::AuthState::Required,
+                    "Sign in to this account again.",
+                );
+                status.code =
+                    Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE.to_owned());
+            }
+            status
+        } else if self.acp_verified(&ctx) {
             crate::setup::AuthStatus::new(
                 crate::setup::AuthState::Authenticated,
                 "Verified through the agent.",
@@ -4683,7 +9496,29 @@ impl ProviderHub {
             self.record_identity(&inst, &auth);
             auth
         };
-        let report = crate::setup::setup_report(&ctx, &health, auth);
+        let mut report = crate::setup::setup_report(&ctx, &health, auth);
+        // What a separate Antigravity account leaves out of the person's own instructions and
+        // skills, and why: said here, never left silent.
+        if inst.driver == crate::ids::DriverKind::Antigravity
+            && inst.account_home == crate::registry::AccountHome::Isolated
+        {
+            if let Some(home) = crate::drivers::acp::user_home(&ctx) {
+                let refused = crate::drivers::antigravity_skills::refused_entries(&home);
+                if !refused.is_empty() {
+                    report.steps.push(crate::setup::SetupStep {
+                        id: "shared_files".into(),
+                        title: "Some of your instructions or skills aren't shared".into(),
+                        detail: refused
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(". "),
+                        command: None,
+                        done: false,
+                    });
+                }
+            }
+        }
         let mut v = serde_json::to_value(&report)?;
         if let Some(o) = v.as_object_mut() {
             o.insert("instance_state".into(), json!(inst.state));
@@ -4713,7 +9548,13 @@ impl ProviderHub {
             let driver = self.factory.driver(&inst);
             let login_id = view.login_id.clone();
             let generation = inst.credential_generation;
+            let nonce = inst.instance_nonce.clone();
             let identity = AcpLoginIdentity::from_context(&ctx);
+            // A separate Antigravity account on agy 1.5.22+ signs in with a pasted code.
+            let code_inbox = (inst.driver == crate::ids::DriverKind::Antigravity
+                && crate::drivers::antigravity_layout::account_needs_file_sign_in(&ctx))
+            .then(|| self.logins.inbox(&view.login_id))
+            .flatten();
             let spawned = std::thread::Builder::new()
                 .name("tamma-provider-login".into())
                 .spawn(move || {
@@ -4724,12 +9565,23 @@ impl ProviderHub {
                             hub.logins.progress(&progress_id, &p);
                         }
                     };
-                    let result = driver.login(&ctx, &control, &progress);
+                    let result = match &code_inbox {
+                        Some(inbox) => crate::drivers::antigravity_login::run(
+                            &ctx,
+                            &control,
+                            inbox,
+                            crate::drivers::antigravity_login::BrowserHelper::this_program()
+                                .as_ref(),
+                            crate::drivers::antigravity_login::SIGN_IN_TIMEOUT,
+                            &progress,
+                        ),
+                        None => driver.login(&ctx, &control, &progress),
+                    };
                     if let Some(hub) = weak.upgrade() {
-                        let verified = result.as_ref().is_ok_and(|o| o.verified);
                         let instance_id = ctx.instance.instance_id.to_string();
-                        hub.finish_login(&login_id, generation, identity, result);
-                        if verified {
+                        // Only a sign-in that was applied to this very account: a stale one
+                        // (removed account, replaced credentials) never triggers a check.
+                        if hub.finish_login(&login_id, generation, &nonce, identity, result) {
                             hub.refresh_identity(&instance_id);
                         }
                     }
@@ -4743,25 +9595,31 @@ impl ProviderHub {
         Ok(json!({"login": current, "started": fresh}))
     }
 
+    /// Records how a sign-in ended. Returns whether a verified sign-in was applied.
     fn finish_login(
         &self,
         login_id: &str,
         generation: u64,
+        nonce: &str,
         identity: Option<AcpLoginIdentity>,
         result: Result<LoginOutcome, ProviderError>,
-    ) {
+    ) -> bool {
+        // A removed account's sign-ins are dropped from the registry: nothing to apply.
         let Some(view) = self.logins.get(login_id) else {
-            return;
+            return false;
         };
         let now = self.now();
+        let mut applied = false;
         let result = result.and_then(|outcome| {
             if outcome.verified {
-                self.apply_login(&view, generation, identity, &outcome, now)
+                self.apply_login(&view, generation, nonce, identity, &outcome, now)
                     .map_err(|e| ProviderError::new(ErrorKind::Unknown, e.message))?;
+                applied = true;
             }
             Ok(outcome)
         });
         self.logins.finish(login_id, &result, self.now());
+        applied
     }
 
     /// Applies a verified sign-in: `AuthRequired` → `Active`, clears the auth-required usage
@@ -4770,6 +9628,7 @@ impl ProviderHub {
         &self,
         view: &LoginView,
         generation: u64,
+        nonce: &str,
         identity: Option<AcpLoginIdentity>,
         outcome: &LoginOutcome,
         now: i64,
@@ -4780,6 +9639,7 @@ impl ProviderHub {
         let inst = {
             let i = inner.state.registry.live_mut(id)?;
             if i.credential_generation != generation
+                || i.instance_nonce != nonce
                 || (matches!(i.driver, crate::ids::DriverKind::AcpRegistry(_))
                     && (identity.is_none()
                         || AcpLoginIdentity::from_context(&self.context(i)?) != identity))
@@ -4803,6 +9663,8 @@ impl ProviderHub {
         {
             let u = inner.state.usage_mut(&inst);
             u.probe_supported = None;
+            // Signed in again: an account set aside for its sign-in is tried again.
+            u.cannot_run = None;
             if u.unavailable == Some(Unavailability::AuthRequired) {
                 u.unavailable = None;
             }
@@ -4813,6 +9675,8 @@ impl ProviderHub {
                 .verified_acp_logins
                 .insert(inst.instance_id.fold_key(), identity);
         }
+        // Verified for exactly these credentials (checked above, under this lock).
+        Self::note_signed_in_locked(inner, &inst, true);
         self.save(inner)?;
         let status = inner.state.account_status(&inst, now);
         self.emit(vec![
@@ -4864,6 +9728,108 @@ impl ProviderHub {
         Ok(json!({"login": self.logins.cancel(login_id)?}))
     }
 
+    /// The `agy` an Antigravity account runs, the environment to ask it with (no secrets), and
+    /// the registry a version check of it runs through ([`Self::check_pids`]).
+    #[allow(clippy::type_complexity)]
+    fn agy_program(
+        &self,
+        id: &str,
+    ) -> Result<
+        (
+            String,
+            Vec<(String, String)>,
+            tamma_core::agent_pids::AgentPidRegistry,
+        ),
+        HubError,
+    > {
+        let (inst, ctx) = self.live_context_without_secrets(id)?;
+        if inst.driver != crate::ids::DriverKind::Antigravity {
+            return Err(HubError::invalid("this account doesn't use agy"));
+        }
+        let program = crate::drivers::antigravity_layout::program(&ctx);
+        let env: Vec<(String, String)> = ctx.env.vars().clone().into_iter().collect();
+        let resolved = crate::detect::resolve_executable_in_env(&program, &env, cfg!(windows))
+            .filter(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("agy")))
+            .ok_or_else(|| HubError::not_found(crate::detect::not_found_detail("agy")))?;
+        Ok((
+            resolved.to_string_lossy().into_owned(),
+            env,
+            self.check_pids(&inst),
+        ))
+    }
+
+    fn agy_installed_version(
+        program: &str,
+        env: &[(String, String)],
+        pids: &tamma_core::agent_pids::AgentPidRegistry,
+    ) -> Option<String> {
+        let mut env = env.to_vec();
+        crate::drivers::antigravity_layout::agy_env_pairs(&mut env);
+        let out = crate::detect::run_version_probe(program, &env, None, pids).ok()?;
+        crate::detect::parse_cli_version(&out.stdout, &out.stderr, out.success)
+    }
+
+    /// `provider.account.agy.version`: the installed `agy` version, at once, and the newest one
+    /// listed only when a recent reading is kept (never fetched here: `provider.account.agy.hint`
+    /// does that). Nothing is updated.
+    pub fn agy_version(&self, id: &str) -> Result<Value, HubError> {
+        let (program, env, pids) = self.agy_program(id)?;
+        let installed = Self::agy_installed_version(&program, &env, &pids);
+        let listed = crate::drivers::agy_updates::cached_hint();
+        Ok(Self::agy_hint_json(installed, listed))
+    }
+
+    /// `provider.account.agy.hint`: like `provider.account.agy.version`, reading the newest
+    /// listed version when no recent reading is kept: from the updater service `agy` reads,
+    /// else the public changelog ([`crate::drivers::agy_updates::latest_hint`]).
+    pub fn agy_hint(&self, id: &str) -> Result<Value, HubError> {
+        let (program, env, pids) = self.agy_program(id)?;
+        let installed = Self::agy_installed_version(&program, &env, &pids);
+        let listed = crate::drivers::agy_updates::latest_hint();
+        Ok(Self::agy_hint_json(installed, Some(listed)))
+    }
+
+    /// `listed`: `None` when the newest listed version hasn't been read yet. `listed_source`
+    /// says where it was read: `updater` (the service `agy` reads) or `changelog`.
+    fn agy_hint_json(
+        installed: Option<String>,
+        listed: Option<Option<crate::drivers::agy_updates::Listed>>,
+    ) -> Value {
+        let found = listed.clone().flatten();
+        let newer = matches!((&installed, &found), (Some(i), Some(l))
+            if crate::drivers::agy_updates::is_newer(i, &l.version));
+        json!({
+            "installed": installed,
+            "latest_listed": found.as_ref().map(|l| l.version.clone()),
+            "listed_source": found.as_ref().map(|l| l.source),
+            "hint_read": listed.is_some(),
+            "newer_listed": newer,
+        })
+    }
+
+    /// `provider.account.agy.update`: runs `agy update` once, because the person pressed
+    /// **Update agy**. Tamma never updates `agy` on its own.
+    pub fn agy_update(&self, id: &str) -> Result<Value, HubError> {
+        let (program, env, _) = self.agy_program(id)?;
+        // Changes the program: never a quiet check.
+        crate::drivers::agy_updates::run_update(
+            &program,
+            &env,
+            crate::drivers::agy_updates::UPDATE_TIMEOUT,
+            &self.agent_pids,
+        )
+        .map_err(|e| HubError::internal(e.message))?;
+        Ok(
+            json!({"updated": true, "installed": Self::agy_installed_version(&program, &env, &self.agent_pids)}),
+        )
+    }
+
+    /// `provider.account.login.submit_code`: the code from the Google page, for a pending
+    /// sign-in that waits for one. It goes only to `agy`: never to an event, a log or an error.
+    pub fn login_submit_code(&self, login_id: &str, code: &str) -> Result<Value, HubError> {
+        Ok(json!({"login": self.logins.submit_code(login_id, code)?}))
+    }
+
     fn schedule_catalog_refresh(self: &Arc<Self>, id: ProviderInstanceId) {
         let hub = self.clone();
         std::thread::spawn(move || hub.refresh_after_change(id.as_str()));
@@ -4872,21 +9838,44 @@ impl ProviderHub {
     // Account creation and verified sign-in have already committed. Report catalog
     // failures independently so a refresh cannot change their outcome.
     fn refresh_after_change(&self, id: &str) {
-        if let Err(error) = self.models_refresh(id) {
-            tracing::warn!(code = ?error.code, "could not complete account model discovery");
-            let mut inner = self.lock();
-            if let Ok(i) = inner.state.registry.live_mut(id) {
-                i.discovery_error =
-                    Some("the catalog could not be saved; refresh models to try again".into());
-                let inst = i.clone();
-                let _ = self.save(&inner);
-                self.emit(vec![inner.state.account_event(
-                    ev::ACCOUNT_MODELS_REFRESHED,
-                    &inst,
-                    self.now(),
-                    json!({}),
-                )]);
-            }
+        let started_for = self
+            .lock()
+            .state
+            .registry
+            .live(id)
+            .ok()
+            .map(|i| (i.credential_generation, i.instance_nonce.clone()));
+        let Some((generation, nonce)) = started_for else {
+            return;
+        };
+        let refresh_failed = self.models_refresh(id).is_err();
+        // Signed in (newly added or signed in again): it joins the saved rankings as their
+        // last fallback, on the models it now lists.
+        self.offer_account(id, generation, &nonce);
+        if refresh_failed {
+            tracing::warn!("could not complete account model discovery");
+            self.note_discovery_failure(id, generation, &nonce);
+        }
+    }
+
+    /// Marks a failed catalog refresh on the account it ran for, and never on a new account
+    /// that has since taken its name (or on credentials replaced meanwhile).
+    fn note_discovery_failure(&self, id: &str, generation: u64, nonce: &str) {
+        let mut inner = self.lock();
+        if !inner.state.same_account(id, generation, nonce) {
+            return;
+        }
+        if let Ok(i) = inner.state.registry.live_mut(id) {
+            i.discovery_error =
+                Some("the catalog could not be saved; refresh models to try again".into());
+            let inst = i.clone();
+            let _ = self.save(&inner);
+            self.emit(vec![inner.state.account_event(
+                ev::ACCOUNT_MODELS_REFRESHED,
+                &inst,
+                self.now(),
+                json!({}),
+            )]);
         }
     }
 
@@ -4918,6 +9907,14 @@ impl ProviderHub {
     /// `provider.account.models.refresh`: explicit catalog discovery, persisted to the
     /// instance (bounded, deduplicated) and announced to the projection.
     pub fn models_refresh(&self, id: &str) -> Result<Value, HubError> {
+        self.refresh_account_models(id, None)
+    }
+
+    fn refresh_account_models(
+        &self,
+        id: &str,
+        scope: Option<(Option<&str>, &str)>,
+    ) -> Result<Value, HubError> {
         // Registration, sign-in, startup, and manual refresh may overlap. Serialize
         // probes for this account only, taking a fresh credential snapshot in turn.
         let gate = {
@@ -4926,23 +9923,46 @@ impl ProviderHub {
             inner.catalog_locks.entry(key).or_default().clone()
         };
         let _probe = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let inst = self.lock().state.registry.live(id)?.clone();
+        let inst = {
+            let inner = self.lock();
+            let inst = inner.state.registry.live(id)?;
+            if let Some((project, nonce)) = scope {
+                let ranked = inner.state.account_rankings(project);
+                if inst.instance_nonce != nonce
+                    || !inst.enabled
+                    || inst.state != InstanceState::Active
+                    || account_visibility(inst, &ranked, project).is_none()
+                {
+                    return Err(HubError::conflict("the account changed before refresh"));
+                }
+            }
+            inst.clone()
+        };
         let driver = self.factory.driver(&inst);
+        // Only the error's kind is kept: what an agent says (its RPC error text, its stderr)
+        // can name the person, their account or a session, and never reaches the log or the
+        // reason the account shows.
         let result = self
-            .context(&inst)
-            .map_err(|_| ErrorKind::Unavailable)
-            .and_then(|ctx| driver.discover_models(&ctx).map_err(|e| e.kind));
-        let (mut models, error) = match result.map(|models| sanitize_catalog(&models)) {
+            .quiet_context(&inst)
+            .map_err(|_| DiscoveryFailure::NotPrepared)
+            .and_then(|ctx| {
+                driver
+                    .discover_models(&ctx)
+                    .map_err(|e| DiscoveryFailure::Call(e.kind))
+            });
+        let result = result.map(|models| {
+            let mut models = sanitize_catalog(&models);
+            if scope.is_some() {
+                models.retain(|model| safe_model_metadata(model));
+            }
+            models
+        });
+        let (mut models, error) = match result {
             Ok(models) if !models.is_empty() => (models, None),
             result => {
-                let reason = match result {
-                    Ok(_) => "the provider returned no models",
-                    Err(ErrorKind::AuthExpired) => "not signed in",
-                    Err(ErrorKind::Unsupported) => "the tool does not provide a model list",
-                    Err(ErrorKind::RateLimited) => "too many requests",
-                    Err(_) => "the provider is unavailable",
-                };
-                tracing::warn!(driver = %inst.driver.wire(), reason, "model discovery failed");
+                let failure = result.err().unwrap_or(DiscoveryFailure::Empty);
+                let reason = failure.reason();
+                tracing::warn!(?failure, reason, "model discovery failed");
                 (
                     known_models(&inst.driver)
                         .iter()
@@ -4955,13 +9975,18 @@ impl ProviderHub {
         let now = self.now();
         let mut guard = self.lock();
         let inner = &mut *guard;
-        let updated = {
+        let (previous, inst, changed) = {
             let i = inner.state.registry.live_mut(id)?;
-            if i.credential_generation != inst.credential_generation || i.config != inst.config {
+            if i.instance_nonce != inst.instance_nonce
+                || i.credential_generation != inst.credential_generation
+                || i.config != inst.config
+                || (scope.is_some() && (!i.enabled || i.state != InstanceState::Active))
+            {
                 return Err(HubError::conflict(
                     "the account changed during the refresh; refresh again",
                 ));
             }
+            let previous = i.clone();
             // Migrate full Claude model IDs saved before custom models were tracked.
             if i.driver == crate::ids::DriverKind::ClaudeAgent && i.discovered_at_ms.is_none() {
                 for model in &i.models {
@@ -4970,9 +9995,20 @@ impl ProviderHub {
                     }
                 }
             }
-            i.catalog_builtin = error.is_some() || driver.catalog_is_builtin();
+            // A failed governed read can still return the last live catalog for this account.
+            let keep_cached = scope.is_some()
+                && error.is_some()
+                && !i.catalog_builtin
+                && i.discovered_at_ms.is_some()
+                && !i.models.is_empty();
+            if keep_cached {
+                models.clone_from(&i.models);
+            }
+            i.catalog_builtin = !keep_cached && (error.is_some() || driver.catalog_is_builtin());
             i.discovery_error = error;
-            i.discovered_at_ms = Some(now);
+            if !keep_cached {
+                i.discovered_at_ms = Some(now);
+            }
             if let Some(default) = &i.default_model {
                 if !models.contains(default) {
                     models.push(default.clone());
@@ -4988,10 +10024,12 @@ impl ProviderHub {
                 i.models = models.clone();
                 i.config_generation += 1;
             }
-            (i.clone(), changed)
+            (previous, i.clone(), changed)
         };
-        let (inst, changed) = updated;
-        self.save(inner)?;
+        if let Err(err) = self.save(inner) {
+            *inner.state.registry.live_mut(id)? = previous;
+            return Err(err);
+        }
         let status = inner.state.account_status(&inst, now);
         self.emit(vec![
             ProviderEvent::new(
@@ -5015,6 +10053,33 @@ impl ProviderHub {
         }))
     }
 
+    /// The one check for a program set by path, when an account is added and when it is
+    /// edited ([`crate::detect::resolve_chosen_program`]): a local absolute path to a program
+    /// Tamma can start, outside Tamma's folder and its worktrees. A plain name (`claude`) is
+    /// looked up when it runs.
+    fn check_chosen_binary(
+        &self,
+        binary: Option<&str>,
+        ambient: &[(String, String)],
+    ) -> Result<(), HubError> {
+        let Some(path) = binary.map(str::trim).filter(|b| !b.is_empty()) else {
+            return Ok(());
+        };
+        if tamma_core::tool_path::is_bare_program_name(path) {
+            return Ok(());
+        }
+        let mut excluded = tamma_core::tool_path::excluded_roots();
+        let root = self.layout.root();
+        excluded.push(root.to_path_buf());
+        // `<Tamma's folder>/providers`: the whole of Tamma's folder (worktrees included).
+        if root.file_name().is_some_and(|n| n == "providers") {
+            excluded.extend(root.parent().map(std::path::Path::to_path_buf));
+        }
+        crate::detect::resolve_chosen_program(path, ambient, cfg!(windows), &excluded)
+            .map(|_| ())
+            .map_err(|e| HubError::invalid(e.message(cfg!(windows))))
+    }
+
     /// `provider.account.update`: edits mutable instance settings (`display_name`, `enabled`,
     /// `accent_color`, `binary`, `models`) with CAS on `expected_generation`.
     pub fn update(&self, mut spec: InstanceUpdateSpec) -> Result<Value, HubError> {
@@ -5034,6 +10099,8 @@ impl ProviderHub {
         let previous_binary = old.config.get("binary").cloned();
         let changing_folder = spec.account_home.is_some();
         let ambient = self.ambient_vars();
+        // A program chosen by hand passes the same checks as one found by name.
+        self.check_chosen_binary(spec.binary.as_deref(), &ambient)?;
         let folders = crate::account_folder::AccountFolders {
             layout: &self.layout,
             ambient: &ambient,
@@ -5055,13 +10122,17 @@ impl ProviderHub {
         inner.state.registry = registry;
         if old_generation != inst.credential_generation {
             Self::fence_instance(&mut inner, inst.instance_id.as_str());
-            inner.state.usage.insert(
-                inst.instance_id.fold_key(),
-                UsageState::new(inst.credential_generation),
-            );
+            let account = inst.instance_id.fold_key();
+            inner.state.claude_cost_totals.remove(&account);
+            inner
+                .state
+                .usage
+                .insert(account, UsageState::new(inst.credential_generation));
         } else if previous_binary.as_ref() != inst.config.get("binary") {
             inner.state.usage_mut(&inst).probe_supported = None;
         }
+        // A changed account is tried again; one that still cannot run is set aside again.
+        inner.state.usage_mut(&inst).cannot_run = None;
         self.save(&inner)?;
         let status = inner.state.account_status(&inst, now);
         self.emit(vec![
@@ -5089,6 +10160,48 @@ impl ProviderHub {
         Ok(view)
     }
 
+    /// Records why an account cannot run (`None` when it can), for routing, the limits and the
+    /// account list, and tells the app when that changed. Kept in memory only.
+    /// Whether a separate Antigravity account must sign in again before it runs: its last
+    /// launch could not confirm its own sign-in, or its sign-in was refused. Only a completed
+    /// sign-in ([`Self::apply_login`]) or a changed account lifts this.
+    fn own_sign_in_blocked(&self, observed: &ProviderInstance) -> bool {
+        let inner = self.lock();
+        let Ok(current) = inner.state.registry.live(observed.instance_id.as_str()) else {
+            return false;
+        };
+        current.state == InstanceState::AuthRequired
+            || inner
+                .state
+                .usage
+                .get(&current.instance_id.fold_key())
+                .and_then(|u| u.cannot_run.as_deref())
+                == Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE)
+    }
+
+    fn note_cannot_run(&self, observed: &ProviderInstance, code: Option<&str>) {
+        let now = self.now();
+        let mut inner = self.lock();
+        let Ok(current) = inner.state.registry.live(observed.instance_id.as_str()) else {
+            return;
+        };
+        if current.config_generation != observed.config_generation {
+            return;
+        }
+        let current = current.clone();
+        let usage = inner.state.usage_mut(&current);
+        let code = code.map(str::to_owned);
+        if usage.cannot_run == code {
+            return;
+        }
+        usage.cannot_run = code;
+        let event = inner
+            .state
+            .account_event(ev::QUOTA_UPDATED, &current, now, json!({}));
+        drop(inner);
+        self.emit(vec![event]);
+    }
+
     fn observe_cli_auth(
         self: &Arc<Self>,
         observed: &ProviderInstance,
@@ -5113,10 +10226,18 @@ impl ProviderHub {
                 || (previous.is_none() && observed.discovery_error.is_some())
                 || observed.state == InstanceState::AuthRequired
         };
+        self.note_signed_in(observed, auth == AuthState::Authenticated);
         if auth == AuthState::Authenticated {
             self.recover_cli_login(observed)?;
             if changed {
                 self.schedule_catalog_refresh(observed.instance_id.clone());
+            } else {
+                // Checked and signed in: it joins the saved rankings it was never offered.
+                self.offer_account(
+                    observed.instance_id.as_str(),
+                    observed.credential_generation,
+                    &observed.instance_nonce,
+                );
             }
         }
         Ok(())
@@ -5162,8 +10283,14 @@ impl ProviderHub {
     /// `driver` against the daemon's host environment.
     pub fn detect(self: &Arc<Self>, spec: DetectSpec) -> Result<Value, HubError> {
         let now = self.now();
+        // Settings checks each tool when it opens: read the tool PATH again (once for the
+        // whole burst), so a tool installed since is found without restarting Tamma.
+        if matches!(self.ambient, AmbientEnv::Process) {
+            tamma_core::tool_path::refresh(tamma_core::tool_path::CACHE_AGE);
+        }
         if let Some(id) = spec.instance_id.as_deref() {
-            let (inst, ctx) = self.live_context(id)?;
+            // Detection may run a program the request names: it never gets a secret.
+            let (inst, ctx) = self.live_context_without_secrets(id)?;
             let override_bin = spec
                 .binary
                 .as_deref()
@@ -5184,12 +10311,21 @@ impl ProviderHub {
                     crate::acp_catalog::Agent::validate_target(&path)?;
                 }
             }
-            let mut result = crate::detect::detect_driver(
+            // A program the request names is never a quiet check.
+            let pids = if spec.binary.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+                self.agent_pids.clone()
+            } else {
+                self.check_pids(&inst)
+            };
+            let mut result = crate::detect::detect_account(
                 &inst.driver,
                 override_bin,
                 &env_vars,
                 Some(&ctx.profile_root),
+                crate::drivers::antigravity_layout::wants_own_sign_in(&inst.account_home),
+                crate::drivers::antigravity_layout::own_folder(&ctx).as_deref(),
                 now,
+                &pids,
             );
             let same_binary = spec
                 .binary
@@ -5200,15 +10336,47 @@ impl ProviderHub {
                     Some(bin) == ctx.instance.config.get("binary").and_then(Value::as_str)
                         || Some(bin) == inst.config.get("binary").and_then(Value::as_str)
                 });
-            if result.installed && same_binary && self.acp_verified(&ctx) {
-                result.auth_state = crate::setup::AuthState::Authenticated;
-            }
-            if same_binary {
-                self.observe_cli_auth(&inst, result.auth_state)?;
+            let cannot_run = result.auth_state == crate::setup::AuthState::CannotRun;
+            // A separate Antigravity account on agy 1.5.22+: its sign-in file decides only
+            // whether it may be signed in. Detection never lifts a stop from its last launch
+            // or a refused sign-in: only a completed sign-in does.
+            let code_flow = result.login_flow.as_deref() == Some("code");
+            if code_flow && self.own_sign_in_blocked(&inst) {
+                self.note_signed_in(&inst, false);
+                result.auth_state = crate::setup::AuthState::Required;
+                result.auth_reason =
+                    Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE.to_owned());
+                result.auth_detail = "Sign in to this account again.".to_owned();
+            } else {
+                if result.installed
+                    && same_binary
+                    && !cannot_run
+                    && !code_flow
+                    && self.acp_verified(&ctx)
+                {
+                    result.auth_state = crate::setup::AuthState::Authenticated;
+                }
+                if same_binary {
+                    self.note_cannot_run(
+                        &inst,
+                        result.auth_reason.as_deref().filter(|_| cannot_run),
+                    );
+                    self.observe_cli_auth(&inst, result.auth_state)?;
+                }
             }
             let mut val = serde_json::to_value(&result)?;
             if let Some(o) = val.as_object_mut() {
                 o.insert("instance_id".into(), json!(inst.instance_id));
+                // Not signed in, but turns get a key from the account's Environment. Only the
+                // saved names are looked at: no value is read.
+                if result.auth_state == crate::setup::AuthState::Required
+                    && inst
+                        .secret_env
+                        .keys()
+                        .any(|k| crate::launch_env::looks_like_credential(k))
+                {
+                    o.insert("uses_api_key".into(), json!(true));
+                }
             }
             return Ok(val);
         }
@@ -5221,6 +10389,13 @@ impl ProviderHub {
         let env_vars = self.ambient_vars();
         let mut env_vars = env_vars;
         let mut binary = spec.binary;
+        // The vendor's own program with the built-in commands is a quiet check; a program the
+        // request names is not.
+        let pids = if binary.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+            self.agent_pids.clone()
+        } else {
+            self.agent_pids.for_quiet_checks()
+        };
         if let Some(agent) = Self::acp_agent(&driver)? {
             let name = agent.program(binary.as_deref())?;
             let path = crate::detect::resolve_executable_in_env(name, &env_vars, cfg!(windows));
@@ -5228,10 +10403,103 @@ impl ProviderHub {
                 crate::acp_catalog::Agent::validate_target(path)?;
             }
             binary = Some(path.map_or_else(|| name.to_owned(), |p| p.display().to_string()));
-            env_vars.retain(|(k, _)| crate::launch_env::allowed_ambient(&driver, k));
+            env_vars.retain(|(k, _)| crate::launch_env::allowed_ambient(k));
         }
-        let result = crate::detect::detect_driver(&driver, binary.as_deref(), &env_vars, None, now);
+        let result =
+            crate::detect::detect_driver(&driver, binary.as_deref(), &env_vars, None, now, &pids);
         Ok(serde_json::to_value(&result)?)
+    }
+
+    /// The provider CLI a turn on `ctx`'s account runs, found as its driver finds it: the
+    /// account's chosen absolute `binary`, else the driver's own program on its PATH, or the
+    /// Agent SDK's own CLI. Its version is the kept reading: nothing is run here.
+    fn turn_cli(ctx: &crate::driver::DriverContext) -> crate::detect::TurnCli {
+        let env: Vec<(String, String)> = ctx.env.vars().clone().into_iter().collect();
+        let bundled = ctx.instance.driver == crate::ids::DriverKind::ClaudeAgent
+            && matches!(
+                crate::drivers::claude::ClaudeTransport::from_config(&ctx.instance.config),
+                Ok(crate::drivers::claude::ClaudeTransport::AgentSdk)
+            );
+        crate::detect::turn_cli(
+            &ctx.instance.driver,
+            crate::drivers::codex::absolute_config_path(&ctx.instance, "binary").as_deref(),
+            bundled,
+            &env,
+            &ctx.agent_pids.for_quiet_checks(),
+        )
+    }
+
+    /// `provider.cli.install.plan`: the reviewed install command for `driver` on this computer,
+    /// shown to the person before anything runs (see [`crate::cli_install`]).
+    pub fn cli_install_plan(
+        &self,
+        driver: &str,
+    ) -> Result<crate::cli_install::InstallPlan, HubError> {
+        let recipe = Self::cli_install_recipe(driver)?;
+        let env = self.ambient_vars();
+        let node = self.cli_install_node(recipe, &env);
+        Ok(crate::cli_install::InstallPlan::new(
+            recipe,
+            recipe.launch(&env),
+            crate::cli_install::running_elevated(),
+            node,
+        ))
+    }
+
+    /// [`crate::cli_install::Recipe::node_shortfall`], reading `node --version` the way tool
+    /// versions are read.
+    fn cli_install_node(
+        &self,
+        recipe: &crate::cli_install::Recipe,
+        env: &[(String, String)],
+    ) -> Option<crate::cli_install::NodeShortfall> {
+        recipe.node_shortfall(env, |node| {
+            let out = crate::detect::run_probe_command(
+                &node.display().to_string(),
+                &["--version".to_owned()],
+                env,
+                None,
+                crate::detect::VERSION_PROBE_TIMEOUT,
+                &self.agent_pids.for_quiet_checks(),
+            )
+            .ok()?;
+            crate::detect::parse_cli_version(&out.stdout, &out.stderr, out.success)
+        })
+    }
+
+    /// What `provider.cli.install` starts for `driver`: the reviewed command in the person's own
+    /// environment (with the latest tool PATH), from their home folder.
+    pub fn cli_install_launch(&self, driver: &str) -> Result<CliInstallLaunch, HubError> {
+        let recipe = Self::cli_install_recipe(driver)?;
+        let env = self.ambient_vars();
+        let launch = recipe
+            .launch(&env)
+            .map_err(|e| HubError::not_found(e.message()))?;
+        if let Some(short) = self.cli_install_node(recipe, &env) {
+            return Err(HubError::not_found(short.message()));
+        }
+        let home = env
+            .iter()
+            .find(|(k, _)| {
+                k.eq_ignore_ascii_case(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            })
+            .map(|(_, v)| PathBuf::from(v))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.layout.root().to_path_buf());
+        Ok(CliInstallLaunch {
+            command: recipe.documented.to_owned(),
+            terms_on_install: recipe.terms_on_install,
+            cwd: home,
+            argv: launch.argv,
+            env: launch.env,
+        })
+    }
+
+    fn cli_install_recipe(driver: &str) -> Result<&'static crate::cli_install::Recipe, HubError> {
+        let driver = crate::ids::DriverKind::parse(driver)?;
+        crate::cli_install::Platform::current()
+            .and_then(|p| crate::cli_install::recipe(&driver, p))
+            .ok_or_else(crate::cli_install::no_recipe)
     }
 
     /// Prepares an isolated PTY launch for running an instance's official CLI login command.
@@ -5245,7 +10513,8 @@ impl ProviderHub {
         &self,
         id: &str,
     ) -> Result<Option<LoginTerminalLaunch>, HubError> {
-        let (inst, ctx) = self.live_context(id)?;
+        // A sign-in terminal never gets a secret, and a locked keychain never blocks sign-in.
+        let (inst, ctx) = self.live_context_without_secrets(id)?;
         let mut env_vars: Vec<(String, String)> = ctx
             .env
             .vars()
@@ -5255,9 +10524,8 @@ impl ProviderHub {
         let binary_override = ctx.instance.config.get("binary").and_then(Value::as_str);
         let candidates = crate::detect::driver_binary_candidates(&inst.driver);
         let resolved = if let Some(ov) = binary_override.filter(|s| !s.trim().is_empty()) {
-            crate::detect::resolve_executable_in_env(ov, &env_vars, cfg!(windows)).ok_or_else(
-                || HubError::not_found(format!("configured CLI `{ov}` was not found")),
-            )?
+            crate::detect::resolve_executable_in_env(ov, &env_vars, cfg!(windows))
+                .ok_or_else(|| HubError::not_found(crate::detect::not_found_detail(ov)))?
         } else {
             candidates
                 .iter()
@@ -5266,9 +10534,23 @@ impl ProviderHub {
                 })
                 .ok_or_else(|| {
                     let name = candidates.first().copied().unwrap_or("CLI");
-                    HubError::not_found(format!("`{name}` was not found on PATH"))
+                    HubError::not_found(crate::detect::not_found_detail(name))
                 })?
         };
+        // A separate account on agy 1.5.22+ never signs in from a terminal (that would use this
+        // computer's sign-in): it pastes the code from the Google page (`login_start`).
+        if inst.driver == crate::ids::DriverKind::Antigravity
+            && crate::drivers::antigravity_layout::needs_file_sign_in(
+                &ctx,
+                &resolved.to_string_lossy(),
+            )
+        {
+            return Ok(None);
+        }
+        if inst.driver == crate::ids::DriverKind::Antigravity {
+            // Updates happen only when the person asks, from Settings.
+            crate::drivers::antigravity_layout::agy_env_pairs(&mut env_vars);
+        }
         let path = resolved.to_string_lossy();
         let login_args: Vec<String> =
             if let Some(args) = crate::detect::driver_login_args(&inst.driver) {
@@ -5308,10 +10590,15 @@ impl ProviderHub {
             argv.push(resolved.to_string_lossy().into_owned());
         }
         argv.extend(login_args);
-        self.lock().observed_cli_auth.insert(
-            inst.instance_id.fold_key(),
-            (inst.credential_generation, crate::setup::AuthState::Unknown),
-        );
+        {
+            let mut inner = self.lock();
+            inner.observed_cli_auth.insert(
+                inst.instance_id.fold_key(),
+                (inst.credential_generation, crate::setup::AuthState::Unknown),
+            );
+            // Signing in again: not known to be signed in until it is checked.
+            inner.seen_signed_in.remove(&inst.instance_id.fold_key());
+        }
         Ok(Some(LoginTerminalLaunch {
             instance_id: inst.instance_id.to_string(),
             cwd: ctx.profile_root,
@@ -5322,6 +10609,17 @@ impl ProviderHub {
 }
 
 /// This install's identity salt: read from `path`, or created (32 random bytes, owner-only).
+/// Work for an account outlived it: the account was removed (perhaps added again under the same
+/// name) or signed in again meanwhile. Nothing is written.
+fn account_changed() -> HubError {
+    HubError::conflict("This account changed while the check ran. Try again.")
+}
+
+/// Saved state from a newer Tamma: say so plainly, and never touch it.
+fn newer_state_error() -> HubError {
+    HubError::invalid("This data was saved by a newer version of Tamma. Update Tamma to open it.")
+}
+
 fn load_identity_salt(path: &std::path::Path) -> Result<[u8; 32], HubError> {
     if let Ok(text) = std::fs::read_to_string(path) {
         if let Ok(bytes) = hex::decode(text.trim()) {
@@ -5353,6 +10651,151 @@ fn default_driver_rank(driver: &crate::ids::DriverKind) -> u8 {
         Codex => 1,
         Gemini => 2,
         _ => 3,
+    }
+}
+
+/// `Some(in_fallback_list)` for accounts visible to the caller.
+fn account_visibility(
+    inst: &ProviderInstance,
+    ranked: &BTreeMap<String, bool>,
+    project: Option<&str>,
+) -> Option<bool> {
+    match ranked.get(&inst.instance_id.fold_key()) {
+        Some(true) => Some(true),
+        Some(false) => None,
+        None if project.is_none() || inst.enabled => Some(false),
+        None => None,
+    }
+}
+
+fn account_can_run(state: &HubState, inst: &ProviderInstance) -> bool {
+    inst.enabled
+        && inst.state == InstanceState::Active
+        && state
+            .usage
+            .get(&inst.instance_id.fold_key())
+            .is_none_or(|u| u.cannot_run.is_none())
+}
+
+fn account_label(inst: &ProviderInstance) -> String {
+    let label = if inst.account_label.is_empty() {
+        &inst.display_name
+    } else {
+        &inst.account_label
+    };
+    if contains_location(label) {
+        return inst.instance_id.to_string();
+    }
+    tamma_core::redact::redact(label)
+}
+
+/// Why a model list is missing. It carries only what Tamma knows (the error's kind), so the
+/// log and the account's reason are always Tamma's own words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscoveryFailure {
+    /// The list call answered with no model Tamma keeps.
+    Empty,
+    /// The account's environment could not be prepared; no list call ran.
+    NotPrepared,
+    /// The list call failed with this kind.
+    Call(ErrorKind),
+}
+
+impl DiscoveryFailure {
+    /// As the account shows it: "no model list" only for a tool that has none (`Unsupported`).
+    fn reason(self) -> &'static str {
+        match self {
+            DiscoveryFailure::Empty => "the provider returned no models",
+            DiscoveryFailure::NotPrepared => "the account could not be prepared",
+            DiscoveryFailure::Call(kind) => match kind {
+                ErrorKind::AuthExpired => "not signed in",
+                ErrorKind::CannotRun => "this account can't run with the installed version",
+                ErrorKind::Unsupported => "the tool does not provide a model list",
+                ErrorKind::RateLimited => "too many requests",
+                ErrorKind::Unavailable => "the provider is unavailable",
+                _ => "the list call failed",
+            },
+        }
+    }
+}
+
+fn contains_location(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || "=()[]{}\"',;".contains(c))
+        .any(|part| {
+            (part.len() > 1 && part.starts_with('/'))
+                || [":/", "~/", "./", "/..", "\\"]
+                    .iter()
+                    .any(|marker| part.contains(marker))
+        })
+}
+
+fn safe_model_metadata(model: &str) -> bool {
+    crate::probers::valid_model_id(model)
+        && !contains_location(model)
+        && tamma_core::redact::redact(model) == model
+}
+
+#[cfg(test)]
+mod model_metadata_tests {
+    use super::{contains_location, safe_model_metadata, DiscoveryFailure};
+
+    #[test]
+    fn wrapped_or_prefixed_paths_are_filtered_from_account_metadata() {
+        for text in [
+            "Work (/example/alice/.claude)",
+            "home=/example/alice",
+            "dir=~/creds",
+            "\"/example/alice\"",
+            "path=C:/Example/alice",
+            "diskC:/Example/alice",
+            "foo/../../etc/passwd",
+            "vendor/..",
+            "file:/etc/passwd",
+            "folder=[{('/example/alice')}],",
+            "path=foo/./creds",
+        ] {
+            assert!(contains_location(text), "{text}");
+            assert!(!safe_model_metadata(text), "{text}");
+        }
+        assert!(!contains_location("Work / Personal"));
+        for model in ["vendor/model", "vendor/model:tag", "vendor/model:v1.2"] {
+            assert!(safe_model_metadata(model), "{model}");
+        }
+    }
+
+    /// "No model list" only for a tool that has none; a failed call or a failed preparation
+    /// says so, signed out says so.
+    #[test]
+    fn a_missing_model_list_says_why() {
+        use crate::driver::ErrorKind;
+        let call = |kind| DiscoveryFailure::Call(kind).reason();
+        assert_eq!(
+            DiscoveryFailure::Empty.reason(),
+            "the provider returned no models"
+        );
+        assert_eq!(
+            DiscoveryFailure::NotPrepared.reason(),
+            "the account could not be prepared"
+        );
+        assert_eq!(
+            call(ErrorKind::Unsupported),
+            "the tool does not provide a model list"
+        );
+        assert_eq!(call(ErrorKind::AuthExpired), "not signed in");
+        assert_eq!(
+            call(ErrorKind::CannotRun),
+            "this account can't run with the installed version"
+        );
+        assert_eq!(call(ErrorKind::RateLimited), "too many requests");
+        assert_eq!(call(ErrorKind::Unavailable), "the provider is unavailable");
+        for kind in [
+            ErrorKind::Unknown,
+            ErrorKind::QuotaExhausted,
+            ErrorKind::InvalidRequest,
+            ErrorKind::Cancelled,
+        ] {
+            assert_eq!(call(kind), "the list call failed", "{kind:?}");
+        }
     }
 }
 
@@ -5417,6 +10860,1417 @@ mod turn_directory_tests {
             let alias = root.join("redirect");
             std::os::unix::fs::symlink(root.parent().unwrap(), &alias).unwrap();
             assert!(validated_turn_root(&alias).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod fallback_reason_tests {
+    use super::*;
+
+    fn decision(position: usize, exclusions: Vec<Exclusion>) -> CandidateDecision {
+        CandidateDecision {
+            position,
+            instance_id: format!("acct-{position}"),
+            model: String::new(),
+            tier: None,
+            eligible: exclusions.is_empty(),
+            exclusions,
+            next_eligible_at_ms: None,
+            recovery_trial: false,
+        }
+    }
+
+    #[test]
+    fn names_why_the_nearest_account_ahead_was_passed_over() {
+        let decisions = vec![
+            decision(0, vec![Exclusion::AuthRequired]),
+            decision(
+                1,
+                vec![Exclusion::QuotaExhausted {
+                    window: Some("weekly".into()),
+                    resets_at_ms: None,
+                }],
+            ),
+            decision(2, vec![]),
+            decision(3, vec![Exclusion::CircuitOpen { until_ms: 1 }]),
+        ];
+        assert_eq!(fallback_reason(&decisions, 0), None, "the first account");
+        assert_eq!(
+            fallback_reason(&decisions, 2).as_deref(),
+            Some("quota_exhausted")
+        );
+        assert_eq!(
+            fallback_reason(&decisions, 1).as_deref(),
+            Some("auth_required")
+        );
+        // Every account ahead could run: started further down on purpose, no reason.
+        assert_eq!(fallback_reason(&decisions[2..], 3), None);
+    }
+}
+
+#[cfg(test)]
+mod account_reuse_tests {
+    mod login_result_tests;
+    use super::*;
+    use crate::setup::{AuthState, AuthStatus};
+
+    fn hub(dir: &std::path::Path) -> Arc<ProviderHub> {
+        hub_with(dir, crate::drivers::ScriptedFactory::new())
+    }
+
+    #[test]
+    fn turns_get_local_servers_unless_the_person_turned_them_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        // On by default: no ask, and nothing for the person to do.
+        assert!(hub.local_test_server_enabled());
+        // The off switch: turns are prepared without local servers, as before.
+        hub.set_local_test_server(false).unwrap();
+        assert!(!hub.local_test_server_enabled());
+        hub.set_local_test_server(true).unwrap();
+        assert!(hub.local_test_server_enabled());
+    }
+
+    #[test]
+    fn tool_turns_carry_the_standing_sandbox_instruction() {
+        let dir = tempfile::tempdir().unwrap();
+        let with_loopback = turn_request_input(Some(dir.path()), true, true, "Run the tests.");
+        assert!(
+            with_loopback.contains("sandbox stays on"),
+            "{with_loopback}"
+        );
+        assert!(
+            with_loopback.contains("dangerouslyDisableSandbox does nothing"),
+            "{with_loopback}"
+        );
+        assert!(
+            with_loopback.contains("listening on loopback is allowed"),
+            "{with_loopback}"
+        );
+        assert!(with_loopback.ends_with("Run the tests."));
+
+        let without_loopback = turn_request_input(Some(dir.path()), true, false, "Run the tests.");
+        assert!(
+            without_loopback.contains("sandbox stays on"),
+            "{without_loopback}"
+        );
+        assert!(
+            without_loopback.contains("dangerouslyDisableSandbox does nothing"),
+            "{without_loopback}"
+        );
+        assert!(
+            !without_loopback.contains("listening on loopback is allowed"),
+            "{without_loopback}"
+        );
+
+        // Tool-less turns and turns without a checkout do not get shell/sandbox instructions.
+        let toolless = turn_request_input(Some(dir.path()), false, true, "Vote.");
+        assert!(
+            !toolless.contains("dangerouslyDisableSandbox"),
+            "{toolless}"
+        );
+        let no_cwd = turn_request_input(None, true, true, "Review the diff.");
+        assert_eq!(no_cwd, "Review the diff.");
+
+        // End-to-end through `ProviderHub::run_turn`: the driver receives the standing line
+        // when `cwd` is set and tools are enabled, and updates when local servers are toggled.
+        let factory = crate::drivers::ScriptedFactory::new();
+        let hub = hub_with(dir.path(), factory.clone());
+        let reg: RegisterSpec = serde_json::from_value(json!({
+            "instance_id": "claude-main",
+            "driver": "claude",
+            "account": "dev@example.com",
+            "account_home": "isolated",
+            "display_name": "Claude",
+            "models": ["m"],
+        }))
+        .unwrap();
+        hub.register(reg).unwrap();
+        let chain: ChainSetSpec = serde_json::from_value(json!({
+            "chain": {
+                "id": "coding",
+                "scope": { "role": "implementer" },
+                "entries": [{ "instance_id": "claude-main", "model": "m" }],
+            }
+        }))
+        .unwrap();
+        hub.set_chain(chain).unwrap();
+        let canonical = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let mut s1: TurnSpec = serde_json::from_value(json!({
+            "workflow_id": "wf-sb", "role": "implementer", "input": "Run tests."
+        }))
+        .unwrap();
+        s1.cwd = Some(canonical);
+        hub.run_turn(s1.clone()).unwrap();
+        hub.set_local_test_server(false).unwrap();
+        hub.run_turn(s1).unwrap();
+        let reqs = factory.account("claude-main").requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[0].input.contains(SANDBOX_STANDING_LINE_LOOPBACK),
+            "{}",
+            reqs[0].input
+        );
+        assert!(
+            reqs[1].input.contains(SANDBOX_STANDING_LINE_NO_LOOPBACK),
+            "{}",
+            reqs[1].input
+        );
+        assert!(
+            !reqs[1].input.contains("listening on loopback is allowed"),
+            "{}",
+            reqs[1].input
+        );
+    }
+
+    #[test]
+    fn invalid_combined_budget_edits_preserve_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let before = hub.budget_status(None).unwrap();
+        for edit in [
+            json!({"prices": {"version": "new", "models": {}}, "scope": "project:test", "currency": "EUR"}),
+            json!({"prices": {"version": "", "models": {}}, "scope": "project:test", "hard_limit_micros": 5}),
+        ] {
+            let spec = serde_json::from_value(edit).unwrap();
+            assert!(hub.budget_set(spec).is_err());
+            assert_eq!(hub.budget_status(None).unwrap(), before);
+        }
+    }
+
+    /// Every turn takes the pre-launch seal step first, even one that would start no
+    /// subprocess (here: no account at all), and a failed seal refuses the turn.
+    #[test]
+    fn every_turn_seals_first_and_a_failed_seal_refuses_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(true));
+        let (r, f) = (runs.clone(), fail.clone());
+        hub.agent_pids.set_seal_hook(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+            if f.load(Ordering::SeqCst) {
+                Err(std::io::Error::other("read-only folder"))
+            } else {
+                Ok(())
+            }
+        });
+        let spec = || -> TurnSpec {
+            serde_json::from_value(
+                json!({"workflow_id": "wf", "input": "hi", "role": "implementer"}),
+            )
+            .unwrap()
+        };
+        let refused = hub.run_turn(spec()).unwrap_err();
+        assert!(refused.message.contains("unattended setup"), "{refused:?}");
+        assert!(hub.agent_pids.ever_registered());
+        fail.store(false, Ordering::SeqCst);
+        let later = hub.run_turn(spec()).unwrap_err();
+        assert!(!later.message.contains("unattended setup"), "{later:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(hub.agent_pids.snapshot().is_empty());
+        // Sealed now: later turns skip the step.
+        let _ = hub.run_turn(spec());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    fn hub_with(
+        dir: &std::path::Path,
+        factory: Arc<crate::drivers::ScriptedFactory>,
+    ) -> Arc<ProviderHub> {
+        open_hub(dir, factory, Arc::new(|_| {}))
+    }
+
+    /// Like [`hub_with`], with each account model refresh reported to the returned receiver by
+    /// instance id, so a test can [`wait_for_refresh`].
+    fn hub_reporting_refreshes(
+        dir: &std::path::Path,
+        factory: Arc<crate::drivers::ScriptedFactory>,
+    ) -> (Arc<ProviderHub>, std::sync::mpsc::Receiver<String>) {
+        let (refreshed, done) = std::sync::mpsc::channel();
+        let hub = open_hub(
+            dir,
+            factory,
+            Arc::new(move |e| {
+                if e.event_type == ev::ACCOUNT_MODELS_REFRESHED {
+                    if let Some(id) = e.payload["provider_instance_id"].as_str() {
+                        let _ = refreshed.send(id.to_owned());
+                    }
+                }
+            }),
+        );
+        (hub, done)
+    }
+
+    fn open_hub(
+        dir: &std::path::Path,
+        factory: Arc<crate::drivers::ScriptedFactory>,
+        sink: EventSink,
+    ) -> Arc<ProviderHub> {
+        let mut config = HubConfig::new(dir.join("providers"));
+        config.factory = factory;
+        config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), dir.display().to_string())]);
+        Arc::new(
+            ProviderHub::open(
+                config,
+                sink,
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Waits for the model refresh that adding `id` starts in the background. That refresh's
+    /// driver call would otherwise take "the next call" a test scripts, and its result would
+    /// land on the account while the test asserts on it.
+    fn wait_for_refresh(done: &std::sync::mpsc::Receiver<String>, id: &str) {
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap(),
+            id
+        );
+    }
+
+    fn add(hub: &Arc<ProviderHub>, id: &str) {
+        hub.register(
+            serde_json::from_value(
+                json!({"instance_id": id, "driver": "claude", "account_home": "isolated"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_account_that_cannot_run_says_why_in_the_chat_note() {
+        let code = crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE;
+        let err = HubError::invalid("x")
+            .with_data(json!({"exclusions": [{"reason": "cannot_run", "code": code}]}));
+        assert_eq!(pin_exclusion(&err), code);
+        let failed = crate::drivers::antigravity_layout::sign_in_unconfirmed();
+        assert_eq!(pin_error_reason(&failed), code);
+        assert_eq!(
+            pin_fallback_phrase(code),
+            "couldn't confirm it was using its own sign-in"
+        );
+        assert_eq!(
+            pin_error_reason(&ProviderError::new(ErrorKind::AuthExpired, "x")),
+            "auth_required"
+        );
+        let unavailable = pin_error_reason(&ProviderError::new(ErrorKind::ModelUnavailable, "x"));
+        assert_eq!(unavailable, "model_unavailable");
+        assert_eq!(pin_fallback_phrase(&unavailable), "cannot use that model");
+    }
+
+    fn signed_in(email: &str) -> AuthStatus {
+        let mut status = AuthStatus::new(AuthState::Authenticated, "signed in");
+        status.identity = crate::setup::identity_key(Some(email), None);
+        status
+    }
+
+    /// A sign-in found for a replaced account is never the new account's, and an offer made
+    /// for the old credentials is dropped: only the new account's own check lets it join.
+    #[test]
+    fn a_replaced_account_is_not_offered_on_the_old_ones_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
+        add(&hub, "first");
+        wait_for_refresh(&refreshed, "first");
+        add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
+        hub.set_roles(
+            serde_json::from_value(json!({"roles": [
+                {"role": "chat", "entries": [{"instance_id": "first", "model": ""}]}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let stale = hub.lock().state.registry.live("claude").unwrap().clone();
+        // The new account's own check (its background model refresh) offers it to the
+        // rankings. It is held until the old account's late sign-in and offer were checked.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        factory.account("claude").during_next_discovery(move || {
+            let _ = held.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        hub.remove("claude", None).unwrap();
+        add(&hub, "claude");
+        let fresh = hub.lock().state.registry.live("claude").unwrap().clone();
+        let chat = |hub: &ProviderHub| {
+            hub.lock().state.chains.chains["desktop-orchestrator"]
+                .entries
+                .iter()
+                .map(|e| e.instance_id.clone())
+                .collect::<Vec<_>>()
+        };
+        // The old account's sign-in, finishing late, is not recorded for the new one.
+        hub.note_signed_in(&stale, true);
+        assert!(!ProviderHub::known_signed_in(&hub.lock(), &fresh));
+        // Even once the new one is signed in, an offer for the old credentials does nothing.
+        hub.note_signed_in(&fresh, true);
+        hub.offer_account("claude", stale.credential_generation, &stale.instance_nonce);
+        assert_eq!(chat(&hub), ["first"]);
+        // The new account's own check lets it join (its offer follows the refresh's event).
+        release.send(()).unwrap();
+        wait_for_refresh(&refreshed, "claude");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while chat(&hub) != ["first", "claude"] {
+            assert!(std::time::Instant::now() < deadline, "{:?}", chat(&hub));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        hub.offer_account("claude", fresh.credential_generation, &fresh.instance_nonce);
+        assert_eq!(chat(&hub), ["first", "claude"]);
+    }
+
+    /// Removing an account waits for the model refresh still running in its folder. The agent
+    /// listing models works there: on Windows its open files can't be deleted, and elsewhere
+    /// it could write the folder back after the removal, where nothing would ever delete it.
+    #[test]
+    fn removal_waits_for_the_model_refresh_running_in_the_account_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, _refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
+        let folder = hub.account_dir("claude").unwrap();
+        let (out_tx, out) = std::sync::mpsc::channel::<()>();
+        let (removed_tx, removed) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let home = folder.join("home");
+        factory.account("claude").during_next_discovery(move || {
+            // Like an agent's own session file, open for the whole call.
+            let open = std::fs::File::create(home.join("session.log")).unwrap();
+            out_tx.send(()).unwrap();
+            // A removal that doesn't wait for this call is over by now; one that waits is not.
+            let _ = removed.recv_timeout(std::time::Duration::from_secs(2));
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("models.json"), "[]").unwrap();
+            drop(open);
+            done_tx.send(()).unwrap();
+        });
+        add(&hub, "claude");
+        out.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let remover = {
+            let hub = hub.clone();
+            std::thread::spawn(move || {
+                let view = hub.remove("claude", None);
+                let _ = removed_tx.send(());
+                view
+            })
+        };
+        let view = remover.join().unwrap().unwrap();
+        done.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(view["pending_cleanup"], false);
+        assert!(!folder.exists());
+        assert!(hub.lock().state.pending_purges.is_empty());
+    }
+
+    /// Work started for a removed account (here: a sign-in check that finishes late) never
+    /// lands on a new account that reuses its name.
+    #[test]
+    fn late_work_of_a_removed_account_cannot_touch_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        add(&hub, "claude");
+        let stale = hub.lock().state.registry.live("claude").unwrap().clone();
+        hub.remove("claude", None).unwrap();
+        add(&hub, "claude");
+        hub.record_identity(&stale, &signed_in("old@example.invalid"));
+        let fresh = hub.lock().state.registry.live("claude").unwrap().clone();
+        assert_ne!(fresh.instance_nonce, stale.instance_nonce);
+        assert!(fresh.credential_generation > stale.credential_generation);
+        assert_eq!(fresh.auth_identity, None);
+        assert_eq!(fresh.account_key, None);
+        // The new account's own check is accepted.
+        hub.record_identity(&fresh, &signed_in("new@example.invalid"));
+        assert!(hub
+            .lock()
+            .state
+            .registry
+            .live("claude")
+            .unwrap()
+            .account_key
+            .is_some());
+    }
+
+    /// `claude` and `claude-acp` are the same provider's sign-in: one history key per login.
+    /// Codex is another provider: the same email is another account.
+    #[test]
+    fn the_history_key_follows_the_provider_not_the_adapter() {
+        // A fresh random salt each run (no fixed value ever flows into a salt).
+        let salt: Vec<u8> = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]
+            .iter()
+            .flat_map(|u| *u.as_bytes())
+            .collect();
+        let login = crate::setup::identity_key(Some("me@example.invalid"), None).unwrap();
+        let key = |driver: &str| {
+            login.account_key(
+                &salt,
+                &crate::ids::DriverKind::parse(driver).unwrap().system_tool(),
+            )
+        };
+        assert_eq!(key("claude"), key("acpRegistry:claude-acp"));
+        assert_ne!(key("claude"), key("codex"));
+        assert_eq!(key("codex"), key("acpRegistry:codex-acp"));
+        // Unambiguous fields: moving bytes between the provider and the login changes the key.
+        assert_ne!(
+            crate::setup::account_key(&salt, "ab", "c"),
+            crate::setup::account_key(&salt, "a", "bc")
+        );
+    }
+
+    fn snapshot(hub: &ProviderHub, id: &str) -> ProviderInstance {
+        hub.lock().state.registry.live(id).unwrap().clone()
+    }
+
+    /// Remove `claude` and add it again from inside the next driver call of the kind `during`
+    /// arms, while that call is still out. The returned flag says whether it ran.
+    fn replace_during_next(
+        factory: &crate::drivers::ScriptedFactory,
+        hub: &Arc<ProviderHub>,
+        during: fn(&crate::drivers::scripted::ScriptedAccount, Box<dyn FnOnce() + Send>),
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        let weak = Arc::downgrade(hub);
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        during(
+            &factory.account("claude"),
+            Box::new(move || {
+                let hub = weak.upgrade().unwrap();
+                hub.remove("claude", None).unwrap();
+                add(&hub, "claude");
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        ran
+    }
+
+    /// A pinned turn (no route) is fenced too, and nothing of it can settle on a new account.
+    #[test]
+    fn pinned_turns_of_a_removed_account_are_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        add(&hub, "claude");
+        let old = snapshot(&hub, "claude");
+        let fence = {
+            let now = hub.now();
+            let mut inner = hub.lock();
+            assert!(!inner.state.routes.contains_key("pinned-wf"));
+            inner
+                .attempts
+                .begin("pinned-wf", "claude", "m", now)
+                .unwrap()
+        };
+        hub.remove("claude", None).unwrap();
+        assert!(!hub.lock().attempts.validate(&fence));
+        add(&hub, "claude");
+        assert!(!hub.lock().state.same_account(
+            "claude",
+            old.credential_generation,
+            &old.instance_nonce
+        ));
+        let new = snapshot(&hub, "claude");
+        assert!(hub.lock().state.same_account(
+            "claude",
+            new.credential_generation,
+            &new.instance_nonce
+        ));
+    }
+
+    #[test]
+    fn model_view_scrubs_saved_discovery_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory);
+        add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
+        for (detail, hidden) in [
+            (
+                "catalog unavailable (file:/private/credentials)",
+                "/private/credentials",
+            ),
+            ("denied: token=test-canary", "test-canary"),
+        ] {
+            hub.lock()
+                .state
+                .registry
+                .live_mut("claude")
+                .unwrap()
+                .discovery_error = Some(detail.into());
+            let view = hub.models_view_for(Some("shop"), Some("claude"), None, false);
+            let error = view["accounts"][0]["discoveryError"].as_str().unwrap();
+            assert!(
+                !error.contains(hidden),
+                "saved diagnostic exposed sensitive text"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_refresh_never_marks_a_new_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        // Each new account's own refresh succeeds; only the stale failure must not mark it.
+        factory.account("claude").set_models(Ok(vec!["m".into()]));
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory);
+        add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
+        let old = snapshot(&hub, "claude");
+        hub.remove("claude", None).unwrap();
+        add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
+        hub.note_discovery_failure("claude", old.credential_generation, &old.instance_nonce);
+        assert_eq!(snapshot(&hub, "claude").discovery_error, None);
+        let new = snapshot(&hub, "claude");
+        hub.note_discovery_failure("claude", new.credential_generation, &new.instance_nonce);
+        assert!(snapshot(&hub, "claude").discovery_error.is_some());
+    }
+
+    /// A removed account's sign-ins are forgotten: never shown for a new account under its
+    /// name, and a late one is never applied (or followed by a sign-in check).
+    #[test]
+    fn sign_ins_of_a_removed_account_are_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        add(&hub, "claude");
+        let old = snapshot(&hub, "claude");
+        let (view, _, fresh) =
+            hub.logins
+                .begin("claude", crate::setup::LoginMethod::OfficialCli, hub.now());
+        assert!(fresh);
+        hub.remove("claude", None).unwrap();
+        add(&hub, "claude");
+        assert!(hub.logins.get(&view.login_id).is_none());
+        assert!(hub.logins.latest_for("claude").is_none());
+        let outcome = crate::setup::LoginOutcome {
+            verified: true,
+            detail: "signed in".into(),
+            models: Vec::new(),
+        };
+        assert!(!hub.finish_login(
+            &view.login_id,
+            old.credential_generation,
+            &old.instance_nonce,
+            None,
+            Ok(outcome),
+        ));
+    }
+
+    #[test]
+    fn a_credit_used_by_a_removed_account_never_lands_on_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
+        add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
+        factory.account("claude").set_credits(&["c1"]);
+        {
+            let inst = snapshot(&hub, "claude");
+            let mut inner = hub.lock();
+            inner.state.usage_mut(&inst).reset_credits = vec![crate::usage::ResetCredit {
+                id: "c1".into(),
+                label: "reset".into(),
+                window_id: None,
+                expires_at_ms: None,
+            }];
+        }
+        let replaced = replace_during_next(&factory, &hub, |a, f| a.during_next_redeem(f));
+        let result = hub.redeem(
+            serde_json::from_value(json!({
+                "command_id": "7d3f6f0e-4a8b-4d2c-9e1f-0a1b2c3d4e5f",
+                "instance_id": "claude", "credit_id": "c1"
+            }))
+            .unwrap(),
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert!(replaced.load(std::sync::atomic::Ordering::SeqCst));
+        let inner = hub.lock();
+        assert!(inner.state.credits.by_command.is_empty());
+        assert!(inner
+            .state
+            .usage
+            .get("claude")
+            .is_none_or(|u| u.reset_credits.is_empty()));
+    }
+
+    #[test]
+    fn try_again_of_a_removed_account_never_touches_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
+        add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
+        // The quiet usage read turns out unsupported, so the check falls through to the step
+        // that stamps the account.
+        factory
+            .account("claude")
+            .set_probe(Err(ProviderError::unsupported("no usage read")));
+        let replaced = replace_during_next(&factory, &hub, |a, f| a.during_next_probe(f));
+        // Either the read's own check or the re-check before stamping stops it; the new
+        // account is never stamped and never reported as back.
+        let tried = hub.limit_try_again("claude");
+        assert!(
+            tried.as_ref().map_or(true, |v| v["status"] != "back"),
+            "{tried:?}"
+        );
+        assert!(replaced.load(std::sync::atomic::Ordering::SeqCst));
+        let inner = hub.lock();
+        assert!(inner
+            .state
+            .usage
+            .get("claude")
+            .is_none_or(|u| u.last_manual_try_ms.is_none() && u.hard_block.is_none()));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod own_sign_in_tests {
+    use super::*;
+    use crate::drivers::antigravity_layout::{
+        SIGN_IN_UNCONFIRMED_CODE, TAMMA_APP_DATA_DIR, TOKEN_FILE_NAME,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A separate Antigravity account on agy 1.5.22 whose own sign-in file is in place, but
+    /// whose last launch could not confirm it, or whose sign-in was refused. Opening Settings
+    /// never lifts either: the account keeps asking to sign in again and stays out of turns.
+    #[test]
+    fn detection_never_lifts_a_sign_in_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let agy = home.join("agy");
+        tamma_core::spawn_retry::write_executable(
+            &agy,
+            "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.5.22; exit 0; }\nexit 1\n",
+        )
+        .unwrap();
+        let mut config = HubConfig::new(home.join(".tamma/providers"));
+        config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+        let hub = Arc::new(
+            ProviderHub::open(
+                config,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "agy-work", "driver": "antigravity",
+                "account_home": {"custom": "~/.gemini-work"}, "config": {"binary": agy}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let folder = home.join(".gemini-work").join(TAMMA_APP_DATA_DIR);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(TOKEN_FILE_NAME), "not looked at").unwrap();
+        std::fs::set_permissions(
+            folder.join(TOKEN_FILE_NAME),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let detect = || {
+            hub.detect(serde_json::from_value(json!({"instance_id": "agy-work"})).unwrap())
+                .unwrap()
+        };
+        let cannot_run = || {
+            let inner = hub.lock();
+            let inst = inner.state.registry.live("agy-work").unwrap().clone();
+            inner
+                .state
+                .usage
+                .get(&inst.instance_id.fold_key())
+                .and_then(|u| u.cannot_run.clone())
+        };
+        let state = || hub.lock().state.registry.live("agy-work").unwrap().state;
+        assert_eq!(detect()["auth_state"], "authenticated");
+
+        // 1. Stopped before its prompt: the file is there, but it must sign in again.
+        {
+            let mut inner = hub.lock();
+            let inst = inner.state.registry.live("agy-work").unwrap().clone();
+            inner.state.usage_mut(&inst).cannot_run = Some(SIGN_IN_UNCONFIRMED_CODE.to_owned());
+        }
+        for _ in 0..2 {
+            let status = detect();
+            assert_eq!(status["auth_state"], "required");
+            assert_eq!(status["auth_reason"], SIGN_IN_UNCONFIRMED_CODE);
+            assert_eq!(status["login_flow"], "code");
+            let setup = hub.setup_check("agy-work").unwrap();
+            assert_eq!(setup["auth"]["state"], "required");
+            assert_eq!(setup["auth"]["code"], SIGN_IN_UNCONFIRMED_CODE);
+            assert_eq!(cannot_run().as_deref(), Some(SIGN_IN_UNCONFIRMED_CODE));
+        }
+
+        // 2. Its sign-in was refused (the agent answered "sign in"): it stays that way.
+        {
+            let mut inner = hub.lock();
+            let inst = inner.state.registry.live("agy-work").unwrap().clone();
+            inner.state.usage_mut(&inst).cannot_run = None;
+            inner.state.registry.live_mut("agy-work").unwrap().state = InstanceState::AuthRequired;
+        }
+        for _ in 0..2 {
+            let status = detect();
+            assert_eq!(status["auth_state"], "required");
+            assert_eq!(status["auth_reason"], SIGN_IN_UNCONFIRMED_CODE);
+            assert_eq!(state(), InstanceState::AuthRequired);
+        }
+    }
+
+    /// Instructions or skills that lead to sign-ins are left out, and the setup check says so.
+    #[test]
+    fn the_setup_check_says_what_isnt_shared() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), home.join(".gemini/config/skills")).unwrap();
+        // The program set when adding the account must be one Tamma can start.
+        std::fs::write(home.join("agy"), b"").unwrap();
+        std::fs::set_permissions(
+            home.join("agy"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let mut config = HubConfig::new(home.join(".tamma/providers"));
+        config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+        let hub = Arc::new(
+            ProviderHub::open(
+                config,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "agy-work", "driver": "antigravity", "account_home": "isolated",
+                "config": {"binary": home.join("agy"), "user_home": home}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let setup = hub.setup_check("agy-work").unwrap();
+        let steps = setup["steps"].as_array().unwrap();
+        let step = steps.iter().find(|s| s["id"] == "shared_files").unwrap();
+        assert_eq!(step["done"], false);
+        assert_eq!(
+            step["detail"],
+            "~/.gemini/config/skills isn't shared: it leads into, or holds, a folder with \
+             sign-ins or keys"
+        );
+    }
+
+    /// Every agy run from Settings has automatic updates off: the status check, the version,
+    /// the hint and the sign-in terminal. Only **Update agy** runs `agy update`.
+    #[test]
+    fn every_agy_run_has_automatic_updates_off() {
+        use crate::drivers::antigravity_layout::DISABLE_AUTO_UPDATE_ENV;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let agy = home.join("agy");
+        let runs = home.join("runs.log");
+        tamma_core::spawn_retry::write_executable(
+            &agy,
+            format!(
+                "#!/bin/sh\necho \"${{{DISABLE_AUTO_UPDATE_ENV}:-unset}} $*\" >> '{}'\n\
+                 [ \"$1\" = --version ] && {{ echo 1.5.21; exit 0; }}\n\
+                 [ \"$1\" = models ] && {{ printf 'gemini-test\\tTest\\n'; exit 0; }}\nexit 0\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        let mut config = HubConfig::new(home.join(".tamma/providers"));
+        config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+        let hub = Arc::new(
+            ProviderHub::open(
+                config,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "agy-normal", "driver": "antigravity", "account_home": "system",
+                "config": {"binary": agy}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        hub.detect(serde_json::from_value(json!({"instance_id": "agy-normal"})).unwrap())
+            .unwrap();
+        hub.agy_version("agy-normal").unwrap();
+        // The setup check asks agy too (`--version` and `models`).
+        let _ = std::fs::remove_file(&runs);
+        hub.setup_check("agy-normal").unwrap();
+        let ran = std::fs::read_to_string(&runs).unwrap_or_default();
+        assert!(ran.lines().any(|l| l == "true --version"), "{ran}");
+        assert!(ran.lines().any(|l| l == "true models"), "{ran}");
+        assert!(ran.lines().all(|l| l.starts_with("true ")), "{ran}");
+        let terminal = hub.prepare_login_terminal("agy-normal").unwrap().unwrap();
+        assert!(terminal
+            .env
+            .iter()
+            .any(|(k, v)| k == DISABLE_AUTO_UPDATE_ENV && v == "true"));
+        let ran = std::fs::read_to_string(&runs).unwrap();
+        assert!(!ran.is_empty(), "{ran}");
+        assert!(ran.lines().all(|l| l.starts_with("true ")), "{ran}");
+
+        // The update itself runs as agy would on its own.
+        hub.agy_update("agy-normal").unwrap();
+        assert!(std::fs::read_to_string(&runs)
+            .unwrap()
+            .lines()
+            .any(|l| l == "unset update"));
+    }
+
+    #[test]
+    fn exclusion_label_matches_serialized_reason_for_all_default_variants() {
+        let cases = [
+            Exclusion::UnknownInstance,
+            Exclusion::Removed,
+            Exclusion::Disabled,
+            Exclusion::SignOutPending,
+            Exclusion::AuthRequired,
+            Exclusion::UnknownDriver,
+            Exclusion::ModelNotServed,
+            Exclusion::CannotRun {
+                code: "missing".into(),
+            },
+        ];
+        for exclusion in &cases {
+            let expected = serde_json::to_value(exclusion)
+                .unwrap()
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_owned();
+            assert_eq!(exclusion_label(exclusion), expected);
+        }
+    }
+
+    #[test]
+    fn pin_fallback_note_formats_dropped_options_for_all_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = ProviderHub::open(
+            HubConfig::new(dir.path().to_path_buf()),
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap();
+        let inner = hub.lock();
+        let make = |dropped: Value| {
+            pin_fallback_note(
+                &inner,
+                &json!({
+                    "instance_id": "a",
+                    "reason": "quota_exhausted",
+                    "dropped_options": dropped,
+                }),
+                "b",
+                "m1",
+            )
+        };
+        assert_eq!(
+            make(json!([])),
+            "Your chosen account a is out of quota; switched to b m1 instead."
+        );
+        assert_eq!(
+            make(json!(["Fast mode"])),
+            "Your chosen account a is out of quota; switched to b m1 instead; Fast mode isn't available there."
+        );
+        assert_eq!(
+            make(json!(["Fast mode", "Reasoning effort"])),
+            "Your chosen account a is out of quota; switched to b m1 instead; Fast mode and Reasoning effort aren't available there."
+        );
+        assert_eq!(
+            make(json!(["Fast mode", "Reasoning effort", "Extra"])),
+            "Your chosen account a is out of quota; switched to b m1 instead; Fast mode, Reasoning effort and Extra aren't available there."
+        );
+    }
+}
+
+#[cfg(test)]
+mod routing_view_tests;
+
+#[cfg(test)]
+mod r14_findings {
+    use super::*;
+
+    fn decision(
+        position: usize,
+        exclusions: Vec<Exclusion>,
+        next: Option<i64>,
+    ) -> CandidateDecision {
+        CandidateDecision {
+            position,
+            instance_id: format!("acct-{position}"),
+            model: String::new(),
+            tier: None,
+            eligible: exclusions.is_empty(),
+            exclusions,
+            next_eligible_at_ms: next,
+            recovery_trial: false,
+        }
+    }
+
+    fn out_no_reset() -> Exclusion {
+        Exclusion::QuotaExhausted {
+            window: None,
+            resets_at_ms: None,
+        }
+    }
+
+    fn small() -> Exclusion {
+        Exclusion::ContextTooSmall {
+            needed_tokens: 50_000,
+            window_tokens: 16_000,
+        }
+    }
+
+    // r19 U3: the sizes travel with the reason. Across several too-small candidates the words
+    // give the most any needed and the largest window, wherever in the ranking they are.
+    #[test]
+    fn r19_too_small_words_give_the_most_needed_and_the_largest_window() {
+        let sized = |needed_tokens, window_tokens| Exclusion::ContextTooSmall {
+            needed_tokens,
+            window_tokens,
+        };
+        let decisions = vec![
+            decision(0, vec![sized(40_000, 16_000)], None),
+            decision(1, vec![sized(60_000, 32_000)], None),
+            decision(2, vec![sized(50_000, 8_000)], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert_eq!(s.reason, CONTEXT_TOO_SMALL);
+        assert!(
+            s.detail.starts_with("The prompt needs about 60000 tokens")
+                && s.detail.contains("in chain `c` holds 32000:"),
+            "{}",
+            s.detail
+        );
+    }
+
+    // r14: `waited_on` is "any candidate has a QuotaExhausted exclusion", but the engine only
+    // waits on an account whose exclusions are ALL limits (`waiting_on`). A candidate that is
+    // out of quota AND too small for the prompt is never waited on, and waiting would not
+    // make it fit. With every other candidate too small too, nothing is waited on and the
+    // suspension is `all_candidates_unavailable` with an empty `waiting_on`: it never
+    // resumes, and it says "redeem a credit" about a prompt no model can hold.
+    #[test]
+    fn r14_out_of_quota_and_too_small_is_still_context_too_small() {
+        let decisions = vec![
+            decision(0, vec![out_no_reset(), small()], None),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert!(
+            s.reason == CONTEXT_TOO_SMALL || !s.waiting_on.is_empty(),
+            "reason {:?}, waiting_on {:?}: the step waits on nobody and is not called too small",
+            s.reason,
+            s.waiting_on
+        );
+    }
+
+    // r14: the same, with a candidate that is out of quota and also denied the role.
+    #[test]
+    fn r14_out_of_quota_and_role_denied_is_not_a_wait() {
+        let decisions = vec![
+            decision(
+                0,
+                vec![out_no_reset(), Exclusion::RoleDenied { role: "dev".into() }],
+                None,
+            ),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert!(
+            s.reason == CONTEXT_TOO_SMALL || !s.waiting_on.is_empty(),
+            "reason {:?}, waiting_on {:?}",
+            s.reason,
+            s.waiting_on
+        );
+    }
+
+    // r14: the author's claim, in one ranking: out of quota with no reset (fits), too small,
+    // and a tripped circuit. A circuit's end time makes `next` Some, so the reason stays
+    // all_candidates_unavailable and both limited accounts are waited on.
+    #[test]
+    fn r14_quota_too_small_and_circuit_open_in_one_ranking() {
+        let decisions = vec![
+            decision(0, vec![out_no_reset()], None),
+            decision(1, vec![small()], None),
+            decision(
+                2,
+                vec![Exclusion::CircuitOpen { until_ms: 5_000 }],
+                Some(5_000),
+            ),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert_eq!(s.reason, "all_candidates_unavailable");
+        assert_eq!(
+            s.waiting_on,
+            vec!["acct-0".to_string(), "acct-2".to_string()]
+        );
+        assert_eq!(s.next_eligible_at_ms, Some(5_000));
+    }
+}
+
+#[cfg(test)]
+mod r15_findings {
+    use super::*;
+
+    fn decision(
+        position: usize,
+        exclusions: Vec<Exclusion>,
+        next: Option<i64>,
+    ) -> CandidateDecision {
+        CandidateDecision {
+            position,
+            instance_id: format!("acct-{position}"),
+            model: String::new(),
+            tier: None,
+            eligible: exclusions.is_empty(),
+            exclusions,
+            next_eligible_at_ms: next,
+            recovery_trial: false,
+        }
+    }
+
+    fn out(resets_at_ms: Option<i64>) -> Exclusion {
+        Exclusion::QuotaExhausted {
+            window: None,
+            resets_at_ms,
+        }
+    }
+
+    fn small() -> Exclusion {
+        Exclusion::ContextTooSmall {
+            needed_tokens: 50_000,
+            window_tokens: 16_000,
+        }
+    }
+
+    fn waits_on_nobody_and_is_not_too_small(s: &Suspension) -> bool {
+        s.reason != CONTEXT_TOO_SMALL && s.waiting_on.is_empty()
+    }
+
+    // r15: `too_small` keeps a candidate only when ALL its exclusions are ContextTooSmall (the
+    // `try_fold` returns None on any other one), so a ranking whose every candidate is out of
+    // quota AND too small (one account, the commonest chain) has an empty `too_small`, no
+    // waited-on candidate, and stays `all_candidates_unavailable` with `waiting_on` empty:
+    // the r14 hang, one candidate over.
+    #[test]
+    fn r15_every_candidate_out_of_quota_and_too_small_is_context_too_small() {
+        for decisions in [
+            vec![decision(0, vec![out(None), small()], None)],
+            vec![
+                decision(0, vec![out(None), small()], None),
+                decision(1, vec![out(None), small()], None),
+            ],
+        ] {
+            let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+            assert!(
+                !waits_on_nobody_and_is_not_too_small(&s),
+                "{} candidates: reason {:?}, waiting_on {:?}: nobody is waited on and the step \
+                 is not called too small",
+                decisions.len(),
+                s.reason,
+                s.waiting_on
+            );
+        }
+    }
+
+    // A candidate the prompt fits that comes back at a known time (its model set aside until
+    // then) is the retry, not a reason to call the prompt too big.
+    #[test]
+    fn a_fitting_model_back_later_is_the_retry_not_too_small() {
+        let decisions = vec![
+            decision(
+                0,
+                vec![Exclusion::ModelUnavailable { until_ms: 7_000 }],
+                Some(7_000),
+            ),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert_eq!(s.reason, "all_candidates_unavailable");
+        assert_eq!(s.next_eligible_at_ms, Some(7_000));
+    }
+
+    // r15: the same with a reset time known. `next` is the min over ALL candidates, including
+    // one that is out of quota and too small, so a reset time on a candidate nobody waits on
+    // keeps `next` Some, the reason stays all_candidates_unavailable, `waiting_on` is empty and
+    // the detail promises "Next eligible retry" for an account the prompt will not fit.
+    #[test]
+    fn r15_a_reset_time_on_a_too_small_account_is_no_wait() {
+        let decisions = vec![
+            decision(0, vec![out(Some(5_000)), small()], Some(5_000)),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert!(
+            !waits_on_nobody_and_is_not_too_small(&s),
+            "reason {:?}, waiting_on {:?}, next {:?}",
+            s.reason,
+            s.waiting_on,
+            s.next_eligible_at_ms
+        );
+    }
+}
+
+#[cfg(test)]
+mod r16_findings {
+    use super::*;
+
+    fn decision(
+        position: usize,
+        exclusions: Vec<Exclusion>,
+        next: Option<i64>,
+    ) -> CandidateDecision {
+        CandidateDecision {
+            position,
+            instance_id: format!("acct-{position}"),
+            model: String::new(),
+            tier: None,
+            eligible: exclusions.is_empty(),
+            exclusions,
+            next_eligible_at_ms: next,
+            recovery_trial: false,
+        }
+    }
+
+    fn small() -> Exclusion {
+        Exclusion::ContextTooSmall {
+            needed_tokens: 50_000,
+            window_tokens: 16_000,
+        }
+    }
+
+    // r16: `next` is the min reset time over every candidate the prompt fits, whether or not
+    // it can ever run. An account that is out of quota with a known reset AND denied the role
+    // fits the prompt, has a reset time, and is never waited on (`waits_on_reset` needs only
+    // limits). `r14_out_of_quota_and_role_denied_is_not_a_wait` pins the no-reset-time case
+    // to `context_too_small`; add a reset time to the same denied account and the reason
+    // flips to `all_candidates_unavailable`, `waiting_on` is empty (the run fails on it, it
+    // is not a limits wait) and the detail promises "Next eligible retry" for an account that
+    // is denied the role and a prompt the other account cannot hold.
+    #[test]
+    fn r16_a_role_denied_account_with_a_reset_time_is_no_retry() {
+        let denied = Exclusion::RoleDenied { role: "dev".into() };
+        let decisions = vec![
+            decision(
+                0,
+                vec![
+                    Exclusion::QuotaExhausted {
+                        window: None,
+                        resets_at_ms: Some(5_000),
+                    },
+                    denied,
+                ],
+                Some(5_000),
+            ),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert!(
+            s.reason == CONTEXT_TOO_SMALL || !s.waiting_on.is_empty(),
+            "reason {:?}, waiting_on {:?}, next {:?}: nobody is waited on and the step is not \
+             called too small; detail: {}",
+            s.reason,
+            s.waiting_on,
+            s.next_eligible_at_ms,
+            s.detail
+        );
+    }
+
+    // A tripped circuit with its usage over the threshold passes on its own: its end time is
+    // the retry, and the prompt is not too big.
+    #[test]
+    fn a_tripped_account_over_its_threshold_is_the_retry() {
+        let decisions = vec![
+            decision(
+                0,
+                vec![
+                    Exclusion::CircuitOpen { until_ms: 5_000 },
+                    Exclusion::OverThreshold {
+                        used_pct: 95.0,
+                        threshold_pct: 90.0,
+                    },
+                ],
+                Some(5_000),
+            ),
+            decision(1, vec![small()], None),
+        ];
+        let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+        assert_eq!(s.reason, "all_candidates_unavailable");
+        assert_eq!(s.next_eligible_at_ms, Some(5_000));
+    }
+
+    // A prompt too big for every model that could run it promises no retry: neither a denied
+    // account's reset time nor a too-small account's is one.
+    #[test]
+    fn a_too_small_turn_promises_no_retry() {
+        let out = |at| Exclusion::QuotaExhausted {
+            window: None,
+            resets_at_ms: Some(at),
+        };
+        for decisions in [
+            vec![
+                decision(
+                    0,
+                    vec![out(5_000), Exclusion::RoleDenied { role: "dev".into() }],
+                    Some(5_000),
+                ),
+                decision(1, vec![small()], None),
+            ],
+            vec![decision(0, vec![out(6_000), small()], Some(6_000))],
+        ] {
+            let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+            assert_eq!(s.reason, CONTEXT_TOO_SMALL, "{}", s.detail);
+            assert_eq!(s.next_eligible_at_ms, None, "{}", s.detail);
+            assert!(!s.detail.contains("Next eligible retry"), "{}", s.detail);
+        }
+    }
+
+    // r16: a candidate the prompt fits that needs a person (sign in, a budget raise) is no
+    // "prompt too big for every model": the turn becomes `context_too_small`, a fatal stop
+    // that says "the largest available model holds 16000 tokens: shorten the prompt" while a
+    // model that holds the prompt is one sign-in or budget raise away, and drops the
+    // "re-authenticate an account / raise the budget" action the other reason carries.
+    #[test]
+    fn r16_a_fitting_account_that_needs_a_person_is_not_too_small() {
+        for needs_person in [
+            Exclusion::AuthRequired,
+            Exclusion::BudgetDenied {
+                detail: "over the daily budget".into(),
+            },
+        ] {
+            let decisions = vec![
+                decision(0, vec![needs_person.clone()], None),
+                decision(1, vec![small()], None),
+            ];
+            let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+            assert_ne!(
+                s.reason, CONTEXT_TOO_SMALL,
+                "{needs_person:?}: a model that fits is one fix away; detail: {}",
+                s.detail
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod r17_findings {
+    use super::*;
+
+    fn decision(position: usize, exclusions: Vec<Exclusion>) -> CandidateDecision {
+        CandidateDecision {
+            position,
+            instance_id: format!("acct-{position}"),
+            model: String::new(),
+            tier: None,
+            eligible: exclusions.is_empty(),
+            exclusions,
+            next_eligible_at_ms: None,
+            recovery_trial: false,
+        }
+    }
+
+    fn small() -> Exclusion {
+        Exclusion::ContextTooSmall {
+            needed_tokens: 50_000,
+            window_tokens: 16_000,
+        }
+    }
+
+    // Every exclusion kind and its group; `recovery` has no catch-all arm, so a new kind must
+    // be placed (and added here) before it compiles.
+    #[test]
+    fn every_exclusion_kind_is_in_one_recovery_group() {
+        use Recovery::{Never, OnItsOwn, Person};
+        let table = [
+            (
+                Exclusion::QuotaExhausted {
+                    window: None,
+                    resets_at_ms: None,
+                },
+                OnItsOwn,
+            ),
+            (
+                Exclusion::OverThreshold {
+                    used_pct: 95.0,
+                    threshold_pct: 90.0,
+                },
+                OnItsOwn,
+            ),
+            (Exclusion::CircuitOpen { until_ms: 1 }, OnItsOwn),
+            (Exclusion::ModelUnavailable { until_ms: 1 }, OnItsOwn),
+            (Exclusion::AuthRequired, Person),
+            (Exclusion::BudgetDenied { detail: "d".into() }, Person),
+            (Exclusion::Disabled, Person),
+            (
+                Exclusion::CannotRun {
+                    code: "cli_missing".into(),
+                },
+                Person,
+            ),
+            (Exclusion::UnknownInstance, Never),
+            (Exclusion::Removed, Never),
+            (Exclusion::SignOutPending, Never),
+            (Exclusion::UnknownDriver, Never),
+            (Exclusion::RoleDenied { role: "dev".into() }, Never),
+            (Exclusion::ModelNotServed, Never),
+            (
+                Exclusion::TierIncompatible {
+                    required: None,
+                    actual: None,
+                },
+                Never,
+            ),
+            (
+                Exclusion::ActiveSubscriptionHasQuota { vendor: "v".into() },
+                Never,
+            ),
+            (Exclusion::RestrictionsUnenforced, Never),
+            (
+                Exclusion::ContextTooSmall {
+                    needed_tokens: 2,
+                    window_tokens: 1,
+                },
+                Never,
+            ),
+        ];
+        for (x, group) in table {
+            assert_eq!(recovery(&x), group, "{x:?}");
+        }
+    }
+
+    // r17: the fix names AuthRequired and BudgetDenied as what "a person clears", but a
+    // candidate the prompt fits that the person has switched off (Disabled), or whose tool is
+    // not installed (CannotRun), is cleared by a person the same way: enable it, install the
+    // CLI. Beside a too-small account the turn is still called `context_too_small` ("the
+    // largest available model holds 16000 tokens: shorten the prompt") and the action line
+    // (add or re-authenticate an account, ...) is dropped.
+    #[test]
+    fn r17_a_fitting_account_a_person_can_switch_on_or_install_is_not_too_small() {
+        for fix in [
+            Exclusion::Disabled,
+            Exclusion::CannotRun {
+                code: "cli_missing".into(),
+            },
+        ] {
+            let decisions = vec![decision(0, vec![fix.clone()]), decision(1, vec![small()])];
+            let s = suspension("all_candidates_unavailable", "c", &decisions, None, 0);
+            assert_ne!(
+                s.reason, CONTEXT_TOO_SMALL,
+                "{fix:?}: a model that fits is one step away; detail: {}",
+                s.detail
+            );
         }
     }
 }

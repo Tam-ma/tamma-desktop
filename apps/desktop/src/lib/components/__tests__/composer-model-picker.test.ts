@@ -6,6 +6,8 @@ import type { DaemonOp } from "../../ipc/daemon-ops";
 import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
+import { usage } from "../../stores/usage.svelte";
+import { normalizeQuotaSnapshot } from "../../usage/limits";
 import Composer from "../canvas/Composer.svelte";
 import ComposerModelPicker from "../canvas/ComposerModelPicker.svelte";
 
@@ -121,6 +123,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   resetStore();
+  usage.snapshot = null;
 });
 
 describe("the read model over discovered accounts", () => {
@@ -187,6 +190,32 @@ describe("the message box model picker", () => {
     expect(within(groups[1]!).getAllByTestId("model-picker-model").map((b) => b.textContent?.replace(/\s+/g, " ").trim())).toEqual(["gpt-5 Codex (personal)", "gpt-4.1 Codex (personal)"]);
     expect(within(picker).queryByText("gpt-4")).toBeNull();
     expect(within(picker).getAllByRole("option", { hidden: true }).map((o) => o.getAttribute("aria-selected"))).toEqual(["true", "false", "false", "false", "false", "false", "false"]);
+  });
+
+  it("shows each account's limits and when work resumes if every account is out", async () => {
+    daemon.state.activeProjectId = "shop";
+    await daemon.loadChatProvider();
+    const soon = Date.now() + 3_600_000;
+    usage.snapshot = normalizeQuotaSnapshot({ accounts: [
+      { instance_id: "claude-1", limits: { state: "out", used_pct: 100, window: "5h", resets_at_ms: soon, source: "exact" } },
+      { instance_id: "codex-1", limits: { state: "near", used_pct: 95, window: "weekly", resets_at_ms: soon + 86_400_000, source: "exact" } },
+    ] });
+    pickers();
+    let picker = await openPicker();
+    const groups = within(picker).getAllByTestId("model-picker-group");
+    expect(within(groups[0]!).getByTestId("limit-text")).toHaveTextContent(/^Out until \w{3} \d{2}:\d{2}$/);
+    expect(within(groups[0]!).getByTestId("limit-badge-out")).toBeInTheDocument();
+    expect(within(groups[1]!).getByTestId("limit-badge-near")).toHaveTextContent("Nearly used up");
+    expect(within(picker).queryByTestId("work-resumes")).toBeNull();
+
+    // Every account out: work waits, and the picker says until when.
+    usage.snapshot = normalizeQuotaSnapshot({ accounts: [
+      { instance_id: "claude-1", limits: { state: "out", resets_at_ms: soon, source: "exact" } },
+      { instance_id: "codex-1", limits: { state: "out", resets_at_ms: soon + 86_400_000, source: "exact" } },
+    ] });
+    await userEvent.keyboard("{Escape}");
+    picker = await openPicker();
+    expect(within(picker).getByTestId("work-resumes")).toHaveTextContent(/^Work resumes at \w{3} \d{2}:\d{2}$/);
   });
 
   it("searches the list as you type", async () => {

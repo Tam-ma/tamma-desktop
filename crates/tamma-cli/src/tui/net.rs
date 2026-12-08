@@ -399,7 +399,7 @@ async fn handle(
             // A failed launch keeps this TUI attached and prints the route to open manually.
             tokio::task::spawn_blocking(move || crate::desktop::launch(&launch_url))
                 .await
-                .map_err(|e| CliError::internal(e.to_string()))??;
+                .map_err(crate::worker_error)??;
             format!("handed off to TammaDesktop at cursor {cursor}: {url} (still attached here)")
         }
         NetCommand::Steer { thread_id, text } => {
@@ -441,3 +441,7 @@ async fn handle(
         .await;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/notifications.rs"]
+mod notification_tests;

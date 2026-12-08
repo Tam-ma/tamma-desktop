@@ -1,0 +1,2869 @@
+//! Verified done: what a run must show, measured on this computer, before it may say it is
+//! done. A model's word never counts.
+//!
+//! The completion check ([`crate::completion`]) adds these checks over the landed change and
+//! the commands it ran itself:
+//!
+//! | Check | Passes when |
+//! |---|---|
+//! | `tests_on_base` | the confirmed test and lint commands ran on the landed commit and exited 0 (exit codes and an output excerpt are kept here). A check whose script the change edited runs only once a person confirms it. |
+//! | `tests_kept` | against the base commit: no test file deleted, no test removed, newly skipped or focused, no assertion dropped, unless the requirements allow it |
+//! | `test_count` | an "add N tests" or "add tests for X" in the ask or the requirements is met by the tests the diff adds |
+//! | `acceptance` | every acceptance criterion of the approved requirements has a test that names its id, added or changed by the change, in a suite that ran and passed, or a manual check a person recorded |
+//! | `run_command` | a run or deploy command the requirements name (`deploy:local`) ran on the landed commit and exited 0, under the same confirmation rules |
+//!
+//! A run that fails a check is not done. It waits for the person with a `not_done` question
+//! ([`hold`]), says "Not done: <checks>" in the thread, the events and its status, and never
+//! reaches `completed`. The person can check again (a reply can record manual checks by
+//! criterion id, or say "confirm" to allow the commands the question lists) or stop the run.
+//!
+//! **What stays here.** File names, commands, criteria text and output excerpts stay in the
+//! run's local outputs (`done_evidence`). Events and the completion payload carry check ids,
+//! pass or fail, counts and a hash of the evidence.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::devruns::trusted;
+use crate::engine::WorkflowRow;
+use crate::error::Result;
+use crate::events::ev;
+use crate::tasks::{create_task, open_bookmark, Gate, NewTask};
+
+/// The escalation code and the question's subject of a run that is not done.
+pub(crate) const NOT_DONE: &str = "not_done";
+/// The gate of the not-done question (resolving it resumes the run, like any escalation).
+const GATE: &str = "user_escalation";
+/// Bytes of a command's output kept as its excerpt (on this computer only).
+const EXCERPT_CHARS: usize = 1_500;
+
+// Keep the persisted check IDs and the list of known gates in sync.
+macro_rules! done_gates {
+    ($($gate:ident => $id:literal,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum DoneGate { $($gate,)* }
+
+        impl DoneGate {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$gate,)*];
+
+            pub(crate) const fn id(self) -> &'static str {
+                match self { $(Self::$gate => $id,)* }
+            }
+
+            pub(crate) fn parse(id: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|gate| gate.id() == id)
+            }
+        }
+    };
+}
+
+done_gates! {
+    EndState => "end_state",
+    Tasks => "tasks",
+    Review => "review",
+    TestsOnBase => "tests_on_base",
+    TestsOnHead => "tests_on_head",
+    Landed => "landed",
+    NothingWaiting => "nothing_waiting",
+    AskCompleted => "ask_completed",
+    VisualVerify => "visual_verify",
+    TestsKept => "tests_kept",
+    TestCount => "test_count",
+    Acceptance => "acceptance",
+    ExactStrings => "exact_strings",
+    RunCommand => "run_command",
+    DecisionGate => "decision_gate",
+    BaseCurrent => "base_current",
+    Premerge => "premerge",
+    BranchPushed => "branch_pushed",
+}
+
+/// The reason of a check skipped until earlier checks pass: it says nothing about the work.
+pub(crate) const SKIPPED: &str = "Skipped until earlier checks pass.";
+
+/// The plan tasks' reason when no plan is on record. A repair round cannot make a plan, so
+/// "Check again" re-runs the check only.
+pub(crate) const NO_PLAN: &str = "No plan is on record for this run, so its tasks cannot be verified. A repair round cannot make one: stop this run and start it again to plan the work.";
+
+/// A completion check's failing checks. A check skipped until earlier ones pass is left out
+/// while another check failed.
+pub(crate) fn failing_checks(check: &Value) -> Vec<&Value> {
+    let mut failing: Vec<&Value> = check["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["ok"] != true)
+        .collect();
+    if failing.iter().any(|c| c["reason"] != SKIPPED) {
+        failing.retain(|c| c["reason"] != SKIPPED);
+    }
+    failing
+}
+
+/// Where to resume to clear a check. Every new verification must choose a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepairRoute {
+    /// An implementation or deliverable needs a revision.
+    Revise,
+    /// A review has findings or needs another verdict.
+    AddressReview,
+    /// Resume a skipped stage or a delivery effect.
+    FinishStages,
+    /// Show the outstanding person decision and respect its answer.
+    ResolveDecision,
+}
+
+impl DoneGate {
+    pub(crate) fn repair(self) -> (RepairRoute, &'static str) {
+        use RepairRoute::*;
+        match self {
+            Self::EndState => (FinishStages, "Finish the unfinished workflow stages."),
+            Self::Tasks => (Revise, "Finish the remaining plan tasks."),
+            Self::Review => (
+                AddressReview,
+                "Address the outstanding review findings and obtain a fresh review.",
+            ),
+            Self::TestsOnBase => (
+                Revise,
+                "Correct the failures reported by the tests on the base branch.",
+            ),
+            Self::TestsOnHead => (
+                Revise,
+                "Correct the failures reported by the tests on the work branch.",
+            ),
+            Self::Landed => (
+                FinishStages,
+                "Prepare the verified work for landing through the workflow.",
+            ),
+            Self::NothingWaiting => (
+                ResolveDecision,
+                "Finish outstanding work and resolve pending decisions through their cards.",
+            ),
+            Self::AskCompleted => (
+                Revise,
+                "Complete the missing parts of the original request.",
+            ),
+            Self::VisualVerify => (Revise, "Fix the blocking screen check findings."),
+            Self::TestsKept => (
+                Revise,
+                "Restore tests, assertions and coverage removed or disabled by the change.",
+            ),
+            Self::TestCount => (Revise, "Add the missing tests requested by the person."),
+            Self::Acceptance => (
+                Revise,
+                "Add passing tests named for the uncovered acceptance criteria.",
+            ),
+            Self::ExactStrings => (
+                Revise,
+                "Add an enabled test that asserts the produced output equals or contains each asked exact string, written literally.",
+            ),
+            Self::RunCommand => (Revise, "Restore or fix the required run command."),
+            Self::DecisionGate => (
+                ResolveDecision,
+                "Obtain the person’s confirmation of the verified result.",
+            ),
+            Self::BaseCurrent => (
+                Revise,
+                "Reconcile the work with the current integration base.",
+            ),
+            Self::Premerge => (Revise, "Fix the verification failures before merge."),
+            Self::BranchPushed => (
+                FinishStages,
+                "Prepare the reviewed branch for a governed push.",
+            ),
+        }
+    }
+}
+
+pub(crate) fn failed_gates(request: &Value) -> impl Iterator<Item = DoneGate> + '_ {
+    request["failed_checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(DoneGate::parse)
+}
+
+/// One acceptance criterion of the approved requirements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Criterion {
+    pub id: String,
+    pub text: String,
+}
+
+/// The acceptance criteria listed under `## Acceptance criteria` (`- AC-1: …`). A criterion
+/// without an id (or with a repeated one) is numbered by its position.
+pub(crate) fn acceptance_criteria(doc: &str) -> Vec<Criterion> {
+    let mut out: Vec<Criterion> = Vec::new();
+    let mut inside = false;
+    for line in doc.lines() {
+        let t = line.trim();
+        if let Some(heading) = t.strip_prefix("## ") {
+            inside = heading.trim().eq_ignore_ascii_case("acceptance criteria");
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) else {
+            continue;
+        };
+        let item = item.trim();
+        if item.is_empty() || item.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let (id, text) = match item.split_once(':') {
+            Some((id, text)) if is_criterion_id(id) => (id.trim().to_owned(), text.trim()),
+            _ => (String::new(), item),
+        };
+        let id = if id.is_empty()
+            || id.eq_ignore_ascii_case("AC")
+            || out.iter().any(|c| c.id.eq_ignore_ascii_case(&id))
+        {
+            format!("AC-{}", out.len() + 1)
+        } else {
+            id
+        };
+        out.push(Criterion {
+            id,
+            text: text.to_owned(),
+        });
+    }
+    out
+}
+
+fn is_criterion_id(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty()
+        && s.len() <= 16
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Matches a criterion's id in test code: `AC-1`, `ac_1`, `ac1` (any case), never `ac10`.
+fn criterion_pattern(id: &str) -> Option<Regex> {
+    // Runs of letters and of digits: "AC-1" and "AC1" are both ["AC", "1"].
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut digit = None;
+    for c in id.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            digit = None;
+            continue;
+        }
+        let d = c.is_ascii_digit();
+        if digit.is_some_and(|was| was != d) && !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+        digit = Some(d);
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let body: Vec<String> = parts.iter().map(|p| regex::escape(p)).collect();
+    Regex::new(&format!(
+        r"(?i)(?:^|[^a-z0-9]){}(?:$|[^0-9])",
+        body.join("[-_. ]?")
+    ))
+    .ok()
+}
+
+/// Whether `text` names the criterion `id`.
+pub(crate) fn names_criterion(id: &str, text: &str) -> bool {
+    criterion_pattern(id).is_some_and(|re| re.is_match(text))
+}
+
+/// The test name a criterion's acceptance test takes by convention: `AC-1` → `ac1`.
+pub(crate) fn criterion_test_prefix(id: &str) -> String {
+    id.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// What a plan must say about the approved requirements (`doc`): every acceptance criterion
+/// has an entry in `acceptanceTests` whose test is named with the criterion's id, and no entry
+/// names a criterion the requirements do not have. Each problem is a repairable violation.
+pub(crate) fn plan_acceptance_violations(
+    doc: &str,
+    plan: &Value,
+) -> Vec<crate::documents::Violation> {
+    use crate::documents::Violation;
+    let criteria = acceptance_criteria(doc);
+    if criteria.is_empty() {
+        return Vec::new();
+    }
+    let planned: Vec<(&str, &str)> = plan["acceptanceTests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            (
+                e["criterion"].as_str().unwrap_or_default(),
+                e["test"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    // An entry names the criterion with exactly its id, or else the one criterion whose id
+    // matches it ignoring case and punctuation (AC-1 and ac1 alike, but never one of AC-1
+    // and AC_1 for the other).
+    let resolve = |id: &str| -> Option<usize> {
+        criteria.iter().position(|c| c.id == id).or_else(|| {
+            let mut loose = criteria
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| criterion_test_prefix(&c.id) == criterion_test_prefix(id));
+            match (loose.next(), loose.next()) {
+                (Some((i, _)), None) => Some(i),
+                _ => None,
+            }
+        })
+    };
+    let mut out = Vec::new();
+    for (index, c) in criteria.iter().enumerate() {
+        let entries: Vec<&(&str, &str)> = planned
+            .iter()
+            .filter(|(id, _)| resolve(id) == Some(index))
+            .collect();
+        if entries.is_empty() {
+            out.push(Violation::new(
+                "PLAN.ACCEPTANCE_TEST_MISSING",
+                "/acceptanceTests".into(),
+                format!(
+                    "Acceptance criterion {} has no planned test. Add {{\"criterion\": \"{}\", \"test\": \"{}_…\"}} to acceptanceTests and a task that writes that test.",
+                    c.id,
+                    c.id,
+                    criterion_test_prefix(&c.id)
+                ),
+                true,
+            ));
+        } else if !entries.iter().any(|(_, test)| names_criterion(&c.id, test)) {
+            out.push(Violation::new(
+                "PLAN.ACCEPTANCE_TEST_UNNAMED",
+                "/acceptanceTests".into(),
+                format!(
+                    "The planned test for {} must carry its id in its name, for example {}_….",
+                    c.id,
+                    criterion_test_prefix(&c.id)
+                ),
+                true,
+            ));
+        }
+    }
+    for (i, (id, _)) in planned.iter().enumerate() {
+        if resolve(id).is_none() {
+            out.push(Violation::new(
+                "PLAN.UNKNOWN_CRITERION",
+                format!("/acceptanceTests/{i}/criterion"),
+                format!("The approved requirements have no acceptance criterion {id}."),
+                true,
+            ));
+        }
+    }
+    out
+}
+
+fn number_word(w: &str) -> Option<u32> {
+    Some(match w.to_ascii_lowercase().as_str() {
+        "a" | "an" | "one" => 1,
+        "two" => 2,
+        "three" => 3,
+        "four" => 4,
+        "five" => 5,
+        "six" => 6,
+        "seven" => 7,
+        "eight" => 8,
+        "nine" => 9,
+        "ten" => 10,
+        n => n.parse().ok()?,
+    })
+}
+
+/// How many new tests the ask or the requirements ask for: "add 3 tests" is 3, "add tests
+/// for X" or "add a regression test" is 1. `None` when nothing asks for tests.
+pub(crate) fn required_new_tests(texts: &[&str]) -> Option<u32> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:add|adds|adding|write|writes|writing|create|creating|include|including)\s+(?:at\s+least\s+)?(?:(?P<n>\d{1,3}|an?|one|two|three|four|five|six|seven|eight|nine|ten)\s+)?(?:(?:new|more|additional|extra)\s+)?(?P<words>(?:[a-z][a-z-]*\s+){0,2}?)tests?\b(?P<after>-?\s*[a-z]*)",
+        )
+        .expect("test count pattern")
+    });
+    const STOP: &[&str] = &[
+        "the", "to", "this", "that", "our", "my", "your", "its", "of", "in", "on", "and", "or",
+        "for", "with", "no", "any",
+    ];
+    const NOT_TESTS: &[&str] = &[
+        "runner",
+        "suite",
+        "suites",
+        "file",
+        "files",
+        "helper",
+        "helpers",
+        "framework",
+        "setup",
+        "config",
+        "configuration",
+        "util",
+        "utils",
+        "data",
+        "fixture",
+        "fixtures",
+        "command",
+        "script",
+        "directory",
+        "folder",
+        "case",
+    ];
+    static WIRING_RE: OnceLock<Regex> = OnceLock::new();
+    let wiring = WIRING_RE.get_or_init(|| {
+        Regex::new(r"(?i)^-?\s*(?:to|into|in|on)\s+(?:the\s+|our\s+|a\s+)?(?:ci|pipeline|pipelines|workflow|workflows|build|job|jobs|github|actions|config|runner|suite|matrix|pre-commit|hooks?)\b")
+            .expect("wiring pattern")
+    });
+    let mut need: Option<u32> = None;
+    for text in texts {
+        for caps in re.captures_iter(text) {
+            let words = caps.name("words").map_or("", |m| m.as_str());
+            if words
+                .split_whitespace()
+                .any(|w| STOP.contains(&w.to_ascii_lowercase().as_str()))
+            {
+                continue;
+            }
+            let after = caps
+                .name("after")
+                .map_or("", |m| m.as_str())
+                .trim_start_matches('-')
+                .trim()
+                .to_ascii_lowercase();
+            if NOT_TESTS.contains(&after.as_str()) {
+                continue;
+            }
+            // "Add tests to CI": wiring existing tests somewhere, not writing new ones.
+            let rest = caps.name("after").map_or("", |m| &text[m.start()..]);
+            if wiring.is_match(rest) {
+                continue;
+            }
+            let n = caps
+                .name("n")
+                .and_then(|m| number_word(m.as_str()))
+                .unwrap_or(1);
+            need = Some(need.map_or(n, |m| m.max(n)));
+        }
+    }
+    need
+}
+
+/// Whether the requirements (or the ask) explicitly allow removing or skipping tests.
+pub(crate) fn removal_allowed(texts: &[&str]) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:remove|removing|delete|deleting|drop|dropping|skip|skipping|disable|disabling|retire|retiring)\s+(?P<mid>(?:[a-z0-9_-]+\s+){0,3}?)tests?\b|\btests?\s+(?P<mid2>(?:[a-z0-9_-]+\s+){0,3}?)(?:can|may|should)\s+be\s+(?:removed|deleted|dropped|skipped|disabled|retired)\b",
+        )
+        .expect("removal pattern")
+    });
+    // The words between the verb and "tests" must describe the tests, not start a new clause
+    // ("remove old retry logic and update tests" allows nothing).
+    const CLAUSE: &[&str] = &[
+        "and",
+        "or",
+        "then",
+        "but",
+        "so",
+        "update",
+        "updating",
+        "fix",
+        "fixing",
+        "add",
+        "adding",
+        "keep",
+        "keeping",
+        "with",
+        "logic",
+        "code",
+        "feature",
+        "function",
+        "functions",
+    ];
+    texts.iter().any(|text| {
+        re.captures_iter(text).any(|caps| {
+            let m = caps.get(0).expect("whole match");
+            let mid = caps
+                .name("mid")
+                .or_else(|| caps.name("mid2"))
+                .map_or("", |g| g.as_str())
+                .to_ascii_lowercase();
+            if mid.split_whitespace().any(|w| CLAUSE.contains(&w)) {
+                return false;
+            }
+            let before = text[..m.start()].to_ascii_lowercase();
+            let tail: String = before
+                .chars()
+                .rev()
+                .take(14)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let negated = ["not ", "n't ", "never ", "no ", "without "]
+                .iter()
+                .any(|n| tail.contains(n));
+            let inner = m.as_str().to_ascii_lowercase();
+            !negated && !inner.contains(" not ") && !inner.contains("never")
+        })
+    })
+}
+
+/// What a diff of the landed change does to the tests, read from the diff itself.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct TestDiff {
+    /// Test files the change deleted (kept here).
+    pub deleted_test_files: Vec<String>,
+    /// Test cases added, net of those removed.
+    pub added_tests: u32,
+    /// Test cases removed, net of those added.
+    pub removed_tests: u32,
+    /// Skip or focus markers the change added (`#[ignore]`, `it.skip`, `xit`, `it.only` …).
+    pub new_skips: u32,
+    /// Assertions removed and neither moved nor replaced by a real assertion in the same file.
+    pub removed_assertions: u32,
+    /// The names of the test cases the change adds (or their marker line when unnamed);
+    /// a criterion is covered by a test whose name names it.
+    #[serde(skip)]
+    pub added_cases: Vec<String>,
+}
+
+fn is_focus(t: &str) -> bool {
+    t.starts_with("it.only(")
+        || t.starts_with("test.only(")
+        || t.starts_with("describe.only(")
+        || t.starts_with("fit(")
+        || t.starts_with("fdescribe(")
+        || t.starts_with("ftest(")
+}
+
+/// A skip marker; a Rust attribute counts only as `#[ignore…]` or a `cfg_attr` that ignores.
+fn is_skip_line(t: &str) -> bool {
+    if t.starts_with("#[") {
+        return t.contains("ignore") && (t.starts_with("#[ignore") || t.starts_with("#[cfg_attr"));
+    }
+    trusted::is_skip(t) || is_focus(t)
+}
+
+#[derive(Default)]
+struct FileDiff {
+    deleted: bool,
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+
+fn rust_marker(t: &str) -> bool {
+    t.starts_with("#[test]") || t.starts_with("#[tokio::test")
+}
+
+/// A test case one side of the diff declares: its name when it can be read, and its line.
+#[derive(Debug, Clone)]
+struct Case {
+    name: Option<String>,
+    line: String,
+}
+
+/// The test cases a run of changed lines declares. A Rust `#[test]` takes its name from the
+/// `fn` that follows it; other runners from the marker line (`it("…")`, `def test_…`).
+fn cases(lines: &[String], rust: bool) -> Vec<Case> {
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    let name_re = NAME.get_or_init(|| {
+        Regex::new(r#"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)|\bdef\s+(test[A-Za-z0-9_]*)|\bfunc\s+(Test[A-Za-z0-9_]*)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`"#)
+            .expect("test name pattern")
+    });
+    let name_of = |t: &str| {
+        name_re.captures(t).and_then(|c| {
+            (1..=6)
+                .find_map(|i| c.get(i))
+                .map(|m| m.as_str().to_owned())
+        })
+    };
+    let mut out: Vec<Case> = Vec::new();
+    let mut pending: Option<usize> = None;
+    for l in lines {
+        let t = l.trim_start();
+        if rust {
+            if rust_marker(t) {
+                out.push(Case {
+                    name: None,
+                    line: t.to_owned(),
+                });
+                pending = Some(out.len() - 1);
+            } else if let Some(i) = pending {
+                if t.contains("fn ") {
+                    out[i].name = name_of(t);
+                    out[i].line = format!("{} {t}", out[i].line);
+                    pending = None;
+                }
+            }
+        } else if trusted::test_markers(t) > 0 {
+            out.push(Case {
+                name: name_of(t),
+                line: t.to_owned(),
+            });
+        }
+    }
+    out
+}
+
+/// The paths a `git diff` touches, on either side of a rename.
+pub(crate) fn changed_files(diff: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/") {
+            if let Some((a, b)) = rest.rsplit_once(" b/") {
+                for p in [a, b] {
+                    if !out.iter().any(|o| o == p) {
+                        out.push(p.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads `git diff -U0 -M <base> <landed>`: which test files went, the tests added and
+/// removed, the skips added and the assertions dropped. A renamed file is not deleted.
+/// `base_test_files` are the files that held tests at the base commit (a Rust file with
+/// `#[test]`s outside a test path), so an edit there is read as a test edit.
+///
+/// Tests are matched by name across files, so a test moved elsewhere is neither removed nor
+/// new, and adding one test never makes up for removing another elsewhere. Unnamed cases
+/// (or a renamed one) are netted within their own file only.
+pub(crate) fn test_diff(diff: &str, base_test_files: &[String]) -> TestDiff {
+    let mut files: BTreeMap<String, FileDiff> = BTreeMap::new();
+    let mut file = String::new();
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/") {
+            file = rest.rsplit_once(" b/").map_or(rest, |(_, b)| b).to_owned();
+            files.entry(file.clone()).or_default();
+            continue;
+        }
+        if line.starts_with("deleted file mode") {
+            files.entry(file.clone()).or_default().deleted = true;
+            continue;
+        }
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if let Some(text) = line.strip_prefix('+') {
+            files
+                .entry(file.clone())
+                .or_default()
+                .added
+                .push(text.to_owned());
+        } else if let Some(text) = line.strip_prefix('-') {
+            files
+                .entry(file.clone())
+                .or_default()
+                .removed
+                .push(text.to_owned());
+        }
+    }
+    let mut out = TestDiff::default();
+    let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut removed_asserts: BTreeMap<&String, Vec<String>> = BTreeMap::new();
+    let mut added_asserts: BTreeMap<&String, Vec<String>> = BTreeMap::new();
+    // Every named case added or removed anywhere: a name on both sides moved.
+    let mut added_names: Vec<String> = Vec::new();
+    let mut removed_names: Vec<String> = Vec::new();
+    let mut per_file: Vec<(Vec<Case>, Vec<Case>)> = Vec::new();
+    for (path, f) in &files {
+        let rust = path.ends_with(".rs");
+        let (added, removed) = (cases(&f.added, rust), cases(&f.removed, rust));
+        added_names.extend(added.iter().filter_map(|c| c.name.clone()));
+        removed_names.extend(removed.iter().filter_map(|c| c.name.clone()));
+        let tests_here = trusted::is_test_path(path)
+            || base_test_files.iter().any(|b| b == path)
+            || (rust && !(added.is_empty() && removed.is_empty()));
+        if !tests_here {
+            // Skips count wherever they are added (in-file Rust tests live in `src`).
+            out.new_skips += f
+                .added
+                .iter()
+                .filter(|l| rust && is_skip_line(l.trim()))
+                .count() as u32;
+            continue;
+        }
+        if f.deleted {
+            out.deleted_test_files.push(path.clone());
+        }
+        let mut in_attribute = false;
+        for l in &f.added {
+            let t = l.trim();
+            if in_attribute {
+                if t.contains("ignore") {
+                    out.new_skips += 1;
+                }
+                if t.contains(']') {
+                    in_attribute = false;
+                }
+            } else if t.starts_with("#[cfg_attr") && !t.contains(']') {
+                in_attribute = true;
+            }
+            if is_skip_line(t) {
+                out.new_skips += 1;
+            }
+            if trusted::is_assertion(t) {
+                added_asserts.entry(path).or_default().push(norm(t));
+            }
+        }
+        if !f.deleted {
+            for l in &f.removed {
+                let t = l.trim();
+                if trusted::is_assertion(t) {
+                    removed_asserts.entry(path).or_default().push(norm(t));
+                }
+            }
+        }
+        per_file.push((added, removed));
+    }
+    let take = |pool: &mut Vec<String>, name: &Option<String>| {
+        name.as_ref()
+            .and_then(|n| pool.iter().position(|p| p == n))
+            .map(|i| pool.swap_remove(i))
+            .is_some()
+    };
+    for (added, removed) in per_file {
+        let new: Vec<Case> = added
+            .into_iter()
+            .filter(|c| !take(&mut removed_names, &c.name))
+            .collect();
+        let gone = removed
+            .into_iter()
+            .filter(|c| !take(&mut added_names, &c.name))
+            .count() as u32;
+        let new_n = new.len() as u32;
+        out.added_tests += new_n.saturating_sub(gone);
+        out.removed_tests += gone.saturating_sub(new_n);
+        out.added_cases
+            .extend(new.into_iter().map(|c| c.name.unwrap_or(c.line)));
+    }
+    // A removed assertion added back anywhere moved; the rest must be replaced by as many real
+    // assertions added in the same file.
+    let mut spare: Vec<(&String, String)> = added_asserts
+        .iter()
+        .flat_map(|(f, lines)| lines.iter().map(move |l| (*f, l.clone())))
+        .collect();
+    for (f, lines) in &removed_asserts {
+        let mut left = 0u32;
+        for l in lines {
+            if let Some(i) = spare.iter().position(|(_, a)| a == l) {
+                spare.swap_remove(i);
+            } else {
+                left += 1;
+            }
+        }
+        let replacements = spare
+            .iter()
+            .filter(|(sf, l)| sf == f && !trusted::is_trivial_assertion(l))
+            .count() as u32;
+        out.removed_assertions += left.saturating_sub(replacements);
+    }
+    out
+}
+
+/// The run or deploy scripts the requirements (or the ask) name that the project's
+/// `package.json` declares at the base or the landed commit (`scripts`): backticked names and
+/// `npm|pnpm|yarn|bun [run] <name>`. Long-running scripts (`start`, `dev`, `serve`, `preview`)
+/// and the test, lint and build checks are left out. A named script the change deleted stays
+/// in the list, so its absence fails the gate instead of passing it.
+pub(crate) fn named_run_scripts(texts: &[&str], scripts: &BTreeMap<String, String>) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"`(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?)?([A-Za-z0-9:_.\-]+)`|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([A-Za-z0-9:_.\-]+)")
+            .expect("script pattern")
+    });
+    let mut out: Vec<String> = Vec::new();
+    for text in texts {
+        for caps in re.captures_iter(text) {
+            let Some(name) = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .map(|m| m.as_str().trim_end_matches(['.', ':', ',']))
+            else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let run_like = lower.starts_with("deploy")
+                || lower.starts_with("smoke")
+                || lower.starts_with("e2e")
+                || lower.starts_with("run:")
+                || lower.ends_with(":local")
+                || lower.contains("deploy");
+            let long_running = ["start", "dev", "serve", "preview", "watch"]
+                .iter()
+                .any(|p| lower == *p || lower.starts_with(&format!("{p}:")));
+            if run_like
+                && !long_running
+                && scripts.contains_key(name)
+                && !out.iter().any(|n| n == name)
+            {
+                out.push(name.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// The `package.json` scripts (`name → command text`), empty when there is none.
+pub(crate) fn package_scripts(package_json: Option<&str>) -> BTreeMap<String, String> {
+    package_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v["scripts"].as_object().cloned())
+        .map(|m| {
+            m.into_iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether running `argv` on the landed commit runs code this change edited: a package script
+/// (or its `pre`/`post` hook) that differs from the base, a script or argument naming a file
+/// the change touched, the package manager's own settings, or a file that defines what the
+/// command runs (a Makefile, `Cargo.toml`/`build.rs`, `tox.ini`, `conftest.py`, a Gradle or
+/// Maven build, …). Launchers count as their program (`npm.cmd` is `npm`).
+pub(crate) fn command_changed(
+    argv: &[String],
+    base: &BTreeMap<String, String>,
+    landed: &BTreeMap<String, String>,
+    changed: &[String],
+) -> bool {
+    let touched = |text: &str| {
+        text.split(|c: char| c.is_whitespace() || "\"'=;&|()<>,".contains(c))
+            .map(|t| t.trim_start_matches("./"))
+            .any(|t| !t.is_empty() && changed.iter().any(|f| f == t))
+    };
+    if argv.iter().any(|a| touched(a)) {
+        return true;
+    }
+    use tamma_core::check_definitions as defs;
+    let Some(pm) = argv.first().map(|p| defs::program_name(p)) else {
+        return false;
+    };
+    // The files that define what the command runs (a Makefile, `Cargo.toml` and `build.rs`,
+    // `tox.ini`, a `conftest.py`, the package manager's settings, …). For a package manager,
+    // `package.json` itself is judged by its scripts below.
+    let definitions: Vec<&str> = defs::definition_files(argv)
+        .iter()
+        .copied()
+        .filter(|d| *d != "package.json")
+        .collect();
+    if changed.iter().any(|f| defs::is_definition(f, &definitions)) {
+        return true;
+    }
+    if !defs::PACKAGE_MANAGERS.contains(&pm.as_str()) {
+        return false;
+    }
+    let name = match argv.get(1).map(String::as_str) {
+        Some("run" | "run-script") => argv.get(2).map(String::as_str),
+        Some("test" | "t") => Some("test"),
+        Some(other) => Some(other),
+        None => None,
+    };
+    let Some(name) = name else {
+        return false;
+    };
+    let keys = [name.to_owned(), format!("pre{name}"), format!("post{name}")];
+    if !base.contains_key(name) && !landed.contains_key(name) {
+        // Not a script: the manager runs a binary or a built-in command.
+        return false;
+    }
+    keys.iter().any(|k| base.get(k) != landed.get(k))
+        || keys
+            .iter()
+            .filter_map(|k| landed.get(k))
+            .any(|text| touched(text))
+}
+
+/// The package manager the landed tree's lockfile names (npm by default).
+pub(crate) fn manager_for(lockfiles: &[&str], package_json: Option<&str>) -> String {
+    if let Some(pm) = package_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v["packageManager"].as_str().map(str::to_owned))
+        .and_then(|s| s.split('@').next().map(str::to_owned))
+        .filter(|s| ["npm", "pnpm", "yarn", "bun"].contains(&s.as_str()))
+    {
+        return pm;
+    }
+    for (file, pm) in [
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("bun.lockb", "bun"),
+        ("bun.lock", "bun"),
+    ] {
+        if lockfiles.contains(&file) {
+            return pm.to_owned();
+        }
+    }
+    "npm".to_owned()
+}
+
+/// A command's output excerpt, redacted, for the local evidence.
+pub(crate) fn excerpt(output: &str) -> String {
+    let redacted = tamma_core::redact::redact(output);
+    let chars: Vec<char> = redacted.chars().collect();
+    let start = chars.len().saturating_sub(EXCERPT_CHARS);
+    chars[start..].iter().collect()
+}
+
+/// A person's answer to an earlier not-done question.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Answers {
+    /// Criterion ids a person checked by hand: (id, by, at).
+    pub manual: Vec<(String, String, String)>,
+    /// Commands a person confirmed: the landed commit and the command's digest
+    /// ([`argv_digest`]); the command itself is not kept on the question.
+    pub confirmed: Vec<(String, String)>,
+}
+
+/// A command's digest, as the not-done question records the commands it asks about.
+pub(crate) fn argv_digest(argv: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(
+        serde_json::to_string(argv).unwrap_or_default().as_bytes(),
+    ))
+}
+
+/// The sentences of a person's note that say something affirmatively: a sentence with a
+/// negation ("I did not check AC-1", "cannot confirm") says nothing here.
+fn affirmed(note: &str) -> Vec<&str> {
+    static NEG: OnceLock<Regex> = OnceLock::new();
+    let neg = NEG.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:not|no|never|cannot|cant|nor|without|unable|unconfirmed|unchecked|untested)\b|n['\u{2019}]t\b")
+            .expect("negation pattern")
+    });
+    note.split(['.', ';', '!', '?', '\n'])
+        .flat_map(|s| s.split(" but "))
+        .filter(|s| !s.trim().is_empty() && !neg.is_match(s))
+        .collect()
+}
+
+/// Whether a principal is a person (not the Orchestrator or a cancellation).
+pub(crate) fn by_person(principal: &str) -> bool {
+    !principal.is_empty()
+        && !principal.starts_with("orc:")
+        && !crate::requirements::driver::is_agent_principal(principal)
+        && !matches!(principal, "cancelled" | "automation")
+        && !principal.starts_with("system")
+}
+
+pub(crate) fn confirms_commands(note: &str) -> bool {
+    static CONFIRM: OnceLock<Regex> = OnceLock::new();
+    let confirm =
+        CONFIRM.get_or_init(|| Regex::new(r"(?i)\bconfirm(?:s|ed)?\b").expect("confirm pattern"));
+    affirmed(note).iter().any(|s| confirm.is_match(s))
+}
+
+pub(crate) fn needs_command_confirmation(request: &Value) -> bool {
+    request["needs_confirmation"]
+        .as_array()
+        .is_some_and(|commands| !commands.is_empty())
+}
+
+/// Keep change requests from a repair reply. Checks the person attested to are
+/// recorded against the original revision by `answers`.
+pub(crate) fn remediation_feedback(request: &Value, note: &str) -> String {
+    static MANUAL_CHECK: OnceLock<Regex> = OnceLock::new();
+    let manual_check = MANUAL_CHECK.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(?:i\s+)?(?:manually\s+)?(?:checked|tested|verified|confirmed)\b")
+            .expect("manual check pattern")
+    });
+    note.split_inclusive(['.', ';', '!', '?', '\n'])
+        .filter(|sentence| {
+            if needs_command_confirmation(request) && confirms_commands(sentence) {
+                return false;
+            }
+            !(manual_check.is_match(sentence)
+                && request["criteria_missing"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|id| affirmed(sentence).iter().any(|s| names_criterion(id, s))))
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// The answers people gave to this run's not-done questions. A reply to "check again" whose
+/// note names a criterion's id records a manual check of it; a note that says "confirm"
+/// allows the commands that question listed, for the commit it named.
+pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
+    let mut stmt = conn.prepare(
+        "SELECT request, response, COALESCE(consumed_by, ''), COALESCE(closed_at, '')
+         FROM bookmarks WHERE workflow_id = ?1 AND gate = ?2 AND subject_id = ?3
+           AND response IS NOT NULL ORDER BY opened_at, attempt",
+    )?;
+    let rows = stmt.query_map(params![wf.workflow_id, GATE, NOT_DONE], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut out = Answers::default();
+    for row in rows {
+        let (request, response, by, at) = row?;
+        if !by_person(&by) {
+            continue;
+        }
+        let request: Value = serde_json::from_str(&request).unwrap_or(Value::Null);
+        let response: Value = serde_json::from_str(&response).unwrap_or(Value::Null);
+        if !matches!(
+            response["decision"].as_str(),
+            Some("request_revision" | "accept" | "check_again")
+        ) {
+            continue;
+        }
+        let note = response["feedback"].as_str().unwrap_or_default();
+        let said = affirmed(note);
+        for id in request["criteria_missing"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if said.iter().any(|s| names_criterion(id, s)) {
+                out.manual.push((id.to_owned(), by.clone(), at.clone()));
+            }
+        }
+        if response["confirm_commands"] == true || confirms_commands(note) {
+            let revision = request["revision"].as_str().unwrap_or_default().to_owned();
+            for digest in request["needs_confirmation"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                out.confirmed.push((revision.clone(), digest.to_owned()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the latest not-done question was answered "stop" (rejected).
+pub(crate) fn confirmed_completion(conn: &Connection, wf: &WorkflowRow) -> Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT consumed_by FROM bookmarks WHERE workflow_id = ?1 AND generation = ?2
+         AND gate = ?3 AND subject_id = ?4 AND json_extract(request, '$.confirm_completion') = 1
+         AND json_extract(response, '$.decision') = 'accept'",
+    )?;
+    let rows = stmt.query_map(
+        params![wf.workflow_id, wf.generation, GATE, NOT_DONE],
+        |r| r.get::<_, String>(0),
+    )?;
+    for row in rows {
+        if by_person(&row?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn declined(conn: &Connection, wf: &WorkflowRow) -> Result<bool> {
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT response FROM bookmarks WHERE workflow_id = ?1 AND gate = ?2 AND subject_id = ?3
+             ORDER BY attempt DESC LIMIT 1",
+            params![wf.workflow_id, GATE, NOT_DONE],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .unwrap_or(None);
+    Ok(last
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .is_some_and(|r| r["decision"] == "reject"))
+}
+
+/// Everything the gates read, measured on this computer.
+#[derive(Debug, Default)]
+pub(crate) struct Inputs<'a> {
+    /// The change is on the base branch (or its merged pull request) and its tests ran there.
+    pub landed: bool,
+    /// The confirmed test (and lint) commands passed on the landed commit.
+    pub tests_passed: bool,
+    /// Tests the runner counted on the landed commit (`None` when its summary is unknown).
+    pub tests_counted: Option<u32>,
+    pub requirements: Option<&'a str>,
+    /// The ask: the original request and the person's messages.
+    pub ask: Vec<&'a str>,
+    /// `git diff -U0 -M <base> <landed>`; `None` when it could not be read.
+    pub diff: Option<&'a str>,
+    /// Files outside test paths that held tests at the base commit.
+    pub base_test_files: Vec<String>,
+    pub answers: Answers,
+    /// The named run commands and what became of each (`passed`, `failed`,
+    /// `needs_confirmation`, `skipped`).
+    pub run_commands: Vec<Value>,
+    /// The exact strings the person asked the program to show or produce, and those of the
+    /// accepted criteria, each with where it comes from ([`crate::asked::exact_to_show`]).
+    pub exact: Vec<(String, String)>,
+    /// The runtime evidence for each of them ([`crate::exact_proof`]); `None` when the
+    /// mutation runs could not be made on this change.
+    pub exact_proofs: Option<Vec<crate::exact_proof::Proof>>,
+}
+
+/// The gates' checks, their local evidence and the counts that may leave it.
+#[derive(Debug)]
+pub(crate) struct Outcome {
+    pub checks: Vec<(DoneGate, std::result::Result<(), String>)>,
+    /// Local only: file names, criteria, commands.
+    pub evidence: Value,
+    /// Counts only: safe for the completion payload and events.
+    pub counts: Value,
+    /// Criteria still without evidence (ids).
+    pub criteria_missing: Vec<String>,
+    /// The criteria the acceptance check measured on the landed change and found without
+    /// evidence. Empty when it could not measure them.
+    pub acceptance_open: Vec<String>,
+}
+
+impl Outcome {
+    /// The gates as completion checks; acceptance names the criteria it found unmet.
+    pub(crate) fn completion_checks(&self) -> Vec<crate::completion::Check> {
+        self.checks
+            .iter()
+            .map(|(id, result)| {
+                let check = crate::completion::Check::new(*id, result.clone());
+                if *id == DoneGate::Acceptance {
+                    check.with_open(self.acceptance_open.clone())
+                } else {
+                    check
+                }
+            })
+            .collect()
+    }
+}
+
+/// Runs the gates over what was measured.
+pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
+    let skipped = || Err::<(), String>(SKIPPED.to_owned());
+    let mut texts: Vec<&str> = inp.ask.clone();
+    if let Some(doc) = inp.requirements {
+        texts.push(doc);
+    }
+    let criteria = inp
+        .requirements
+        .map(acceptance_criteria)
+        .unwrap_or_default();
+    let need = required_new_tests(&texts);
+    let allowed = removal_allowed(&texts);
+    let diff = inp.diff.map(|d| test_diff(d, &inp.base_test_files));
+
+    let (tests_kept, test_count, acceptance, mut missing) = match (&diff, inp.landed) {
+        (Some(d), true) => {
+            let weakened = d.deleted_test_files.len() as u32
+                + d.removed_tests
+                + d.new_skips
+                + d.removed_assertions;
+            let kept = if weakened == 0 || allowed {
+                Ok(())
+            } else {
+                let mut parts = Vec::new();
+                let n = d.deleted_test_files.len();
+                if n > 0 {
+                    parts.push(format!(
+                        "{n} test file{} deleted",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                }
+                if d.removed_tests > 0 {
+                    parts.push(format!(
+                        "{} test{} removed",
+                        d.removed_tests,
+                        if d.removed_tests == 1 { "" } else { "s" }
+                    ));
+                }
+                if d.new_skips > 0 {
+                    parts.push(format!(
+                        "{} test{} newly skipped or focused",
+                        d.new_skips,
+                        if d.new_skips == 1 { "" } else { "s" }
+                    ));
+                }
+                if d.removed_assertions > 0 {
+                    parts.push(format!(
+                        "{} assertion{} removed",
+                        d.removed_assertions,
+                        if d.removed_assertions == 1 { "" } else { "s" }
+                    ));
+                }
+                Err(format!(
+                    "Existing tests were weakened: {}. The requirements do not allow it.",
+                    parts.join(", ")
+                ))
+            };
+            let count = match need {
+                Some(n) if d.added_tests < n => Err(format!(
+                    "The request asks for {n} new test{}; the change adds {}.",
+                    if n == 1 { "" } else { "s" },
+                    d.added_tests
+                )),
+                _ => Ok(()),
+            };
+            let mut missing = Vec::new();
+            for c in &criteria {
+                // A new test whose name names the criterion, in a suite that passed and
+                // whose runner reported the tests it ran.
+                let by_test = inp.tests_passed
+                    && inp.tests_counted.is_some_and(|n| n > 0)
+                    && d.added_cases.iter().any(|l| names_criterion(&c.id, l));
+                let by_hand = inp.answers.manual.iter().any(|(id, _, _)| *id == c.id);
+                if !by_test && !by_hand {
+                    missing.push(c.id.clone());
+                }
+            }
+            let acc = if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "No passing test or recorded manual check for {}.",
+                    missing.join(", ")
+                ))
+            };
+            (kept, count, acc, missing)
+        }
+        (None, true) => {
+            let why = "The landed change could not be read to check its tests.".to_owned();
+            (
+                Err(why.clone()),
+                Err(why.clone()),
+                Err(why),
+                criteria.iter().map(|c| c.id.clone()).collect(),
+            )
+        }
+        _ => (
+            skipped(),
+            skipped(),
+            skipped(),
+            criteria.iter().map(|c| c.id.clone()).collect(),
+        ),
+    };
+    if criteria.is_empty() {
+        missing.clear();
+    }
+    let acceptance_open = if diff.is_some() && inp.landed {
+        missing.clone()
+    } else {
+        Vec::new()
+    };
+
+    // Each asked exact string needs runtime evidence: every change of its literal in the added
+    // code (or, for a string the code builds at run time, in the change's added test lines)
+    // made a test fail that passed on the unchanged commit ([`crate::exact_proof`]).
+    let exact_strings = match (&inp.exact_proofs, inp.landed) {
+        (_, false) => skipped(),
+        _ if inp.exact.is_empty() => Ok(()),
+        (None, true) => Err(
+            "The asked exact strings could not be checked: the change's tests did not run here."
+                .to_owned(),
+        ),
+        (Some(proofs), true) => {
+            use crate::exact_proof::Verdict;
+            let open: Vec<String> = proofs
+                .iter()
+                .filter_map(|p| {
+                    let why = match p.verdict {
+                        Verdict::Proven => return None,
+                        Verdict::NotProven => "no test failed when it was changed",
+                        Verdict::NotFound => {
+                            "neither the change's added code nor its added test lines hold it as written"
+                        }
+                        Verdict::BaselineFailed => {
+                            "the tests did not pass on this commit, so changing it proved nothing"
+                        }
+                    };
+                    Some(format!("{}'s \"{}\" written literally ({why})", p.origin, p.exact))
+                })
+                .collect();
+            if open.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Not shown exact: add an enabled test that asserts the produced output equals or contains {}, so that it fails when any character of the string changes.",
+                    open.join("; ")
+                ))
+            }
+        }
+    };
+
+    let run_command = if !inp.landed {
+        skipped()
+    } else if inp.run_commands.iter().all(|r| r["state"] == "passed") {
+        Ok(())
+    } else if inp.run_commands.iter().any(|r| r["state"] == "missing") {
+        Err("The run command the requirements name is missing from the landed change.".into())
+    } else if inp
+        .run_commands
+        .iter()
+        .any(|r| r["state"] == "needs_confirmation")
+    {
+        Err("The run command the requirements name needs your confirmation before it runs.".into())
+    } else if inp.run_commands.iter().any(|r| r["state"] == "skipped") {
+        Err("The run command the requirements name did not run because the tests failed.".into())
+    } else {
+        Err("The run command the requirements name failed on the landed change.".into())
+    };
+
+    let manual: Vec<Value> = inp
+        .answers
+        .manual
+        .iter()
+        .map(|(id, by, at)| json!({"criterion": id, "by": by, "at": at}))
+        .collect();
+    let covered: Vec<Value> = criteria
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "text": c.text,
+                "evidence": if !missing.contains(&c.id) {
+                    if inp.answers.manual.iter().any(|(id, _, _)| *id == c.id) { "manual" } else { "test" }
+                } else { "none" },
+            })
+        })
+        .collect();
+    let evidence = json!({
+        "criteria": covered,
+        "manual_checks": manual,
+        "required_new_tests": need,
+        "removal_allowed": allowed,
+        "test_diff": diff,
+        "run_commands": inp.run_commands,
+        "exact_proofs": inp.exact_proofs,
+    });
+    let counts = json!({
+        "criteria": criteria.len(),
+        "criteria_without_evidence": missing.len(),
+        "manual_checks": inp.answers.manual.len(),
+        "required_new_tests": need,
+        "added_tests": diff.as_ref().map(|d| d.added_tests),
+        "removed_tests": diff.as_ref().map(|d| d.removed_tests),
+        "deleted_test_files": diff.as_ref().map(|d| d.deleted_test_files.len()),
+        "new_skips": diff.as_ref().map(|d| d.new_skips),
+        "removed_assertions": diff.as_ref().map(|d| d.removed_assertions),
+        "run_commands": inp.run_commands.len(),
+        "tests_counted": inp.tests_counted,
+    });
+    Outcome {
+        checks: vec![
+            (DoneGate::TestsKept, tests_kept),
+            (DoneGate::TestCount, test_count),
+            (DoneGate::Acceptance, acceptance),
+            (DoneGate::ExactStrings, exact_strings),
+            (DoneGate::RunCommand, run_command),
+        ],
+        evidence,
+        counts,
+        criteria_missing: missing,
+        acceptance_open,
+    }
+}
+
+/// "Not done: tests_on_base, acceptance".
+pub(crate) fn not_done_message(failed: &[String]) -> String {
+    if failed.is_empty() {
+        "Not done: completion was not verified".to_owned()
+    } else {
+        format!("Not done: {}", failed.join(", "))
+    }
+}
+
+/// The open work a completion check failed on, as a repair round's trigger: each failing check
+/// ([`failing_checks`]) with the tasks, requested items or criteria it measured as still open.
+/// Null when any failing check did not measure the work: a failed test command or an
+/// unreadable reply says nothing about which work is open, so two such failures cannot show
+/// that a repair round left the same work open.
+pub(crate) fn failure_signature(check: &Value) -> Value {
+    let mut signature = Vec::new();
+    for c in failing_checks(check) {
+        let mut open: Vec<&str> = c["open"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if open.is_empty() {
+            return Value::Null;
+        }
+        open.sort_unstable();
+        signature.push(json!([c["id"], open]));
+    }
+    if signature.is_empty() {
+        return Value::Null;
+    }
+    json!({"open": signature})
+}
+
+/// Holds a run whose completion check did not pass: it waits for the person with a not-done
+/// question instead of completing. The thread, the events and the run's status say
+/// "Not done: <checks>". Returns the Orchestrator's wake-up to dispatch once the transaction
+/// commits ([`crate::orc::run_not_done`]).
+pub(crate) fn hold(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    check: &Value,
+    now: &str,
+) -> Result<Option<String>> {
+    let failures = failing_checks(check);
+    let mut failed: Vec<String> = failures
+        .iter()
+        .filter_map(|c| c["id"].as_str().map(str::to_owned))
+        .collect();
+    if failed.is_empty() {
+        failed.push("ask_completed".into());
+    }
+    // The last repair round ended with the very work open that started it.
+    let signature = failure_signature(check);
+    let repair_stalled = !signature.is_null()
+        && wf
+            .outputs
+            .get("completion_remediation")
+            .is_some_and(|r| r["trigger"] == signature);
+    // No plan is the only failure: no repair round can clear it.
+    let no_plan = failures.len() == 1 && failures[0]["reason"] == NO_PLAN;
+    let mut message = not_done_message(&failed);
+    if repair_stalled {
+        message.push_str(" (the same work is still open after the last repair round)");
+    }
+    let evidence = check.get("verification").cloned().unwrap_or(Value::Null);
+    let local = wf_local_evidence(tx, &wf.workflow_id)?;
+    // The question keeps the commands' digests only; the commands stay in the local evidence.
+    let needs_confirmation: Vec<String> = local["needs_confirmation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok())
+        .map(|argv| argv_digest(&argv))
+        .collect();
+    let criteria_missing = local["criteria_missing"].clone();
+    let attempt: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM bookmarks WHERE workflow_id = ?1 AND gate = ?2 AND subject_id = ?3",
+        params![wf.workflow_id, GATE, NOT_DONE],
+        |r| r.get(0),
+    )?;
+    let revision = local["revision"].as_str().unwrap_or_default().to_owned();
+    let audit = check["audit_id"].as_str().unwrap_or("check").to_owned();
+    let gate = Gate {
+        workflow_id: &wf.workflow_id,
+        generation: wf.generation,
+        gate: GATE,
+        subject_id: NOT_DONE,
+        subject_revision: &audit,
+        attempt: attempt + 1,
+    };
+    let confirm_completion = failed == [DoneGate::DecisionGate.id()];
+    let request = json!({
+        "kind": NOT_DONE,
+        "confirm_completion": confirm_completion,
+        "failed_checks": failed,
+        "revision": revision,
+        "needs_confirmation": needs_confirmation,
+        "criteria_missing": criteria_missing,
+        "counts": evidence["counts"],
+        "repair_stalled": repair_stalled,
+        "no_plan": no_plan,
+    });
+    let (bm, _) = open_bookmark(tx, &gate, &request, "not-done/v1", now)?;
+    let mut summary = if repair_stalled {
+        format!(
+            "{message}. The last repair round left the same tasks, requests or criteria open. Check again re-runs the check without another round; reply with what to change to start one, or stop the run."
+        )
+    } else if no_plan {
+        format!("{message}. Check again re-runs the check; it cannot make a plan.")
+    } else {
+        format!("{message}. Fix the failing checks and check again, or stop the run.")
+    };
+    for check in failures.iter().filter(|c| c["reason"] != SKIPPED) {
+        if let (Some(id), Some(reason)) = (check["id"].as_str(), check["reason"].as_str()) {
+            let reason = tamma_core::redact::sanitize(reason, 240);
+            if !reason.trim().is_empty() {
+                summary.push_str(&format!("\n{id}: {reason}"));
+            }
+        }
+    }
+    if let Some(ids) = criteria_missing.as_array().filter(|a| !a.is_empty()) {
+        let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).collect();
+        summary.push_str(&format!(
+            " If you checked {} by hand, name it in your reply to record the manual check.",
+            ids.join(", ")
+        ));
+    }
+    if !needs_confirmation.is_empty() {
+        let n = needs_confirmation.len();
+        let (s, are, them) = if n == 1 {
+            ("", "is", "it")
+        } else {
+            ("s", "are", "them")
+        };
+        summary.push_str(&format!(
+            " {n} check or run command{s} changed or {are} still waiting for confirmation. The run details list {them}. Choose Confirm and re-check to run {them} for this commit."
+        ));
+    }
+    let task = create_task(
+        tx,
+        &bm.bookmark_id,
+        &NewTask {
+            kind: "escalation",
+            workflow_id: wf.workflow_id.clone(),
+            issue_id: wf.issue_id.clone(),
+            project_id: wf.project_id.clone(),
+            title: message.clone(),
+            summary,
+            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty(), "confirm_completion": confirm_completion, "open": open_work(&failures, &local)}),
+            action_key: crate::completion::COMPLETION_ACTION_KEY.into(),
+            reason: message.clone(),
+            always_escalate: true,
+        },
+        now,
+    )?;
+    let escalation = json!({
+        "code": NOT_DONE,
+        "message": message,
+        "failed_checks": failed,
+        "user_escalation_bookmark": bm.bookmark_id,
+        "task_id": task.task_id,
+    });
+    tx.execute(
+        "UPDATE workflows SET status = 'escalated', escalation = ?2, updated_at = ?3
+         WHERE workflow_id = ?1 AND status = 'running' AND generation = ?4",
+        params![
+            wf.workflow_id,
+            serde_json::to_string(&escalation)?,
+            now,
+            wf.generation
+        ],
+    )?;
+    crate::engine::emit_escalated_event(tx, wf, &task.task_id, &bm.bookmark_id, Some(&message))?;
+    ev(
+        "WORKFLOW.RUN.NOT_DONE",
+        json!({
+            "workflow_id": wf.workflow_id,
+            "project_id": wf.project_id,
+            "origin": crate::engine::run_origin(wf),
+            "status": "escalated",
+            "verdict": check["verdict"],
+            "failed_checks": failed,
+            "task_id": task.task_id,
+        }),
+    )
+    .tag("workflowId", &wf.workflow_id)
+    .tag("projectId", &wf.project_id)
+    .emit(tx)?;
+    // A scheduled occurrence ends here, as not done (its schedule may run again).
+    if let Some(occ) = &wf.occurrence_id {
+        // The run is bound to its occurrence here too: a synchronous dispatch that is held
+        // before it returns no longer finds the occurrence `claimed` to bind it.
+        tx.execute(
+            "UPDATE occurrences SET state = 'not_done', workflow_id = COALESCE(workflow_id, ?3),
+               updated_at = ?2 WHERE occurrence_id = ?1",
+            params![occ, now, wf.workflow_id],
+        )?;
+    }
+    crate::orc::run_not_done(tx, wf, &message, now)
+}
+
+/// Who decides on a run held by [`hold_for_orchestrator`]: the escalation's `decides`.
+pub(crate) const ORCHESTRATOR: &str = "orchestrator";
+
+/// Holds a run whose completion check did not pass. When the only failing check is
+/// `exact_strings` (its repair round did not add the exact tests) on a run the Orchestrator
+/// is responsible for, the Orchestrator decides whether the person is needed
+/// ([`hold_for_orchestrator`]); anything else waits for the person ([`hold`]), and so does a
+/// scheduled occurrence, which ends as not done there. Returns the
+/// Orchestrator's wake-up to dispatch once the transaction commits.
+pub(crate) fn hold_not_done(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    check: &Value,
+    now: &str,
+) -> Result<Option<String>> {
+    if orchestrator_decides(wf, check) {
+        hold_for_orchestrator(tx, wf, check, now).map(Some)
+    } else {
+        hold(tx, wf, check, now)
+    }
+}
+
+/// Whether `wf` is held for the Orchestrator's decision ([`hold_for_orchestrator`]). Nothing
+/// a drive does changes its diff, so a drive leaves it as it is: it is not checked again.
+pub(crate) fn held_for_orchestrator(wf: &WorkflowRow) -> bool {
+    wf.status == "escalated"
+        && wf.escalation.as_ref().map(|e| &e["decides"]) == Some(&json!(ORCHESTRATOR))
+}
+
+/// Whether a not-done `check` on `wf` goes to the Orchestrator alone (see [`hold_not_done`]).
+fn orchestrator_decides(wf: &WorkflowRow, check: &Value) -> bool {
+    let failures = failing_checks(check);
+    !failures.is_empty()
+        && failures
+            .iter()
+            .all(|c| c["id"] == DoneGate::ExactStrings.id())
+        && crate::orc::orc_run(wf)
+        && wf.occurrence_id.is_none()
+}
+
+/// Holds a run not done for the Orchestrator alone: no card goes to the person. The run's
+/// status is `escalated` with an escalation that names the Orchestrator as the one who
+/// decides; it never completes. The Orchestrator is woken (`run.not_done`) to decide whether
+/// the person is needed: `workflow.ask_person` gives them the not-done question
+/// ([`ask_person`]). Returns the wake-up.
+fn hold_for_orchestrator(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    check: &Value,
+    now: &str,
+) -> Result<String> {
+    let failed = vec![DoneGate::ExactStrings.id().to_owned()];
+    let message = not_done_message(&failed);
+    let reason = failing_checks(check)
+        .first()
+        .and_then(|c| c["reason"].as_str())
+        .map(|r| tamma_core::redact::sanitize(r, 600))
+        .unwrap_or_default();
+    let escalation = json!({
+        "code": NOT_DONE,
+        "message": message,
+        "failed_checks": failed,
+        "decides": ORCHESTRATOR,
+    });
+    tx.execute(
+        "UPDATE workflows SET status = 'escalated', escalation = ?2, updated_at = ?3
+         WHERE workflow_id = ?1 AND status = 'running' AND generation = ?4",
+        params![
+            wf.workflow_id,
+            serde_json::to_string(&escalation)?,
+            now,
+            wf.generation
+        ],
+    )?;
+    ev(
+        "WORKFLOW.RUN.NOT_DONE",
+        json!({
+            "workflow_id": wf.workflow_id,
+            "project_id": wf.project_id,
+            "origin": crate::engine::run_origin(wf),
+            "status": "escalated",
+            "verdict": check["verdict"],
+            "failed_checks": failed,
+            "task_id": Value::Null,
+            "decides": ORCHESTRATOR,
+        }),
+    )
+    .tag("workflowId", &wf.workflow_id)
+    .tag("projectId", &wf.project_id)
+    .emit(tx)?;
+    crate::orc::run_held_for_orchestrator(tx, wf, &message, &reason, now)
+}
+
+/// `workflow.ask_person`: the Orchestrator decided the person is needed on a run held for it
+/// ([`hold_for_orchestrator`]). The run is held for the person as any not-done run is
+/// ([`hold`]): their not-done question, with the failing check and its reason.
+pub(crate) fn ask_person(tx: &Connection, workflow_id: &str, now: &str) -> Result<Value> {
+    let wf = crate::engine::load_workflow(tx, workflow_id)?;
+    if !held_for_orchestrator(&wf) {
+        return Err(crate::error::WorkflowError::invalid(
+            "This run is not waiting on the Orchestrator's decision.",
+        ));
+    }
+    let check = wf.outputs["completion_check"].clone();
+    tx.execute(
+        "UPDATE workflows SET status = 'running', escalation = NULL WHERE workflow_id = ?1",
+        [workflow_id],
+    )?;
+    let wf = crate::engine::load_workflow(tx, workflow_id)?;
+    hold(tx, &wf, &check, now)?;
+    // The Orchestrator asked for this: its own wake-up about the card is only noted.
+    tx.execute(
+        "UPDATE orc_messages SET state = 'noted'
+         WHERE correlation_id = ?1 AND channel = 'trigger' AND kind = 'run.not_done' AND state = 'recorded'",
+        [workflow_id],
+    )?;
+    let task = crate::engine::load_workflow(tx, workflow_id)?
+        .escalation
+        .map_or(Value::Null, |e| e["task_id"].clone());
+    Ok(json!({"workflow_id": workflow_id, "status": "escalated", "task_id": task}))
+}
+
+/// The work each failing check found still open, as the person reads it, by check id: the
+/// unfinished plan tasks by name, the items still requested in their words, and each criterion
+/// without evidence with its wording (`AC-2: Admins receive the file by mail`). The card lists
+/// them instead of ids. This computer's task inbox carries it (Tamma Desktop, and the
+/// Orchestrator's `task.inbox` tool, which already reads the requirements these criteria come
+/// from). Events do not ([`crate::tasks`]). tammad's Saqr executor strips it from a paired
+/// computer's inbox and answer, and from the raw tool results of that computer's chat; the
+/// Orchestrator's reply text may still restate it. The question's summary names the plan tasks
+/// and requests too, and the criteria's wording is in the requirements document, which a paired
+/// computer that can read documents reads whole; run and inbox results do not carry the wording.
+fn open_work(failures: &[&Value], local: &Value) -> Value {
+    let wording: BTreeMap<&str, &str> = local["criteria"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((c["id"].as_str()?, c["text"].as_str()?.trim())))
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
+    let mut open = serde_json::Map::new();
+    for check in failures {
+        let Some(id) = check["id"].as_str() else {
+            continue;
+        };
+        let items: Vec<String> = check["open"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|item| match wording.get(item) {
+                Some(text) if id == DoneGate::Acceptance.id() => {
+                    format!("{item}: {}", tamma_core::redact::sanitize(text, 240))
+                }
+                _ => item.to_owned(),
+            })
+            .collect();
+        if !items.is_empty() {
+            open.insert(id.to_owned(), json!(items));
+        }
+    }
+    Value::Object(open)
+}
+
+fn wf_local_evidence(tx: &Connection, workflow_id: &str) -> Result<Value> {
+    let raw: Option<String> = tx.query_row(
+        "SELECT json_extract(outputs, '$.done_evidence') FROM workflows WHERE workflow_id = ?1",
+        [workflow_id],
+        |r| r.get(0),
+    )?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null))
+}
+
+/// Resume through the same repair path for a card response and `workflow.resume`.
+pub(crate) fn resume(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    bookmark: &crate::tasks::Bookmark,
+    principal: &str,
+    feedback: Option<&str>,
+    force_retest: bool,
+    now: &str,
+) -> Result<()> {
+    let request = &bookmark.request;
+    let response = crate::tasks::get_bookmark(tx, &bookmark.bookmark_id)?
+        .and_then(|bm| bm.response)
+        .unwrap_or_default();
+    let gates: Vec<_> = failed_gates(request).collect();
+    // Evidence explicitly supplied by the person is valid for the existing revision.
+    // Keep it and run verification on that revision before considering a code change.
+    let confirms = needs_command_confirmation(request)
+        && (response["confirm_commands"] == true || feedback.is_some_and(confirms_commands));
+    let manual = gates == [DoneGate::Acceptance]
+        && feedback.is_some_and(|note| {
+            !note.trim().is_empty() && remediation_feedback(request, note).is_empty()
+        });
+    let confirms_done = gates == [DoneGate::DecisionGate] && response["decision"] == "accept";
+    let waiting_to_land = gates.contains(&DoneGate::Landed)
+        && wf
+            .outputs
+            .get("completion_check")
+            .is_some_and(|c| c["verdict"] == "ready_to_merge");
+    let visual_resolved = gates == [DoneGate::VisualVerify]
+        && wf.outputs.contains_key("visual_verify")
+        && crate::visual_verify::completion_blocker(wf).is_none();
+    let verification = confirms || manual || confirms_done || waiting_to_land || visual_resolved;
+    // After a round that left the same work open, only the person's own direction starts
+    // another. No plan on record is no work for a repair round at all.
+    let stalled = request["no_plan"] == true
+        || (request["repair_stalled"] == true
+            && feedback.is_none_or(|note| remediation_feedback(request, note).is_empty()));
+    if by_person(principal)
+        && !verification
+        && !stalled
+        && crate::engine::start_completion_remediation(tx, wf, bookmark, feedback, now)?
+    {
+        return Ok(());
+    }
+    let sql = if force_retest
+        || confirms
+        || gates.iter().any(|gate| {
+            matches!(
+                gate,
+                DoneGate::TestsOnBase
+                    | DoneGate::TestsOnHead
+                    | DoneGate::TestCount
+                    | DoneGate::RunCommand
+            )
+        }) {
+        "UPDATE workflows SET outputs = json_remove(outputs, '$.completion_check', '$.completion_test_cache') WHERE workflow_id = ?1"
+    } else {
+        "UPDATE workflows SET outputs = json_remove(outputs, '$.completion_check') WHERE workflow_id = ?1"
+    };
+    tx.execute(sql, [&wf.workflow_id])?;
+    Ok(())
+}
+
+pub(crate) fn release(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    principal: &str,
+    feedback: Option<&str>,
+    force_retest: bool,
+    now: &str,
+) -> Result<bool> {
+    // A run held for the Orchestrator's decision is released only through
+    // `workflow.ask_person` or new work, never by a check-again or resume.
+    if held_for_orchestrator(wf) {
+        return Ok(false);
+    }
+    let Some(esc) = wf.escalation.as_ref().filter(|e| e["code"] == NOT_DONE) else {
+        return Ok(false);
+    };
+    if wf.status != "escalated" {
+        return Ok(false);
+    }
+    let bm = esc["user_escalation_bookmark"]
+        .as_str()
+        .map(|id| crate::tasks::get_bookmark(tx, id))
+        .transpose()?
+        .flatten();
+    if let Some(bm) = &bm {
+        crate::tasks::consume_bookmark(
+            tx,
+            &bm.bookmark_id,
+            principal,
+            &json!({"decision": "check_again", "feedback": feedback, "by": principal}),
+            now,
+        )?;
+        crate::tasks::cancel_task_for_bookmark(tx, &bm.bookmark_id, now)?;
+    }
+    tx.execute(
+        "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2 WHERE workflow_id = ?1",
+        params![wf.workflow_id, now],
+    )?;
+    if let Some(bm) = &bm {
+        resume(tx, wf, bm, principal, feedback, force_retest, now)?;
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run held for the Orchestrator's decision is not released by a check-again or resume:
+    /// it stays held, with nothing changed.
+    #[test]
+    fn a_run_held_for_the_orchestrator_is_not_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let definition = crate::engine::definition("adl.plan").unwrap();
+        let graph = serde_json::to_string(&definition.stages).unwrap();
+        let escalation = json!({"code": NOT_DONE, "decides": ORCHESTRATOR});
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params, graph,
+                accepted, outputs, escalation, created_at, updated_at)
+             VALUES ('wf-held', 'adl.plan', 1, 'T-1', 'proj', 'test', 'escalated', ?1, 0, 0, '{}',
+                ?2, '{}', '{}', ?3, '2026-01-01', '2026-01-01')",
+            params![definition.stages.len(), graph, escalation.to_string()],
+        )
+        .unwrap();
+        let wf = crate::engine::load_workflow(&conn, "wf-held").unwrap();
+        assert!(held_for_orchestrator(&wf));
+        assert!(!release(&conn, &wf, "local:test", None, false, "2026-01-02").unwrap());
+        let after = crate::engine::load_workflow(&conn, "wf-held").unwrap();
+        assert_eq!(after.status, "escalated");
+        assert_eq!(after.escalation, Some(escalation));
+    }
+
+    #[test]
+    fn every_done_gate_rewinds_work_for_check_again_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let definition = crate::engine::definition("adl.plan").unwrap();
+        let graph = serde_json::to_string(&definition.stages).unwrap();
+        for &gate in DoneGate::ALL {
+            let expected = match gate {
+                DoneGate::EndState | DoneGate::Landed | DoneGate::BranchPushed => {
+                    RepairRoute::FinishStages
+                }
+                DoneGate::NothingWaiting | DoneGate::DecisionGate => RepairRoute::ResolveDecision,
+                DoneGate::Review => RepairRoute::AddressReview,
+                DoneGate::Tasks
+                | DoneGate::AskCompleted
+                | DoneGate::TestsOnBase
+                | DoneGate::TestsOnHead
+                | DoneGate::TestsKept
+                | DoneGate::TestCount
+                | DoneGate::Acceptance
+                | DoneGate::ExactStrings
+                | DoneGate::RunCommand
+                | DoneGate::VisualVerify
+                | DoneGate::Premerge
+                | DoneGate::BaseCurrent => RepairRoute::Revise,
+            };
+            assert_eq!(gate.repair().0, expected);
+            for (command, feedback) in [
+                ("request_revision", None),
+                ("request_revision", Some("Keep the examples.")),
+                ("resume", None),
+            ] {
+                let workflow_id = format!("{}-{command}-{}", gate.id(), feedback.is_some());
+                let check = json!({"verdict": "not_finished", "checks": [{
+                    "id": gate.id(), "ok": false, "reason": "Original test evidence"
+                }]});
+                conn.execute(
+                    "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                        project_id, correlation_id, status, stage_index, generation, dry_run, params, graph,
+                        accepted, outputs, created_at, updated_at)
+                     VALUES (?1, 'adl.plan', 1, 'T-1', 'proj', 'test', 'running', ?2, 0, 0, '{}',
+                        ?3, '{}', ?4, '2026-01-01', '2026-01-01')",
+                    params![workflow_id, definition.stages.len(), graph, json!({"completion_check": check}).to_string()],
+                ).unwrap();
+                let bookmark_gate = Gate {
+                    workflow_id: &workflow_id,
+                    generation: 0,
+                    gate: GATE,
+                    subject_id: NOT_DONE,
+                    subject_revision: "check",
+                    attempt: 1,
+                };
+                let (bookmark, _) = open_bookmark(
+                    &conn,
+                    &bookmark_gate,
+                    &json!({"failed_checks": [gate.id()]}),
+                    "not-done/v1",
+                    "2026-01-01",
+                )
+                .unwrap();
+                if command == "resume" {
+                    conn.execute("UPDATE workflows SET status = 'escalated', escalation = ?2 WHERE workflow_id = ?1",
+                        params![workflow_id, json!({"code": NOT_DONE, "user_escalation_bookmark": bookmark.bookmark_id}).to_string()]).unwrap();
+                    let wf = crate::engine::load_workflow(&conn, &workflow_id).unwrap();
+                    assert!(
+                        release(&conn, &wf, "local:test", feedback, false, "2026-01-01").unwrap()
+                    );
+                } else {
+                    crate::tasks::consume_bookmark(
+                        &conn,
+                        &bookmark.bookmark_id,
+                        "local:test",
+                        &json!({"decision": command, "feedback": feedback}),
+                        "2026-01-01",
+                    )
+                    .unwrap();
+                    let wf = crate::engine::load_workflow(&conn, &workflow_id).unwrap();
+                    resume(
+                        &conn,
+                        &wf,
+                        &bookmark,
+                        "local:test",
+                        feedback,
+                        false,
+                        "2026-01-01",
+                    )
+                    .unwrap();
+                }
+                let wf = crate::engine::load_workflow(&conn, &workflow_id).unwrap();
+                assert_eq!(
+                    wf.graph[wf.stage_index].id(),
+                    "plan",
+                    "{gate:?} via {command}"
+                );
+                assert_eq!(wf.generation, 1);
+                let repair = &wf.outputs["completion_remediation"]["repair"];
+                assert_eq!(repair["issues"][0]["description"], "Original test evidence");
+                assert_eq!(repair["issues"][0]["proposedAction"], gate.repair().1);
+                if let Some(feedback) = feedback {
+                    assert_eq!(repair[crate::ports::PERSON_FEEDBACK], feedback);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remediation_feedback_keeps_changes_and_leaves_confirmations_to_the_done_gates() {
+        let request = json!({"needs_confirmation": ["cmd-digest"], "criteria_missing": ["AC-1"]});
+        assert_eq!(remediation_feedback(&request, "\n  "), "");
+        assert_eq!(
+            remediation_feedback(&request, "I confirm the command. I checked AC-1 by hand."),
+            ""
+        );
+        assert_eq!(
+            remediation_feedback(
+                &request,
+                "I confirm the command. I checked AC-1 by hand. Keep the original error text."
+            ),
+            "Keep the original error text."
+        );
+        assert_eq!(
+            remediation_feedback(&request, "Fix AC-1. Keep the original error text."),
+            "Fix AC-1. Keep the original error text."
+        );
+    }
+
+    const DOC: &str = "# Requirements\n\n## What is being built\n\nCSV export\n\n## Acceptance criteria\n\n- AC-1: A CSV downloads\n- AC-2: Given admins, when they export, then a file arrives.\n\n## Out of scope\n\n- PDF\n";
+
+    fn diff(file: &str, deleted: bool, added: &[&str], removed: &[&str]) -> String {
+        let mut d = format!("diff --git a/{file} b/{file}\n");
+        if deleted {
+            d.push_str("deleted file mode 100644\n");
+        }
+        d.push_str(&format!("--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n"));
+        for r in removed {
+            d.push_str(&format!("-{r}\n"));
+        }
+        for a in added {
+            d.push_str(&format!("+{a}\n"));
+        }
+        d
+    }
+
+    fn inputs<'a>(diff: &'a str, ask: &'a str, doc: Option<&'a str>) -> Inputs<'a> {
+        Inputs {
+            landed: true,
+            tests_passed: true,
+            tests_counted: Some(4),
+            requirements: doc,
+            ask: vec![ask],
+            diff: Some(diff),
+            ..Default::default()
+        }
+    }
+
+    fn check<'o>(o: &'o Outcome, id: &str) -> &'o std::result::Result<(), String> {
+        &o.checks.iter().find(|(c, _)| c.id() == id).unwrap().1
+    }
+
+    #[test]
+    fn a_plan_maps_every_criterion_to_a_test_named_with_its_id() {
+        let codes = |plan: Value| -> Vec<(String, String)> {
+            plan_acceptance_violations(DOC, &plan)
+                .into_iter()
+                .map(|v| (v.code, v.pointer))
+                .collect()
+        };
+        let mapped = json!({"acceptanceTests": [
+            {"criterion": "AC-1", "test": "ac1_csv_downloads"},
+            {"criterion": "AC-2", "test": "test_ac_2_admins_get_mail"},
+        ]});
+        assert!(codes(mapped).is_empty());
+        // No mapping at all: each criterion is missing its test.
+        assert_eq!(
+            codes(json!({})),
+            [
+                (
+                    "PLAN.ACCEPTANCE_TEST_MISSING".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+                (
+                    "PLAN.ACCEPTANCE_TEST_MISSING".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+            ]
+        );
+        // A test not named with its criterion's id, and a criterion the requirements lack.
+        let wrong = json!({"acceptanceTests": [
+            {"criterion": "AC-1", "test": "csv_downloads"},
+            {"criterion": "AC-2", "test": "ac2_mail"},
+            {"criterion": "AC-9", "test": "ac9_pdf"},
+        ]});
+        assert_eq!(
+            codes(wrong),
+            [
+                (
+                    "PLAN.ACCEPTANCE_TEST_UNNAMED".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+                (
+                    "PLAN.UNKNOWN_CRITERION".to_owned(),
+                    "/acceptanceTests/2/criterion".to_owned()
+                ),
+            ]
+        );
+        // Requirements without criteria ask nothing of the plan.
+        assert!(plan_acceptance_violations("# Requirements\n", &json!({})).is_empty());
+        let missing = &plan_acceptance_violations(DOC, &json!({}))[0];
+        assert!(missing.repairable);
+        assert!(
+            missing.message.contains("\"test\": \"ac1_…\""),
+            "{}",
+            missing.message
+        );
+        // Ids that differ only in punctuation stay apart: one entry covers one criterion.
+        let twins = "# Requirements\n\n## Acceptance criteria\n\n- AC-1: A CSV downloads\n- AC_1: A PDF downloads\n";
+        let one = plan_acceptance_violations(
+            twins,
+            &json!({"acceptanceTests": [{"criterion": "AC-1", "test": "ac1_csv"}]}),
+        );
+        assert_eq!(
+            one.iter().map(|v| v.code.as_str()).collect::<Vec<_>>(),
+            ["PLAN.ACCEPTANCE_TEST_MISSING"]
+        );
+        assert!(one[0].message.contains("AC_1"), "{}", one[0].message);
+    }
+
+    #[test]
+    fn criteria_are_read_from_the_document() {
+        let c = acceptance_criteria(DOC);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].id, "AC-1");
+        assert_eq!(c[1].id, "AC-2");
+        assert!(c[1].text.starts_with("Given admins"));
+        assert!(acceptance_criteria("## Acceptance criteria\n\n- None\n").is_empty());
+        let unnamed =
+            acceptance_criteria("## Acceptance criteria\n- AC: one\n- AC: two\n- plain\n");
+        let ids: Vec<&str> = unnamed.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["AC-1", "AC-2", "AC-3"]);
+    }
+
+    #[test]
+    fn a_criterion_is_named_in_test_code() {
+        assert!(names_criterion("AC-1", "fn ac1_csv_downloads() {"));
+        assert!(names_criterion(
+            "AC-1",
+            "it(\"AC-1 downloads a CSV\", () => {"
+        ));
+        assert!(names_criterion("AC-1", "def test_ac_1_downloads():"));
+        assert!(!names_criterion("AC-1", "fn ac10_other() {"));
+        assert!(!names_criterion("AC-1", "fn fact1() {"));
+    }
+
+    #[test]
+    fn test_counts_come_from_the_words_of_the_ask() {
+        assert_eq!(required_new_tests(&["Fix it and add 3 tests."]), Some(3));
+        assert_eq!(
+            required_new_tests(&["Write two unit tests for paging"]),
+            Some(2)
+        );
+        assert_eq!(required_new_tests(&["Add tests for the parser"]), Some(1));
+        assert_eq!(
+            required_new_tests(&["Fix pagination and add regression test"]),
+            Some(1)
+        );
+        assert_eq!(
+            required_new_tests(&["add at least 5 new integration tests"]),
+            Some(5)
+        );
+        assert_eq!(required_new_tests(&["Fix the paging bug."]), None);
+        assert_eq!(required_new_tests(&["Add the test runner to CI"]), None);
+        assert_eq!(required_new_tests(&["Add a test file for later"]), None);
+        assert_eq!(required_new_tests(&["Add tests to CI"]), None);
+        assert_eq!(
+            required_new_tests(&["add the tests into the pipeline"]),
+            None
+        );
+    }
+
+    #[test]
+    fn removal_must_be_allowed_in_so_many_words() {
+        assert!(removal_allowed(&["Remove the flaky legacy tests."]));
+        assert!(removal_allowed(&["The old snapshot tests may be deleted."]));
+        assert!(!removal_allowed(&["Do not remove any tests."]));
+        assert!(!removal_allowed(&["Fix the export."]));
+        assert!(!removal_allowed(&[
+            "Remove old retry logic and update tests"
+        ]));
+        assert!(removal_allowed(&["Delete the old snapshot tests."]));
+    }
+
+    #[test]
+    fn tests_kept_passes_for_added_tests_and_fails_for_each_weakening() {
+        let ok = diff(
+            "tests/export.rs",
+            false,
+            &["#[test]", "fn ac1_downloads() { assert!(csv()); }"],
+            &[],
+        );
+        let o = evaluate(&inputs(&ok, "Export CSV", None));
+        assert_eq!(check(&o, "tests_kept"), &Ok(()));
+
+        let deleted = diff(
+            "tests/old.rs",
+            true,
+            &[],
+            &["#[test]", "fn a() { assert!(x()); }"],
+        );
+        let o = evaluate(&inputs(&deleted, "Export CSV", None));
+        let err = check(&o, "tests_kept").clone().unwrap_err();
+        assert!(
+            err.contains("1 test file deleted") && !err.contains("old.rs"),
+            "{err}"
+        );
+
+        let removed = diff("tests/a.rs", false, &[], &["#[test]", "fn gone() {}"]);
+        let err = check(&evaluate(&inputs(&removed, "x", None)), "tests_kept")
+            .clone()
+            .unwrap_err();
+        assert!(err.contains("1 test removed"), "{err}");
+
+        for skip in [
+            "#[ignore]",
+            "it.skip('a', () => {})",
+            "xit('a', () => {})",
+            "it.only('a', () => {})",
+        ] {
+            let d = diff("tests/a.test.ts", false, &[skip], &[]);
+            let err = check(&evaluate(&inputs(&d, "x", None)), "tests_kept")
+                .clone()
+                .unwrap_err();
+            assert!(err.contains("newly skipped"), "{skip}: {err}");
+        }
+
+        let weakened = diff(
+            "tests/a.rs",
+            false,
+            &["    let _ = total();"],
+            &["    assert_eq!(total(), 3);"],
+        );
+        let err = check(&evaluate(&inputs(&weakened, "x", None)), "tests_kept")
+            .clone()
+            .unwrap_err();
+        assert!(err.contains("1 assertion removed"), "{err}");
+
+        // Moved assertions and a replaced one are kept.
+        let moved = diff(
+            "tests/a.rs",
+            false,
+            &["    assert_eq!(total(),   3);"],
+            &["    assert_eq!(total(), 3);"],
+        );
+        assert_eq!(
+            check(&evaluate(&inputs(&moved, "x", None)), "tests_kept"),
+            &Ok(())
+        );
+
+        // Allowed by the requirements: flagged in the evidence, not blocking.
+        let o = evaluate(&inputs(&deleted, "Remove the obsolete old tests.", None));
+        assert_eq!(check(&o, "tests_kept"), &Ok(()));
+        assert_eq!(o.counts["deleted_test_files"], 1);
+        assert_eq!(o.evidence["removal_allowed"], true);
+    }
+
+    #[test]
+    fn in_file_rust_tests_count_and_a_renamed_file_is_not_deleted() {
+        let d = diff(
+            "src/lib.rs",
+            false,
+            &["    #[test]", "    fn adds() { assert_eq!(add(1, 1), 2); }"],
+            &[],
+        );
+        let t = test_diff(&d, &[]);
+        assert_eq!(t.added_tests, 1);
+        let renamed = "diff --git a/tests/a.rs b/tests/b.rs\nsimilarity index 100%\nrename from tests/a.rs\nrename to tests/b.rs\n";
+        assert!(test_diff(renamed, &[]).deleted_test_files.is_empty());
+    }
+
+    #[test]
+    fn test_count_is_measured_from_the_diff() {
+        let two = diff(
+            "tests/a.rs",
+            false,
+            &["#[test]", "fn a() {}", "#[test]", "fn b() {}"],
+            &[],
+        );
+        let o = evaluate(&inputs(&two, "Fix it and add 2 tests", None));
+        assert_eq!(check(&o, "test_count"), &Ok(()));
+        let o = evaluate(&inputs(&two, "Fix it and add 3 tests", None));
+        let err = check(&o, "test_count").clone().unwrap_err();
+        assert!(
+            err.contains("asks for 3 new tests") && err.contains("adds 2"),
+            "{err}"
+        );
+        // Nothing asked: nothing to count.
+        let none = diff("src/lib.rs", false, &["pub fn f() {}"], &[]);
+        assert_eq!(
+            check(&evaluate(&inputs(&none, "Fix it", None)), "test_count"),
+            &Ok(())
+        );
+    }
+
+    #[test]
+    fn every_criterion_needs_a_passing_test_or_a_manual_check() {
+        let both = diff(
+            "tests/export.rs",
+            false,
+            &[
+                "#[test]",
+                "fn ac1_downloads() {}",
+                "#[test]",
+                "fn ac_2_admin_file() {}",
+            ],
+            &[],
+        );
+        let o = evaluate(&inputs(&both, "Export", Some(DOC)));
+        assert_eq!(check(&o, "acceptance"), &Ok(()));
+        assert_eq!(o.counts["criteria"], 2);
+
+        let one = diff(
+            "tests/export.rs",
+            false,
+            &["#[test]", "fn ac1_downloads() {}"],
+            &[],
+        );
+        let o = evaluate(&inputs(&one, "Export", Some(DOC)));
+        let err = check(&o, "acceptance").clone().unwrap_err();
+        assert!(err.contains("AC-2") && !err.contains("AC-1"), "{err}");
+        assert_eq!(o.criteria_missing, ["AC-2"]);
+
+        // A failing suite proves nothing.
+        let mut failing = inputs(&both, "Export", Some(DOC));
+        failing.tests_passed = false;
+        assert!(check(&evaluate(&failing), "acceptance").is_err());
+
+        // A person's recorded manual check counts.
+        let mut manual = inputs(&one, "Export", Some(DOC));
+        manual
+            .answers
+            .manual
+            .push(("AC-2".into(), "local-uid:1".into(), "t".into()));
+        let o = evaluate(&manual);
+        assert_eq!(check(&o, "acceptance"), &Ok(()));
+        assert_eq!(o.evidence["criteria"][1]["evidence"], "manual");
+
+        // No approved requirements: nothing to cover.
+        assert_eq!(
+            check(&evaluate(&inputs(&one, "Export", None)), "acceptance"),
+            &Ok(())
+        );
+    }
+
+    #[test]
+    fn run_commands_are_named_checked_and_confirmed() {
+        let scripts = package_scripts(Some(
+            r#"{"scripts":{"test":"vitest","deploy:local":"sh d.sh","start":"node s.js","smoke":"node smoke.js"}}"#,
+        ));
+        assert_eq!(
+            named_run_scripts(
+                &["Then run `deploy:local` and `start`, and pnpm run smoke."],
+                &scripts
+            ),
+            ["deploy:local", "smoke"]
+        );
+        assert!(named_run_scripts(&["Run `test`."], &scripts).is_empty());
+        let base = package_scripts(Some(r#"{"scripts":{"deploy:local":"sh d.sh"}}"#));
+        let argv = |s: &str| -> Vec<String> { s.split(' ').map(str::to_owned).collect() };
+        assert!(!command_changed(
+            &argv("pnpm run deploy:local"),
+            &base,
+            &scripts,
+            &[]
+        ));
+        assert!(
+            command_changed(&argv("pnpm run smoke"), &base, &scripts, &[]),
+            "new in this change"
+        );
+        assert_eq!(manager_for(&["pnpm-lock.yaml"], None), "pnpm");
+        assert_eq!(
+            manager_for(&[], Some(r#"{"packageManager":"yarn@4.1.0"}"#)),
+            "yarn"
+        );
+
+        let d = diff("src/a.ts", false, &["x"], &[]);
+        let mut inp = inputs(&d, "x", None);
+        inp.run_commands = vec![json!({"state": "passed"})];
+        assert_eq!(check(&evaluate(&inp), "run_command"), &Ok(()));
+        inp.run_commands = vec![json!({"state": "failed", "exit_code": 2})];
+        assert!(check(&evaluate(&inp), "run_command")
+            .clone()
+            .unwrap_err()
+            .contains("failed"));
+        inp.run_commands = vec![json!({"state": "needs_confirmation"})];
+        assert!(check(&evaluate(&inp), "run_command")
+            .clone()
+            .unwrap_err()
+            .contains("confirmation"));
+        // A named script the change deleted fails, it does not drop out of the gate.
+        inp.run_commands = vec![json!({"state": "missing"})];
+        assert!(check(&evaluate(&inp), "run_command")
+            .clone()
+            .unwrap_err()
+            .contains("missing"));
+    }
+
+    #[test]
+    fn a_check_runs_changed_code_when_its_script_args_or_files_changed() {
+        let argv = |s: &str| -> Vec<String> { s.split(' ').map(str::to_owned).collect() };
+        let base = package_scripts(Some(
+            r#"{"scripts":{"test":"vitest run","smoke":"node scripts/smoke.js"}}"#,
+        ));
+        let edited = package_scripts(Some(
+            r#"{"scripts":{"test":"exit 0","smoke":"node scripts/smoke.js"}}"#,
+        ));
+        let none: &[String] = &[];
+        // Extra arguments do not hide an edited script.
+        assert!(command_changed(
+            &argv("npm run test -- --ci"),
+            &base,
+            &edited,
+            none
+        ));
+        // Windows launchers and the other ecosystems' definition files.
+        assert!(command_changed(&argv("npm.cmd test"), &base, &edited, none));
+        for (cmd, file) in [
+            ("make test", "Makefile"),
+            ("cargo test", "build.rs"),
+            ("cargo test", "Cargo.toml"),
+            ("tox", "tox.ini"),
+            ("pytest", "tests/conftest.py"),
+            ("python -m pytest", "pyproject.toml"),
+            ("gradle test", "build.gradle.kts"),
+            ("mvn test", "pom.xml"),
+            ("swift test", "Package.swift"),
+            ("bundle exec rake test", "Rakefile"),
+            ("deno test", "deno.json"),
+            ("mix test", "mix.exs"),
+            ("bun test", "bunfig.toml"),
+            ("pnpm.cmd test", ".npmrc"),
+        ] {
+            assert!(
+                command_changed(&argv(cmd), &base, &base, &[file.to_owned()]),
+                "{cmd} after {file} changed"
+            );
+        }
+        assert!(!command_changed(
+            &argv("cargo test"),
+            &base,
+            &base,
+            &["src/lib.rs".to_owned()]
+        ));
+        assert!(command_changed(&argv("npm test"), &base, &edited, none));
+        assert!(!command_changed(&argv("npm test"), &base, &base, none));
+        // An unchanged script entry that runs a file the change edited.
+        let smoke = ["scripts/smoke.js".to_owned()];
+        assert!(command_changed(
+            &argv("npm run smoke"),
+            &base,
+            &base,
+            &smoke
+        ));
+        // A command naming a changed file, and the package manager's settings.
+        assert!(command_changed(
+            &argv("node verify.js"),
+            &base,
+            &base,
+            &["verify.js".to_owned()]
+        ));
+        assert!(command_changed(
+            &argv("npm test"),
+            &base,
+            &base,
+            &[".npmrc".to_owned()]
+        ));
+        // Not a script and no changed file named: the pinned checks judge it.
+        assert!(!command_changed(
+            &argv("cargo test"),
+            &base,
+            &base,
+            &["src/lib.rs".to_owned()]
+        ));
+        assert!(!command_changed(&argv("yarn jest"), &base, &base, none));
+    }
+
+    #[test]
+    fn a_note_counts_only_what_it_says_affirmatively() {
+        assert!(affirmed("I did not check AC-1 and cannot confirm the script").is_empty());
+        assert!(affirmed("I haven't confirmed it.").is_empty());
+        let said = affirmed("I checked AC-2 by hand. I did not check AC-1.");
+        assert!(said.iter().any(|s| names_criterion("AC-2", s)));
+        assert!(!said.iter().any(|s| names_criterion("AC-1", s)));
+        assert_eq!(affirmed("Confirm, run it.").len(), 1);
+        assert_ne!(argv_digest(&["npm".into()]), argv_digest(&["pnpm".into()]));
+    }
+
+    #[test]
+    fn tests_are_matched_by_name_so_moves_and_unrelated_additions_do_not_count() {
+        // Moved to another file: neither removed nor new.
+        let moved = format!(
+            "{}{}",
+            diff(
+                "tests/a.rs",
+                false,
+                &[],
+                &["#[test]", "fn keeps_total() { assert!(t()); }"]
+            ),
+            diff(
+                "tests/b.rs",
+                false,
+                &["#[test]", "fn keeps_total() { assert!(t()); }"],
+                &[]
+            )
+        );
+        let t = test_diff(&moved, &[]);
+        assert_eq!((t.added_tests, t.removed_tests), (0, 0), "{t:?}");
+        // Moved in from a file outside the test paths: not new.
+        let moved_in = format!(
+            "{}{}",
+            diff("src/checks.js", false, &[], &["it('keeps total', () => {"]),
+            diff(
+                "tests/checks.test.js",
+                false,
+                &["it('keeps total', () => {"],
+                &[]
+            )
+        );
+        assert_eq!(test_diff(&moved_in, &[]).added_tests, 0);
+        // A new test elsewhere does not make up for a removed one.
+        let swapped = format!(
+            "{}{}",
+            diff("tests/a.rs", false, &[], &["#[test]", "fn old_case() {}"]),
+            diff("tests/b.rs", false, &["#[test]", "fn new_case() {}"], &[])
+        );
+        let t = test_diff(&swapped, &[]);
+        assert_eq!((t.added_tests, t.removed_tests), (1, 1), "{t:?}");
+        // The only assertion of an in-file Rust test dropped, its `#[test]` untouched.
+        let inline = diff(
+            "src/lib.rs",
+            false,
+            &[],
+            &["        assert_eq!(add(1, 1), 2);"],
+        );
+        assert_eq!(
+            test_diff(&inline, &[]).removed_assertions,
+            0,
+            "not known as a test file"
+        );
+        assert_eq!(
+            test_diff(&inline, &["src/lib.rs".to_owned()]).removed_assertions,
+            1
+        );
+    }
+
+    #[test]
+    fn a_criterion_needs_a_test_named_for_it_and_a_counted_run() {
+        // A comment naming the criterion is not a test of it.
+        let comment = diff(
+            "tests/export.rs",
+            false,
+            &["// AC-1 and AC-2", "#[test]", "fn unrelated() {}"],
+            &[],
+        );
+        let o = evaluate(&inputs(&comment, "Export", Some(DOC)));
+        assert_eq!(o.criteria_missing, ["AC-1", "AC-2"]);
+        // The acceptance check measured them on the landed change: it names them as open.
+        assert_eq!(o.acceptance_open, ["AC-1", "AC-2"]);
+        let acceptance = o
+            .completion_checks()
+            .into_iter()
+            .find(|c| c.id == "acceptance")
+            .unwrap();
+        assert_eq!(acceptance.open, ["AC-1", "AC-2"]);
+        // A runner that reported no count proves no test ran.
+        let named = diff(
+            "tests/export.rs",
+            false,
+            &[
+                "#[test]",
+                "fn ac1_downloads() {}",
+                "#[test]",
+                "fn ac2_admin() {}",
+            ],
+            &[],
+        );
+        let mut uncounted = inputs(&named, "Export", Some(DOC));
+        uncounted.tests_counted = None;
+        assert_eq!(evaluate(&uncounted).criteria_missing, ["AC-1", "AC-2"]);
+    }
+
+    #[test]
+    fn nothing_landed_skips_and_unreadable_diffs_fail() {
+        let mut inp = Inputs {
+            landed: false,
+            ..Default::default()
+        };
+        let o = evaluate(&inp);
+        assert!(o
+            .checks
+            .iter()
+            .all(|(_, r)| r.clone().unwrap_err().contains("Skipped")));
+        inp.landed = true;
+        let o = evaluate(&inp);
+        assert!(check(&o, "tests_kept").is_err() && check(&o, "acceptance").is_err());
+        // Criteria it could not measure are missing, but not measured as open.
+        inp.requirements = Some(DOC);
+        let o = evaluate(&inp);
+        assert_eq!(o.criteria_missing, ["AC-1", "AC-2"]);
+        assert!(o.acceptance_open.is_empty());
+    }
+
+    /// Each asked exact string needs runtime evidence: only a string every change of which made
+    /// a test fail passes; one not proven, not in the added code, or on a commit whose tests
+    /// failed is not shown exact, and so is one whose runs could not be made.
+    #[test]
+    fn exact_strings_pass_only_on_runtime_evidence() {
+        use crate::exact_proof::{Proof, Verdict};
+        let exact = vec![("€50.00 → $54.25".to_owned(), "ASK-1".to_owned())];
+        let proof = |verdict| Proof {
+            exact: exact[0].0.clone(),
+            origin: exact[0].1.clone(),
+            verdict,
+            occurrences: 1,
+            cap_hit: false,
+            runs: Vec::new(),
+            change: String::new(),
+            reused: false,
+            in_tests: false,
+        };
+        let diff = "diff --git a/src/row.js b/src/row.js\n+++ b/src/row.js\n@@ -0,0 +1 @@\n+x\n";
+        let mut inp = inputs(diff, "Show the total.", None);
+        // No exact string: nothing to show.
+        assert!(check(&evaluate(&inp), "exact_strings").is_ok());
+        inp.exact = exact.clone();
+        inp.exact_proofs = Some(vec![proof(Verdict::Proven)]);
+        assert!(check(&evaluate(&inp), "exact_strings").is_ok());
+        for (verdict, why) in [
+            (Verdict::NotProven, "no test failed when it was changed"),
+            (
+                Verdict::NotFound,
+                "nor its added test lines hold it as written",
+            ),
+            (
+                Verdict::BaselineFailed,
+                "the tests did not pass on this commit",
+            ),
+        ] {
+            inp.exact_proofs = Some(vec![proof(verdict)]);
+            let err = check(&evaluate(&inp), "exact_strings").clone().unwrap_err();
+            assert!(
+                err.starts_with("Not shown exact: add an enabled test that asserts the produced output equals or contains ASK-1's \"€50.00 → $54.25\" written literally (")
+                    && err.contains(why),
+                "{err}"
+            );
+        }
+        inp.exact_proofs = None;
+        assert!(check(&evaluate(&inp), "exact_strings")
+            .clone()
+            .unwrap_err()
+            .contains("could not be checked"));
+        // Not landed: skipped.
+        inp.landed = false;
+        assert!(check(&evaluate(&inp), "exact_strings")
+            .clone()
+            .unwrap_err()
+            .contains("Skipped"));
+        assert_eq!(
+            DoneGate::ExactStrings.repair(),
+            (
+                RepairRoute::Revise,
+                "Add an enabled test that asserts the produced output equals or contains each asked exact string, written literally."
+            )
+        );
+    }
+
+    /// Only an Orchestrator's run (not a scheduled occurrence) whose one failing check is
+    /// `exact_strings` is held for the Orchestrator; anything else waits for the person.
+    #[test]
+    fn only_exact_strings_alone_on_an_orchestrator_run_goes_to_the_orchestrator() {
+        let row = |params: Value, occurrence: Option<&str>| WorkflowRow {
+            workflow_id: "wf-1".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "local-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "c".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params,
+            graph: Vec::new(),
+            accepted: BTreeMap::new(),
+            outputs: serde_json::Map::new(),
+            escalation: None,
+            occurrence_id: occurrence.map(str::to_owned),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let orc = json!({"input": {"original_request": "Show it like '1 → 2'."}});
+        let checks = |ids: &[&str]| json!({"checks": ids.iter().map(|id| failing(id, "open", &[])).collect::<Vec<_>>()});
+        let exact = checks(&["exact_strings"]);
+        assert!(orchestrator_decides(&row(orc.clone(), None), &exact));
+        assert!(!orchestrator_decides(
+            &row(orc.clone(), Some("occ-1")),
+            &exact
+        ));
+        assert!(!orchestrator_decides(&row(json!({}), None), &exact));
+        assert!(!orchestrator_decides(
+            &row(orc.clone(), None),
+            &checks(&["exact_strings", "tests_kept"])
+        ));
+        assert!(!orchestrator_decides(
+            &row(orc.clone(), None),
+            &checks(&["tests_kept"])
+        ));
+        assert!(!orchestrator_decides(&row(orc, None), &checks(&[])));
+    }
+
+    fn failing(id: &str, reason: &str, open: &[&str]) -> Value {
+        json!({"id": id, "ok": false, "reason": reason, "open": open})
+    }
+
+    /// The signature is the open work: which tasks, items and criteria, in any order.
+    #[test]
+    fn a_failure_signature_is_the_open_work_each_failing_check_measured() {
+        let check = |checks: Vec<Value>| json!({"checks": checks});
+        let p2 = check(vec![
+            json!({"id": "tests_on_base", "ok": true}),
+            failing(
+                "tasks",
+                "Plan tasks not finished: P2 Backoff.",
+                &["P2 Backoff"],
+            ),
+            failing("acceptance", "No passing test.", &["AC-2", "AC-1"]),
+        ]);
+        assert_eq!(
+            failure_signature(&p2),
+            json!({"open": [["tasks", ["P2 Backoff"]], ["acceptance", ["AC-1", "AC-2"]]]})
+        );
+        let reordered = check(vec![
+            failing(
+                "tasks",
+                "Plan tasks not finished: P2 Backoff.",
+                &["P2 Backoff"],
+            ),
+            failing("acceptance", "No passing test.", &["AC-1", "AC-2"]),
+        ]);
+        assert_eq!(failure_signature(&reordered), failure_signature(&p2));
+        // Fewer criteria open, another task open, or another check failing is a new failure.
+        for changed in [
+            check(vec![
+                failing(
+                    "tasks",
+                    "Plan tasks not finished: P2 Backoff.",
+                    &["P2 Backoff"],
+                ),
+                failing("acceptance", "No passing test.", &["AC-2"]),
+            ]),
+            check(vec![
+                failing("tasks", "Plan tasks not finished: P1 Mutex.", &["P1 Mutex"]),
+                failing("acceptance", "No passing test.", &["AC-1", "AC-2"]),
+            ]),
+            check(vec![failing(
+                "ask_completed",
+                "Still requested: Keep the RangeError",
+                &["Keep the RangeError"],
+            )]),
+        ] {
+            assert_ne!(
+                failure_signature(&changed),
+                failure_signature(&p2),
+                "{changed}"
+            );
+        }
+        // A check skipped until earlier ones pass is left out while another failed.
+        let skipped = check(vec![
+            failing(
+                "tasks",
+                "Plan tasks not finished: P2 Backoff.",
+                &["P2 Backoff"],
+            ),
+            failing("acceptance", "No passing test.", &["AC-1", "AC-2"]),
+            failing("run_command", SKIPPED, &[]),
+        ]);
+        assert_eq!(failure_signature(&skipped), failure_signature(&p2));
+    }
+
+    /// A failing test command or an unreadable reply says nothing about which work is open: a
+    /// round that fixed test A and broke test B fails with the same reason. Such a failure
+    /// never counts as a repair round that left the same work open.
+    #[test]
+    fn a_failure_that_did_not_measure_the_open_work_has_no_signature() {
+        let tests_failed = json!({"checks": [
+            failing("tests_on_base", "A verification command failed on main.", &[]),
+        ]});
+        assert_eq!(failure_signature(&tests_failed), Value::Null);
+        let with_tasks = json!({"checks": [
+            failing("tests_on_base", "The project's test failed on the run's work.", &[]),
+            failing("tasks", "Plan tasks not finished: P2 Backoff.", &["P2 Backoff"]),
+        ]});
+        assert_eq!(failure_signature(&with_tasks), Value::Null);
+        let unread = json!({"checks": [failing(
+            "tasks",
+            "Tamma's completion check reply could not be read. Not verified: P1 Mutex.",
+            &[],
+        )]});
+        assert_eq!(failure_signature(&unread), Value::Null);
+        let only_skipped = json!({"checks": [
+            failing("tasks", SKIPPED, &[]),
+        ]});
+        assert_eq!(failure_signature(&only_skipped), Value::Null);
+        assert_eq!(failure_signature(&json!({"checks": []})), Value::Null);
+    }
+
+    /// The card names the open work: task names and requests as they are, criteria with their
+    /// wording (or their id alone when the requirements give none).
+    #[test]
+    fn open_work_names_tasks_requests_and_each_criterion_with_its_wording() {
+        let tasks = failing(
+            "tasks",
+            "Plan tasks not finished: P2 Backoff.",
+            &["P2 Backoff"],
+        );
+        let ask = failing("ask_completed", "Still requested", &["validate perPage"]);
+        let acceptance = failing("acceptance", "No passing test", &["AC-1", "AC-2"]);
+        let tests = failing("tests_on_base", "exit 1", &[]);
+        let local = json!({"criteria": [
+            {"id": "AC-1", "text": "A CSV downloads", "evidence": "none"},
+            {"id": "AC-2", "text": " ", "evidence": "none"},
+            {"id": "P2 Backoff", "text": "not a criterion", "evidence": "none"},
+        ]});
+        assert_eq!(
+            open_work(&[&tasks, &ask, &acceptance, &tests], &local),
+            json!({
+                "tasks": ["P2 Backoff"],
+                "ask_completed": ["validate perPage"],
+                "acceptance": ["AC-1: A CSV downloads", "AC-2"],
+            })
+        );
+        assert_eq!(
+            open_work(&[&json!({"open": ["x"]})], &Value::Null),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn reasons_and_counts_carry_no_file_names() {
+        let d = diff("tests/secret_name.rs", true, &[], &["#[test]", "fn a() {}"]);
+        let o = evaluate(&inputs(&d, "Add 2 tests", Some(DOC)));
+        let wire = format!("{:?}{}", o.checks, o.counts);
+        assert!(!wire.contains("secret_name"), "{wire}");
+        assert!(
+            o.evidence.to_string().contains("secret_name"),
+            "kept locally"
+        );
+    }
+
+    #[test]
+    fn excerpts_are_bounded_and_the_message_names_the_checks() {
+        assert!(excerpt(&"x".repeat(5_000)).chars().count() <= EXCERPT_CHARS);
+        assert_eq!(
+            not_done_message(&["tests_on_base".into(), "acceptance".into()]),
+            "Not done: tests_on_base, acceptance"
+        );
+    }
+}

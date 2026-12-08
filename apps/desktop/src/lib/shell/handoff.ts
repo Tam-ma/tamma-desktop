@@ -14,8 +14,6 @@
 
 export type HandoffTab = "thread" | "pr" | "diff" | "lawh" | "terminal";
 
-export const HANDOFF_TABS: readonly HandoffTab[] = ["thread", "pr", "diff", "lawh", "terminal"];
-
 /** Desktop route identifier grammar, mirrored from `src-tauri/src/deep_link.rs`. */
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -28,14 +26,6 @@ export const MAX_CURSOR = Number.MAX_SAFE_INTEGER;
 
 function validCursor(cursor: number | undefined): cursor is number {
   return cursor !== undefined && Number.isInteger(cursor) && cursor >= 0 && cursor <= MAX_CURSOR;
-}
-
-/** Canonical CLI → Desktop handoff link. */
-export function handoffRoute(workflowId: string, cursor: number, tab: HandoffTab = "thread"): string {
-  if (!isHandoffId(workflowId)) throw new Error("invalid workflow id");
-  if (!validCursor(cursor)) throw new Error("invalid cursor");
-  if (!HANDOFF_TABS.includes(tab)) throw new Error("invalid tab");
-  return `tamma://workflow/${workflowId}?cursor=${cursor}&tab=${tab}`;
 }
 
 /** Direct argv for the reverse handoff (Desktop → terminal). */

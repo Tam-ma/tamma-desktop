@@ -59,7 +59,7 @@
 <section class="card p-4" aria-label="Layers and provenance" data-testid="config-layers">
   <div class="mb-2 flex items-center gap-2">
     <h3 class="flex items-center gap-1.5 text-sm font-semibold"><Icon name="layers" size={14} class="text-faint" />Layers &amp; provenance</h3>
-    <button type="button" class="icon-btn ml-auto" aria-label="Reload resolved config" onclick={() => void load()}><Icon name="refresh" size={13} /></button>
+    <button type="button" class="icon-btn ml-auto" aria-label="Reload resolved config" onclick={() => void load()} data-testid="layers-reload"><Icon name="refresh" size={13} /></button>
   </div>
   <ol class="mb-2 flex flex-wrap items-center gap-1 text-2xs" aria-label="Layer order, lowest first">
     {#each LAYERS as l, i (l)}
@@ -79,7 +79,7 @@
     {/each}
   </ul>
   <div class="mt-3 border-t border-line pt-3">
-    <button type="button" class="btn btn-sm" disabled={validating || !toml} onclick={() => void validate()}><Icon name="shield" size={13} />Check this configuration</button>
+    <button type="button" class="btn btn-sm" disabled={validating || !toml} onclick={() => void validate()} data-testid="layers-validate"><Icon name="shield" size={13} />Check this configuration</button>
     {#if validation}
       {#if validation.valid && validation.diagnostics.length === 0}
         <p class="mt-1.5 text-xs text-ok" data-testid="daemon-validation">This configuration is valid</p>

@@ -58,6 +58,7 @@ export class DemoBrain {
   private deviceId = "dev-demo0c0ffee";
   private deviceGen = 1;
   private registered = false;
+  private engine: "full" | "lite" = "full";
   private signedIn = true;
   private login: DemoLogin | null = null;
   private polls = 0;
@@ -80,9 +81,13 @@ export class DemoBrain {
       device_id: this.deviceId,
       key_thumbprint: "q7Xn2c9VdemoThumbprintFv0sKpL3aZ1yR8wE5tUo",
       device_registered: this.registered,
+      full_registered: this.registered && this.signedIn,
       signed_in: this.signedIn,
       email: this.signedIn ? "demo@tamma.dev" : null,
       seat_tier: this.signedIn ? "pro" : "free",
+      engine: this.signedIn ? this.engine : "lite",
+      engine_choice: this.engine,
+      engine_choosable: this.signedIn,
       tamma_ai_entitled: this.signedIn,
       seat_refreshable: this.signedIn,
       auth_url: DEMO_AUTH_URL,
@@ -149,6 +154,7 @@ export class DemoBrain {
         return { accepted: true };
       case "brain_configure":
         if (op.tamma_ai_enabled !== undefined) this.enabled = op.tamma_ai_enabled;
+        if (op.engine !== undefined) this.engine = op.engine;
         return this.status();
       case "brain_device_register":
         if (!this.enabled) throw new TransportError("ENTITLEMENT.TAMMA_AI_REQUIRED", "Tamma AI is off");
@@ -183,6 +189,11 @@ export class DemoBrain {
         if (live) r.status = "cancelled";
         return { run_id: r.run_id, cancelled: live };
       }
+      case "brain_run_pending":
+        // The demo Brain never pauses a run on a question.
+        return { count: 0, pending: [] };
+      case "brain_run_respond":
+        throw new TransportError("NOT_FOUND", `no question is waiting on run \`${op.run_id}\``);
       case "brain_login_start": {
         if (this.login?.status === "pending") return { ...this.login };
         this.seq += 1;

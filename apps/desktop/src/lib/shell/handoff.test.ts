@@ -3,7 +3,7 @@ import { DaemonStore } from "../stores/daemon.svelte";
 import { UiStore } from "../stores/ui.svelte";
 import type { Project } from "../ipc/types";
 import { applyWorkflowRoute } from "./actions";
-import { attachArgv, attachCommand, handoffRoute, isHandoffId, placementFor } from "./handoff";
+import { attachArgv, attachCommand, isHandoffId, placementFor } from "./handoff";
 
 const project = (id: string, name = id): Project => ({ id, name, scratch: false, branch: null, pr: null, status: "running", currentTask: "", activeSubThreads: 0, pendingDecisions: 0, completed: false }) as Project;
 
@@ -11,13 +11,6 @@ describe("handoff grammar", () => {
   it("mirrors the native deep-link id rules", () => {
     for (const ok of ["wf-1", "wf.a_b-c", "A".repeat(128)]) expect(isHandoffId(ok), ok).toBe(true);
     for (const bad of ["", "-x", "a b", "a/../b", "a..b", "wf;rm", "$(x)", "A".repeat(129)]) expect(isHandoffId(bad), bad).toBe(false);
-  });
-
-  it("builds the canonical CLI → Desktop link", () => {
-    expect(handoffRoute("wf-1", 42, "diff")).toBe("tamma://workflow/wf-1?cursor=42&tab=diff");
-    expect(() => handoffRoute("wf-1", -1)).toThrow();
-    expect(() => handoffRoute("wf-1", 1.5)).toThrow();
-    expect(() => handoffRoute("a b", 1)).toThrow();
   });
 
   it("produces a direct, metacharacter-free attach argv", () => {

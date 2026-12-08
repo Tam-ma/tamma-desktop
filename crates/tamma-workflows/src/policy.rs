@@ -14,8 +14,9 @@ use crate::docs::parse;
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::{
-    resolve_threshold, shipped_catalog, validate_dial, validate_policy, AutonomyPolicy, Decision,
-    ResolvedThreshold, ALWAYS_HUMAN, DIAL_MAX, DIAL_MIN,
+    action_levels_list, dial_summary, resolve_threshold, resolve_threshold_with, shipped_catalog,
+    shipped_matrix, validate_dial, validate_policy, AutonomyPolicy, Decision, LevelResolver,
+    ResolvedThreshold, ShippedLevels, ALWAYS_HUMAN, DIAL_MAX, DIAL_MIN,
 };
 use crate::service::{receipt_lookup, receipt_store, Workflows};
 use crate::tasks::{create_task, open_bookmark, Gate, NewTask};
@@ -23,26 +24,60 @@ use crate::tasks::{create_task, open_bookmark, Gate, NewTask};
 /// `meta` key holding when saved per-action custom levels were dropped (the one-time notice).
 pub(crate) const CUSTOM_LEVELS_REMOVED_KEY: &str = "policy.custom_levels_removed_at";
 
-/// The policy row exactly as stored (the shipped default until the first write).
-fn load_stored_policy(conn: &Connection) -> Result<AutonomyPolicy> {
-    let body: Option<String> = conn
-        .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
-        .optional()?;
-    match body {
-        Some(b) => Ok(serde_json::from_str(&b)?),
-        None => Ok(AutonomyPolicy::default()),
-    }
-}
-
-/// The current policy. Per-action custom levels were removed, so any still stored are ignored
-/// here: Tamma always uses its built-in levels.
-pub(crate) fn load_policy(conn: &Connection) -> Result<AutonomyPolicy> {
-    Ok(load_stored_policy(conn)?.without_custom_levels())
-}
-
 /// Why a stranded per-document approval card was closed (shown on the card).
 pub(crate) const CUSTOM_LEVELS_REMOVED_NOTE: &str =
     "Per-action custom levels were removed; Tamma now uses its built-in levels.";
+
+/// The policy every routing decision uses: the stored policy with Tamma's built-in levels only
+/// (per-action custom levels were removed, so any still stored are ignored), made to act as
+/// automation level 0 until the automation tutorial is finished ([`crate::tutorial`], owner
+/// decision 19).
+///
+/// While the tutorial is unfinished, the level is 0, so nothing runs by itself and every
+/// action that can wait for a person waits in Needs you. The stored choice is kept, and
+/// applies again once the tutorial is done.
+pub(crate) fn load_policy(conn: &Connection) -> Result<AutonomyPolicy> {
+    let policy = load_built_in_policy(conn)?;
+    if crate::tutorial::automation_allowed(conn)? {
+        return Ok(policy);
+    }
+    Ok(tutorial_gated(policy))
+}
+
+/// `policy` as it applies before the tutorial is finished.
+pub fn tutorial_gated(mut policy: AutonomyPolicy) -> AutonomyPolicy {
+    policy.global_dial = DIAL_MIN;
+    for o in &mut policy.document_overrides {
+        o.autonomy = None;
+    }
+    for a in &mut policy.action_assignments {
+        a.min_autonomy = None;
+    }
+    for g in &mut policy.group_assignments {
+        g.min_autonomy = None;
+    }
+    policy
+}
+
+/// Returns `resolver` once the tutorial is finished, or [`ShippedLevels`] while the tutorial
+/// gate is closed so any v2 [`LevelResolver`] overrides (PR 2) fall back to shipped levels
+/// alongside [`tutorial_gated`].
+pub fn tutorial_gated_resolver(
+    automation_allowed: bool,
+    resolver: &dyn LevelResolver,
+) -> &dyn LevelResolver {
+    if automation_allowed {
+        resolver
+    } else {
+        &ShippedLevels
+    }
+}
+
+/// The stored policy as the person set it, with any saved per-action custom levels ignored
+/// (Tamma uses its built-in levels only). Not tutorial-gated: the dial controls show this.
+pub(crate) fn load_built_in_policy(conn: &Connection) -> Result<AutonomyPolicy> {
+    Ok(load_stored_policy(conn)?.without_custom_levels())
+}
 
 /// Drops saved per-action custom levels from the stored policy (at open) and records when,
 /// so Desktop can show a one-time notice. The removal is audited with a metadata-only
@@ -134,6 +169,18 @@ fn close_stranded_level_requests(tx: &Connection, now: &str) -> Result<usize> {
     Ok(closed)
 }
 
+/// The policy row exactly as stored (the shipped default until the first write). Routing
+/// decisions use [`load_policy`]; the dial controls use [`load_built_in_policy`].
+fn load_stored_policy(conn: &Connection) -> Result<AutonomyPolicy> {
+    let body: Option<String> = conn
+        .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
+        .optional()?;
+    match body {
+        Some(b) => Ok(serde_json::from_str(&b)?),
+        None => Ok(AutonomyPolicy::default()),
+    }
+}
+
 /// Re-imposes every shipped AlwaysHuman floor (a policy can add floors, never drop shipped
 /// ones).
 fn with_shipped_floors(mut p: AutonomyPolicy) -> AutonomyPolicy {
@@ -158,15 +205,87 @@ fn store_policy(conn: &Connection, p: &AutonomyPolicy, now: &str) -> Result<()> 
     Ok(())
 }
 
-/// Routing decision for `action_key` under the current policy (built-in levels at the global
-/// dial).
+/// Routing decision for `action_key` under the current policy (accepts both v2 IDs and
+/// legacy v1 aliases; built-in levels at the global dial).
 pub(crate) fn decide(conn: &Connection, action_key: &str) -> Result<ResolvedThreshold> {
-    let policy = load_policy(conn)?;
-    Ok(resolve_threshold(
+    decide_with_resolver(conn, action_key, &ShippedLevels)
+}
+
+/// [`decide`] with `action_key` at `level` instead of its shipped level (an action whose level
+/// is worked out from what it would do). Every other rule is the action's own: a locked
+/// action, a floor, the tutorial. A `level` of [`ALWAYS_HUMAN`] always asks a person.
+pub(crate) fn decide_at_level(
+    conn: &Connection,
+    action_key: &str,
+    level: u8,
+) -> Result<ResolvedThreshold> {
+    let resolved = match tamma_decide::matrix::shipped_matrix()
+        .canonical_action_id(action_key)
+        .map(str::to_owned)
+    {
+        Some(id) => decide_with_resolver(conn, action_key, &AtLevel { id, level })?,
+        None => decide(conn, action_key)?,
+    };
+    Ok(keep_always_human(resolved, level))
+}
+
+/// `r` with the [`ALWAYS_HUMAN`] floor kept when `level` is at it.
+fn keep_always_human(mut r: ResolvedThreshold, level: u8) -> ResolvedThreshold {
+    if level < ALWAYS_HUMAN || r.min_autonomy >= ALWAYS_HUMAN {
+        return r;
+    }
+    r.min_autonomy = ALWAYS_HUMAN;
+    r.always_escalate = true;
+    r.automated = false;
+    r.decision = if r.enabled && r.escalatable {
+        Decision::Human
+    } else {
+        Decision::Denied
+    };
+    r
+}
+
+/// One action at a given level; every other action at its shipped level.
+#[derive(Debug)]
+struct AtLevel {
+    id: String,
+    level: u8,
+}
+
+impl LevelResolver for AtLevel {
+    fn effective_level(
+        &self,
+        matrix: &tamma_decide::matrix::ActionMatrix,
+        action_id: &str,
+    ) -> Option<(u8, tamma_decide::matrix::LevelSource)> {
+        if action_id == self.id {
+            return Some((self.level, tamma_decide::matrix::LevelSource::Shipped));
+        }
+        ShippedLevels.effective_level(matrix, action_id)
+    }
+}
+
+/// Like [`decide`], routing through a pluggable v2 [`LevelResolver`] while enforcing the
+/// tutorial gate on both the policy dial and the level resolver.
+pub fn decide_with_resolver(
+    conn: &Connection,
+    action_key: &str,
+    resolver: &dyn LevelResolver,
+) -> Result<ResolvedThreshold> {
+    let allowed = crate::tutorial::automation_allowed(conn)?;
+    let stored = load_built_in_policy(conn)?;
+    let policy = if allowed {
+        stored
+    } else {
+        tutorial_gated(stored)
+    };
+    let effective_resolver = tutorial_gated_resolver(allowed, resolver);
+    Ok(resolve_threshold_with(
         shipped_catalog(),
         &policy,
         action_key,
         policy.global_dial,
+        effective_resolver,
     ))
 }
 
@@ -187,6 +306,8 @@ pub enum PolicySurface {
     Cli,
     #[serde(rename = "tui")]
     Tui,
+    #[serde(rename = "tutorial")]
+    Tutorial,
 }
 
 impl PolicySurface {
@@ -198,6 +319,7 @@ impl PolicySurface {
             PolicySurface::Settings => "settings",
             PolicySurface::Cli => "cli",
             PolicySurface::Tui => "tui",
+            PolicySurface::Tutorial => "tutorial",
         }
     }
 }
@@ -251,7 +373,7 @@ pub(crate) fn apply_requested_dial_tx(
         })?),
         None => None,
     };
-    let current = load_policy(tx)?;
+    let current = load_built_in_policy(tx)?;
     let mut next = current.clone();
     if let Some(d) = dial {
         next.global_dial = d;
@@ -315,6 +437,26 @@ fn resolved_json(r: &ResolvedThreshold) -> Value {
     v
 }
 
+/// The built-in level of every action, with a plain label, for the read-only "what runs at
+/// your level" view (`built_in_levels` on `governance.dial.get`). `level` is null for actions
+/// that always ask a person.
+fn built_in_levels() -> Vec<Value> {
+    shipped_catalog()
+        .descriptors
+        .iter()
+        .map(|d| {
+            json!({
+                "key": d.key,
+                "group": d.group,
+                "label": crate::governance_labels::plain_label(&d.key).unwrap_or(&d.description),
+                "kind": if crate::governance_labels::is_document_acceptance(&d.key) { "document" } else { "action" },
+                "level": (d.shipped_min_autonomy < ALWAYS_HUMAN).then_some(d.shipped_min_autonomy),
+                "escalatable": d.escalatable,
+            })
+        })
+        .collect()
+}
+
 fn explain(r: &ResolvedThreshold) -> String {
     let threshold = if r.min_autonomy >= ALWAYS_HUMAN {
         "AlwaysHuman".to_owned()
@@ -342,43 +484,51 @@ fn explain(r: &ResolvedThreshold) -> String {
     }
 }
 
-/// The built-in level of every action, for a read-only "what runs at your level" view.
-/// `level` is null for actions that always ask a person.
-fn built_in_levels() -> Vec<Value> {
-    shipped_catalog()
-        .descriptors
-        .iter()
-        .map(|d| {
-            json!({
-                "key": d.key,
-                "group": d.group,
-                "label": crate::governance_labels::plain_label(&d.key).unwrap_or(&d.description),
-                "kind": if d.key.starts_with("document-type:") { "document" } else { "action" },
-                "level": (d.shipped_min_autonomy < ALWAYS_HUMAN).then_some(d.shipped_min_autonomy),
-                "escalatable": d.escalatable,
-            })
-        })
-        .collect()
-}
-
 impl Workflows {
+    /// Effective automation dial (respects the tutorial gate; fails closed to 0 on read error).
+    pub fn effective_dial(&self) -> u8 {
+        self.read(load_policy).map_or(DIAL_MIN, |p| p.global_dial)
+    }
+
+    /// Resolves `action_key` through the full autonomy policy resolver (respecting the tutorial
+    /// gate, global dial, built-in levels, and `always_escalate` floors).
+    pub fn decide_action(&self, action_key: &str) -> Result<ResolvedThreshold> {
+        self.read(|c| decide(c, action_key))
+    }
+
+    /// True ONLY when the full policy resolver returns [`Decision::Automated`] for `action_key`.
+    /// Fails closed to `false` on any storage or resolution error.
+    pub fn action_auto_allowed(&self, action_key: &str) -> bool {
+        matches!(
+            self.decide_action(action_key),
+            Ok(resolved) if resolved.decision == Decision::Automated
+        )
+    }
+
     /// `governance.dial.get`.
     pub fn governance_dial_get(&self) -> Result<Value> {
-        let (policy, removed_at) = self.read(|c| {
+        let (policy, tutorial, removed_at) = self.read(|c| {
             Ok((
-                load_policy(c)?,
+                load_built_in_policy(c)?,
+                crate::tutorial::automation_allowed(c)?,
                 crate::db::meta(c, CUSTOM_LEVELS_REMOVED_KEY)?,
             ))
         })?;
         Ok(json!({
             "value": policy.global_dial,
             "custom_levels_removed_at": removed_at,
+            // Until the tutorial is finished, every decision is made at level 0.
+            "effective_value": if tutorial { policy.global_dial } else { DIAL_MIN },
+            "automation_paused_for_tutorial": !tutorial,
             "min": DIAL_MIN,
             "max": DIAL_MAX,
             "policy_generation": policy.policy_generation,
             "policy": policy,
             "catalog_version": shipped_catalog().catalog_version,
-            "levels": built_in_levels(),
+            "matrix_version": shipped_matrix().version,
+            "levels": action_levels_list(),
+            "dial_summary": dial_summary(),
+            "built_in_levels": built_in_levels(),
         }))
     }
 
@@ -410,7 +560,7 @@ impl Workflows {
             if let Some((_, (_, Some(previous)))) = &receipt {
                 return Ok(previous.clone());
             }
-            let current = load_policy(tx)?;
+            let current = load_built_in_policy(tx)?;
             if let Some(expected) = p.expected_generation {
                 if expected != current.policy_generation {
                     return Err(WorkflowError::conflict("the policy changed since it was read").with_data(json!({
@@ -493,7 +643,7 @@ impl Workflows {
             if let Some((_, (_, Some(previous)))) = &receipt {
                 return Ok(previous.clone());
             }
-            let current = load_policy(tx)?;
+            let current = load_built_in_policy(tx)?;
             // Dedupe & cap pending `governance_change` cards to at most 1: a new CLI dial
             // request supersedes any existing pending `governance_change` card instead of
             // flooding the Desktop approval inbox.
@@ -584,10 +734,105 @@ impl Workflows {
         })
     }
 
+    /// `governance.tutorial.status`: whether the automation tutorial is finished, and whether
+    /// automation is paused until it is.
+    pub fn governance_tutorial_status(&self) -> Result<Value> {
+        let record = self.read(crate::tutorial::record)?;
+        Ok(crate::tutorial::status_json(record.as_ref()))
+    }
+
+    /// `governance.tutorial.levels`: the action matrix's levels, which the tutorial builds its
+    /// lists from.
+    pub fn governance_tutorial_levels(&self) -> Result<Value> {
+        Ok(crate::tutorial::levels_json())
+    }
+
+    /// `governance.tutorial.complete`: a person finished the automation tutorial in Tamma
+    /// Desktop. Records the ticks, the version and the time, and sets the automation level to
+    /// the starting level they chose, in one transaction. Only the Desktop session may call it.
+    pub fn governance_tutorial_complete(&self, raw: Value, principal: &str) -> Result<Value> {
+        let p: crate::tutorial::CompleteParams = parse(raw)?;
+        crate::tutorial::validate(&p)?;
+        let level = validate_dial(p.level).map_err(|code| {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "POLICY.DIAL.OUT_OF_RANGE",
+                format!("level {} is outside [{DIAL_MIN}, {DIAL_MAX}]", p.level),
+            )
+            .with_data(json!({"code": "POLICY.DIAL.OUT_OF_RANGE", "violation": code}))
+        })?;
+        let now = self.now();
+        let record = self.tx(|tx| {
+            let current = load_built_in_policy(tx)?;
+            let mut next = current.clone();
+            next.global_dial = level;
+            next.policy_generation = current.policy_generation + 1;
+            let next = with_shipped_floors(next);
+            let violations = validate_policy(&next);
+            if !violations.is_empty() {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidParams,
+                    "POLICY.INVALID",
+                    "the policy failed validation",
+                )
+                .with_data(json!({"code": "POLICY.INVALID", "violations": violations})));
+            }
+            store_policy(tx, &next, &now)?;
+            ev(
+                "POLICY.AUTONOMY.CHANGED",
+                json!({
+                    "value": next.global_dial,
+                    "previous": current.global_dial,
+                    "surface": PolicySurface::Tutorial.as_str(),
+                    "policyGeneration": next.policy_generation,
+                    "changedBy": principal,
+                }),
+            )
+            .tag("policy", "autonomy")
+            .emit(tx)?;
+            let record = crate::tutorial::TutorialRecord {
+                version: p.version,
+                level,
+                ticks: p.ticks.clone(),
+                completed_at: now.clone(),
+                completed_by: principal.to_owned(),
+                synced_to_account: false,
+            };
+            crate::tutorial::store(tx, &record)?;
+            ev(
+                "POLICY.TUTORIAL.COMPLETED",
+                json!({
+                    "version": record.version,
+                    "level": record.level,
+                    "completedAt": record.completed_at,
+                    "changedBy": principal,
+                }),
+            )
+            .tag("policy", "tutorial")
+            .emit(tx)?;
+            Ok(record)
+        })?;
+        crate::tutorial::account_sync_hook(&record);
+        // Wake-ups recorded while the tutorial was unfinished start now; schedules and limits
+        // waits pick up on the next tick.
+        if let Err(e) = self.redeliver_recorded_triggers() {
+            tracing::warn!(error = %e, "starting held wake-ups failed");
+        }
+        Ok(json!({
+            "value": level,
+            "status": crate::tutorial::status_json(Some(&record)),
+        }))
+    }
+
     /// `governance.policy.check`: explainable, side-effect-free routing decision.
     pub fn governance_policy_check(&self, raw: Value) -> Result<Value> {
         let p: CheckParams = parse(raw)?;
-        let mut policy = self.read(load_policy)?;
+        // A what-if check shows what the level would do once automation is on.
+        let mut policy = if p.dial.is_some() {
+            self.read(load_built_in_policy)?
+        } else {
+            self.read(load_policy)?
+        };
         if let Some(d) = p.dial {
             policy.global_dial = validate_dial(d).map_err(|_| {
                 WorkflowError::invalid(format!("dial {d} is outside [{DIAL_MIN}, {DIAL_MAX}]"))

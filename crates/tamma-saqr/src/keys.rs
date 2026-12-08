@@ -218,6 +218,12 @@ impl DeviceKeys {
         &self.signing
     }
 
+    /// The device's DPoP signing seed, for a desktop peer that must keep proving this device
+    /// identity to the other computer's relay mailbox. Store it only wrapped.
+    pub fn signing_seed(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.signing.to_bytes())
+    }
+
     pub fn noise_secret(&self) -> &StaticSecret {
         &self.noise
     }

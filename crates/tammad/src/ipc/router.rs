@@ -63,6 +63,7 @@ const EXTRA_FEATURES: &[&str] = &[
     "telemetry",
     "activity",
     "brain",
+    "storage",
 ];
 
 /// Daemon-wide state shared by every connection.
@@ -101,12 +102,20 @@ pub struct ServerState {
     /// Native Tamma Lawh: tenants, publications, decisions, comments, agents and gates
     /// (Epic D10); `None` if its state failed to open.
     pub lawh: Option<Arc<tamma_lawh::Lawh>>,
+    /// Hosted Lawh transport (seat-authenticated mirror on Tamma's Cloudflare); `None` when no
+    /// hosted origin is configured, Lawh failed to open or the Tamma AI client is unavailable.
+    pub lawh_hosted: Option<Arc<super::lawh_hosted::HostedSync>>,
+    /// Lawh only for people signed in with a Tamma account (`DaemonConfig::lawh_sign_in_required`).
+    pub lawh_sign_in_required: bool,
     /// Tamma Saqr secure remote access: pairing, devices, Noise sessions, offline envelopes,
     /// routes and recovery backups (Epic D7), opened on first use.
     pub saqr: Option<Arc<super::SaqrHost>>,
     /// Native runtime (Epic D11): browser profiles, device sessions, governed computer-use
     /// and Xcode; `None` if its state failed to open.
     pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
+    /// Store B, the context store, opened right after store A; `None` only in embedders that
+    /// build a `ServerState` without starting a daemon.
+    pub context: Option<Arc<tamma_context::ContextHandle>>,
     /// D2-6 self-healing engine shared by the RPCs and the watchdog.
     pub health: Arc<crate::telemetry::HealthEngine>,
     /// Per-start consent-surface attestation for the native runtime (redacted `Debug`).
@@ -115,18 +124,37 @@ pub struct ServerState {
     pub native_consent_executable: Option<std::path::PathBuf>,
     /// Per-launch user-session capability secret for governance/policy changes (redacted `Debug`).
     pub user_session_secret: super::UserSessionSecret,
+    /// The data folder passed [`tamma_core::unattended::check`] at start and Desktop did not
+    /// launch this daemon: Fast-decisions setup may then come from a plain local client.
+    pub unattended: bool,
+    /// The data folder was of unattended origin at start (`tamma_core::unattended::origin`:
+    /// a benchmark kit's marker or seal) and Desktop did not launch this daemon. Read once,
+    /// never per request: a seal file written later (even forged) changes nothing.
+    pub unattended_origin: bool,
+    /// Launched by Tamma Desktop (`--desktop-child`); see `DaemonConfig::desktop_child`.
+    pub desktop_child: bool,
     /// Per-daemon registry of live provider/agent/runner child PIDs (isolated per daemon instance).
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     /// Extra tracked agent PIDs (used in tests alongside `agent_pids`).
     extra_agent_pids: Mutex<std::collections::HashSet<u32>>,
     /// Tamma AI remote workflow Brain client (Wave 14C); `None` if its state failed to open.
     pub brain: Option<Arc<tamma_brain_client::BrainService>>,
+    /// The Tamma Desktop GitHub App (connect, repo bindings, updates); `None` without Brain state.
+    pub github: Option<Arc<tamma_brain_client::GithubApp>>,
+    /// The default-on pre-commit secret check in local projects; `None` in embedders that
+    /// don't set it up.
+    pub secret_hooks: Option<Arc<super::SecretHooks>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     /// Agent secret requests and "save secret to …" (`None` until the daemon starts it).
     pub(crate) secrets: Option<Arc<crate::secrets::SecretRequests>>,
     /// Secret providers (OS keychain, 1Password).
     pub secret_registry: Arc<tamma_secrets::SecretRegistry>,
+    /// Startup-verified OS command sandbox (`#316`); `None` on unsupported OSes or failed self-test.
+    pub sandbox: Option<Arc<tamma_providers::sandbox::CommandSandbox>>,
+    /// What Tamma keeps on this computer and how big each part is (`storage.*`). Rebuilt by
+    /// the daemon once the workspace and workflows are open.
+    pub(crate) storage: Arc<crate::storage::Storage>,
     instance_id: uuid::Uuid,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
@@ -139,11 +167,24 @@ impl ServerState {
         shutdown: CancellationToken,
         hello_timeout: Duration,
     ) -> Self {
-        let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(
-            super::provider_event_sink(store.clone()),
-        ));
+        // Answered approvals are journaled under the state root before the answer, so a
+        // process kill loses none; the next start writes what the store never took.
+        let journal = state_root
+            .path()
+            .join("journal")
+            .join("approval-records.jsonl");
+        let turns = Arc::new(
+            tamma_providers::turns::ActiveTurnRegistry::recording_after_answers(
+                super::provider_store_append(store.clone()),
+                Some(&journal),
+                tamma_providers::turns::store_writer::Retry::default(),
+            ),
+        );
         let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
-        ServerState {
+        // The environment access floor reads the person's labels from this root.
+        tamma_decide::env_floor::set_state_root(state_root.path());
+        let mut state = ServerState {
+            storage: Arc::default(),
             notice_cache: Default::default(),
             decisions: None,
             store,
@@ -165,24 +206,35 @@ impl ServerState {
             connectors: None,
             threads: None,
             lawh: None,
+            lawh_hosted: None,
+            lawh_sign_in_required: false,
             saqr: None,
             native: None,
+            context: None,
             native_consent: super::ConsentProof::default(),
             native_consent_executable: None,
             user_session_secret: super::UserSessionSecret::generate(),
+            unattended: false,
+            unattended_origin: false,
+            desktop_child: false,
             agent_pids,
             extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,
+            github: None,
+            secret_hooks: None,
             turns,
             secrets: None,
             secret_registry: Arc::new(tamma_secrets::SecretRegistry::empty()),
+            sandbox: None,
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
             )),
             instance_id: uuid::Uuid::now_v7(),
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
-        }
+        };
+        state.storage = crate::storage::Storage::for_state(&state);
+        state
     }
 
     pub(crate) fn extra_agent_pids_snapshot(&self) -> std::collections::HashSet<u32> {
@@ -226,8 +278,8 @@ pub(crate) fn params<T: serde::de::DeserializeOwned>(raw: Option<Value>) -> Resu
 
 /// Serializes a message, refusing anything over the frame ceiling.
 fn encode(value: &impl Serialize) -> Result<Bytes, RpcError> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| RpcError::new(ErrorCode::Internal, format!("encode failed: {e}")))?;
+    // Responses and notifications hold JSON values, strings and integers only.
+    let bytes = serde_json::to_vec(value).expect("protocol messages serialize");
     if bytes.len() + 1 > MAX_FRAME_BYTES {
         return Err(RpcError::new(
             ErrorCode::FrameTooLarge,
@@ -423,7 +475,7 @@ impl Conn {
                 .await;
             return Flow::Close;
         }
-        let request: Request = match serde_json::from_slice(&frame.payload) {
+        let mut request: Request = match serde_json::from_slice(&frame.payload) {
             Ok(r) => r,
             Err(e) => {
                 let value: Result<Value, _> = serde_json::from_slice(&frame.payload);
@@ -457,7 +509,7 @@ impl Conn {
                 Flow::Close
             };
         }
-        let Some(id) = request.id.clone() else {
+        let Some(id) = request.id.take() else {
             // Client notifications carry no reply; none are defined yet.
             return Flow::Continue;
         };
@@ -555,6 +607,7 @@ impl Conn {
                 || m.starts_with("worktree.")
                 || m.starts_with("pty.")
                 || m.starts_with("decision.key.")
+                || m == "decision.jev_calls"
                 || m.starts_with("activity.")
                 || m.starts_with("provider.")
                 || super::workflows::handles(m)
@@ -565,7 +618,9 @@ impl Conn {
                 || super::native::handles(m)
                 || super::health::handles(m)
                 || super::brain::handles(m)
-                || super::secrets::handles(m) =>
+                || super::secrets::handles(m)
+                || super::secret_hooks::handles(m)
+                || super::storage::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -688,8 +743,7 @@ impl Conn {
         self.out
             .respond(
                 id,
-                serde_json::to_value(ack)
-                    .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string())),
+                Ok(serde_json::to_value(ack).expect("a hello acknowledgement serializes")),
             )
             .await;
         Flow::Continue
@@ -817,7 +871,8 @@ async fn run_subscription(
         blocking(move || store.sync(&filter, after)).await
     };
     let mut cursor = match initial {
-        Ok(sync) => {
+        Ok(mut sync) => {
+            sanitize_sync(&mut sync);
             let hw = sync.high_water();
             out.respond(
                 id,
@@ -848,7 +903,10 @@ async fn run_subscription(
             blocking(move || store.sync(&filter, cursor)).await
         };
         let sync = match sync {
-            Ok(s) => s,
+            Ok(mut s) => {
+                sanitize_sync(&mut s);
+                s
+            }
             Err(e) => {
                 let _ = out
                     .notify(
@@ -928,14 +986,20 @@ async fn dispatch(
     if method.starts_with("pty.") {
         return super::terminal::dispatch(state, peer, conn_id, method, raw).await;
     }
-    if method.starts_with("decision.key.") {
+    if method.starts_with("decision.key.") || method == "decision.jev_calls" {
         return crate::decisions::dispatch(state, method, raw).await;
     }
     if method.starts_with("activity.") {
         return super::activity::dispatch(state, method, raw).await;
     }
     if method.starts_with("provider.") {
-        return super::providers::dispatch(state, method, raw).await;
+        return super::providers::dispatch(state, peer.principal.as_str(), method, raw).await;
+    }
+    if super::environments::handles(method) {
+        return super::environments::dispatch(state, method, raw).await;
+    }
+    if method == super::run_timing::METHOD {
+        return super::run_timing::dispatch(state, raw).await;
     }
     if super::workflows::handles(method) {
         return super::workflows::dispatch(state, peer, method, raw).await;
@@ -959,7 +1023,13 @@ async fn dispatch(
         return super::saqr::dispatch(state, method, raw).await;
     }
     if super::brain::handles(method) {
-        return super::brain::dispatch(state, method, raw).await;
+        return super::brain::dispatch(state, peer, method, raw).await;
+    }
+    if super::secret_hooks::handles(method) {
+        return super::secret_hooks::dispatch(state, method, raw).await;
+    }
+    if let Some(m) = super::storage::method(method) {
+        return super::storage::dispatch(state, peer, m, raw).await;
     }
     match method {
         "daemon.activity" => {
@@ -991,12 +1061,21 @@ async fn dispatch(
                 "pid": std::process::id(),
                 "instance_id": state.instance_id,
                 "version": env!("CARGO_PKG_VERSION"),
+                "build": crate::BUILD_ID,
                 "protocol": PROTOCOL_VERSION,
                 "store_id": diag.store_id,
                 "head": diag.head,
                 "uptime_ms": u64::try_from(state.started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "connections": state.connections.load(Ordering::SeqCst),
+                // Who launched this service and whether a Desktop that holds its user session
+                // is connected right now: Tamma Desktop replaces its own service when nobody is.
+                "desktop_child": state.desktop_child,
+                "desktop_sessions": state.desktop_sessions.load(Ordering::SeqCst),
+                // Whether the app that launched it is still running (`null`: not watched).
+                "parent_alive": crate::parent_watch::parent_alive(),
                 "state_root": state.state_root.path(),
+                "sandbox_verified": state.sandbox.is_some(),
+                "sandbox_backend": state.sandbox.as_ref().map(|s| s.kind().code()),
                 "store": diag,
             }))
         }
@@ -1004,9 +1083,9 @@ async fn dispatch(
         "events.replay" => {
             let query: EventQuery = params(raw)?;
             let store = state.store.clone();
-            let page = blocking(move || store.read_page(&query)).await?;
-            serde_json::to_value(page)
-                .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
+            let mut page = blocking(move || store.read_page(&query)).await?;
+            strip_legacy_proposals(&mut page.events);
+            Ok(serde_json::to_value(page).expect("an event page serializes"))
         }
         "command.submit" => submit(state, peer, raw).await,
         other => Err(RpcError::new(
@@ -1016,16 +1095,52 @@ async fn dispatch(
     }
 }
 
+/// Strips any legacy embedded `proposal` object (folder paths, proposed commands, free text)
+/// from persisted `ORC.TOOL.*` event rows before returning them over IPC, preserving event ids,
+/// sequence numbers, and closed-code fields.
+fn strip_legacy_proposals(events: &mut [tamma_core::StoredEvent]) {
+    for ev in events {
+        if ev.event_type.as_str().starts_with("ORC.TOOL.") {
+            if let Some(obj) = ev.payload.as_object_mut() {
+                obj.remove("proposal");
+            }
+        }
+    }
+}
+
+fn sanitize_sync(sync: &mut SyncResponse) {
+    if let SyncResponse::Delta { events, .. } = sync {
+        strip_legacy_proposals(events);
+    }
+}
+
+/// The event aggregate only the daemon writes (`TAMMA_AI.RUN.ENGINE`).
+const RESERVED_TAMMA_AI_AGGREGATE: &str = "TAMMA_AI";
+
 async fn submit(
     state: &Arc<ServerState>,
     peer: &Peer,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
     let p: SubmitParams = params(raw)?;
+    // `TAMMA_AI.*` events are the daemon's own record of Tamma AI runs (which engine a run
+    // used): a client can't write one.
+    if let Some(e) = p
+        .events
+        .iter()
+        .find(|e| e.event_type.aggregate() == RESERVED_TAMMA_AI_AGGREGATE)
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!(
+                "`{}` events are recorded by the daemon only",
+                e.event_type.as_str()
+            ),
+        ));
+    }
     // Digest the *normalized* params (defaults filled, keys canonicalized) so equivalent
     // retries match and any semantic change is detected as ID reuse.
-    let normalized =
-        serde_json::to_value(&p).map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    let normalized = serde_json::to_value(&p).expect("submit params arrived as JSON");
     let digest = RequestDigest::compute("command.submit", &normalized);
     let command_id = p.command_id;
     let request = AppendRequest {
@@ -1040,8 +1155,7 @@ async fn submit(
     };
     let store = state.store.clone();
     let outcome = blocking(move || store.append(request)).await?;
-    let receipt = serde_json::to_value(&outcome.receipt)
-        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    let receipt = serde_json::to_value(&outcome.receipt).expect("a store receipt serializes");
     match outcome.receipt.outcome {
         ReceiptOutcome::Committed { .. } => {
             Ok(json!({"receipt": receipt, "replayed": outcome.replayed}))
@@ -1053,3 +1167,7 @@ async fn submit(
         .with_data(json!({"receipt": receipt, "replayed": outcome.replayed}))),
     }
 }
+
+#[cfg(test)]
+#[path = "router/tests/connection.rs"]
+mod connection_tests;

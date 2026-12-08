@@ -65,6 +65,10 @@ pub enum GitError {
     RestoreRefused(RestoreRefusal),
     #[error("unsafe path `{0}`")]
     UnsafePath(String),
+    /// The staged-secret guard stopped a commit, merge or push: a secret file would have been
+    /// recorded or sent. Nothing was. Counts only, never a name.
+    #[error("blocked-secret: a secret file would be committed or pushed, so nothing was")]
+    SecretBlocked(crate::hygiene::Blocked),
     #[error("registry: {0}")]
     Registry(String),
     #[error("simulated crash at fail point `{0}`")]
@@ -87,6 +91,7 @@ impl GitError {
             | GitError::UnsafePath(_) => ErrorCode::InvalidParams,
             GitError::NotFound(_) => ErrorCode::NotFound,
             GitError::Conflict(_)
+            | GitError::SecretBlocked(_)
             | GitError::Dirty { .. }
             | GitError::Unstable
             | GitError::RestoreRefused(_) => ErrorCode::Conflict,
@@ -103,9 +108,24 @@ impl GitError {
     pub fn data(&self) -> Option<serde_json::Value> {
         match self {
             GitError::RestoreRefused(r) => serde_json::to_value(r).ok(),
+            GitError::SecretBlocked(b) => Some(b.data()),
             GitError::AmbiguousRef { candidates, .. } => {
                 Some(serde_json::json!({ "candidates": candidates }))
             }
+            _ => None,
+        }
+    }
+}
+
+/// Stable machine code (`data.code`) for a folder that isn't a Git checkout.
+pub const NOT_A_REPOSITORY_CODE: &str = "PROJECT.NOT_A_REPOSITORY";
+
+impl GitError {
+    /// The stable machine code for errors a client branches on, if any.
+    pub fn stable_code(&self) -> Option<&'static str> {
+        match self {
+            GitError::NotARepository { .. } => Some(NOT_A_REPOSITORY_CODE),
+            GitError::SecretBlocked(_) => Some(crate::hygiene::BLOCKED_SECRET_CODE),
             _ => None,
         }
     }

@@ -28,18 +28,30 @@ export interface Tick {
   /** 0–100 % position along the 0–100 track. */
   pos: number;
   labels: string[];
+  /** Canonical v2 action IDs at this threshold. */
+  actionClasses: string[];
   reached: boolean;
 }
 
 export function ticksFor(catalog: readonly ActionClassThreshold[], value: number): Tick[] {
-  const byLevel = new Map<number, string[]>();
+  const byLevel = new Map<number, { labels: string[]; actionClasses: string[] }>();
   for (const c of classesAt(catalog, value)) {
     if (c.at === null || c.at < AUTONOMY_MIN || c.at > AUTONOMY_MAX) continue;
-    byLevel.set(c.at, [...(byLevel.get(c.at) ?? []), c.label]);
+    const prev = byLevel.get(c.at) ?? { labels: [], actionClasses: [] };
+    byLevel.set(c.at, {
+      labels: [...prev.labels, c.label],
+      actionClasses: [...prev.actionClasses, c.actionClass],
+    });
   }
   return [...byLevel.entries()]
     .sort((a, b) => a[0] - b[0])
-    .map(([at, labels]) => ({ at, pos: ((at - AUTONOMY_MIN) / (AUTONOMY_MAX - AUTONOMY_MIN)) * 100, labels, reached: value >= at }));
+    .map(([at, { labels, actionClasses }]) => ({
+      at,
+      pos: ((at - AUTONOMY_MIN) / (AUTONOMY_MAX - AUTONOMY_MIN)) * 100,
+      labels,
+      actionClasses,
+      reached: value >= at,
+    }));
 }
 
 export interface EffectSummary {
@@ -47,17 +59,20 @@ export interface EffectSummary {
   auto: string[];
   escalate: string[];
   floor: string[];
+  floorEntries: { actionClass: string; label: string }[];
   /** True when the read model reported no thresholds (render honestly). */
   unavailable: boolean;
 }
 
 export function effectSummary(catalog: readonly ActionClassThreshold[], value: number): EffectSummary {
   const all = classesAt(catalog, value);
+  const floorItems = all.filter((c) => c.at === null);
   return {
     value,
     auto: all.filter((c) => c.permitted).map((c) => c.label),
     escalate: all.filter((c) => !c.permitted && c.at !== null).map((c) => c.label),
-    floor: all.filter((c) => c.at === null).map((c) => c.label),
+    floor: floorItems.map((c) => c.label),
+    floorEntries: floorItems.map((c) => ({ actionClass: c.actionClass, label: c.label })),
     unavailable: catalog.length === 0,
   };
 }
@@ -113,5 +128,6 @@ export function affectedWorkflows(projects: readonly Project[]): string[] {
 }
 
 export function latestChanges(history: readonly PolicyChange[], limit = 20): PolicyChange[] {
+  if (!(limit > 0)) return [];
   return history.slice(-limit).reverse();
 }

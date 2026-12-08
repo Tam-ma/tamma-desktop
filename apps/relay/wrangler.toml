@@ -36,6 +36,12 @@ new_sqlite_classes = ["HostRelayDO"]
 [observability]
 enabled = true
 
+# Per-request invocation logs would record client IP addresses. The relay's
+# own counter-only logs stay on. The Tamma privacy policy says the relay does
+# not log IP addresses, so keep this off.
+[observability.logs]
+invocation_logs = false
+
 # Staging runs the soak + packet-capture suites before production rotation.
 [env.staging]
 name = "tamma-relay-staging"

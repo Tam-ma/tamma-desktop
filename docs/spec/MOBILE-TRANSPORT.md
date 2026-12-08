@@ -29,7 +29,7 @@ Op 04 payload is concatenated u16 big-endian length-prefixed Noise records. comm
 | Diff | diff.read | workspace diff parameters per local workspace handler |
 | Quotas | quota.read | {} or {account_id} |
 | Settings | device.list, remote.ping | {} |
-| Live updates | events.resume | {storeId,after_seq} (last applied sequence). Poll sequentially with fresh command IDs. Result {storeId,seq,events:[{seq,type}],snapshot:boolean}. Refresh screen data on relevant event or snapshot. |
+| Live updates | events.resume | {storeId,after_seq} (last applied sequence). Poll sequentially with fresh command IDs. Result {storeId,seq,events:[{seq,type,subject}],snapshot:boolean,hasMore:boolean}. A malformed after_seq is refused. Only remote-visible event families are listed (PROJECT, THREAD, SUBTHREAD, ORC, TASK, APPROVAL, WORKFLOW, REQUIREMENTS, DEVRUN, WORKTREE); others are skipped, and seq still moves past them. subject is {kind,id} for the most specific item the event changed (kind, most specific first: thread, run, worktree, workflow or project), or null. Events carry no payload: refresh the subject's screen data, or everything on a snapshot. When hasMore is true, call again at once from seq. |
 
 Results for domain methods follow their local daemon handlers. Requests outside the allowlist fail with REMOTE.METHOD_FORBIDDEN. Terminal requests fail with REMOTE.PTY_FORBIDDEN. Sessions and approvals are live-only.
 
@@ -53,7 +53,7 @@ For server-pushed updates, set `subscribe:true` in the encrypted events.resume p
 - thread.list returns threads. thread.read returns thread, messages, outputs, children, attempts and approvals. Messages include message_id, text, state and created_at. Outputs have output_id, kind and payload. Sending to a thread returns the thread_id, selected mode and outcome.
 - workflow.list returns workflows and definitions. workflow.read returns workflow fields, stages, open_bookmarks and pending_tasks. diff.read returns checkpoint_id, layout, files and next_cursor. Pass next_cursor back as cursor until null.
 - quota.read returns accounts and cost. cost contains currency, totals and budgets. device.list returns devices with deviceId, label, platform, status, generation, lastSeenAt, approvedAt and activeSessions.
-- command.status with {commandId} returns {receipt} for a mutation previously committed by this device, or null in the receipt field. This supports reconciliation if a sealed receipt was forwarded while the device was offline.
+- command.status with {commandId} returns {receipt} for a mutation previously committed by this device, or null in the receipt field. This supports reconciliation if a sealed receipt was forwarded while the device was offline. A receipt with status "interrupted" (and a null result) means the host stopped while the command ran, so its outcome is unknown.
 
 ## Failure handling
 
@@ -66,4 +66,6 @@ For server-pushed updates, set `subscribe:true` in the encrypted events.resume p
 | DEVICE.REVOKED, DEVICE.GENERATION_FENCED, DEVICE.REPAIR_REQUIRED | End the session and return to the pairing flow. |
 | DPOP.STALE, DPOP.REPLAY | Check the device clock, then create a fresh session and proof. |
 | REMOTE.COMMAND_FAILED | Refresh domain data before deciding whether to retry the command. |
+| COMMAND.ID_REUSED | The command id was already used for a different method or params (or for a receipt recorded before request digests existed); nothing ran. Send the command again under a new id. |
+| COMMAND.INTERRUPTED | The host stopped while this command ran, so it may or may not have taken effect, and it never runs again under this ID. Refresh domain data, then send it again with a new command ID if it is still needed. |
 | HOST_OFFLINE, ALLOWLIST_STALE, PAIRING_UNAVAILABLE (relay) | Retry with backoff and fresh ingress proof, bounded by the invitation deadline when pairing. |

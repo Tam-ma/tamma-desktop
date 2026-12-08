@@ -1,5 +1,6 @@
 //! Work on an issue: intake, the up-front automation verdict, progress on the issue, closing
 //! only after the completion check says "done", and start-work triggers.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -30,6 +31,11 @@ fn clear_issue(reference: &str, labels: &[&str]) -> Issue {
         linked_prs: vec![],
         url: String::new(),
         updated_at: "2026-11-30T10:00:00Z".into(),
+        parent: None,
+        children: vec![],
+        triaging: false,
+        blocked: false,
+        source_alert: None,
     }
 }
 
@@ -49,6 +55,11 @@ struct Fx {
 
 fn fx(dial: u8) -> Fx {
     let (h, repo) = Harness::new().with_git();
+    // The project's own GitHub repository.
+    common::git(
+        &repo,
+        &["remote", "add", "origin", "https://github.com/acme/app.git"],
+    );
     let wf = h.open();
     let folder = repo.clone();
     wf.set_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
@@ -90,7 +101,7 @@ fn work(f: &Fx, caller: &ToolCaller, issue: &str) -> Value {
     let out =
         f.wf.builtin_tool_call(caller, "issue.work", json!({"issue": issue}))
             .unwrap();
-    assert_eq!(out["status"], "completed", "{out}");
+    common::assert_ended(&out);
     out["result"].clone()
 }
 
@@ -197,7 +208,8 @@ fn set_run_status(f: &Fx, workflow_id: &str, status: &str) {
 
 #[test]
 fn work_on_an_issue_from_chat_end_to_end() {
-    let f = fx(75);
+    // Dial 40: Research (35) auto-runs; Plan (45) pauses and posting on the issue (60) waits.
+    let f = fx(40);
     f.issues.add(clear_issue("acme/app#12", &["bug"]));
     let message =
         json!({"text": "work on issue #12", "project_id": P, "command_id": "cmd-chat-12"});
@@ -356,8 +368,8 @@ fn an_unclear_issue_needs_you_first_and_starts_nothing() {
 
 #[test]
 fn the_automation_level_or_a_risky_label_can_require_the_person_first() {
-    // A clear issue, but at a low level the very first step waits for the person.
-    let f = fx(50);
+    // A clear issue, but at a low level (30 < doc.accept.findings 35) the very first step waits.
+    let f = fx(30);
     f.issues.add(clear_issue("acme/app#5", &[]));
     let r = work(&f, &person(), "acme/app#5");
     assert_eq!(r["verdict"], "needs_you_first");
@@ -377,8 +389,48 @@ fn the_automation_level_or_a_risky_label_can_require_the_person_first() {
 }
 
 #[test]
+fn a_persons_blocked_label_holds_back_only_an_issue_tamma_has_not_triaged() {
+    // Triaged as ready by Tamma: a person's `blocked` label is a hint, and work starts.
+    let f = fx(100);
+    f.issues.add(clear_issue(
+        "acme/app#30",
+        &["tamma:ui-bug", "blocked", "tamma:auto"],
+    ));
+    let r = work(&f, &tamma(), "acme/app#30");
+    assert_eq!(r["verdict"], "fully_automatic", "{r}");
+    assert_eq!(workflows(&f), 1);
+
+    // Not triaged yet: the same label is a fair moment to ask the person.
+    let f = fx(100);
+    f.issues.add(clear_issue("acme/app#31", &["blocked"]));
+    let r = work(&f, &tamma(), "acme/app#31");
+    assert_eq!(r["verdict"], "needs_you_first", "{r}");
+    assert!(r["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|q| q.as_str().unwrap().contains("labelled \"blocked\"")));
+    assert_eq!(workflows(&f), 0);
+
+    // Triaged, but the tracker says another issue blocks it: nothing starts.
+    let f = fx(100);
+    f.issues.add(Issue {
+        blocked: true,
+        ..clear_issue("acme/app#32", &["tamma:ui-bug", "tamma:auto"])
+    });
+    let r = work(&f, &tamma(), "acme/app#32");
+    assert_eq!(r["verdict"], "needs_you_first", "{r}");
+    assert!(r["questions"].as_array().unwrap().iter().any(|q| q
+        .as_str()
+        .unwrap()
+        .contains("Another issue blocks this one")));
+    assert_eq!(workflows(&f), 0);
+}
+
+#[test]
 fn taking_on_an_issue_is_itself_governed() {
-    let f = fx(75);
+    // Dial 20 < workflow.start (25) so taking on an issue asks the person first.
+    let f = fx(20);
     f.issues.add(clear_issue("acme/app#7", &[]));
     let out =
         f.wf.builtin_tool_call(&tamma(), "issue.work", json!({"issue": "acme/app#7"}))
@@ -431,14 +483,14 @@ fn an_issue_is_never_closed_without_done() {
     assert!(comments(&f).iter().any(|c| c.contains("stays open")));
     // A person at Tamma Desktop can always close it themselves.
     let out = close(&person()).unwrap();
-    assert_eq!(out["status"], "completed");
+    common::assert_ended(&out);
     assert_eq!(f.issues.issue("acme/app#8").unwrap().state, "closed");
 }
 
 #[test]
 fn done_permits_one_close_of_that_issue_however_it_is_named() {
-    // Below the maximum level Tamma's close waits for the person, so "done" stays pending.
-    let f = fx(90);
+    // Below tracker.issue.update (60), Tamma's close waits for the person, so "done" stays pending.
+    let f = fx(55);
     f.issues.add(clear_issue("acme/app#10", &[]));
     let r = work(&f, &person(), "#10");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
@@ -447,7 +499,7 @@ fn done_permits_one_close_of_that_issue_however_it_is_named() {
     let checked = check(&f, &wf_id, "all_done").unwrap();
     assert_eq!(
         checked["closed"], false,
-        "closing needs the person's OK at 90"
+        "closing needs the person's OK at 55"
     );
     assert_eq!(f.issues.issue("acme/app#10").unwrap().state, "open");
 
@@ -455,7 +507,7 @@ fn done_permits_one_close_of_that_issue_however_it_is_named() {
     f.wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     let out = close_by(&f, &agent(), "acme/app#10").unwrap();
-    assert_eq!(out["status"], "completed", "{out}");
+    common::assert_ended(&out);
     assert_eq!(f.issues.issue("acme/app#10").unwrap().state, "closed");
     // That close used it up: a reopened issue is not closed again without a new check.
     let e = close_by(&f, &tamma(), "#10").unwrap_err();
@@ -464,7 +516,7 @@ fn done_permits_one_close_of_that_issue_however_it_is_named() {
 
 #[test]
 fn a_new_intake_clears_an_earlier_done() {
-    let f = fx(90);
+    let f = fx(55);
     f.issues.add(clear_issue("acme/app#11", &[]));
     let first = work(&f, &person(), "#11");
     let old = first["workflow_id"].as_str().unwrap().to_owned();
@@ -491,7 +543,10 @@ fn starting_work_follows_the_same_gate_as_any_flow_start() {
     f.issues.add(clear_issue("acme/app#13", &[]));
     f.issues.add(clear_issue("acme/app#14", &[]));
     f.issues.add(clear_issue("acme/app#15", &[]));
-    // At the highest level, starting a flow is within Tamma's built-in level.
+    // Per-action custom levels were removed: a saved raised level for starting a flow
+    // (`platform-task:workflow.control` -> v2 `workflow.start`) is ignored and the built-in
+    // level applies.
+    set_action(&f, "platform-task:workflow.control", Some(101), None);
     let r = work(&f, &tamma(), "#13");
     assert_eq!(r["state"], "running", "{r}");
     assert_eq!(workflows(&f), 1);
@@ -499,10 +554,9 @@ fn starting_work_follows_the_same_gate_as_any_flow_start() {
     let r = work(&f, &person(), "#14");
     assert_eq!(r["state"], "running", "{r}");
     assert_eq!(workflows(&f), 2);
-    // Per-action custom levels were removed: a saved "off" or raised level is ignored and
-    // the built-in level applies.
-    set_action(&f, "platform-task:workflow.control", Some(101), Some(false));
-    let r = work(&f, &tamma(), "#15");
+    // A saved "off" is ignored as well.
+    set_action(&f, "platform-task:workflow.control", None, Some(false));
+    let r = work(&f, &person(), "#15");
     assert_eq!(r["state"], "running", "{r}");
     assert_eq!(workflows(&f), 3);
 }
@@ -537,7 +591,7 @@ fn a_start_work_watcher_takes_on_matching_issues_through_the_same_verdict() {
     let w =
         f.wf.builtin_tool_call(&person(), "watch.alert", args)
             .unwrap();
-    assert_eq!(w["status"], "completed", "{w}");
+    common::assert_ended(&w);
     // Baseline: nothing matched yet.
     f.issues.push_search(vec![]);
     f.wf.watch_tick().unwrap();
@@ -588,8 +642,8 @@ fn a_start_work_watcher_takes_on_matching_issues_through_the_same_verdict() {
     assert_eq!(comments(&f).len(), posted);
     assert_eq!(workflows(&f), 1);
 
-    // Below the maximum level the trigger itself asks the person.
-    let f = fx(75);
+    // Below workflow.start (25) the trigger itself asks the person.
+    let f = fx(20);
     let woken = waker(&f);
     f.issues.add(clear_issue("acme/app#31", &["tamma"]));
     // A person sets up the watcher; taking on issues still needs their OK each time.
@@ -601,7 +655,7 @@ fn a_start_work_watcher_takes_on_matching_issues_through_the_same_verdict() {
             json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5}),
         )
         .unwrap();
-    assert_eq!(w["status"], "completed");
+    common::assert_ended(&w);
     f.issues.push_search(vec![]);
     f.wf.watch_tick().unwrap();
     f.issues.push_search(vec![AlertItem {
@@ -661,11 +715,22 @@ fn intake_state(f: &Fx, issue: &str) -> String {
 fn another_repository_is_refused_not_mistaken_for_the_projects_own() {
     let f = fx(100);
     f.issues.add(clear_issue("acme/app#7", &[]));
-    let e =
+    // Tamma takes on only its own project's issues: another project's work goes through
+    // that project's own thread.
+    let out =
         f.wf.builtin_tool_call(&tamma(), "issue.work", json!({"issue": "other/secret#7"}))
+            .unwrap();
+    assert_eq!(out["status"], "denied", "{out}");
+    assert!(out["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("outside-project"));
+    // A person may: the tracker is asked about the repository as named.
+    let e =
+        f.wf.builtin_tool_call(&person(), "issue.work", json!({"issue": "other/secret#7"}))
             .unwrap_err();
     assert!(e.message.contains("not found"), "{}", e.message);
-    // The tracker was asked about the repository as named, and nothing touched #7.
+    // Nothing touched #7.
     assert_eq!(
         f.issues.reads(),
         vec![(P.to_owned(), "other/secret#7".to_owned())]
@@ -750,6 +815,9 @@ struct FlakyClose {
 }
 
 impl tamma_workflows::issues::IssueTracker for FlakyClose {
+    fn serves(&self, ctx: &tamma_workflows::issues::IssueContext, tracker: Tracker) -> bool {
+        self.inner.serves(ctx, tracker)
+    }
     fn read(
         &self,
         ctx: &tamma_workflows::issues::IssueContext,
@@ -772,6 +840,7 @@ impl tamma_workflows::issues::IssueTracker for FlakyClose {
                 message: "the tracker did not answer".into(),
                 retryable: false,
                 outcome_unknown: unknown,
+                data: None,
             });
         }
         self.inner.update(ctx, issue, change, command_id, confirmed)
@@ -828,6 +897,47 @@ fn done_permits_one_close_even_when_a_close_fails_or_is_cut_off() {
 }
 
 #[test]
+fn a_stored_github_issue_is_never_looked_up_in_another_tracker() {
+    let f = fx(100);
+    let flaky = Arc::new(FlakyClose {
+        inner: f.issues.clone(),
+        fail: Mutex::new(None),
+    });
+    // A local tracker that has its own, closed, issue 44.
+    let local = RecordingIssues::new();
+    local.add(Issue {
+        tracker: Tracker::Local,
+        state: "closed".into(),
+        ..clear_issue("local#44", &[])
+    });
+    f.wf.set_issue_sources(
+        tamma_workflows::issue_sources::IssueSources::single(flaky.clone())
+            .with(Tracker::Local, local.clone()),
+    );
+    f.issues.add(clear_issue("acme/app#44", &[]));
+    let r = work(&f, &tamma(), "#44");
+    let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
+    set_run_status(&f, &wf_id, "completed");
+    f.wf.intake_tick().unwrap();
+    // The close is cut off with an unknown outcome, so the tick checks on it later.
+    *flaky.fail.lock().unwrap() = Some(true);
+    check(&f, &wf_id, "all_done").unwrap();
+    assert_eq!(intake_state(&f, "#44"), "closing");
+    // Meanwhile the project loses its GitHub origin: a bare `#44` would now mean the local
+    // tracker. The stored row still names GitHub, so the tick reads GitHub's issue 44.
+    f.issues.set_serves(Tracker::Github, false);
+    f.h.clock.advance(11 * 60_000);
+    f.wf.intake_tick().unwrap();
+    assert_eq!(intake_state(&f, "#44"), "close_unconfirmed");
+    assert!(local.reads().is_empty(), "never read in the local tracker");
+    assert!(
+        f.issues.reads().iter().any(|(_, r)| r == "#44"),
+        "{:?}",
+        f.issues.reads()
+    );
+}
+
+#[test]
 fn a_saved_per_action_off_does_not_stop_posting_the_verdict() {
     // Per-action custom levels were removed: a saved "updating issues is off" is ignored and
     // the built-in level applies, so the verdict is posted on the issue and in the chat.
@@ -857,37 +967,6 @@ fn every_pause_is_posted_on_the_issue() {
         .filter(|c| c.contains("waiting for your decision"))
         .count();
     assert_eq!(pauses, 2);
-}
-
-/// Merges the run's branch into the project's `main` (local only, no remote).
-#[derive(Debug)]
-struct LocalMerge;
-
-impl tamma_workflows::ports::Forge for LocalMerge {
-    fn skip(
-        &self,
-        req: &tamma_workflows::ports::EffectRequest,
-    ) -> Result<Option<Value>, tamma_workflows::ports::PortError> {
-        Ok(matches!(
-            req.action_key.as_str(),
-            "effect:git.push" | "effect:forge.pr.create"
-        )
-        .then(|| json!({"mode": "local", "skipped": req.action_key})))
-    }
-
-    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
-        None
-    }
-
-    fn perform(
-        &self,
-        req: &tamma_workflows::ports::EffectRequest,
-    ) -> Result<Value, tamma_workflows::ports::PortError> {
-        let repo = req.repo_path.as_deref().unwrap();
-        let head = req.head.as_deref().unwrap();
-        common::git(repo, &["merge", "--ff-only", head]);
-        Ok(json!({"mode": "local", "merged": true, "base": "main", "head": head}))
-    }
 }
 
 /// Tamma's completion check: every asked-for item is done, or one is still missing.
@@ -920,6 +999,7 @@ impl tamma_workflows::ports::ChatModel for CompletionReview {
         }
         let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
         Ok(tamma_workflows::ports::ChatReply {
+            models: Default::default(),
             text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
                 .to_string(),
             tool_calls: vec![],
@@ -938,10 +1018,10 @@ fn open_real(
     issues: Arc<dyn tamma_workflows::issues::IssueTracker>,
 ) -> Workflows {
     let mut cfg = h.config();
-    cfg.ports.forge = Arc::new(LocalMerge);
+    cfg.ports.forge = Arc::new(common::LocalMergeForge);
     cfg.ports.chat = review.clone();
     let events = h.events.clone();
-    let wf = Workflows::open(
+    let wf = common::open_after_tutorial(
         cfg,
         Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
             events.lock().unwrap().push(e.clone());
@@ -1002,7 +1082,7 @@ fn an_issue_closes_when_its_finished_run_passes_the_completion_check() {
     f.issues.add(clear_issue("acme/app#60", &[]));
     let r = work(&f, &tamma(), "#60");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
-    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&f.wf, &wf_id);
 
     // The run's own completion check decided "all done", and the issue closed with it.
     let checked = f.h.events_of(tamma_workflows::completion::EVENT);
@@ -1031,7 +1111,7 @@ fn an_issue_stays_open_when_the_completion_check_finds_work_left() {
     f.issues.add(clear_issue("acme/app#61", &[]));
     let r = work(&f, &tamma(), "#61");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
-    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&f.wf, &wf_id);
 
     let checked = f.h.events_of(tamma_workflows::completion::EVENT);
     assert_eq!(checked.len(), 1);
@@ -1053,7 +1133,7 @@ fn a_resumed_run_that_was_not_finished_closes_the_issue_exactly_once() {
     f.issues.add(clear_issue("acme/app#62", &[]));
     let r = work(&f, &tamma(), "#62");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
-    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&f.wf, &wf_id);
     assert_eq!(intake_state(&f, "#62"), "not_done");
 
     // The person continues the run; this time everything asked for is done.
@@ -1105,7 +1185,7 @@ fn a_resumed_failed_run_is_followed_again_and_closes_the_issue_once() {
     let status =
         f.wf.workflow_resume(json!({"workflow_id": wf_id}), "local:test")
             .unwrap();
-    assert_eq!(status["status"], "completed", "{status}");
+    common::assert_ended(&status);
     assert_eq!(status["completion_check"]["verdict"], "all_done");
     assert_eq!(f.issues.issue("acme/app#63").unwrap().state, "closed");
     assert_eq!(intake_state(&f, "#63"), "closed");
@@ -1118,7 +1198,7 @@ fn a_restart_during_a_resumed_run_still_closes_the_issue_once() {
     f.issues.add(clear_issue("acme/app#64", &[]));
     let r = work(&f, &tamma(), "#64");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
-    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&f.wf, &wf_id);
     *review.missing.lock().unwrap() = None;
     // Resumed, then Tamma restarts before the run is driven again.
     f.wf.workflow_resume(json!({"workflow_id": wf_id, "wait": false}), "local:test")
@@ -1126,7 +1206,7 @@ fn a_restart_during_a_resumed_run_still_closes_the_issue_once() {
     assert_eq!(intake_state(&f, "#64"), "running");
     let restarted = open_real(&f.h, &f._repo, &review, f.issues.clone());
     restarted.intake_tick().unwrap();
-    assert_eq!(restarted.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&restarted, &wf_id);
     assert_eq!(f.issues.issue("acme/app#64").unwrap().state, "closed");
     assert_eq!(intake_state(&f, "#64"), "closed");
     restarted.intake_tick().unwrap();
@@ -1212,7 +1292,7 @@ fn a_linear_issue_is_worked_on_end_to_end_and_left_for_you_to_close() {
     assert!(chat(&f)
         .iter()
         .any(|m| m.starts_with("ENG-12:") && m.contains("could not post")));
-    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&f.wf, &wf_id);
     let checked = f.h.events_of(tamma_workflows::completion::EVENT);
     assert_eq!(checked.last().unwrap()["verdict"], "all_done");
     // Done, but the issue could not be closed from Tamma: the close is left for you.
@@ -1249,7 +1329,7 @@ fn start_work_triggers_start_a_few_runs_at_a_time_and_queue_the_rest() {
             json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5}),
         )
         .unwrap();
-    assert_eq!(w["status"], "completed");
+    common::assert_ended(&w);
     f.issues.push_search(vec![]);
     f.wf.watch_tick().unwrap();
     f.issues.push_search(
@@ -1391,6 +1471,33 @@ impl tamma_workflows::issues::IssueTracker for ProjectSearches {
     }
 }
 
+#[test]
+fn a_github_event_makes_the_projects_issue_watchers_look_now() {
+    let f = fx(100);
+    let woken = waker(&f);
+    f.issues.add(clear_issue("acme/app#21", &["tamma"]));
+    start_work_watcher(&f, P);
+    // The issue appears, but the watcher is not due for another five minutes.
+    let found = vec![AlertItem {
+        key: "#21".into(),
+        updated_at: "t1".into(),
+        labels: vec!["tamma".into()],
+    }];
+    f.issues.push_search(found.clone());
+    f.wf.watch_tick().unwrap();
+    run_wakes(&f, &woken);
+    assert_eq!(workflows(&f), 0);
+    // Another project's event moves nothing here.
+    assert_eq!(f.wf.github_nudge("proj-other").unwrap(), 0);
+    // GitHub says the repository changed: the watcher looks now and its own rules apply.
+    assert_eq!(f.wf.github_nudge(P).unwrap(), 1);
+    f.issues.push_search(found);
+    f.wf.watch_tick().unwrap();
+    run_wakes(&f, &woken);
+    assert_eq!(workflows(&f), 1);
+    assert_eq!(f.h.events_of("ORC.INTAKE.VERDICT").len(), 1);
+}
+
 /// A person's start-work watcher in `project`, past its quiet first look.
 fn start_work_watcher(f: &Fx, project: &str) {
     let w = f
@@ -1405,7 +1512,7 @@ fn start_work_watcher(f: &Fx, project: &str) {
             json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5}),
         )
         .unwrap();
-    assert_eq!(w["status"], "completed", "{w}");
+    common::assert_ended(&w);
     f.wf.watch_tick().unwrap();
 }
 

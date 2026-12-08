@@ -144,8 +144,101 @@ impl ValidationReport {
     }
 }
 
-/// Shape → semantic → caller reference sets, each layer only on a clean previous layer.
+/// The largest plan or test spec Tamma accepts, in bytes of compact JSON. Every later stage gets
+/// these two documents whole (`ports::AgentRequest::render_prompt`,
+/// `ImplementRequest::render_prompt`), so their size is bounded here, where they are accepted,
+/// rather than cut in a prompt.
+///
+/// The implementer's prompt is the largest. At every cap its main parts are: the requirements
+/// (60 KiB, `requirements::stages::MAX_DOCUMENT_BYTES`), the plan and the test spec (48 KiB each),
+/// the diagnosis and the open review (32 KiB each, `ImplementRequest::render_prompt`) and the
+/// design brief (32 KiB, `ux_design::MAX_BRIEF_BYTES`): 252 KiB, about 65k–85k tokens at 3–4
+/// bytes a token. The request, the person's answers and check output come on top, each fenced.
+/// That keeps the worst case within about two thirds of a 128k-token context, the smallest
+/// Tamma plans for, with room for the code the implementer reads. The largest benchmark plan so
+/// far was 21 KB.
+///
+/// A coding run's step (`devruns::stages::prompt`) gets the same requirements, plan and test
+/// spec, the design brief and the review it answers (32 KiB each, `Workflows::work_inputs`):
+/// 220 KiB, within the implementer's figure. The two steps that review the change add its diff
+/// (48 KiB, `devruns::driver::MAX_DIFF`): 268 KiB, about 70k–90k tokens. The run's notes and
+/// documents (20,000 characters each) and Tamma's own test and lint output come on top. Every
+/// step starts a fresh session (`ports::step_turn_spec`), so its prompt is all it starts with:
+/// it is never piled onto earlier steps' prompts and compacted away.
+///
+/// This is Tamma's prompt budget, not a wire-contract rule, so [`validate_body`] does not apply
+/// it; [`with_prompt_budget`] does.
+pub const MAX_PROMPT_DOCUMENT_BYTES: usize = 48 * 1024;
+
+/// The violation for a plan or test spec over [`MAX_PROMPT_DOCUMENT_BYTES`], saying what is too
+/// big; `None` for every other document and for one within the bound.
+fn prompt_budget_violation(key: DocumentTypeKey, body: &Value) -> Option<Violation> {
+    let (code, what) = match key {
+        DocumentTypeKey::Plan => ("PLAN.TOO_LARGE", "plan"),
+        DocumentTypeKey::TestSpec => ("TEST_SPEC.TOO_LARGE", "test spec"),
+        _ => return None,
+    };
+    let size = body.to_string().len();
+    (size > MAX_PROMPT_DOCUMENT_BYTES).then(|| {
+        Violation::new(
+            code,
+            String::new(),
+            format!(
+                "The {what} is {} KiB; a {what} may be at most {} KiB, because every later step reads it whole. Shorten it: tighter summaries and descriptions, and fewer, larger items.",
+                size.div_ceil(1024),
+                MAX_PROMPT_DOCUMENT_BYTES / 1024
+            ),
+            true,
+        )
+    })
+}
+
+/// `report` with the prompt budget applied: a valid plan or test spec over
+/// [`MAX_PROMPT_DOCUMENT_BYTES`] becomes invalid. Everything that accepts or validates one goes
+/// through this, so validating and registering agree.
+pub fn with_prompt_budget(
+    report: ValidationReport,
+    key: DocumentTypeKey,
+    body: &Value,
+) -> ValidationReport {
+    match prompt_budget_violation(key, body).filter(|_| report.ok) {
+        Some(too_large) => ValidationReport::from_violations(vec![too_large]),
+        None => report,
+    }
+}
+
+/// [`with_prompt_budget`] for a contract envelope (its `documentType` and `body`).
+pub fn envelope_with_prompt_budget(report: ValidationReport, envelope: &Value) -> ValidationReport {
+    match envelope["documentType"]
+        .as_str()
+        .map(DocumentTypeKey::parse)
+    {
+        Some(Ok(key)) => with_prompt_budget(report, key, &envelope["body"]),
+        _ => report,
+    }
+}
+
+/// Shape → semantic → caller reference sets, each layer only on a clean previous layer; then a
+/// body that passes them all but is the prompt's own example, copied, goes back for repair.
 pub fn validate_body(key: DocumentTypeKey, body: &Value, refs: &ReferenceSets) -> ValidationReport {
+    let mut out = body_violations(key, body, refs);
+    if out.is_empty() && body == examples::prompt_example(key) {
+        out.push(Violation::new(
+            "DOCUMENT.EXAMPLE_COPIED",
+            String::new(),
+            "This reply is the contract's example body, copied. The example shows the shape only: write this document's own content from the brief and the inputs.",
+            true,
+        ));
+    }
+    ValidationReport::from_violations(out)
+}
+
+/// The shape, semantic and reference violations of `body`.
+pub(crate) fn body_violations(
+    key: DocumentTypeKey,
+    body: &Value,
+    refs: &ReferenceSets,
+) -> Vec<Violation> {
     let mut out = Vec::new();
     check(
         schemas::body_shape(key),
@@ -159,7 +252,7 @@ pub fn validate_body(key: DocumentTypeKey, body: &Value, refs: &ReferenceSets) -
     if out.is_empty() {
         out = semantic::check_external(key, body, refs);
     }
-    ValidationReport::from_violations(out)
+    out
 }
 
 /// Validates a full contract envelope (shape, body semantics, lineage and content digest).
@@ -404,6 +497,7 @@ impl DocumentState {
                     S::Reviewed | S::Accepted | S::Rejected | S::Escalated
                 )
                 | (S::Reviewed, S::Accepted | S::Rejected | S::Escalated)
+                | (S::Escalated, S::Accepted)
         )
     }
 
@@ -425,13 +519,16 @@ impl DocumentState {
     }
 }
 
-/// The four closed unhandleable lifecycle outcomes.
+/// The closed lifecycle outcomes a stage cannot handle by itself: the four the SaaS contract
+/// names, plus `NeedsPerson`, a producer's stop reply (the inputs are not enough, or the work
+/// needs a decision only a person can make).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LifecycleOutcome {
     ReviewUndecidable,
     AmbiguityAboveThreshold,
     RoundsExhausted,
     ValidationExhausted,
+    NeedsPerson,
 }
 
 impl LifecycleOutcome {
@@ -440,6 +537,7 @@ impl LifecycleOutcome {
         LifecycleOutcome::AmbiguityAboveThreshold,
         LifecycleOutcome::RoundsExhausted,
         LifecycleOutcome::ValidationExhausted,
+        LifecycleOutcome::NeedsPerson,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -448,6 +546,7 @@ impl LifecycleOutcome {
             LifecycleOutcome::AmbiguityAboveThreshold => "AmbiguityAboveThreshold",
             LifecycleOutcome::RoundsExhausted => "RoundsExhausted",
             LifecycleOutcome::ValidationExhausted => "ValidationExhausted",
+            LifecycleOutcome::NeedsPerson => "NeedsPerson",
         }
     }
 
@@ -466,9 +565,149 @@ pub fn prompt_contract(key: DocumentTypeKey) -> String {
         key.name()
     );
     render_shape(schemas::body_shape(key), 1, &mut out);
-    out.push_str("Deterministic rules: identifiers are unique, references resolve, ranks are contiguous from 1, dependency graphs are acyclic; violations are returned with stable codes for repair.\n");
+    out.push_str(
+        "Deterministic rules: a body that breaks one is sent back with the code in brackets.\n",
+    );
+    for rule in type_rules(key) {
+        out.push_str(&format!("- {rule}\n"));
+    }
+    for advice in type_advice(key) {
+        out.push_str(&format!("Advice (not checked): {advice}\n"));
+    }
+    // A JSON value (string keys, no custom serializer) serialized into memory cannot fail.
+    let example =
+        serde_json::to_string(examples::prompt_example(key)).expect("a JSON value serializes");
+    out.push_str(&format!(
+        "Example body that passes every check (it shows the shape only; write your own content, since a reply that copies it is sent back as DOCUMENT.EXAMPLE_COPIED):\n{example}\n"
+    ));
     out
 }
+
+/// The rules for a task graph (`tasks[].id`, `tasks[].dependsOn`), with `prefix`'s codes.
+fn task_graph_rules(prefix: &str) -> Vec<String> {
+    vec![
+        format!("Task ids are unique ({prefix}.DUPLICATE_TASK_ID)."),
+        format!("Every dependsOn entry is the id of a listed task ({prefix}.UNRESOLVED_DEPENDENCY), never the task's own id ({prefix}.SELF_DEPENDENCY)."),
+        format!("Dependencies form no cycle: no task depends on itself through other tasks ({prefix}.DEPENDENCY_CYCLE)."),
+    ]
+}
+
+/// The size rule for a document every later step reads whole, with its code.
+fn size_rule(what: &str, code: &str) -> String {
+    format!(
+        "The whole {what} is at most {} KiB of JSON, because every later step reads it whole ({code}).",
+        MAX_PROMPT_DOCUMENT_BYTES / 1024
+    )
+}
+
+/// The checks a body must pass beyond its shape, each with the code it is sent back with,
+/// stated before the first draft so that draft passes them instead of coming back for a
+/// repair turn.
+fn type_rules(key: DocumentTypeKey) -> Vec<String> {
+    use DocumentTypeKey as K;
+    let fixed: &[&str] = match key {
+        K::Findings => &[
+            "Evidence ids are unique (FINDINGS.DUPLICATE_EVIDENCE_ID), and so are finding ids (FINDINGS.DUPLICATE_FINDING_ID).",
+            "Ranks are 1, 2, 3, … in list order (FINDINGS.RANK_NOT_CONTIGUOUS).",
+            "Scores must be non-increasing by rank: rank 1 has the highest score and each later rank scores the same as or lower than the rank before it. Sort the findings by score first, then number the ranks 1, 2, 3, …; rank 9 at 0.45 followed by rank 10 at 0.6 is sent back (FINDINGS.RANKING_UNSTABLE).",
+            "Every evidenceIds entry is the id of an item in evidence (FINDINGS.UNRESOLVED_EVIDENCE).",
+        ],
+        K::AmbiguityAssessment => &[
+            "Ambiguity ids are unique (AMBIGUITY.DUPLICATE_ID).",
+            "recommendation is never proceed while score is above threshold (AMBIGUITY.PROCEED_ABOVE_THRESHOLD).",
+        ],
+        K::Clarification => &[
+            "Question ids are unique (CLARIFICATION.DUPLICATE_QUESTION_ID).",
+            "A choice question has at least two options (CLARIFICATION.CHOICE_NEEDS_OPTIONS); any other question has no options member (CLARIFICATION.OPTIONS_NOT_ALLOWED).",
+            "Every resolution answer's questionId is a listed question (CLARIFICATION.UNRESOLVED_QUESTION), answered once (CLARIFICATION.DUPLICATE_ANSWER).",
+        ],
+        K::Design => &[
+            "Alternative ids are unique (DESIGN.DUPLICATE_ALTERNATIVE_ID).",
+            "Every alternative lists at least one pro or con in tradeoffs (DESIGN.TRADEOFFS_MISSING).",
+            "recommendation.alternativeId is the id of a listed alternative (DESIGN.RECOMMENDATION_UNRESOLVED).",
+        ],
+        K::Review => &[
+            "`subject` is the review subject given below (`kind:id@revision`) as {\"kind\", \"id\", \"revision\"}: a subject that is not one under review (REVIEW.UNRESOLVED_SUBJECT) or not exactly this one (REVIEW.SUBJECT_MISMATCH) is sent back.",
+            "`verdict` is approve, request_changes or reject, and never approve while an issue is blocking (REVIEW.BLOCKING_ISSUE_APPROVED). `summary` is one string.",
+            "Each issue has id, severity, category, description and proposedAction, and may have location {\"kind\": \"file\", \"ref\": \"path/from/repo/root\", \"lines\": {\"start\": 12, \"end\": 12}}. No other members. Issue ids are unique (REVIEW.DUPLICATE_ISSUE_ID).",
+            "An issue a plan revision answered in addressedComments is dropped when the answer holds; to keep it open, start its description with \"still open:\" and say why the answer does not fix it (REVIEW.ANSWERED_ISSUE_REPEATED).",
+            "An empty reply, or one that is not a review of this subject, is sent back (REVIEW.INVALID).",
+        ],
+        K::TriageDecision => &[
+            "A duplicate disposition names the original in duplicateOf (TRIAGE.DUPLICATE_REFERENCE_MISSING); any other disposition has no duplicateOf (TRIAGE.DUPLICATE_REFERENCE_UNEXPECTED).",
+        ],
+        K::Diagnosis => &[
+            "Hypothesis ids are unique (DIAGNOSIS.DUPLICATE_HYPOTHESIS_ID).",
+            "Ranks are 1, 2, 3, … in list order (DIAGNOSIS.RANK_NOT_CONTIGUOUS).",
+            "Confidence must be non-increasing by rank: rank 1 has the highest confidence and each later rank has the same or lower confidence than the rank before it. Sort the hypotheses by confidence first, then number the ranks (DIAGNOSIS.RANKING_UNSTABLE).",
+        ],
+        K::TestSpec => &[
+            "Case ids are unique (TEST_SPEC.DUPLICATE_CASE_ID).",
+            "Every case's taskId is a task of the plan (TEST_SPEC.UNKNOWN_TASK).",
+        ],
+        K::AcceptanceCriteria => &[
+            "Criterion ids are unique (ACCEPTANCE.DUPLICATE_CRITERION_ID).",
+            "Every requirementRef is a requirement of the input (ACCEPTANCE.UNKNOWN_REQUIREMENT).",
+        ],
+        K::BacklogOrdering => &[
+            "Item ids are unique (BACKLOG.DUPLICATE_ITEM_ID).",
+            "Positions are 1, 2, 3, … in list order (BACKLOG.POSITION_NOT_CONTIGUOUS).",
+            "Every prerequisite is a listed item (BACKLOG.UNRESOLVED_PREREQUISITE) placed before the item that needs it (BACKLOG.PREREQUISITE_AFTER_DEPENDENT).",
+        ],
+        K::SprintPlan => &[
+            "Each task is assigned once (SPRINT.TASK_ASSIGNED_TWICE).",
+            "The assignments' estimateHours add up to at most capacityHours (SPRINT.OVER_CAPACITY).",
+            "Every dependency's taskId is an assigned task, and its dependsOn is an assigned or carried-over task (SPRINT.UNRESOLVED_DEPENDENCY).",
+            "Carryover comes from an earlier sprint: its fromSprintId is never this sprintId (SPRINT.CARRYOVER_FROM_SELF).",
+        ],
+        K::TestPlan => &[
+            "Risk ids are unique (TEST_PLAN.DUPLICATE_RISK_ID), and so are case ids (TEST_PLAN.DUPLICATE_CASE_ID).",
+            "A covers entry of kind risk names a listed risk (TEST_PLAN.UNRESOLVED_RISK); one of kind criterion names an acceptance criterion of the input (TEST_PLAN.UNKNOWN_CRITERION).",
+        ],
+        K::ThreatModel => &[
+            "Asset ids (THREAT_MODEL.DUPLICATE_ASSET_ID), boundary ids (THREAT_MODEL.DUPLICATE_BOUNDARY_ID) and threat ids (THREAT_MODEL.DUPLICATE_THREAT_ID) are unique.",
+            "Every assetRefs entry is a listed asset (THREAT_MODEL.UNRESOLVED_ASSET) and every boundaryRefs entry a listed boundary (THREAT_MODEL.UNRESOLVED_BOUNDARY); each threat names at least one of them (THREAT_MODEL.THREAT_UNANCHORED).",
+            "Each threat has at least one mitigation or a riskDecision (THREAT_MODEL.UNMITIGATED).",
+        ],
+        K::UxSpec => &[
+            "Screen ids (UX_SPEC.DUPLICATE_SCREEN_ID), flow ids (UX_SPEC.DUPLICATE_FLOW_ID) and checkableItems ids (UX_SPEC.DUPLICATE_CHECK_ID) are unique.",
+            "Every flow step's screenId and every checkableItems screenId is a listed screen (UX_SPEC.UNKNOWN_SCREEN).",
+        ],
+        K::Prose => &["body has text, not only whitespace (PROSE.BODY_BLANK)."],
+        K::Decomposition | K::Plan => &[],
+    };
+    let mut rules: Vec<String> = fixed.iter().map(|rule| (*rule).to_owned()).collect();
+    match key {
+        K::Decomposition => rules.extend(task_graph_rules("DECOMPOSITION")),
+        K::Plan => {
+            rules.extend(task_graph_rules("PLAN"));
+            rules.extend([
+                "When the approved requirements have acceptance criteria, acceptanceTests has one entry per criterion, {\"criterion\": \"AC-1\", \"test\": \"ac1_…\"}, and each test name carries its criterion's id. That holds for a criterion a command checks too (the whole suite passes, lint passes): name a test for it (`ac9_full_suite_passes`); an entry that names only a command (\"npm test: …\") is sent back (PLAN.ACCEPTANCE_TEST_UNNAMED).".to_owned(),
+                "Every acceptance criterion has an entry: a criterion with none is sent back (PLAN.ACCEPTANCE_TEST_MISSING). Every entry's criterion is an id the approved requirements list, written as they write it (AC-3): an entry for a criterion they do not have is sent back (PLAN.UNKNOWN_CRITERION).".to_owned(),
+                "A revision answers each blocking or major issue of the review that asked for it in addressedComments, with a response starting \"fixed:\" (how the plan changed) or \"out of scope:\" (why the request does not include it) (PLAN.REVIEW_ISSUE_UNADDRESSED).".to_owned(),
+                size_rule("plan", "PLAN.TOO_LARGE"),
+            ]);
+        }
+        K::TestSpec => rules.push(size_rule("test spec", "TEST_SPEC.TOO_LARGE")),
+        _ => {}
+    }
+    rules
+}
+
+/// Guidance for a better document that no check enforces, kept apart from the rules.
+fn type_advice(key: DocumentTypeKey) -> &'static [&'static str] {
+    match key {
+        // Nothing checks the mark, so it is advice; red and green read it.
+        DocumentTypeKey::Plan => &[PLAN_CONSTRAINT_RULE],
+        DocumentTypeKey::TestSpec => &[
+            "Cover each task's edge cases, including items changed by the same operation conflicting with each other: when one operation changes several items at once, add a case where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other).",
+        ],
+        _ => &[],
+    }
+}
+
+/// How a plan marks a guard: only an entry the plan marks is one, nothing infers it.
+pub(crate) const PLAN_CONSTRAINT_RULE: &str = "An acceptanceTests entry whose criterion holds before the change as well (existing files left unchanged, a lint or the whole suite passing) carries `\"constraint\": true`, for example {\"criterion\": \"AC-9\", \"test\": \"ac9_existing_tests_unchanged\", \"constraint\": true}. Its test is a guard: red does not make it fail, and it must pass after green. Every entry without the mark is a test red writes failing.";
 
 fn render_shape(s: &shape::Shape, depth: usize, out: &mut String) {
     use shape::Shape;
@@ -524,10 +763,33 @@ fn describe(s: &shape::Shape) -> String {
         }
         Shape::Bool => "boolean".into(),
         Shape::Enum(opts) => format!("one of {}", opts.join(" | ")),
-        Shape::Lit(l) => format!("literal {l:?}"),
+        Shape::Lit(l) => format!("literal {}", l.json()),
         Shape::Arr { item, min, max } => format!("array[{min}..={max}] of {}", describe(item)),
         Shape::Obj(_) => "object".into(),
-        Shape::Union(opts) => opts.iter().map(describe).collect::<Vec<_>>().join(" or "),
+        // Each option in full: "object or object" named no member to write.
+        Shape::Union(opts) => opts.iter().map(inline).collect::<Vec<_>>().join(" or "),
+    }
+}
+
+/// A shape on one line, an object with its members (`render_shape` puts an object member's
+/// members on the lines below it; a union option has no line of its own).
+fn inline(s: &shape::Shape) -> String {
+    match s {
+        shape::Shape::Obj(fields) => {
+            let members: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}{}: {}",
+                        f.name,
+                        if f.required { "" } else { "?" },
+                        inline(&f.shape)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", members.join(", "))
+        }
+        _ => describe(s),
     }
 }
 
@@ -535,6 +797,436 @@ fn describe(s: &shape::Shape) -> String {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// Every document type's prompt carries an example body, and that example, sent back as a
+    /// first attempt, passes the shape and semantic checks.
+    #[test]
+    fn each_prompt_example_passes_as_a_first_attempt() {
+        const LEAD: &str = "Example body that passes every check (it shows the shape only; write your own content, since a reply that copies it is sent back as DOCUMENT.EXAMPLE_COPIED):\n";
+        for k in DocumentTypeKey::ALL {
+            let contract = prompt_contract(*k);
+            let (_, rest) = contract
+                .split_once(LEAD)
+                .unwrap_or_else(|| panic!("{k}: no example"));
+            let example: Value =
+                serde_json::from_str(rest.trim()).unwrap_or_else(|e| panic!("{k}: {e}"));
+            // It passes every check; copied as it is, it would be sent back as a copy.
+            let violations = body_violations(*k, &example, &ReferenceSets::default());
+            assert!(violations.is_empty(), "{k}: {violations:?}");
+            // A ranked example shows more than one rank, with scores that fall.
+            let ranked = match k {
+                DocumentTypeKey::Findings => Some(("findings", "score")),
+                DocumentTypeKey::Diagnosis => Some(("hypotheses", "confidence")),
+                _ => None,
+            };
+            if let Some((list, score)) = ranked {
+                let scores: Vec<f64> = example[list]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x[score].as_f64().unwrap())
+                    .collect();
+                assert!(scores.len() >= 2, "{k}: {scores:?}");
+                assert!(scores.windows(2).all(|w| w[1] < w[0]), "{k}: {scores:?}");
+            }
+        }
+    }
+
+    /// Every code a validator sends a document back with is stated in that type's contract, so
+    /// a first draft can pass every check instead of learning one per repair turn. The codes
+    /// are read from the validators' own source (outside their tests): a check added later
+    /// without a stated rule fails here.
+    #[test]
+    fn every_validator_code_is_stated_in_its_type_contract() {
+        use DocumentTypeKey as K;
+        let prefixes = [
+            ("FINDINGS", K::Findings),
+            ("AMBIGUITY", K::AmbiguityAssessment),
+            ("CLARIFICATION", K::Clarification),
+            ("DECOMPOSITION", K::Decomposition),
+            ("PLAN", K::Plan),
+            ("DESIGN", K::Design),
+            ("REVIEW", K::Review),
+            ("TRIAGE", K::TriageDecision),
+            ("DIAGNOSIS", K::Diagnosis),
+            ("TEST_SPEC", K::TestSpec),
+            ("ACCEPTANCE", K::AcceptanceCriteria),
+            ("BACKLOG", K::BacklogOrdering),
+            ("SPRINT", K::SprintPlan),
+            ("TEST_PLAN", K::TestPlan),
+            ("THREAT_MODEL", K::ThreatModel),
+            ("UX_SPEC", K::UxSpec),
+            ("PROSE", K::Prose),
+        ];
+        let sources = [
+            include_str!("semantic.rs"),
+            include_str!("mod.rs"),
+            include_str!("../done_gates.rs"),
+            include_str!("../lifecycle.rs"),
+        ];
+        let literal = regex::Regex::new(r#""(\{prefix\}|[A-Z_]+)\.([A-Z_]+)""#).unwrap();
+        let mut codes: Vec<(K, String)> = Vec::new();
+        for source in sources {
+            let checks = source.split("#[cfg(test)]").next().unwrap();
+            for found in literal.captures_iter(checks) {
+                let (prefix, name) = (&found[1], &found[2]);
+                // `task_graph` builds its codes from the prefix of the type it checks.
+                let expanded: Vec<&str> = if prefix == "{prefix}" {
+                    vec!["DECOMPOSITION", "PLAN"]
+                } else {
+                    vec![prefix]
+                };
+                for prefix in expanded {
+                    if let Some((_, key)) = prefixes.iter().find(|(p, _)| *p == prefix) {
+                        codes.push((*key, format!("{prefix}.{name}")));
+                    }
+                }
+            }
+        }
+        codes.sort_by(|a, b| (a.0.wire(), &a.1).cmp(&(b.0.wire(), &b.1)));
+        codes.dedup();
+        // Every type with checks beyond its shape is covered, and the codes a reviewer listed
+        // as unstated are among those read.
+        for code in [
+            "SPRINT.OVER_CAPACITY",
+            "THREAT_MODEL.UNMITIGATED",
+            "PLAN.DEPENDENCY_CYCLE",
+            "PLAN.TOO_LARGE",
+            "REVIEW.ANSWERED_ISSUE_REPEATED",
+            "PROSE.BODY_BLANK",
+        ] {
+            assert!(codes.iter().any(|(_, c)| c == code), "{code}: {codes:?}");
+        }
+        assert!(codes.len() > 60, "{}", codes.len());
+        let unstated: Vec<&(K, String)> = codes
+            .iter()
+            .filter(|(key, code)| !prompt_contract(*key).contains(&format!("({code})")))
+            .collect();
+        assert!(unstated.is_empty(), "{unstated:?}");
+        // Advice no check enforces is not listed among the deterministic rules.
+        let spec = prompt_contract(K::TestSpec);
+        let rules = &spec[spec.find("Deterministic rules").unwrap()..spec.find("Advice").unwrap()];
+        assert!(!rules.contains("Cover each task's edge cases"), "{spec}");
+    }
+
+    /// The checks that sent gridcalc-sort's first drafts back are stated in their prompts.
+    #[test]
+    fn prompts_state_the_rules_their_first_drafts_broke() {
+        for (k, rule) in [
+            (DocumentTypeKey::Findings, "FINDINGS.RANKING_UNSTABLE"),
+            (
+                DocumentTypeKey::Findings,
+                "Scores must be non-increasing by rank",
+            ),
+            (
+                DocumentTypeKey::Diagnosis,
+                "Confidence must be non-increasing by rank",
+            ),
+            (DocumentTypeKey::Diagnosis, "DIAGNOSIS.RANKING_UNSTABLE"),
+            (DocumentTypeKey::Plan, "PLAN.ACCEPTANCE_TEST_UNNAMED"),
+            (
+                DocumentTypeKey::TestSpec,
+                "items changed by the same operation conflicting with each other",
+            ),
+            (DocumentTypeKey::Plan, "PLAN.ACCEPTANCE_TEST_MISSING"),
+            (DocumentTypeKey::Plan, "PLAN.UNKNOWN_CRITERION"),
+            (DocumentTypeKey::Review, "REVIEW.BLOCKING_ISSUE_APPROVED"),
+            (DocumentTypeKey::Review, "`summary` is one string"),
+        ] {
+            assert!(prompt_contract(k).contains(rule), "{k}: {rule}");
+        }
+        // The diff review's first drafts used its guidance's shape: its prompt maps it.
+        let review = diff_review_prompt();
+        for rule in [
+            "summary.text → summary",
+            "filesReviewed and issuesBySeverity are dropped wherever they are",
+            "\"12\" → {\"start\": 12, \"end\": 12}",
+            "decision APPROVE or approve → verdict approve",
+        ] {
+            assert!(review.contains(rule), "review: {rule}");
+        }
+    }
+
+    /// The diff review's prompt as a step composes it: the pinned `code-review.md` guidance
+    /// and the review contract with the mapping that guidance needs.
+    fn diff_review_prompt() -> String {
+        let guidance = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tamma-threads/prompts/roles/senior_developer/code-review.md"),
+        )
+        .unwrap();
+        let mut request: crate::ports::AgentRequest = serde_json::from_value(serde_json::json!({
+            "op_id": "op", "workflow_id": "wf", "project_id": "p", "issue_id": "i",
+            "role": "reviewer", "action": "review-diff", "document_type": "review", "brief": "b",
+            "inputs": [], "attempt": 0, "round": 0
+        }))
+        .unwrap();
+        request.role_prompt = Some(guidance);
+        request.render_prompt()
+    }
+
+    /// The roombook-move diff review (Sonnet) as it replied: the `code-review.md` shape. Every
+    /// difference from the review contract is a violation the contract's rules now name.
+    #[test]
+    fn the_roombook_review_reply_breaks_only_rules_the_contract_states() {
+        let reply = serde_json::json!({
+            "issues": [
+                {"category": "convention", "file": "src/ics.js", "fix": "Store a movedAt and use it for DTSTAMP.",
+                    "issue": "The feed bumps SEQUENCE on a move but DTSTAMP stays the booking time.", "line": "57", "severity": "minor"},
+                {"category": "bug", "file": "src/store.js", "fix": "Check the moved bookings against each other.",
+                    "issue": "A series move skips every moved id in the clash check.", "line": "130", "severity": "major"}
+            ],
+            "summary": {"decision": "APPROVE", "text": "Checked the move, the feed and the tests."}
+        });
+        let report = validate_body(DocumentTypeKey::Review, &reply, &ReferenceSets::default());
+        let at: Vec<(&str, &str)> = report
+            .violations
+            .iter()
+            .map(|v| (v.code.as_str(), v.pointer.as_str()))
+            .collect();
+        for expected in [
+            ("SHAPE.UNRECOGNIZED_KEYS", "/issues/0"),
+            ("SHAPE.INVALID_VALUE", "/issues/0/category"),
+            ("SHAPE.INVALID_VALUE", "/issues/1/category"),
+            ("SHAPE.INVALID_TYPE", "/summary"),
+        ] {
+            assert!(at.contains(&expected), "{expected:?} in {at:?}");
+        }
+        let contract = diff_review_prompt();
+        for named in [
+            "in an issue its file, line, issue and fix",
+            "`summary` is one string",
+            "convention → style",
+            "bug → correctness",
+        ] {
+            assert!(contract.contains(named), "{named}");
+        }
+    }
+
+    /// The v0.1.46 gridcalc-sort diff review (Sonnet): the counts at the top, a lowercase
+    /// decision, a summary object. Every violation is one the contract's mapping names.
+    /// v0.1.46 tabby-currency: the diff review (Sonnet) replied in the example shape of
+    /// `senior_developer/code-review.md` (pinned upstream, not editable here). Each member it
+    /// got wrong is mapped by a rule the contract states, and the mapped reply passes.
+    #[test]
+    fn the_tabby_review_reply_breaks_only_rules_the_contract_maps() {
+        let reply = serde_json::json!({
+            "issues": [{"severity": "major", "category": "bug", "file": "src/money.js", "line": "41",
+                "issue": "Rounds before converting.", "fix": "Convert, then round."}],
+            "summary": {"decision": "REQUEST_CHANGES", "text": "One rounding bug."}
+        });
+        let report = validate_body(DocumentTypeKey::Review, &reply, &ReferenceSets::default());
+        assert!(!report.violations.is_empty());
+        let contract = diff_review_prompt();
+        for rule in [
+            "category bug → correctness",
+            "issue → description",
+            "fix → proposedAction",
+            "file → location {\"kind\": \"file\", \"ref\": file}",
+            "\"12\" → {\"start\": 12, \"end\": 12}",
+            "REQUEST_CHANGES or request_changes → request_changes",
+            "summary.text → summary, a string",
+            "number the issues R1, R2, … as id",
+        ] {
+            assert!(contract.contains(rule), "{rule}");
+        }
+        let mapped = serde_json::json!({
+            "subject": {"kind": "diff", "id": "wt-1", "revision": "a2e1b4b"},
+            "verdict": "request_changes",
+            "summary": "One rounding bug.",
+            "issues": [{"id": "R1", "severity": "major", "category": "correctness",
+                "description": "Rounds before converting.", "proposedAction": "Convert, then round.",
+                "location": {"kind": "file", "ref": "src/money.js", "lines": {"start": 41, "end": 41}}}]
+        });
+        let report = validate_body(DocumentTypeKey::Review, &mapped, &ReferenceSets::default());
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+    }
+
+    /// v0.1.46 tabby-currency: every ux-spec screen state was `{"design": "…"}` (8 ×
+    /// SHAPE.INVALID_UNION). The contract rendered the state as "object or object", naming no
+    /// member, and the repair was told only "no union option matched".
+    #[test]
+    fn a_union_names_the_members_of_each_form_in_the_contract_and_the_repair() {
+        let contract = prompt_contract(DocumentTypeKey::UxSpec);
+        assert!(!contract.contains("object or object"), "{contract}");
+        assert!(
+            contract.contains("{description: string(")
+                && contract.contains("or {notApplicable: literal true, reason: string("),
+            "{contract}"
+        );
+        let mut body = examples::prompt_example(DocumentTypeKey::UxSpec).clone();
+        body["screens"][0]["states"]["empty"] = serde_json::json!({"design": "An empty list."});
+        let report = validate_body(DocumentTypeKey::UxSpec, &body, &ReferenceSets::default());
+        let union: Vec<&Violation> = report
+            .violations
+            .iter()
+            .filter(|v| v.code == "SHAPE.INVALID_UNION")
+            .collect();
+        assert_eq!(union.len(), 1, "{:?}", report.violations);
+        assert_eq!(union[0].pointer, "/screens/0/states/empty");
+        assert_eq!(
+            union[0].message,
+            "matches none of the forms allowed here: {\"description\"} or {\"notApplicable\": true, \"reason\"}; it has design"
+        );
+        // A form's own members with a wrong value: the repair says what is wrong in it.
+        body["screens"][0]["states"]["empty"] = serde_json::json!({"description": 5});
+        let report = validate_body(DocumentTypeKey::UxSpec, &body, &ReferenceSets::default());
+        let union: Vec<&str> = report
+            .violations
+            .iter()
+            .filter(|v| v.code == "SHAPE.INVALID_UNION")
+            .map(|v| v.message.as_str())
+            .collect();
+        assert_eq!(
+            union,
+            ["matches none of the forms allowed here: {\"description\"} or {\"notApplicable\": true, \"reason\"}; it has the members of {\"description\"}, but description is wrong (expected string)"],
+            "{:?}",
+            report.violations
+        );
+        // What the value is, when it is no object with a form's members.
+        for (value, got) in [
+            (serde_json::json!({}), "; it has no members"),
+            (serde_json::json!([]), "; it is an array"),
+            (serde_json::json!("An empty list."), "; it is a string"),
+            (serde_json::json!(true), "; it is a boolean"),
+            (serde_json::json!(null), "; it is null"),
+        ] {
+            body["screens"][0]["states"]["empty"] = value;
+            let report = validate_body(DocumentTypeKey::UxSpec, &body, &ReferenceSets::default());
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .any(|v| v.code == "SHAPE.INVALID_UNION" && v.message.ends_with(got)),
+                "{got}: {:?}",
+                report.violations
+            );
+        }
+        // A string form is named as one.
+        let mut body = examples::prompt_example(DocumentTypeKey::UxSpec).clone();
+        body["screens"][0]["components"] = serde_json::json!([5]);
+        let report = validate_body(DocumentTypeKey::UxSpec, &body, &ReferenceSets::default());
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.code == "SHAPE.INVALID_UNION"
+                    && v.message.starts_with(
+                        "matches none of the forms allowed here: a string or {\"name\""
+                    )
+                    && v.message.ends_with("; it is a number")),
+            "{:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn the_v0146_review_reply_breaks_only_rules_the_contract_states() {
+        let reply = serde_json::json!({
+            "issues": [],
+            "summary": {"decision": "approve", "text": "I reviewed the whole diff."},
+            "filesReviewed": 5,
+            "issuesBySeverity": {"critical": 0, "major": 0, "minor": 0, "style": 0}
+        });
+        let report = validate_body(DocumentTypeKey::Review, &reply, &ReferenceSets::default());
+        let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();
+        assert!(codes.contains(&"SHAPE.UNRECOGNIZED_KEYS"), "{codes:?}");
+        assert!(codes.contains(&"SHAPE.INVALID_TYPE"), "{codes:?}");
+        let contract = diff_review_prompt();
+        for named in [
+            "filesReviewed and issuesBySeverity are dropped wherever they are (in summary or at the top)",
+            "APPROVE or approve → verdict approve",
+            "summary.text → summary",
+        ] {
+            assert!(contract.contains(named), "{named}");
+        }
+        let mapped = serde_json::json!({
+            "subject": {"kind": "diff", "id": "wt-1", "revision": "a2e1b4b"},
+            "verdict": "approve",
+            "summary": reply["summary"]["text"],
+            "issues": []
+        });
+        let report = validate_body(DocumentTypeKey::Review, &mapped, &ReferenceSets::default());
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+    }
+
+    /// The diff reviewer's own guidance (`code-review.md`) asks for `summary.decision` and
+    /// `issues[].file`; the gridcalc-sort review used that shape and was sent back for it. Read
+    /// through the mapping a diff review's prompt states (`ports::guidance_mapping`), that reply
+    /// is a valid review.
+    #[test]
+    fn a_code_review_reply_mapped_as_the_contract_says_is_a_valid_review() {
+        let reply = serde_json::json!({
+            "issues": [{"file": "src/ops.js", "line": "12", "severity": "major", "category": "test-coverage",
+                "issue": "No test covers an empty selection.", "fix": "Add one."}],
+            "summary": {"decision": "REQUEST_CHANGES", "text": "Checked the sort.", "filesReviewed": 2,
+                "issuesBySeverity": {"critical": 0, "major": 1, "minor": 0, "style": 0}}
+        });
+        let mapped = serde_json::json!({
+            "subject": {"kind": "diff", "id": "wt-1", "revision": "abc"},
+            "verdict": "request_changes",
+            "summary": reply["summary"]["text"],
+            "issues": [{"id": "R1", "severity": "major", "category": "test",
+                "description": reply["issues"][0]["issue"], "proposedAction": reply["issues"][0]["fix"],
+                "location": {"kind": "file", "ref": "src/ops.js", "lines": {"start": 12, "end": 12}}}]
+        });
+        let report = validate_body(DocumentTypeKey::Review, &mapped, &ReferenceSets::default());
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        let raw = validate_body(DocumentTypeKey::Review, &reply, &ReferenceSets::default());
+        assert!(
+            !raw.violations.is_empty(),
+            "the guidance's own shape is not a review"
+        );
+    }
+
+    /// `shape::form` names a union option by its kind. Only the kinds a schema's union holds can
+    /// reach it; an arm for a kind no union holds is unreachable code (delete it or test it).
+    #[test]
+    fn form_has_no_arm_for_a_kind_no_union_holds() {
+        use std::collections::BTreeSet;
+        fn kind(s: &shape::Shape) -> &'static str {
+            match s {
+                shape::Shape::Str { .. } => "str",
+                shape::Shape::Num { .. } => "num",
+                shape::Shape::Bool => "bool",
+                shape::Shape::Enum(_) => "enum",
+                shape::Shape::Lit(_) => "lit",
+                shape::Shape::Arr { .. } => "arr",
+                shape::Shape::Obj(_) => "obj",
+                shape::Shape::Union(_) => "union",
+            }
+        }
+        fn walk(s: &shape::Shape, held: &mut BTreeSet<&'static str>) {
+            match s {
+                shape::Shape::Union(options) => {
+                    for o in options {
+                        held.insert(kind(o));
+                        walk(o, held);
+                    }
+                }
+                shape::Shape::Obj(fields) => fields.iter().for_each(|f| walk(&f.shape, held)),
+                shape::Shape::Arr { item, .. } => walk(item, held),
+                _ => {}
+            }
+        }
+        let mut held = BTreeSet::new();
+        for k in DocumentTypeKey::ALL {
+            walk(schemas::body_shape(*k), &mut held);
+        }
+        // The kinds `shape::form` names: an object by its members, anything else as a string.
+        let arms: BTreeSet<&str> = ["str", "obj"].into_iter().collect();
+        let unreachable: Vec<&&str> = arms.iter().filter(|a| !held.contains(**a)).collect();
+        assert!(
+            unreachable.is_empty(),
+            "arms no union can reach: {unreachable:?}"
+        );
+        // And a union of another kind would be named "a string": give `form` an arm first.
+        let unnamed: Vec<&&str> = held.iter().filter(|h| !arms.contains(**h)).collect();
+        assert!(
+            unnamed.is_empty(),
+            "union kinds form has no arm for: {unnamed:?}"
+        );
+    }
 
     #[test]
     fn vocabulary_is_pinned() {
@@ -559,10 +1251,43 @@ mod tests {
         assert!(err.message.contains("accepted -> draft"));
         for s in S::ALL {
             if s.is_terminal() {
-                assert!(S::ALL.iter().all(|t| !s.can_transition(*t)), "{s:?}");
+                for &to in S::ALL {
+                    assert_eq!(
+                        s.can_transition(to),
+                        *s == S::Escalated && to == S::Accepted
+                    );
+                }
             }
         }
-        assert_eq!(LifecycleOutcome::ALL.len(), 4);
+        assert_eq!(LifecycleOutcome::ALL.len(), 5);
+    }
+
+    /// The plan's prompt example shows one guard, marked as the rule says.
+    #[test]
+    fn the_plan_prompt_example_marks_one_guard() {
+        let plan = examples::prompt_example(DocumentTypeKey::Plan);
+        let marked: Vec<&serde_json::Value> = plan["acceptanceTests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["constraint"] == serde_json::Value::Bool(true))
+            .collect();
+        assert_eq!(marked.len(), 1, "{plan}");
+        let contract = prompt_contract(DocumentTypeKey::Plan);
+        assert!(contract.contains("\"constraint\":true"), "{contract}");
+    }
+
+    #[test]
+    fn the_plan_contract_says_how_a_guard_is_marked() {
+        let plan = prompt_contract(DocumentTypeKey::Plan);
+        assert!(plan.contains(PLAN_CONSTRAINT_RULE), "{plan}");
+        assert!(plan.contains("    constraint?: literal "), "{plan}");
+        for k in DocumentTypeKey::ALL
+            .iter()
+            .filter(|k| **k != DocumentTypeKey::Plan)
+        {
+            assert!(!prompt_contract(*k).contains(PLAN_CONSTRAINT_RULE), "{k:?}");
+        }
     }
 
     #[test]

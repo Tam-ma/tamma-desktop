@@ -1,18 +1,27 @@
 <!--
   Collapsible Right Pane (⌘⇧B): Lawh Decisions · Browser · Simulator · Diff/PR.
+  Decisions exist only for people signed in with a Tamma account: the page is the hosted Lawh
+  copy (signed content URL on the hosted content origin), with "Open in browser", the sync
+  state (on hosted Lawh, or saved here until online) and in-app comments.
   Auto-open (persisted) slides it in on new attention; every tab offers
   "Open Externally ↗" through the native broker (validated host-side against the browser allowlist).
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { openExternal } from "../../shell/open-external";
   import { Tabs } from "bits-ui";
   import type { DiffFile, DiffLine, ExternalTarget } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import type { RightTab } from "../../stores/reducer";
   import { isRightTabEnabled, PREVIEW_STORAGE_KEY, ui, type DevicePreset } from "../../stores/ui.svelte";
+  import ApprovalCard from "../canvas/ApprovalCard.svelte";
+  import StartProposalCard from "../canvas/StartProposalCard.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
   import SecretRequestCard from "./SecretRequestCard.svelte";
   import LawhFrame from "../lawh/LawhFrame.svelte";
+  import { paneDecisions } from "../../lawh/pane-decisions";
+  import { lawhAccess } from "../../lawh/access.svelte";
+  import { hostedLawh, syncChip } from "../../lawh/hosted.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import CheckpointsPanel from "./CheckpointsPanel.svelte";
   import PrPanel from "./PrPanel.svelte";
@@ -39,18 +48,71 @@
   $effect(() => {
     if (daemon.connection.phase === "connected" && ui.rightTab === "lawh") {
       void daemon.refreshDecisions().catch(() => {});
+      void daemon.refreshTasks().catch(() => {});
     }
   });
   /** Secret cards for this project (or not tied to one). */
   const projectSecrets = $derived(
-    daemon.secretRequests.filter((r) => !r.projectId || r.projectId === daemon.state.activeProjectId),
+    [...daemon.secretRequests, ...daemon.failedSecretRequests].filter(
+      (r) => !r.projectId || r.projectId === daemon.state.activeProjectId,
+    ),
   );
-  const projectDecisions = $derived(
-    daemon.state.decisions
-      .filter((d) => d.projectId === daemon.state.activeProjectId || d.status === "pending" || d.id === ui.focusDecision)
+  const projectDecisions = $derived(paneDecisions(daemon.state.decisions, daemon.state.activeProjectId, ui.focusDecision));
+  /** The Lawh page behind the top card (task gates have none). */
+  const topPage = $derived.by(() => {
+    const d = projectDecisions[0];
+    return d && d.pageId && d.source !== "task" && !d.id.startsWith("task-") ? { pageId: d.pageId, workspace: d.workspace } : null;
+  });
+  $effect(() => {
+    if (daemon.connection.phase !== "connected" || ui.rightTab !== "lawh" || !lawhAccess.on) return;
+    void hostedLawh.refreshStatus();
+    const page = topPage;
+    if (page) void hostedLawh.view(page.pageId, page.workspace);
+  });
+  const hostedView = $derived(topPage ? (hostedLawh.views[topPage.pageId] ?? null) : null);
+  const chip = $derived(syncChip(hostedView, hostedLawh.status));
+  const CHIP_TONE = { ok: "border-ok/40 bg-ok/10 text-ok", warn: "border-warn/40 bg-warn/10 text-warn", danger: "border-danger/40 bg-danger/10 text-danger", muted: "text-muted" } as const;
+  let commentDraft = $state("");
+  let commentBusy = $state(false);
+  let commentNote = $state<string | null>(null);
+  async function postComment(e: SubmitEvent): Promise<void> {
+    e.preventDefault();
+    const page = topPage;
+    const body = commentDraft.trim();
+    if (!page || !body || commentBusy) return;
+    commentBusy = true;
+    commentNote = null;
+    if (await hostedLawh.comment(page.pageId, body, page.workspace)) {
+      commentDraft = "";
+      commentNote = i18n.t("lawh.commentSaved");
+    }
+    commentBusy = false;
+  }
+  const projectApprovals = $derived(
+    daemon.approvals
       .slice()
-      .sort((a, b) => (a.id === ui.focusDecision ? -1 : b.id === ui.focusDecision ? 1 : a.status === b.status ? b.at - a.at : a.status === "pending" ? -1 : 1)),
+      .sort((a, b) => Number(b.projectId === daemon.state.activeProjectId) - Number(a.projectId === daemon.state.activeProjectId)),
   );
+  // Starts waiting for "Approve and start" (the active project's first): the same card as in
+  // the thread, so the pane never says nothing is waiting while one does.
+  const pendingStarts = $derived(
+    Object.values(daemon.state.threads)
+      .flatMap((thread) => thread.flatMap((item) => (item.kind === "activity" && item.proposalId ? [{ item, proposalId: item.proposalId }] : [])))
+      .sort((a, b) => Number(b.item.projectId === daemon.state.activeProjectId) - Number(a.item.projectId === daemon.state.activeProjectId)),
+  );
+  const pendingLawhCount = $derived(daemon.pendingDecisions.length + projectSecrets.length + projectApprovals.length + pendingStarts.length);
+  // The focused card sorts first, but the pane keeps its scroll position (the browser anchors
+  // it to the cards in view), so bring the card into view each time a decision is asked for.
+  // The refs are reactive so a request made before its card renders scrolls once it appears.
+  const decisionCards = $state<Record<string, HTMLElement | null>>({});
+  let revealed = "";
+  $effect(() => {
+    const request = `${ui.focusDecisionRequest}:${ui.focusDecision}`;
+    const card = ui.focusDecision ? decisionCards[ui.focusDecision] : null;
+    if (!card || request === revealed) return;
+    revealed = request;
+    card.scrollIntoView({ block: "nearest" });
+  });
 
   // -- Browser (persisted URL + device across sessions) -----------------------
   function loadPreview(): { url: string; device: DevicePreset } {
@@ -155,6 +217,9 @@
     }
   });
 
+  /** The hosted bar has its own "Open in browser": the toolbar button steps aside for it. */
+  const hostedBar = $derived(ui.rightTab === "lawh" && lawhAccess.on && hostedLawh.status?.configured === true);
+
   async function openExternally(): Promise<void> {
     const target = externalTarget;
     if (!target) return;
@@ -199,6 +264,9 @@
         >
           <Icon name={tab.icon} size={15} />
           <span class="truncate">{tab.short}</span>
+          {#if tab.id === "lawh" && pendingLawhCount > 0}
+            <span class="rounded-full bg-accent/15 px-1.5 font-mono text-2xs font-semibold text-accent tabular-nums" aria-hidden="true" data-testid="right-tab-lawh-count">{pendingLawhCount}</span>
+          {/if}
           {#if ui.attentionBadges[tab.id]}<span class="absolute top-1 right-1 size-1.5 rounded-full bg-accent" aria-label="new"></span>{/if}
         </Tabs.Trigger>
       {/each}
@@ -218,39 +286,94 @@
         </button>
         Auto-open
       </label>
-      <button type="button" class="btn btn-sm ml-auto" disabled={!externalTarget} onclick={() => void openExternally()} title={externalTarget ? (externalTarget.kind === "simulator" ? "Open in Simulator.app" : "Open in the system browser") : "Nothing to open for this tab yet"}>
-        Open Externally ↗
-      </button>
+      {#if !hostedBar}
+        <button type="button" class="btn btn-sm ml-auto" disabled={!externalTarget} onclick={() => void openExternally()} title={externalTarget ? (externalTarget.kind === "simulator" ? "Open in Simulator.app" : "Open in the system browser") : "Nothing to open for this tab yet"} data-testid="right-open-externally">
+          Open Externally ↗
+        </button>
+      {/if}
     </div>
     {#if externalError}<p class="border-b border-line bg-danger/10 px-3 py-1.5 text-xs text-danger" role="alert">{externalError}</p>{/if}
 
-    <!-- Lawh ---------------------------------------------------------------->
+    <!-- Lawh (signed in with a Tamma account only) -------------------------->
+    {#if lawhAccess.on}
     <Tabs.Content value="lawh" class="min-h-0 flex-1 overflow-y-auto p-3">
       <div class="flex flex-col gap-3">
+        <div class="flex flex-wrap items-center gap-2" data-testid="lawh-hosted-bar">
+          <span class="chip !h-6 gap-1.5 text-2xs {CHIP_TONE[chip.tone]}" data-testid="lawh-sync-state" data-state={hostedView?.state ?? (hostedLawh.status?.configured ? "checking" : "local")}>
+            <Icon name={chip.tone === "ok" ? "globe" : chip.tone === "danger" ? "shield" : chip.tone === "warn" ? "clock" : "monitor"} size={12} />{i18n.t(chip.key, { count: chip.count })}
+          </span>
+          {#if hostedLawh.status?.configured}
+            {#if chip.tone === "warn"}
+              <button type="button" class="btn btn-sm btn-ghost" onclick={() => void hostedLawh.syncNow()} data-testid="lawh-sync-now"><Icon name="refresh" size={12} />{i18n.t("lawh.syncNow")}</button>
+            {/if}
+            <button type="button" class="btn btn-sm ml-auto" onclick={() => void hostedLawh.openInBrowser(topPage?.pageId)} data-testid="lawh-open-browser"><Icon name="external" size={12} />{i18n.t("lawh.openInBrowser")}</button>
+          {/if}
+        </div>
+        {#if hostedLawh.error}<p class="text-xs text-danger" role="alert" data-testid="lawh-hosted-error">{hostedLawh.error}</p>{/if}
+        {#if pendingStarts.length}
+          <section class="flex flex-col gap-2" aria-label={i18n.t("right.startsHeading")} data-testid="right-pane-starts">
+            {#each pendingStarts as start (start.item.projectId + "/" + start.proposalId)}
+              <StartProposalCard item={start.item} proposalId={start.proposalId} />
+            {/each}
+          </section>
+        {/if}
+        {#if projectApprovals.length}
+          <section class="flex flex-col gap-2" aria-label={i18n.t("reading.approvalsHeading")} data-testid="right-pane-approvals">
+            {#each projectApprovals as approval (approval.turnId + "/" + approval.requestId)}
+              {@const proj = daemon.state.projects.find((p) => p.id === approval.projectId) ?? null}
+              <ApprovalCard
+                {approval}
+                now={daemon.approvalTime}
+                projectName={proj?.name ?? null}
+                projectRoot={proj?.repoPath ?? null}
+                projectId={approval.projectId || null}
+                onResolved={() => {
+                  daemon.approvals = daemon.approvals.filter(
+                    (a) => a.turnId !== approval.turnId || a.requestId !== approval.requestId,
+                  );
+                }}
+              />
+            {/each}
+          </section>
+        {/if}
         {#if projectDecisions[0]}
           {@const top = projectDecisions[0]}
-          {#if top.contentUrl || (top.source !== "task" && !top.id.startsWith("task-") && !top.documentBody && !top.documentId)}
+          {#if hostedView?.contentUrl}
+            <LawhFrame contentUrl={hostedView.contentUrl} origin={hostedView.contentOrigin} title={top.title} height="12rem" />
+          {:else if top.contentUrl || (top.source !== "task" && !top.id.startsWith("task-") && !top.documentBody && !top.documentId)}
             <LawhFrame contentUrl={top.contentUrl} title={top.title} height="14rem" />
           {/if}
         {/if}
         {#each projectSecrets as r (r.id)}
           <SecretRequestCard request={r} />
         {/each}
-        {#each projectDecisions as d (d.id)}
-          <DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} />
-        {:else}
-          {#if !projectSecrets.length}
+        {#if projectDecisions.length}
+          {#each projectDecisions as d (d.id)}
+            <div bind:this={decisionCards[d.id]}><DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} /></div>
+          {/each}
+        {:else if !projectSecrets.length && !projectApprovals.length && !pendingStarts.length}
           <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
             <Icon name="vote" size={26} class="text-faint" />
             {i18n.t("right.lawhEmpty")}
           </div>
-          {/if}
-        {/each}
-        {#if daemon.state.decisions.length}
+        {/if}
+        <!-- Comments sit below the cards, so a card and its sticky footer never start below the fold. -->
+        {#if topPage}
+          <form class="flex flex-col gap-1.5 border-t border-line pt-3" onsubmit={(e) => void postComment(e)} data-testid="lawh-comment-form">
+            <label class="text-2xs font-medium text-muted" for="lawh-comment">{i18n.t("lawh.commentLabel")}</label>
+            <textarea {...plainText} id="lawh-comment" rows="2" maxlength="4000" class="min-h-14 w-full resize-y rounded-control border border-border bg-bg px-2.5 py-1.5 text-xs outline-none placeholder:text-faint focus:border-accent" placeholder={i18n.t("lawh.commentPlaceholder")} bind:value={commentDraft}></textarea>
+            <div class="flex items-center gap-2">
+              {#if commentNote}<span class="text-2xs text-ok" role="status">{commentNote}</span>{/if}
+              <button type="submit" class="btn btn-sm ml-auto" disabled={!commentDraft.trim() || commentBusy} data-testid="lawh-comment-send"><Icon name="message" size={12} />{i18n.t("lawh.commentSend")}</button>
+            </div>
+          </form>
+        {/if}
+        {#if daemon.state.decisions.length || daemon.approvals.length}
           <button type="button" class="btn btn-sm btn-ghost self-center" onclick={() => ui.openView("inbox")}><Icon name="inbox" size={13} />All decisions in Reading Room</button>
         {/if}
       </div>
     </Tabs.Content>
+    {/if}
 
     <!-- Browser ------------------------------------------------------------->
     {#if i18n.browserEnabled}
@@ -258,7 +381,7 @@
       <form class="flex shrink-0 items-center gap-1.5 border-b border-line p-2" onsubmit={commitUrl}>
         <div class="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-control border border-border bg-bg px-2 transition-colors hover:border-border-strong focus-within:border-accent">
           <Icon name="globe" size={13} class="shrink-0 text-faint" />
-          <input class="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-faint" aria-label="Preview URL" placeholder="localhost:5173" bind:value={urlDraft} spellcheck="false" autocomplete="off" />
+          <input {...plainText} class="min-w-0 flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-faint" aria-label="Preview URL" placeholder="localhost:5173" bind:value={urlDraft} autocomplete="off" />
         </div>
         <button type="submit" class="icon-btn" aria-label="Load URL" title="Load"><Icon name="arrowRight" size={16} /></button>
       </form>

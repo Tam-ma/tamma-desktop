@@ -57,6 +57,16 @@ pub enum HttpApi {
     LmStudio,
 }
 
+/// OpenAI Chat Completions: reasoning models take `max_completion_tokens` and reject
+/// `max_tokens`, so the output limit moves to the field the model accepts.
+fn openai_chat_token_limit(body: &mut Value, model: &str) {
+    if is_openai_reasoning_model(model) {
+        if let Some(n) = body.as_object_mut().and_then(|o| o.remove("max_tokens")) {
+            body["max_completion_tokens"] = n;
+        }
+    }
+}
+
 /// `o1`, `o3`, `o4-mini`, `gpt-5*`, `gpt-6*`: the OpenAI models with a reasoning dial.
 fn is_openai_reasoning_model(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
@@ -380,7 +390,9 @@ impl HttpApiDriver {
                     ("/v1/responses", body, Dialect::Responses)
                 }
                 OpenAiMode::ChatCompletions => {
-                    ("/v1/chat/completions", chat_body(None), Dialect::Chat)
+                    let mut body = chat_body(None);
+                    openai_chat_token_limit(&mut body, &req.model);
+                    ("/v1/chat/completions", body, Dialect::Chat)
                 }
             },
             HttpApi::OpenRouter => {
@@ -835,18 +847,70 @@ fn mentions_context_overflow(lc: &str) -> bool {
     .any(|m| lc.contains(m))
 }
 
-fn mentions_quota(lc: &str) -> bool {
+/// A key or token the provider refused, reported as a 400 (Gemini's `API_KEY_INVALID`).
+fn mentions_bad_credentials(lc: &str) -> bool {
     [
-        "insufficient_quota",
-        "quota",
-        "billing",
-        "credit balance",
-        "out of credits",
-        "insufficient credits",
-        "exceeded your current",
+        "api_key_invalid",
+        "api key not valid",
+        "invalid api key",
+        "invalid_api_key",
+        "invalid x-api-key",
+        "incorrect api key",
     ]
     .iter()
     .any(|m| lc.contains(m))
+}
+
+/// Whether an error response says the requested `model` is one this endpoint or account
+/// cannot use. Only the error's own fields count (its message, and its code or type), never
+/// the rest of the body (which may echo the request), and the message must name that model:
+/// a missing file or attachment is not a missing model.
+fn names_unavailable_model(body: &str, model: Option<&str>) -> bool {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let field = |paths: &[&str]| {
+        paths
+            .iter()
+            .find_map(|p| v.pointer(p).and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let message = field(&["/error/message", "/error", "/message"]);
+    let code = field(&["/error/code", "/error/type", "/code", "/type"]);
+    let named = message.contains(&model.to_ascii_lowercase());
+    // `not_found` also covers OpenAI's `model_not_found` and Anthropic's `not_found_error`.
+    let unavailable = code.contains("not_found")
+        || crate::drivers::harness::mentions_model_unavailable(&message)
+        || [
+            "does not exist",
+            "not found",
+            "unknown model",
+            "not available",
+            "not supported",
+            "do not have access",
+            "no access",
+            "invalid model",
+        ]
+        .iter()
+        .any(|p| message.contains(p));
+    named && unavailable
+}
+
+/// The model a request asked for: the body's `model`, or the `models/<id>` part of the URL.
+fn requested_model(plan: &Plan) -> Option<String> {
+    plan.body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            let rest = plan.url.split("/models/").nth(1)?;
+            let id = rest.split([':', '/', '?']).next()?;
+            (!id.is_empty()).then(|| id.to_owned())
+        })
 }
 
 fn quota_error(msg: &str) -> ProviderError {
@@ -855,27 +919,54 @@ fn quota_error(msg: &str) -> ProviderError {
     e
 }
 
-/// Normalizes a non-2xx HTTP response. Only this boundary looks at status and body text.
+/// Normalizes a non-2xx HTTP response that answered no particular model (a probe).
 pub fn classify_http(status: u16, headers: &[(String, String)], body: &str) -> ProviderError {
+    classify_http_for(status, headers, body, None)
+}
+
+/// Normalizes a non-2xx HTTP response to a request for `model`. Only this boundary looks at
+/// status and body text.
+fn classify_http_for(
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+    model: Option<&str>,
+) -> ProviderError {
     let detail = error_message(body);
     let lc = format!("{detail} {body}").to_ascii_lowercase();
     let msg = format!("HTTP {status}: {detail}");
     let mut e = match status {
         401 | 403 => ProviderError::new(ErrorKind::AuthExpired, &msg),
         402 => quota_error(&msg),
-        429 if mentions_quota(&lc) => quota_error(&msg),
+        429 if super::harness::limit_kind(&lc) == Some(ErrorKind::QuotaExhausted) => {
+            quota_error(&msg)
+        }
         429 => ProviderError::new(ErrorKind::RateLimited, &msg),
         413 => ProviderError::new(ErrorKind::ContextOverflow, &msg),
         400 | 422 if mentions_context_overflow(&lc) => {
             ProviderError::new(ErrorKind::ContextOverflow, &msg)
         }
+        // A 400 about this account (credit, key, model), not the request itself.
+        400 | 422 if super::harness::limit_kind(&lc) == Some(ErrorKind::QuotaExhausted) => {
+            quota_error(&msg)
+        }
+        400 | 422 if mentions_bad_credentials(&lc) => {
+            ProviderError::new(ErrorKind::AuthExpired, &msg)
+        }
+        // The endpoint serves no such model (or the account may not use it): another model or
+        // account takes the work.
+        400 | 404 | 422 if names_unavailable_model(body, model) => {
+            ProviderError::new(ErrorKind::ModelUnavailable, &msg)
+        }
+        400 | 422 => ProviderError::new(ErrorKind::InvalidRequest, &msg),
         408 | 500..=599 => ProviderError::new(ErrorKind::Unavailable, &msg),
         _ => ProviderError::new(ErrorKind::Unknown, &msg),
     };
     if matches!(e.kind, ErrorKind::RateLimited | ErrorKind::QuotaExhausted) || status == 529 {
         e.retry_after_ms = retry_after_ms(headers);
     }
-    e
+    let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
+    e.with_reset_from(&format!("{detail} {body}"), headers, now)
 }
 
 /// Normalizes an error reported inside an otherwise successful stream.
@@ -1387,6 +1478,7 @@ async fn stream_turn(
 ) -> Result<TurnOutcome, ProviderError> {
     let deadline = tokio::time::Instant::now() + limits.turn_timeout;
     let client = client(limits)?;
+    let model = requested_model(&plan);
     let send = client
         .post(&plan.url)
         .headers(plan.headers)
@@ -1409,7 +1501,7 @@ async fn stream_turn(
         if control.is_cancelled() {
             return Err(cancelled_error(false));
         }
-        return Err(classify_http(status, &headers, &body));
+        return Err(classify_http_for(status, &headers, &body, model.as_deref()));
     }
     let mut framer = Framer::for_dialect(plan.dialect);
     let mut acc = Acc::default();
@@ -1464,6 +1556,7 @@ async fn stream_turn(
         usage_from_session_log: false,
         // One HTTP completion per turn.
         single_request: true,
+        tool_activity: false,
     })
 }
 
@@ -1675,6 +1768,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reasoning_models_get_max_completion_tokens() {
+        for (model, field) in [
+            ("gpt-5.2", "max_completion_tokens"),
+            ("o3-mini", "max_completion_tokens"),
+            ("gpt-4.1", "max_tokens"),
+        ] {
+            let mut body = json!({"model": model, "max_tokens": 16});
+            openai_chat_token_limit(&mut body, model);
+            assert_eq!(body[field], 16, "{model}");
+            let other = if field == "max_tokens" {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            assert!(body.get(other).is_none(), "{model}");
+        }
+    }
+
+    #[test]
     fn base_url_validation() {
         assert_eq!(
             validate_base_url("http://127.0.0.1:8080/").unwrap(),
@@ -1764,8 +1876,163 @@ mod tests {
             .kind,
             ErrorKind::ContextOverflow
         );
-        assert_eq!(classify_http(400, &[], "bad").kind, ErrorKind::Unknown);
+        assert_eq!(
+            classify_http(400, &[], "bad").kind,
+            ErrorKind::InvalidRequest
+        );
+        assert_eq!(
+            classify_http(422, &[], "bad").kind,
+            ErrorKind::InvalidRequest
+        );
+        assert_eq!(classify_http(404, &[], "bad").kind, ErrorKind::Unknown);
+        // A 400 about this account, not the request: it fails over or stops as quota or
+        // sign-in, and a model this account lacks lets another model take the work.
+        assert_eq!(
+            classify_http(
+                400,
+                &[],
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#
+            )
+            .kind,
+            ErrorKind::QuotaExhausted
+        );
+        assert_eq!(
+            classify_http(
+                400,
+                &[],
+                r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#
+            )
+            .kind,
+            ErrorKind::AuthExpired
+        );
         assert_eq!(classify_http(503, &[], "").kind, ErrorKind::Unavailable);
         assert_eq!(classify_http(529, &[], "").kind, ErrorKind::Unavailable);
+    }
+
+    /// A 429 body is read by the same rule as a tool's error text: OpenAI's free-tier body
+    /// (a retry in seconds, and a link to `/account/billing`) is a rate limit either way, and
+    /// a per-day window with credits to add is used up either way.
+    #[test]
+    fn a_429_body_is_read_as_its_text_would_be() {
+        for (text, kind) in super::super::harness::LIMIT_CASES {
+            let body = serde_json::json!({"error": {"message": text}}).to_string();
+            assert_eq!(classify_http(429, &[], &body).kind, *kind, "{text}");
+            assert_eq!(classify_text(text).kind, *kind, "{text}");
+        }
+        // Gemini's per-minute body, in its JSON shape: a rate limit.
+        let gemini = serde_json::json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+            "message": "You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-2.0-flash. Please retry in 36.5s.",
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{
+                    "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                    "quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]},
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "36s"}]}});
+        assert_eq!(
+            classify_http(429, &[], &gemini.to_string()).kind,
+            ErrorKind::RateLimited
+        );
+        // A 400 that names a limit word only inside an identifier is about the request.
+        for text in super::super::harness::NOT_LIMITS {
+            let body = serde_json::json!({"error": {"message": text}}).to_string();
+            assert_eq!(
+                classify_http(400, &[], &body).kind,
+                ErrorKind::InvalidRequest,
+                "{text}"
+            );
+        }
+        // A 402 is used up whatever its body says.
+        assert_eq!(
+            classify_http(402, &[], "Insufficient credits").kind,
+            ErrorKind::QuotaExhausted
+        );
+    }
+
+    /// Only an error that names the requested model moves the work to another model (and keeps
+    /// the account off that model for an hour); anything else stays the request's own error.
+    #[test]
+    fn only_an_error_naming_the_requested_model_makes_it_unavailable() {
+        let kind = |status, body: &str, model| classify_http_for(status, &[], body, model).kind;
+        // Real unknown-model errors (OpenAI, Anthropic).
+        assert_eq!(
+            kind(
+                400,
+                r#"{"error":{"message":"The model `gpt-9` does not exist or you do not have access to it.","code":"model_not_found"}}"#,
+                Some("gpt-9"),
+            ),
+            ErrorKind::ModelUnavailable
+        );
+        assert_eq!(
+            kind(
+                404,
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-x-9"}}"#,
+                Some("claude-x-9"),
+            ),
+            ErrorKind::ModelUnavailable
+        );
+        // A missing attachment, in a body that echoes the request's `model` field.
+        assert_eq!(
+            kind(
+                400,
+                r#"{"error":{"message":"The attachment `notes.txt` does not exist."},"model":"gpt-9"}"#,
+                Some("gpt-9"),
+            ),
+            ErrorKind::InvalidRequest
+        );
+        // A generic 404 (a wrong path), even one that mentions models.
+        assert_eq!(
+            kind(404, r#"{"error":{"message":"Not found"}}"#, Some("gpt-9")),
+            ErrorKind::Unknown
+        );
+        assert_eq!(
+            kind(404, "<html>404</html>", Some("gpt-9")),
+            ErrorKind::Unknown
+        );
+        // Another model named: not this request's model.
+        assert_eq!(
+            kind(
+                400,
+                r#"{"error":{"message":"The model `gpt-8` does not exist","code":"model_not_found"}}"#,
+                Some("gpt-9"),
+            ),
+            ErrorKind::InvalidRequest
+        );
+        // No model known (a probe): never.
+        assert_eq!(
+            kind(
+                400,
+                r#"{"error":{"message":"The model `gpt-9` does not exist","code":"model_not_found"}}"#,
+                None,
+            ),
+            ErrorKind::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn a_request_names_its_model_in_the_body_or_the_url() {
+        let plan = |url: &str, body: Value| Plan {
+            url: url.into(),
+            headers: HeaderMap::new(),
+            auth_value: None,
+            body,
+            dialect: Dialect::Chat,
+        };
+        assert_eq!(
+            requested_model(&plan(
+                "https://x/v1/chat",
+                serde_json::json!({"model": "m-1"})
+            )),
+            Some("m-1".into())
+        );
+        assert_eq!(
+            requested_model(&plan(
+                "https://x/v1beta/models/gemini-9:streamGenerateContent?alt=sse",
+                serde_json::json!({})
+            )),
+            Some("gemini-9".into())
+        );
+        assert_eq!(
+            requested_model(&plan("https://x/v1/chat", serde_json::json!({}))),
+            None
+        );
     }
 }

@@ -1,8 +1,9 @@
 //! Strictly typed abstract decision states.
 //!
-//! Every field serialized into a TypeSafe Jev request is a closed enum, boolean,
-//! or count — never free text, code, commands, file paths, issue text, review
-//! comments, failure logs, or user messages.
+//! Every field of these states is a closed enum, boolean, or count — never free text, code,
+//! commands, file paths, issue text, review comments, failure logs, or user messages. In
+//! `full` context mode a point's real text travels beside its state, as untrusted data
+//! (`crate::point_context`), never inside it.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -299,6 +300,8 @@ pub enum ToolOperation {
     GitLog,
     GitShow,
     GitReset,
+    /// Makes a commit: `git commit`, `commit-tree`, `update-ref`, `rebase --continue`, ….
+    GitCommit,
     GitPush,
     GitClean,
     GitOther,
@@ -464,6 +467,42 @@ pub enum NotificationClass {
     Approval,
 }
 
+/// P1 typed state: the chat message's coarse size. The message itself travels only as real
+/// context (`full` mode); without it P1 is never sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatIntentState {
+    pub message_size: SizeBucket,
+    pub line_count_bucket: SizeBucket,
+}
+
+impl ChatIntentState {
+    pub fn of(message: &str) -> Self {
+        Self {
+            message_size: SizeBucket::from_chars(message.chars().count()),
+            line_count_bucket: SizeBucket::from_lines(message.lines().count()),
+        }
+    }
+}
+
+/// P2 typed state: the issue brief's coarse size and whether research findings exist. The
+/// issue text travels only as real context (`full` mode); without it P2 is never sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClarityState {
+    pub brief_size: SizeBucket,
+    pub line_count_bucket: SizeBucket,
+    pub has_findings: bool,
+}
+
+impl ClarityState {
+    pub fn of(brief: &str, has_findings: bool) -> Self {
+        Self {
+            brief_size: SizeBucket::from_chars(brief.chars().count()),
+            line_count_bucket: SizeBucket::from_lines(brief.lines().count()),
+            has_findings,
+        }
+    }
+}
+
 /// Abstract P3 state: role category and coarse size buckets only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSizeState {
@@ -516,18 +555,37 @@ pub struct NotificationState {
     pub event_class: NotificationClass,
 }
 
-/// Strictly abstract state for shared decision-module evaluations (`JevDecider`).
+/// Strictly abstract state for shared decision-module evaluations (`JevDecider`, §12).
 ///
-/// Contains only closed enums, autonomy levels, dial, traits, counts, and option count —
-/// zero free-text strings, paths, commands, code, or raw labels.
+/// Contains only canonical shipped v2 action IDs (never arbitrary strings), closed enums,
+/// autonomy levels, dial, traits, counts, and option count — zero commands, paths, names,
+/// code, or `when` facts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleDecisionState {
     pub decision_kind: crate::decision::DecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
     pub category: crate::decision::ActionCategory,
     pub level: u8,
+    #[serde(default)]
+    pub shipped_level: u8,
+    #[serde(default)]
+    pub level_source: crate::matrix::LevelSource,
     pub dial: u8,
+    #[serde(default)]
+    pub scope: crate::matrix::ActionScope,
+    #[serde(default)]
+    pub undo: crate::matrix::ActionUndo,
+    #[serde(default)]
+    pub affects: crate::matrix::ActionAffects,
+    #[serde(default)]
+    pub cost: crate::matrix::ActionCost,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub traits: BTreeSet<crate::decision::ActionTrait>,
+    #[serde(default)]
+    pub matched_by: crate::matrix::MatchedBy,
+    #[serde(default)]
+    pub facts_unknown: u16,
     #[serde(default)]
     pub counts: crate::decision::DecisionCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -540,12 +598,16 @@ pub struct ModuleDecisionState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DecisionState {
+    ChatIntent(ChatIntentState),
+    Clarity(ClarityState),
     ModelSize(ModelSizeState),
     Approval(ApprovalState),
     ReviewTriage(ReviewTriageState),
     FailureTriage(FailureTriageState),
     Notification(NotificationState),
     Module(ModuleDecisionState),
+    /// An orchestrator reasoning request; its abstract text travels in the question.
+    Reasoning(crate::ReasoningState),
 }
 
 #[cfg(test)]

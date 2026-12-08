@@ -84,6 +84,9 @@ pub struct LawhConfig {
     pub faults: Arc<Faults>,
     /// Audience for signed content URLs.
     pub content_audience: String,
+    /// What is stripped from hosted uploads (home folders, environment values, context-store
+    /// content, long logs). The daemon adds the context folder.
+    pub hosted_minimizer: crate::minimize::Minimizer,
 }
 
 impl std::fmt::Debug for LawhConfig {
@@ -102,6 +105,7 @@ impl LawhConfig {
             clock: system_clock(),
             faults: Faults::new(),
             content_audience: "tamma-local-reader".to_owned(),
+            hosted_minimizer: crate::minimize::Minimizer::local(None),
         }
     }
 }
@@ -269,6 +273,21 @@ impl Lawh {
 
     // ---------------------------------------------------------------- tenancy
 
+    fn available_short_code(
+        conn: &Connection,
+        mut generate: impl FnMut() -> String,
+    ) -> Result<String> {
+        loop {
+            let s = generate();
+            let taken: Option<i64> = conn
+                .query_row("SELECT 1 FROM tenants WHERE short = ?1", [&s], |r| r.get(0))
+                .optional()?;
+            if taken.is_none() {
+                return Ok(s);
+            }
+        }
+    }
+
     fn insert_tenant(
         conn: &Connection,
         root: &Key,
@@ -278,15 +297,7 @@ impl Lawh {
         now: i64,
     ) -> Result<Tenant> {
         let tenant_id = new_id("tn", now);
-        let short = loop {
-            let s = short_code(6);
-            let taken: Option<i64> = conn
-                .query_row("SELECT 1 FROM tenants WHERE short = ?1", [&s], |r| r.get(0))
-                .optional()?;
-            if taken.is_none() {
-                break s;
-            }
-        };
+        let short = Self::available_short_code(conn, || short_code(6))?;
         let seed = Key::random();
         let generation = 1;
         let wrapped = wrap_seed(root, &tenant_id, generation, &seed)?;
@@ -851,3 +862,6 @@ fn restrict_file(path: &std::path::Path) {
 
 #[cfg(not(unix))]
 fn restrict_file(_path: &std::path::Path) {}
+
+#[cfg(test)]
+mod catalog_failure_tests;

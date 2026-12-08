@@ -200,7 +200,7 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
     if (frame.behavior === "allow") {
       settle(frame.requestId, {
         behavior: "allow",
-        updatedInput: p.input,
+        updatedInput: frame.updatedInput ?? p.input,
         ...(frame.scope === "session" && frame.updatedPermissions !== undefined
           ? { updatedPermissions: frame.updatedPermissions }
           : {}),

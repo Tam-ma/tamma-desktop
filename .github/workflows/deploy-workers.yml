@@ -6,7 +6,10 @@ name: Deploy Cloudflare Workers (Relay & Lawh)
 # - tamma-relay: zero-knowledge Saqr relay. Staging first, then production.
 # - tamma-lawh-app + tamma-lawh-content: hosted Reading Room. Deployed only when the
 #   repo/org variables LAWH_APP_ORIGIN and LAWH_CONTENT_ORIGIN are set; the two
-#   origins must be different registrable hosts.
+#   origins must be different registrable hosts. Tamma account sign-in (Seat JWT + DPoP from
+#   Tamma Desktop, browser handoff into an HttpOnly session cookie) is on when the variable
+#   LAWH_SEAT_KEYS_URL points at tamma-desktop-web's /.well-known/tamma-seat-keys.json (https);
+#   without it the Workers fail closed for seat callers.
 
 on:
   push:
@@ -46,6 +49,7 @@ jobs:
   gates:
     name: Worker gates
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -63,6 +67,8 @@ jobs:
           pnpm --filter @tamma/relay opacity:check
       - name: Lawh gates
         run: |
+          pnpm --filter @tamma/lawh-viewer typecheck
+          pnpm --filter @tamma/lawh-viewer test
           pnpm --filter @tamma/lawh-server typecheck
           pnpm --filter @tamma/lawh-server test
 
@@ -71,6 +77,7 @@ jobs:
     needs: gates
     if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'relay'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
@@ -111,6 +118,7 @@ jobs:
     needs: gates
     if: (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'lawh') && (inputs.environment || 'production') == 'production'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
@@ -118,6 +126,7 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       APP_ORIGIN: ${{ vars.LAWH_APP_ORIGIN }}
       CONTENT_ORIGIN: ${{ vars.LAWH_CONTENT_ORIGIN }}
+      SEAT_KEYS_URL: ${{ vars.LAWH_SEAT_KEYS_URL }}
     steps:
       - name: Check configuration
         id: cfg
@@ -128,7 +137,13 @@ jobs:
           elif [ "$APP_ORIGIN" = "$CONTENT_ORIGIN" ]; then
             echo "::error::LAWH_APP_ORIGIN and LAWH_CONTENT_ORIGIN must differ."
             exit 1
+          elif [ -n "$SEAT_KEYS_URL" ] && [ "${SEAT_KEYS_URL#https://}" = "$SEAT_KEYS_URL" ]; then
+            echo "::error::LAWH_SEAT_KEYS_URL must be an https:// URL."
+            exit 1
           else
+            if [ -z "$SEAT_KEYS_URL" ]; then
+              echo "::warning::LAWH_SEAT_KEYS_URL is not set; Tamma account sign-in to hosted Lawh stays off."
+            fi
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@v4
@@ -142,22 +157,38 @@ jobs:
           cache: pnpm
       - if: steps.cfg.outputs.ready == 'true'
         run: pnpm install --frozen-lockfile
-      - name: Ensure R2 bucket
+      - name: Require HTTPS origins
+        if: steps.cfg.outputs.ready == 'true'
+        # Hosted Lawh is served over HTTPS only (Cloudflare TLS in transit).
+        run: |
+          case "$APP_ORIGIN" in https://*) ;; *) echo "::error::APP_ORIGIN must be https"; exit 1;; esac
+          case "$CONTENT_ORIGIN" in https://*) ;; *) echo "::error::CONTENT_ORIGIN must be https"; exit 1;; esac
+      - name: Ensure R2 bucket (EU jurisdiction)
         if: steps.cfg.outputs.ready == 'true'
         working-directory: packages/lawh-server
+        # Blobs are stored only in the EU: the bucket is created in the EU jurisdiction and both
+        # wrangler configs bind it with jurisdiction = "eu".
         run: |
           bucket=$(sed -n 's/^bucket_name = "\(.*\)"/\1/p' wrangler.toml | head -1)
-          if ! $WRANGLER r2 bucket info "$bucket" >/dev/null 2>&1; then
-            $WRANGLER r2 bucket create "$bucket"
+          grep -q '^jurisdiction = "eu"' wrangler.toml && grep -q '^jurisdiction = "eu"' wrangler.content.toml || { echo "::error::R2 bindings must set jurisdiction = \"eu\""; exit 1; }
+          if ! $WRANGLER r2 bucket info "$bucket" --jurisdiction eu >/dev/null 2>&1; then
+            $WRANGLER r2 bucket create "$bucket" --jurisdiction eu
           fi
       - name: Deploy app Worker
         if: steps.cfg.outputs.ready == 'true'
         working-directory: packages/lawh-server
-        run: $WRANGLER deploy --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN"
+        # TAMMA_SEAT_KEYS_URL is passed only when set (unset keeps wrangler.toml's empty default).
+        run: |
+          seat=()
+          if [ -n "$SEAT_KEYS_URL" ]; then seat=(--var "TAMMA_SEAT_KEYS_URL:$SEAT_KEYS_URL"); fi
+          $WRANGLER deploy --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN" "${seat[@]}"
       - name: Deploy content Worker
         if: steps.cfg.outputs.ready == 'true'
         working-directory: packages/lawh-server
-        run: $WRANGLER deploy --config wrangler.content.toml --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN"
+        run: |
+          seat=()
+          if [ -n "$SEAT_KEYS_URL" ]; then seat=(--var "TAMMA_SEAT_KEYS_URL:$SEAT_KEYS_URL"); fi
+          $WRANGLER deploy --config wrangler.content.toml --var "APP_ORIGIN:$APP_ORIGIN" --var "CONTENT_ORIGIN:$CONTENT_ORIGIN" "${seat[@]}"
       - name: Ensure shared LAWH_SEED_HEX
         if: steps.cfg.outputs.ready == 'true'
         working-directory: packages/lawh-server

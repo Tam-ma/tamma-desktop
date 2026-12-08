@@ -2,17 +2,23 @@ name: Provider detection (Windows)
 on:
   pull_request:
     paths:
+      - 'crates/tamma-core/**'
       - 'crates/tamma-providers/**'
       - 'crates/tamma-pty/**'
       - 'crates/tammad/**'
       - 'apps/desktop/src/lib/components/settings/providers/**'
+      - 'apps/desktop/src-tauri/src/providers.rs'
+      - 'apps/desktop/src-tauri/src/provider_probe_tests.rs'
       - '.github/workflows/windows-provider-detection.yml'
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   detection:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +51,18 @@ jobs:
         env:
           CLI_PACKAGE: ${{ matrix.package }}
         run: |
-          $prefix = Join-Path $env:RUNNER_TEMP 'CLI shims'
+          # A per-user folder, like npm's default (%APPDATA%\npm). Tamma never searches a folder
+          # other accounts can add files to, and the runner's temp folder is one.
+          icacls $env:RUNNER_TEMP
+          $toolcacheNode = Split-Path (Get-Command node).Source
+          icacls $toolcacheNode
+          # The npm shims run `node` from PATH; the tool cache is under C:\ (which lets
+          # Authenticated Users modify its subfolders), so use a per-user copy, as a person's
+          # Node install in Program Files or their profile would be.
+          $node = Join-Path $env:LOCALAPPDATA 'Tamma CI\node'
+          Copy-Item $toolcacheNode $node -Recurse
+          $node >> $env:GITHUB_PATH
+          $prefix = Join-Path $env:LOCALAPPDATA 'Tamma CI\CLI shims'
           npm install --global --prefix "$prefix" $env:CLI_PACKAGE
           "NPM_CONFIG_PREFIX=$prefix" >> $env:GITHUB_ENV
       - name: Stage official Codex executable in the per-user installer location
@@ -67,3 +84,77 @@ jobs:
         env:
           SMOKE_DRIVER: ${{ matrix.driver }}
         run: cargo test -p tammad --test windows_provider_login -- --ignored --nocapture
+  # The real Claude Code, installed each official way, found by the built tammad started with a
+  # Start-menu environment (a PATH of system folders only, never the folder Claude Code is in)
+  # and by the desktop app's own check, each writing where it looked to its log; then a real
+  # turn starts it. `native` and `npm` are in install folders Tamma knows, so they are found
+  # even with no PATH read; `npm-custom-prefix` and `native-registry-only` are in a folder only
+  # the user Path in the registry names, so they are found only if the registry is read.
+  claude-start-menu:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        install: [native, native-registry-only, npm, npm-custom-prefix]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: matrix.install == 'npm' || matrix.install == 'npm-custom-prefix'
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri
+      - name: Install Claude Code with the native installer
+        if: matrix.install == 'native' || matrix.install == 'native-registry-only'
+        shell: pwsh
+        run: |
+          irm https://claude.ai/install.ps1 | iex
+          "CLAUDE_INSTALL_DIR=$(Join-Path $env:USERPROFILE '.local\bin')" >> $env:GITHUB_ENV
+      - name: Move it to a folder only the user Path in the registry names
+        if: matrix.install == 'native-registry-only'
+        shell: pwsh
+        run: |
+          # Not a folder Tamma knows: found only through the registry's user Path.
+          $from = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+          $dir = Join-Path $env:LOCALAPPDATA 'Claude Code Elsewhere'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          Move-Item $from (Join-Path $dir 'claude.exe')
+          if (Test-Path $from) { throw "$from is still there" }
+          & (Join-Path $dir 'claude.exe') --version
+          $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+          [Environment]::SetEnvironmentVariable('Path', "$user;$dir", 'User')
+          "CLAUDE_INSTALL_DIR=$dir" >> $env:GITHUB_ENV
+      - name: Install Claude Code with npm into its default folder
+        if: matrix.install == 'npm'
+        shell: pwsh
+        run: |
+          # npm's default global folder on a person's computer (the runner's own is under C:\).
+          $prefix = Join-Path $env:APPDATA 'npm'
+          npm install --global --prefix "$prefix" '@anthropic-ai/claude-code'
+          Get-ChildItem $prefix -Filter 'claude*'
+          "CLAUDE_INSTALL_DIR=$prefix" >> $env:GITHUB_ENV
+      - name: Install Claude Code with npm into a custom prefix on the user PATH
+        if: matrix.install == 'npm-custom-prefix'
+        shell: pwsh
+        run: |
+          # Not a folder Tamma knows: only the user Path in the registry names it, as
+          # `npm config set prefix` plus "Edit environment variables" leaves it.
+          $prefix = Join-Path $env:LOCALAPPDATA 'Custom npm'
+          npm install --global --prefix "$prefix" '@anthropic-ai/claude-code'
+          $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+          [Environment]::SetEnvironmentVariable('Path', "$user;$prefix", 'User')
+          "CLAUDE_INSTALL_DIR=$prefix" >> $env:GITHUB_ENV
+      - name: Detect and run from a Start-menu environment
+        run: cargo test --locked -p tammad --test windows_claude_start_menu -- --ignored --nocapture
+      - name: The desktop app's own check finds and runs it
+        shell: pwsh
+        run: |
+          # generate_context! embeds ../dist; this check needs no built frontend.
+          New-Item -ItemType Directory -Path apps/desktop/dist -Force | Out-Null
+          Set-Content apps/desktop/dist/index.html '<!doctype html>'
+          Set-Location apps/desktop/src-tauri
+          cargo test --locked windows_claude_installed_by_ci_is_found_and_run -- --ignored --nocapture

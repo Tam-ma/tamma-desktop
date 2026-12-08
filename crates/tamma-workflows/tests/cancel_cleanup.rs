@@ -1,5 +1,6 @@
 //! Cancelling a run cleans up its worktree the way a merge does, keeping a checkpoint to
 //! look at first, and never touching the main checkout or another run's worktree.
+#![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -92,8 +93,8 @@ fn assert_main_checkout_untouched(repo: &std::path::Path, head_before: &str, wor
 fn cancel_removes_the_worktree_and_branch_and_keeps_a_checkpoint() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    // Dial 76: implementation is automated, the diff review waits for a person.
-    wf.governance_dial_set(json!({"value": 76}), "local:test")
+    // Dial 44: implementation (25) and test_spec (40) are automated; plan and diff review (45) wait for a person.
+    wf.governance_dial_set(json!({"value": 44}), "local:test")
         .unwrap();
     script_implementation(&h);
     script_implementation(&h);
@@ -121,12 +122,7 @@ fn cancel_removes_the_worktree_and_branch_and_keeps_a_checkpoint() {
     assert!(!run.worktree_path.exists());
     let branches = git(
         &repo,
-        &[
-            "branch",
-            "--list",
-            "--format=%(refname:short)",
-            "tamma/wf/*",
-        ],
+        &["branch", "--list", "--format=%(refname:short)", "tamma/*"],
     );
     assert!(!branches.contains(&short_branch(&run)), "{branches}");
 
@@ -189,7 +185,7 @@ fn cancel_removes_the_worktree_and_branch_and_keeps_a_checkpoint() {
 fn cancelling_again_is_a_no_op() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 76}), "local:test")
+    wf.governance_dial_set(json!({"value": 44}), "local:test")
         .unwrap();
     script_implementation(&h);
     let id = start(&wf, &repo);
@@ -241,7 +237,7 @@ fn cancelling_again_is_a_no_op() {
     );
     let ws = h.workspace.as_ref().unwrap();
     assert!(ws.get(&run.worktree_id).is_err());
-    assert!(git(&repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+    assert!(git(&repo, &["branch", "--list", "tamma/*"]).is_empty());
     assert_eq!(
         oid(
             &repo,
@@ -261,8 +257,8 @@ fn cancelling_again_is_a_no_op() {
 fn a_pushed_branch_is_kept() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    // Dial 80: the push is automated, opening the pull request waits for a person.
-    wf.governance_dial_set(json!({"value": 80}), "local:test")
+    // Dial 60: push (60) is automated; opening the pull request (65) waits for a person.
+    wf.governance_dial_set(json!({"value": 60}), "local:test")
         .unwrap();
     script_implementation(&h);
     let id = start(&wf, &repo);
@@ -332,7 +328,7 @@ fn a_branch_with_a_pull_request_is_kept() {
 fn a_branch_on_a_remote_is_kept() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 76}), "local:test")
+    wf.governance_dial_set(json!({"value": 44}), "local:test")
         .unwrap();
     script_implementation(&h);
     let id = start(&wf, &repo);
@@ -360,7 +356,7 @@ fn a_branch_on_a_remote_is_kept() {
 fn a_remote_that_cannot_be_checked_keeps_the_branch_and_still_cancels() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 76}), "local:test")
+    wf.governance_dial_set(json!({"value": 44}), "local:test")
         .unwrap();
     script_implementation(&h);
     let id = start(&wf, &repo);
@@ -396,6 +392,8 @@ fn a_remote_that_cannot_be_checked_keeps_the_branch_and_still_cancels() {
 fn a_run_without_a_worktree_has_nothing_to_clean_up() {
     let (h, _repo) = Harness::new().with_git();
     let wf = h.open();
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
     let s = wf
         .workflow_start(
             json!({"definition_id": "adl.plan", "project_id": "proj"}),
@@ -419,7 +417,7 @@ fn a_run_without_a_worktree_has_nothing_to_clean_up() {
 fn the_checkpoint_is_added_to_what_the_run_already_recorded() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 76}), "local:test")
+    wf.governance_dial_set(json!({"value": 44}), "local:test")
         .unwrap();
     script_implementation(&h);
     let id = start(&wf, &repo);
@@ -455,7 +453,7 @@ fn the_checkpoint_is_added_to_what_the_run_already_recorded() {
 fn a_checkout_removed_behind_the_runtime_is_reported_not_fatal() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 76}), "local:test")
+    wf.governance_dial_set(json!({"value": 44}), "local:test")
         .unwrap();
     script_implementation(&h);
     let id = start(&wf, &repo);

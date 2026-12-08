@@ -14,6 +14,7 @@ struct FakeRunner {
 impl targets::Runner for FakeRunner {
     fn run(
         &self,
+        _action: &'static str,
         program: &str,
         args: &[String],
         _cwd: Option<&Path>,
@@ -140,6 +141,17 @@ async fn single_use_ref_flows_and_cannot_be_reused() {
     assert!(f.svc.rewrite_refs(&mut stolen, root("b")).is_err());
     // Even the same turn id from another process tree is refused.
     assert!(f.svc.consume_ref(&r, Spender::Owner("turn:a@1")).is_err());
+    // Only the credential's secret takes a ref: in a label or a username it is refused, and
+    // the ref is not spent.
+    for mut misplaced in [
+        json!({"label": {"secret_ref": r}, "credential": {"secret": "x"}}),
+        json!({"credential": {"secret": "x", "username": {"secret_ref": r}}}),
+        json!({"credential": {"secret": {"secret_ref": r}}, "label": {"secret_ref": r}}),
+        json!({"credential": {"secret": {"nested": {"secret_ref": r}}}}),
+    ] {
+        assert!(f.svc.rewrite_refs(&mut misplaced, root("a")).is_err());
+        assert!(!misplaced.to_string().contains("ref-marker"));
+    }
     let mut params = json!({"credential": {"secret": {"secret_ref": r}}});
     f.svc.rewrite_refs(&mut params, root("a")).unwrap();
     assert_eq!(params["credential"]["secret"], "ref-marker-value-0001");
@@ -207,7 +219,7 @@ async fn deliver_file(f: &Fx, who: Caller, value: &str) -> PathBuf {
     PathBuf::from(out["file"].as_str().unwrap())
 }
 
-async fn gone(path: &Path) -> bool {
+async fn deleted_soon(path: &Path) -> bool {
     for _ in 0..200 {
         if std::fs::symlink_metadata(path).is_err() {
             return true;
@@ -249,7 +261,7 @@ async fn file_is_owner_only_read_once_and_gone_right_after() {
         .unwrap();
     assert_eq!(read.unwrap(), "file-marker-value-0001");
     // ... and it is gone at once: a second command gets nothing.
-    assert!(gone(&path).await);
+    assert!(deleted_soon(&path).await);
     assert!(std::fs::read_to_string(&path).is_err());
     assert!(!all_events(&f.store).contains("file-marker"));
 }
@@ -268,7 +280,7 @@ async fn an_unread_file_is_deleted_when_its_one_command_finishes_even_if_it_fail
     // The consuming command failed before reading: still deleted the moment it finishes.
     f.svc.started("t1", "c1", &input);
     f.svc.completed("t1", "c1");
-    assert!(gone(&path).await);
+    assert!(deleted_soon(&path).await);
 }
 
 #[cfg(unix)]
@@ -285,7 +297,10 @@ async fn without_a_turn_the_file_is_gone_right_after_its_one_read() {
         .await
         .unwrap();
     assert_eq!(read.unwrap(), "no-turn-marker-value-03");
-    assert!(gone(&path).await, "deleted right after the one read");
+    assert!(
+        deleted_soon(&path).await,
+        "deleted right after the one read"
+    );
 }
 
 #[tokio::test]
@@ -294,11 +309,11 @@ async fn files_are_removed_at_turn_end_by_the_hour_limit_and_at_start() {
     let a = deliver_file(&f, agent("t1"), "sweep-marker-value-0001").await;
     let b = deliver_file(&f, agent("t2"), "sweep-marker-value-0001").await;
     f.svc.turn_finished("t1");
-    assert!(gone(&a).await);
+    assert!(deleted_soon(&a).await);
     assert!(std::fs::symlink_metadata(&b).is_ok());
     f.svc.age(MAX_LIFETIME);
     f.svc.sweep();
-    assert!(gone(&b).await);
+    assert!(deleted_soon(&b).await);
     // Anything left behind by a previous run is removed at start-up.
     let leftover = f.dir.path().join("secrets/delivery/leftover");
     std::fs::write(&leftover, "x").unwrap();
@@ -353,7 +368,7 @@ async fn store_to_asks_saves_through_stdin_and_records_only_metadata() {
     assert_eq!(card["requests"][0]["kind"], "approve_save");
     assert_eq!(
         card["requests"][0]["destination"]["action"],
-        "effect:secret.store.github_secret"
+        "secret.store.github_secret"
     );
     assert!(
         f.runner.calls.lock().unwrap().is_empty(),
@@ -387,11 +402,32 @@ async fn store_to_asks_saves_through_stdin_and_records_only_metadata() {
     assert!(events.contains("DEPLOY_TOKEN"));
     assert!(!events.contains("store-marker"));
     assert!(!out.to_string().contains("store-marker"));
-    // The saved value is fingerprinted (in memory / keychain only) for the commit guard.
+    // The saved value is fingerprinted for the commit guard.
     assert!(tamma_secrets::guard::content_has_secret(
         b"+TOKEN=store-marker-value-0001"
     ));
-    assert!(f.mem.len() <= 1);
+    // The keychain holds only the small fixed key; the keyed entries sit in an owner-only file
+    // under `<state>/secrets/`, useless without that key, and never hold the value.
+    use tamma_secrets::keychain::{KeychainBackend, TAMMA_SERVICE};
+    let key = f
+        .mem
+        .get(TAMMA_SERVICE, &format!("t:{FINGERPRINTS_KEY}"))
+        .unwrap()
+        .expect("the fingerprint key is in the keychain");
+    assert!(key.expose().len() < 160);
+    assert!(!key.expose().contains("entries"));
+    assert_eq!(f.mem.len(), 1, "one fixed keychain entry");
+    let file = f.dir.path().join("secrets").join(FINGERPRINTS_FILE);
+    let entries = std::fs::read_to_string(&file).unwrap();
+    assert!(!entries.contains("store-marker"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert!(mode == 0o600, "owner-only");
+    }
+    let restored = Fingerprints::from_parts(key.expose(), Some(&entries)).unwrap();
+    assert!(restored.matches(b"+TOKEN=store-marker-value-0001"));
 }
 
 #[tokio::test]
@@ -469,6 +505,177 @@ async fn ending_the_turn_cancels_its_cards() {
     assert_eq!(task.await.unwrap().unwrap()["status"], "cancelled");
 }
 
+/// Holds `gh` until released, so a test can act while a save is running.
+#[derive(Debug)]
+struct HeldRunner {
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    calls: Mutex<u32>,
+}
+
+impl targets::Runner for HeldRunner {
+    fn run(
+        &self,
+        _action: &'static str,
+        _program: &str,
+        _args: &[String],
+        _cwd: Option<&Path>,
+        _stdin: &SecretValue,
+    ) -> std::io::Result<(bool, String)> {
+        *self.calls.lock().unwrap() += 1;
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        Ok((true, String::new()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_is_saved_once_and_a_cancel_never_races_the_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tamma_core::StateRoot::open(dir.path()).unwrap();
+    let store = Store::open(&state, Default::default()).unwrap();
+    let registry = Arc::new(
+        SecretRegistry::new(vec![Arc::new(KeychainProvider::new(
+            Arc::new(MemoryKeychain::default()),
+            "t",
+        ))])
+        .unwrap(),
+    );
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let runner = Arc::new(HeldRunner {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+        calls: Mutex::new(0),
+    });
+    let svc = Arc::new(SecretRequests::new(
+        dir.path().join("secrets/delivery"),
+        store.clone(),
+        registry,
+        runner.clone(),
+    ));
+    let s = svc.clone();
+    let task = tokio::spawn(async move {
+        s.request(
+            agent("race"),
+            ask(json!({"target": "github_secret", "name": "RACE_TOKEN", "repo": "acme/app"})),
+        )
+        .await
+    });
+    let id = pending_id(&svc).await;
+
+    // An unusable answer (nothing typed) leaves the card open for a real one.
+    assert!(answer(&svc, &id, json!({})).is_err());
+    assert_eq!(pending_id(&svc).await, id, "the card is still there");
+
+    let (s, rid) = (svc.clone(), id.clone());
+    let first =
+        std::thread::spawn(move || answer(&s, &rid, json!({"value": "race-marker-value-0001"})));
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the save started");
+    // While the save runs: a second answer is refused, and the turn ending does not close it.
+    assert!(
+        answer(&svc, &id, json!({"value": "race-marker-value-0002"})).is_err(),
+        "a second answer must never save again"
+    );
+    assert!(answer(&svc, &id, json!({"decline": true})).is_err());
+    svc.turn_finished("race");
+    assert!(
+        !all_events(&store).contains("cancelled"),
+        "no cancel is announced while the save runs"
+    );
+    release_tx.send(()).unwrap();
+    let out = first.join().unwrap().unwrap();
+    assert_eq!(out["status"], "saved");
+    assert_eq!(*runner.calls.lock().unwrap(), 1, "saved exactly once");
+    // The agent hears the save's real outcome.
+    assert_eq!(task.await.unwrap().unwrap()["status"], "saved");
+    let events = all_events(&store);
+    assert_eq!(events.matches("SECRET.STORE.COMPLETED").count(), 1);
+    assert!(!events.contains("cancelled"));
+    assert!(!events.contains("race-marker"));
+}
+
+#[tokio::test]
+async fn an_answer_to_a_card_cancelled_meanwhile_is_dropped() {
+    let f = fx();
+    let svc = f.svc.clone();
+    let task = tokio::spawn(async move { svc.request(agent("gone"), ask(json!({}))).await });
+    let id = pending_id(&f.svc).await;
+    f.svc.turn_finished("gone");
+    assert_eq!(task.await.unwrap().unwrap()["status"], "cancelled");
+    assert!(answer(&f.svc, &id, json!({"value": "gone-marker-value-0001"})).is_err());
+}
+
+#[tokio::test]
+async fn a_decline_settles_the_card_at_once() {
+    let f = fx();
+    let svc = f.svc.clone();
+    let task = tokio::spawn(async move {
+        svc.request(
+            agent("dec"),
+            ask(json!({"target": "github_secret", "name": "DEC_TOKEN", "repo": "acme/app"})),
+        )
+        .await
+    });
+    let id = pending_id(&f.svc).await;
+    answer(&f.svc, &id, json!({"decline": true})).unwrap();
+    assert!(answer(&f.svc, &id, json!({"value": "dec-marker-value-0001"})).is_err());
+    assert!(answer(&f.svc, &id, json!({"decline": true})).is_err());
+    assert_eq!(task.await.unwrap().unwrap()["status"], "declined");
+    assert!(f.runner.calls.lock().unwrap().is_empty());
+    assert_eq!(all_events(&f.store).matches("declined").count(), 1);
+}
+
+#[test]
+fn an_older_builds_fingerprints_move_to_the_file_without_ever_being_lost() {
+    use tamma_secrets::keychain::{KeychainBackend, TAMMA_SERVICE};
+    let dir = tempfile::tempdir().unwrap();
+    let state = tamma_core::StateRoot::open(dir.path()).unwrap();
+    let store = Store::open(&state, Default::default()).unwrap();
+    let mem = Arc::new(MemoryKeychain::default());
+    let account = format!("t:{FINGERPRINTS_KEY}");
+    let mut legacy = Fingerprints::new();
+    legacy.add("legacy-fp-marker-value-77");
+    mem.insert(
+        TAMMA_SERVICE,
+        &account,
+        &serde_json::to_string(&legacy).unwrap(),
+    );
+    let open = || {
+        let registry = Arc::new(
+            SecretRegistry::new(vec![Arc::new(KeychainProvider::new(mem.clone(), "t"))]).unwrap(),
+        );
+        SecretRequests::new(
+            dir.path().join("secrets/delivery"),
+            store.clone(),
+            registry,
+            Arc::new(FakeRunner::default()),
+        )
+    };
+    let keychain = || mem.get(TAMMA_SERVICE, &account).unwrap().unwrap();
+    // The file can't be written: the keychain keeps the old list untouched.
+    let file = dir.path().join("secrets").join(FINGERPRINTS_FILE);
+    std::fs::create_dir_all(file.join("blocked")).unwrap();
+    drop(open());
+    assert!(keychain().expose().contains("entries"), "nothing was lost");
+    // Once it can, the list moves to the file and the keychain keeps only the key.
+    std::fs::remove_dir_all(&file).unwrap();
+    drop(open());
+    let key = keychain();
+    assert!(!key.expose().contains("entries"));
+    let entries = std::fs::read_to_string(&file).unwrap();
+    let back = Fingerprints::from_parts(key.expose(), Some(&entries)).unwrap();
+    assert!(back.matches(b"x legacy-fp-marker-value-77 y"));
+}
+
 #[test]
 fn every_store_target_is_an_always_ask_action() {
     let catalog = &tamma_workflows::governance::shipped_catalog().descriptors;
@@ -491,9 +698,9 @@ fn every_store_target_is_an_always_ask_action() {
         );
     }
     for k in [
-        "effect:secret.request",
+        "secret.request",
         targets::GITIGNORE_ADD_KEY,
-        "effect:secret.file.read",
+        "fs.read.secrets",
     ] {
         let d = catalog.iter().find(|d| d.key == k).unwrap();
         assert_eq!(

@@ -11,6 +11,8 @@ export interface DiffCursorWire {
   row: number;
 }
 
+/** One statement ticked in the automation tutorial, with when it was ticked. */
+export interface TutorialTickWire { screen: number; statement: string; at: string }
 export interface SettingsEntry { instance_id: string; model: string }
 /** The account and model a chat turn is pinned to (an empty `model` is the account's default). */
 export interface ChatModelPick { instance_id: string; model: string; options?: TurnOptions }
@@ -28,18 +30,54 @@ export interface DecisionPointPolicyWire {
 export type DaemonOp =
   | { op: "governance_dial_get" }
   | { op: "governance_dial_set"; value: number; surface?: string }
+  // Settings → Automation → Environments: labels for the environment access floor.
+  | { op: "governance_environments_list" }
+  | {
+      op: "governance_environments_set";
+      targets: { kind: "connector" | "ssh" | "kube" | "db"; name: string; environment: "local" | "dev" | "qa" | "staging" | "prod"; read_only_role: boolean; redacting: boolean }[];
+    }
+  // The secret scan's hosts per project (H6): approved hosts and the caller-info lists.
+  // Only the person changes them; tammad refuses agents and the CLI.
+  | { op: "governance_hosts_list"; project_id: string }
+  | { op: "governance_hosts_grant"; project_id: string; host: string; kind?: "secret" | "lan"; port?: number; source_request_id?: string }
+  | { op: "governance_hosts_revoke"; project_id: string; entry_id: string }
+  | { op: "governance_hosts_clear"; project_id: string; entry_id: string }
+  // Remembered approval decisions, per project (omit project_id for every project), and
+  // removing one so Tamma asks again for that shape. Desktop only.
+  | { op: "governance_memory_list"; project_id?: string }
+  | { op: "governance_memory_remove"; entry_id: string }
+  // Settings → Automation → Juice budget: US dollars the designer may spend per project, per
+  // calendar month (UTC), without asking. 0 turns it off. Only the person sets it.
+  | { op: "governance_design_budget_get"; project_id: string }
+  | { op: "governance_design_budget_set"; project_id: string; usd: number }
+  // Settings → Storage: what Tamma keeps and how big each part is. Reading is cached and
+  // measured in the background; a clear shows its preview first and needs the person.
+  | { op: "storage_report" }
+  | { op: "storage_refresh" }
+  | { op: "storage_clear_preview"; section: string; row: string }
+  /** `token` names the preview the person confirmed: only what it listed may go. */
+  | { op: "storage_clear"; section: string; row: string; token: string }
+  // The automation tutorial: nothing runs by itself until it is finished.
+  | { op: "governance_tutorial_status" }
+  | { op: "governance_tutorial_levels" }
+  | { op: "governance_tutorial_complete"; version: number; level: number; ticks: TutorialTickWire[] }
   | { op: "routing_order_get"; role: string; project_id?: string }
-  // Settings → Providers → Roles: each kind of work and its ranked accounts and models.
+  // Settings → AI accounts → Roles: each kind of work and its ranked accounts and models.
   | { op: "roles_get"; project_id?: string }
   // `rules` replaces the role's allow / deny rules (omitted: kept).
   | { op: "roles_set"; roles: { role: string; entries: SettingsEntry[]; rules?: RoleRules }[]; expected_revision?: number }
+  // Whether agent commands may run local servers (on by default, never asked); only the person sets it.
+  | { op: "sandbox_local_server_get" }
+  | { op: "sandbox_local_server_set"; enabled: boolean }
   | { op: "routing_switching_set"; threshold: number; within_tier: boolean; switch_back: boolean; expected_revision?: number }
   // One project's own Tamma chat model (outranks the global order for that project only).
   | { op: "project_tamma_model_set"; project_id: string; entries: SettingsEntry[]; expected_revision?: number }
   | { op: "project_tamma_model_clear"; project_id: string }
   | { op: "tamma_status"; project_id?: string }
   | { op: "orc_chat"; project_id: string; text: string; command_id?: string; model?: ChatModelPick; options?: TurnOptions }
-  | { op: "orc_approve_start"; project_id: string; proposal_id: string }
+  | { op: "orc_approve_start"; project_id: string; proposal_id: string; test_command?: string; lint_command?: string }
+  | { op: "orc_dismiss_start"; project_id: string; proposal_id: string }
+  | { op: "orc_start_proposal"; project_id: string; proposal_id: string }
   | {
       op: "orc_peer_send";
       message_id?: string;
@@ -58,6 +96,7 @@ export type DaemonOp =
   | { op: "orc_peer_reply"; project_id: string; message_id: string; text: string; metadata?: Record<string, unknown> }
   | { op: "orc_peer_retry_offline"; force?: boolean }
   | { op: "workflow_status"; workflow_id: string }
+  | { op: "workflow_timing"; workflow_id: string }
   | { op: "workflow_resume"; workflow_id: string; force_retest?: boolean; wait?: boolean }
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
@@ -67,7 +106,7 @@ export type DaemonOp =
   | { op: "activity_replay"; project_id: string; run_id: string; through_seq?: string }
   | { op: "activity_replay_state"; project_id: string; run_id: string; seq: string }
   // D5-4
-  | { op: "worktree_list"; repo_path?: string }
+  | { op: "worktree_list"; repo_path?: string; include_status?: boolean }
   | { op: "diff_page"; checkpoint_id?: string; worktree_id?: string; turn_id?: string; cursor?: DiffCursorWire; max_rows?: number }
   | { op: "checkpoint_restore"; checkpoint_id: string; expected_generation: number }
   | { op: "pr_read"; repo: string; number: number; account_id?: string }
@@ -94,7 +133,8 @@ export type DaemonOp =
       until_ms?: number;
       group_by?: ("run" | "role" | "agent" | "account" | "project" | "model" | "day" | "week")[];
     }
-  | { op: "quota_probe"; instance_id: string }
+    | { op: "quota_probe"; instance_id: string }
+  | { op: "limits_try_again"; instance_id: string }
   | { op: "provider_quota_probe"; instance_id: string }
   // Wave 13D provider setup / official sign-in / streaming turns & BYOK account management.
   | { op: "provider_account_list"; include_removed?: boolean }
@@ -125,18 +165,30 @@ export type DaemonOp =
       binary?: string;
       models?: string[];
       default_model?: string;
+      /** The context window Tamma assumes for this account's models (at most 10,000,000); 0 clears it. */
+      context_tokens?: number;
     }
   | { op: "provider_acp_verify"; instance_id: string }
   | { op: "provider_acp_agents" }
   | { op: "provider_detect"; instance_id?: string; driver?: string; binary?: string }
+  | { op: "provider_tools_refresh"; force?: boolean }
   | { op: "provider_login_terminal_start"; instance_id: string; rows?: number; cols?: number }
   | { op: "provider_account_remove"; instance_id: string; expected_generation?: number }
   | { op: "provider_account_credential_set"; instance_id: string; expected_generation?: number; credential: ProviderCredentialWire }
+  | { op: "provider_account_env_set"; instance_id: string; expected_generation?: number; name: string; value: string; secret: boolean }
+  | { op: "provider_account_env_remove"; instance_id: string; expected_generation?: number; name: string }
+  | { op: "provider_signins_detect" }
   | { op: "provider_account_signout"; instance_id: string; expected_generation?: number }
   | { op: "provider_setup_check"; instance_id: string }
   | { op: "provider_login_start"; instance_id: string }
   | { op: "provider_login_status"; login_id?: string; instance_id?: string }
   | { op: "provider_login_cancel"; login_id: string }
+  | { op: "provider_login_submit_code"; login_id: string; code: string }
+  | { op: "provider_agy_version"; instance_id: string }
+  | { op: "provider_agy_hint"; instance_id: string }
+  | { op: "provider_agy_update"; instance_id: string }
+  | { op: "provider_cli_install_plan"; driver: string }
+  | { op: "provider_cli_install"; driver: string; confirmed?: boolean; allow_elevation?: boolean; rows?: number; cols?: number }
   | { op: "provider_models_refresh"; instance_id: string }
   | { op: "provider_turn_start"; workflow_id: string; input: string; project_id?: string; role?: string; task?: string; max_output_tokens?: number; interactive?: boolean; approval_timeout_ms?: number }
   | { op: "provider_turn_steer"; turn_id: string; input: string }
@@ -146,13 +198,26 @@ export type DaemonOp =
   | { op: "quota_redeem"; instance_id: string; credit_id: string; window_id?: string }
   | { op: "budget_status"; scope?: string }
   | { op: "handoff_plan"; workflow_id: string; target_instance_id: string }
+  | { op: "routing_switch_accept"; workflow_id: string; offer_id: string; instance_id: string; model?: string }
   | { op: "routing_simulate"; role?: string; project_id?: string; task_type?: string; phase?: string; estimated_input_tokens?: number }
   // D9-4
   | { op: "thread_list"; project_id?: string; limit?: number }
   | { op: "thread_tree"; thread_id: string }
-  | { op: "project_add"; drop_token?: string }
+  | { op: "project_add"; drop_token?: string; path?: string }
   | { op: "project_remove"; project_id:string }
   | { op: "project_rename"; project_id:string; name:string }
+  | { op: "project_git_status"; project_id: string }
+  | { op: "project_git_init"; project_id: string }
+  | { op: "project_jev_reasoning_get"; project_id: string }
+  | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
+  | { op: "secret_hook_status" }
+  | { op: "secret_hook_set"; enabled: boolean }
+  | { op: "project_secret_hook_set"; project_id: string; enabled: boolean | null }
+  | { op: "repo_hygiene_status"; project_id: string }
+  | { op: "repo_hygiene_run"; project_id: string; trigger: "project-opened" | "chat-request" }
+  | { op: "repo_hygiene_proposal"; workflow_id: string }
+  | { op: "repo_hygiene_keep"; workflow_id: string; path: string }
+  | { op: "repo_hygiene_replaced"; project_id: string }
   | { op: "thread_fork"; parent_thread_id: string; role: string; task: string }
   | { op: "thread_cancel"; thread_id: string; reason?: string }
   | { op: "thread_merge_back"; thread_id: string }
@@ -160,6 +225,12 @@ export type DaemonOp =
   | { op: "config_layers"; repo_path?: string }
   | { op: "config_validate"; content: string; json?: boolean; repo_path?: string }
   | { op: "config_provenance"; path: string; repo_path?: string }
+  // Settings → Automation → Prompts: role+action prompts, their source, edit and reset. `scope`
+  // "user" (default) is your edit on this computer; "project" (with repo_path) is an edit for
+  // that project kept in Tamma's own settings, never in the repository.
+  | { op: "config_prompts"; repo_path?: string }
+  | { op: "config_prompt_set"; role: string; action: string; body: string; repo_path?: string; scope?: PromptScope }
+  | { op: "config_prompt_reset"; role: string; action: string; repo_path?: string; scope?: PromptScope }
   | { op: "config_set_local"; path: string; value: boolean | number | string | import("../config/studio").StudioConfig | DecisionPointPolicyWire; repo_path?: string; scope?: string; expected_generation?: number }
   | { op: "import_legacy"; archive_path: string; dry_run?: boolean }
   | { op: "import_status"; import_id?: string }
@@ -169,7 +240,7 @@ export type DaemonOp =
   | { op: "document_list"; issue_id?: string; workflow_id?: string; document_type?: string; limit?: number }
   | { op: "document_lineage"; document_id?: string; issue_id?: string }
   | { op: "task_inbox"; state?: "pending" | "resolved" | "cancelled" | "all"; workflow_id?: string; limit?: number }
-  | { op: "task_respond"; task_id: string; expected_revision: number; command_id?: string; response: "accept" | "request_revision" | "reject" | "escalate" | "retry"; feedback?: string; reason?: string; wait?: boolean; choice?: string }
+  | { op: "task_respond"; task_id: string; expected_revision: number; command_id?: string; response: "accept" | "request_revision" | "reject" | "escalate" | "retry"; feedback?: string; reason?: string; wait?: boolean; choice?: string; answers?: { questionId: string; answer: string }[] }
   // D8-6 connectors, branch stacks and document publishing
   | { op: "connector_account_list"; kind?: string }
   | {
@@ -196,6 +267,15 @@ export type DaemonOp =
   | { op: "lawh_decisions"; workspace?: string; project?: string; page?: string; status?: "open" | "answered" | "stale" | "withdrawn" }
   | { op: "lawh_inbox"; workspace?: string }
   | { op: "lawh_decision_answer"; decision_id: string; revision: number; option_id?: string; notes?: string; expected_seq: number; idempotency_key?: string; workspace?: string }
+  | { op: "lawh_hosted_status" }
+  | { op: "lawh_hosted_view"; page: string; project?: string; workspace?: string }
+  | { op: "lawh_hosted_open"; page?: string; project?: string }
+  | { op: "lawh_hosted_sync" }
+  | { op: "lawh_hosted_consent"; enabled: boolean }
+  | { op: "lawh_hosted_export" }
+  | { op: "lawh_hosted_delete_workspace"; confirmed: boolean }
+  | { op: "lawh_hosted_delete_account"; confirmed: boolean }
+  | { op: "lawh_comment_post"; page: string; body: string; project?: string; workspace?: string; client_id?: string }
   // D11 native consent. `human_confirmed` is set only by an explicit confirmation flow; the
   // host then attaches tammad's consent attestation itself. The attestation never reaches
   // the WebView, so there is deliberately no field for it here.
@@ -209,13 +289,45 @@ export type DaemonOp =
   // server-side `workflow_id` plus issue fields only — never a workflow definition.
   | { op: "brain_status" }
   | { op: "brain_workflow_consent" }
-  | { op: "brain_configure"; tamma_ai_enabled?: boolean }
+  | { op: "brain_configure"; tamma_ai_enabled?: boolean; engine?: "full" | "lite" }
   | { op: "brain_device_register"; label?: string }
   | { op: "brain_device_revoke"; device_id?: string }
   | { op: "brain_run_start"; workflow_id: string; title: string; summary?: string; labels?: string[]; language?: string }
   | { op: "brain_run_status"; run_id: string }
   | { op: "brain_run_list"; limit?: number }
   | { op: "brain_run_cancel"; run_id: string }
+  | { op: "brain_run_pending"; run_id?: string }
+  // The requirements stage before planning: questions in the thread, answers, the document.
+  | { op: "requirements_list"; project_id?: string; thread_id?: string; open_only?: boolean }
+  | { op: "requirements_get"; run_id: string }
+  | { op: "requirements_resume"; project_id?: string; thread_id?: string }
+  | {
+      op: "requirements_respond";
+      run_id: string;
+      wait_id: string;
+      choice: "answer" | "proceed" | "escalate" | "approve" | "change";
+      answers?: { question_id: string; answer: string }[];
+      note?: string;
+      change?: string;
+      command_id?: string;
+    }
+  | { op: "requirements_route"; run_id: string; message_id: string; route: "answer" | "new_request" | "dismiss" }
+  | { op: "requirements_cancel"; run_id: string }
+  | { op: "devruns_list"; project_id?: string; thread_id?: string; open_only?: boolean; limit?: number }
+  | { op: "devruns_get"; run_id: string }
+  | { op: "devruns_resume"; project_id?: string; thread_id?: string }
+  | {
+      op: "devruns_respond";
+      run_id: string;
+      wait_id: string;
+      choice: "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort";
+      answers?: { question_id: string; answer: string }[];
+      note?: string;
+      command_id?: string;
+    }
+  | { op: "devruns_cancel"; run_id: string }
+  | { op: "devruns_retry"; run_id: string; command_id?: string }
+  | { op: "brain_run_respond"; run_id: string; wait_id: string; choice: string; answer?: string }
   // Wave 16B one-click browser sign-in (RFC 8628 device flow run inside tammad). Only a label
   // or login id goes out; replies carry the user code and verification link, never a device
   // code, seat value or refresh value.
@@ -223,6 +335,14 @@ export type DaemonOp =
   | { op: "brain_login_status"; login_id?: string }
   | { op: "brain_login_cancel"; login_id?: string }
   | { op: "brain_logout" }
+  // Tamma Desktop GitHub App: the install ticket returns to tammad's loopback port; only a
+  // typed fallback code crosses here.
+  | { op: "brain_github_status" }
+  | { op: "brain_github_connect_start" }
+  | { op: "brain_github_connect_code"; code: string }
+  | { op: "brain_github_connect_cancel" }
+  | { op: "brain_github_disconnect" }
+  | { op: "brain_github_sync" }
   // Epic D7 mobile companion pairing & device management (tamma-saqr)
   | { op: "saqr_status" }
   | { op: "saqr_host_bundle" }
@@ -243,6 +363,12 @@ export type DaemonOp =
   | { op: "decision_key_check" }
   | { op: "decision_key_verify" }
   | { op: "decision_key_reference"; provider: string; reference: string }
+  // Juice design connector: the person's sign-in only. No op reads a saved key or token back.
+  | { op: "connector_juice_status" }
+  | { op: "connector_juice_sign_in_start" }
+  | { op: "connector_juice_sign_in_cancel" }
+  | { op: "connector_juice_key_set"; key: string }
+  | { op: "connector_juice_sign_out" }
   // Secret references and private secret requests. Values go to Tamma and never come back.
   | { op: "secret_providers_list" }
   | { op: "secret_request_list" }
@@ -262,7 +388,14 @@ export type DaemonOp =
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 
-export type ApprovalDecisionWire = "allow_once" | "allow_session" | "deny";
+/**
+ * `allow_always` / `deny_always` remember the decision for the request's command shape in its
+ * project; only a request that carries `remember` may be answered with them.
+ */
+export type ApprovalDecisionWire = "allow_once" | "deny" | "allow_always" | "deny_always";
+
+/** Where a prompt edit is kept: your edit on this computer, or one project's (in Tamma's settings). */
+export type PromptScope = "user" | "project";
 
 export type ComputerUseAction = "inspect" | "capture" | "press" | "set_value" | "pointer" | "key" | "scroll";
 

@@ -247,10 +247,177 @@ fn written_paths() -> &'static Mutex<HashSet<String>> {
 
 /// Records a file Tamma wrote a secret into (its reads always ask).
 pub fn remember_secret_path(path: &str) {
+    let mut paths = written_paths().lock().unwrap_or_else(|p| p.into_inner());
+    paths.insert(normalize_path(path));
+    // Also as the file system resolves it (`/var` → `/private/var`, a linked folder).
+    if let Some(real) = real_path(path) {
+        paths.insert(real);
+    }
+}
+
+/// An absolute path as the file system resolves it, normalized; `None` when it doesn't exist.
+fn real_path(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path.trim());
+    p.is_absolute()
+        .then(|| std::fs::canonicalize(p).ok())
+        .flatten()
+        .map(|r| normalize_path(&r.to_string_lossy()))
+}
+
+/// A path as the guard compares it: quotes and a `\\?\` prefix removed, `\` as `/`, `.` and
+/// repeated separators dropped, `..` applied where it can be, and without case where the file
+/// system ignores case (Windows, macOS). `./a/b`, `a/./b`, `a\b` and `x/../a/b` are all `a/b`.
+pub fn normalize_path(path: &str) -> String {
+    let trimmed = path
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let trimmed = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let unified = trimmed.replace('\\', "/");
+    let absolute = unified.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in unified.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|p| *p != "..") => {
+                parts.pop();
+            }
+            ".." if absolute => {}
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    let joined = if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    };
+    if cfg!(any(windows, target_os = "macos")) {
+        joined.to_lowercase()
+    } else {
+        joined
+    }
+}
+
+/// Whether the normalized `candidate` names one of `written`'s files: the same path, or its
+/// tail (a relative path, any leading `..` set aside). Globs match part by part, and `**`
+/// spans any number of folders (none too).
+fn names_written(candidate: &str, written: &str) -> bool {
+    let tail: Vec<&str> = candidate
+        .trim_start_matches('/')
+        .split('/')
+        .skip_while(|p| *p == "..")
+        .collect();
+    if tail.is_empty() || tail == [""] {
+        return false;
+    }
+    let file: Vec<&str> = written.trim_start_matches('/').split('/').collect();
+    if candidate.starts_with('/') {
+        return parts_match(&tail, &file);
+    }
+    (0..file.len()).any(|start| parts_match(&tail, &file[start..]))
+}
+
+/// Whether path parts `pattern` match `file` exactly, `**` standing for zero or more parts.
+/// Linear in practice: one pass that backs up only to the last `**` (no exponential
+/// backtracking on `**/**/…`).
+fn parts_match(pattern: &[&str], file: &[&str]) -> bool {
+    let one = |p: &str, f: &str| {
+        if is_glob(p) {
+            glob_match(p.as_bytes(), f.as_bytes())
+        } else {
+            p == f
+        }
+    };
+    let (mut p, mut f) = (0, 0);
+    // The last `**` seen, and the file part it is currently assumed to stop before.
+    let mut star: Option<(usize, usize)> = None;
+    while f < file.len() {
+        if pattern.get(p) == Some(&"**") {
+            star = Some((p, f));
+            p += 1;
+        } else if pattern.get(p).is_some_and(|q| one(q, file[f])) {
+            p += 1;
+            f += 1;
+        } else if let Some((sp, sf)) = star {
+            // Let the last `**` take one more part and try again after it.
+            star = Some((sp, sf + 1));
+            p = sp + 1;
+            f = sf + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|q| *q == "**")
+}
+
+/// Whether `path` names (or, as a glob, can match) a file Tamma wrote a secret into.
+pub fn is_written_secret(path: &str) -> bool {
+    let candidate = normalize_path(path);
+    // A bare wildcard (`*`, `./*`, `**`) is any file at all: left to the caller's own rules.
+    if candidate
+        .rsplit('/')
+        .next()
+        .is_none_or(|last| last.chars().all(|c| matches!(c, '*' | '?')))
+    {
+        return false;
+    }
+    let real = real_path(path);
     written_paths()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert(path.to_owned());
+        .iter()
+        .any(|w| {
+            names_written(&candidate, w) || real.as_deref().is_some_and(|r| names_written(r, w))
+        })
+}
+
+/// Ordinary names a glob is also tried against: a glob that matches one of them (`*`, `.*`,
+/// `*.md`) is a general listing, not aimed at secret files.
+const ORDINARY_SAMPLES: &[&str] = &[
+    "README.md",
+    "readme.md",
+    "package.json",
+    "index.js",
+    "main.rs",
+    "main.py",
+    "src",
+    "lib",
+    "test",
+    "notes.txt",
+    "Makefile",
+    "Cargo.toml",
+    "pyproject.toml",
+    "config.yml",
+    "config.yaml",
+    "docker-compose.yml",
+    "cache.tmp",
+    ".gitignore",
+    ".github",
+    ".eslintrc",
+    ".editorconfig",
+    ".prettierrc",
+    ".vscode",
+    ".nvmrc",
+];
+
+/// Whether a glob is aimed at secret material: it can match a file Tamma wrote a secret into,
+/// or its last part can match a secret file name (`.dev.var?`, `.env.[lp]*`, `id_rsa*`) and no
+/// ordinary name (so `*`, `.*` and `src/*` are not).
+pub fn glob_names_secret(glob: &str) -> bool {
+    if is_written_secret(glob) {
+        return true;
+    }
+    let normalized = normalize_path(glob);
+    let last = normalized.rsplit('/').next().unwrap_or(&normalized);
+    // The wildcard is in a folder (`*/.dev.vars`, `**/id_rsa`): the file is named outright.
+    if !is_glob(last) {
+        return is_secret_name(last);
+    }
+    glob_could_match_secret(last)
+        && !ORDINARY_SAMPLES.iter().any(|n| {
+            glob_match(last.as_bytes(), n.as_bytes())
+                || glob_match(last.as_bytes(), n.to_ascii_lowercase().as_bytes())
+        })
 }
 
 /// Template suffixes: `.env.example` is not a secret file (only when it is the last part).
@@ -324,12 +491,7 @@ fn is_secret_name(name: &str) -> bool {
 /// credential files …) or one Tamma wrote a secret into. Templates (`.env.example`) are not.
 pub fn is_secret_file(path: &str) -> bool {
     let trimmed = path.trim_matches(|c| c == '"' || c == '\'' || c == '`');
-    if written_paths()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .any(|p| p == trimmed || p.ends_with(&format!("/{trimmed}")))
-    {
+    if is_written_secret(trimmed) {
         return true;
     }
     let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
@@ -349,6 +511,7 @@ const SECRET_SAMPLES: &[&str] = &[
     ".env.local",
     ".env.production",
     ".dev.vars",
+    ".dev.vars.production",
     ".netrc",
     ".npmrc",
     ".git-credentials",
@@ -359,6 +522,31 @@ const SECRET_SAMPLES: &[&str] = &[
     "server.key",
     "credentials.json",
     "service-account.json",
+    // One per remaining name and extension `is_secret_name` knows.
+    ".pypirc",
+    ".htpasswd",
+    "credentials",
+    ".vault-token",
+    ".boto",
+    ".s3cfg",
+    ".my.cnf",
+    "secrets.yml",
+    "secrets.yaml",
+    "secrets.toml",
+    "secrets.json",
+    "id_ecdsa",
+    "server.p8",
+    "server.ppk",
+    "server.gpg",
+    "server.age",
+    "server.pkcs12",
+    "server.p12",
+    "server.pfx",
+    "server.kdbx",
+    "server.keystore",
+    "server.jks",
+    // Leftovers of an interrupted secret write.
+    ".tamma-1.tmp",
 ];
 
 fn glob_could_match_secret(glob: &str) -> bool {
@@ -368,37 +556,64 @@ fn glob_could_match_secret(glob: &str) -> bool {
         .any(|n| glob_match(g.as_bytes(), n.as_bytes()))
 }
 
-/// A small shell glob: `*`, `?` and `[…]` (with `!`/`^` negation and ranges).
+/// A small shell glob: `*`, `?` and `[…]` (with `!`/`^` negation and ranges). One pass that
+/// backs up only to the last `*`, so no pattern can make it exponential.
 fn glob_match(p: &[u8], s: &[u8]) -> bool {
-    match (p.first(), s.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => glob_match(&p[1..], s) || (!s.is_empty() && glob_match(p, &s[1..])),
-        (Some(b'?'), Some(_)) => glob_match(&p[1..], &s[1..]),
-        (Some(b'['), Some(&c)) => {
-            let Some(end) = p[1..].iter().position(|&b| b == b']').map(|e| e + 1) else {
-                return c == b'[' && glob_match(&p[1..], &s[1..]);
-            };
-            let mut set = &p[1..end];
-            let negate = matches!(set.first(), Some(b'!' | b'^'));
-            if negate {
-                set = &set[1..];
-            }
-            let mut hit = false;
-            let mut i = 0;
-            while i < set.len() {
-                if i + 2 < set.len() && set[i + 1] == b'-' {
-                    hit |= (set[i]..=set[i + 2]).contains(&c);
-                    i += 3;
-                } else {
-                    hit |= set[i] == c;
-                    i += 1;
+    /// Whether the one-character token at the start of `p` matches `c`, and its length.
+    fn token(p: &[u8], c: u8) -> (bool, usize) {
+        match p[0] {
+            b'?' => (true, 1),
+            b'[' => {
+                let Some(end) = p[1..].iter().position(|&b| b == b']').map(|e| e + 1) else {
+                    return (c == b'[', 1);
+                };
+                let mut set = &p[1..end];
+                let negate = matches!(set.first(), Some(b'!' | b'^'));
+                if negate {
+                    set = &set[1..];
                 }
+                let mut hit = false;
+                let mut i = 0;
+                while i < set.len() {
+                    if i + 2 < set.len() && set[i + 1] == b'-' {
+                        hit |= (set[i]..=set[i + 2]).contains(&c);
+                        i += 3;
+                    } else {
+                        hit |= set[i] == c;
+                        i += 1;
+                    }
+                }
+                (hit != negate, end + 1)
             }
-            hit != negate && glob_match(&p[end + 1..], &s[1..])
+            b => (b == c, 1),
         }
-        (Some(a), Some(b)) => a == b && glob_match(&p[1..], &s[1..]),
-        _ => false,
     }
+    let (mut pi, mut si) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while si < s.len() {
+        if p.get(pi) == Some(&b'*') {
+            star = Some((pi, si));
+            pi += 1;
+            continue;
+        }
+        if pi < p.len() {
+            let (ok, len) = token(&p[pi..], s[si]);
+            if ok {
+                pi += len;
+                si += 1;
+                continue;
+            }
+        }
+        match star {
+            Some((sp, ss)) => {
+                star = Some((sp, ss + 1));
+                pi = sp + 1;
+                si = ss + 1;
+            }
+            None => return false,
+        }
+    }
+    p[pi..].iter().all(|&b| b == b'*')
 }
 
 fn secret_env_names() -> &'static Mutex<HashSet<String>> {
@@ -425,8 +640,7 @@ pub fn reads_secret_env(command: &str) -> bool {
                 let base = w.rsplit('/').next().unwrap_or(w);
                 let next = words.get(i + 1).copied().unwrap_or("");
                 base == "printenv"
-                    || (base == "env"
-                        && (next.is_empty() || (next.starts_with('-') && next != "-u")))
+                    || (base == "env" && env_runs_nothing(&words[i + 1..]))
                     || (base == "export" && next == "-p")
                     || (base == "declare" && next.starts_with('-') && next.contains('x'))
                     || (base == "set" && next.is_empty() && i == 0)
@@ -451,23 +665,255 @@ pub fn reads_secret_env(command: &str) -> bool {
         "std::env::var",
         "env::vars",
         "$env:",
+        "${env:",
         "Get-ChildItem env:",
         "gci env:",
         "ls env:",
     ];
-    if INTERPRETER.iter().any(|p| command.contains(p)) {
-        return true;
-    }
     let names = secret_env_names().lock().unwrap_or_else(|p| p.into_inner());
+    // Enumerating the environment, or reading one variable that Tamma injected or that is
+    // named like a credential, counts; reading an ordinary one (`process.env.TMPDIR`) does not.
+    let credential = |name: &str| {
+        let upper = name.to_ascii_uppercase();
+        // Windows matches environment names without case (`$env:glm_api_key`).
+        names.iter().any(|n| n.eq_ignore_ascii_case(name))
+            || [
+                "KEY",
+                "TOKEN",
+                "SECRET",
+                "PASSWORD",
+                "PASSWD",
+                "CREDENTIAL",
+                "AUTH",
+                "COOKIE",
+                "SESSION",
+                "PRIVATE",
+            ]
+            .iter()
+            .any(|w| upper.contains(w))
+    };
+    // PowerShell's `$env:` and cmd's `%NAME%` read Windows' case-insensitive environment, and
+    // PowerShell's own words (`$Env:`, `GCI Env:`) are case-insensitive too.
+    let folded = command.to_ascii_lowercase();
+    for p in INTERPRETER {
+        let powershell = p.contains("env:");
+        let (haystack, needle) = if powershell {
+            (folded.as_str(), p.to_ascii_lowercase())
+        } else {
+            (command, (*p).to_owned())
+        };
+        // Lower-casing ASCII keeps every byte offset, so `command` slices line up.
+        for (i, _) in haystack.match_indices(needle.as_str()) {
+            let after = &command[i + needle.len()..];
+            if needle == "${env:" {
+                // PowerShell's braced form takes any name up to `}` (`${env:MY-TOKEN}`).
+                match after.split_once('}') {
+                    Some((name, _)) if !name.is_empty() && !credential(name) => continue,
+                    _ => return true,
+                }
+            }
+            match env_name_after(after) {
+                Some(name) if !credential(name) => {}
+                _ => return true,
+            }
+        }
+    }
     names.iter().any(|n| {
+        let lower = n.to_ascii_lowercase();
         command.contains(&format!("${n}"))
             || command.contains(&format!("${{{n}}}"))
-            || command.contains(&format!("$env:{n}"))
-            || command.contains(&format!("%{n}%"))
+            || folded.contains(&format!("$env:{lower}"))
+            || folded.contains(&format!("${{env:{lower}}}"))
+            || folded.contains(&format!("%{lower}%"))
             || command.contains(&format!("getenv(\"{n}\")"))
             || command.contains(&format!("environ[\"{n}\"]"))
             || command.contains(&format!("env.{n}"))
     })
+}
+
+/// Whether `env <args>` runs no command, and so prints the environment: only options
+/// (`-u NAME`, `-0` …), `NAME=value` assignments and redirections follow it. `env -i` (an
+/// empty environment) prints nothing Tamma injected. A command that itself prints the
+/// environment (`env env`, `env printenv`) counts as running nothing.
+fn env_runs_nothing<S: AsRef<str>>(args: &[S]) -> bool {
+    let mut cleared = false;
+    let mut i = 0;
+    while let Some(a) = args.get(i).map(AsRef::as_ref) {
+        i += 1;
+        let redirect = a.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        if redirect.starts_with('>') || redirect.starts_with('<') {
+            // `> file` names its target in the next word; `>file` does not.
+            if redirect.trim_start_matches(['>', '<', '&', '|']).is_empty() {
+                i += 1;
+            }
+            continue;
+        }
+        if a == "--split-string" {
+            return !cleared && split_runs_nothing(None, &args[i..]);
+        }
+        if let Some(payload) = a.strip_prefix("--split-string=") {
+            // `--split-string=` splits an empty string; the next word is not its string.
+            return !cleared && split_runs_nothing(Some(payload), &args[i..]);
+        }
+        match a {
+            "--unset" | "--chdir" => i += 1,
+            "--ignore-environment" | "-" => cleared = true,
+            _ if a.starts_with("--") => {}
+            _ if a.starts_with('-') => {
+                // A cluster of short options (`-0v`, `-iu NAME`, `-0S "…"`).
+                let cluster = &a[1..];
+                for (k, c) in cluster.char_indices() {
+                    let after = &cluster[k + c.len_utf8()..];
+                    match c {
+                        'i' => cleared = true,
+                        'u' | 'C' | 'P' => {
+                            if after.is_empty() {
+                                i += 1;
+                            }
+                            break;
+                        }
+                        'S' => {
+                            let attached = (!after.is_empty()).then_some(after);
+                            return !cleared && split_runs_nothing(attached, &args[i..]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ if a.find('=').is_some_and(|n| n > 0) => {}
+            _ => {
+                // A command: it prints the environment only if it is `env` or `printenv`.
+                let base = a.rsplit(['/', '\\']).next().unwrap_or(a);
+                return !cleared
+                    && match base {
+                        "printenv" => true,
+                        "env" => env_runs_nothing(&args[i..]),
+                        _ => false,
+                    };
+            }
+        }
+    }
+    !cleared
+}
+
+/// `env -S STRING`: `attached` is what follows the option in the same word (`-S'…'`,
+/// `--split-string=…`; `None` when the string is the next word); `rest` the words after. The shell's quotes come off first, then `env`
+/// splits the string itself (its own quotes, `\` escapes, and `#` comments), and the words
+/// it makes act as more `env` arguments.
+fn split_runs_nothing<S: AsRef<str>>(attached: Option<&str>, rest: &[S]) -> bool {
+    let rest_raw = rest.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(" ");
+    let (payload, outer) = match attached {
+        // An empty attached string (`--split-string=`): the words after are not part of it.
+        Some("") => (String::new(), shell_words(&rest_raw, false)),
+        _ => {
+            // Attached text may run on into the next words (`-S'-u FOO'`): the string is the
+            // first word once the shell's quotes come off. `env -S` alone splits "".
+            let raw = attached.map_or(rest_raw.clone(), |t| format!("{t} {rest_raw}"));
+            let mut words = shell_words(&raw, false).into_iter();
+            (words.next().unwrap_or_default(), words.collect())
+        }
+    };
+    let mut words = shell_words(&payload, true);
+    words.extend(outer);
+    env_runs_nothing(&words)
+}
+
+/// Splits `text` into words the way a shell would: whitespace separates, `'…'` is literal,
+/// a bare `\` escapes any character, and inside `"…"` only before `"`, `\`, `$`, `` ` `` or
+/// a newline (elsewhere it stays, as in `"hello\ world"`). With `comments`, an unquoted word starting with `#` ends it.
+/// An empty quoted word (`""`) is kept.
+fn shell_words(text: &str, comments: bool) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '#' if comments && !in_word => break,
+            '\'' => {
+                in_word = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => match chars.next() {
+                            Some(e @ ('"' | '\\' | '$' | '`' | '\n')) => word.push(e),
+                            Some(e) => {
+                                word.push('\\');
+                                word.push(e);
+                            }
+                            None => word.push('\\'),
+                        },
+                        _ => word.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(e) = chars.next() {
+                    word.push(e);
+                }
+            }
+            _ => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// The variable name an interpreter's environment access reads (`.NAME`, `["NAME"]`,
+/// `("NAME")`, `.get("NAME")`, `NAME` after `$env:`), or `None` when it reads the whole
+/// environment or a name that is computed.
+fn env_name_after(rest: &str) -> Option<&str> {
+    fn ident(s: &str) -> Option<usize> {
+        let n = s
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        (n > 0 && !s.as_bytes()[0].is_ascii_digit()).then_some(n)
+    }
+    fn quoted(s: &str) -> Option<&str> {
+        let q = s.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
+        let body = &s[1..];
+        let n = ident(body)?;
+        body[n..].starts_with(q).then(|| &body[..n])
+    }
+    let rest = rest.trim_start_matches(' ');
+    let opened = rest
+        .strip_prefix(".get(")
+        .or_else(|| rest.strip_prefix("::var("))
+        .or_else(|| rest.strip_prefix('('))
+        .or_else(|| rest.strip_prefix('['));
+    match opened {
+        Some(r) => quoted(r.trim_start()),
+        // The prefix already opened it (`ENV[`, `getenv(`).
+        None if quoted(rest).is_some() => quoted(rest),
+        None => {
+            // `.NAME` (not a method such as `.toObject()`), or a bare `NAME` (`$env:NAME`).
+            let r = rest.strip_prefix('.').unwrap_or(rest);
+            let n = ident(r)?;
+            (!r[n..].starts_with('(')).then(|| &r[..n])
+        }
+    }
 }
 
 /// Whether a shell command mentions a secret file anywhere (reads, copies, sourcing, git
@@ -491,15 +937,24 @@ pub fn install_fingerprints(f: Fingerprints) {
         .unwrap_or_else(|p| p.into_inner()) = f;
 }
 
-/// Fingerprints a saved secret; returns the serialized set for the keychain (never a file).
-pub fn add_fingerprint(value: &str) -> Option<String> {
+/// Fingerprints a saved secret; returns the keyed entries ([`Fingerprints::entries_json`]) to
+/// persist. They are useless without the key, which stays in this computer's keychain.
+pub fn add_fingerprint(value: &str) -> String {
     let mut f = global_fingerprints()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     for form in forms(value.trim()) {
         f.add(&form);
     }
-    serde_json::to_string(&*f).ok()
+    f.entries_json()
+}
+
+/// The process's fingerprint key ([`Fingerprints::key_json`]), for the keychain.
+pub fn fingerprint_key_json() -> String {
+    global_fingerprints()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .key_json()
 }
 
 /// Whether `content` contains a value Tamma holds, or one it saved (by fingerprint).
@@ -533,7 +988,27 @@ fn roll(base: u64, bytes: &[u8]) -> u64 {
         .fold(0u64, |h, &b| (mulmod(h, base) + u64::from(b) + 1) % MOD)
 }
 
-/// Keyed fingerprints of saved secrets. Serialized only into this computer's keychain.
+/// The fixed secret part of [`Fingerprints`]: the HMAC key and the rolling base (about 100
+/// bytes, so it fits any credential store, including Windows' 2,560-byte limit).
+#[derive(Serialize, Deserialize)]
+struct FingerprintKey {
+    key: String,
+    base: u64,
+}
+
+/// The growing, keyed part of [`Fingerprints`], tagged with the key it was made under.
+#[derive(Default, Serialize, Deserialize)]
+struct FingerprintEntries {
+    #[serde(default)]
+    key_id: String,
+    #[serde(default)]
+    entries: Vec<(usize, u64, String)>,
+    #[serde(default)]
+    token_entries: Vec<(usize, u64, String)>,
+}
+
+/// Keyed fingerprints of saved secrets. The key lives only in this computer's keychain; the
+/// entries (lengths, keyed rolling hashes and HMACs, never a value) may sit in an owner-only file.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Fingerprints {
     key: String,
@@ -600,6 +1075,64 @@ impl Fingerprints {
         if !list.contains(&entry) {
             list.push(entry);
         }
+    }
+
+    /// The key and rolling base only, for the keychain. Never the entries.
+    pub fn key_json(&self) -> String {
+        serde_json::to_string(&FingerprintKey {
+            key: self.key.clone(),
+            base: self.base,
+        })
+        .unwrap_or_default()
+    }
+
+    /// The entries only, tagged with an id of the key they need.
+    pub fn entries_json(&self) -> String {
+        serde_json::to_string(&FingerprintEntries {
+            key_id: self.key_id(),
+            entries: self.entries.clone(),
+            token_entries: self.token_entries.clone(),
+        })
+        .unwrap_or_default()
+    }
+
+    /// Rebuilds from the keychain's key and the file's entries. Entries made under another key
+    /// (the keychain entry was reset) are dropped; `None` when the key itself is unreadable.
+    /// Entries a key from an older build carried itself are kept too.
+    pub fn from_parts(key_json: &str, entries_json: Option<&str>) -> Option<Self> {
+        let key: FingerprintKey = serde_json::from_str(key_json).ok()?;
+        if key.base < 256 || key.base >= MOD || hex::decode(&key.key).is_err() {
+            return None;
+        }
+        let mut f = Self {
+            key: key.key,
+            base: key.base,
+            entries: Vec::new(),
+            token_entries: Vec::new(),
+        };
+        let legacy: FingerprintEntries = serde_json::from_str(key_json).unwrap_or_default();
+        let saved: FingerprintEntries = entries_json
+            .and_then(|j| serde_json::from_str(j).ok())
+            .filter(|e: &FingerprintEntries| e.key_id == f.key_id())
+            .unwrap_or_default();
+        for (list, more) in [
+            (&mut f.entries, [legacy.entries, saved.entries]),
+            (
+                &mut f.token_entries,
+                [legacy.token_entries, saved.token_entries],
+            ),
+        ] {
+            for e in more.into_iter().flatten() {
+                if !list.contains(&e) {
+                    list.push(e);
+                }
+            }
+        }
+        Some(f)
+    }
+
+    fn key_id(&self) -> String {
+        self.mac(b"tamma fingerprint entries")[..16].to_owned()
     }
 
     pub fn len(&self) -> usize {
@@ -764,13 +1297,84 @@ mod tests {
         for c in [
             "python3 -c 'import os; print(os.environ)'",
             "node -e 'console.log(process.env)'",
-            "ruby -e 'p ENV[\"X\"]'",
+            "ruby -e 'p ENV[\"DEPLOY_TOKEN\"]'",
+            "python3 -c 'import os; print(os.environ.get(\"STRIPE_SECRET\"))'",
+            "node -e 'console.log(Object.keys(process.env))'",
+            "node -e 'const k=\"X\"; console.log(process.env[k])'",
             "java -cp . Main System.getenv",
             "pwsh -c 'Get-ChildItem env:'",
+            // `env` with only options or assignments runs nothing and prints everything.
+            "env -u FOO",
+            "env -u FOO -u BAR",
+            "env FOO=1",
+            "env -u FOO BAR=2 > /tmp/out.txt",
+            "env --unset=FOO",
+            "env -0",
+            // Windows names match without case.
+            "pwsh -c 'echo $env:glm_api_key'",
+            "pwsh -c 'echo $Env:Glm_Api_Key'",
+            "pwsh -c 'echo ${env:GLM_API_KEY}'",
+            "cmd /c echo %glm_api_key%",
+            "pwsh -c 'echo $ENV:DEPLOY_TOKEN'",
+            "pwsh -c 'GCI ENV:'",
+            // `-S` words are more `env` arguments.
+            "env -S \"\"",
+            "env -S \"-u FOO\"",
+            "env -S 'FOO=1'",
+            "env -S'-u FOO'",
+            "env --split-string=\"FOO=1\"",
+            // A credential-named variable through PowerShell's braced form.
+            "pwsh -c 'echo ${env:DEPLOY_TOKEN}'",
+            "pwsh -c 'echo ${env:MY-TOKEN}'",
+            "pwsh -c 'echo ${env:APP.SECRET}'",
+            "pwsh -c 'echo ${env:GLM_API_KEY'",
+            // `-S` inside a cluster of short options.
+            "env -0S \"\"",
+            "env -vS \"\"",
+            "env -0S \"-u FOO\"",
+            "env -vS \"FOO=1\"",
+            "env -0vS''",
+            // `env` splits the string with its own quotes: an assignment stays one word.
+            "env -S 'FOO=\"1\"'",
+            "env -S 'FOO=\"hello world\"'",
+            "env -S 'FOO=hello\\ world'",
+            // A comment, or a command that itself prints the environment.
+            "env -S '# cargo test'",
+            "env -S '#'",
+            "env -S 'env'",
+            "env -S 'printenv'",
+            "env -S 'env -u FOO'",
+            "env -S",
+            // Inside "…" a backslash stays unless it escapes `"`, `\\`, `$` or a backquote.
+            "env -S \"FOO=hello\\ world\"",
+            // `--split-string=` splits an empty string; the next word is an assignment.
+            "env --split-string= 'FOO=1 cargo'",
+            "env --split-string= FOO=1",
         ] {
             assert!(reads_secret_env(c), "{c}");
         }
-        for c in ["env FOO=1 cargo test", "cargo test", "echo $HOME"] {
+        for c in [
+            "env -u FOO cargo test",
+            "env -i PATH=/usr/bin make",
+            "env -i",
+            "env -S 'cargo test'",
+            "env -S \"-u FOO cargo test\"",
+            "env -0S 'cargo test'",
+            "env -S 'FOO=\"a b\" cargo test'",
+            "env -S 'cargo test # with a comment'",
+            "env -S 'env cargo test'",
+            "env --split-string= cargo test",
+            "env -S \"FOO=a\\ b cargo test\"",
+            "pwsh -c 'echo ${env:TEMP}'",
+            "pwsh -c 'echo ${env:APP-HOME}'",
+            "pwsh -c 'echo $env:TEMP'",
+            "env FOO=1 cargo test",
+            "cargo test",
+            "echo $HOME",
+            "node -e \"const p=process.env.TMPDIR+'/t.sock'\"",
+            "python3 -c 'import os; print(os.environ[\"HOME\"])'",
+            "ruby -e 'p ENV[\"PATH\"]'",
+        ] {
             assert!(!reads_secret_env(c), "{c}");
         }
     }
@@ -887,6 +1491,125 @@ mod tests {
     }
 
     #[test]
+    fn a_written_secret_file_is_found_however_the_path_is_spelled() {
+        remember_secret_path("/proj/config/deploy-creds.txt");
+        for spelled in [
+            "config/deploy-creds.txt",
+            "./config/deploy-creds.txt",
+            "config/./deploy-creds.txt",
+            "config//deploy-creds.txt",
+            "config/x/../deploy-creds.txt",
+            "../proj/config/deploy-creds.txt",
+            r"config\deploy-creds.txt",
+            r".\config\deploy-creds.txt",
+            r"\\?\/proj/config/deploy-creds.txt",
+            "/proj/config/deploy-creds.txt",
+            "config/deploy-creds.*",
+            "config/deploy-creds.[t]xt",
+            "config/deploy-?reds.txt",
+            "*/deploy-creds.txt",
+        ] {
+            assert!(is_secret_file(spelled), "{spelled}");
+            assert!(mentions_secret_file(&format!("cat {spelled}")), "{spelled}");
+        }
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(is_secret_file("Config/Deploy-Creds.TXT"));
+        }
+        // Broad wildcards and ordinary files are not this file.
+        for other in [
+            "./*",
+            "*",
+            "config/*",
+            "README.md",
+            "src/main.rs",
+            "config/other.txt",
+        ] {
+            assert!(!is_written_secret(other), "{other}");
+        }
+        assert!(!is_written_secret("/elsewhere/config/deploy-creds.txt"));
+    }
+
+    #[test]
+    fn many_double_stars_and_wildcards_stay_fast() {
+        remember_secret_path("/proj/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/deep-creds.txt");
+        let pattern = format!("{}nope.txt", "**/".repeat(40));
+        let started = std::time::Instant::now();
+        assert!(!is_written_secret(&pattern));
+        assert!(is_written_secret(&format!(
+            "{}deep-creds.txt",
+            "**/".repeat(40)
+        )));
+        assert!(!glob_match(
+            "*a".repeat(40).as_bytes(),
+            "a".repeat(200)
+                .as_bytes()
+                .iter()
+                .chain(b"b")
+                .copied()
+                .collect::<Vec<_>>()
+                .as_slice()
+        ));
+        assert!(glob_match(b"*a*b*c", b"xxaxxbxxc"));
+        assert!(glob_match(b"[!x]?[a-c]*", b"yzb-rest"));
+        assert!(!glob_match(b"[!x]?[a-c]*", b"xzb-rest"));
+        assert!(glob_match(b"[abc", b"[abc"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "matching is linear, not exponential"
+        );
+        // An interrupted secret write's leftover.
+        assert!(glob_names_secret(".tamma-*.tmp"));
+        assert!(!glob_names_secret("*.tmp"), "a general listing");
+    }
+
+    #[test]
+    fn a_glob_counts_as_a_secret_read_only_when_aimed_at_one() {
+        remember_secret_path("/proj/config/deploy-creds.txt");
+        for glob in [
+            ".dev.var?",
+            ".dev.vars*",
+            ".env.[lp]*",
+            "id_rsa*",
+            "config/deploy-creds.*",
+            // A wildcard in a folder still names the secret file outright.
+            "**/id_rsa",
+            "*/.dev.vars",
+            "**/.dev.vars",
+            "[a]pp/.dev.vars",
+            "*/.vault-token",
+            "*/secrets.toml",
+            ".vault-tok*",
+            "*.p8",
+            "*.kdbx",
+            ".s3cf?",
+            // `**` spans no folder, or several.
+            "config/**/deploy-creds.txt",
+            "proj/**/deploy-creds.txt",
+            "/proj/**/deploy-creds.txt",
+            "/**/deploy-creds.txt",
+        ] {
+            assert!(glob_names_secret(glob), "{glob}");
+        }
+        for glob in [
+            "*",
+            "./*",
+            ".*",
+            "src/*",
+            "**/*",
+            "*.md",
+            ".e*",
+            "*.json",
+            "*.yml",
+            "*.toml",
+            "*/README.md",
+            "**/main.rs",
+            "/elsewhere/**/deploy-creds.txt",
+        ] {
+            assert!(!glob_names_secret(glob), "{glob}");
+        }
+    }
+
+    #[test]
     fn fingerprints_match_windows_without_holding_values() {
         let mut f = Fingerprints::new();
         f.add("fp-marker-value-2222");
@@ -900,5 +1623,35 @@ mod tests {
         assert!(!back.matches(b"fp-marker-value-2223"));
         assert!(!back.matches(b"short"));
         assert!(!format!("{back:?}").contains("fp-marker"));
+    }
+
+    #[test]
+    fn the_keychain_holds_only_the_small_key_and_the_entries_need_it() {
+        let mut f = Fingerprints::new();
+        for i in 0..200 {
+            f.add(&format!("split-fp-marker-value-{i:04}"));
+        }
+        let key = f.key_json();
+        let entries = f.entries_json();
+        assert!(
+            key.len() < 160,
+            "a fixed, small keychain entry: {} bytes",
+            key.len()
+        );
+        assert!(!key.contains("entries"));
+        assert!(!entries.contains("split-fp-marker"));
+        assert!(!entries.contains(&f.key), "the key never goes to the file");
+        let back = Fingerprints::from_parts(&key, Some(&entries)).unwrap();
+        assert_eq!(back.len(), 200);
+        assert!(back.matches(b"x=split-fp-marker-value-0123\n"));
+        // Entries made under another key are useless and dropped.
+        let other = Fingerprints::new().key_json();
+        let fresh = Fingerprints::from_parts(&other, Some(&entries)).unwrap();
+        assert!(fresh.is_empty());
+        assert!(Fingerprints::from_parts("not json", Some(&entries)).is_none());
+        // An older build kept the entries next to the key: they carry over.
+        let legacy = serde_json::to_string(&f).unwrap();
+        let carried = Fingerprints::from_parts(&legacy, None).unwrap();
+        assert_eq!(carried.len(), 200);
     }
 }

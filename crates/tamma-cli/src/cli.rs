@@ -62,11 +62,16 @@ pub enum Command {
     Quotas(QuotasArgs),
     /// Spend ledger (actual / estimated / imputed) and configured budget caps.
     Cost(CostArgs),
+    /// What Tamma keeps on this computer and how much room each part takes.
+    Storage(StorageArgs),
     /// Workflows and the durable thread tree.
     #[command(visible_alias = "thread")]
     Threads(ThreadsArgs),
     /// Read-only replay of a workflow's DCB event history.
     Replay(ReplayArgs),
+    /// Where a run's time went: phases and steps, waits, repairs, delays, and each turn's
+    /// agent, account and model (read-only, from the event store).
+    Timing(TimingArgs),
     /// Export selected decision batches as a local, anonymized evaluation corpus.
     ExportDecisions {
         /// Private JSON index of consenting operations and their labels.
@@ -75,6 +80,12 @@ pub enum Command {
         /// Confirm permission to export these selected observations.
         #[arg(long)]
         consent: bool,
+    },
+    /// List shell commands Tamma could not read (unknown, opaque or unmapped), by shape and count.
+    WatchCommands {
+        /// Read exported `events.json` files instead of the local event store.
+        #[arg(long)]
+        from: Vec<PathBuf>,
     },
     /// Start or attach to the daemon-backed engine (interactive TUI by default).
     Start(StartArgs),
@@ -125,6 +136,253 @@ pub enum Command {
         #[command(subcommand)]
         action: SecretsAction,
     },
+    /// Set up a new, empty data folder without Tamma Desktop (benchmark kits, CI): seat
+    /// sign-in, the Fast-decisions key and consent, the automation level, rankings, the
+    /// tutorial and Tamma AI, and answer approvals. Only in a folder marked by `tamma
+    /// unattended init`; never the default ~/.tamma.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Unattended {
+        #[command(subcommand)]
+        action: UnattendedAction,
+    },
+    /// The checks Tamma's Git hooks run. Git runs these; there is no need to run them by hand.
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
+    /// The pre-commit hooks Tamma installs in your projects to block secret files.
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookAction {
+    /// Stop a commit whose staged files look like secrets (names only, never contents).
+    PreCommit,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HooksAction {
+    /// Remove Tamma's pre-commit hook from every project, leaving your own hook lines. Run it
+    /// before you move Tamma to the Trash on macOS; the Windows uninstaller runs it for you.
+    Remove {
+        /// Every project's hook (required).
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+/// What a parse error of `tamma unattended …` says instead of clap's message (which quotes
+/// the offending argument, possibly a secret: `--token-stdin=<secret>`).
+pub const UNATTENDED_PARSE_ERROR: &str = "invalid arguments for `tamma unattended`; secrets are \
+     never accepted on the command line (see `tamma unattended --help`)";
+
+/// Whether a parse error must be replaced by [`UNATTENDED_PARSE_ERROR`]: any real error (not
+/// `--help` / `--version`) in an invocation that names `unattended`.
+pub fn hides_parse_errors(args: &[std::ffi::OsString], e: &clap::Error) -> bool {
+    use clap::error::ErrorKind;
+    !matches!(
+        e.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    ) && args.iter().skip(1).any(|a| a == "unattended")
+}
+
+/// Exit codes of `tamma unattended …` (shown in its `--help`).
+pub const UNATTENDED_EXIT_CODES: &str = "\
+Secrets are read from a file (--*-file PATH) or stdin (--*-stdin), the Fast-decisions key also
+from TAMMA_JEV_KEY; never from the command line. They go to the daemon, which stores them where
+Tamma Desktop does; they are never printed or logged.
+
+Exit codes:
+  0   success
+  9   refused: not an unattended data folder (or the default ~/.tamma), or setup is
+      closed because an agent has run (answering approvals stays open)
+  4   bad seat token, enrollment code or Fast-decisions key
+  13  network error (the key could not be checked)
+  14  OS keychain unavailable
+  3   the project's Tamma settings have errors (jev-reasoning on)
+  6   no project has that id (jev-reasoning)
+  2   usage error, including a secret given on the command line
+  5   daemon unavailable";
+
+#[derive(Debug, Subcommand)]
+pub enum UnattendedAction {
+    /// Mark the data folder (--home or TAMMA_HOME) unattended. It must be new or empty and
+    /// must not be the default ~/.tamma.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Init,
+    /// Sign in with a seat token (free or paid seat).
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Signin {
+        /// Read the seat token from this file.
+        #[arg(long, value_name = "PATH", conflicts_with = "token_stdin")]
+        token_file: Option<PathBuf>,
+        /// Read the seat token from stdin.
+        #[arg(long)]
+        token_stdin: bool,
+        /// Refused: a secret is never accepted on the command line.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv_secret: Vec<String>,
+    },
+    /// Sign in an owner-made test seat on this machine with its one-time enrollment code (no
+    /// browser). The device key is made here and never leaves this data folder.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Enroll {
+        /// Read the enrollment code from this file.
+        #[arg(long, value_name = "PATH", conflicts_with = "code_stdin")]
+        code_file: Option<PathBuf>,
+        /// Read the enrollment code from stdin.
+        #[arg(long)]
+        code_stdin: bool,
+        /// A name for this device on the admin page (1-64 printable characters).
+        #[arg(long, value_name = "NAME")]
+        label: Option<String>,
+        /// Refused: a secret is never accepted on the command line.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv_secret: Vec<String>,
+    },
+    /// Store the Fast-decisions (Jev) API key in the OS keychain and check it.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    DecisionsKey {
+        /// Read the key from this file.
+        #[arg(long, value_name = "PATH", conflicts_with = "key_stdin")]
+        key_file: Option<PathBuf>,
+        /// Read the key from stdin. Without either flag the key comes from TAMMA_JEV_KEY.
+        #[arg(long)]
+        key_stdin: bool,
+        /// Store the key without checking it against the Fast-decisions service.
+        #[arg(long)]
+        no_verify: bool,
+        /// Refused: a secret is never accepted on the command line.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv_secret: Vec<String>,
+    },
+    /// Give Fast-decisions consent: Fast decisions sends real code and text from your work
+    /// to TypeSafe, under TypeSafe's published data terms. Secrets and secret files are never
+    /// sent.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    DecisionsConsent,
+    /// Set the automation level (0-100), as Tamma Desktop's automation dial does.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    AutomationLevel {
+        /// The automation level.
+        #[arg(value_name = "0-100")]
+        level: u32,
+    },
+    /// Save the suggested account and model order for every kind of work without one.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Ranking {
+        /// Accept the suggested order (the only choice here).
+        #[arg(long, required = true)]
+        accept_suggested: bool,
+    },
+    /// Mark the automation tutorial finished, as finishing it in Tamma Desktop does.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Tutorial {
+        /// Finish the tutorial (the only choice here).
+        #[arg(long, required = true)]
+        complete: bool,
+        /// The starting automation level it sets (default: the current level).
+        #[arg(long, value_name = "0-100")]
+        level: Option<u32>,
+    },
+    /// Turn Tamma AI (the paid remote workflow Brain) on or off for this data folder.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    BrainConfigure {
+        #[arg(long, value_enum, value_name = "on|off")]
+        tamma_ai: OnOff,
+    },
+    /// Choose the Tamma AI engine a paid seat's runs use, as Settings → Tamma AI does: the full
+    /// Brain (the default) or Tamma AI Lite. A free seat always uses Lite. Runs already started
+    /// stay on their engine.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Engine {
+        #[arg(value_enum, value_name = "lite|full")]
+        engine: TammaAiEngine,
+    },
+    /// Accept the Tamma AI cloud workflow notice (workflow consent).
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    WorkflowConsent,
+    /// Let a project's Tamma ask Jev (Fast decisions) while it reasons, as the switch in
+    /// Tamma Desktop's Settings → Projects does. Jev still answers only with Fast-decisions
+    /// consent and a key.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    JevReasoning {
+        /// The project's id (`tamma project add <path>` prints it).
+        #[arg(long, value_name = "ID")]
+        project: String,
+        #[arg(value_enum, value_name = "on|off")]
+        state: OnOff,
+    },
+    /// List or answer what is waiting for a person: tool approvals and workflow gates (push,
+    /// pull request, merge). Also after runs have started.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Approvals {
+        #[command(subcommand)]
+        action: UnattendedApprovalsAction,
+    },
+    /// Approve Tamma's proposal to start a run, as Start on its card in Tamma Desktop does.
+    /// The proposal id is in the chat's answer (`proposal_id`). Also after runs have started.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    ApproveStart {
+        /// The project the proposal belongs to.
+        #[arg(long, value_name = "ID")]
+        project: String,
+        /// The proposal's id.
+        proposal: String,
+    },
+}
+
+/// A Tamma AI engine (`tamma unattended engine`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TammaAiEngine {
+    Lite,
+    Full,
+}
+
+impl TammaAiEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TammaAiEngine::Lite => "lite",
+            TammaAiEngine::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OnOff {
+    On,
+    Off,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UnattendedApprovalsAction {
+    /// What is waiting for an answer.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    List,
+    /// Allow or deny one waiting approval (its id from `list`).
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Answer {
+        /// The approval's id, as `list` shows it.
+        id: String,
+        #[arg(value_enum)]
+        decision: AllowDeny,
+        /// Why (recorded with a denial). For a test command card, the command to confirm
+        /// with `allow` (one `list` suggested, or another): it is never taken without it.
+        #[arg(long, short = 'm')]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum AllowDeny {
+    Allow,
+    Deny,
 }
 
 #[derive(Debug, Subcommand)]
@@ -316,6 +574,28 @@ pub struct CostArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct StorageArgs {
+    #[command(subcommand)]
+    pub action: Option<StorageAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StorageAction {
+    /// Measure everything again, in the background.
+    Refresh,
+    /// Clear one expendable row (`tamma storage` lists them). Shows what goes first.
+    Clear {
+        /// The section, e.g. `logs`.
+        section: String,
+        /// The row, e.g. `old_logs` or `worktree:<id>`.
+        row: String,
+        /// Skip the confirmation (required when stdin is not a terminal or with --json).
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Args)]
 pub struct ThreadsArgs {
     #[command(subcommand)]
     pub action: Option<ThreadsAction>,
@@ -387,6 +667,12 @@ pub struct ReplayArgs {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Args)]
+pub struct TimingArgs {
+    /// Workflow (run) id.
+    pub workflow_id: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum StartMode {
     /// Interactive ratatui TUI.
@@ -424,7 +710,8 @@ pub struct RunArgs {
     /// Repository path the workflow operates on.
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
-    /// Test command and arguments, e.g. --test-command "node --test".
+    /// A test command to suggest, e.g. --test-command "node --test". It is only offered on
+    /// the project's test command card: the person confirms the command in Tamma Desktop.
     #[arg(long, num_args=1.., value_name="ARG")]
     pub test_command: Vec<String>,
     /// Lint command and arguments, e.g. --lint-command "cargo clippy --all-targets".
@@ -436,6 +723,10 @@ pub struct RunArgs {
     /// Validate and plan without executing.
     #[arg(long)]
     pub dry_run: bool,
+    /// Nobody can answer a card for this run (unattended): without a confirmed test command
+    /// it ends not done (exit 8) instead of waiting on the person's card.
+    #[arg(long)]
+    pub no_person: bool,
 }
 
 #[derive(Debug, Args)]
@@ -626,6 +917,10 @@ pub enum AiRunAction {
         /// Wait for the run (and its sub-workflows) to finish.
         #[arg(long)]
         wait: bool,
+        /// Nobody can answer a card for this run (unattended): when the project has no
+        /// confirmed test command, the run ends not done instead of asking.
+        #[arg(long)]
+        no_person: bool,
     },
     /// One run's opaque status and its child sub-workflows.
     Status { run_id: String },
@@ -636,6 +931,45 @@ pub enum AiRunAction {
     },
     /// Cancel a live run.
     Cancel { run_id: String },
+    /// Questions and approvals a run (or one of its child runs) is waiting on; every paused
+    /// run's when no run id is given.
+    Pending { run_id: Option<String> },
+    /// Answer one waiting question or approval. Only ids go on the command line: any answer
+    /// text comes from `--answer-file` or `--answer-stdin` and is sent to Tamma AI only.
+    Respond {
+        /// The run (or child run) that is waiting.
+        run_id: String,
+        /// The wait id shown by `tamma ai run pending`.
+        wait_id: String,
+        /// The chosen option id.
+        choice: String,
+        /// Read the answer text from this file.
+        #[arg(long, value_name = "PATH", conflicts_with = "answer_stdin")]
+        answer_file: Option<PathBuf>,
+        /// Read the answer text from stdin.
+        #[arg(long)]
+        answer_stdin: bool,
+        /// Record the answer as given by an automation (`auto`) instead of a person (`user`).
+        #[arg(long, value_enum, default_value_t = AnsweredByArg::User)]
+        answered_by: AnsweredByArg,
+    },
+    /// Every Fast-decisions (Jev) call of a run: point, mode, answer (ids and probabilities
+    /// only), whether it changed the outcome, tokens and cost. Read from this computer.
+    JevCalls { run_id: String },
+    /// A run's events from Tamma AI (ids and outcomes only).
+    Events {
+        run_id: String,
+        /// Only events after this sequence number.
+        #[arg(long, value_name = "SEQ")]
+        after: Option<u32>,
+    },
+}
+
+/// Who answered a waiting run (recorded by Tamma AI for audit only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum AnsweredByArg {
+    User,
+    Auto,
 }
 
 #[derive(Debug, Subcommand)]
@@ -737,7 +1071,7 @@ pub struct AttachArgs {
     /// Resume the stream after this sequence (no events at or before it are replayed twice).
     #[arg(long, value_name = "SEQ")]
     pub cursor: Option<u64>,
-    /// Take the single-writer lease of this D2 terminal for the session.
+    /// Claim an unheld workflow terminal lease for the session.
     #[arg(long, value_name = "TERMINAL_ID")]
     pub pty: Option<String>,
     /// Verify the attachment and print it instead of opening the TUI.
@@ -883,6 +1217,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(parse(&["replay"]).is_err());
+        match parse(&["timing", "wf-1"]).unwrap().command {
+            Some(Command::Timing(t)) => assert_eq!(t.workflow_id, "wf-1"),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse(&["timing"]).is_err());
         let cli = parse(&["inbox", "--state", "all"]).unwrap();
         assert!(
             matches!(cli.command, Some(Command::Inbox(InboxArgs { ref state, action: None })) if state == "all")

@@ -7,13 +7,13 @@
   every view fits one window without a long scroll.
 -->
 <script lang="ts">
+  import { plainText } from "../../text-entry";
   import { untrack } from "svelte";
   import {
     ACTIVE_DECISION_MODES,
     DECISION_MODE_LABELS,
     DECISION_POINT_IDS,
     DECISION_POINT_META,
-    FAST_DECISIONS_CONSENT_TEXT,
     TYPESAFE_KEYS_URL,
     explainDecision,
     hasCalibratedThresholds,
@@ -43,6 +43,8 @@
   let consentAck = $state(false);
   let consentBusy = $state(false);
   let consentError = $state<string | null>(null);
+  let contextModeBusy = $state(false);
+  let contextModeError = $state<string | null>(null);
   let actBusy = $state(false);
   let actError = $state<string | null>(null);
   let actStatus = $state<string | null>(null);
@@ -233,6 +235,18 @@
     }
   }
 
+  async function updatePrivacyMode(abstractOnly: boolean): Promise<void> {
+    contextModeBusy = true;
+    contextModeError = null;
+    try {
+      await daemon.setFastDecisionContextMode(abstractOnly ? "abstract" : "full");
+    } catch {
+      contextModeError = i18n.t("fastDecisions.contextMode.saveError");
+    } finally {
+      contextModeBusy = false;
+    }
+  }
+
   async function updateActEnabled(next: boolean): Promise<void> {
     if (next && !canLetAct) return;
     actBusy = true;
@@ -250,16 +264,20 @@
     }
   }
 
-  async function commitPoint(pointId: DecisionPointId, next: DecisionPointPolicy): Promise<void> {
+  /** Resolves true once the daemon confirmed the write, false when it was refused. */
+  async function commitPoint(pointId: DecisionPointId, next: DecisionPointPolicy): Promise<boolean> {
     pointBusy = pointId;
     pointError = null;
     pointStatus = null;
     try {
       await daemon.setFastDecisionPoint(pointId, next);
-      const meta = DECISION_POINT_META.find((p) => p.id === pointId);
-      pointStatus = `${meta?.label ?? pointId}: ${DECISION_MODE_LABELS[next.mode]}.`;
+      // Every point ID comes from a DECISION_POINT_META row.
+      const meta = DECISION_POINT_META.find((p) => p.id === pointId)!;
+      pointStatus = `${meta.label}: ${DECISION_MODE_LABELS[next.mode]}.`;
+      return true;
     } catch (e) {
       pointError = e instanceof Error ? e.message : "Could not save this decision setting.";
+      return false;
     } finally {
       pointBusy = null;
     }
@@ -272,14 +290,9 @@
     void commitPoint(pointId, { ...current, mode });
   }
 
-  function changePointMode(pointId: DecisionPointId, rawMode: string): void {
-    const current = settings.points[pointId];
-    if (rawMode !== "observe" && rawMode !== "recommend" && rawMode !== "act") return;
-    if (rawMode === "act" && !hasCalibratedThresholds(current)) {
-      pointError = "Automatic use needs calibrated thresholds for this point first.";
-      return;
-    }
-    void commitPoint(pointId, { ...current, mode: rawMode });
+  /** The select offers only active modes, and keeps "act" disabled until thresholds are calibrated. */
+  function changePointMode(pointId: DecisionPointId, mode: (typeof ACTIVE_DECISION_MODES)[number]): void {
+    void commitPoint(pointId, { ...settings.points[pointId], mode });
   }
 
   async function saveRolePair(event: Event): Promise<void> {
@@ -292,13 +305,15 @@
       return;
     }
     const current = settings.points.P3;
-    await commitPoint("P3", {
+    const saved = await commitPoint("P3", {
       ...current,
       role_models: {
         ...current.role_models,
         [role]: { small, large },
       },
     });
+    // Keep a refused pair in the form so the person can retry it as typed.
+    if (!saved) return;
     pairSmall = "";
     pairLarge = "";
   }
@@ -396,7 +411,7 @@
         <div>
           <h3 class="text-[13px] font-semibold">Privacy & consent</h3>
           <p class="mt-1 text-xs leading-relaxed text-fg" data-testid="fast-decisions-consent-text">
-            {FAST_DECISIONS_CONSENT_TEXT}
+            {i18n.t("fastDecisions.consent.text")}
           </p>
           <p class="mt-1 text-2xs leading-relaxed text-muted">
             Fast decisions are optional and stay off until you opt in. Turning consent off stops all TypeSafe requests right away, even if a key is still saved.
@@ -405,6 +420,11 @@
       </div>
 
       {#if !settings.consent}
+        {#if settings.consentOutdated}
+          <p class="rounded-lg bg-warn/10 px-3 py-2 text-xs text-fg" role="status" data-testid="fast-decisions-consent-renew">
+            {i18n.t("fastDecisions.consent.renew")}
+          </p>
+        {/if}
         <label class="flex cursor-pointer items-start gap-2 text-xs text-fg">
           <input
             type="checkbox"
@@ -413,7 +433,7 @@
             disabled={consentBusy}
             data-testid="fast-decisions-consent-checkbox"
           />
-          <span>I understand and allow abstract categories, action types, and counts to be sent to TypeSafe for the decision points I turn on.</span>
+          <span>{i18n.t("fastDecisions.consent.ack")}</span>
         </label>
         <div class="flex items-center gap-2">
           <button
@@ -443,6 +463,24 @@
 
       {#if consentError}
         <p class="text-xs text-danger" role="alert" data-testid="fast-decisions-consent-error">{consentError}</p>
+      {/if}
+
+      <label class="flex cursor-pointer items-start gap-2 border-t border-line pt-3 text-xs text-fg">
+        <input
+          type="checkbox"
+          class="mt-0.5"
+          checked={settings.contextMode === "abstract"}
+          disabled={contextModeBusy}
+          data-testid="fast-decisions-privacy-mode"
+          onchange={(e) => void updatePrivacyMode(e.currentTarget.checked)}
+        />
+        <span>
+          <span class="font-medium">{i18n.t("fastDecisions.contextMode.title")}</span>
+          <span class="mt-0.5 block text-2xs leading-relaxed text-muted">{i18n.t("fastDecisions.contextMode.description")}</span>
+        </span>
+      </label>
+      {#if contextModeError}
+        <p class="text-xs text-danger" role="alert" data-testid="fast-decisions-privacy-mode-error">{contextModeError}</p>
       {/if}
     </section>
 
@@ -541,13 +579,12 @@
 
       {#if keyPresent !== true || replacingKey}
         <form class="flex items-center gap-2" onsubmit={(e) => void saveKey(e)}>
-          <input
+          <input {...plainText}
             type="password"
             class="field h-8 flex-1 text-xs"
             placeholder={keyPresent === true ? "Enter a new key to replace the saved one" : "Paste your TypeSafe API key"}
             aria-label="TypeSafe API key"
             autocomplete="off"
-            spellcheck="false"
             bind:value={keyDraft}
             disabled={keyBusy !== null}
             data-testid="fast-decisions-key-input"
@@ -597,6 +634,7 @@
       data-testid="fast-decisions-act-card"
     >
       <Toggle
+        testId="fast-decisions-act-toggle"
         label={i18n.t("fastDecisions.act.title")}
         hint={canLetAct ? i18n.t("fastDecisions.act.description") : i18n.t("fastDecisions.act.requiresSetup")}
         checked={canLetAct && settings.actEnabled}
@@ -619,7 +657,7 @@
     {#if !settings.consent}
       <div class="rounded-card border border-line bg-surface-2 px-3.5 py-2.5 text-xs text-muted" data-testid="fast-decisions-consent-gate-notice">
         Accept consent in
-        <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => (activeTab = "setup")}>
+        <button data-testid="fast-decisions-open-setup" type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => (activeTab = "setup")}>
           Setup & consent
         </button>
         before turning on any decision point.
@@ -627,7 +665,7 @@
     {:else if keyPresent === false}
       <div class="rounded-card border border-line bg-surface-2 px-3.5 py-2.5 text-xs text-muted" data-testid="fast-decisions-missing-key-notice">
         No TypeSafe key is saved yet. Your choices below are stored, and nothing will contact TypeSafe until you add a key in
-        <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => (activeTab = "setup")}>
+        <button data-testid="fast-decisions-open-setup-key" type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => (activeTab = "setup")}>
           Setup & consent
         </button>.
       </div>
@@ -647,12 +685,18 @@
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="min-w-0 flex-1">
               <Toggle
+                testId="fast-decisions-point-toggle-{point.id}"
                 label={point.label}
                 hint={point.description}
                 checked={enabled}
                 disabled={!settings.consent || busy}
                 onchange={(v) => togglePoint(point.id, v)}
               />
+              {#if point.fullOnly}
+                <p class="mt-0.5 text-2xs text-muted" data-testid="fast-decision-full-only-{point.id}">
+                  {i18n.t("fastDecisions.points.fullOnly")}
+                </p>
+              {/if}
             </div>
             <div class="flex shrink-0 items-center gap-1.5">
               {#if point.id === "P3"}
@@ -672,7 +716,7 @@
                 value={enabled ? policy.mode : "observe"}
                 disabled={!settings.consent || !enabled || busy}
                 data-testid="fast-decision-mode-{point.id}"
-                onchange={(e) => changePointMode(point.id, e.currentTarget.value)}
+                onchange={(e) => changePointMode(point.id, e.currentTarget.value as (typeof ACTIVE_DECISION_MODES)[number])}
               >
                 {#each ACTIVE_DECISION_MODES as mode (mode)}
                   <option
@@ -696,7 +740,7 @@
                   {#each Object.entries(policy.role_models) as [role, pair] (role)}
                     <li class="flex items-center justify-between gap-2 rounded bg-surface px-2 py-1 text-2xs" data-testid="fast-decision-p3-pair-{role}">
                       <span class="truncate"><strong class="font-medium">{role}</strong>: {pair.small} / {pair.large}</span>
-                      <button
+                      <button data-testid="fast-decision-p3-pair-remove-{role}"
                         type="button"
                         class="text-danger hover:underline"
                         disabled={!settings.consent || busy}
@@ -709,7 +753,7 @@
                 </ul>
               {/if}
               <form class="grid grid-cols-4 gap-1.5" onsubmit={(e) => void saveRolePair(e)}>
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-7 text-2xs"
                   placeholder="Role (e.g. coder)"
@@ -718,7 +762,7 @@
                   disabled={!settings.consent || busy}
                   data-testid="fast-decision-p3-role-input"
                 />
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-7 text-2xs"
                   placeholder="Small model"
@@ -727,7 +771,7 @@
                   disabled={!settings.consent || busy}
                   data-testid="fast-decision-p3-small-input"
                 />
-                <input
+                <input {...plainText}
                   type="text"
                   class="field !h-7 text-2xs"
                   placeholder="Large model"

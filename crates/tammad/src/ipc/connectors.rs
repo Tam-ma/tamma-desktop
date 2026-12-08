@@ -51,6 +51,36 @@ impl Governance for WorkflowGovernance {
             Err(_) => Decision::Human,
         }
     }
+
+    fn decide_for(&self, action_key: &str, account_id: &str) -> Decision {
+        let decision = self.decide(action_key);
+        let floor = tamma_decide::env_floor::live_connector_floor(action_key, account_id);
+        if floor == tamma_decide::env_floor::Floor::Auto {
+            return decision;
+        }
+        let dial = self
+            .0
+            .upgrade()
+            .and_then(|wf| wf.governance_dial_get().ok())
+            .and_then(|v| v["effective_value"].as_u64())
+            .map_or(0, |v| u8::try_from(v).unwrap_or(0));
+        raise_with_floor(decision, floor, dial)
+    }
+}
+
+/// Raises a connector decision with the environment access floor; never lowers it.
+fn raise_with_floor(
+    decision: Decision,
+    floor: tamma_decide::env_floor::Floor,
+    dial: u8,
+) -> Decision {
+    use tamma_decide::env_floor::{Floor, ASK_LEVEL};
+    match (decision, floor) {
+        (Decision::Denied, _) | (_, Floor::Never) => Decision::Denied,
+        (_, Floor::Human) => Decision::Human,
+        (_, Floor::Ask) if dial < ASK_LEVEL => Decision::Human,
+        (d, _) => d,
+    }
 }
 
 /// Accepted-document source for publication: the D4 document registry.
@@ -93,5 +123,69 @@ pub(crate) async fn dispatch(
     match tokio::task::spawn_blocking(move || svc.call(&method, &principal, raw)).await {
         Ok(r) => r.map_err(rpc_error),
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "connector task failed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tamma_decide::env_floor::Floor;
+
+    #[test]
+    fn the_environment_floor_only_raises_connector_decisions() {
+        let all = [Decision::Automated, Decision::Human, Decision::Denied];
+        let rank = |d: Decision| match d {
+            Decision::Automated => 0,
+            Decision::Human => 1,
+            Decision::Denied => 2,
+        };
+        for d in all {
+            for floor in [Floor::Auto, Floor::Ask, Floor::Human, Floor::Never] {
+                for dial in [0, 75, 85, 100] {
+                    let raised = raise_with_floor(d, floor, dial);
+                    assert!(rank(raised) >= rank(d), "{d:?} {floor:?} {dial}");
+                }
+            }
+        }
+        assert_eq!(
+            raise_with_floor(Decision::Automated, Floor::Ask, 75),
+            Decision::Human
+        );
+        assert_eq!(
+            raise_with_floor(Decision::Automated, Floor::Ask, 85),
+            Decision::Automated
+        );
+        assert_eq!(
+            raise_with_floor(Decision::Human, Floor::Never, 100),
+            Decision::Denied
+        );
+    }
+    #[test]
+    fn the_live_connector_floor_refuses_user_data_at_any_dial() {
+        if !crate::test_support::isolated(|_| {}) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        tamma_decide::env_floor::set_state_root(dir.path());
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                crate::DaemonConfig::new(root).workflows,
+                tamma_workflows::null_sink(),
+            )
+            .unwrap(),
+        );
+        tamma_workflows::tutorial::testing::seed_finished(&dir.path().join("workflows")).unwrap();
+        let policy = WorkflowGovernance(Arc::downgrade(&wf));
+        for dial in [0, 85, 100] {
+            wf.governance_dial_set(json!({"value":dial}), "fixture")
+                .unwrap();
+            assert_eq!(
+                policy.decide_for("effect:env.userdata.read", "unlabeled"),
+                Decision::Denied
+            );
+        }
+        drop(wf);
+        assert_eq!(policy.decide("effect:env.observe.read"), Decision::Human);
     }
 }

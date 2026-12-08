@@ -4,7 +4,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::{
-    ActionEntry, ActionRef, AuditEvent, AuditSink, ChoiceId, DeciderKind, Decision,
+    ActionEntry, ActionRef, ActionShape, AuditEvent, AuditSink, ChoiceId, DeciderKind, Decision,
     DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink, PlanForecast, PlanVerdict,
     PlannedAction, PlannedPause, ReasonCode, RulesDecider, ALWAYS_HUMAN, DECISION_MADE_EVENT,
     DIAL_MAX,
@@ -346,6 +346,14 @@ impl DecisionModule {
             reason: reason.clone(),
             decider,
             count: 1,
+            remembered: None,
+            remembered_as: None,
+            ask_reason: None,
+            shape: ActionShape::for_action(&action_id, &req.action.parts),
+            net_target: req.action.net_target.clone(),
+            state_root_trigger: eff.winning.state_root_trigger.clone(),
+            secret_token: req.action.secret_token.clone(),
+            routing: None,
         };
         self.audit_sink.emit(&audit);
 
@@ -461,6 +469,18 @@ impl DecisionModule {
 
         // Ask the configured decider. Enforce tighten-only relative to `baseline_choice`.
         match self.decider.choose(req, dial, &baseline_choice) {
+            // A fast-decisions outcome may never loosen a deny baseline into an escalation.
+            DeciderOutcome::Escalate { reason }
+                if baseline_choice == ChoiceId::deny()
+                    && self.decider.kind() == DeciderKind::FastDecisions =>
+            {
+                (
+                    DecisionOutcome::Refuse,
+                    Some(ChoiceId::deny()),
+                    reason,
+                    self.decider.kind(),
+                )
+            }
             DeciderOutcome::Escalate { reason } => {
                 (DecisionOutcome::Escalate, None, reason, self.decider.kind())
             }

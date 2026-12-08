@@ -6,11 +6,19 @@ import { en, type MessageKey } from "./catalog.en";
 import { CATALOGS, directionOf, format, I18nStore, i18n, LOCALE_STORAGE_KEY, LOCALES, placeholders } from "./i18n.svelte";
 
 // These newly introduced keys use the approved English copy in the experimental locale.
+// The automation tutorial (`tutorial.*`) ships in English first; see the regex below.
 const englishFallback = new Set([
   "tammaAi.requestLength",
-  "tammaAi.acceptRegister",
-  "tammaAi.workflowNotice",
-  "tammaAi.pastedRequest",
+  "tammaAi.sent.intro",
+  "tammaAi.sent.request",
+  "tammaAi.sent.results",
+  "tammaAi.sent.fingerprints",
+  "tammaAi.sent.steps",
+  "tammaAi.sent.ids",
+  "tammaAi.sent.times",
+  "tammaAi.sent.version",
+  "tammaAi.sent.device",
+  "tammaAi.sent.never",
   "tammaAi.acceptSend",
   "tammaAi.planLabel",
   "tammaAi.issueToPr",
@@ -74,7 +82,7 @@ const englishFallback = new Set([
 
 const keys = Object.keys(en) as MessageKey[];
 /** Keys whose whole value is the product name "Tamma AI" (kept in Latin script in Arabic). */
-const PRODUCT_NAME_KEYS = new Set<string>(["chat.assistant", "tammaAi.title", "tammaAi.paid", "tammaAi.pill.paid", "role.orchestrator"]);
+const PRODUCT_NAME_KEYS = new Set<string>(["chat.assistant", "tammaAi.title", "tammaAi.paid", "tammaAi.pill.paid", "tammaAi.engine.name.lite", "role.orchestrator", "storage.kind.tamma_ai"]);
 
 describe("EN / AR catalog parity (D6-6)", () => {
   afterEach(() => {
@@ -107,7 +115,7 @@ describe("EN / AR catalog parity (D6-6)", () => {
   });
 
   it("Arabic strings are actually translated (not English copies), product names aside", () => {
-    const copied = keys.filter((k) => en[k] !== "" && en[k] === ar[k] && /[a-z]{4,}/.test(format(en[k], Object.fromEntries(placeholders(en[k]).map((p) => [p, ""])))) && !/^connectors\.kind\.|^prefs\.lang\./.test(k) && !PRODUCT_NAME_KEYS.has(k) && !englishFallback.has(k));
+    const copied = keys.filter((k) => en[k] !== "" && en[k] === ar[k] && /[a-z]{4,}/.test(format(en[k], Object.fromEntries(placeholders(en[k]).map((p) => [p, ""])))) && !/^connectors\.kind\.|^prefs\.lang\.|^tutorial\.|^view\.tutorial\.|^palette\.tutorial$/.test(k) && !PRODUCT_NAME_KEYS.has(k) && !englishFallback.has(k));
     expect(copied).toEqual([]);
   });
 

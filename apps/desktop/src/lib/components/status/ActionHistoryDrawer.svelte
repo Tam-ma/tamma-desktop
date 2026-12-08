@@ -39,7 +39,7 @@
             {#if r.undoneBy}
               <span class="chip !h-5 text-2xs text-faint">{i18n.t("history.undone")}</span>
             {:else}
-              <button type="button" class="btn btn-sm" onclick={() => reversible.revert(r.id)}>{i18n.t(REVERSIBILITY[REVERSIBILITY[r.kind].inverse].label)}</button>
+              <button data-testid="history-revert-{r.id}" type="button" class="btn btn-sm" onclick={() => reversible.revert(r.id)}>{i18n.t(REVERSIBILITY[REVERSIBILITY[r.kind].inverse].label)}</button>
             {/if}
           </li>
         {:else}

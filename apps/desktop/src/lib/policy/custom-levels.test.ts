@@ -44,7 +44,7 @@ describe("custom levels removed notice", () => {
     vi.spyOn(store, "call").mockResolvedValue({
       value: 75,
       custom_levels_removed_at: "2026-12-01T10:00:00.000Z",
-      levels: [
+      built_in_levels: [
         { key: "effect:git.push", label: "Push a branch", kind: "action", level: 80, escalatable: true },
         { key: "document-type:plan", label: "Accept a plan", kind: "document", level: null, escalatable: true },
         { key: "automation:never", label: "Never waits", level: null, escalatable: false },
@@ -54,8 +54,8 @@ describe("custom levels removed notice", () => {
     expect(store.customLevelsRemovedAt).toBe("2026-12-01T10:00:00.000Z");
     expect(effects.filter((e) => e.type === "notice")).toEqual([]);
     expect(en["autonomy.customLevelsRemoved"]).toBe("Per-action custom levels were removed; Tamma now uses its built-in levels.");
-    // The built-in levels feed the read-only view.
-    expect(store.state.actionCatalog).toEqual([
+    // The built-in levels feed the read-only view; the dial keeps its short list.
+    expect(store.builtInLevels).toEqual([
       { actionClass: "effect:git.push", label: "Push a branch", at: 80, kind: "action" },
       { actionClass: "document-type:plan", label: "Accept a plan", at: null, kind: "document" },
     ]);

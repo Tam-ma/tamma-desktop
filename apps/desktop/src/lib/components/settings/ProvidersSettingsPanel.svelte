@@ -1,10 +1,12 @@
 <!--
-  Settings → Providers panel modeled on T3 Code's ProviderSettingsPanel.
+  Settings → AI accounts panel modeled on T3 Code's ProviderSettingsPanel.
 
   Product rules:
   - Tamma Desktop runs agents locally through the user's own CLI subscriptions
     (Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode, and similar).
-  - Never asks for API keys, never stores credentials or "connections".
+  - Sign-in is each tool's own. An agent that needs an API key gets it from the account's
+    Environment section: the key is kept in the system keychain, never in a file, and never
+    shown again.
   - Works 100% locally with no Tamma AI account required.
   - Reports real CLI install/version/auth detection from PATH / tammad / Tauri
     — never fabricates fake or demo provider entries.
@@ -13,12 +15,16 @@
   import { arr, obj } from "../../ipc/daemon-ops";
   import { selectTransport } from "../../ipc/select";
   import { daemon } from "../../stores/daemon.svelte";
+  import { ui } from "../../stores/ui.svelte";
+  import { ROLES_PAGE } from "../../settings/rolesPrompt.svelte";
   import Icon from "../primitives/Icon.svelte";
   import AddProviderInstanceDialog from "./providers/AddProviderInstanceDialog.svelte";
   import ProviderInstanceCard from "./providers/ProviderInstanceCard.svelte";
+  import { existingSignIns } from "./providers/existingSignIns.svelte";
   import { t } from "../../i18n/i18n.svelte";
+  import { refreshTools, TOOLS_REFRESHED_EVENT } from "./providers/toolRefresh";
   import type { AccountHome } from "../../ipc/daemon-ops";
-  import { getDriverMeta, type ProviderDriverKind, FEATURED_DRIVERS } from "./providers/providerDriverMeta";
+  import { getDriverMeta, type ProviderDriverKind, ALL_CLI_DRIVERS } from "./providers/providerDriverMeta";
   import {
     resolveSelectedInstanceId,
     sortProviderInstances,
@@ -33,14 +39,52 @@
   import {
     probeAllDrivers,
     probeProviderCli,
+    parseNormalFolders,
     providerSettingsStore,
     type InstanceModelPrefs,
   } from "./providers/providerStore.svelte";
+  import {
+    loadInheritedFolders,
+    markInheritedFolderSeen,
+    type InheritedFolder,
+  } from "./providers/inheritedFolders";
+  import { TOOL_FOLDER_DRIVERS } from "./providers/AddProviderInstanceDialog.logic";
 
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   let reconnecting = $state(false);
   let initialDriver = $state<ProviderDriverKind>();
+  let initialHome = $state<AccountHome>();
+  let initialFolderVariable = $state<string>();
+  let inherited = $state<InheritedFolder[]>([]);
+  // The notice whose folder the wizard is adding; it goes away only once the account exists.
+  let addingInherited = $state<InheritedFolder | null>(null);
+
+  $effect(() => {
+    void loadInheritedFolders().then((found) => (inherited = found));
+  });
+
+  function closeInherited(folder: InheritedFolder) {
+    markInheritedFolderSeen(folder);
+    inherited = inherited.filter((f) => f !== folder);
+  }
+
+  function addInherited(folder: InheritedFolder) {
+    const tool = TOOL_FOLDER_DRIVERS[folder.variable];
+    openWizard(tool?.driver as ProviderDriverKind | undefined, { custom: folder.folder }, folder.variable);
+    addingInherited = folder;
+  }
+
+  $effect(() => {
+    if (!addOpen) addingInherited = null;
+  });
+  // Opened for one provider (Welcome's "Choose the file…" for a tool Tamma didn't find).
+  $effect(() => {
+    const driver = ui.pendingProviderAdd;
+    if (!driver) return;
+    ui.pendingProviderAdd = null;
+    openWizard(driver as ProviderDriverKind);
+  });
   let addOpen = $state(false);
   let selectedId = $state<string | null>(null);
   let refreshingModelsFor = $state<string | null>(null);
@@ -59,7 +103,7 @@
   const existingIds = $derived(new Set(providerSettingsStore.instances.map((i) => i.instanceId)));
   const checkedLabel = $derived(formatRelativeChecked(lastCheckedAtMs, nowTick));
   const detectedOnMachine = $derived(
-    FEATURED_DRIVERS.map((meta) => ({
+    ALL_CLI_DRIVERS.map((meta) => ({
       meta,
       detection: providerSettingsStore.detectionsByDriver[meta.driverKind],
     })).filter((entry) => entry.detection?.installed),
@@ -72,12 +116,14 @@
     return () => clearInterval(id);
   });
 
-  async function detectForInstance(inst: ProviderInstance): Promise<void> {
+  /** Detects `inst`'s tool; with `strict` (after Install) a check that fails throws. */
+  async function detectForInstance(inst: ProviderInstance, opts: { strict?: boolean } = {}): Promise<void> {
     const det = await probeProviderCli({
       instanceId: inst.instanceId,
       driver: inst.driver,
       binary: inst.binaryPath,
       daemonOnline: !daemonOffline,
+      strict: opts.strict ?? false,
     });
     if (det) {
       providerSettingsStore.setInstanceDetection(inst.instanceId, det);
@@ -85,9 +131,9 @@
     }
   }
 
-  async function detectFeaturedDrivers(): Promise<void> {
+  async function detectAllDrivers(): Promise<void> {
     const results = await probeAllDrivers(
-      FEATURED_DRIVERS.map((d) => d.driverKind),
+      ALL_CLI_DRIVERS.map((d) => d.driverKind),
       !daemonOffline,
     );
     for (const det of results) {
@@ -113,6 +159,9 @@
           .map(normalizeProviderInstance)
           .filter((x): x is ProviderInstance => x !== null);
         providerSettingsStore.replaceInstancesFromDaemon(normalized);
+        providerSettingsStore.normalFolders = parseNormalFolders(obj(raw)["normal_folders"]);
+        // Sign-ins already on this computer, for the Sign-in choice (kept in memory only).
+        void existingSignIns.refresh();
         for (const instance of normalized) {
           const legacy = providerSettingsStore.prefsFor(instance.instanceId).customModels;
           if (instance.customModels && legacy.length) {
@@ -127,7 +176,7 @@
       if (current.length > 0) {
         await Promise.all(current.map((inst) => detectForInstance(inst)));
       } else {
-        await detectFeaturedDrivers();
+        await detectAllDrivers();
       }
       if (lastCheckedAtMs === null) {
         lastCheckedAtMs = Date.now();
@@ -138,6 +187,19 @@
       loading = false;
     }
   }
+
+  /** "Check again": read the tool PATH now (a tool installed or moved since), then check each. */
+  async function checkAgain(): Promise<void> {
+    await refreshTools(true);
+    await refreshAll();
+  }
+
+  // The window came back to the front (at most once a minute): check each tool again.
+  $effect(() => {
+    const onRefreshed = () => void refreshAll();
+    window.addEventListener(TOOLS_REFRESHED_EVENT, onRefreshed);
+    return () => window.removeEventListener(TOOLS_REFRESHED_EVENT, onRefreshed);
+  });
 
   const catalogEvent = $derived(daemon.state.dcb.slice().reverse().find(e => e.type === "PROVIDER.ACCOUNT.MODELS_REFRESHED")?.event_id);
   $effect(() => {
@@ -172,6 +234,7 @@
     const updated = normalizeProviderInstance(raw);
     if (updated) {
       providerSettingsStore.upsertInstance(updated);
+      if (patch.account_home !== undefined) void existingSignIns.refresh();
       if (patch.binary !== undefined || patch.account_home !== undefined) {
         await detectForInstance(updated);
       }
@@ -189,6 +252,7 @@
       },
     });
     providerSettingsStore.removeInstanceLocal(inst.instanceId);
+    void existingSignIns.refresh();
     if (selectedId === inst.instanceId) {
       selectedId = null;
     }
@@ -215,12 +279,15 @@
     }
   }
 
-  function openWizard(driver?: ProviderDriverKind) {
+  function openWizard(driver?: ProviderDriverKind, home?: AccountHome, folderVariable?: string) {
     initialDriver = driver;
+    initialHome = home;
+    initialFolderVariable = folderVariable;
     addOpen = true;
   }
 
   function handleCreated(instance: ProviderInstance, detection: ProviderDetection | null): void {
+    if (addingInherited) closeInherited(addingInherited);
     // Discovery may already have published a newer snapshot before the register reply arrived.
     if (!providerSettingsStore.instances.some(i => i.instanceId === instance.instanceId)) {
       providerSettingsStore.upsertInstance(instance);
@@ -230,6 +297,8 @@
       lastCheckedAtMs = Math.max(lastCheckedAtMs ?? 0, detection.checkedAtMs);
     }
     selectedId = instance.instanceId;
+    // The new account now uses its sign-in: the next "Add" must not offer it as free.
+    void existingSignIns.refresh();
   }
 
   async function handleModelPrefsChange(instanceId: string, patch: Partial<InstanceModelPrefs>): Promise<void> {
@@ -274,14 +343,24 @@
       {#if checkedLabel}
         <span class="text-2xs text-faint" data-testid="providers-checked-at">{checkedLabel}</span>
       {/if}
+      <!-- Which account does which work lives in AI accounts → Roles; the accounts themselves stay here. -->
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        title={t("roles.openFromProvidersHint")}
+        data-testid="providers-open-roles"
+        onclick={() => ui.showSettings("ai-accounts", ROLES_PAGE)}
+      >
+        {t("roles.openFromProviders")}<Icon name="arrowRight" size={13} class="rtl:-scale-x-100" />
+      </button>
       <button
         type="button"
         class="btn btn-sm"
         disabled={loading}
         data-testid="providers-refresh-btn"
-        onclick={() => void refreshAll()}
+        onclick={() => void checkAgain()}
       >
-        <Icon name="refresh" size={13} />{loading ? "Checking…" : "Refresh"}
+        <Icon name="refresh" size={13} />{loading ? "Checking…" : t("provider.tool.checkAgain")}
       </button>
       <button
         type="button"
@@ -308,7 +387,7 @@
           Reconnect to add, edit, or sign in to providers.
         </p>
       </div>
-      <button
+      <button data-testid="providers-reconnect"
         type="button"
         class="btn btn-sm btn-primary"
         disabled={reconnecting}
@@ -327,11 +406,26 @@
     >
       <Icon name="alert" size={14} class="shrink-0" />
       <span class="flex-1">{loadError}</span>
-      <button type="button" class="icon-btn !size-6" aria-label="Dismiss error" onclick={() => (loadError = null)}>
+      <button data-testid="providers-dismiss-error" type="button" class="icon-btn !size-6" aria-label="Dismiss error" onclick={() => (loadError = null)}>
         <Icon name="x" size={12} />
       </button>
     </div>
   {/if}
+
+  {#each inherited as folder (folder.variable)}
+    <div class="card flex flex-wrap items-center gap-3 border-warn/40 bg-warn/10 p-4 text-xs" data-testid="inherited-folder-notice">
+      <Icon name="alert" size={16} class="shrink-0 text-warn" />
+      <p class="min-w-0 flex-1 text-fg">
+        {folder.defaultFolder
+          ? t("provider.inheritedNotice", { variable: folder.variable, folder: folder.folder, defaultFolder: folder.defaultFolder })
+          : t("provider.inheritedNoticeNoDefault", { variable: folder.variable, folder: folder.folder, tool: TOOL_FOLDER_DRIVERS[folder.variable]?.name ?? folder.variable })}
+      </p>
+      <button data-testid="providers-inherited-add" type="button" class="btn btn-sm btn-primary" disabled={daemonOffline} onclick={() => addInherited(folder)}>
+        {t("provider.inheritedAdd", { folder: folder.folder })}
+      </button>
+      <button data-testid="providers-inherited-dismiss" type="button" class="btn btn-sm btn-ghost" onclick={() => closeInherited(folder)}>{t("provider.inheritedDismiss")}</button>
+    </div>
+  {/each}
 
   {#if sortedInstances.length === 0}
     <section
@@ -389,16 +483,8 @@
             detection={providerSettingsStore.detectionsByInstance[inst.instanceId]}
             selected={inst.instanceId === activeSelectedId}
             {daemonOffline}
-            modelPrefs={providerSettingsStore.prefsFor(inst.instanceId)}
             onSelect={() => (selectedId = inst.instanceId)}
             onToggleEnabled={(enabled) => updateInstance(inst, { enabled })}
-            onUpdateDisplayName={(display_name) => updateInstance(inst, { display_name })}
-            onUpdateAccentColor={(accent_color) => updateInstance(inst, { accent_color })}
-            onUpdateBinaryPath={(binary) => updateInstance(inst, { binary })}
-            onRefreshDetection={() => detectForInstance(inst)}
-            onRefreshModels={() => refreshModels(inst)}
-            onModelPrefsChange={(patch) => handleModelPrefsChange(inst.instanceId, patch)}
-            onRemove={() => removeInstance(inst)}
           />
         {/each}
 
@@ -429,7 +515,7 @@
           onUpdateAccentColor={(accent_color) => updateInstance(selectedInstance, { accent_color })}
           onUpdateFolder={(home) => updateInstance(selectedInstance, { account_home: home })}
           onUpdateBinaryPath={(binary) => updateInstance(selectedInstance, { binary })}
-          onRefreshDetection={() => detectForInstance(selectedInstance)}
+          onRefreshDetection={(opts) => detectForInstance(selectedInstance, opts)}
           onRefreshModels={() => refreshModels(selectedInstance)}
           onModelPrefsChange={(patch) => handleModelPrefsChange(selectedInstance.instanceId, patch)}
           onRemove={() => removeInstance(selectedInstance)}
@@ -443,6 +529,8 @@
   <AddProviderInstanceDialog
     bind:open={addOpen}
     {initialDriver}
+    {initialHome}
+    {initialFolderVariable}
     {existingIds}
     {daemonOffline}
     onCreated={handleCreated}

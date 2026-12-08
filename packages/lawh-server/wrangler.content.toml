@@ -14,13 +14,18 @@ name = "TENANT_DO"
 class_name = "TenantDO"
 script_name = "tamma-lawh-app"
 
+# EU data location: the bucket is created with `--jurisdiction eu` (deploy-workers.yml) and
+# bound in the EU jurisdiction. Objects are encrypted at rest by R2.
 [[r2_buckets]]
 binding = "BLOBS"
 bucket_name = "tamma-lawh-blobs"
+jurisdiction = "eu"
 
 [vars]
 APP_ORIGIN = "https://app.lawh.example.invalid"
 CONTENT_ORIGIN = "https://content.lawh.example.invalid"
+# Tamma seat key set (tamma-desktop-web /.well-known/tamma-seat-keys.json). Empty = Tamma sign-in off.
+TAMMA_SEAT_KEYS_URL = ""
 CONTENT_AUDIENCE = "lawh-content"
 
 [observability]
