@@ -3303,6 +3303,12 @@ impl HubState {
                             .exclusions
                             .iter()
                             .any(|e| matches!(e, Exclusion::OverThreshold { .. })),
+                        // An account too small for the prompt cannot run this turn: its
+                        // remaining quota does not keep a sibling that holds it out (#589).
+                        too_small: curd
+                            .exclusions
+                            .iter()
+                            .any(|e| matches!(e, Exclusion::ContextTooSmall { .. })),
                     }),
                 ),
                 None => plain.clone(),

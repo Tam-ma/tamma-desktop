@@ -758,3 +758,53 @@ fn r15_one_account_out_of_quota_and_too_small_is_context_too_small() {
         "waits on nobody and is not called too small: {r}"
     );
 }
+
+/// #589: the work runs on a subscription account with quota left whose window is too small
+/// for its next prompt. Another account of the same vendor holds it, but was set aside because
+/// "the active subscription has not reached its limit". The active account cannot run this
+/// prompt, so its quota is no reason to keep the other one out: the turn runs there and does
+/// not ask the person to shorten the prompt.
+#[test]
+fn issue_589_a_too_small_active_subscription_does_not_set_aside_one_that_fits() {
+    let rig = Rig::new();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude", "model": ""},
+            {"instance_id": "claude-hamza", "model": ""},
+        ]}]})))
+        .unwrap();
+    let first = sized(&rig, "wf-589", 1_000, None);
+    assert_eq!(first["status"], "completed", "{first}");
+    assert_eq!(selected(&first), "claude", "{first}");
+    // The running account keeps its quota, but its window is now smaller than the next prompt.
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "claude", "context_tokens": 16_000}),
+        ))
+        .unwrap();
+    let r = sized(&rig, "wf-589", 50_000, None);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(selected(&r), "claude-hamza", "{r}");
+    assert_ne!(r["suspension"]["reason"], "context_too_small", "{r}");
+    assert_eq!(rig.turns_on("claude"), 1, "{r}");
+    assert_eq!(rig.turns_on("claude-hamza"), 1, "{r}");
+}
+
+/// #589 control: while the running subscription account holds the prompt and has quota, the
+/// vendor's other subscription account stays set aside and the work stays where it runs.
+#[test]
+fn issue_589_an_active_subscription_that_fits_still_keeps_its_sibling_aside() {
+    let rig = Rig::new();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude", "model": ""},
+            {"instance_id": "claude-hamza", "model": ""},
+        ]}]})))
+        .unwrap();
+    let first = sized(&rig, "wf-589c", 1_000, None);
+    assert_eq!(selected(&first), "claude", "{first}");
+    let r = sized(&rig, "wf-589c", 50_000, None);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(selected(&r), "claude", "{r}");
+    assert_eq!(rig.turns_on("claude-hamza"), 0, "{r}");
+}
