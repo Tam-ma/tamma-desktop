@@ -832,6 +832,7 @@ fn pin_error_reason(err: &ProviderError) -> String {
         ErrorKind::BudgetExceeded => "budget_denied",
         ErrorKind::RateLimited | ErrorKind::Unavailable => "unavailable",
         ErrorKind::ContextOverflow => "context_overflow",
+        ErrorKind::DiskFull => "disk_full",
         ErrorKind::Unsupported => "unsupported",
         ErrorKind::Cancelled
         | ErrorKind::CannotRun
@@ -9476,7 +9477,10 @@ impl ProviderHub {
                     budget_excluded.insert(entry_key(&inst, &d.selection.model));
                     true
                 }
+                // A full disk is this computer's, not the account's: another account would
+                // hit the same disk. The turn stops with the typed `disk.full` outcome.
                 ErrorKind::ContextOverflow
+                | ErrorKind::DiskFull
                 | ErrorKind::InvalidRequest
                 | ErrorKind::Unsupported
                 | ErrorKind::Cancelled
@@ -9490,6 +9494,9 @@ impl ProviderHub {
             json!({
                 "workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": d.selection.model,
                 "attemptId": d.fence.attempt_id, "error": err, "failover": rotate,
+                // A full disk says what frees space: never a silent failure.
+                "diskFull": (err.kind == ErrorKind::DiskFull)
+                    .then(tamma_core::disk_full::outcome_json),
             }),
         )
         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())

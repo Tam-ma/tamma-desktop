@@ -992,9 +992,8 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        // 339: the secret request and save actions (`secret.request`, `secret.store.*`,
-        // `secret.gitignore.add`).
-        assert_eq!(m.actions.len(), 339);
+        // 341: 332 + 7 secret request/save actions (#125) + 2 disk-cache cleanup actions (#200).
+        assert_eq!(m.actions.len(), 341);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
