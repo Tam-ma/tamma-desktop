@@ -421,7 +421,7 @@ async fn brain_ipc_free_then_paid_full_run() {
         "{rpc:?}"
     );
     assert!(
-        rpc.message.contains("Settings → Providers"),
+        rpc.message.contains("Settings → AI accounts"),
         "{}",
         rpc.message
     );

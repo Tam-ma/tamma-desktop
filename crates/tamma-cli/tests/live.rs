@@ -229,32 +229,9 @@ async fn dial_accounts_and_threads() {
     assert_eq!(gov["value"], 92);
     let st2 = tamma_async(home.path(), &["status", "--json"]).await;
     assert_eq!(stdout_json(&st2)["autonomy"]["value"], 92);
-    let (st, raw) = tamma_pty_async(
-        home.path(),
-        &["dial", "75", "--document-type", "plan", "--json"],
-        &[],
-        "",
-        "",
-    )
-    .await;
-    assert_eq!(st, 0, "{raw}");
-    let v = pty_json(&raw);
-    assert_eq!(v["pending"], true);
-    g.call(
-        "task.respond",
-        json!({
-            "task_id": v["taskId"].as_str().unwrap(),
-            "expected_revision": v["revision"].as_i64().unwrap(),
-            "command_id": tamma_core::CommandId::generate().to_string(),
-            "response": "accept",
-        }),
-    )
-    .await
-    .unwrap();
-    let plan = tamma_async(home.path(), &["dial", "--document-type", "plan", "--json"]).await;
-    assert_eq!(stdout_json(&plan)["autonomy"]["value"], 75);
-    assert_eq!(stdout_json(&plan)["autonomy"]["documentType"], "plan");
-    // Per-document override does not change the global value…
+    // Per-document levels were removed: the flag is refused.
+    let out = tamma_async(home.path(), &["dial", "--document-type", "plan", "--json"]).await;
+    assert!(!out.status.success());
     let out = tamma_async(home.path(), &["dial"]).await;
     let human = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
@@ -263,9 +240,6 @@ async fn dial_accounts_and_threads() {
     );
     // The always-escalate floor is displayed and never lowered by the dial.
     assert!(human.contains("always-escalate floors"), "{human}");
-    // …and other document types fall back to it.
-    let out = tamma_async(home.path(), &["dial", "--document-type", "adr", "--json"]).await;
-    assert_eq!(stdout_json(&out)["autonomy"]["value"], 92);
 
     let out = tamma_async(home.path(), &["accounts", "--usage", "--json"]).await;
     let v = stdout_json(&out);
@@ -723,7 +697,7 @@ async fn untrusted_payloads_are_redacted_and_escaped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ready_daemon_and_policy_reader_observe_the_written_dial() {
     use tamma_cli::{
-        model::{read_dial, set_dial, Dial},
+        model::{read_dial, Dial},
         session::wait_for_daemon,
     };
     let home = Home::new();
@@ -731,14 +705,20 @@ async fn ready_daemon_and_policy_reader_observe_the_written_dial() {
     let daemon = home.start().await;
     let mut reader = wait_for_daemon(&home.root, Duration::ZERO).await.unwrap();
     assert_eq!(
-        read_dial(&mut reader.client, None).await.unwrap().value,
+        read_dial(&mut reader.client).await.unwrap().value,
         Dial::default_value().value
     );
     let mut writer = client(&daemon).await;
-    set_dial(&mut writer, 55, None).await.unwrap();
-    assert_eq!(read_dial(&mut reader.client, None).await.unwrap().value, 55);
-    assert!(set_dial(&mut writer, 101, None).await.is_err());
-    assert_eq!(read_dial(&mut reader.client, None).await.unwrap().value, 55);
+    writer
+        .call("governance.dial.set", json!({"value": 55}))
+        .await
+        .unwrap();
+    assert_eq!(read_dial(&mut reader.client).await.unwrap().value, 55);
+    assert!(writer
+        .call("governance.dial.set", json!({"value": 101}))
+        .await
+        .is_err());
+    assert_eq!(read_dial(&mut reader.client).await.unwrap().value, 55);
     daemon.shutdown().await;
 }
 

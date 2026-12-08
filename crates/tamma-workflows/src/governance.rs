@@ -442,10 +442,43 @@ impl Default for AutonomyPolicy {
 }
 
 impl AutonomyPolicy {
-    pub fn document_override(&self, key: DocumentTypeKey) -> Option<&DocumentOverride> {
-        self.document_overrides
+    /// Whether this policy carries per-action custom levels: per-document dial or acceptor
+    /// overrides, group or action assignments, or floors that did not ship with Tamma. These
+    /// were removed; Tamma uses its built-in levels only.
+    pub fn has_custom_levels(&self) -> bool {
+        !self.document_overrides.is_empty()
+            || !self.group_assignments.is_empty()
+            || !self.action_assignments.is_empty()
+            || self.custom_floors() > 0
+    }
+
+    /// Floors that did not ship with Tamma: any floor not marked `shipped`, or marked
+    /// `shipped` for an action that ships without one. Decided per action (a stored v1 key
+    /// counts as its v2 action), never by the floor's `reason` text (that follows the catalog
+    /// wording, which can change).
+    pub fn custom_floors(&self) -> usize {
+        let shipped: HashSet<String> = AutonomyPolicy::default()
+            .always_escalate
+            .into_iter()
+            .map(|f| f.action_key)
+            .collect();
+        self.always_escalate
             .iter()
-            .find(|o| o.document_type == key)
+            .filter(|f| {
+                let key = canonical_action_id(&f.action_key).unwrap_or(f.action_key.as_str());
+                f.source != "shipped" || !shipped.contains(key)
+            })
+            .count()
+    }
+
+    /// Drops every per-action custom level and re-imposes the shipped floors, keeping the dial
+    /// and the generation. The result uses only Tamma's built-in levels.
+    pub fn without_custom_levels(mut self) -> Self {
+        self.document_overrides.clear();
+        self.group_assignments.clear();
+        self.action_assignments.clear();
+        self.always_escalate = AutonomyPolicy::default().always_escalate;
+        self
     }
 }
 
@@ -465,73 +498,6 @@ pub fn validate_policy(p: &AutonomyPolicy) -> Vec<Violation> {
         ));
     }
     let mut seen = HashSet::new();
-    for (i, o) in p.document_overrides.iter().enumerate() {
-        if !seen.insert(o.document_type) {
-            out.push(Violation::new(
-                "POLICY.DUPLICATE_DOCUMENT_OVERRIDE",
-                format!("/documentOverrides/{i}/documentType"),
-                "one override per document type",
-                true,
-            ));
-        }
-        if o.autonomy
-            .is_some_and(|a| validate_dial(i64::from(a)).is_err())
-        {
-            out.push(Violation::new(
-                "SHAPE.TOO_BIG",
-                format!("/documentOverrides/{i}/autonomy"),
-                format!("dial must be in [{DIAL_MIN}, {DIAL_MAX}]"),
-                true,
-            ));
-        }
-        if o.autonomy.is_none() && o.acceptor.is_none() && o.routing_guidance.is_none() {
-            out.push(Violation::new(
-                "POLICY.EMPTY_ASSIGNMENT",
-                format!("/documentOverrides/{i}"),
-                "absence means inherit; omit the row instead",
-                true,
-            ));
-        }
-    }
-    let mut seen = HashSet::new();
-    for (i, g) in p.group_assignments.iter().enumerate() {
-        if !seen.insert(g.group.as_str()) {
-            out.push(Violation::new(
-                "POLICY.DUPLICATE_GROUP_ASSIGNMENT",
-                format!("/groupAssignments/{i}/group"),
-                "one row per group",
-                true,
-            ));
-        }
-        if g.min_autonomy.is_none() && g.enabled.is_none() {
-            out.push(Violation::new(
-                "POLICY.EMPTY_ASSIGNMENT",
-                format!("/groupAssignments/{i}"),
-                "absence means inherit; omit the row instead",
-                true,
-            ));
-        }
-    }
-    let mut seen = HashSet::new();
-    for (i, a) in p.action_assignments.iter().enumerate() {
-        if !seen.insert(a.action_key.as_str()) {
-            out.push(Violation::new(
-                "POLICY.DUPLICATE_ACTION_ASSIGNMENT",
-                format!("/actionAssignments/{i}/actionKey"),
-                "one row per action",
-                true,
-            ));
-        }
-        if a.min_autonomy.is_none() && a.enabled.is_none() {
-            out.push(Violation::new(
-                "POLICY.EMPTY_ASSIGNMENT",
-                format!("/actionAssignments/{i}"),
-                "absence means inherit; omit the row instead",
-                true,
-            ));
-        }
-    }
-    let mut seen = HashSet::new();
     for (i, f) in p.always_escalate.iter().enumerate() {
         if !seen.insert(f.action_key.as_str()) {
             out.push(Violation::new(
@@ -542,6 +508,14 @@ pub fn validate_policy(p: &AutonomyPolicy) -> Vec<Violation> {
             ));
         }
     }
+    if p.has_custom_levels() {
+        out.push(Violation::new(
+            "POLICY.CUSTOM_LEVELS_REMOVED",
+            "".into(),
+            "per-action custom levels were removed; Tamma uses its built-in levels",
+            true,
+        ));
+    }
     out
 }
 
@@ -549,8 +523,9 @@ pub fn validate_policy(p: &AutonomyPolicy) -> Vec<Violation> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThresholdSource {
+    /// A [`LevelResolver`] override (per-account level, matrix decision 18). Saved
+    /// per-action or per-group policy levels were removed and never produce this.
     ActionOverride,
-    GroupOverride,
     Shipped,
     AlwaysEscalateFloor,
 }
@@ -588,11 +563,10 @@ fn matches_action_key(stored_key: &str, canonical_v2: &str) -> bool {
 
 /// Monotone threshold resolution against the v2 matrix (accepting both v2 IDs and v1 aliases):
 /// 1. off-the-dial plumbing runs at every dial value;
-/// 2. effective level via the `effective_level` hook (shipped in PR 1; account overrides in PR 2),
-///    preserving any legacy on-disk policy rows for PR 2 migration;
+/// 2. effective level via the `effective_level` hook (shipped in PR 1; account overrides in PR 2);
+///    saved per-action or per-group policy levels were removed and are never applied;
 /// 3. locked actions and shipped/policy `always_escalate` floors stay at `ALWAYS_HUMAN` (101);
-/// 4. any explicit `enabled: false` disables;
-/// 5. unknown actions fail closed (`ALWAYS_HUMAN`, disabled, denied).
+/// 4. unknown actions fail closed (`ALWAYS_HUMAN`, disabled, denied).
 pub fn resolve_threshold(
     catalog: &ActionCatalog,
     policy: &AutonomyPolicy,
@@ -642,14 +616,6 @@ pub fn resolve_threshold_with(
     };
 
     let canonical = desc.key.as_str();
-    let action_row = policy
-        .action_assignments
-        .iter()
-        .find(|a| matches_action_key(&a.action_key, canonical));
-    let group_row = policy
-        .group_assignments
-        .iter()
-        .find(|g| g.group == desc.group);
 
     let (eff_level, eff_source) = matrix
         .effective_level_with(canonical, resolver)
@@ -661,12 +627,7 @@ pub fn resolve_threshold_with(
             LevelSource::Override => ThresholdSource::ActionOverride,
         },
     );
-
-    if let Some(m) = action_row.and_then(|a| a.min_autonomy) {
-        (min, source) = (m, ThresholdSource::ActionOverride);
-    } else if let Some(m) = group_row.and_then(|g| g.min_autonomy) {
-        (min, source) = (m, ThresholdSource::GroupOverride);
-    }
+    // Built-in levels only: saved per-action custom levels were removed.
 
     let is_locked = matrix.action_by_id(canonical).is_some_and(|a| a.locked);
     let floored = is_locked
@@ -680,9 +641,7 @@ pub fn resolve_threshold_with(
     }
 
     let always_escalate = min >= ALWAYS_HUMAN;
-    let enabled = action_row.and_then(|a| a.enabled) != Some(false)
-        && group_row.and_then(|g| g.enabled) != Some(false)
-        && !(always_escalate && !desc.escalatable);
+    let enabled = !(always_escalate && !desc.escalatable);
     let automated = enabled && dial >= min;
     let decision = if automated {
         Decision::Automated
@@ -753,26 +712,6 @@ pub fn environment_facts_note(
     confirmed_checks: bool,
 ) -> String {
     environment_facts(policy, sandbox_verified, worktree_edits, confirmed_checks).render()
-}
-
-/// Acceptance routing for a document type: resolves `document-type:<wire>` to its v2
-/// `doc.accept.<snake>` action while honoring any legacy on-disk `DocumentOverride`.
-pub fn resolve_document_acceptance(
-    catalog: &ActionCatalog,
-    policy: &AutonomyPolicy,
-    key: DocumentTypeKey,
-) -> (ResolvedThreshold, Option<DocumentOverride>) {
-    let ov = policy.document_override(key).cloned();
-    let dial = ov
-        .as_ref()
-        .and_then(|o| o.autonomy)
-        .unwrap_or(policy.global_dial);
-    let mut r = resolve_threshold(catalog, policy, &key.action_key(), dial);
-    if ov.as_ref().and_then(|o| o.acceptor) == Some(Acceptor::Human) && r.enabled {
-        r.automated = false;
-        r.decision = Decision::Human;
-    }
-    (r, ov)
 }
 
 #[cfg(test)]
@@ -952,36 +891,116 @@ mod tests {
     #[test]
     fn floor_holds_at_dial_100_and_v1_aliases_migrate_cleanly() {
         let cat = shipped_catalog();
-        let mut policy = AutonomyPolicy {
+        let policy = AutonomyPolicy {
             global_dial: 100,
             ..AutonomyPolicy::default()
         };
-        policy.action_assignments.push(ActionAssignment {
-            action_key: "effect:git.push.force".into(),
-            min_autonomy: Some(70),
-            enabled: None,
-        });
         let r = resolve_threshold(cat, &policy, "effect:git.push.force", 100);
         assert_eq!(r.action_key, "git.push.force.shared");
         assert_eq!(r.decision, Decision::Human);
-        assert_eq!(r.source, ThresholdSource::AlwaysEscalateFloor);
+        assert_eq!(r.min_autonomy, ALWAYS_HUMAN);
+        assert!(r.always_escalate);
 
-        policy.group_assignments.push(GroupAssignment {
-            group: "source-control-write".into(),
-            min_autonomy: Some(90),
-            enabled: None,
-        });
-        let push = resolve_threshold(cat, &policy, "effect:git.push", 89);
+        // Only built-in levels apply.
+        let push = resolve_threshold(cat, &policy, "effect:git.push", 100);
         assert_eq!(push.action_key, "git.push");
+        assert_eq!(push.source, ThresholdSource::Shipped);
         assert_eq!(
-            (push.min_autonomy, push.source),
-            (90, ThresholdSource::GroupOverride)
+            push.min_autonomy,
+            cat.get("effect:git.push").unwrap().shipped_min_autonomy
         );
-        assert_eq!(push.decision, Decision::Human);
-        assert!(resolve_threshold(cat, &policy, "effect:git.push", 90).automated);
 
         let unknown = resolve_threshold(cat, &policy, "tool:nope", 100);
         assert_eq!(unknown.decision, Decision::Denied);
+    }
+
+    #[test]
+    fn custom_levels_are_rejected_and_stripped() {
+        let mut policy = AutonomyPolicy::default();
+        assert!(!policy.has_custom_levels());
+        policy.action_assignments.push(ActionAssignment {
+            action_key: "effect:git.push".into(),
+            min_autonomy: Some(10),
+            enabled: None,
+        });
+        policy.group_assignments.push(GroupAssignment {
+            group: "source-control-write".into(),
+            min_autonomy: Some(90),
+            enabled: Some(false),
+        });
+        policy.document_overrides.push(DocumentOverride {
+            document_type: DocumentTypeKey::Plan,
+            autonomy: Some(10),
+            acceptor: Some(Acceptor::Human),
+            routing_guidance: None,
+        });
+        policy.always_escalate.push(EscalationFloor {
+            action_key: "effect:git.push".into(),
+            source: "user".into(),
+            reason: "hold".into(),
+        });
+        assert!(policy.has_custom_levels());
+        assert!(validate_policy(&policy)
+            .iter()
+            .any(|v| v.code == "POLICY.CUSTOM_LEVELS_REMOVED"));
+        let push = resolve_threshold(
+            shipped_catalog(),
+            &policy.clone().without_custom_levels(),
+            "effect:git.push",
+            100,
+        );
+        assert_eq!(push.source, ThresholdSource::Shipped);
+        let clean = policy.without_custom_levels();
+        assert!(!clean.has_custom_levels());
+        assert_eq!(clean, AutonomyPolicy::default());
+    }
+
+    #[test]
+    fn reworded_reordered_or_v1_keyed_shipped_floors_are_not_custom_levels() {
+        // A row saved by an older build keeps that build's wording and order.
+        let mut policy = AutonomyPolicy::default();
+        for f in &mut policy.always_escalate {
+            f.reason = "Older wording.".into();
+        }
+        policy.always_escalate.reverse();
+        assert!(!policy.has_custom_levels());
+        assert_eq!(policy.custom_floors(), 0);
+        // A row missing a floor that a newer build ships is not custom either.
+        policy.always_escalate.pop();
+        assert!(!policy.has_custom_levels());
+        // A shipped floor saved under its v1 key is the same built-in floor.
+        let v1 = AutonomyPolicy {
+            always_escalate: vec![EscalationFloor {
+                action_key: "effect:git.push.force".into(),
+                source: "shipped".into(),
+                reason: "Force-push (rewrites shared history).".into(),
+            }],
+            ..AutonomyPolicy::default()
+        };
+        assert_eq!(v1.custom_floors(), 0);
+    }
+
+    #[test]
+    fn floors_count_as_built_in_only_when_they_are_exactly_the_shipped_ones() {
+        // A floor labelled "shipped" for an action that ships without one is still custom.
+        let mut policy = AutonomyPolicy::default();
+        policy.always_escalate.push(EscalationFloor {
+            action_key: "effect:git.push".into(),
+            source: "shipped".into(),
+            reason: "not really shipped".into(),
+        });
+        assert!(policy.has_custom_levels());
+        // Duplicate floors are still refused.
+        let mut dup = AutonomyPolicy::default();
+        let first = dup.always_escalate[0].clone();
+        dup.always_escalate.push(first);
+        assert!(validate_policy(&dup)
+            .iter()
+            .any(|v| v.code == "POLICY.DUPLICATE_FLOOR"));
+        assert_eq!(
+            validate_policy(&AutonomyPolicy::default()),
+            Vec::<Violation>::new()
+        );
     }
 
     #[test]

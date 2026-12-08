@@ -239,6 +239,20 @@ fn open_with_local_forge(
     .unwrap()
 }
 
+/// Accepts the plan card a run below plan acceptance's level (45) waits on.
+fn accept_the_plan(wf: &Workflows, id: &str) {
+    let task = common::pending_task(wf, id);
+    assert_eq!(task["title"], "Accept the plan", "{task}");
+    common::respond(wf, &task, "accept", json!({}));
+}
+
+/// Confirms the merge a run below its level waits on.
+fn accept_the_merge(wf: &Workflows, id: &str) {
+    let task = common::pending_task(wf, id);
+    assert_eq!(task["kind"], "action", "{task}");
+    common::respond(wf, &task, "accept", json!({}));
+}
+
 fn start_local_adl(wf: &Workflows, repo: &Path, project_id: &str, brief: &str) -> Value {
     wf.set_project_config(Arc::new(|_| {
         Ok(json!({
@@ -2188,10 +2202,10 @@ fn changes_requested_reach_implementer_before_review_acceptance_and_clear_the_ga
         completion_repair_only: false,
     });
     let wf = common::open_after_tutorial(cfg, Arc::new(|_: &WorkflowEvent| Ok(()))).unwrap();
-    wf.governance_dial_set(
-        json!({"value": 100, "document_overrides": [{"documentType": "review", "acceptor": "human"}]}),
-        "local:test",
-    ).unwrap();
+    // Dial 44 sits just below review acceptance (45): a person accepts the review (and the plan
+    // and merge, which share or exceed that level). Per-document acceptors were removed.
+    wf.governance_dial_set(json!({"value": 44}), "local:test")
+        .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("sort.txt", "original\n")]);
     h.implementer
@@ -2215,6 +2229,7 @@ fn changes_requested_reach_implementer_before_review_acceptance_and_clear_the_ga
     );
     let first = start_local_adl(&wf, &repo, "shop", "Sort equal results stably.");
     let id = first["workflow_id"].as_str().unwrap();
+    accept_the_plan(&wf, id);
     let fixes = h.implementer.calls();
     let fix = fixes
         .iter()
@@ -2224,11 +2239,13 @@ fn changes_requested_reach_implementer_before_review_acceptance_and_clear_the_ga
         fix.diagnosis.as_ref().unwrap()["issues"][0]["description"],
         "Keep equal results in their original order."
     );
+    // Only the approving review reaches the person: the changes requested went to the
+    // implementer first.
     let task = common::pending_task(&wf, id);
-    if !task.is_null() {
-        assert_eq!(task["subject"]["verdict"], "approve", "{task}");
-        common::respond(&wf, &task, "accept", json!({}));
-    }
+    assert_eq!(task["kind"], "acceptance", "{task}");
+    assert_eq!(task["subject"]["verdict"], "approve", "{task}");
+    common::respond(&wf, &task, "accept", json!({}));
+    accept_the_merge(&wf, id);
     let done = common::status(&wf, id);
     assert_eq!(done["completion_check"]["verdict"], "all_done", "{done}");
     assert_eq!(
@@ -2322,15 +2339,16 @@ fn completion_cards_reenter_the_engine_for_every_failed_gate_and_resume_action()
 fn review_card_replies_reach_the_next_review_and_survive_a_second_reply() {
     let (h, repo) = Harness::new().with_git();
     let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
-    wf.governance_dial_set(
-        json!({"value": 100, "document_overrides": [{"documentType": "review", "acceptor": "human"}]}),
-        "local:test",
-    ).unwrap();
+    // Dial 44 sits just below review acceptance (45): a person accepts the review (and the plan
+    // and merge, which share or exceed that level). Per-document acceptors were removed.
+    wf.governance_dial_set(json!({"value": 44}), "local:test")
+        .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("sort.txt", "original\n")]);
     h.runner.outcomes(&[false, true]);
     let started = start_local_adl(&wf, &repo, "shop", "Sort equal results stably.");
     let id = started["workflow_id"].as_str().unwrap();
+    accept_the_plan(&wf, id);
     let first = "Check the order for duplicate keys.";
     let second = "Also check how empty values are ordered.";
     for reply in [first, second] {

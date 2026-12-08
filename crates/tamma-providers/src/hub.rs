@@ -1112,7 +1112,7 @@ pub struct RoleRanking {
 
 /// No account can do the work: none is registered (or none can run).
 fn no_ready_provider() -> HubError {
-    HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → Providers.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
+    HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → AI accounts.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
 }
 
 /// `provider.roles.set` params.
@@ -2248,7 +2248,7 @@ fn suspension(
         format!(
             "The prompt needs about {needed} tokens but the largest available model in chain \
              `{chain_id}` holds {largest}: shorten the prompt or rank a larger-window model by \
-             name in Settings → Agents → Roles."
+             name in Settings → AI accounts → Roles."
         )
     } else {
         match reason {
@@ -7067,7 +7067,7 @@ impl ProviderHub {
     /// Work roles (of `only`, or all) with a step that no saved chain routes for this project.
     /// Work that needs one of them must not start: see [`crate::roles::NEEDS_RANKING`].
     /// With no account at all there is nothing to rank: the work itself reports that no
-    /// account is ready (Settings → Providers → Accounts).
+    /// account is ready (Settings → AI accounts → Accounts).
     pub fn missing_rankings(
         &self,
         project_id: Option<&str>,
@@ -7917,7 +7917,7 @@ impl ProviderHub {
             .unwrap_or_else(|| estimate_tokens(&spec.input))
             .max(1);
         // No ranking is saved for this kind of work: never pick an account on the person's
-        // behalf. The caller asks (Settings → Agents → Roles).
+        // behalf. The caller asks (Settings → AI accounts → Roles).
         let ranking_error = (!spec.strict_pin)
             .then(|| self.ranking_error(&req))
             .flatten();

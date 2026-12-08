@@ -226,7 +226,7 @@ fn chat_options(options: &Option<ChatTurnOptions>) -> Result<Option<Value>, Comm
         .transpose()
 }
 
-/// One kind of work's ranking (Settings → Agents → Roles).
+/// One kind of work's ranking (Settings → AI accounts → Roles).
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RoleRanking {
@@ -766,7 +766,7 @@ pub enum DaemonOp {
     GovernanceMemoryRemove {
         entry_id: String,
     },
-    /// Settings → Agents → Juice budget: the project's monthly budget, used and remaining.
+    /// Settings → Automation → Juice budget: the project's monthly budget, used and remaining.
     GovernanceDesignBudgetGet {
         project_id: String,
     },
@@ -984,7 +984,7 @@ pub enum DaemonOp {
         #[serde(default)]
         repo_path: Option<String>,
     },
-    /// Settings → Agents → Prompts: every SaaS role+action prompt and where it comes from.
+    /// Settings → Automation → Prompts: every SaaS role+action prompt and where it comes from.
     ConfigPrompts {
         #[serde(default)]
         repo_path: Option<String>,
@@ -4951,6 +4951,26 @@ mod tests {
             assert_eq!(method, case["method"]);
             assert_eq!(params, case["params"]);
         }
+    }
+
+    #[test]
+    fn dial_op_refuses_per_action_custom_levels() {
+        // Per-action custom levels were removed: only the dial value (and surface) passes.
+        for extra in [
+            json!({"document_overrides": [{"documentType": "plan", "acceptor": "human"}]}),
+            json!({"document_type": "plan"}),
+            json!({"action_assignments": []}),
+            json!({"group_assignments": []}),
+        ] {
+            let mut raw = json!({"op": "governance_dial_set", "value": 80});
+            raw.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(op(raw.clone()).is_err(), "{raw}");
+        }
+        assert!(
+            op(json!({"op": "governance_dial_set", "value": 80, "surface": "settings"})).is_ok()
+        );
     }
 
     #[test]

@@ -35,13 +35,19 @@ export interface EscalationContext {
 }
 
 export type DesignBudgetAsk = "none" | "used_up";
-/** Where the Juice budget setting lives: Settings → Agents → Juice budget. */
-export const DESIGN_BUDGET_SETTING = { section: "agents", page: "design-budget" } as const;
+/** Where the Juice budget setting lives: Settings → Automation → Juice budget. */
+export const DESIGN_BUDGET_SETTING = { section: "automation", page: "design-budget" } as const;
+
+/**
+ * The page names tammad may write for that setting: its section was called Agents before
+ * Settings was reorganised, and an older tammad still names it that way.
+ */
+const DESIGN_BUDGET_PAGES: readonly string[] = [`${DESIGN_BUDGET_SETTING.section}/${DESIGN_BUDGET_SETTING.page}`, "agents/design-budget"];
 
 /** Only an ask the budget could have answered links to the setting (tammad names the page). */
 function readDesignBudget(evidence: Record<string, unknown>): DesignBudgetAsk | null {
   const budget = obj(evidence["designBudget"]);
-  const linked = budget["settings"] === `${DESIGN_BUDGET_SETTING.section}/${DESIGN_BUDGET_SETTING.page}`;
+  const linked = typeof budget["settings"] === "string" && DESIGN_BUDGET_PAGES.includes(budget["settings"]);
   return linked && (budget["state"] === "none" || budget["state"] === "used_up") ? budget["state"] : null;
 }
 

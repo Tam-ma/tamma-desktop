@@ -129,11 +129,15 @@ function approvalRecordsScene(): void {
 
 function applyScene(): void {
   if (scene.startsWith("settings-")) {
-    // settings-<section> or settings-<section>-<page>, e.g. settings-providers-fallback.
+    // settings-<section> or settings-<section>-<page>, e.g. settings-ai-accounts-fallback.
+    // Older scene names (settings-providers-fallback) go through the legacy section ids.
     const rest = scene.slice("settings-".length);
     const section = SETTINGS_SECTIONS.find((s) => rest === s.id || rest.startsWith(`${s.id}-`));
     if (section) ui.showSettings(section.id, rest.slice(section.id.length + 1) || undefined);
-    else ui.showSettings(rest as SettingsSection);
+    else {
+      const [legacy, ...page] = rest.split("-");
+      ui.showSettings(legacy as SettingsSection, page.join("-") || undefined);
+    }
   }
   else if (scene === "palette") ui.paletteOpen = true;
   else if (scene === "usage") ui.openUsage("limits");

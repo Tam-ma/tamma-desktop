@@ -36,7 +36,7 @@ it("shows each history surface, then opens the autonomy settings page", async ()
   expect(history).toHaveTextContent("— → 1");
   await fireEvent.click(screen.getByTestId("dial-open-settings"));
   expect(ui.dialOpen).toBe(false);
-  expect(ui.settingsSection).toBe("agents");
+  expect(ui.settingsSection).toBe("automation");
   expect(ui.settingsPage).toBe("autonomy");
 });
 it("commits only valid changes, reports a refused write and leaves the committed level visible", async () => {

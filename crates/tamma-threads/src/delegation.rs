@@ -2,7 +2,7 @@
 //! provider switches.
 //!
 //! * **Roles, never accounts.** A delegated child names a role; its turns follow that role's
-//!   ranking (Settings → Agents → Roles). A `target_instance_id` / `target_model` sent by an older
+//!   ranking (Settings → AI accounts → Roles). A `target_instance_id` / `target_model` sent by an older
 //!   caller is accepted and ignored, with a one-time notice.
 //!
 //! * **Local only (ADR-D7).** Every child turn launches through this daemon's provider hub;
@@ -1173,7 +1173,7 @@ fn pin_notice_once() -> Option<&'static str> {
         return None;
     }
     tracing::info!("a delegation named an account; it follows the role's ranking instead");
-    Some("The account chosen for this work was not used. Work now follows each role's ranking in Settings → Agents → Roles.")
+    Some("The account chosen for this work was not used. Work now follows each role's ranking in Settings → AI accounts → Roles.")
 }
 
 fn record_fork(

@@ -1,5 +1,5 @@
 <!--
-  Settings → Agents → Sites and secrets: local servers (action `net.listen.local`). On by default
+  Settings → Automation → Sites and secrets: local servers (action `net.listen.local`). On by default
   and never asked: every agent command may run local servers and reach them. Off restores the
   plain sandbox: no command listens. Only the person changes it; tammad refuses agents and the CLI.
 -->
