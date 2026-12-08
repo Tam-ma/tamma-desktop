@@ -29,6 +29,15 @@
 //!   wrappers in front taken off (`env`, `nohup`, `xargs`, `bash -c`, ...): one the engine
 //!   reads above the dial itself (`ssh host ls` inside a `case`, behind `env`) is a known
 //!   escalation, and goes to the person as always-ask, with no model call.
+//! - An ask the rules hold only because a `cd` in it goes back to the shell session's previous
+//!   folder, which the turn does not know (`cd "$OLDPWD"`, `cd -`; gridcalc v0.1.54 ask 38),
+//!   and which they would run were that folder the one the call starts in: whatever the rules
+//!   alone would do with it (above the dial, always-ask, a guard), it goes to the
+//!   Orchestrator's model ([`RouteRule::Unclear`], [`RouteTo::Judge`]), never straight to the
+//!   person [`unknown_folder_only`]. The model sees the whole call and is told the folder is
+//!   unknown; the engine allows its list only inside a verified sandbox. Where the turn knows
+//!   the folder (the session's previous command left it with a sure `cd`), the rules place the
+//!   `cd` themselves and no model is asked.
 //! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
 //! - A shell call that changes the user or the privileges anywhere (`sudo`, `doas`, `su`,
 //!   `pkexec`, `runas`, `run0`, `chroot`, ...; supervisor's ruling) is held by the rules at
@@ -79,6 +88,34 @@ pub const ASK_PERSON_ACTION: &str = "agent.ask.person";
 /// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
 /// Synchronous: a clear ask is decided here by the rules, with no model call.
 pub fn route(ask: &Ask<'_>) -> Routing {
+    let mut routing = route_by_rules(ask);
+    // Held only because a `cd` in it goes back to the shell session's previous folder, which
+    // the turn does not know (`cd "$OLDPWD"`, `cd -`): the rules run it as it is were that the
+    // folder the call starts in. That is not policy, and the person is never asked straight
+    // from it: the Orchestrator's model sees the whole call and the run's folder and names
+    // what it does, and the engine decides from that ([`super::judge`]). Only what the rules
+    // would otherwise put to the person (above the dial, always-ask, a guard) goes there; an
+    // agent's question or a change of user never does.
+    let to_person = routing.to == RouteTo::Person
+        && matches!(
+            routing.rule,
+            RouteRule::AboveDial | RouteRule::AlwaysAsk | RouteRule::GuardNeedsPerson
+        );
+    if to_person
+        && ask.rules.action_id != ASK_PERSON_ACTION
+        && !(ask.shell && super::shell::elevates(ask.input))
+        && unknown_folder_only(ask)
+    {
+        routing.to = RouteTo::Judge;
+        routing.rule = RouteRule::Unclear;
+        routing.kind = Some(RouteKind::Unclear);
+        routing.answer = None;
+    }
+    routing
+}
+
+/// [`route`], by the rules alone.
+fn route_by_rules(ask: &Ask<'_>) -> Routing {
     let guard = ask.guard;
     let routing = |to, rule, answer| Routing {
         to,
@@ -168,6 +205,17 @@ pub fn route(ask: &Ask<'_>) -> Routing {
         }
     }
     routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None)
+}
+
+/// Whether `ask` asks only because a `cd` in it goes back to the shell session's previous
+/// folder (`cd "$OLDPWD"`, `cd -`, `cd ~-`), which the turn does not know (gridcalc v0.1.54 ask
+/// 38): were that folder the one the call starts in, the rules would run the call as it is, at
+/// the turn's dial and step, or the Orchestrator's read-only answer allows it
+/// ([`super::AskPolicy::runs_back_in_start`]). Every other
+/// reason an ask holds (a secret, `sudo`, a write out of the run, a part above the dial) holds it
+/// there too, and is decided by the rules as before.
+pub fn unknown_folder_only(ask: &Ask<'_>) -> bool {
+    ask.shell && ask.policy.runs_back_in_start()
 }
 
 /// Whether the guard that holds `ask` is the read-only step's alone: out of scope, and no

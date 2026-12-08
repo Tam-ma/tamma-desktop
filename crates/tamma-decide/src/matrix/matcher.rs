@@ -211,6 +211,12 @@ pub struct MatchContext {
     pub read_roots: Vec<PathBuf>,
     pub state_root: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
+    /// The shell session's `$OLDPWD` when the caller knows it: the folder the session's previous
+    /// command left with a `cd` it was sure ran. A `cd "$OLDPWD"`, `cd -` or `cd ~-` at the
+    /// line's start goes there, and is placed and scope-checked like any `cd` (a folder outside
+    /// the run is still outside it). `None`: the folder is unknown, and such a `cd` leaves every
+    /// later part's folder unknown.
+    pub oldpwd: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
     pub test_commands: Vec<Vec<String>>,
@@ -303,6 +309,7 @@ impl Default for MatchContext {
             read_roots: Vec::new(),
             state_root: None,
             cwd: None,
+            oldpwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
             xdg_config_home: default_xdg_config_home().map(canonicalize_if_exists),
             test_commands: Vec::new(),
@@ -379,6 +386,15 @@ impl MatchContext {
 
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(canonicalize_if_exists(cwd.into()));
+        self
+    }
+
+    /// The shell session's known `$OLDPWD` ([`Self::oldpwd`]). Only an absolute folder is kept.
+    pub fn with_oldpwd(mut self, oldpwd: Option<impl Into<PathBuf>>) -> Self {
+        self.oldpwd = oldpwd
+            .map(Into::into)
+            .filter(|p| p.is_absolute())
+            .map(canonicalize_if_exists);
         self
     }
 
@@ -6151,7 +6167,12 @@ fn classify_bash(
     // A list the shell itself refuses (`ls |`, `ls ; ; ls`, an unclosed quote) is
     // `shell.invalid` with its parse error; valid shell past a limit is `shell.oversize`.
     let mut unsupported = None;
-    let flat = match super::normalize::split(command, ctx.scratch_root.as_deref(), start_cwd) {
+    let flat = match super::normalize::split_from(
+        command,
+        ctx.scratch_root.as_deref(),
+        start_cwd,
+        ctx.oldpwd.as_deref(),
+    ) {
         super::normalize::Split::Unread(super::normalize::Why::Syntax(error)) => {
             return unreadable(
                 matrix,
@@ -6226,6 +6247,9 @@ fn classify_bash(
 
     let mut part_ctx = ctx.clone();
     part_ctx.log_fallbacks = false;
+    // The reader already put the session's `$OLDPWD` in where the line names it; a part read on
+    // its own after another `cd` must not take it for the folder that `cd` left.
+    part_ctx.oldpwd = None;
     // The parts are read on a budget of their own: the whole-command pass above spent the
     // shared one, and a part should not be named oversize because the line it sits in was
     // long. The caches stay, so repeated parts are not walked again.
@@ -6510,7 +6534,12 @@ pub fn shell_net_parts(command: &str, ctx: &MatchContext) -> Vec<crate::netscan:
         return Vec::new();
     }
     let start = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-    let Some(flat) = super::normalize::flatten(command, ctx.scratch_root.as_deref(), start) else {
+    let Some(flat) = super::normalize::flatten_from(
+        command,
+        ctx.scratch_root.as_deref(),
+        start,
+        ctx.oldpwd.as_deref(),
+    ) else {
         return Vec::new();
     };
     let matrix = super::shipped_matrix();
@@ -6539,7 +6568,12 @@ pub fn shell_net_effects(command: &str, ctx: &MatchContext) -> Option<NetEffects
         return None;
     }
     let start = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-    let flat = super::normalize::flatten(command, ctx.scratch_root.as_deref(), start)?;
+    let flat = super::normalize::flatten_from(
+        command,
+        ctx.scratch_root.as_deref(),
+        start,
+        ctx.oldpwd.as_deref(),
+    )?;
     let matrix = super::shipped_matrix();
     let mut effects = NetEffects::default();
     for p in &flat.parts {
@@ -7257,7 +7291,18 @@ fn literal_cd_target(text: &str) -> Option<Option<String>> {
     }
     let words = shlex::split(t)?;
     match words.as_slice() {
-        [cmd, dir] if cmd == "cd" && !dir.starts_with('-') && !dir.contains(['$', '~', '*']) => {
+        // Output thrown away (`cd "$OLDPWD" 2>/dev/null`) changes nothing about where it goes.
+        [cmd, dir, rest @ ..]
+            if cmd == "cd"
+                && !dir.starts_with('-')
+                && !dir.contains(['$', '~', '*'])
+                && rest.iter().all(|w| {
+                    matches!(
+                        w.as_str(),
+                        ">/dev/null" | "1>/dev/null" | "2>/dev/null" | "2>&1"
+                    )
+                }) =>
+        {
             Some(Some(dir.clone()))
         }
         _ => Some(None),
@@ -8626,6 +8671,8 @@ fn classify_bash_within(
         probe_first.cwd = active_cwds.first().cloned().flatten();
         if let Some(cd_res) = try_apply_dir_change(seg_clean, &mut probe_first) {
             cd_count = cd_count.saturating_add(1);
+            // The session's `$OLDPWD` held only up to this first change of folder.
+            current_ctx.oldpwd = None;
             if !s1_confined
                 && (prior_mutated_general || prior_git_stage_or_commit || prior_ran_code)
             {
@@ -9909,6 +9956,8 @@ fn try_apply_dir_change(
     if !matches!(cmd, "cd" | "pushd" | "popd") {
         return None;
     }
+    // The session's `$OLDPWD` holds only up to the line's first change of folder.
+    let session_oldpwd = current_ctx.oldpwd.take();
     let pin_outside = |ctx: &mut MatchContext| {
         ctx.cwd = Some(PathBuf::from(UNKNOWN_OUTSIDE_CWD));
         ctx.cwd_untrusted = true;
@@ -9961,6 +10010,25 @@ fn try_apply_dir_change(
             pin_outside(current_ctx);
             return Some(finish(stripped_envs));
         }
+    };
+    // `cd -`, `cd ~-` and `cd "$OLDPWD"` go to the shell session's previous folder. When the
+    // caller knows it (the session's previous command left it with a sure `cd`), it is the
+    // target, placed and scope-checked like any other: a folder outside the run stays outside.
+    // Unknown, or with `OLDPWD`, `PWD` or `CDPATH` set by the line, every later folder is.
+    let oldpwd_target;
+    let target = if cmd == "cd" && matches!(target, "-" | "~-" | "$OLDPWD" | "${OLDPWD}") {
+        match session_oldpwd.filter(|_| !current_ctx.pwd_tainted && !cdpath_non_empty) {
+            Some(prev) => {
+                oldpwd_target = prev.to_string_lossy().into_owned();
+                oldpwd_target.as_str()
+            }
+            None => {
+                pin_outside(current_ctx);
+                return Some(finish(stripped_envs));
+            }
+        }
+    } else {
+        target
     };
     if target == "-"
         || target == "~-"
