@@ -1316,6 +1316,38 @@ fn absolute_config_path(config: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Tamma's built-in Pi MCP bridge extension ([`builtin_pi_bridge`]).
+pub const PI_MCP_BRIDGE: &str = include_str!("pi_mcp_bridge.mjs");
+
+/// The built-in bridge's file name inside `<profile>/run/`.
+pub const PI_MCP_BRIDGE_FILE: &str = "tamma-pi-mcp-bridge.mjs";
+
+/// Writes Tamma's built-in Pi MCP bridge into the account's private `<profile>/run/` (only
+/// when it is missing or differs) and returns its absolute path.
+fn builtin_pi_bridge(profile_root: &Path) -> Result<String, ProviderError> {
+    let io = |e: std::io::Error| {
+        ProviderError::new(
+            ErrorKind::Unavailable,
+            format!("cannot write Tamma's Pi MCP bridge: {}", e.kind()),
+        )
+    };
+    let dir = profile_root.join("run");
+    let path = dir.join(PI_MCP_BRIDGE_FILE);
+    if std::fs::read(&path).ok().as_deref() != Some(PI_MCP_BRIDGE.as_bytes()) {
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        let tmp = dir.join(format!(
+            ".{PI_MCP_BRIDGE_FILE}.{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp, PI_MCP_BRIDGE).map_err(io)?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(io(e));
+        }
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// A native session handle that is a file path (Pi): absolute, no control characters.
 fn safe_session_path<'a>(what: &str, v: &'a str) -> Result<&'a str, ProviderError> {
     if v.len() <= 4096
@@ -1513,15 +1545,19 @@ impl ExtraHarnessDriver {
                     ));
                 }
                 if !servers.is_empty() {
-                    if let Some(ext) = absolute_config_path(config, "mcp_extension") {
-                        let f = McpConfigFile::write(&ctx.profile_root, &servers)?;
-                        env.push((
-                            "TAMMA_MCP_CONFIG".to_owned(),
-                            f.path().to_string_lossy().into_owned(),
-                        ));
-                        a.extend(["--extension".into(), ext]);
-                        mcp_file = Some(f);
-                    }
+                    // The account's own bridge when it names one; Tamma's built-in bridge
+                    // otherwise, so `tamma` always reaches a Pi session.
+                    let ext = match absolute_config_path(config, "mcp_extension") {
+                        Some(ext) => ext,
+                        None => builtin_pi_bridge(&ctx.profile_root)?,
+                    };
+                    let f = McpConfigFile::write(&ctx.profile_root, &servers)?;
+                    env.push((
+                        "TAMMA_MCP_CONFIG".to_owned(),
+                        f.path().to_string_lossy().into_owned(),
+                    ));
+                    a.extend(["--extension".into(), ext]);
+                    mcp_file = Some(f);
                 }
                 let opening =
                     vec![json!({"type": "prompt", "id": PI_PROMPT_ID, "message": prompt})];
@@ -1576,6 +1612,10 @@ impl ExtraHarnessDriver {
 }
 
 impl ProviderDriver for ExtraHarnessDriver {
+    fn mcp_access(&self) -> crate::driver::McpAccess {
+        crate::driver::McpAccess::HarnessConfig
+    }
+
     fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         let command = match self.harness {
             ExtraHarness::Pi => "--list-models",
@@ -1655,9 +1695,8 @@ impl ProviderDriver for ExtraHarnessDriver {
                 c.notes
                     .push("transport: pi --mode rpc (session files back resume and fork)".into());
                 if absolute_config_path(&ctx.instance.config, "mcp_extension").is_none() {
-                    c.notes.push(
-                        "MCP injection needs an absolute `config.mcp_extension` bridge".into(),
-                    );
+                    c.notes
+                        .push("MCP injection: Tamma's built-in Pi bridge extension".into());
                 }
             }
             ExtraHarness::Cursor => c.notes.push(
@@ -1698,8 +1737,12 @@ impl ProviderDriver for ExtraHarnessDriver {
         req: &TurnRequest,
         exec: &TurnExecutionContext,
     ) -> Result<TurnOutcome, ProviderError> {
-        // Cursor accepts session-scoped stdio servers on its ACP transport.
-        if self.harness == ExtraHarness::Cursor && !req.mcp_servers.is_empty() {
+        // Cursor accepts session-scoped stdio servers only on its ACP transport. The context's
+        // servers count too: `tamma` comes from the hub's defaults (`ctx.mcp_servers`), so a
+        // turn that adds none of its own still reaches it.
+        if self.harness == ExtraHarness::Cursor
+            && !merge_servers(&ctx.mcp_servers, &req.mcp_servers).is_empty()
+        {
             return super::acp::AcpDriver::new(DriverKind::Cursor)
                 .run_turn_streaming(ctx, req, exec);
         }

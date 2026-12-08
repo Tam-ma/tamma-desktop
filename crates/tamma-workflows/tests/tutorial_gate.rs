@@ -76,7 +76,18 @@ fn nothing_runs_by_itself_until_the_tutorial_is_finished() {
         );
     }
     reads.sort_unstable();
-    assert_eq!(reads, ["fs.read", "git.read"]);
+    // The plain reads, and Tamma's own wrappers for the person's added MCP servers, whose
+    // tool call is decided on its own as `mcp__<server>__<tool>`.
+    assert_eq!(
+        reads,
+        [
+            "fs.read",
+            "git.read",
+            "mcp.server.start",
+            "mcp.servers.call",
+            "mcp.servers.read"
+        ]
+    );
     // Actions that can wait for a person wait (pause), rather than failing.
     assert_eq!(decision(&wf, &runs_at_75()), "human");
     let status = wf.governance_tutorial_status().unwrap();

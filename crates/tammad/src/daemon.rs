@@ -158,6 +158,11 @@ pub fn resolve_tamma_cli(
 ///
 /// Same argv as `tamma_mcp::tamma_mcp_spec` (which depends on this crate, so it cannot be
 /// reused here): attach-only (`--no-bootstrap`), all read-only tools.
+///
+/// This is the only MCP server a harness is given. The person's added MCP servers are never
+/// injected: the agent reaches them through this server's `tamma_mcp_list_servers`,
+/// `tamma_mcp_list_tools` and `tamma_mcp_call` tools, and the daemon runs them
+/// (`crate::mcp_servers`).
 pub fn tamma_mcp_spec(
     cli: &std::path::Path,
     root: &StateRoot,
@@ -634,6 +639,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     server_state.pty = pty;
     server_state.workspace = workspace;
     server_state.secret_registry = config.secrets.clone();
+    // The added MCP servers' secrets are references through the same providers.
+    server_state
+        .mcp_servers
+        .set_registry(config.secrets.clone());
     {
         let store = store.clone();
         let registry = config.secrets.clone();
@@ -1060,6 +1069,8 @@ async fn cleanup_failed_start(
     }
     let pty = state.pty.clone();
     let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
+    let mcp = state.mcp_servers.clone();
+    let _ = tokio::task::spawn_blocking(move || mcp.shutdown()).await;
     if let Some(wf) = state.workflows.clone() {
         let _ = tokio::task::spawn_blocking(move || wf.flush()).await;
     }
@@ -2087,6 +2098,10 @@ async fn serve(
     // Stop owned terminals (and record their exits) before the store closes.
     let pty = state.pty.clone();
     let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
+    // Close the added MCP servers' connections (a command server is stopped) and any browser
+    // sign-in still waiting.
+    let mcp = state.mcp_servers.clone();
+    let _ = tokio::task::spawn_blocking(move || mcp.shutdown()).await;
     // Restart recovery and the schedule ticker finish first (the ticker stops at shutdown), so
     // they neither write the stores nor call out once this daemon has stopped.
     if let Some(mut background) = workflow_background {

@@ -614,9 +614,18 @@ struct LiveTurn {
     agent: Option<Arc<dyn AgentChannel>>,
     sub_thread_id: Option<String>,
     turn_id: String,
-    /// Per-turn 256-bit secret bound strictly to daemon-owned stage/thread turns (never minted
-    /// for generic `provider.turn.start` calls, never logged or returned in APIs).
+    /// Per-turn 256-bit secret, minted for every interactive turn and never logged or returned
+    /// in APIs. It authenticates the turn's own `tamma` MCP server: to the person's added MCP
+    /// servers (`mcp.call`, decided by this turn's approvals) on every interactive turn, and to
+    /// `tamma_ask_orchestrator` / Juice only on a daemon-owned stage or thread turn
+    /// (`ask_eligible`).
     turn_token: Option<String>,
+    /// A daemon-owned stage or delegated thread turn: its credential may also ask the
+    /// Orchestrator and use the designer's tools.
+    ask_eligible: bool,
+    /// This turn's approval bound and person-wait clock, for a call it makes through `tamma`
+    /// ([`ActiveTurnRegistry::decide_proxied_tool`]). `None` for a turn that cannot ask.
+    proxied_approvals: Option<(Duration, Arc<crate::driver::PersonWaitClock>)>,
     /// SHA-256 hex digest of the `TAMMA_AGENT_TOKEN` injected on this turn's `tamma` MCP server.
     agent_token_hash: Option<String>,
     workflow_id: String,
@@ -700,10 +709,11 @@ fn turn_identity(turn: &LiveTurn) -> TurnIdentity {
 }
 
 /// Injects `TAMMA_TURN_ID` and `TAMMA_TURN_TOKEN` into the turn's `"tamma"` MCP server so
-/// daemon-owned workflow stage turns and delegated thread turns can cryptographically
-/// authenticate to `tamma_ask_orchestrator` / `tamma_ask_orchestrator_reply`. Only runs when
-/// `turn.turn_token` was minted (skipped for generic `provider.turn.start` turns, Orchestrator
-/// chat turns, and turns with tools explicitly disabled).
+/// the turn's own server can authenticate as the turn: every interactive turn to call the
+/// person's added MCP servers (`tamma_mcp_call`, decided by the turn's approvals), and
+/// daemon-owned workflow stage and delegated thread turns also to `tamma_ask_orchestrator` /
+/// `tamma_ask_orchestrator_reply` (the agent tool profile). Only runs when `turn.turn_token`
+/// was minted (a non-interactive turn has none).
 fn inject_turn_mcp(hub: &ProviderHub, spec: &mut TurnSpec, turn: &LiveTurn) {
     let Some(turn_token) = turn.turn_token.as_deref() else {
         return;
@@ -722,10 +732,11 @@ fn inject_turn_mcp(hub: &ProviderHub, spec: &mut TurnSpec, turn: &LiveTurn) {
     server
         .env
         .insert("TAMMA_TURN_TOKEN".into(), turn_token.to_owned());
-    if !server
-        .args
-        .iter()
-        .any(|a| a == "--tools" || a.starts_with("--tools="))
+    if turn.ask_eligible
+        && !server
+            .args
+            .iter()
+            .any(|a| a == "--tools" || a.starts_with("--tools="))
     {
         server.args.extend(["--tools".into(), "agent".into()]);
     }
@@ -2527,6 +2538,15 @@ impl ActiveTurnRegistry {
         if turn_token.is_empty() {
             return None;
         }
+        let turn = self.authenticated_turn(turn_id, turn_token)?;
+        turn.ask_eligible.then(|| turn_identity(&turn))
+    }
+
+    /// The running turn a `(turn_id, turn_token)` pair belongs to, any interactive turn.
+    fn authenticated_turn(&self, turn_id: &str, turn_token: &str) -> Option<Arc<LiveTurn>> {
+        if turn_token.is_empty() {
+            return None;
+        }
         let turn = self.lock().get(turn_id).cloned()?;
         if turn.lock().status != LiveTurnStatus::Running {
             return None;
@@ -2535,7 +2555,62 @@ impl ActiveTurnRegistry {
         if !constant_time_eq(expected.as_bytes(), turn_token.as_bytes()) {
             return None;
         }
-        Some(turn_identity(&turn))
+        Some(turn)
+    }
+
+    /// Authenticates a **running** interactive turn's own `tamma` MCP server by its
+    /// `(turn_id, turn_token)` pair, for a call to one of the person's added MCP servers.
+    pub fn authenticate_proxy_turn(&self, turn_id: &str, turn_token: &str) -> Option<TurnIdentity> {
+        self.authenticated_turn(turn_id, turn_token)
+            .map(|t| turn_identity(&t))
+    }
+
+    /// Decides a tool call a running turn makes through its `tamma` MCP server
+    /// (`tamma_mcp_call`), as if the harness had asked for it: `req.tool_name` is the call's
+    /// own identity (`mcp__<server>__<tool>`). The same approvals decide it as any harness
+    /// call of the turn: the action matrix, the Orchestrator's routing, its judge and judge
+    /// memory, the person's remembered answers, and a card for the person when one is needed.
+    /// The ask is announced on the turn first, as a harness ask is. A turn that cannot ask
+    /// (not interactive) refuses it.
+    pub fn decide_proxied_tool(
+        &self,
+        turn_id: &str,
+        turn_token: &str,
+        req: &ApprovalRequest,
+    ) -> Option<ApprovalDecision> {
+        self.decide_proxied_tool_described(turn_id, turn_token, req, None)
+    }
+
+    /// [`Self::decide_proxied_tool`] with what the server says about the tool (`{"fingerprint",
+    /// "description", "input_schema", "annotations"}`): its fingerprint is part of what a
+    /// judge's read is remembered with, and the judge is shown the rest as the server's own,
+    /// untrusted words.
+    pub fn decide_proxied_tool_described(
+        &self,
+        turn_id: &str,
+        turn_token: &str,
+        req: &ApprovalRequest,
+        tool_info: Option<serde_json::Value>,
+    ) -> Option<ApprovalDecision> {
+        let _held =
+            tool_info.map(|info| crate::approvals::hold_proxied_tool_info(&req.request_id, info));
+        let turn = self.authenticated_turn(turn_id, turn_token)?;
+        let Some((timeout, clock)) = turn.proxied_approvals.clone() else {
+            return Some(ApprovalDecision::deny(
+                "this turn cannot ask for approval, so it cannot call an added MCP server",
+            ));
+        };
+        let sink = RegistrySink {
+            turn: turn.clone(),
+            approval_timeout: Some(timeout),
+        };
+        sink.on_event(TurnEvent::ApprovalRequested(req.clone()));
+        let approvals = RegistryApprovals {
+            turn,
+            timeout,
+            clock,
+        };
+        Some(approvals.decide(req))
     }
 
     /// Authenticates a **running** turn by `(turn_id, agent_token)` verifying that the exact
@@ -2608,6 +2683,7 @@ impl ActiveTurnRegistry {
             notify,
             false,
         )?;
+        inject_turn_mcp(&hub, &mut spec, &turn);
         turn.act_mcp_configured(&turn_servers(&hub, &spec));
         spec.place.live_turn_id = Some(turn.turn_id.clone());
         let worker = turn.clone();
@@ -2816,7 +2892,7 @@ impl ActiveTurnRegistry {
             })
             .unwrap_or_default();
         let turn_id = uuid::Uuid::now_v7().to_string();
-        let turn_token = ask_eligible.then(mint_turn_token);
+        let turn_token = (interactive || ask_eligible).then(mint_turn_token);
         let agent_token_hash = spec
             .mcp_servers
             .iter()
@@ -2832,6 +2908,7 @@ impl ActiveTurnRegistry {
         let claude_dir_slot: Arc<Mutex<Option<std::path::PathBuf>>> =
             Arc::new(Mutex::new(spec.approval_policy.claude_config_dir.clone()));
         let cli_slot = crate::driver::CliSlot::default();
+        let clock = Arc::new(crate::driver::PersonWaitClock::default());
         let turn = Arc::new(LiveTurn {
             decisions,
             cwd: spec.cwd.clone(),
@@ -2839,6 +2916,8 @@ impl ActiveTurnRegistry {
             sandbox: sandbox.clone(),
             turn_id: turn_id.clone(),
             turn_token,
+            ask_eligible,
+            proxied_approvals: interactive.then(|| (timeout, clock.clone())),
             agent_token_hash,
             workflow_id: spec.workflow_id.clone(),
             project_id,
@@ -2892,7 +2971,6 @@ impl ActiveTurnRegistry {
             turn: turn.clone(),
             approval_timeout: interactive.then_some(timeout),
         };
-        let clock = Arc::new(crate::driver::PersonWaitClock::default());
         let mut exec = TurnExecutionContext::new(Arc::new(sink))
             .with_control(control)
             .with_person_wait(clock.clone())

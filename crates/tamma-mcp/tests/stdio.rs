@@ -157,7 +157,9 @@ fn unknown_protocol_version_negotiates_latest() {
     let tools = server
         .handle(json!({"jsonrpc": "2.0", "id": "b", "method": "tools/list"}))
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
+    // The 7 read tools, and the 3 that reach the person's added MCP servers (a call to one is
+    // decided by the calling turn's approvals in the daemon, not by this policy).
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
 }
 
 #[cfg(unix)]

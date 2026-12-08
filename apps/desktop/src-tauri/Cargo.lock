@@ -5164,6 +5164,7 @@ dependencies = [
  "tamma-secrets",
  "tamma-store",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "uuid",
  "windows-permissions",
