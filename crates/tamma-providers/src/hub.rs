@@ -8182,11 +8182,18 @@ impl ProviderHub {
                         && event.payload["mode"] == "automatic"
                         && event.payload["fromReason"] == "out_of_usage"
                 }) {
-                    quota_fallback = Some(json!({
-                        "from": moved.payload["fromAccountId"],
-                        "to": moved.payload["toAccountId"],
-                        "resets_at_ms": moved.payload["resetsAt"],
-                    }));
+                    // A second hop in the same turn (A, then B, ran out: on to C) keeps the
+                    // first account and when it resets; only where the work went changes.
+                    match quota_fallback.as_mut() {
+                        Some(first) => first["to"] = moved.payload["toAccountId"].clone(),
+                        None => {
+                            quota_fallback = Some(json!({
+                                "from": moved.payload["fromAccountId"],
+                                "to": moved.payload["toAccountId"],
+                                "resets_at_ms": moved.payload["resetsAt"],
+                            }));
+                        }
+                    }
                 }
                 let Some(selection) = e.selection().cloned() else {
                     let mut v = e.view();

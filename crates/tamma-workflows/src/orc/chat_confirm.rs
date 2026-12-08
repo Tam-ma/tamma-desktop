@@ -84,21 +84,59 @@ fn names_with_ok(said: &str, line: &str) -> bool {
     })
 }
 
-/// Whether Tamma's messages `before` the person's reply asked them something and name
-/// `line` exactly. The Orchestrator, which read the reply against what it asked, says the
-/// reply OKs the checks (P0 v0.1.61: "Yes, go ahead and do it now." is a yes however it is
-/// worded); this only proves there was such a question for the reply to answer, so Tamma never
-/// confirms a command nobody was asked about.
-pub(super) fn asked_about(before: &str, line: &str) -> bool {
+/// Whether Tamma's messages `before` the person's reply asked their permission for every one
+/// of `lines` (P0 v0.1.61). The Orchestrator, which read the reply against what it asked,
+/// says the reply OKs the checks ("Yes, go ahead and do it now." is a yes however it is
+/// worded); this proves there was such an ask for the reply to answer, so Tamma never confirms
+/// a command nobody was asked about. The ask is one question that asks permission to use or run
+/// (`PERMISSION` and `ACTION` words, with no negation or condition in it), naming each command
+/// exactly either itself or in the sentence just before it ("I need your OK on the two
+/// checks: npm run test and npm run lint. Can it use both?").
+pub(super) fn asked_permission_for(before: &str, lines: &[String]) -> bool {
     let before = squeeze(before);
     let sentences = sentences(&before);
-    sentences.iter().any(|s| asks(s)) && sentences.iter().any(|s| spans(s, line).is_some())
+    !lines.is_empty()
+        && sentences.iter().enumerate().any(|(i, question)| {
+            asks(question)
+                && !doubtful(question)
+                && {
+                    let named_in = |s: &str| {
+                        let spans: Vec<(usize, usize)> = lines
+                            .iter()
+                            .filter_map(|line| spans(s, line))
+                            .flatten()
+                            .collect();
+                        without(s, &spans)
+                    };
+                    let rest = named_in(question);
+                    PERMISSION.re().is_match(&rest) && ACTION.re().is_match(&rest)
+                }
+                && lines.iter().all(|line| {
+                    spans(question, line).is_some()
+                        || i.checked_sub(1)
+                            .and_then(|j| sentences.get(j))
+                            .is_some_and(|prev| !doubtful(prev) && spans(prev, line).is_some())
+                })
+        })
 }
 
-/// Whether the person's message holds any negation, condition or refusal (see [`doubtful`]):
-/// such a reply never confirms a check, whoever reads it.
-pub(super) fn holds_doubt(said: &str) -> bool {
-    doubtful(&squeeze(said))
+/// Whether the person's reply `said` can be the yes the Orchestrator read it as: not empty,
+/// not a question, an affirmative word in it, and no negation, condition, refusal, hedge or
+/// deferral anywhere ("Maybe later", "Yes, but run lint manually", "Actually, check the code
+/// first"). A reply that names some of `lines` must name all of them: "Yes, run npm run test",
+/// when both checks were asked about, is not a yes to the lint command.
+pub(super) fn reads_as_yes(said: &str, lines: &[String]) -> bool {
+    let said = squeeze(said);
+    if said.trim().is_empty() || asks(&said) || doubtful(&said) || HEDGE.re().is_match(&said) {
+        return false;
+    }
+    let named = lines.iter().filter(|line| {
+        sentences(&said)
+            .into_iter()
+            .any(|s| spans(s, line).is_some())
+    });
+    let named = named.count();
+    (named == 0 || named == lines.len()) && AFFIRM.re().is_match(&said)
 }
 
 /// The person's whole message is a plain yes to Tamma's question asking permission to run or
@@ -323,6 +361,16 @@ static PURE_YES: Pattern = Pattern::new(
     r"(?i)^(?:yes|yep|yeah|yup|sure|ok|okay|confirmed|approved|agreed|correct|go ahead|sounds good|do it|please do|lgtm)(?:[\s,.!:-]+(?:yes|confirmed|approved|go ahead|please|do it|sounds good|lgtm|thanks|thank you|to (?:all|both)(?: of them)?|(?:confirmed )?all(?: \d+| of them| three| two)?|both))*[\s.!]*$",
 );
 
+/// Words that hedge, defer or qualify a reply: never a plain yes.
+static HEDGE: Pattern = Pattern::new(
+    r"(?i)\b(?:maybe|perhaps|later|only|just|but|however|actually|pause|unsure|not sure|probably|possibly|first|explain|why|what|how|hmm|hm|depends|rather|though|although|tomorrow|eventually)\b",
+);
+
+/// Words that say yes.
+static AFFIRM: Pattern = Pattern::new(
+    r"(?i)\b(?:yes|yep|yeah|yup|sure|ok|okay|confirm|confirmed|approve|approved|agreed|go ahead|go for it|do it|please do|sounds good|lgtm|proceed|fine|alright|all right)\b",
+);
+
 static ALL: Pattern = Pattern::new(r"(?i)\b(?:all|both)\b");
 
 /// A numbered item: `3)`, `3.` or `3:` at the start or after a space.
@@ -500,25 +548,55 @@ mod tests {
     #[test]
     fn a_two_sentence_ask_is_a_question_about_both_commands() {
         let asked = "Before the GRID-112 work can start, I need your OK on the two checks it will run after each change: npm run test and npm run lint. Can it use both? You can also press Approve and start on the card at the end of the chat.";
-        for words in [["npm", "run", "test"], ["npm", "run", "lint"]] {
-            assert!(asked_about(asked, &line(&words)));
-        }
-        assert!(!asked_about(asked, &line(&["npm", "run", "build"])));
-        assert!(!asked_about(
+        let (test, lint) = (line(&["npm", "run", "test"]), line(&["npm", "run", "lint"]));
+        let both = [test.clone(), lint.clone()];
+        assert!(asked_permission_for(asked, &both));
+        assert!(asked_permission_for(asked, std::slice::from_ref(&test)));
+        assert!(!asked_permission_for(
+            asked,
+            &[line(&["npm", "run", "build"])]
+        ));
+        // Named, but nothing asked; asked, but nothing named; an ask that is no permission.
+        for before in [
             "I will use npm run test and npm run lint.",
-            &line(&["npm", "run", "test"])
-        ));
-        assert!(!asked_about(
             "Can I start now?",
-            &line(&["npm", "run", "test"])
+            "Why did npm run test and npm run lint fail?",
+            "npm run test and npm run lint are set up. Do you want numbers first?",
+            "Should I not use npm run test and npm run lint?",
+            "Can it use npm run test? I will skip npm run lint.",
+        ] {
+            assert!(!asked_permission_for(before, &both), "{before}");
+        }
+        assert!(asked_permission_for(
+            "Can the work use `npm run test` and `npm run lint` to verify the changes?",
+            &both
         ));
-        assert!(!holds_doubt("Yes, go ahead and do it now."));
-        for doubt in [
+        for yes in [
+            "Yes, go ahead and do it now.",
+            "Yes, do it now.",
+            "Sure, go ahead and start now.",
+            "Go ahead and do it.",
+            "ok",
+            "Yes, use npm run test and npm run lint.",
+        ] {
+            assert!(reads_as_yes(yes, &both), "{yes}");
+        }
+        for no in [
+            "",
+            "   ",
+            "What does npm run lint do?",
+            "Maybe later",
+            "Yes, but run lint manually",
+            "Actually, let's check the code first",
+            "Yes, run npm run test",
+            "\"Can it use both?\" you asked?",
             "Yes, but not the tests.",
             "Only if they are fast.",
             "Don't.",
+            "Numbers first.",
+            "Thanks",
         ] {
-            assert!(holds_doubt(doubt), "{doubt}");
+            assert!(!reads_as_yes(no, &both), "{no}");
         }
     }
 

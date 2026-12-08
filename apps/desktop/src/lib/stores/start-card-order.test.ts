@@ -45,6 +45,46 @@ describe("the start card in the chat timeline", () => {
     expect(thread.filter((r) => r.id === "p1")).toHaveLength(1);
   });
 
+  it("stays below Tamma's reply in the daemon's real order, and replays to the same timeline", () => {
+    // The daemon records the card inside the turn, before the reply that asks about it.
+    const events = [
+      said("Please build GRID-112.", "you"),
+      ev("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "shop", proposalId: "p3", tool: "workflow.start", flowKind: "adl.issue-to-pr" }),
+      said("Before the GRID-112 work can start, I need your OK. Can it use both?"),
+    ];
+    const live = initialDaemonState();
+    applyStoredEvents(live, events, false, []);
+    expect(ids(live.threads["shop"])).toEqual([
+      "msg:Please build GRID-112.",
+      "msg:Before the GRID-112 work can start, I need your OK. Can it use both?",
+      "card:p3",
+    ]);
+    // Follow-up messages while it waits stay above it.
+    const more = [said("Yes, go ahead and do it now.", "you"), said("Starting.")];
+    applyStoredEvents(live, more, false, []);
+    expect(ids(live.threads["shop"]).at(-1)).toBe("card:p3");
+    // Approved: it reads "Tamma started work" below the latest message, once.
+    const started = ev("ORC.TOOL.COMPLETED", { projectId: "shop", proposalId: "p3", tool: "workflow.start", workflowId: "wf-3" });
+    applyStoredEvents(live, [started], false, []);
+    const expected = [
+      "msg:Please build GRID-112.",
+      "msg:Before the GRID-112 work can start, I need your OK. Can it use both?",
+      "msg:Yes, go ahead and do it now.",
+      "msg:Starting.",
+      "card:p3",
+    ];
+    expect(ids(live.threads["shop"])).toEqual(expected);
+    expect(live.threads["shop"]?.at(-1)).toMatchObject({ proposalId: null, label: "Tamma started work" });
+
+    // A reload replays the same events: the same timeline, no copies.
+    const all = [...events, ...more, started];
+    const reloaded = initialDaemonState();
+    applyStoredEvents(reloaded, all, true, []);
+    expect(ids(reloaded.threads["shop"])).toEqual(expected);
+    applyStoredEvents(reloaded, all, true, []);
+    expect(ids(reloaded.threads["shop"])).toEqual(expected);
+  });
+
   it("moves a dismissed card below the latest message too", () => {
     const state = initialDaemonState();
     applyStoredEvents(state, [

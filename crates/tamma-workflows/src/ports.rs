@@ -2554,7 +2554,11 @@ impl ChatModel for HubChat {
             .or_else(|| v["quota_fallback"]["note"].as_str())
             .filter(|n| !n.is_empty());
         if let Some(note) = note {
-            text = format!("{note}\n\n{text}");
+            text = if text.is_empty() {
+                note.to_owned()
+            } else {
+                format!("{note}\n\n{text}")
+            };
         }
         Ok(ChatReply {
             models: TurnModels::read(&v),

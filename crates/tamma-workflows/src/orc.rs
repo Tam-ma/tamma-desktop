@@ -2045,6 +2045,15 @@ impl Workflows {
             let Ok(argv) = serde_json::from_value::<Vec<String>>(argv.clone()) else {
                 return Ok(false);
             };
+            // Never over the person's own answer: a project with a confirmed command asks
+            // about another one.
+            let answered = match check {
+                StartCheck::Test => crate::test_command::confirmed_in(&config).is_some(),
+                StartCheck::Lint => crate::test_command::confirmed_lint_in(&config).is_some(),
+            };
+            if answered {
+                return Ok(false);
+            }
             self.read(|c| {
                 crate::test_command::check_runs_under_dial(
                     c,
@@ -2149,24 +2158,32 @@ impl Workflows {
         let Some(reply) = said.last() else {
             return Ok(false);
         };
-        if !reply.person
-            || !crate::test_command::is_local_person(&reply.author)
-            || reply.before.trim().is_empty()
-            || chat_confirm::holds_doubt(&reply.text)
-        {
+        if !reply.person || !crate::test_command::is_local_person(&reply.author) {
             return Ok(false);
         }
+        let mut lines = Vec::new();
         for check in unconfirmed {
             let command = match check {
                 StartCheck::Test => test.as_deref(),
                 StartCheck::Lint => lint.as_deref(),
             };
-            let Some(line) = command.and_then(chat_confirm::command_line) else {
+            let Some(command) = command else {
                 return Ok(false);
             };
-            if !chat_confirm::asked_about(&reply.before, &line) {
+            // A command the shell classifier reads as dangerous (a shell, elevation, network,
+            // secret or path outside the folder) is approved only on the card.
+            let safe = root.is_some_and(|(_, path)| {
+                crate::test_command::safe_to_confirm_in_chat(Path::new(path), command)
+            });
+            let Some(line) = chat_confirm::command_line(command).filter(|_| safe) else {
                 return Ok(false);
-            }
+            };
+            lines.push(line);
+        }
+        if !chat_confirm::asked_permission_for(&reply.before, &lines)
+            || !chat_confirm::reads_as_yes(&reply.text, &lines)
+        {
+            return Ok(false);
         }
         let has = |k: StartCheck| unconfirmed.contains(&k);
         let checks = crate::test_command::StartChecks::confirmed(

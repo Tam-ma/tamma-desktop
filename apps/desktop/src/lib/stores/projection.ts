@@ -81,6 +81,7 @@ import {
   recordRepoHygiene,
   recordCommitPush,
   recordRemoteRouteSelected,
+  placeNewRow,
   type DaemonState,
   type Effect,
 } from "./reducer";
@@ -964,7 +965,7 @@ export function pushThread(state: DaemonState, projectId: string, item: OrcItem)
   const thread = state.threads[projectId];
   const i = thread.findIndex((x) => x.id === item.id);
   if (i >= 0) thread[i] = item;
-  else thread.push(item);
+  else placeNewRow(thread, item);
 }
 
 /**
