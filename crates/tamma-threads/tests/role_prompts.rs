@@ -1,6 +1,6 @@
 //! The vendored SaaS role+action prompt store: resolution through Tamma-owned layers only
 //! (project override in Tamma's state → user folder → built-in action → `_system` → error),
-//! repository files ignored, rendering, the stage map, and the Settings → Agents → Prompts
+//! repository files ignored, rendering, the stage map, and the Settings → Automation → Prompts
 //! methods.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]

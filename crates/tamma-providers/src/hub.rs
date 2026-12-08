@@ -831,6 +831,7 @@ fn pin_error_reason(err: &ProviderError) -> String {
         ErrorKind::BudgetExceeded => "budget_denied",
         ErrorKind::RateLimited | ErrorKind::Unavailable => "unavailable",
         ErrorKind::ContextOverflow => "context_overflow",
+        ErrorKind::DiskFull => "disk_full",
         ErrorKind::Unsupported => "unsupported",
         ErrorKind::Cancelled
         | ErrorKind::CannotRun
@@ -1112,7 +1113,7 @@ pub struct RoleRanking {
 
 /// No account can do the work: none is registered (or none can run).
 fn no_ready_provider() -> HubError {
-    HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → Providers.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
+    HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → AI accounts.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
 }
 
 /// `provider.roles.set` params.
@@ -2248,7 +2249,7 @@ fn suspension(
         format!(
             "The prompt needs about {needed} tokens but the largest available model in chain \
              `{chain_id}` holds {largest}: shorten the prompt or rank a larger-window model by \
-             name in Settings → Agents → Roles."
+             name in Settings → AI accounts → Roles."
         )
     } else {
         match reason {
@@ -7067,7 +7068,7 @@ impl ProviderHub {
     /// Work roles (of `only`, or all) with a step that no saved chain routes for this project.
     /// Work that needs one of them must not start: see [`crate::roles::NEEDS_RANKING`].
     /// With no account at all there is nothing to rank: the work itself reports that no
-    /// account is ready (Settings → Providers → Accounts).
+    /// account is ready (Settings → AI accounts → Accounts).
     pub fn missing_rankings(
         &self,
         project_id: Option<&str>,
@@ -7917,7 +7918,7 @@ impl ProviderHub {
             .unwrap_or_else(|| estimate_tokens(&spec.input))
             .max(1);
         // No ranking is saved for this kind of work: never pick an account on the person's
-        // behalf. The caller asks (Settings → Agents → Roles).
+        // behalf. The caller asks (Settings → AI accounts → Roles).
         let ranking_error = (!spec.strict_pin)
             .then(|| self.ranking_error(&req))
             .flatten();
@@ -9432,7 +9433,10 @@ impl ProviderHub {
                     budget_excluded.insert(entry_key(&inst, &d.selection.model));
                     true
                 }
+                // A full disk is this computer's, not the account's: another account would
+                // hit the same disk. The turn stops with the typed `disk.full` outcome.
                 ErrorKind::ContextOverflow
+                | ErrorKind::DiskFull
                 | ErrorKind::InvalidRequest
                 | ErrorKind::Unsupported
                 | ErrorKind::Cancelled
@@ -9446,6 +9450,9 @@ impl ProviderHub {
             json!({
                 "workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": d.selection.model,
                 "attemptId": d.fence.attempt_id, "error": err, "failover": rotate,
+                // A full disk says what frees space: never a silent failure.
+                "diskFull": (err.kind == ErrorKind::DiskFull)
+                    .then(tamma_core::disk_full::outcome_json),
             }),
         )
         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())

@@ -13,13 +13,13 @@
   import { announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import { AUTONOMY_MAX, AUTONOMY_MIN } from "../../ipc/types";
-  import { affectedWorkflows, clampDial, effectSummary, latestChanges, nextUnlock, stepDial, ticksFor } from "../../policy/dial";
+  import { affectedWorkflows, clampDial, effectSummary, latestChanges, nextUnlock, shortList, stepDial, ticksFor } from "../../policy/dial";
   import { daemon } from "../../stores/daemon.svelte";
   import { tutorial } from "../../stores/tutorial.svelte";
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
 
-  // Mounted in the status bar (quick control) and in Settings → Agents → Autonomy.
+  // Mounted in the status bar (quick control) and in Settings → Automation → Autonomy.
   // Both read and write the same committed value; only the popover's open flag differs.
   let { surface = "status-bar" }: { surface?: "status-bar" | "settings" } = $props();
   let settingsOpen = $state(false);
@@ -34,6 +34,10 @@
   const shown = $derived(draft ?? committed);
   const catalog = $derived(daemon.state.actionCatalog);
   const ticks = $derived(ticksFor(catalog, shown));
+  const brief = (labels: readonly string[]): string => {
+    const { list, more } = shortList(labels);
+    return more ? i18n.t("dial.andMore", { list, count: more }) : list;
+  };
   const summary = $derived(effectSummary(catalog, shown));
   const next = $derived(nextUnlock(catalog, shown));
   const running = $derived(affectedWorkflows(daemon.state.projects));
@@ -158,25 +162,25 @@
       {:else}
         <p class="mt-3 rounded-lg bg-surface-2 px-2.5 py-2" data-testid="dial-effect">
           <span class="text-muted">{i18n.t("dial.at", { value: shown })}</span>
-          {summary.auto.length ? i18n.t("dial.autoList", { list: summary.auto.join(" · ") }) : i18n.t("dial.everyGate")}
-          {#if summary.escalate.length}<span class="text-muted"> — {i18n.t("dial.escalateList", { list: summary.escalate.join(" · ") })}</span>{/if}
+          {summary.auto.length ? i18n.t("dial.autoList", { list: brief(summary.auto) }) : i18n.t("dial.everyGate")}
+          {#if summary.escalate.length}<span class="text-muted"> — {i18n.t("dial.escalateList", { list: brief(summary.escalate) })}</span>{/if}
         </p>
         <ul class="mt-2 flex max-h-48 flex-col gap-1 overflow-y-auto" aria-label={i18n.t("dial.ticksLabel")}>
           {#each ticks as tk (tk.at)}
             <li class="flex items-center gap-2">
               <span class="w-7 shrink-0 font-mono tabular-nums text-muted">{tk.at}</span>
               <Icon name={tk.reached ? "checkCircle" : "circleDashed"} size={12} class="shrink-0 {tk.reached ? 'text-ok' : 'text-faint'}" />
-              <span class="min-w-0 flex-1 truncate">{tk.labels.join(" · ")}</span>
+              <span class="min-w-0 flex-1 truncate">{brief(tk.labels)}</span>
               <span class="shrink-0 font-mono text-2xs text-faint">{tk.actionClasses.join(", ")}</span>
             </li>
           {/each}
         </ul>
-        {#if next}<p class="mt-2 text-muted">{i18n.t("dial.next", { at: next.at, list: next.labels.join(" · ") })}</p>{/if}
+        {#if next}<p class="mt-2 text-muted">{i18n.t("dial.next", { at: next.at, list: brief(next.labels) })}</p>{/if}
         {#if summary.floor.length}
           <p class="mt-2 flex items-start gap-1.5 text-muted" data-testid="dial-floor">
             <Icon name="lock" size={13} class="mt-px shrink-0" />
             <span>
-              {i18n.t("dial.floor", { list: summary.floor.join(" · ") })}
+              {i18n.t("dial.floor", { list: brief(summary.floor) })}
               <span class="block font-mono text-2xs text-faint">{summary.floorEntries.map((f) => f.actionClass).join(", ")}</span>
             </span>
           </p>
@@ -206,7 +210,7 @@
       {/if}
       {#if error || daemon.policyReadError}<p class="mt-2 text-danger" role="alert">{error ?? daemon.policyReadError}</p>{/if}
       {#if surface !== "settings"}
-        <button type="button" class="btn btn-sm btn-ghost mt-1" data-testid="dial-open-settings" onclick={() => { ui.dialOpen = false; ui.showSettings("agents", "autonomy"); }}><Icon name="settings" size={13} />Open in Settings</button>
+        <button type="button" class="btn btn-sm btn-ghost mt-1" data-testid="dial-open-settings" onclick={() => { ui.dialOpen = false; ui.showSettings("automation", "autonomy"); }}><Icon name="settings" size={13} />Open in Settings</button>
       {/if}
     </Popover.Content>
   </Popover.Portal>

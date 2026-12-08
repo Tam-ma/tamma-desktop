@@ -120,6 +120,7 @@
 "This work was rejected in review. Send new instructions to try again." = "رُفض هذا العمل في المراجعة. أرسل تعليمات جديدة لتحاول مجددًا.";
 "The last step may have changed files on your computer. Check the work on your computer before continuing." = "ربما غيّرت الخطوة الأخيرة ملفات على جهاز الكمبيوتر. راجع العمل على جهاز الكمبيوتر قبل المتابعة.";
 "Tamma could not prepare this work's folder. Open Tamma on your computer to check the project." = "تعذّر على تامّا تجهيز مجلد هذا العمل. افتح تامّا على جهاز الكمبيوتر لمراجعة المشروع.";
+"Your computer's disk is full. Open Tamma on your computer and use Free space in Settings → Storage, then continue this work." = "امتلأ قرص جهاز الكمبيوتر. افتح تامّا على جهاز الكمبيوتر واستخدم «تحرير مساحة» في الإعدادات ← التخزين، ثم تابع هذا العمل.";
 "Your project's rules changed, so this work waits for you. Open Tamma on your computer to review it." = "تغيّرت قواعد مشروعك، لذا ينتظرك هذا العمل. افتح تامّا على جهاز الكمبيوتر لمراجعته.";
 "Automation is off until you finish the automation tutorial on your computer. Send a message to continue." = "الأتمتة متوقفة حتى تُكمل درس الأتمتة على جهاز الكمبيوتر. أرسل رسالة للمتابعة.";
 "Your computer is out of reach. Check your connection and open Tamma on your computer." = "تعذّر الاتصال بجهاز الكمبيوتر. تحقّق من اتصالك وافتح تامّا على جهاز الكمبيوتر.";

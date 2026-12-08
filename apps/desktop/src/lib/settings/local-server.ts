@@ -1,5 +1,5 @@
 /**
- * Settings → Agents → Sites and secrets: local servers (action `net.listen.local`), on by default
+ * Settings → Automation → Sites and secrets: local servers (action `net.listen.local`), on by default
  * and never asked, and what this computer's sandbox gives them.
  *
  * `host_loopback` (macOS): commands share this computer's loopback; while a server is up it can

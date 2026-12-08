@@ -16,7 +16,7 @@ it("takes the dashboard's switching shortcut directly to the provider fallback s
   Object.assign(daemon.state, initialDaemonState());
   render(ProvidersDashboard);
   await fireEvent.click(screen.getByRole("button", { name: "What happens when one runs out" }));
-  expect(ui.settingsSection).toBe("providers");
+  expect(ui.settingsSection).toBe("ai-accounts");
   expect(ui.settingsPage).toBe("fallback");
 });
 it("returns to chat on Escape inside the view and keeps unrelated outside key events local", async () => {

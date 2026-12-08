@@ -636,8 +636,12 @@ pub fn classify_text(text: &str) -> ProviderError {
     let t = text.to_ascii_lowercase();
     let hit_your_limit = t.contains("hit your") && t.contains("limit") && !t.contains("rate limit");
     let plan_limit = hit_your_limit || t.contains("usage limit");
-    // Context overflow first: "You've hit your context limit" is not a plan limit.
-    let kind = if t.contains("prompt is too long")
+    // A full disk first: a tool that can't write says so whatever else its text mentions,
+    // and another account would hit the same disk.
+    // Context overflow next: "You've hit your context limit" is not a plan limit.
+    let kind = if tamma_core::disk_full::mentions_no_space(text) {
+        ErrorKind::DiskFull
+    } else if t.contains("prompt is too long")
         || t.contains("context length")
         || t.contains("context window")
         || t.contains("context limit")
@@ -1485,6 +1489,28 @@ mod tests {
             "result": "You've hit your weekly limit"});
         assert!(claude_result_after(&v, true).is_ok());
         assert!(claude_result_after(&v, false).is_err());
+    }
+
+    #[test]
+    fn a_full_disk_is_the_typed_disk_full_kind_whatever_else_the_text_says() {
+        for text in [
+            "error: failed to write target/debug/deps/x.rlib: No space left on device (os error 28)",
+            "npm ERR! code ENOSPC",
+            "Error: ENOSPC: no space left on device, write",
+            // Words of other kinds in the same text don't hide it: the disk is full.
+            "rate limit: no space left on device",
+            "There is not enough space on the disk. (os error 112)",
+        ] {
+            assert_eq!(classify_text(text).kind, ErrorKind::DiskFull, "{text}");
+        }
+        assert_ne!(
+            classify_text("429 too many requests").kind,
+            ErrorKind::DiskFull
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorKind::DiskFull).unwrap(),
+            serde_json::json!("disk_full")
+        );
     }
 
     #[test]

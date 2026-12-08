@@ -44,6 +44,7 @@ import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTit
 import { readEscalation } from "../lawh/escalation";
 import { readNotDoneOpenWork } from "../workflows/not-done";
 import { i18n } from "../i18n/i18n.svelte";
+import { builtInLevels } from "../policy/custom-levels";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
@@ -135,6 +136,10 @@ const TEST_COMMAND_RETRY_MS = [0, 1_000, 3_000];
 
 export class DaemonStore {
   policyReadError = $state<string | null>(null);
+  /** When Tamma dropped saved per-action custom levels (drives a notice until dismissed). */
+  customLevelsRemovedAt = $state<string | null>(null);
+  /** Every action's built-in level (`built_in_levels` on `governance.dial.get`). */
+  builtInLevels = $state<ActionClassThreshold[]>([]);
   /** Private "Needs you" secret cards (metadata only; values never come back). */
   secretRequests = $state<SecretRequestItem[]>([]);
   /** Cards whose save failed, kept with the message until the person dismisses them. */
@@ -1273,6 +1278,12 @@ export class DaemonStore {
     }
     this.policyReadError = null;
     this.state.autonomy = value;
+    // Every action's built-in level, for Settings → Automation → Autonomy (the dial keeps the
+    // short `dial_summary` list above).
+    const builtIn = builtInLevels(raw["built_in_levels"]);
+    if (builtIn.length > 0) this.builtInLevels = builtIn;
+    const removedAt = raw["custom_levels_removed_at"];
+    this.customLevelsRemovedAt = typeof removedAt === "string" && removedAt ? removedAt : null;
     return value;
   }
 
@@ -1892,6 +1903,7 @@ export class DaemonStore {
     const saved: string[] = [];
     try {
       if (changedSwitching) {
+        // Switching settings only: never resends rankings.
         await this.call({
           op: "routing_switching_set",
           expected_revision: revision,
@@ -1899,7 +1911,7 @@ export class DaemonStore {
           within_tier: config.switching.autoWithinTier,
           switch_back: config.switching.autoReturnOnRecovery,
         });
-        saved.push(i18n.t("routing.order"));
+        saved.push(i18n.t("settings.switchingSaved"));
       }
       if (config.autonomy !== this.state.autonomy) {
         await this.setAutonomy(config.autonomy, "settings");

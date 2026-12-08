@@ -5,7 +5,7 @@ fn configured_peer_route_and_epoch_are_used_to_seal_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (host, _) = open_host(dir.path(), Some("fixture"));
     let peer = DeviceKeys::generate();
-    pair_desktop(&host, &peer, "fixture", &host.host_id().unwrap(), "fixture").unwrap();
+    pair_desktop(&host, &peer, "fixture", "host-remote-0001", "fixture").unwrap();
     let secret = tamma_saqr::util::random_bytes::<32>();
     let route = "ws://127.0.0.1:9/saqr";
     host.call("device.peer.configure",json!({"deviceId":peer.device_id,"peerRoute":route,"envelopeEpoch":7,"envelopeSecret":b64url(&secret)})).unwrap();
@@ -35,7 +35,7 @@ fn rejected_peer_configuration_keeps_previous_route() {
     let dir = tempfile::tempdir().unwrap();
     let (host, _) = open_host(dir.path(), Some("fixture"));
     let peer = DeviceKeys::generate();
-    pair_desktop(&host, &peer, "fixture", &host.host_id().unwrap(), "fixture").unwrap();
+    pair_desktop(&host, &peer, "fixture", "host-remote-0001", "fixture").unwrap();
     let read = || {
         host.verify_same_user_peer(&peer.device_id, Some(&account_subject("fixture")))
             .unwrap()
@@ -59,7 +59,7 @@ fn direct_peer_setters_update_the_route_and_epoch_used_by_delivery() {
     ] {
         assert_eq!(err.code, "DEVICE.UNKNOWN");
     }
-    pair_desktop(&host, &peer, "fixture", &host.host_id().unwrap(), "fixture").unwrap();
+    pair_desktop(&host, &peer, "fixture", "host-remote-0001", "fixture").unwrap();
     let route = "wss://fixture.invalid/peer";
     host.set_peer_route(&peer.device_id, Some(route)).unwrap();
     host.store_peer_envelope_secret(&peer.device_id, 4, &secret)

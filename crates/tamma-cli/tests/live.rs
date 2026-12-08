@@ -229,32 +229,9 @@ async fn dial_accounts_and_threads() {
     assert_eq!(gov["value"], 92);
     let st2 = tamma_async(home.path(), &["status", "--json"]).await;
     assert_eq!(stdout_json(&st2)["autonomy"]["value"], 92);
-    let (st, raw) = tamma_pty_async(
-        home.path(),
-        &["dial", "75", "--document-type", "plan", "--json"],
-        &[],
-        "",
-        "",
-    )
-    .await;
-    assert_eq!(st, 0, "{raw}");
-    let v = pty_json(&raw);
-    assert_eq!(v["pending"], true);
-    g.call(
-        "task.respond",
-        json!({
-            "task_id": v["taskId"].as_str().unwrap(),
-            "expected_revision": v["revision"].as_i64().unwrap(),
-            "command_id": tamma_core::CommandId::generate().to_string(),
-            "response": "accept",
-        }),
-    )
-    .await
-    .unwrap();
-    let plan = tamma_async(home.path(), &["dial", "--document-type", "plan", "--json"]).await;
-    assert_eq!(stdout_json(&plan)["autonomy"]["value"], 75);
-    assert_eq!(stdout_json(&plan)["autonomy"]["documentType"], "plan");
-    // Per-document override does not change the global value…
+    // Per-document levels were removed: the flag is refused.
+    let out = tamma_async(home.path(), &["dial", "--document-type", "plan", "--json"]).await;
+    assert!(!out.status.success());
     let out = tamma_async(home.path(), &["dial"]).await;
     let human = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
@@ -263,9 +240,6 @@ async fn dial_accounts_and_threads() {
     );
     // The always-escalate floor is displayed and never lowered by the dial.
     assert!(human.contains("always-escalate floors"), "{human}");
-    // …and other document types fall back to it.
-    let out = tamma_async(home.path(), &["dial", "--document-type", "adr", "--json"]).await;
-    assert_eq!(stdout_json(&out)["autonomy"]["value"], 92);
 
     let out = tamma_async(home.path(), &["accounts", "--usage", "--json"]).await;
     let v = stdout_json(&out);
@@ -474,9 +448,24 @@ async fn subscription_streams_and_recovers() {
     )
     .await
     .unwrap();
+    // The worker's cursor is the high water of the last batch it delivered; track it, so the
+    // resumed sync can be checked against what was really seen.
+    let delivered = std::cell::Cell::new(tamma_core::Seq::default());
+    let track = |e: &NetEvent| {
+        if let NetEvent::Events { high_water, .. }
+        | NetEvent::Sync(SyncResponse::Delta { high_water, .. }) = e
+        {
+            delivered.set(delivered.get().max(*high_water));
+        }
+    };
     let mut delta_seen = false;
     while !delta_seen {
-        match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Events { .. })).await {
+        let ev = next_event(&mut ev_rx, |e| {
+            track(e);
+            matches!(e, NetEvent::Events { .. })
+        })
+        .await;
+        match ev {
             NetEvent::Events { events, .. } => {
                 delta_seen |= events
                     .iter()
@@ -486,15 +475,30 @@ async fn subscription_streams_and_recovers() {
         }
     }
 
-    // Daemon goes away → Reconnecting; a new daemon on the same root → resubscribed.
+    // Daemon goes away → Reconnecting; a new daemon on the same root → resubscribed. Batches
+    // still queued before the drop are delivered first, so they count as seen.
     drop(c);
     daemon.shutdown().await;
-    next_event(&mut ev_rx, |e| matches!(e, NetEvent::Reconnecting { .. })).await;
+    next_event(&mut ev_rx, |e| {
+        track(e);
+        matches!(e, NetEvent::Reconnecting { .. })
+    })
+    .await;
+    let seen = delivered.get();
     let daemon = home.start().await;
     next_event(&mut ev_rx, |e| matches!(e, NetEvent::Connected { .. })).await;
     match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Sync(_))).await {
-        // Resumed from the cursor: nothing was missed, nothing is replayed twice.
-        NetEvent::Sync(SyncResponse::Delta { events, .. }) => assert!(events.is_empty()),
+        // Resumed from the cursor, not from scratch: nothing already delivered is replayed.
+        // Events the daemon itself recorded after the last delivered batch (while it shut down
+        // or started again) were missed while disconnected, so they are in the delta, in order.
+        NetEvent::Sync(SyncResponse::Delta { events, high_water }) => {
+            assert!(
+                events.iter().all(|e| e.seq > seen),
+                "replayed an event at or before {seen:?}: {events:?}"
+            );
+            assert!(events.windows(2).all(|w| w[0].seq < w[1].seq), "{events:?}");
+            assert!(high_water >= seen);
+        }
         other => panic!("{other:?}"),
     }
     let mut c = client(&daemon).await;
@@ -505,9 +509,15 @@ async fn subscription_streams_and_recovers() {
         json!([]),
     )
     .await;
-    match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Events { .. })).await {
-        NetEvent::Events { events, .. } => assert_eq!(events[0].payload["line"], "after restart"),
-        other => panic!("{other:?}"),
+    // The new daemon may record its own events first; the live stream carries ours.
+    let mut live_seen = false;
+    while !live_seen {
+        match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Events { .. })).await {
+            NetEvent::Events { events, .. } => {
+                live_seen = events.iter().any(|e| e.payload["line"] == "after restart");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     drop(cmd_tx);
@@ -581,6 +591,13 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
+/// The end of the daemon's own (redacted) log, so a start that never became ready says why.
+fn daemon_log_tail(root: &tamma_core::StateRoot) -> String {
+    let log = std::fs::read_to_string(root.log_path()).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(40)..].join("\n")
+}
+
 /// Auto-bootstrap: the single `tamma` binary spawns its embedded daemon entry mode, clients
 /// converge on it, and `daemon stop` drains it.
 #[test]
@@ -615,7 +632,14 @@ fn bootstrap_start_status_stop() {
         .env_remove("TAMMA_NO_BOOTSTRAP")
         .output()
         .unwrap();
-    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        code(&out),
+        0,
+        "stdout: {}\nstderr: {}\ndaemon log:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        daemon_log_tail(&home.root),
+    );
     assert_eq!(stdout_json(&out)["daemon"]["bootstrapped"], true);
     // …but never when disabled.
     let out = tamma(home.path(), &["daemon", "stop"]);
@@ -723,7 +747,7 @@ async fn untrusted_payloads_are_redacted_and_escaped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ready_daemon_and_policy_reader_observe_the_written_dial() {
     use tamma_cli::{
-        model::{read_dial, set_dial, Dial},
+        model::{read_dial, Dial},
         session::wait_for_daemon,
     };
     let home = Home::new();
@@ -731,14 +755,20 @@ async fn ready_daemon_and_policy_reader_observe_the_written_dial() {
     let daemon = home.start().await;
     let mut reader = wait_for_daemon(&home.root, Duration::ZERO).await.unwrap();
     assert_eq!(
-        read_dial(&mut reader.client, None).await.unwrap().value,
+        read_dial(&mut reader.client).await.unwrap().value,
         Dial::default_value().value
     );
     let mut writer = client(&daemon).await;
-    set_dial(&mut writer, 55, None).await.unwrap();
-    assert_eq!(read_dial(&mut reader.client, None).await.unwrap().value, 55);
-    assert!(set_dial(&mut writer, 101, None).await.is_err());
-    assert_eq!(read_dial(&mut reader.client, None).await.unwrap().value, 55);
+    writer
+        .call("governance.dial.set", json!({"value": 55}))
+        .await
+        .unwrap();
+    assert_eq!(read_dial(&mut reader.client).await.unwrap().value, 55);
+    assert!(writer
+        .call("governance.dial.set", json!({"value": 101}))
+        .await
+        .is_err());
+    assert_eq!(read_dial(&mut reader.client).await.unwrap().value, 55);
     daemon.shutdown().await;
 }
 

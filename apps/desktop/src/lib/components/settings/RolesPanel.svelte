@@ -1,5 +1,5 @@
 <!--
-  Settings → Agents → Roles. One card per kind of work, each an ordered list of accounts
+  Settings → AI accounts → Roles. One card per kind of work, each an ordered list of accounts
   and models. The first one that can take the work does it; the next takes over when it runs
   out of quota, is signed out or keeps failing. Reorder by dragging or with the arrow keys
   (Home / End jump to the ends). Each entry's model is changed in place with its own picker;

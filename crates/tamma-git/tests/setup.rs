@@ -51,7 +51,8 @@ fn fx(plan: SetupPlan) -> Fx {
             assert_eq!(root, expected_root);
             plan.clone()
         }),
-        Arc::new(move |_, status| sink.lock().unwrap().push(status)),
+        // A failed assertion elsewhere never poisons this for the setup thread.
+        Arc::new(move |_, status| sink.lock().unwrap_or_else(|p| p.into_inner()).push(status)),
     );
     Fx {
         _tmp: tmp,
@@ -62,6 +63,11 @@ fn fx(plan: SetupPlan) -> Fx {
 }
 
 impl Fx {
+    /// The statuses the hook was told so far (a copy, so no lock is held while asserting).
+    fn seen(&self) -> Vec<SetupStatus> {
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     fn create(&self, wf: &str) -> tamma_git::WorktreeRecord {
         self.ws
             .create(&CreateRequest {
@@ -124,7 +130,7 @@ fn setup_runs_on_create_with_tamma_env_and_without_parent_secrets() {
         fx.ws.get(&rec.worktree_id).unwrap().setup,
         Some(SetupStatus::Started)
     );
-    assert_eq!(*fx.seen.lock().unwrap(), [SetupStatus::Started]);
+    assert_eq!(fx.seen(), [SetupStatus::Started]);
 }
 
 #[test]
@@ -136,7 +142,7 @@ fn no_script_is_recorded() {
         fx.ws.get(&rec.worktree_id).unwrap().setup,
         Some(SetupStatus::NoScript)
     );
-    assert_eq!(*fx.seen.lock().unwrap(), [SetupStatus::NoScript]);
+    assert_eq!(fx.seen(), [SetupStatus::NoScript]);
 }
 
 #[test]
@@ -180,16 +186,15 @@ fn failing_script_is_failed_and_the_worktree_is_kept() {
             ));
         }
     }
-    wait_for("failed status", || {
-        fx.ws.get(&rec.worktree_id).unwrap().setup == Some(SetupStatus::Failed)
+    // The record is saved first and the hook told after, so wait for the hook's report.
+    wait_for("failed status reported", || {
+        fx.seen().contains(&SetupStatus::Failed)
     });
     let after = fx.ws.get(&rec.worktree_id).unwrap();
+    assert_eq!(after.setup, Some(SetupStatus::Failed));
     assert_eq!(after.ownership_state, Ownership::Active);
     assert!(after.worktree_path.join("README.md").is_file());
-    assert_eq!(
-        *fx.seen.lock().unwrap(),
-        [SetupStatus::Started, SetupStatus::Failed]
-    );
+    assert_eq!(fx.seen(), [SetupStatus::Started, SetupStatus::Failed]);
 }
 
 #[test]
@@ -239,7 +244,7 @@ fn removing_a_worktree_stops_its_running_setup() {
     // The watcher neither recreates the log nor reports on a removed worktree.
     std::thread::sleep(Duration::from_millis(600));
     assert!(!fx.ws.setup_log_path(&rec.worktree_id).exists());
-    assert_eq!(*fx.seen.lock().unwrap(), [SetupStatus::Started]);
+    assert_eq!(fx.seen(), [SetupStatus::Started]);
 }
 
 #[test]

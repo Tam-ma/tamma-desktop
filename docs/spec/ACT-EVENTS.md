@@ -330,10 +330,11 @@ sums up the whole clear.
 |---|---|
 | `op` | `removed` (a file, folder or worktree checkout), `emptied` (a folder kept, its contents gone: a tool's cache) or `truncated` (a log emptied in place) |
 | `path` | The item, relative to Tamma's folder (else the home folder as `~`, other absolute paths redacted): `shown_path` |
+| `category` | Instead of `path`, for a build cache (`cache.clear.rebuildable`, `cache.clear.package_global`): `cargo_target`, `node_modules`, `web_build`, `cargo_shared_build`, `xcode_derived_data`, `cargo_registry`, `pnpm_store` or `gradle_caches`. A build cache's events never carry a path |
 | `bytes`, `files` | What it freed, measured before and after; for an item that failed part way, what did go |
 | `status` | `ok`, `partial` (failed after freeing some) or `failed` (freed nothing: refused, or a worktree with uncommitted work) |
 
-Gate fields: `actionId` is the clear's action (`storage.clear.logs`, …), `level` its effective
+Gate fields: `actionId` is the clear's action (`storage.clear.logs`, `cache.clear.rebuildable`, …), `level` its effective
 level (`null` when the policy couldn't be read), `decision` `asked` (the person confirmed the
 preview in Tamma Desktop) or `auto` (the autonomy policy ran it), and `decidedBy` `tamma`. An
 item the gates keep (its run came back, an agent started) isn't acted on and records nothing.

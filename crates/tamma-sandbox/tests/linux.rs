@@ -1001,9 +1001,12 @@ fn a_turns_commands_share_their_own_network() {
     // Command 1: a server that answers one client, on a port the kernel picks.
     std::fs::write(
         fx.run.join("server.py"),
-        "import socket\n\
+        // The port is written under another name and renamed into place, so the test never
+        // reads a file that exists but is still empty.
+        "import os, socket\n\
          s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n\
-         open('port', 'w').write(str(s.getsockname()[1]))\n\
+         with open('port.tmp', 'w') as f: f.write(str(s.getsockname()[1]))\n\
+         os.rename('port.tmp', 'port')\n\
          a, _ = s.accept(); a.sendall(b'hello')\n",
     )
     .unwrap();
@@ -1092,9 +1095,12 @@ fn two_turns_networks_do_not_reach_each_other() {
     };
     std::fs::write(
         fx.run.join("server2.py"),
-        "import socket\n\
+        // The port is written under another name and renamed into place, so the test never
+        // reads a file that exists but is still empty.
+        "import os, socket\n\
          s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n\
-         open('port2', 'w').write(str(s.getsockname()[1]))\n\
+         with open('port2.tmp', 'w') as f: f.write(str(s.getsockname()[1]))\n\
+         os.rename('port2.tmp', 'port2')\n\
          a, _ = s.accept(); a.sendall(b'hello')\n",
     )
     .unwrap();

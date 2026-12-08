@@ -196,7 +196,8 @@ describe("status bar provider health", () => {
     await userEvent.click(screen.getByTestId("provider-health"));
     await userEvent.click(await screen.findByTestId("provider-health-settings"));
     expect(ui.settingsOpen).toBe(true);
-    expect(ui.settingsSection).toBe("providers");
+    expect(ui.settingsSection).toBe("ai-accounts");
+    expect(ui.settingsPage).toBe("accounts");
   });
 
   it("re-reads the limits when opened, at most every half minute", async () => {
