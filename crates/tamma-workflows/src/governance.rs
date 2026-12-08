@@ -1116,10 +1116,16 @@ mod tests {
         let with_unused_override = environment_facts(&policy, false, true, true);
         assert_eq!(with_unused_override, unsandboxed);
 
-        // Tutorial gate forces dial 0 so every category asks.
+        // Tutorial gate forces dial 0: every category asks but reading files in the run
+        // folder, which is level 0 and never asks (owner's rule: reads are level 0).
         let gated = crate::policy::tutorial_gated(policy);
         let gated_facts = environment_facts(&gated, true, true, true);
-        assert!(gated_facts.automated_labels().is_empty());
-        assert!(gated_facts.render().contains("Runs automatically: none."));
+        assert_eq!(
+            gated_facts.automated_labels(),
+            ["reading files in the run folder"]
+        );
+        assert!(gated_facts
+            .render()
+            .contains("Runs automatically: reading files in the run folder."));
     }
 }

@@ -954,10 +954,9 @@ fn tabby_currency_lines_map_to_their_actions() {
 }
 
 /// A short id names whatever git resolves it to: a branch named like the short id wins over
-/// the id, so `git diff <short>` reads the branch's commit. That commit is still the project's
-/// own history, and reading it is a read (owner's rule, gridcalc v0.1.54: reads are level 0,
-/// whichever step made the commit). What its patch would show is still checked: a secret file
-/// on that branch asks.
+/// the id, so `git diff <short>` names the branch's commit. A commit in `HEAD`'s history is
+/// read like any other read (owner's rule, gridcalc v0.1.54: reads are level 0); a branch off
+/// that history is not the run's, and it is held, as is a secret file on it.
 #[test]
 fn a_branch_named_like_a_short_id_is_read_as_that_commit() {
     let run = Run::new("shortref");
@@ -976,8 +975,10 @@ fn a_branch_named_like_a_short_id_is_read_as_that_commit() {
     git(&run.project, &["add", "-f", ".env"]);
     git(&run.project, &["commit", "-qam", "outside the run"]);
     git(&run.project, &["branch", &run.base[..8], "side"]);
+    // The name now resolves to `side`'s commit, off `HEAD`'s history and not a checkpoint:
+    // not the run's history, so it is held (as #660 holds it), secret or not.
     for policy in [&edits, &run.policy(CHECKS)] {
-        assert!(!run.decide(policy, &bash(&line)).1, "{line}");
+        assert!(run.decide(policy, &bash(&line)).1, "{line}");
         let secret = run.fill("cd '{WT}' && git diff {SHA8} -- .env");
         assert!(run.decide(policy, &bash(&secret)).1, "{secret}");
         let blob = run.fill("cd '{WT}' && git show {SHA8}:.env");
