@@ -398,6 +398,9 @@ const RETRY_SCOPE: &str = "requirements.retry";
 /// requirements run): the document's own copy is cleared once the writer applies it, but the
 /// change stays part of the request, and its asked items.
 const CHANGES_SCOPE: &str = "requirements.changes";
+/// How many times a run's approval was answered with its late messages (see
+/// [`MAX_LATE_CHANGES`]).
+const LATE_SCOPE: &str = "requirements.late";
 
 /// The changes the person asked for at approval of requirements run `run_id`, oldest first.
 fn changes(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
@@ -530,7 +533,7 @@ fn asked_sources(
             text: data.request.clone(),
         });
     }
-    for round in &data.answers {
+    for (n, round) in data.answers.iter().enumerate() {
         for a in &round.answers {
             out.push(Source {
                 id: format!("{}:{}", row.run_id, a.question_id),
@@ -539,8 +542,13 @@ fn asked_sources(
             });
         }
         if let Some(note) = &round.note {
+            // Several busy notes can share a round: each keeps its own id.
             out.push(Source {
-                id: format!("{}:r{}:note", row.run_id, round.round),
+                id: if round.busy {
+                    format!("{}:r{}:note{n}", row.run_id, round.round)
+                } else {
+                    format!("{}:r{}:note", row.run_id, round.round)
+                },
                 kind: SourceKind::Answer,
                 text: note.clone(),
             });
@@ -1317,18 +1325,30 @@ impl Workflows {
                             .is_some_and(|d| !stages::open_points(d).is_empty());
                     // A message the person routed as an answer after the document was written:
                     // the document is written again with it, never shown without it.
-                    let late = fresh
+                    // At most MAX_LATE_CHANGES times per run; after that the person sees the
+                    // document, told that a message may be missing from it.
+                    let unwritten = fresh
                         && row.stage == APPROVE
                         && data.answers.iter().any(|r| r.unwritten);
-                    let automated = !late
+                    let late_used = if unwritten {
+                        crate::inputs::kept(tx, LATE_SCOPE, run_id)?
+                            .and_then(|v| v["count"].as_u64())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES);
+                    let automated = !unwritten
                         && row.engine == "local"
                         && row.stage == APPROVE
                         && !on_assumptions
                         && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?.automated;
                     if fresh {
-                        event(tx, "REQUIREMENTS.RUN.WAITING", &row, json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated}))?;
+                        event(tx, "REQUIREMENTS.RUN.WAITING", &row, json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated || late}))?;
                         let note = if late {
                             "Your message arrived after Tamma wrote the requirements; Tamma writes them again with it.".into()
+                        } else if unwritten {
+                            "Tamma wrote the requirements, but a message you sent while it wrote them may be missing. Check them, then approve the requirements or ask for a change.".into()
                         } else if row.stage == ASK {
                             if questions == 1 {
                                 format!("Tamma has a question before planning (round {}).", row.round)
@@ -1344,15 +1364,28 @@ impl Workflows {
                         };
                         thread_note(tx, &row, &note, &now)?;
                     }
-                    if late {
-                        for round in &mut data.answers {
-                            round.unwritten = false;
+                    if unwritten {
+                        // The late messages, as the change the writer applies.
+                        let notes: Vec<String> = data
+                            .answers
+                            .iter_mut()
+                            .filter_map(|r| std::mem::take(&mut r.unwritten).then(|| r.note.clone()).flatten())
+                            .collect();
+                        if late {
+                            crate::inputs::keep(tx, LATE_SCOPE, run_id, &json!({"count": late_used + 1}))?;
+                            let change = match data.change_request.take() {
+                                Some(c) if !c.trim().is_empty() => format!("{c}\n{}", notes.join("\n")),
+                                _ => notes.join("\n"),
+                            };
+                            data.change_request = Some(clip(&change, MAX_ANSWER_CHARS));
+                            row.phase = phase::RESPOND.into();
+                            row.pending_choice = Some(policy::CHOICE_CHANGE.into());
+                            row.choice_at_ms = Some(now_ms);
+                            // Nobody clicked the approval card: no person's wait to count, and
+                            // no computer answered it.
+                            row.answered_on_device_id = None;
+                            event(tx, "REQUIREMENTS.RUN.ANSWERED", &row, json!({"waitId": wait_id, "choice": policy::CHOICE_CHANGE, "answeredBy": "late_answer", "answers": 0, "late": true}))?;
                         }
-                        row.phase = phase::RESPOND.into();
-                        row.pending_choice = Some(policy::CHOICE_CHANGE.into());
-                        row.choice_at_ms = Some(now_ms);
-                        row.answered_by = Some("person".into());
-                        event(tx, "REQUIREMENTS.RUN.ANSWERED", &row, json!({"waitId": wait_id, "choice": policy::CHOICE_CHANGE, "answeredBy": "person", "answers": 0, "late": true}))?;
                     }
                     if automated {
                         row.phase = phase::RESPOND.into();
@@ -2350,6 +2383,16 @@ impl Workflows {
                 if row.phase == phase::HUMAN && row.wait.is_some() {
                     return Ok(Some(row));
                 }
+                // The approval is on its way: the run ends with the approved document, so the
+                // message stays held for the person to send again.
+                if row.phase == phase::RESPOND
+                    && row.stage == APPROVE
+                    && row.pending_choice.as_deref() == Some(policy::CHOICE_APPROVE)
+                {
+                    return Err(WorkflowError::conflict(
+                        "The requirements are being approved. Your message is kept; send it as a change once they are.",
+                    ));
+                }
                 let mut data = store::data(tx, &row.run_id)?;
                 if !take_held(&mut data, message_id) {
                     return Err(held_gone());
@@ -2420,6 +2463,10 @@ enum StageRun {
     /// The answers grew while the document was written: write it again.
     Again,
 }
+
+/// How often a run's approval is answered on its own with messages that arrived after the
+/// document was written, so the document is written again with them.
+const MAX_LATE_CHANGES: u32 = 1;
 
 /// How often a held answer looks at the run again when it reached a wait meanwhile.
 const MAX_ROUTE_ATTEMPTS: u32 = 3;

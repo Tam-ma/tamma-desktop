@@ -3284,45 +3284,118 @@ fn an_answer_routed_while_the_document_is_written_is_in_the_document_the_person_
     }
 }
 
-/// A flood of answers while the document is written cannot keep the writer busy forever: the
-/// drive writes again a bounded number of times, and what is still unwritten is written once
-/// more before the approval reaches the person.
+/// A flood of answers while the document is written cannot keep the writer busy: one drive
+/// writes again at most twice in place, and the approval is answered with the late messages
+/// once per run; after that the person sees the document, however many messages arrive.
 #[test]
 fn answers_that_keep_arriving_while_the_document_is_written_rewrite_it_a_bounded_number_of_times() {
+    for flood in [6u32, 20] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = Arc::new(open(&h, &model, None, 3));
+        set_dial(&wf, 0);
+        // Every write turn sees a new message arrive.
+        fn arm(model: &Arc<Model>, wf: &Arc<Workflows>, left: u32) {
+            if left == 0 {
+                return;
+            }
+            let (weak, m) = (Arc::downgrade(wf), Arc::downgrade(model));
+            model.on_write.set(move || {
+                let (wf, model) = (weak.upgrade().unwrap(), m.upgrade().unwrap());
+                let run = open_run_id(&wf);
+                route_held_text(&wf, &run, &format!("Late remark number {left}."));
+                arm(&model, &wf, left - 1);
+            });
+        }
+        arm(&model, &wf, flood);
+        let (_, run) = start(&wf, "Let people export invoices");
+        let writes = write_prompts(&model).len();
+        // 3 writes in place, then 1 more after the one late change: whatever the flood.
+        assert_eq!(writes, 4, "flood {flood}");
+        let late: Vec<_> = events(&h, "REQUIREMENTS.RUN.ANSWERED")
+            .into_iter()
+            .filter(|e| e.payload["late"] == true)
+            .collect();
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert_eq!(late[0].payload["answeredBy"], "late_answer");
+        // The person now sees the document, told a message may be missing from it.
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "approve", "{r}");
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+        // Every message is kept with the answers, for the person's change and later work.
+        let last = write_prompts(&model).pop().unwrap();
+        assert!(
+            last.contains(&format!("Late remark number {flood}.")),
+            "{last}"
+        );
+        // Stays put on resume.
+        wf.requirements_resume(json!({})).unwrap();
+        assert_eq!(write_prompts(&model).len(), writes);
+        assert_eq!(get(&wf, &run)["waiting_for_you"], true);
+    }
+}
+
+/// A message routed as an answer while the first assessment runs: the questions that follow
+/// read it, and the run does not stop for a missing input.
+#[test]
+fn a_busy_note_before_the_first_questions_reaches_them() {
     let h = Harness::new();
     let model = Model::new();
-    let wf = Arc::new(open(&h, &model, None, 3));
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
     set_dial(&wf, 0);
-    // Every write turn sees a new message arrive (the first 6 writes).
-    fn arm(model: &Arc<Model>, wf: &Arc<Workflows>, left: u32) {
-        if left == 0 {
-            return;
-        }
-        let (weak, m) = (Arc::downgrade(wf), Arc::downgrade(model));
-        model.on_write.set(move || {
-            let (wf, model) = (weak.upgrade().unwrap(), m.upgrade().unwrap());
-            let run = open_run_id(&wf);
-            route_held_text(&wf, &run, &format!("Late remark number {left}."));
-            arm(&model, &wf, left - 1);
-        });
-    }
-    arm(&model, &wf, 6);
+    model.push("assess", vague());
+    // Tamma AI is unreachable: the run has not started its first step yet.
+    brain.offline.store(true, Ordering::SeqCst);
     let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["round"], 0);
+    route_late_answer(&wf, &run);
+    brain.offline.store(false, Ordering::SeqCst);
+    wf.requirements_resume(json!({})).unwrap();
     let r = get(&wf, &run);
-    assert!(
-        write_prompts(&model).len() <= 8,
-        "bounded: {}",
-        write_prompts(&model).len()
+    assert_eq!(
+        (r["stage"].as_str(), r["waiting_for_you"].as_bool()),
+        (Some("ask"), Some(true)),
+        "{r}"
     );
-    // Once the messages stop, the person approves a document written with all of them.
-    assert_eq!(r["stage"], "approve", "{r}");
-    let last = write_prompts(&model).pop().unwrap();
-    for n in 1..=6 {
-        assert!(
-            last.contains(&format!("Late remark number {n}.")),
-            "{n}: {last}"
-        );
-    }
+    assert!(r["last_error"].is_null(), "{r}");
+    assert!(model.last_prompt("ask").contains(LATE));
+}
+
+/// A message routed while the approval is being sent is not taken by a run that is about to
+/// end with the document as approved: it stays held, and the person is told.
+#[test]
+fn an_answer_routed_while_the_approval_is_sent_stays_held() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["stage"], "approve");
+    brain.offline.store(true, Ordering::SeqCst);
+    respond(&wf, &run, "approve");
+    assert_eq!(get(&wf, &run)["phase"], "respond");
+    wf.orc_project_chat_from(
+        json!({"text": LATE, "project_id": "proj"}),
+        "local:test",
+        None,
+        true,
+    )
+    .unwrap();
+    let held = held_of(&wf, &run);
+    let message_id = held[0]["message_id"].as_str().unwrap().to_owned();
+    let err = wf
+        .requirements_route(
+            json!({"run_id": run, "message_id": message_id, "route": "answer"}),
+            "local:test",
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tamma_core::ErrorCode::Conflict, "{err}");
+    assert_eq!(held_of(&wf, &run).len(), 1, "still held");
+    brain.offline.store(false, Ordering::SeqCst);
+    wf.requirements_resume(json!({})).unwrap();
+    assert_eq!(get(&wf, &run)["status"], "completed");
 }
 
 /// A held answer that arrives after the document was saved but before its approval opened:

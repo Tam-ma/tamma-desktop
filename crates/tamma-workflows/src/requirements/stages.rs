@@ -390,7 +390,11 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
         }
         policy::ASK => {
             open_points(&mut findings);
-            if !inp.asked.is_empty() {
+            let answered = inp
+                .answers
+                .iter()
+                .any(|r| !r.answers.is_empty() || r.note.is_some());
+            if !inp.asked.is_empty() || answered {
                 // With the answers: a question already answered in other words is not asked
                 // again.
                 findings.push_str("Already asked, with the person's answers (do not ask again, in any wording):\n");
@@ -500,12 +504,10 @@ pub fn inputs(
     }
     set.add(InputKind::Request, &format!("request-{run_id}"));
     // What each stage's prompt carries (see `prompt`).
-    let qa = match stage {
-        policy::ASSESS => true,
-        policy::ASK => !inp.asked.is_empty(),
-        policy::INCORPORATE | policy::WRITE => true,
-        _ => false,
-    };
+    let qa = matches!(
+        stage,
+        policy::ASSESS | policy::ASK | policy::INCORPORATE | policy::WRITE
+    );
     if qa && answered {
         set.add(InputKind::Answers, &format!("answers-{run_id}"));
     }
