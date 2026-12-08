@@ -115,6 +115,93 @@ fn confirmed_with(config: &Value, key: &str) -> Option<Vec<String>> {
     (!argv.is_empty() && !stored.is_empty() && stored == current).then_some(argv)
 }
 
+/// Whether a start's or run's check command `argv` needs nobody's OK (P0 v0.1.61: running and
+/// testing the project never asks within the autonomy dial). It does only when all of these
+/// hold, and asks otherwise (fail closed):
+///
+/// - it is one of the checks the project's own files declare (`test_candidates` or
+///   `lint_candidates`, which the host reads from the project's manifests and never runs),
+///   and the person has not declined that check for the project;
+/// - every argument is a plain word that shows as it runs (no space, quote, shell, glob,
+///   home, parent or absolute path character), so the text the classifier reads is the whole
+///   command;
+/// - the shell classifier reads it, at the project folder, as one plain local run there
+///   (`shell.run.local`: no wrapper, pipe, redirect, elevation, network, secret or path outside
+///   the folder raised it), at the level the project's own checks have (they run in the run's
+///   checkout, as the project's pinned checks do at 75);
+/// - the person's autonomy settings automate `shell.run.local` at that level (40 <= the default
+///   dial 75): at dial 30, or with it (or its group) switched to asking, it asks. The generic
+///   shell (`tool:shell_execute`, `shell.run` at 85) is for commands nothing classified; this
+///   one was classified, so its own action decides.
+pub(crate) fn check_runs_under_dial(
+    conn: &Connection,
+    repo: &Path,
+    config: &Value,
+    argv: &[String],
+    lint: bool,
+) -> Result<bool> {
+    use crate::governance::Decision;
+    use tamma_decide::matrix::{
+        classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+    };
+    const LOCAL: &str = "shell.run.local";
+    let plain = |a: &String| {
+        !a.is_empty()
+            && !a.starts_with(['/', '~', '-'])
+            && !a.split('/').any(|part| part == "..")
+            && a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:=@+,".contains(c))
+    };
+    if argv.is_empty() || !argv.iter().all(plain) {
+        return Ok(false);
+    }
+    let declared = |key: &str| {
+        serde_json::from_value::<Vec<Vec<String>>>(config[key].clone())
+            .unwrap_or_default()
+            .iter()
+            .any(|c| c.as_slice() == argv)
+    };
+    let declined = if lint {
+        config["lint_command_declined"] == true
+    } else {
+        config["test_command_declined"] == true
+    };
+    if declined || !(declared("test_candidates") || declared("lint_candidates")) {
+        return Ok(false);
+    }
+    let Ok(folder) = tamma_core::paths::canonicalize(repo) else {
+        return Ok(false);
+    };
+    if !folder.is_dir() {
+        return Ok(false);
+    }
+    let ctx = MatchContext::for_run(&folder)
+        .with_cwd(&folder)
+        .with_sandbox_verified(true);
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        &ctx,
+        &ToolCall::Bash {
+            command: argv.join(" "),
+        },
+        CommandMap::builtin_ref(),
+        &ShippedLevels,
+    );
+    let one_local_run = cls.action_id == LOCAL
+        && !cls.elevated
+        && !cls.opaque_wrapper
+        && cls.part_decisions.len() == 1
+        && cls
+            .part_decisions
+            .iter()
+            .all(|p| p.action_id == LOCAL && p.raised_by.is_none());
+    if !one_local_run {
+        return Ok(false);
+    }
+    let run = crate::policy::decide_at_level(conn, LOCAL, cls.level)?;
+    Ok(run.decision == Decision::Automated)
+}
+
 /// The lint commands the card offers (the host's `lint_candidates`: an earlier answer whose
 /// definition changed, then the ones the project's files configure), while the project has no
 /// confirmed lint command and the person has not declined that offer.
@@ -669,6 +756,47 @@ impl Workflows {
         )
     }
 
+    /// Records the checks a run used without asking because they run within the dial (see
+    /// [`check_runs_under_dial`]) as the project's commands: a record of what Tamma ran, not a
+    /// gate (nothing waited on it). Best effort: where nothing can record it, the run goes on.
+    pub(crate) fn record_checks_used(
+        &self,
+        project_id: &str,
+        workflow_id: &str,
+        repo: &Path,
+        checks: &StartChecks,
+    ) -> Result<()> {
+        let test = checks
+            .test
+            .as_ref()
+            .map_or(CommandAnswer::Unasked, |(argv, _)| {
+                CommandAnswer::Confirmed(argv)
+            });
+        let lint = checks.lint.as_answer();
+        let Some(store) = lock(&self.test_command_store).clone() else {
+            return Ok(());
+        };
+        if test == CommandAnswer::Unasked && lint == LintAnswer::Unasked {
+            return Ok(());
+        }
+        store(repo, test, lint)?;
+        self.tx(|tx| {
+            ev(
+                "TEST_COMMAND.START.CONFIRMED",
+                json!({
+                    "project_id": project_id,
+                    "workflow_id": workflow_id,
+                    "test": checks.test.as_ref().map(|_| "under_dial"),
+                    "lint": checks.lint_kind.map(|_| "under_dial"),
+                    "source": "under_dial",
+                }),
+            )
+            .tag("projectId", project_id)
+            .tag("workflowId", workflow_id)
+            .emit(tx)
+        })
+    }
+
     /// Whether the commands were recorded as the project's confirmed ones.
     fn record_start_checks(
         &self,
@@ -987,7 +1115,42 @@ impl Workflows {
             && passed.is_some()
             && wf.outputs.get("test_command_asked") == Some(&json!(passed));
         let suggested = passed.as_deref().filter(|_| !answered);
-        let state = if wf.params["person"] == false {
+        // A check the project declares that runs within the dial is not the person's to OK
+        // (P0 v0.1.61): the run uses it without a card, and it is recorded for the project
+        // afterwards as the command used (never over a command the person confirmed).
+        let config = self.test_command_config(repo)?;
+        let under_dial = match passed.as_deref() {
+            Some(argv)
+                if wf.params["person"] != false
+                    && confirmed_in(&config).as_deref() != Some(argv) =>
+            {
+                self.read(|c| check_runs_under_dial(c, repo, &config, argv, false))?
+            }
+            _ => false,
+        };
+        let state = if under_dial {
+            let argv = passed.clone().unwrap_or_default();
+            // The lint command the start let run within the dial is recorded with it.
+            let lint = serde_json::from_value::<Vec<String>>(wf.params["lint_command"].clone())
+                .ok()
+                .filter(|_| has_confirmed_lint(wf) && confirmed_lint_in(&config).is_none())
+                .map(|lint| {
+                    self.read(|c| check_runs_under_dial(c, repo, &config, &lint, true))
+                        .map(|ok| ok.then_some(lint))
+                })
+                .transpose()?
+                .flatten();
+            let test = confirmed_in(&config).is_none().then(|| argv.clone());
+            if test.is_some() || lint.is_some() {
+                self.record_checks_used(
+                    project,
+                    &wf.workflow_id,
+                    repo,
+                    &StartChecks::confirmed(test, lint),
+                )?;
+            }
+            TestCommandState::Confirmed(argv)
+        } else if wf.params["person"] == false {
             self.test_command_answer(repo)?
                 .unwrap_or(TestCommandState::Declined)
         } else {

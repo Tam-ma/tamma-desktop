@@ -84,6 +84,23 @@ fn names_with_ok(said: &str, line: &str) -> bool {
     })
 }
 
+/// Whether Tamma's messages `before` the person's reply asked them something and name
+/// `line` exactly. The Orchestrator, which read the reply against what it asked, says the
+/// reply OKs the checks (P0 v0.1.61: "Yes, go ahead and do it now." is a yes however it is
+/// worded); this only proves there was such a question for the reply to answer, so Tamma never
+/// confirms a command nobody was asked about.
+pub(super) fn asked_about(before: &str, line: &str) -> bool {
+    let before = squeeze(before);
+    let sentences = sentences(&before);
+    sentences.iter().any(|s| asks(s)) && sentences.iter().any(|s| spans(s, line).is_some())
+}
+
+/// Whether the person's message holds any negation, condition or refusal (see [`doubtful`]):
+/// such a reply never confirms a check, whoever reads it.
+pub(super) fn holds_doubt(said: &str) -> bool {
+    doubtful(&squeeze(said))
+}
+
 /// The person's whole message is a plain yes to Tamma's question asking permission to run or
 /// use `line` (with several questions, a yes to all of them or to that one by number).
 fn yes_to_question(said: &str, before: &str, line: &str) -> bool {
@@ -475,6 +492,34 @@ mod tests {
             judge("No, keep empty cells last.", "", &test),
             Said::Nothing
         );
+    }
+
+    /// v0.1.60 gridcalc-sort: Tamma named the commands in one sentence and asked in the next.
+    /// The fast path still reads only a plain yes; the Orchestrator's reading of "Yes, go
+    /// ahead and do it now." is checked against the question it answers.
+    #[test]
+    fn a_two_sentence_ask_is_a_question_about_both_commands() {
+        let asked = "Before the GRID-112 work can start, I need your OK on the two checks it will run after each change: npm run test and npm run lint. Can it use both? You can also press Approve and start on the card at the end of the chat.";
+        for words in [["npm", "run", "test"], ["npm", "run", "lint"]] {
+            assert!(asked_about(asked, &line(&words)));
+        }
+        assert!(!asked_about(asked, &line(&["npm", "run", "build"])));
+        assert!(!asked_about(
+            "I will use npm run test and npm run lint.",
+            &line(&["npm", "run", "test"])
+        ));
+        assert!(!asked_about(
+            "Can I start now?",
+            &line(&["npm", "run", "test"])
+        ));
+        assert!(!holds_doubt("Yes, go ahead and do it now."));
+        for doubt in [
+            "Yes, but not the tests.",
+            "Only if they are fast.",
+            "Don't.",
+        ] {
+            assert!(holds_doubt(doubt), "{doubt}");
+        }
     }
 
     #[test]
