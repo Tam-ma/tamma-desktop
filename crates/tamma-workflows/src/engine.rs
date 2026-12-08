@@ -694,8 +694,19 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
     let Some(current) = runs.last() else {
         return Ok(None);
     };
+    // A wait held for the Orchestrator is not the person's yet (`crate::orc::asks`).
+    let mut held = std::collections::HashSet::new();
+    for r in &runs {
+        if let Some(w) = &r.wait {
+            if crate::orc::asks::held(c, crate::orc::asks::DEVRUN, &r.run_id, &w.wait_id)? {
+                held.insert(r.run_id.clone());
+            }
+        }
+    }
     let asks = |r: &crate::devruns::DevRunRow| {
-        r.phase == crate::devruns::store::phase::HUMAN && r.waiting_for == "human"
+        r.phase == crate::devruns::store::phase::HUMAN
+            && r.waiting_for == "human"
+            && !held.contains(&r.run_id)
     };
     let waiting_for_person = runs.iter().any(asks);
     // A failed call leaves the run active with its error: nothing drives it until a resume.
@@ -1603,9 +1614,42 @@ fn sub_thread_waiting_on(
 /// on its own (`waiting_on` = `coding`), or on a timed retry of a cloud call, works.
 fn sub_thread_wait_status(gate: &str, waiting_on: Option<&str>) -> &'static str {
     match (gate, waiting_on) {
-        ("devrun", Some("coding")) | ("cloud_backoff", _) => "running",
+        ("devrun", Some("coding")) | ("cloud_backoff", _) | (_, Some("orchestrator")) => "running",
         _ => "waiting",
     }
+}
+
+/// A stopped run's card held for the Orchestrator reached the person ([`crate::orc::asks`]):
+/// the run and its stage now wait on them.
+pub(crate) fn escalation_released(
+    conn: &Connection,
+    workflow_id: &str,
+    bookmark_id: &str,
+) -> Result<()> {
+    let wf = load_workflow(conn, workflow_id)?;
+    if wf.status != "waiting" {
+        return Ok(());
+    }
+    let Some(stage) = wf.graph.get(wf.stage_index) else {
+        return Ok(());
+    };
+    wf_event(
+        conn,
+        "WORKFLOW.RUN.WAITING",
+        &wf,
+        "waiting",
+        json!({"stage_id": stage.id(), "bookmark_id": bookmark_id, "gate": "escalation",
+               "waiting_on": "person", "asked_by": crate::orc::asks::BY}),
+    )?;
+    sub_thread_waiting_on(
+        conn,
+        &wf,
+        stage,
+        "SUBTHREAD.STATUS.CHANGED",
+        "waiting",
+        None,
+        Some("person"),
+    )
 }
 
 /// Says again on the work run's stage sub-thread whether the person is needed, as its coding
@@ -4769,6 +4813,14 @@ impl Workflows {
                                 payload["waiting_on"] = json!(waiting_on(&waiting, false, Some(&coding)));
                                 payload["coding"] = json!({"kind": coding["kind"], "step": coding["step"]});
                             }
+                        }
+                        // A stopped run's card held for the Orchestrator is not the person's
+                        // yet: the stage works on (`crate::orc::asks`).
+                        if kind == "escalation"
+                            && crate::orc::asks::held(tx, crate::orc::asks::ESCALATION, &bookmark_id, &bookmark_id)?
+                        {
+                            payload["waiting_on"] = json!(crate::orc::asks::BY);
+                            payload["held_for"] = json!(crate::orc::asks::BY);
                         }
                         let on = payload["waiting_on"].as_str().map(str::to_owned);
                         let sub_status = sub_thread_wait_status(&kind, on.as_deref());

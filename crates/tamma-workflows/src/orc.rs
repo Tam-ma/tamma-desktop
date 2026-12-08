@@ -2916,7 +2916,7 @@ impl Workflows {
                 normalized: &normalized,
             });
         }
-        self.orc_turn(OrcTurn {
+        let out = self.orc_turn(OrcTurn {
             project: &project,
             orc_id: &orc_id,
             message_id: &message_id,
@@ -2932,7 +2932,13 @@ impl Workflows {
             wake: WakeRules::default(),
             turn_key: None,
             suppress_unavailable_message: false,
-        })
+        });
+        // A question held while Tamma asked the person in chat: this turn had their reply.
+        let asked = out.as_ref().is_ok_and(asked_in_chat);
+        if let Err(e) = self.asks_after_turn(&project, None, asked) {
+            tracing::warn!(error = %e, "held questions were not settled after the chat turn");
+        }
+        out
     }
 
     /// "Work on issue #123" typed in chat: intake through the same `issue.work` gate as the
@@ -3610,32 +3616,36 @@ impl Workflows {
             }
             return Ok(json!({"message_id": message_id, "state": "already_handled"}));
         };
-        let root = self
-            .known_project_folder(project_id)?
-            .map(|path| (project_id.to_owned(), path.to_string_lossy().into_owned()));
-        let out = self.orc_turn(OrcTurn {
-            project: project_id,
-            orc_id: &orc_id,
-            message_id,
-            text: &text,
-            speaker: speaker
-                .as_deref()
-                .unwrap_or("Wake-up (metadata only; read details with your tools if needed)"),
-            command_id: None,
-            normalized: None,
-            // A wake-up carries on with the Orchestrator the person has now, on a key of its
-            // own, so it never holds the chat key a switch or the next message needs.
-            model: self.orc_current_pin(project_id)?,
-            options: None,
-            run_id: None,
-            root: root.as_ref(),
-            allow_cloud: false,
-            wake,
-            turn_key: Some(format!("{}:wake:{message_id}", chat_route(project_id))),
-            // Only the initial attempt writes an `orc.unavailable` chat note; retries stay quiet
-            // while retrying and if exhausted.
-            suppress_unavailable_message: retry_count > 0,
-        });
+        // Everything after the claim lands in `out`: an error anywhere still records the
+        // wake-up's state below and settles what it held, never leaving it `waking`.
+        let out = (|| {
+            let root = self
+                .known_project_folder(project_id)?
+                .map(|path| (project_id.to_owned(), path.to_string_lossy().into_owned()));
+            self.orc_turn(OrcTurn {
+                project: project_id,
+                orc_id: &orc_id,
+                message_id,
+                text: &text,
+                speaker: speaker
+                    .as_deref()
+                    .unwrap_or("Wake-up (metadata only; read details with your tools if needed)"),
+                command_id: None,
+                normalized: None,
+                // A wake-up carries on with the Orchestrator the person has now, on a key of its
+                // own, so it never holds the chat key a switch or the next message needs.
+                model: self.orc_current_pin(project_id)?,
+                options: None,
+                run_id: None,
+                root: root.as_ref(),
+                allow_cloud: false,
+                wake,
+                turn_key: Some(format!("{}:wake:{message_id}", chat_route(project_id))),
+                // Only the initial attempt writes an `orc.unavailable` chat note; retries stay quiet
+                // while retrying and if exhausted.
+                suppress_unavailable_message: retry_count > 0,
+            })
+        })();
         // A wake-up whose turn could not reach a model backs off and retries up to
         // `MAX_WAKE_RETRIES` total failed attempts before becoming terminal `failed`.
         let unanswered = out.as_ref().ok().is_some_and(|v| v["unavailable"] == true);
@@ -3675,10 +3685,19 @@ impl Workflows {
         // The turn is over (or will not run again): a question it neither answered nor gave
         // to the person goes to the person now, so it never waits with nobody to answer it.
         if state != "retry" {
-            self.release_asks_of_wake(message_id)?;
+            let asked = state == "handled" && out.as_ref().is_ok_and(asked_in_chat);
+            self.asks_after_turn(project_id, Some(message_id), asked)?;
         }
         out
     }
+}
+
+/// Whether a turn asked the person something in chat (`chat.ask`) that is still open.
+fn asked_in_chat(out: &Value) -> bool {
+    out["tool_results"].as_array().is_some_and(|r| {
+        r.iter()
+            .any(|t| t["tool"] == CHAT_ASK && t["status"] == "completed")
+    })
 }
 
 /// A "work on issue" chat message.

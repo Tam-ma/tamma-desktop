@@ -6967,3 +6967,158 @@ fn the_orchestrator_never_answers_a_human_only_floor() {
     let excluded = tools["excluded"].to_string();
     assert!(excluded.contains("task.respond") && excluded.contains("governance.dial.set"));
 }
+
+/// A run that is not the Orchestrator's (the person's own, or a schedule's occurrence): the
+/// Orchestrator cannot answer its questions.
+#[test]
+fn the_orchestrator_cannot_answer_a_run_that_is_not_its_own() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    // The person's own run.
+    let theirs = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "base_ref": "refs/heads/does-not-exist",
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = red_that_repeats(&f, &theirs, &wf);
+    assert_eq!(get(&wf, &id)["waiting_for_you"], true);
+    orc_says(
+        &f,
+        "Trying.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": theirs, "choice": "abort"}),
+        )],
+    );
+    orc_says(&f, "That is yours to answer.", vec![]);
+    let out = wf
+        .orc_chat(
+            json!({"text": "Stop it for me", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+
+    // A schedule's occurrence, even one the Orchestrator started.
+    let occurrence = orchestrators_run(&f, &wf);
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET occurrence_id = 'occ-1' WHERE workflow_id = ?1",
+        [&occurrence],
+    )
+    .unwrap();
+    orc_says(
+        &f,
+        "Trying.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": occurrence, "choice": "abort"}),
+        )],
+    );
+    orc_says(&f, "That is the schedule's.", vec![]);
+    let out = wf
+        .orc_chat(
+            json!({"text": "Answer the scheduled run", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert!(
+        out["tool_results"][0]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not yours"),
+        "{out}"
+    );
+}
+
+/// The person raised the level `agent-action:implement-task` needs: the Orchestrator cannot
+/// run a stopped run again on its own.
+#[test]
+fn the_orchestrator_cannot_rerun_a_stopped_run_above_the_persons_level() {
+    let f = fx();
+    let wf = f.open();
+    let work = orchestrators_run(&f, &wf);
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO bookmarks(bookmark_id,workflow_id,generation,gate,subject_id,subject_revision,
+            attempt,request,response_schema,opened_at)
+         VALUES ('bm-stop',?1,1,'escalation','implement:devrun','dev-x',1,
+            '{\"devrun_id\":\"dev-x\"}','escalation-decision/v1','now')",
+        [&work],
+    )
+    .unwrap();
+    let mut policy = tamma_workflows::governance::AutonomyPolicy {
+        global_dial: 90,
+        ..Default::default()
+    };
+    policy
+        .action_assignments
+        .push(tamma_workflows::governance::ActionAssignment {
+            action_key: "agent-action:implement-task".into(),
+            min_autonomy: Some(100),
+            enabled: None,
+        });
+    db.execute(
+        "INSERT INTO policy (id, body, updated_at) VALUES (1, ?1, 'now')
+         ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+        [serde_json::to_string(&policy).unwrap()],
+    )
+    .unwrap();
+    orc_says(
+        &f,
+        "Running it again.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "request_revision", "note": "Try a smaller step."}),
+        )],
+    );
+    orc_says(&f, "Only you can decide that.", vec![]);
+    let out = wf
+        .orc_chat(json!({"text": "Go on", "project_id": "proj"}), "local:test")
+        .unwrap();
+    let result = &out["tool_results"][0];
+    assert_ne!(result["status"], "completed", "{out}");
+    let open: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM bookmarks WHERE bookmark_id = 'bm-stop' AND closed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 1, "the card is still the person's");
+}
+
+/// A held wait keeps its run working on Desktop: the work run's stage sub-thread is not
+/// marked as waiting on the person until the question reaches them.
+#[test]
+fn a_held_coding_question_does_not_mark_the_stage_as_waiting_on_the_person() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+    assert_eq!(
+        get(&wf, &id)["stage_label"],
+        "Writing failing tests",
+        "{}",
+        get(&wf, &id)
+    );
+    let (message_id, _) = ask_wakes(&f).remove(0);
+    orc_says(&f, "Nothing to add.", vec![]);
+    wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(get(&wf, &id)["stage_label"], "Waiting for your guidance");
+}

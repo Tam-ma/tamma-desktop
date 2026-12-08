@@ -663,8 +663,12 @@ fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
     let kind = kind_of(row);
     let mut v = serde_json::to_value(row)?;
     let human = row.phase == phase::HUMAN && row.waiting_for == "human";
+    let held = match row.wait.as_ref().filter(|_| human) {
+        Some(w) => crate::orc::asks::held(conn, crate::orc::asks::DEVRUN, &row.run_id, &w.wait_id)?,
+        None => false,
+    };
     v["stage_label"] = json!(if row.status == status::ACTIVE {
-        kind.stage_label(&row.stage, human)
+        kind.stage_label(&row.stage, human && !held)
     } else {
         match (row.status.as_str(), kind) {
             (status::COMPLETED, Kind::Debug) => "Root cause found and fixed",
@@ -674,10 +678,6 @@ fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
             _ => "Stopped",
         }
     });
-    let held = match row.wait.as_ref().filter(|_| human) {
-        Some(w) => crate::orc::asks::held(conn, crate::orc::asks::DEVRUN, &row.run_id, &w.wait_id)?,
-        None => false,
-    };
     // A wait held for the Orchestrator is not the person's yet (see `crate::orc::asks`).
     v["waiting_for_you"] = json!(row.status == status::ACTIVE && human && !held);
     if held {
@@ -3196,7 +3196,11 @@ impl Workflows {
                         }
                     } else if recovered {
                         // Back on the same wait after a failed call: said again, no new note.
-                        devrun_event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
+                        let mut payload = json!({"waitId": wait_id, "reasonCode": reason, "questions": questions});
+                        if crate::orc::asks::held(tx, crate::orc::asks::DEVRUN, &row.run_id, &wait_id)? {
+                            payload["heldFor"] = json!(crate::orc::asks::BY);
+                        }
+                        devrun_event(tx, "DEVRUN.RUN.WAITING", &row, payload)?;
                     }
                 }
                 DevDecision::Complete { body } => {

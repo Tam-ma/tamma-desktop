@@ -486,6 +486,8 @@ export interface WorkflowRunState {
   codingAsks?: { kind: string; step: string | null };
   /** Its coding (or debug) run stopped on a failed call and nothing runs it: resume the run. */
   codingStalled?: { kind: string; step: string | null };
+  /** Its question (a stopped run's card) is held for the Orchestrator: not yours yet, it works. */
+  heldForOrchestrator?: boolean;
   updatedAt: number;
 }
 

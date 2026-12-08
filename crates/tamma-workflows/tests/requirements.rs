@@ -3921,3 +3921,156 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
         )
         .is_err());
 }
+
+/// Requirements written on an assumption wait for approval, held for the Orchestrator.
+fn held_approval(h: &Harness, model: &Arc<Model>, wf: &Workflows) -> (String, String) {
+    let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |_project: String, message: String| {
+        sink.lock().unwrap().push(message);
+    }));
+    model.push(
+        "write",
+        json!({"issueId": "local", "criteria": [
+            {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV.", "asks": ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5", "ASK-6", "ASK-7", "ASK-8"]}],
+            "summary": "Invoice export.", "outOfScope": [], "assumptions": ["Totals round half up to the cent."]}),
+    );
+    let (work, run) = start(
+        wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let r = get(wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    let _ = h;
+    (work, run)
+}
+
+/// The Orchestrator tries to approve; the approval must stay the person's.
+fn approval_refused(h: &Harness, wf: &Workflows, work: &str, run: &str) -> Value {
+    tamma_says(
+        h,
+        "Approving.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "approve"}),
+        }],
+    );
+    tamma_says(h, "Only you can approve these.", vec![]);
+    let out = person_says(wf, "Approve them for me");
+    let result = &out["tool_results"][0];
+    assert_eq!(result["tool"], "workflow.answer", "{out}");
+    assert_ne!(result["status"], "completed", "{out}");
+    let r = get(wf, run);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert!(h
+        .events_of("REQUIREMENTS.RUN.ANSWERED")
+        .iter()
+        .all(|e| e["answeredBy"] != "orchestrator"));
+    result.clone()
+}
+
+#[test]
+fn the_orchestrator_cannot_approve_requirements_the_persons_policy_keeps_for_them() {
+    // The person accepts acceptance criteria themselves, even at full automation.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    wf.governance_dial_set(
+        json!({"value": 100, "document_overrides": [{"documentType": "acceptance-criteria", "acceptor": "human"}]}),
+        "local:test",
+    )
+    .unwrap();
+    let (work, run) = held_approval(&h, &model, &wf);
+    let refused = approval_refused(&h, &wf, &work, &run);
+    // The tool ran: the answer's own check refused it.
+    assert_eq!(refused["status"], "failed", "{refused}");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Only the person can decide"),
+        "{refused}"
+    );
+
+    // A dial below the level approvals need.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 40);
+    let (work, run) = held_approval(&h, &model, &wf);
+    approval_refused(&h, &wf, &work, &run);
+}
+
+#[test]
+fn the_persons_message_while_a_question_is_held_goes_to_the_orchestrator_not_the_run() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    let (_, run) = held_approval(&h, &model, &wf);
+    // The person writes while the Orchestrator holds the approval: it is a chat turn for the
+    // Orchestrator, never an unseen answer to the run.
+    tamma_says(&h, "I am looking at the requirements now.", vec![]);
+    let out = person_says(&wf, "Looks fine to me");
+    assert!(out["requirements"].is_null(), "{out}");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["status"], "active", "{r}");
+    assert!(h.events_of("REQUIREMENTS.RUN.ANSWERED").is_empty());
+    assert!(r["held_messages"].as_array().unwrap().is_empty(), "{r}");
+}
+
+#[test]
+fn a_question_the_orchestrator_asks_in_chat_stays_held_until_it_passes_the_answer_on() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]}]}),
+    );
+    let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |_project: String, message: String| {
+        sink.lock().unwrap().push(message);
+    }));
+    let (work, run) = start(&wf, "Let people export invoices");
+    let wakes = ask_wakes(&h);
+    let (wake, body) = &wakes[0];
+    let question = body["ask"]["questions"][0].clone();
+
+    // A product decision: the Orchestrator asks the person in the main chat.
+    tamma_says(
+        &h,
+        "One question for you.",
+        vec![ask(
+            "Who should be able to export invoices: admins only, or everyone?",
+        )],
+    );
+    wf.orc_wake("proj", wake).unwrap();
+    // No raw card follows the chat question.
+    let r = get(&wf, &run);
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+
+    // Their reply reaches the Orchestrator, which passes it on.
+    tamma_says(
+        &h,
+        "Passing it on.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer",
+                "answers": [{"question_id": question["id"], "answer": "Admins only"}]}),
+        }],
+    );
+    tamma_says(&h, "Got it: admins only.", vec![]);
+    let out = person_says(&wf, "Admins only");
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
+    assert_eq!(answered[0]["answeredBy"], "orchestrator", "{answered:?}");
+    assert!(model.last_prompt("incorporate").contains("Admins only"));
+}

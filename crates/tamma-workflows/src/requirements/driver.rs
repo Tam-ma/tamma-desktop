@@ -166,6 +166,9 @@ struct AnswerInput<'a> {
     command_id: Option<&'a str>,
     held: Option<&'a str>,
     receipt: Option<(&'static str, &'a Value)>,
+    /// An approval only automation may give is checked against the person's policy in the
+    /// answer's own transaction (the Orchestrator's, see `crate::orc::asks`).
+    automated_only: bool,
 }
 
 /// `requirements.respond`.
@@ -390,12 +393,26 @@ pub(crate) fn release_held(
     Ok(true)
 }
 
+/// Whether the run's current wait is held for the Orchestrator ([`crate::orc::asks`]).
+fn held_wait(conn: &Connection, row: &RequirementsRunRow) -> Result<bool> {
+    match row.wait.as_ref() {
+        Some(w) => crate::orc::asks::held(
+            conn,
+            crate::orc::asks::REQUIREMENTS,
+            &row.run_id,
+            &w.wait_id,
+        ),
+        None => Ok(false),
+    }
+}
+
 /// The view of a run the Desktop list and thread show.
 fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
     let mut v = serde_json::to_value(row)?;
     let human = row.phase == phase::HUMAN && row.waiting_for == "human";
+    let held = human && held_wait(conn, row)?;
     v["stage_label"] = json!(if row.status == status::ACTIVE {
-        policy::stage_label(&row.stage, human)
+        policy::stage_label(&row.stage, human && !held)
     } else {
         match row.status.as_str() {
             status::COMPLETED => "Requirements approved",
@@ -404,15 +421,6 @@ fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
             _ => "Stopped",
         }
     });
-    let held = match row.wait.as_ref().filter(|_| human) {
-        Some(w) => crate::orc::asks::held(
-            conn,
-            crate::orc::asks::REQUIREMENTS,
-            &row.run_id,
-            &w.wait_id,
-        )?,
-        None => false,
-    };
     // A wait held for the Orchestrator is not the person's yet (see `crate::orc::asks`).
     v["waiting_for_you"] = json!(row.status == status::ACTIVE && human && !held);
     if held {
@@ -1706,6 +1714,7 @@ impl Workflows {
                 command_id: p.command_id.as_deref(),
                 held: None,
                 receipt: Some(("requirements.respond", &normalized)),
+                automated_only: false,
             },
         )?;
         if replayed {
@@ -1768,6 +1777,7 @@ impl Workflows {
                 command_id: None,
                 held: None,
                 receipt: None,
+                automated_only: true,
             },
         )?;
         self.kick_requirements(run_id);
@@ -1783,7 +1793,8 @@ impl Workflows {
         note: &str,
         now: &str,
     ) -> Result<bool> {
-        let Some(wait) = row.wait.as_ref() else {
+        // A Tamma AI run's wait is answered by the person only.
+        let Some(wait) = row.wait.as_ref().filter(|_| row.engine == "local") else {
             return Ok(false);
         };
         let Some(wf) =
@@ -1839,6 +1850,7 @@ impl Workflows {
             command_id,
             held,
             receipt,
+            automated_only,
         } = answer;
         let choice = choice.trim().to_ascii_lowercase();
         let now_ms = self.now_ms();
@@ -1885,6 +1897,12 @@ impl Workflows {
             }
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
+            }
+            if automated_only && choice == policy::CHOICE_APPROVE {
+                crate::orc::asks::person_only(
+                    tx,
+                    &DocumentTypeKey::AcceptanceCriteria.action_key(),
+                )?;
             }
             if choice == policy::CHOICE_ANSWER && answers.is_empty() && note.is_none() {
                 return Err(WorkflowError::invalid("Answer at least one question."));
@@ -2270,6 +2288,11 @@ impl Workflows {
             let Some(row) = open_thread_run(tx, project, &thread)? else {
                 return Ok(None);
             };
+            // A wait held for the Orchestrator is not the person's yet: their message goes to
+            // the Orchestrator, which answers the run (`crate::orc::asks`).
+            if held_wait(tx, &row)? {
+                return Ok(None);
+            }
             let waiting = row.phase == phase::HUMAN;
             // Only the person replies to Tamma's question: anyone else's message is routed as
             // if Tamma asked nothing, and so held and refused below.
@@ -2316,6 +2339,7 @@ impl Workflows {
                 command_id: Some(message_id),
                 held: None,
                 receipt: None,
+                automated_only: false,
             };
             let outcome = match plan {
                 Plan::Run(ChatRoute::Answer) => self
@@ -2483,7 +2507,9 @@ impl Workflows {
         // The run can reach a wait between a look and the transaction: the message then
         // answers that wait (looked at again), never joins answers the waiting document lacks.
         for _ in 0..MAX_ROUTE_ATTEMPTS {
-            let at_wait = row.status == status::ACTIVE && row.phase == phase::HUMAN;
+            let at_wait = row.status == status::ACTIVE
+                && row.phase == phase::HUMAN
+                && !self.read(|c| held_wait(c, &row))?;
             if let (true, Some(wait)) = (at_wait, row.wait.as_ref()) {
                 let approve = row.stage == APPROVE;
                 let answered = self.requirements_answer(
@@ -2503,6 +2529,7 @@ impl Workflows {
                         command_id: Some(message_id),
                         held: Some(message_id),
                         receipt: None,
+                        automated_only: false,
                     },
                 );
                 match answered {
@@ -2525,7 +2552,7 @@ impl Workflows {
                         "Tamma is no longer waiting for this answer.",
                     ));
                 }
-                if row.phase == phase::HUMAN && row.wait.is_some() {
+                if row.phase == phase::HUMAN && row.wait.is_some() && !held_wait(tx, &row)? {
                     return Ok(Some(row));
                 }
                 // The approval is on its way: the run ends with the approved document, so the

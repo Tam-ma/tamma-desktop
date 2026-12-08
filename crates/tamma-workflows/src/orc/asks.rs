@@ -186,11 +186,12 @@ fn held_where(conn: &Connection, field: &str, value: &str) -> Result<Vec<(String
         .collect())
 }
 
-/// Refuses an answer the person's policy keeps for a person: an action set to always ask
-/// them (`always_escalate`), or one the policy turned off.
-fn person_only(conn: &Connection, action_key: &str) -> Result<()> {
+/// Refuses an answer the person's policy does not hand to automation: anything but an
+/// automated decision for `action_key` (a dial below its level, a document set to be accepted
+/// by a person, a raised level, an action set to always ask them, or one turned off).
+pub(crate) fn person_only(conn: &Connection, action_key: &str) -> Result<()> {
     let r = crate::policy::decide(conn, action_key)?;
-    if r.always_escalate || r.decision == crate::governance::Decision::Denied {
+    if r.always_escalate || r.decision != crate::governance::Decision::Automated {
         return Err(WorkflowError::invalid(
             "Only the person can decide this: their settings keep it for them. Give them the question with workflow.ask_person.",
         ));
@@ -221,8 +222,11 @@ fn target(conn: &Connection, workflow_id: &str, run_id: Option<&str>) -> Result<
         .collect::<std::result::Result<Vec<_>, _>>()?;
     for id in runs.iter().filter(|id| picks(id)) {
         let row = crate::devruns::store::load(conn, id)?;
-        if let Some(wait) = row.wait.as_ref().filter(|_| {
-            row.phase == crate::requirements::store::phase::HUMAN && row.waiting_for == "human"
+        // A broken agent shell is the person's to check before trying again.
+        if let Some(wait) = row.wait.as_ref().filter(|w| {
+            row.phase == crate::requirements::store::phase::HUMAN
+                && row.waiting_for == "human"
+                && w.reason_code.as_deref() != Some(crate::devruns::shell::CANNOT_RUN_COMMANDS)
         }) {
             return Ok(Some(Target::Devrun(id.clone(), wait.wait_id.clone())));
         }
@@ -236,11 +240,10 @@ fn target(conn: &Connection, workflow_id: &str, run_id: Option<&str>) -> Result<
         .collect::<std::result::Result<Vec<_>, _>>()?;
     for id in runs.iter().filter(|id| picks(id)) {
         let row = crate::requirements::store::load(conn, id)?;
-        if let Some(wait) = row
-            .wait
-            .as_ref()
-            .filter(|_| row.phase == crate::requirements::store::phase::HUMAN)
-        {
+        // A Tamma AI run's wait is answered by the person only.
+        if let Some(wait) = row.wait.as_ref().filter(|_| {
+            row.phase == crate::requirements::store::phase::HUMAN && row.engine == "local"
+        }) {
             return Ok(Some(Target::Requirements(id.clone(), wait.wait_id.clone())));
         }
     }
@@ -285,7 +288,19 @@ impl Workflows {
     pub(crate) fn flush_ask_wakes(&self) {
         let wakes = std::mem::take(&mut *crate::service::lock(&self.ask_wakes));
         for (project, message) in wakes {
-            self.dispatch_wake(&project, &message);
+            // One whose transaction rolled back left no trigger: it is dropped.
+            let recorded = self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT 1 FROM orc_messages WHERE message_id = ?1 AND channel = 'trigger'",
+                    [&message],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some())
+            });
+            if recorded.unwrap_or(false) {
+                self.dispatch_wake(&project, &message);
+            }
         }
     }
 
@@ -302,7 +317,14 @@ impl Workflows {
                 Some(REQUIREMENTS) => {
                     crate::requirements::driver::release_held(tx, id, wait_id, note, now)?
                 }
-                Some(ESCALATION) => release_escalation(tx, id, &e["task"], now)?,
+                Some(ESCALATION) => {
+                    let shown = release_escalation(tx, id, &e["task"], now)?;
+                    if shown {
+                        let workflow_id = e["workflow_id"].as_str().unwrap_or_default();
+                        crate::engine::escalation_released(tx, workflow_id, id)?;
+                    }
+                    shown
+                }
                 _ => false,
             };
             crate::inputs::forget(tx, SCOPE, &k)?;
@@ -311,8 +333,38 @@ impl Workflows {
         Ok(released)
     }
 
-    /// The wake-up `message_id` ended (handled, failed or cut off): whatever it left held goes
-    /// to the person.
+    /// After an Orchestrator turn in `project`: a wake-up's turn (`wake`) or a chat turn. What
+    /// the turn left held stays held only while it asked the person in chat (`chat.ask`): their
+    /// reply comes back to the Orchestrator, which passes it on with `workflow.answer`. Anything
+    /// else goes to the person now, so a question never waits with nobody to answer it.
+    pub(crate) fn asks_after_turn(
+        &self,
+        project: &str,
+        wake: Option<&str>,
+        asked_in_chat: bool,
+    ) -> Result<usize> {
+        let now = self.now();
+        self.tx(|tx| {
+            let entries: Vec<(String, Value)> = match wake {
+                Some(message_id) => held_where(tx, "message_id", message_id)?,
+                None => held_where(tx, "project_id", project)?
+                    .into_iter()
+                    .filter(|(_, e)| e["awaiting_chat"] == true)
+                    .collect(),
+            };
+            if asked_in_chat {
+                for (k, mut e) in entries {
+                    e["awaiting_chat"] = json!(true);
+                    crate::inputs::keep(tx, SCOPE, &k, &e)?;
+                }
+                return Ok(0);
+            }
+            self.release(tx, entries, &now)
+        })
+    }
+
+    /// The wake-up `message_id` ended (failed or cut off): whatever it left held goes to the
+    /// person.
     pub(crate) fn release_asks_of_wake(&self, message_id: &str) -> Result<usize> {
         let now = self.now();
         self.tx(|tx| {
@@ -350,7 +402,15 @@ impl Workflows {
         let choice = args["choice"]
             .as_str()
             .map(|c| c.trim().to_ascii_lowercase());
-        let found = self.read(|c| target(c, workflow_id, args["run_id"].as_str()))?;
+        let found = self.read(|c| {
+            // Only the Orchestrator's own run, never a person's or a schedule's occurrence.
+            if mediating_run(c, true, Some(workflow_id))?.is_none() {
+                return Err(WorkflowError::invalid(
+                    "This run is not yours: its questions are the person's to answer.",
+                ));
+            }
+            target(c, workflow_id, args["run_id"].as_str())
+        })?;
         let Some(found) = found else {
             return Err(WorkflowError::invalid(
                 "Nothing in this run waits for an answer you can give. Approvals that only the person may give (governance, pushes and merges above the autonomy dial, peer messages, a not-done run's confirmation) stay theirs.",
@@ -371,10 +431,6 @@ impl Workflows {
             }
             Target::Requirements(run_id, wait_id) => {
                 let choice = choice.ok_or_else(|| WorkflowError::invalid("choice is required"))?;
-                if choice == crate::requirements::policy::CHOICE_APPROVE {
-                    let key = crate::documents::DocumentTypeKey::AcceptanceCriteria.action_key();
-                    self.read(|c| person_only(c, &key))?;
-                }
                 let v = self.requirements_answer_by(&run_id, &wait_id, &choice, args, note, BY)?;
                 Ok(json!({"answered": REQUIREMENTS, "run_id": run_id, "answered_by": BY, "run": v}))
             }
@@ -418,6 +474,11 @@ impl Workflows {
                 "answered_by": BY,
             });
             if let Some(task) = crate::tasks::task_for_bookmark(tx, bookmark)? {
+                if task.kind != "escalation" || task.severity != "normal" {
+                    return Err(WorkflowError::invalid(
+                        "Only the person can decide this card. Give it to them with workflow.ask_person.",
+                    ));
+                }
                 let changed = tx.execute(
                     "UPDATE tasks SET state = 'resolved', revision = revision + 1, response = ?3,
                         resolved_by = ?4, updated_at = ?5
