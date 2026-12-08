@@ -329,6 +329,11 @@ export function providerHealthText(v: unknown): string | null {
     case "unreachable":
     case "cannot_run":
       return action(event);
+    // Tamma keeps using the account: no fallback, just what to check.
+    case "tools_hidden":
+      return i18n.t("providerHealth.chat.tools_hidden", { account });
+    case "tools_back":
+      return i18n.t("providerHealth.chat.toolsBack", { account });
     case "back":
       return i18n.t(h["switchedBack"] === true ? "providerHealth.chat.backSwitching" : "providerHealth.chat.back", { account });
     case "switched": {

@@ -1095,9 +1095,27 @@ pub struct SessionInventory {
     /// How many tools the harness offers the model.
     #[serde(default)]
     pub tools: usize,
+    /// `(server name, how many of its tools the model is offered)`, for every MCP server the
+    /// harness reported when it named its tools (`mcp__<server>__<tool>`). Counts only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_tools: Vec<(String, usize)>,
 }
 
 impl SessionInventory {
+    /// How many of `server`'s tools the model is offered, when the harness named its tools
+    /// (`None` when it did not).
+    pub fn tools_of(&self, server: &str) -> Option<usize> {
+        if self.tools == 0 {
+            return None;
+        }
+        Some(
+            self.mcp_tools
+                .iter()
+                .find(|(name, _)| name == server)
+                .map_or(0, |(_, n)| *n),
+        )
+    }
+
     /// True when the harness reported any plugin, skill, slash command or sub-agent.
     pub fn has_extensions(&self) -> bool {
         !(self.plugins.is_empty()
@@ -1381,6 +1399,8 @@ pub struct TurnExecutionContext {
     /// Gemini and the HTTP drivers report usage only when the turn ends, so a failed turn of
     /// theirs records none.
     usage: Arc<Mutex<Option<TokenUsage>>>,
+    /// What the current attempt showed about Tamma's own MCP tools ([`crate::mcp_visibility`]).
+    tamma_tools: Arc<Mutex<crate::mcp_visibility::TammaToolsSeen>>,
     /// `None` fails closed: every approval request is denied.
     pub approvals: Option<Arc<dyn ApprovalHandler>>,
     pub cancel: TurnControl,
@@ -1540,6 +1560,7 @@ struct RateLimitTap {
     reached_outside: Arc<AtomicBool>,
     tool_log: Arc<Mutex<ToolLog>>,
     usage: Arc<Mutex<Option<TokenUsage>>>,
+    tamma_tools: Arc<Mutex<crate::mcp_visibility::TammaToolsSeen>>,
 }
 
 impl TurnEventSink for RateLimitTap {
@@ -1569,6 +1590,11 @@ impl TurnEventSink for RateLimitTap {
                 tool_set,
             } => {
                 self.tool_activity.store(true, Ordering::Relaxed);
+                if crate::mcp_visibility::is_tamma_tool(name) {
+                    if let Ok(mut seen) = self.tamma_tools.lock() {
+                        seen.called = true;
+                    }
+                }
                 if crate::outside_effects::reaches_outside(name, *tool_set, input) {
                     self.reached_outside.store(true, Ordering::Relaxed);
                 }
@@ -1608,6 +1634,11 @@ impl TurnEventSink for RateLimitTap {
                     *usage = Some(*u);
                 }
             }
+            TurnEvent::SessionInventory(inventory) => {
+                if let Ok(mut seen) = self.tamma_tools.lock() {
+                    seen.inventory = Some(inventory.clone());
+                }
+            }
             _ => {}
         }
         self.inner.on_event(event);
@@ -1621,6 +1652,7 @@ impl TurnExecutionContext {
         let reached_outside = Arc::new(AtomicBool::new(false));
         let tool_log = Arc::new(Mutex::new(ToolLog::default()));
         let usage = Arc::new(Mutex::new(None));
+        let tamma_tools = Arc::new(Mutex::new(Default::default()));
         let sink: Arc<dyn TurnEventSink> = Arc::new(RateLimitTap {
             inner: sink,
             seen: rate_limits.clone(),
@@ -1628,8 +1660,10 @@ impl TurnExecutionContext {
             reached_outside: reached_outside.clone(),
             tool_log: tool_log.clone(),
             usage: usage.clone(),
+            tamma_tools: tamma_tools.clone(),
         });
         TurnExecutionContext {
+            tamma_tools,
             rate_limits,
             tool_activity,
             side_effects_allowed: Arc::new(AtomicBool::new(false)),
@@ -1742,6 +1776,14 @@ impl TurnExecutionContext {
             .unwrap_or_default()
     }
 
+    /// Takes what the current attempt showed about Tamma's own MCP tools.
+    pub fn take_tamma_tools(&self) -> crate::mcp_visibility::TammaToolsSeen {
+        self.tamma_tools
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    }
+
     /// Takes the tokens the current attempt reported so far (its last running total).
     pub fn take_usage(&self) -> Option<TokenUsage> {
         self.usage.lock().ok().and_then(|mut u| u.take())
@@ -1755,6 +1797,9 @@ impl TurnExecutionContext {
         self.reached_outside.store(false, Ordering::Relaxed);
         if let Ok(mut log) = self.tool_log.lock() {
             *log = ToolLog::default();
+        }
+        if let Ok(mut seen) = self.tamma_tools.lock() {
+            *seen = Default::default();
         }
     }
 

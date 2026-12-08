@@ -622,6 +622,11 @@ describe("live projection", () => {
     expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, fallback: claude })).toBe("kimi-code is out of usage; I'll use claude-msd until it's back.");
     expect(providerHealthText({ event: "sign_in", account: kimi, fallback: null })).toMatch(/work waits until you sign in again/);
     expect(providerHealthText(null)).toBeNull();
+    // A provider's own plugin or config hides Tamma's tools: what to check, no fallback.
+    const hidden = providerHealthText({ event: "tools_hidden", account: kimi, fallback: null });
+    expect(hidden).toMatch(/^kimi-code's own plugins or settings are hiding Tamma's tools from the model/);
+    expect(hidden).toMatch(/Tamma doesn't change that tool's own config/);
+    expect(providerHealthText({ event: "tools_back", account: kimi })).toBe("Tamma's tools reach kimi-code again.");
   });
 
   it("fails over on QUOTA.EXHAUSTED and switches back on QUOTA.RECOVERED", () => {

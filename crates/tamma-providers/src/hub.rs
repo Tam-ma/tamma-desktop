@@ -2742,6 +2742,8 @@ impl HubState {
             {
                 Some(HealthIssue::Out)
             }
+            // It runs, but without Tamma's tools: the least of the issues.
+            _ if u.is_some_and(|u| u.tools_hidden.is_hidden()) => Some(HealthIssue::ToolsHidden),
             _ => None,
         }
     }
@@ -4071,6 +4073,9 @@ pub struct ProviderHub {
     /// Secret values already read this run, by keychain entry name (each name includes the
     /// generation, so a replaced value is never served from here). Never persisted.
     env_secret_cache: Mutex<BTreeMap<String, String>>,
+    /// Handshake nonces `tamma mcp` reported with how many tools it listed, by nonce
+    /// ([`crate::mcp_visibility`]). Bounded; never persisted.
+    mcp_handshakes: Mutex<BTreeMap<String, usize>>,
     sign_in_keychain: Arc<dyn crate::sign_ins::KeychainItems>,
     /// This daemon runs in a data folder of unattended origin (benchmark kits, CI): nobody is
     /// there to accept an offered switch, so every turn falls back on its own.
@@ -4226,6 +4231,7 @@ impl ProviderHub {
             pricing,
             env_secrets: config.env_secrets,
             env_secret_cache: Mutex::new(BTreeMap::new()),
+            mcp_handshakes: Mutex::new(BTreeMap::new()),
             sign_in_keychain: config.sign_in_keychain,
             unattended: std::sync::atomic::AtomicBool::new(false),
             sandbox: std::sync::RwLock::new(None),
@@ -4684,6 +4690,104 @@ impl ProviderHub {
     /// The MCP servers injected into every harness session.
     pub fn default_mcp_servers(&self) -> &[McpServerSpec] {
         &self.default_mcp_servers
+    }
+
+    /// `tamma mcp` was asked for its tools by the harness of the attempt that handed it
+    /// `nonce` ([`crate::mcp_visibility::HANDSHAKE_ENV`]), and listed `tools`. A nonce no
+    /// attempt is waiting for is kept only until the bound and then dropped.
+    pub fn note_mcp_handshake(&self, nonce: &str, tools: usize) {
+        let nonce = nonce.trim();
+        if nonce.is_empty() || nonce.len() > 128 {
+            return;
+        }
+        let mut seen = self
+            .mcp_handshakes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.len() >= 1024 && !seen.contains_key(nonce) {
+            seen.clear();
+        }
+        let n = seen.entry(nonce.to_owned()).or_default();
+        *n = (*n).max(tools);
+    }
+
+    fn take_mcp_handshake(&self, nonce: &str) -> Option<usize> {
+        self.mcp_handshakes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(nonce)
+    }
+
+    /// Gives the attempt's `tamma` server a fresh handshake nonce, for harnesses judged by it
+    /// ([`crate::mcp_visibility`]). Returns whether `tamma` is among the attempt's servers, and
+    /// the nonce when one was armed.
+    fn arm_mcp_handshake(ctx: &DriverContext, request: &mut TurnRequest) -> (bool, Option<String>) {
+        use crate::mcp_visibility::{HANDSHAKE_ENV, TAMMA_SERVER};
+        let merged = crate::mcp_config::merge_servers(&ctx.mcp_servers, &request.mcp_servers);
+        let Some(tamma) = merged.into_iter().find(|s| s.name == TAMMA_SERVER) else {
+            return (false, None);
+        };
+        if ctx.instance.driver != DriverKind::OpenCode {
+            return (true, None);
+        }
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        match request
+            .mcp_servers
+            .iter_mut()
+            .find(|s| s.name == TAMMA_SERVER)
+        {
+            Some(own) => {
+                own.env.insert(HANDSHAKE_ENV.into(), nonce.clone());
+            }
+            None => {
+                let mut own = tamma;
+                own.env.insert(HANDSHAKE_ENV.into(), nonce.clone());
+                request.mcp_servers.push(own);
+            }
+        }
+        (true, Some(nonce))
+    }
+
+    /// Records what a completed attempt showed about Tamma's own tools on its account, and
+    /// says so when the account starts or stops hiding them.
+    fn note_tamma_tools(
+        &self,
+        inner: &mut Inner,
+        dispatch: &Dispatch,
+        attempt: &crate::mcp_visibility::Attempt<'_>,
+        now: i64,
+    ) {
+        let verdict = crate::mcp_visibility::judge(attempt);
+        let Some(inst) = inner
+            .state
+            .registry
+            .live(&dispatch.selection.instance_id)
+            .ok()
+            .cloned()
+        else {
+            return;
+        };
+        let usage = inner.state.usage_mut(&inst);
+        if !usage.tools_hidden.apply(verdict, now) {
+            return;
+        }
+        let hidden = usage.tools_hidden.reason;
+        if let Some(reason) = hidden {
+            tracing::warn!(
+                account = inst.instance_id.as_str(),
+                reason = reason.as_str(),
+                "the account's harness hides Tamma's tools from the model"
+            );
+        }
+        self.emit(vec![ProviderEvent::new(
+            ev::ACCOUNT_TOOLS_HIDDEN,
+            json!({
+                "accountId": inst.instance_id,
+                "hidden": hidden.is_some(),
+                "reason": hidden.map(crate::mcp_visibility::HiddenReason::as_str),
+            }),
+        )
+        .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())]);
     }
 
     fn bind_credential(
@@ -5737,6 +5841,11 @@ impl ProviderHub {
                 None => json!(u.unavailable),
             },
             "probe_supported": u.probe_supported,
+            // The harness hides Tamma's own tools from the model (#677).
+            "tools_hidden": u.tools_hidden.reason.map(|reason| json!({
+                "reason": reason,
+                "since_ms": u.tools_hidden.since_ms,
+            })),
             "windows": windows,
             "hard_block": u.hard_block,
             "circuit_open_until_ms": u.circuit_open_until(now),
@@ -5796,7 +5905,10 @@ impl ProviderHub {
             enabled: inst.enabled,
             issue,
             resets_at_ms,
-            fallback: issue.and_then(|_| st.ready_fallback(inst, now)),
+            // Tamma keeps using an account that hides its tools: nothing takes its work.
+            fallback: issue
+                .filter(|i| *i != crate::health::HealthIssue::ToolsHidden)
+                .and_then(|_| st.ready_fallback(inst, now)),
         })
     }
 
@@ -8609,6 +8721,8 @@ impl ProviderHub {
                 }
             }
 
+            let (tamma_configured, handshake) =
+                Self::arm_mcp_handshake(&dispatch.ctx, &mut dispatch.request);
             let result = crate::mcp_config::private_agent_config(
                 &dispatch.ctx.profile_root,
                 &mut dispatch.request.mcp_servers,
@@ -8687,6 +8801,12 @@ impl ProviderHub {
             };
 
             let observed = exec.map(|e| e.take_rate_limits()).unwrap_or_default();
+            let tamma_tools = exec
+                .map(TurnExecutionContext::take_tamma_tools)
+                .unwrap_or_default();
+            let listed = handshake
+                .as_deref()
+                .and_then(|n| self.take_mcp_handshake(n));
             // Taken after every attempt, so the next attempt starts from none.
             let spent = exec.and_then(TurnExecutionContext::take_usage);
             let now = self.now();
@@ -8736,6 +8856,18 @@ impl ProviderHub {
             }
             match result {
                 Ok(outcome) => {
+                    self.note_tamma_tools(
+                        inner,
+                        &dispatch,
+                        &crate::mcp_visibility::Attempt {
+                            tamma_configured,
+                            restricted: spec.allowed_tools.is_some(),
+                            driver: &dispatch.ctx.instance.driver,
+                            seen: &tamma_tools,
+                            listed,
+                        },
+                        now,
+                    );
                     let v = self.settle_success(inner, &spec, &dispatch, outcome, now)?;
                     let mut v = v;
                     if let Some(payload) = dispatch.model_explanation {

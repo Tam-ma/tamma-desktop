@@ -68,6 +68,25 @@ describe("provider health model", () => {
     expect(issueCount(healthRows([accounts[0]!, accounts[5]!]))).toBe(0);
   });
 
+  it("counts an account whose own harness hides Tamma's tools as needing attention until it clears", () => {
+    const [hidden, clear] = normalizeQuotaSnapshot({
+      accounts: [
+        { instance_id: "opencode", status: "active", enabled: true, windows: [], tools_hidden: { reason: "never_listed", since_ms: 5 } },
+        { instance_id: "claude", status: "standby", enabled: true, windows: [], tools_hidden: null },
+      ],
+    });
+    expect(hidden).toMatchObject({ id: "opencode", toolsHidden: "never_listed" });
+    expect(clear).toMatchObject({ id: "claude", toolsHidden: null });
+    expect(healthKind(hidden!)).toBe("tools_hidden");
+    expect(healthKind(clear!)).toBe("ok");
+    const rows = healthRows([clear!, hidden!]);
+    expect(rows.map((r) => r.kind)).toEqual(["tools_hidden", "ok"]);
+    expect(issueCount(rows)).toBe(1);
+    // A harder issue wins; turned off is quiet.
+    expect(healthKind({ ...hidden!, status: "exhausted" })).toBe("out");
+    expect(healthKind({ ...hidden!, enabled: false })).toBe("off");
+  });
+
   it("calls a turned-off or signed-out account what the Orchestrator calls it", () => {
     // Turned off wins over whatever it last said: the Orchestrator never tells about it.
     expect(healthKind(acct("x", "kimi", "x", { enabled: false, status: "exhausted", limit: out(resets) }))).toBe("off");
@@ -150,6 +169,22 @@ describe("status bar provider health", () => {
 
     await fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("provider-health-popover")).toBeNull());
+  });
+
+  it("shows an account whose own plugins hide Tamma's tools as an issue with a hint", async () => {
+    usage.snapshot = [accounts[0]!, acct("opencode", "opencode", "Work", { toolsHidden: "tools_stripped" })];
+    render(StatusBar);
+    const button = screen.getByTestId("provider-health");
+    expect(button).toHaveAttribute("data-issues", "1");
+    expect(screen.getByTestId("provider-health-count")).toHaveTextContent("1");
+    await userEvent.click(button);
+    const pop = await screen.findByTestId("provider-health-popover");
+    const row = within(pop).getAllByTestId("provider-health-row")[0]!;
+    expect(row.dataset["kind"]).toBe("tools_hidden");
+    const state = within(row).getByTestId("provider-health-state");
+    expect(state).toHaveTextContent("Tamma's tools hidden");
+    expect(state.className).toMatch(/text-warn/);
+    expect(state.getAttribute("title")).toMatch(/Tamma doesn't change that config/);
   });
 
   it("lists a quota failover once among the recent switches, with no banner", async () => {

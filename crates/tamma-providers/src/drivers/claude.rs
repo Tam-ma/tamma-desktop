@@ -391,6 +391,51 @@ fn claude_inventory(v: &Value) -> crate::driver::SessionInventory {
         slash_commands: names("slash_commands"),
         agents: names("agents"),
         tools: v.get("tools").and_then(Value::as_array).map_or(0, Vec::len),
+        mcp_tools: mcp_tool_counts(v.get("tools")),
+    }
+}
+
+/// How many `mcp__<server>__<tool>` tools each MCP server offers the model, from the init's
+/// `tools` names (counts only).
+fn mcp_tool_counts(tools: Option<&Value>) -> Vec<(String, usize)> {
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for name in tools.and_then(Value::as_array).into_iter().flatten() {
+        let Some(name) = name.as_str().or_else(|| str_at(name, "name")) else {
+            continue;
+        };
+        if let Some((server, _)) = name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"))
+        {
+            *counts.entry(server.to_owned()).or_default() += 1;
+        }
+    }
+    counts.into_iter().collect()
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn init_counts_each_mcp_servers_tools_by_name() {
+        let inv = claude_inventory(&json!({
+            "type": "system", "subtype": "init",
+            "mcp_servers": [{"name": "tamma", "status": "connected"}, {"name": "github", "status": "connected"}],
+            "tools": ["Bash", "Read", "mcp__github__issue", "mcp__github__pr", "mcp__tamma__tamma_workflow_status"],
+        }));
+        assert_eq!(inv.tools, 5);
+        assert_eq!(inv.tools_of("tamma"), Some(1));
+        assert_eq!(inv.tools_of("github"), Some(2));
+        // A plugin stripped Tamma's tools: the server is connected, none of its tools remain.
+        let stripped = claude_inventory(&json!({
+            "mcp_servers": [{"name": "tamma", "status": "connected"}],
+            "tools": ["Bash", "Read"],
+        }));
+        assert_eq!(stripped.tools_of("tamma"), Some(0));
+        // No tool names at all: nothing to count.
+        assert_eq!(claude_inventory(&json!({})).tools_of("tamma"), None);
     }
 }
 

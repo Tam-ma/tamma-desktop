@@ -82,7 +82,10 @@ pub(crate) fn signals(e: &ProviderEvent) -> Vec<Signal> {
 }
 
 fn issue_state(state: &str) -> bool {
-    matches!(state, "out" | "sign_in" | "unreachable" | "cannot_run")
+    matches!(
+        state,
+        "out" | "sign_in" | "unreachable" | "cannot_run" | "tools_hidden"
+    )
 }
 
 /// Decides what is news. Pure: the caller supplies the account's health, the last state the
@@ -159,7 +162,16 @@ impl Tracker {
                 .then(|| ProviderNotice::Issue(h.clone()))
             }
             None => {
-                (self.announced.contains_key(&key) && self.fresh(&key, "back", now)).then(|| {
+                let was = self.announced.get(&key)?;
+                if !self.fresh(&key, "back", now) {
+                    return None;
+                }
+                Some(if was == "tools_hidden" {
+                    // The account never stopped working: its tools are back, not the account.
+                    ProviderNotice::ToolsVisible {
+                        account: h.account.clone(),
+                    }
+                } else {
                     ProviderNotice::Back {
                         account: h.account.clone(),
                         switched_back,
@@ -202,7 +214,7 @@ impl Tracker {
                         .insert(key.clone(), issue.as_str().to_owned());
                 }
             }
-            ProviderNotice::Back { .. } => {
+            ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => {
                 self.announced.remove(&key);
             }
             ProviderNotice::Switched { .. } => {}
@@ -550,6 +562,7 @@ mod tests {
             HealthIssue::Unreachable,
             HealthIssue::CannotRun,
             HealthIssue::Out,
+            HealthIssue::ToolsHidden,
         ]
         .into_iter()
         .enumerate()
@@ -586,6 +599,46 @@ mod tests {
         // A reported "back" does not make the next issue old news.
         let mut t = Tracker::default();
         assert!(tell(&mut t, &out, false, || Some("back".into()), 0).is_some());
+    }
+
+    #[test]
+    fn hidden_tools_are_told_once_and_their_return_is_told_as_such() {
+        let mut t = Tracker::default();
+        let hidden = AccountHealth {
+            fallback: None,
+            resets_at_ms: None,
+            ..health("opencode-work", Some(HealthIssue::ToolsHidden))
+        };
+        let Some(ProviderNotice::Issue(h)) = tell(&mut t, &hidden, false, none, 0) else {
+            panic!("hidden tools are news");
+        };
+        assert_eq!(h.issue, Some(HealthIssue::ToolsHidden));
+        // Every later turn on the same account: nothing new in the chat.
+        for i in 1..10 {
+            assert_eq!(tell(&mut t, &hidden, false, none, i * 60_000), None);
+        }
+        assert_eq!(t.to_recheck(), vec!["opencode-work".to_owned()]);
+        assert_eq!(
+            tell(
+                &mut t,
+                &health("opencode-work", None),
+                false,
+                none,
+                3_600_000
+            ),
+            Some(ProviderNotice::ToolsVisible {
+                account: named("opencode-work")
+            })
+        );
+        assert!(t.to_recheck().is_empty());
+        // Told before a restart: still known, and its end still told.
+        let mut t = Tracker::default();
+        t.hydrate([("opencode-work".to_owned(), "tools_hidden".to_owned())]);
+        assert_eq!(tell(&mut t, &hidden, false, none, 0), None);
+        assert!(matches!(
+            tell(&mut t, &health("opencode-work", None), false, none, 1),
+            Some(ProviderNotice::ToolsVisible { .. })
+        ));
     }
 
     #[test]

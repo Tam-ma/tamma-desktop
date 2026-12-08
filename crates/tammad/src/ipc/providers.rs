@@ -255,6 +255,14 @@ struct LoginTerminalParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct McpHandshakeParams {
+    nonce: String,
+    #[serde(default)]
+    tools: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LoginIdParams {
     login_id: String,
 }
@@ -352,6 +360,13 @@ fn call(
         }
         "provider.account.models.refresh" => {
             hub.models_refresh(&params::<InstanceParams>(raw)?.instance_id)
+        }
+        // `tamma mcp` reports that a harness asked it for its tool list (#677). Open to agents:
+        // it only marks a one-off nonce as seen.
+        "provider.mcp.handshake" => {
+            let p: McpHandshakeParams = params(raw)?;
+            hub.note_mcp_handshake(&p.nonce, p.tools);
+            Ok(serde_json::json!({}))
         }
         "provider.turn.start" => turns.start(hub.clone(), params::<TurnStartSpec>(raw)?, None),
         "provider.turn.steer" => {

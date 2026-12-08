@@ -2,7 +2,7 @@
   The status bar's one provider-health control. A green check when every account can take
   work; otherwise a warning with the number of accounts that cannot. It opens a list of every
   account with its exact state (out until a time, needs sign-in, not responding, can't run,
-  nearly used up, ready, off), the recent account switches (this replaces the separate ⇆
+  Tamma's tools hidden by the provider's own plugin or config, nearly used up, ready, off), the recent account switches (this replaces the separate ⇆
   counter), and links to Usage & limits and Provider settings. Provider problems are told by
   the Orchestrator in the chat; this is where to look them up, never a banner.
 -->
@@ -40,6 +40,7 @@
     sign_in: "key",
     unreachable: "zap",
     cannot_run: "slash",
+    tools_hidden: "eyeOff",
     off: "circleDashed",
   };
   const KIND_TONE: Record<HealthKind, string> = {
@@ -49,6 +50,7 @@
     sign_in: "text-warn",
     unreachable: "text-info",
     cannot_run: "text-danger",
+    tools_hidden: "text-warn",
     off: "text-faint",
   };
 
@@ -132,7 +134,11 @@
             <li class="flex items-center gap-2.5 rounded-control px-2 py-1.5" data-testid="provider-health-row" data-account={r.id} data-kind={r.kind}>
               <Icon name={KIND_ICON[r.kind]} size={14} class="shrink-0 {KIND_TONE[r.kind]}" />
               <span class="min-w-0 flex-1 truncate font-medium text-fg" dir="auto">{r.name}</span>
-              <span class="shrink-0 {r.kind === 'ok' ? 'text-muted' : KIND_TONE[r.kind]}" data-testid="provider-health-state">{stateText(r)}</span>
+              <span
+                class="shrink-0 {r.kind === 'ok' ? 'text-muted' : KIND_TONE[r.kind]}"
+                title={r.kind === "tools_hidden" ? i18n.t("providerHealth.toolsHiddenHint") : undefined}
+                data-testid="provider-health-state">{stateText(r)}</span
+              >
             </li>
           {/each}
         </ul>
