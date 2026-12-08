@@ -85,6 +85,10 @@ const ACTIVITY_TYPES: &[&str] = &[
     "PR.MERGE.SETTLED",
     "BRANCH_STACK.MERGE.PROGRESSED",
     "PROVIDER.FAILOVER.SWITCHED",
+    // A quota switch records no `PROVIDER.FAILOVER.SWITCHED`: this is its one row.
+    // `PROVIDER.FAILOVER.TRIGGERED` (the cause, recorded beside a switched or fell-back event)
+    // and `PROVIDER.QUOTA.EXHAUSTED` (the account's state) stay out, so one switch is one row.
+    "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
     "PROVIDER.SWITCHBACK.COMPLETED",
     "PROVIDER.QUOTA.RECOVERED",
     "COST.TURN.RECORDED",
@@ -1736,6 +1740,35 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 },
             )
         }
+        "PROVIDER_FAILOVER.QUOTA.FELL_BACK" => {
+            let from = string(p, &["fromAccountId"])?;
+            let to = string(p, &["toAccountId"])?;
+            // Another model of the same account (a per-model limit) is not an account switch.
+            if from.eq_ignore_ascii_case(to) {
+                return None;
+            }
+            let from_label = account_label(context, Some(from), "Previous account");
+            let to_label = account_label(context, Some(to), "New account");
+            let why = match string(p, &["fromReason"]) {
+                Some("nearly_used_up") => "was nearly used up",
+                _ => "ran out of usage",
+            };
+            item(
+                event,
+                project,
+                run,
+                Some("orchestrator".into()),
+                ActivityCategory::Account,
+                if p.get("mode").and_then(Value::as_str) == Some("accepted") {
+                    "You switched accounts"
+                } else {
+                    "Tamma switched accounts"
+                },
+                Some(format!(
+                    "From {from_label} to {to_label}: {from_label} {why}"
+                )),
+            )
+        }
         "PROVIDER.QUOTA.RECOVERED" => {
             let to = string(p, &["accountId"])?;
             let from = string(p, &["switchedFrom"])?;
@@ -2938,6 +2971,23 @@ mod tests {
     }
 
     #[test]
+    fn a_fell_back_between_models_of_one_account_is_not_an_account_switch() {
+        let mut context = ProjectionContext::default();
+        for to in ["one", "ONE"] {
+            let event = case(
+                "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+                json!({"fromAccountId": "one", "fromModel": "m1", "toAccountId": to, "toModel": "m2", "fromReason": "out_of_usage"}),
+            );
+            assert!(project_event(&mut context, &event).is_none(), "{to}");
+        }
+        let other = case(
+            "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+            json!({"fromAccountId": "one", "toAccountId": "two", "fromReason": "out_of_usage"}),
+        );
+        assert!(project_event(&mut context, &other).is_some());
+    }
+
+    #[test]
     fn work_on_an_issue_shows_its_verdict_and_progress() {
         let mut context = ProjectionContext::default();
         let mut title = |payload: Value| {
@@ -3165,6 +3215,10 @@ mod tests {
             case(
                 "PROVIDER.FAILOVER.SWITCHED",
                 json!({"from": "one", "to": "two"}),
+            ),
+            case(
+                "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+                json!({"fromAccountId": "one", "toAccountId": "two", "fromReason": "out_of_usage", "mode": "automatic"}),
             ),
             case(
                 "PROVIDER.SWITCHBACK.COMPLETED",
@@ -3682,6 +3736,110 @@ mod tests {
             "Done — everything you asked for is finished"
         );
         assert!(!after.to_string().contains(MARKER));
+    }
+
+    #[test]
+    fn a_quota_failover_is_one_account_row_with_both_account_names() {
+        let (_dir, store) = fixture();
+        append(
+            &store,
+            vec![
+                stored(
+                    "WORKFLOW.RUN.STARTED",
+                    json!({"project_id": "p1", "workflow_id": "w1", "status": "running"}),
+                ),
+                stored(
+                    "PROVIDER.QUOTA.UPDATED",
+                    json!({"provider_instance_id": "one", "accountId": "one", "provider": "Claude", "account": "Work", "status": "active"}),
+                ),
+                stored(
+                    "PROVIDER.QUOTA.UPDATED",
+                    json!({"provider_instance_id": "two", "accountId": "two", "provider": "Codex", "account": "Pro", "status": "standby"}),
+                ),
+                // What the hub records for one `SwitchReason::Exhausted` switch, in its order:
+                // no project in the payloads, only the work (`workflowId`).
+                stored(
+                    "PROVIDER.FAILOVER.TRIGGERED",
+                    json!({"workflowId": "w1", "task": "t", "from": "one", "to": "two", "cause": "exhausted", "provider_instance_id": "one"}),
+                ),
+                stored(
+                    "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+                    json!({"workflowId": "w1", "role": "implementer", "mode": "automatic", "fromAccountId": "one", "fromModel": "m1", "fromReason": "out_of_usage", "toAccountId": "two", "toModel": "m2", "toPosition": 1, "window": "session", "resetsAt": null}),
+                ),
+                stored(
+                    "PROVIDER.QUOTA.EXHAUSTED",
+                    json!({"provider_instance_id": "one", "accountId": "one", "provider": "Claude", "account": "Work", "status": "exhausted", "to": "two", "workflowId": "w1"}),
+                ),
+                stored(
+                    "CONTEXT_HANDOFF.PREPARE.SUCCEEDED",
+                    json!({"workflowId": "w1", "handoffId": "h1", "targetInstanceId": "two", "strategy": "summary"}),
+                ),
+                // Nearly used up, and a switch the person accepted.
+                stored(
+                    "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+                    json!({"workflowId": "w1", "mode": "automatic", "fromAccountId": "two", "fromReason": "nearly_used_up", "toAccountId": "one"}),
+                ),
+                stored(
+                    "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+                    json!({"workflowId": "w1", "mode": "accepted", "fromAccountId": "one", "fromReason": "out_of_usage", "toAccountId": "two"}),
+                ),
+                // Another model of the same account: not an account switch.
+                stored(
+                    "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+                    json!({"workflowId": "w1", "mode": "automatic", "fromAccountId": "one", "fromModel": "m1", "fromReason": "out_of_usage", "toAccountId": "ONE", "toModel": "m2"}),
+                ),
+                // Incomplete: not shown.
+                stored(
+                    "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+                    json!({"workflowId": "w1", "fromAccountId": "one"}),
+                ),
+            ],
+        );
+        let page = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "p1", "limit": 20})),
+        )
+        .unwrap();
+        let rows = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["category"] == "account")
+            .map(|row| {
+                (
+                    row["title"].as_str().unwrap().to_owned(),
+                    row["detail"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "Tamma switched accounts",
+                    "From Claude Work to Codex Pro: Claude Work ran out of usage"
+                ),
+                (
+                    "Tamma switched accounts",
+                    "From Codex Pro to Claude Work: Codex Pro was nearly used up"
+                ),
+                (
+                    "You switched accounts",
+                    "From Claude Work to Codex Pro: Claude Work ran out of usage"
+                ),
+            ]
+            .into_iter()
+            .map(|(t, d)| (t.to_owned(), d.to_owned()))
+            .collect()
+        );
+        let count = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["category"] == "account")
+            .count();
+        assert_eq!(count, 3, "one row per switch: {page}");
     }
 
     #[test]
