@@ -28,6 +28,16 @@ function acct(id: string, provider: string, label: string, extra: Partial<LimitA
   };
 }
 
+// Reset times show relative to "now" (`Fri 18 Dec 19:00` a week or more away), so every test pins
+// the clock: Mon 30 Nov 2026, 12:00 local time, whatever day CI runs on.
+const NOW = new Date(2026, 10, 30, 12, 0);
+beforeEach(() => {
+  vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 const resets = new Date(2026, 11, 18, 19, 0).getTime();
 const out = (resetsAt: number | null) => ({ state: "out" as const, usedPct: 100, window: "weekly", resetsAt, source: "exact" as const, checkedAt: null, stale: false });
 
@@ -118,7 +128,7 @@ describe("status bar provider health", () => {
     const rows = within(pop).getAllByTestId("provider-health-row");
     expect(rows.map((r) => r.dataset["account"])).toEqual(["codex", "kimi", "gemini", "agy", "glm", "claude-msd", "pi"]);
     const state = (id: string) => within(rows.find((r) => r.dataset["account"] === id)!).getByTestId("provider-health-state");
-    expect(state("kimi")).toHaveTextContent(/^Out until \w{3}( 18 Dec)? 19:00$/);
+    expect(state("kimi")).toHaveTextContent(/^Out until Fri 18 Dec 19:00$/);
     expect(state("kimi").className).toMatch(/text-danger/);
     expect(state("codex")).toHaveTextContent("Needs sign-in");
     expect(state("codex").className).toMatch(/text-warn/);
