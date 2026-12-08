@@ -227,11 +227,11 @@ fn needs_ranking_message(data: Option<&serde_json::Value>) -> String {
     message
 }
 
-/// Refines the exit code from a daemon machine code (design §9).
 /// The Brain client's own code for a locked or unavailable OS keychain
 /// (`tamma_brain_client::KEYCHAIN_UNAVAILABLE`), as `auto_register_error` carries it.
 pub const BRAIN_KEYCHAIN_UNAVAILABLE: &str = "BRAIN.KEYCHAIN_UNAVAILABLE";
 
+/// Refines the exit code from a daemon machine code (design §9).
 pub fn exit_for_code(code: &str) -> Option<Exit> {
     // A locked or unavailable OS keychain (the daemon's code, or the Brain client's own).
     if code == tammad::CODE_KEYCHAIN_UNAVAILABLE || code == BRAIN_KEYCHAIN_UNAVAILABLE {
