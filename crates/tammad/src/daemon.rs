@@ -639,6 +639,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     server_state.pty = pty;
     server_state.workspace = workspace;
     server_state.secret_registry = config.secrets.clone();
+    // The added MCP servers' secrets are references through the same providers.
+    server_state
+        .mcp_servers
+        .set_registry(config.secrets.clone());
     {
         let store = store.clone();
         let registry = config.secrets.clone();

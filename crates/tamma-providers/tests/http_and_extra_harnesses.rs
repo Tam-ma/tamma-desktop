@@ -2308,21 +2308,23 @@ fn an_http_tool_call_the_approvals_refuse_never_runs() {
 /// gives its sessions `tamma`.
 #[test]
 fn every_driver_gives_its_sessions_tammas_own_server() {
-    let wire = |kind: &DriverKind| -> String {
+    // Each kind's place in the list below: exhaustive, so a new kind fails to compile here,
+    // and the list must hold every place, so it can't be left out of the list.
+    let place = |kind: &DriverKind| -> usize {
         match kind {
-            DriverKind::ClaudeAgent => "claudeAgent".into(),
-            DriverKind::Codex => "codex".into(),
-            DriverKind::Antigravity => "antigravity".into(),
-            DriverKind::OpenCode => "opencode".into(),
-            DriverKind::Cursor => "cursor".into(),
-            DriverKind::Gemini => "gemini".into(),
-            DriverKind::Pi => "pi".into(),
-            DriverKind::AcpRegistry(slug) => format!("acpRegistry:{slug}"),
-            DriverKind::AnthropicApi => "anthropicApi".into(),
-            DriverKind::OpenAiApi => "openaiApi".into(),
-            DriverKind::OpenRouter => "openrouter".into(),
-            DriverKind::Ollama => "ollama".into(),
-            DriverKind::LmStudio => "lmstudio".into(),
+            DriverKind::ClaudeAgent => 0,
+            DriverKind::Codex => 1,
+            DriverKind::Antigravity => 2,
+            DriverKind::OpenCode => 3,
+            DriverKind::Cursor => 4,
+            DriverKind::Gemini => 5,
+            DriverKind::Pi => 6,
+            DriverKind::AcpRegistry(_) => 7,
+            DriverKind::AnthropicApi => 8,
+            DriverKind::OpenAiApi => 9,
+            DriverKind::OpenRouter => 10,
+            DriverKind::Ollama => 11,
+            DriverKind::LmStudio => 12,
             DriverKind::Unknown(_) => unreachable!("an unknown driver is never started"),
         }
     };
@@ -2341,8 +2343,16 @@ fn every_driver_gives_its_sessions_tammas_own_server() {
         DriverKind::Ollama,
         DriverKind::LmStudio,
     ];
+    let mut places: Vec<usize> = kinds.iter().map(place).collect();
+    places.sort_unstable();
+    assert_eq!(
+        places,
+        (0..13).collect::<Vec<_>>(),
+        "every driver kind is checked"
+    );
     for kind in &kinds {
-        let driver = wire(kind);
+        let driver = kind.wire();
+        assert_eq!(DriverKind::parse(&driver).unwrap(), *kind);
         let (_t, ctx) = mk_ctx(&driver, json!({}), None);
         let d = OfficialDriverFactory.driver(&ctx.instance);
         let access = d.mcp_access();

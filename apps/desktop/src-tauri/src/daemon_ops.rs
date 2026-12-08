@@ -1536,6 +1536,157 @@ pub enum DaemonOp {
         key: JuiceKeyInput,
     },
     ConnectorJuiceSignOut {},
+    // -- MCP servers the person adds to Tamma (Settings → Connectors → MCP servers). Secret
+    // values go to the daemon, which keeps them as secret references; none is read back.
+    McpServersList {},
+    McpServerAdd {
+        server: McpServerInput,
+    },
+    McpServerUpdate {
+        server: McpServerInput,
+    },
+    McpServerRemove {
+        name: String,
+    },
+    McpServerSetEnabled {
+        name: String,
+        enabled: bool,
+    },
+    /// Adds the servers of a pasted `mcpServers` JSON. Its text may hold keys, so it is
+    /// redacted in `Debug` like a typed secret.
+    McpServersImport {
+        json: SecretFieldInput,
+    },
+    /// Connects to a server and lists its tools (Settings' Test button).
+    McpServerTest {
+        name: String,
+    },
+    McpServerOauthStart {
+        name: String,
+    },
+    McpServerOauthCancel {
+        name: String,
+    },
+    McpServerOauthDisconnect {
+        name: String,
+    },
+}
+
+/// One added MCP server as Settings describes it.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerInput {
+    name: String,
+    kind: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: Vec<McpSlotInput>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: Vec<McpSlotInput>,
+    #[serde(default)]
+    oauth: bool,
+}
+
+/// One environment variable or header: a plain value; a secret typed here; a reference to
+/// the person's own keychain item or 1Password item; or (`keep`) the secret already saved.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct McpSlotInput {
+    name: String,
+    #[serde(default)]
+    value: Option<SecretFieldInput>,
+    #[serde(default)]
+    secret: bool,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    reference: Option<String>,
+    #[serde(default)]
+    keep: bool,
+}
+
+/// The most variables or headers one server may have (the daemon's own caps are lower).
+const MAX_MCP_SLOTS: usize = 64;
+
+/// `{NAME: value}` for the daemon: a plain value as text; a secret as `{"value", "secret"}`;
+/// a reference as `{"reference": {...}}`; a kept secret as `{"secret": true}`.
+fn mcp_slots(field: &str, slots: &[McpSlotInput]) -> Result<Value, CommandError> {
+    if slots.len() > MAX_MCP_SLOTS {
+        return Err(bad(format!("at most {MAX_MCP_SLOTS} {field}")));
+    }
+    let mut out = Map::new();
+    for slot in slots {
+        let name = id(field, &slot.name)?;
+        if out.contains_key(&name) {
+            return Err(bad(format!("{name} is listed twice")));
+        }
+        let value = match (&slot.provider, &slot.reference) {
+            (Some(_), Some(_)) => json!({
+                "reference": secret_input(&None, &slot.provider, &slot.reference)?
+            }),
+            (None, None) if slot.keep => json!({"secret": true}),
+            (None, None) if slot.secret => {
+                json!({"value": secret_input(&slot.value, &None, &None)?, "secret": true})
+            }
+            (None, None) => {
+                let v = slot
+                    .value
+                    .as_ref()
+                    .map(|v| v.0.as_str())
+                    .unwrap_or_default();
+                json!({"value": text(field, v, 8192)?, "secret": false})
+            }
+            _ => return Err(bad("choose where the secret is kept")),
+        };
+        out.insert(name, value);
+    }
+    Ok(Value::Object(out))
+}
+
+fn mcp_server(server: &McpServerInput) -> Result<Value, CommandError> {
+    let mut m = Map::new();
+    m.insert("name".into(), json!(id("name", &server.name)?));
+    let kind = server.kind.as_str();
+    if !["stdio", "http", "sse"].contains(&kind) {
+        return Err(bad("kind must be stdio, http or sse"));
+    }
+    m.insert("kind".into(), json!(kind));
+    if let Some(enabled) = server.enabled {
+        m.insert("enabled".into(), json!(enabled));
+    }
+    if kind == "stdio" {
+        let command = server.command.as_deref().unwrap_or_default();
+        m.insert(
+            "command".into(),
+            json!(text("command", command.trim(), 4096)?),
+        );
+        if server.args.len() > 128 {
+            return Err(bad("at most 128 arguments"));
+        }
+        let args = server
+            .args
+            .iter()
+            .map(|a| text("argument", a, 8192))
+            .collect::<Result<Vec<_>, _>>()?;
+        m.insert("args".into(), json!(args));
+        m.insert(
+            "env".into(),
+            mcp_slots("environment variables", &server.env)?,
+        );
+    } else {
+        let url = server.url.as_deref().unwrap_or_default();
+        m.insert("url".into(), json!(text("url", url.trim(), 2048)?));
+        m.insert("headers".into(), mcp_slots("headers", &server.headers)?);
+        m.insert("oauth".into(), json!(server.oauth));
+    }
+    Ok(Value::Object(m))
 }
 
 /// A secret typed into a private field. `Debug` never prints it.
@@ -4633,6 +4784,49 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "connector.juice.key.set"
         }
         DaemonOp::ConnectorJuiceSignOut {} => "connector.juice.sign_out",
+        DaemonOp::McpServersList {} => "mcp.servers.list",
+        DaemonOp::McpServerAdd { server } | DaemonOp::McpServerUpdate { server } => {
+            if let Value::Object(fields) = mcp_server(server)? {
+                m.extend(fields);
+            }
+            if matches!(op, DaemonOp::McpServerAdd { .. }) {
+                "mcp.servers.add"
+            } else {
+                "mcp.servers.update"
+            }
+        }
+        DaemonOp::McpServerRemove { name } => {
+            m.insert("name".into(), json!(id("name", name)?));
+            "mcp.servers.remove"
+        }
+        DaemonOp::McpServerSetEnabled { name, enabled } => {
+            m.insert("name".into(), json!(id("name", name)?));
+            m.insert("enabled".into(), json!(enabled));
+            "mcp.servers.set_enabled"
+        }
+        DaemonOp::McpServersImport { json } => {
+            if json.0.trim().is_empty() || json.0.len() > 1024 * 1024 || json.0.contains('\0') {
+                return Err(bad("paste the JSON that lists the servers"));
+            }
+            m.insert("json".into(), Value::String(json.0.clone()));
+            "mcp.servers.import"
+        }
+        DaemonOp::McpServerTest { name } => {
+            m.insert("server".into(), json!(id("name", name)?));
+            "mcp.list_tools"
+        }
+        DaemonOp::McpServerOauthStart { name } => {
+            m.insert("name".into(), json!(id("name", name)?));
+            "mcp.servers.oauth.start"
+        }
+        DaemonOp::McpServerOauthCancel { name } => {
+            m.insert("name".into(), json!(id("name", name)?));
+            "mcp.servers.oauth.cancel"
+        }
+        DaemonOp::McpServerOauthDisconnect { name } => {
+            m.insert("name".into(), json!(id("name", name)?));
+            "mcp.servers.oauth.disconnect"
+        }
     };
     Ok((method, Value::Object(m)))
 }
@@ -4738,6 +4932,18 @@ fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
         } => value.0.trim(),
         DaemonOp::SecretRequestAnswer { value: Some(v), .. }
         | DaemonOp::ProviderSecretEnvSet { value: Some(v), .. } => v.0.trim(),
+        DaemonOp::McpServerAdd { server } | DaemonOp::McpServerUpdate { server } => {
+            // Every value typed for the server: a plain one can still be a key.
+            for slot in server.env.iter().chain(&server.headers) {
+                if let Some(v) = &slot.value {
+                    let v = v.0.trim();
+                    if v.len() >= 4 && err.message.contains(v) {
+                        err.message = err.message.replace(v, "[redacted]");
+                    }
+                }
+            }
+            ""
+        }
         _ => "",
     };
     if !raw.is_empty() && err.message.contains(raw) {

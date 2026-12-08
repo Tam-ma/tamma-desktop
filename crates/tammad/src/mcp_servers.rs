@@ -8,9 +8,11 @@
 //!
 //! * **Where it is kept.** The list is Tamma's own (`<state root>/mcp/servers.json`, owner-only),
 //!   never a harness's configuration (`~/.claude.json`, `~/.codex`, Cursor's, ...). A value
-//!   marked secret (an environment variable or header holding a key) is kept by a
-//!   [`SecretStore`] (the OS credential store), never in the list, a log, an event or a
-//!   command line; the list records only that it is set.
+//!   marked secret (an environment variable or header holding a key) is a secret reference
+//!   (`tamma_secrets`): a value typed in Settings is saved to this computer's keychain, or the
+//!   person points at their own keychain item or 1Password item. The list records only the
+//!   reference, never the value; the value is read inside the daemon only when Tamma connects,
+//!   and never reaches a log, an event, a command line or a harness.
 //! * **Kinds.** `stdio` (a command Tamma starts, with its own environment only) and `http` /
 //!   `sse` (a remote server over HTTPS, or HTTP on this computer, with headers and an optional
 //!   browser sign-in).
@@ -18,7 +20,7 @@
 //!   and replies are capped and scrubbed of credential-shaped text.
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,7 @@ use tamma_connectors::mcp_remote::{
 use tamma_providers::mcp_client::{
     self, McpClientError, McpTool, McpToolResult, StdioLaunch, StdioLimits, StdioMcpClient,
 };
+use tamma_secrets::{SecretError, SecretErrorKind, SecretReference, SecretRegistry, SecretValue};
 use zeroize::Zeroizing;
 
 /// The most servers a person may add (the same cap as servers given to one session).
@@ -43,10 +46,6 @@ const MAX_ARG_BYTES: usize = 8192;
 const MAX_ENV: usize = 64;
 const MAX_HEADERS: usize = 32;
 const MAX_COMMAND_BYTES: usize = 4096;
-/// The OS credential store service of the added servers' secrets.
-pub(crate) const SECRET_SERVICE: &str = "app.tamma.desktop.mcp";
-/// The secret slot of a server's browser sign-in.
-const OAUTH_SLOT: &str = "oauth";
 /// How long a browser sign-in waits for the person.
 const SIGN_IN_WINDOW: Duration = Duration::from_secs(300);
 /// The server name Tamma's own server has; an added server can't take it.
@@ -89,82 +88,26 @@ fn invalid(m: impl Into<String>) -> McpError {
     McpError::Invalid(m.into())
 }
 
-/// Where secret values are kept: one value per server and slot (`env:NAME`, `header:Name`,
-/// `oauth`). Phase 2 replaces the OS store with Tamma's secret references (#125) behind this
-/// same trait.
-pub(crate) trait SecretStore: Send + Sync + std::fmt::Debug {
-    fn get(&self, server: &str, slot: &str) -> Result<Option<Zeroizing<String>>, McpError>;
-    fn set(&self, server: &str, slot: &str, value: &str) -> Result<(), McpError>;
-    fn delete(&self, server: &str, slot: &str) -> Result<(), McpError>;
-}
-
-/// The OS credential store, scoped to this daemon's state root.
-#[derive(Debug)]
-pub(crate) struct OsSecrets {
-    scope: String,
-}
-
-impl OsSecrets {
-    pub(crate) fn for_state_root(root: &Path) -> Self {
-        use sha2::{Digest, Sha256};
-        let digest = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
-        OsSecrets {
-            scope: digest[..16].to_owned(),
-        }
-    }
-
-    fn account(&self, server: &str, slot: &str) -> String {
-        format!("{}:{server}:{slot}", self.scope)
-    }
-}
-
-impl SecretStore for OsSecrets {
-    fn get(&self, server: &str, slot: &str) -> Result<Option<Zeroizing<String>>, McpError> {
-        crate::os_store::get(SECRET_SERVICE, &self.account(server, slot))
-            .map_err(|_| McpError::Store)
-    }
-    fn set(&self, server: &str, slot: &str, value: &str) -> Result<(), McpError> {
-        crate::os_store::set(SECRET_SERVICE, &self.account(server, slot), value)
-            .map_err(|_| McpError::Store)
-    }
-    fn delete(&self, server: &str, slot: &str) -> Result<(), McpError> {
-        crate::os_store::delete(SECRET_SERVICE, &self.account(server, slot))
-            .map_err(|_| McpError::Store)
-    }
-}
-
-/// Secrets in memory, for tests.
-#[cfg(test)]
-#[derive(Debug, Default)]
-pub(crate) struct MemorySecrets(Mutex<HashMap<(String, String), String>>);
-
-#[cfg(test)]
-impl SecretStore for MemorySecrets {
-    fn get(&self, server: &str, slot: &str) -> Result<Option<Zeroizing<String>>, McpError> {
-        Ok(lock(&self.0)
-            .get(&(server.to_owned(), slot.to_owned()))
-            .map(|v| Zeroizing::new(v.clone())))
-    }
-    fn set(&self, server: &str, slot: &str, value: &str) -> Result<(), McpError> {
-        lock(&self.0).insert((server.to_owned(), slot.to_owned()), value.to_owned());
-        Ok(())
-    }
-    fn delete(&self, server: &str, slot: &str) -> Result<(), McpError> {
-        lock(&self.0).remove(&(server.to_owned(), slot.to_owned()));
-        Ok(())
-    }
-}
-
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// One environment variable or header: a plain value, or a secret kept by the [`SecretStore`].
+/// The keychain key of a value Tamma saves for a server: `mcp:<server>:env.<NAME>`,
+/// `mcp:<server>:header.<name>` or `mcp:<server>:oauth`.
+fn secret_key(server: &str, slot: &str) -> String {
+    format!("mcp:{server}:{slot}")
+}
+
+/// The slot of a server's browser sign-in.
+const OAUTH_SLOT: &str = "oauth";
+
+/// One environment variable or header: a plain value, or a secret reference (#125). The
+/// reference is kept; the value never is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Slot {
     Plain { value: String },
-    Secret,
+    Secret { reference: SecretReference },
 }
 
 /// How a server is reached.
@@ -203,19 +146,38 @@ impl Transport {
         }
     }
 
-    fn slots(&self) -> Vec<String> {
+    /// The variables (stdio) or headers (remote).
+    fn slot_map(&self) -> &BTreeMap<String, Slot> {
         match self {
-            Transport::Stdio { env, .. } => env
-                .iter()
-                .filter(|(_, s)| **s == Slot::Secret)
-                .map(|(k, _)| format!("env:{k}"))
-                .collect(),
-            Transport::Http { headers, .. } | Transport::Sse { headers, .. } => headers
-                .iter()
-                .filter(|(_, s)| **s == Slot::Secret)
-                .map(|(k, _)| format!("header:{}", k.to_ascii_lowercase()))
-                .collect(),
+            Transport::Stdio { env, .. } => env,
+            Transport::Http { headers, .. } | Transport::Sse { headers, .. } => headers,
         }
+    }
+
+    fn slot_map_mut(&mut self) -> &mut BTreeMap<String, Slot> {
+        match self {
+            Transport::Stdio { env, .. } => env,
+            Transport::Http { headers, .. } | Transport::Sse { headers, .. } => headers,
+        }
+    }
+
+    /// The slot name of a variable or header (`env.NAME`, `header.name`).
+    fn slot_name(&self, name: &str) -> String {
+        match self {
+            Transport::Stdio { .. } => format!("env.{name}"),
+            _ => format!("header.{}", name.to_ascii_lowercase()),
+        }
+    }
+
+    /// The secret references the server's variables or headers hold.
+    fn references(&self) -> Vec<SecretReference> {
+        self.slot_map()
+            .values()
+            .filter_map(|s| match s {
+                Slot::Secret { reference } => Some(reference.clone()),
+                Slot::Plain { .. } => None,
+            })
+            .collect()
     }
 
     fn oauth(&self) -> bool {
@@ -268,16 +230,27 @@ fn secret_header_name(name: &str) -> bool {
         || tamma_providers::launch_env::looks_like_credential(&name.replace('-', "_"))
 }
 
-/// Secret values in hand, by slot (`env:NAME`, `header:name`).
-type SecretValues = Vec<(String, Zeroizing<String>)>;
+/// A secret given for a variable or header, not yet a reference.
+#[derive(Debug)]
+pub(crate) enum PendingSecret {
+    /// A value typed in: saved to this computer's keychain.
+    New(SecretValue),
+    /// The person's own keychain item or 1Password item.
+    Reference(SecretReference),
+}
+
+/// Secrets given, by variable or header name.
+type PendingSecrets = Vec<(String, PendingSecret)>;
 
 /// Each server of an imported file: its name, and its description or why it can't be used.
 type ImportEntries = Vec<(String, Result<Value, McpError>)>;
 
-/// A value given for a variable or header: the text, and whether the caller marked it secret.
+/// A value given for a variable or header: the text or a secret reference, and whether the
+/// caller marked it secret.
 #[derive(Debug, Clone)]
 struct GivenValue {
     value: Option<Zeroizing<String>>,
+    reference: Option<SecretReference>,
     secret: Option<bool>,
 }
 
@@ -285,26 +258,41 @@ fn given_value(v: &Value, what: &str) -> Result<GivenValue, McpError> {
     match v {
         Value::String(s) => Ok(GivenValue {
             value: Some(Zeroizing::new(s.clone())),
+            reference: None,
             secret: None,
         }),
-        Value::Object(o) => Ok(GivenValue {
-            value: o
-                .get("value")
-                .and_then(Value::as_str)
-                .map(|s| Zeroizing::new(s.to_owned())),
-            secret: o.get("secret").and_then(Value::as_bool),
-        }),
+        Value::Object(o) => {
+            let reference = match o.get("reference") {
+                None | Some(Value::Null) => None,
+                Some(r) => Some(
+                    serde_json::from_value::<SecretReference>(r.clone()).map_err(|_| {
+                        invalid(format!("{what} has a secret reference Tamma can't read"))
+                    })?,
+                ),
+            };
+            Ok(GivenValue {
+                value: o
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(|s| Zeroizing::new(s.to_owned())),
+                secret: o
+                    .get("secret")
+                    .and_then(Value::as_bool)
+                    .or(reference.as_ref().map(|_| true)),
+                reference,
+            })
+        }
         _ => Err(invalid(format!("{what} must be text"))),
     }
 }
 
-/// A server as the person (or an imported file) describes it, with the secret values still in
-/// hand. They go to the [`SecretStore`]; only [`ServerRecord`] is kept in the list.
+/// A server as the person (or an imported file) describes it, with the secrets given still in
+/// hand. Each becomes a secret reference before the server is kept ([`McpServers::add`]); only
+/// [`ServerRecord`] is kept in the list.
 #[derive(Debug)]
 pub(crate) struct ServerInput {
     record: ServerRecord,
-    /// Slot → value, for the secret values given.
-    secrets: Vec<(String, Zeroizing<String>)>,
+    secrets: PendingSecrets,
 }
 
 fn take_slots(
@@ -313,9 +301,8 @@ fn take_slots(
     what: &str,
     is_secret: fn(&str) -> bool,
     check: &dyn Fn(&str, &str, bool) -> Result<(), McpError>,
-    slot_of: fn(&str) -> String,
     previous: Option<&BTreeMap<String, Slot>>,
-) -> Result<(BTreeMap<String, Slot>, SecretValues), McpError> {
+) -> Result<(BTreeMap<String, Slot>, PendingSecrets), McpError> {
     let mut slots = BTreeMap::new();
     let mut secrets = Vec::new();
     let Some(map) = raw.as_object() else {
@@ -331,21 +318,31 @@ fn take_slots(
     }
     for (name, v) in map {
         let given = given_value(v, &format!("{what} {name}"))?;
+        if let Some(reference) = given.reference {
+            check(name, "x", true)?;
+            secrets.push((name.clone(), PendingSecret::Reference(reference)));
+            continue;
+        }
         let secret = given.secret.unwrap_or_else(|| is_secret(name));
         match (secret, given.value) {
             (true, Some(value)) if !value.is_empty() => {
                 check(name, &value, true)?;
-                secrets.push((slot_of(name), value));
-                slots.insert(name.clone(), Slot::Secret);
+                let value = SecretValue::new(value.as_str())
+                    .map_err(|e| invalid(format!("{name}: {}", e.message)))?;
+                secrets.push((name.clone(), PendingSecret::New(value)));
             }
-            // A secret with no new value keeps the one already kept.
+            // A secret with no new value keeps the reference already kept.
             (true, _) => {
                 check(name, "x", true)?;
-                let kept = previous.and_then(|p| p.get(name)) == Some(&Slot::Secret);
-                if !kept {
+                let Some(Slot::Secret { reference }) = previous.and_then(|p| p.get(name)) else {
                     return Err(invalid(format!("enter a value for {name}")));
-                }
-                slots.insert(name.clone(), Slot::Secret);
+                };
+                slots.insert(
+                    name.clone(),
+                    Slot::Secret {
+                        reference: reference.clone(),
+                    },
+                );
             }
             (false, value) => {
                 let value = value.map(|v| v.to_string()).unwrap_or_default();
@@ -462,7 +459,6 @@ pub(crate) fn parse_input(
                 "environment variables",
                 secret_env_name,
                 &check_env,
-                |n| format!("env:{n}"),
                 prev_env,
             )?;
             (Transport::Stdio { command, args, env }, secrets)
@@ -482,7 +478,6 @@ pub(crate) fn parse_input(
                 "headers",
                 secret_header_name,
                 &check_header,
-                |n| format!("header:{}", n.to_ascii_lowercase()),
                 prev_headers,
             )?;
             let oauth = raw["oauth"]
@@ -601,7 +596,9 @@ pub(crate) type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 pub(crate) struct McpServers {
     path: PathBuf,
     root: PathBuf,
-    secrets: Arc<dyn SecretStore>,
+    /// Tamma's secret providers (#125): the keychain the values typed in go to, and the
+    /// person's own keychain or 1Password items.
+    registry: RwLock<Arc<SecretRegistry>>,
     http: Arc<dyn tamma_connectors::http::HttpTransport>,
     list: Mutex<Vec<ServerRecord>>,
     connections: Mutex<HashMap<String, Arc<Mutex<Option<Connection>>>>>,
@@ -620,18 +617,32 @@ impl std::fmt::Debug for McpServers {
     }
 }
 
-/// The secret store's [`remote_oauth::TokenStore`] for one server.
+/// A server's browser sign-in, kept as one keychain entry (`mcp:<server>:oauth`) through the
+/// secret providers.
 #[derive(Debug)]
 struct SlotTokens {
-    secrets: Arc<dyn SecretStore>,
-    server: String,
+    registry: Arc<SecretRegistry>,
+    key: String,
+}
+
+impl SlotTokens {
+    fn new(registry: Arc<SecretRegistry>, server: &str) -> Self {
+        SlotTokens {
+            registry,
+            key: secret_key(server, OAUTH_SLOT),
+        }
+    }
 }
 
 impl remote_oauth::TokenStore for SlotTokens {
     fn load(&self) -> Result<Option<remote_oauth::StoredSignIn>, remote_oauth::SignInError> {
-        match self.secrets.get(&self.server, OAUTH_SLOT) {
-            Ok(Some(v)) => Ok(serde_json::from_str(&v).ok()),
-            Ok(None) => Ok(None),
+        let reference = self
+            .registry
+            .stored_reference(&self.key)
+            .map_err(|_| remote_oauth::SignInError::Store)?;
+        match self.registry.resolve(&reference) {
+            Ok(v) => Ok(serde_json::from_str(v.expose()).ok()),
+            Err(e) if e.kind == SecretErrorKind::NotFound => Ok(None),
             Err(_) => Err(remote_oauth::SignInError::Store),
         }
     }
@@ -639,14 +650,30 @@ impl remote_oauth::TokenStore for SlotTokens {
         let text = Zeroizing::new(
             serde_json::to_string(sign_in).map_err(|_| remote_oauth::SignInError::Store)?,
         );
-        self.secrets
-            .set(&self.server, OAUTH_SLOT, &text)
+        let value =
+            SecretValue::new(text.as_str()).map_err(|_| remote_oauth::SignInError::Store)?;
+        self.registry
+            .store(&self.key, &value)
+            .map(|_| ())
             .map_err(|_| remote_oauth::SignInError::Store)
     }
     fn clear(&self) -> Result<(), remote_oauth::SignInError> {
-        self.secrets
-            .delete(&self.server, OAUTH_SLOT)
-            .map_err(|_| remote_oauth::SignInError::Store)
+        let Ok(reference) = self.registry.stored_reference(&self.key) else {
+            return Ok(());
+        };
+        match self.registry.delete_owned(&reference) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind == SecretErrorKind::NotFound => Ok(()),
+            Err(_) => Err(remote_oauth::SignInError::Store),
+        }
+    }
+}
+
+/// Why a secret couldn't be saved or read, without the value.
+fn secret_error(what: &str, e: &SecretError) -> McpError {
+    match e.kind {
+        SecretErrorKind::Invalid => invalid(format!("{what}: {}", e.message)),
+        _ => McpError::Connect(format!("{what}: {}", e.message)),
     }
 }
 
@@ -744,7 +771,7 @@ impl McpServers {
     /// list is empty; it is never read from a harness's configuration.
     pub(crate) fn open(
         root: &Path,
-        secrets: Arc<dyn SecretStore>,
+        registry: Arc<SecretRegistry>,
         http: Arc<dyn tamma_connectors::http::HttpTransport>,
     ) -> Self {
         let path = root.join("mcp").join("servers.json");
@@ -762,7 +789,7 @@ impl McpServers {
         McpServers {
             path,
             root: root.to_owned(),
-            secrets,
+            registry: RwLock::new(registry),
             http,
             list: Mutex::new(list),
             connections: Mutex::default(),
@@ -774,12 +801,12 @@ impl McpServers {
         }
     }
 
-    /// The daemon's list under `root`, its secrets in the OS credential store, its events in
-    /// `store`.
+    /// The daemon's list under `root`, its events in `store`. Its secret providers are set by
+    /// the daemon ([`Self::set_registry`]); until then no secret is saved or read.
     pub(crate) fn for_state(store: &tamma_store::Store, root: &Path) -> Arc<Self> {
         let servers = Self::open(
             root,
-            Arc::new(OsSecrets::for_state_root(root)),
+            Arc::new(SecretRegistry::empty()),
             Arc::new(tamma_connectors::http::HttpsTransport::default()),
         );
         let store = store.clone();
@@ -788,6 +815,18 @@ impl McpServers {
             crate::ipc::record_event(&store, ty, payload, &[("mcpServer", server.as_str())]);
         }));
         Arc::new(servers)
+    }
+
+    /// The secret providers (#125) the servers' secrets are saved to and read from.
+    pub(crate) fn set_registry(&self, registry: Arc<SecretRegistry>) {
+        *self.registry.write().unwrap_or_else(|p| p.into_inner()) = registry;
+    }
+
+    fn registry(&self) -> Arc<SecretRegistry> {
+        self.registry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Where events about the servers go.
@@ -848,30 +887,67 @@ impl McpServers {
         lock(&self.health).remove(name);
     }
 
-    fn store_secrets(
-        &self,
-        name: &str,
-        secrets: &[(String, Zeroizing<String>)],
-    ) -> Result<(), McpError> {
-        for (slot, value) in secrets {
-            self.secrets.set(name, slot, value)?;
+    /// Turns the secrets given into references: a value typed in is saved to this computer's
+    /// keychain (`mcp:<server>:env.NAME` / `header.name`); a reference to the person's own
+    /// keychain item or 1Password item is checked (never one of Tamma's own entries) and kept.
+    /// Returns the references Tamma saved, to undo them if the list can't be saved.
+    fn store_secrets(&self, input: &mut ServerInput) -> Result<Vec<SecretReference>, McpError> {
+        let registry = self.registry();
+        let mut saved = Vec::new();
+        let pending = std::mem::take(&mut input.secrets);
+        for (name, secret) in pending {
+            let reference = match secret {
+                PendingSecret::New(value) => {
+                    let key =
+                        secret_key(&input.record.name, &input.record.transport.slot_name(&name));
+                    match registry.store(&key, &value) {
+                        Ok(r) => {
+                            saved.push(r.clone());
+                            r
+                        }
+                        Err(e) => {
+                            self.forget(&saved);
+                            return Err(secret_error(&name, &e));
+                        }
+                    }
+                }
+                PendingSecret::Reference(r) => {
+                    if let Err(e) = registry.validate_user_reference(&r) {
+                        self.forget(&saved);
+                        return Err(secret_error(&name, &e));
+                    }
+                    r
+                }
+            };
+            input
+                .record
+                .transport
+                .slot_map_mut()
+                .insert(name, Slot::Secret { reference });
         }
-        Ok(())
+        Ok(saved)
     }
 
-    /// Removes the secrets of `slots` (and the sign-in when `oauth`).
-    fn forget_secrets(&self, name: &str, slots: &[String], oauth: bool) {
-        for slot in slots {
-            let _ = self.secrets.delete(name, slot);
+    /// Deletes the keychain entries Tamma saved among `references`; the person's own items are
+    /// left alone.
+    fn forget(&self, references: &[SecretReference]) {
+        let registry = self.registry();
+        for r in references {
+            let _ = registry.delete_owned(r);
         }
-        if oauth {
-            let _ = self.secrets.delete(name, OAUTH_SLOT);
-        }
+    }
+
+    /// Deletes a server's browser sign-in.
+    fn forget_sign_in(&self, name: &str) -> Result<(), McpError> {
+        use remote_oauth::TokenStore;
+        SlotTokens::new(self.registry(), name)
+            .clear()
+            .map_err(|_| McpError::Store)
     }
 
     /// `mcp.servers.add`.
     pub(crate) fn add(&self, raw: &Value) -> Result<Value, McpError> {
-        let input = parse_input(raw, None)?;
+        let mut input = parse_input(raw, None)?;
         let name = input.record.name.clone();
         {
             let list = lock(&self.list);
@@ -882,13 +958,13 @@ impl McpServers {
                 return Err(McpError::Limit);
             }
         }
-        self.store_secrets(&name, &input.secrets)?;
+        let saved = self.store_secrets(&mut input)?;
         let mut list = lock(&self.list);
         list.push(input.record.clone());
         if let Err(e) = self.save(&list) {
             list.pop();
             drop(list);
-            self.forget_secrets(&name, &input.record.transport.slots(), false);
+            self.forget(&saved);
             return Err(e);
         }
         drop(list);
@@ -904,14 +980,14 @@ impl McpServers {
     pub(crate) fn update(&self, raw: &Value) -> Result<Value, McpError> {
         let name = raw["name"].as_str().unwrap_or_default().trim().to_owned();
         let previous = self.record(&name)?;
-        let input = parse_input(raw, Some(&previous))?;
-        self.store_secrets(&name, &input.secrets)?;
-        let kept: Vec<String> = input.record.transport.slots();
-        let dropped: Vec<String> = previous
+        let mut input = parse_input(raw, Some(&previous))?;
+        let saved = self.store_secrets(&mut input)?;
+        let kept = input.record.transport.references();
+        let dropped: Vec<SecretReference> = previous
             .transport
-            .slots()
+            .references()
             .into_iter()
-            .filter(|s| !kept.contains(s))
+            .filter(|r| !kept.contains(r))
             .collect();
         {
             let mut list = lock(&self.list);
@@ -919,11 +995,24 @@ impl McpServers {
             if let Some(slot) = next.iter_mut().find(|s| s.name == name) {
                 *slot = input.record.clone();
             }
-            self.save(&next)?;
+            if let Err(e) = self.save(&next) {
+                drop(list);
+                // A value saved under a key the previous description also used replaced it,
+                // so only the new keys are undone.
+                let previous_refs = previous.transport.references();
+                let fresh: Vec<SecretReference> = saved
+                    .into_iter()
+                    .filter(|r| !previous_refs.contains(r))
+                    .collect();
+                self.forget(&fresh);
+                return Err(e);
+            }
             *list = next;
         }
-        let oauth_dropped = previous.transport.oauth() && !input.record.transport.oauth();
-        self.forget_secrets(&name, &dropped, oauth_dropped);
+        self.forget(&dropped);
+        if previous.transport.oauth() && !input.record.transport.oauth() {
+            let _ = self.forget_sign_in(&name);
+        }
         self.disconnect(&name);
         self.event(
             "MCP.SERVER.UPDATED",
@@ -945,7 +1034,8 @@ impl McpServers {
         if let Some(pending) = lock(&self.sign_ins).remove(name) {
             pending.cancel();
         }
-        self.forget_secrets(name, &previous.transport.slots(), true);
+        self.forget(&previous.transport.references());
+        let _ = self.forget_sign_in(name);
         self.event("MCP.SERVER.REMOVED", json!({"server": name}));
         Ok(json!({"removed": name}))
     }
@@ -1007,18 +1097,24 @@ impl McpServers {
 
     /// What Settings shows about a server: no secret value, ever.
     fn masked(&self, record: &ServerRecord) -> Value {
-        let slots = |m: &BTreeMap<String, Slot>, prefix: &str| -> Vec<Value> {
+        let registry = self.registry();
+        // A secret shows only where it is kept: a value Tamma saved shows as "saved in this
+        // computer's keychain"; the person's own item shows the reference they chose.
+        let slots = |m: &BTreeMap<String, Slot>| -> Vec<Value> {
             m.iter()
                 .map(|(k, s)| match s {
                     Slot::Plain { value } => json!({"name": k, "secret": false, "value": tamma_core::redact::redact(value)}),
-                    Slot::Secret => {
-                        let slot = if prefix == "header" {
-                            format!("header:{}", k.to_ascii_lowercase())
-                        } else {
-                            format!("{prefix}:{k}")
-                        };
-                        let set = self.secrets.get(&record.name, &slot).ok().flatten().is_some();
-                        json!({"name": k, "secret": true, "set": set})
+                    Slot::Secret { reference } => {
+                        let mut out = json!({
+                            "name": k,
+                            "secret": true,
+                            "provider": reference.provider,
+                            "saved_by_tamma": registry.owns(reference),
+                        });
+                        if !registry.owns(reference) {
+                            out["reference"] = json!(reference.reference);
+                        }
+                        out
                     }
                 })
                 .collect()
@@ -1042,7 +1138,7 @@ impl McpServers {
                     .iter()
                     .map(|a| tamma_core::redact::redact(a))
                     .collect::<Vec<_>>());
-                out["env"] = json!(slots(env, "env"));
+                out["env"] = json!(slots(env));
             }
             Transport::Http {
                 url,
@@ -1055,15 +1151,17 @@ impl McpServers {
                 oauth,
             } => {
                 out["url"] = json!(tamma_core::redact::redact(url));
-                out["headers"] = json!(slots(headers, "header"));
+                out["headers"] = json!(slots(headers));
                 out["oauth"] = json!(oauth);
                 if *oauth {
-                    let signed_in = self
-                        .secrets
-                        .get(&record.name, OAUTH_SLOT)
-                        .ok()
-                        .flatten()
-                        .is_some();
+                    let signed_in = {
+                        use remote_oauth::TokenStore;
+                        SlotTokens::new(registry.clone(), &record.name)
+                            .load()
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    };
                     out["signed_in"] = json!(signed_in);
                     if let Some(p) = lock(&self.sign_ins).get(&record.name) {
                         out["sign_in"] = serde_json::to_value(p.phase()).unwrap_or(Value::Null);
@@ -1105,43 +1203,59 @@ impl McpServers {
         json!({"servers": servers})
     }
 
+    /// Reads a secret reference: Tamma's own entry for this state folder, or the person's own
+    /// item (never another of Tamma's entries).
+    fn resolve(
+        registry: &SecretRegistry,
+        r: &SecretReference,
+    ) -> tamma_secrets::Result<SecretValue> {
+        if registry.owns(r) {
+            registry.resolve(r)
+        } else {
+            registry.resolve_user_reference(r)
+        }
+    }
+
+    /// The server's secret values, to take out of what it sends back.
     fn known_secrets(&self, record: &ServerRecord) -> Vec<Zeroizing<String>> {
+        let registry = self.registry();
         let mut out: Vec<Zeroizing<String>> = record
             .transport
-            .slots()
+            .references()
             .iter()
-            .filter_map(|slot| self.secrets.get(&record.name, slot).ok().flatten())
+            .filter_map(|r| Self::resolve(&registry, r).ok())
+            .map(|v| Zeroizing::new(v.expose().to_owned()))
             .collect();
         if record.transport.oauth() {
-            if let Ok(Some(raw)) = self.secrets.get(&record.name, OAUTH_SLOT) {
-                if let Ok(s) = serde_json::from_str::<remote_oauth::StoredSignIn>(&raw) {
-                    out.push(Zeroizing::new(s.access_token.clone()));
-                    if let Some(r) = &s.refresh_token {
-                        out.push(Zeroizing::new(r.clone()));
-                    }
+            use remote_oauth::TokenStore;
+            if let Ok(Some(s)) = SlotTokens::new(registry, &record.name).load() {
+                out.push(Zeroizing::new(s.access_token.clone()));
+                if let Some(r) = &s.refresh_token {
+                    out.push(Zeroizing::new(r.clone()));
                 }
             }
         }
         out
     }
 
+    /// The variables or headers with their values, secrets read only now, to connect.
     fn resolve_slots(
         &self,
-        name: &str,
         slots: &BTreeMap<String, Slot>,
-        slot_of: fn(&str) -> String,
     ) -> Result<Vec<(String, Zeroizing<String>)>, McpError> {
+        let registry = self.registry();
         let mut out = Vec::new();
         for (k, s) in slots {
             match s {
                 Slot::Plain { value } => out.push((k.clone(), Zeroizing::new(value.clone()))),
-                Slot::Secret => {
-                    let value = self.secrets.get(name, &slot_of(k))?.ok_or_else(|| {
+                Slot::Secret { reference } => {
+                    let value = Self::resolve(&registry, reference).map_err(|e| {
                         McpError::Connect(format!(
-                            "the secret {k} of this server is not set: enter it in Tamma's Settings"
+                            "the secret {k} of this server couldn't be read ({}): check it in Tamma's Settings",
+                            e.message
                         ))
                     })?;
-                    out.push((k.clone(), value));
+                    out.push((k.clone(), Zeroizing::new(value.expose().to_owned())));
                 }
             }
         }
@@ -1151,7 +1265,7 @@ impl McpServers {
     fn open_session(&self, record: &ServerRecord) -> Result<Session, McpError> {
         match &record.transport {
             Transport::Stdio { command, args, env } => {
-                let env = self.resolve_slots(&record.name, env, |n| format!("env:{n}"))?;
+                let env = self.resolve_slots(env)?;
                 let launch = StdioLaunch {
                     command: command.clone(),
                     args: args.clone(),
@@ -1173,19 +1287,14 @@ impl McpServers {
                 oauth,
             } => {
                 let headers = self
-                    .resolve_slots(&record.name, headers, |n| {
-                        format!("header:{}", n.to_ascii_lowercase())
-                    })?
+                    .resolve_slots(headers)?
                     .into_iter()
                     .map(|(k, v)| (k, v.to_string()))
                     .collect();
                 let bearer: Option<Arc<dyn BearerSource>> = oauth.then(|| {
                     Arc::new(remote_oauth::OAuthBearer::new(
                         self.http.clone(),
-                        Arc::new(SlotTokens {
-                            secrets: self.secrets.clone(),
-                            server: record.name.clone(),
-                        }),
+                        Arc::new(SlotTokens::new(self.registry(), &record.name)),
                     )) as Arc<dyn BearerSource>
                 });
                 let kind = if matches!(record.transport, Transport::Sse { .. }) {
@@ -1387,10 +1496,7 @@ impl McpServers {
         if let Some(previous) = lock(&self.sign_ins).remove(name) {
             previous.cancel();
         }
-        let store = Arc::new(SlotTokens {
-            secrets: self.secrets.clone(),
-            server: name.to_owned(),
-        });
+        let store = Arc::new(SlotTokens::new(self.registry(), name));
         let pending = remote_oauth::start(self.http.clone(), &url, store, SIGN_IN_WINDOW)
             .map_err(|e| McpError::Connect(e.message().replace("Juice", "The server")))?;
         let open = pending.url.clone();
@@ -1415,7 +1521,7 @@ impl McpServers {
         if let Some(pending) = lock(&self.sign_ins).remove(name) {
             pending.cancel();
         }
-        self.secrets.delete(name, OAUTH_SLOT)?;
+        self.forget_sign_in(name)?;
         self.disconnect(name);
         self.event("MCP.OAUTH.DISCONNECTED", json!({"server": name}));
         Ok(json!({"server": name, "signed_in": false}))
