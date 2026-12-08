@@ -2721,7 +2721,16 @@ fn windows_absolute(dir: &str) -> bool {
 }
 
 impl State {
-    fn push(&mut self, parts: &mut Vec<Part>, sep: &'static str, text: String) -> Option<()> {
+    /// `stdin_dropped`: the command has a here-string or heredoc its text leaves out. The shell
+    /// sets that input up before the command runs, and may fail to, so a `cd` with one is not
+    /// sure to run (#591).
+    fn push(
+        &mut self,
+        parts: &mut Vec<Part>,
+        sep: &'static str,
+        text: String,
+        stdin_dropped: bool,
+    ) -> Option<()> {
         // A line break inside a word was written as `LINE_BREAK` (see `one_line`): a space in
         // the text, and a `;` in the second reading of a marked part.
         let (text, semis) = if text.contains(LINE_BREAK) {
@@ -2747,6 +2756,16 @@ impl State {
         let plain_chain = self.cond == self.chain && self.next_and && matches!(sep, ";" | "&&");
         if let (true, ["cd", dir]) = (plain_chain, words.as_slice()) {
             let dir = literal(dir).filter(|d| !d.starts_with(['-', '~']) && !d.is_empty());
+            // A bare relative folder (not `/…`, `./…` or `../…`) is looked up in `$CDPATH`
+            // first when it is set: the `cd` may land elsewhere, or fail.
+            let no_cdpath = dir.as_deref().is_some_and(|d| {
+                d.starts_with('/')
+                    || d == "."
+                    || d == ".."
+                    || d.starts_with("./")
+                    || d.starts_with("../")
+                    || super::host_disk::var_os("CDPATH").is_none()
+            });
             self.cwd = match (dir, self.cwd.take()) {
                 (Some(d), _) if d.starts_with('/') || windows_absolute(&d) => Some(d),
                 // On Windows a name with a drive but no root (`C:dir`) or a root but no drive
@@ -2762,6 +2781,8 @@ impl State {
             // needs search permission, as `cd` does; listing it needs only read.
             self.sure_cd = self.cond == 0
                 && !self.negated
+                && !stdin_dropped
+                && no_cdpath
                 && parts.is_empty()
                 && self.cwd.as_deref().is_some_and(|d| {
                     super::host_disk::read_dir(d).is_ok()
@@ -3249,9 +3270,12 @@ impl State {
         let mut sep: &'static str = ";";
         let mut opened = 0usize;
         while i < toks.len() {
+            // A sure `cd` covers only the one simple command right after its `&&` (and a `!`
+            // before that command). Every other token ends it, so it never survives into or past
+            // a compound command (`if`, `case`, a loop, a group, a subshell, a function) (#591).
+            let sure_cd = std::mem::take(&mut self.sure_cd);
             match &toks[i] {
                 Tok::Newline => {
-                    self.sure_cd = false;
                     sep = ";";
                     i += 1;
                 }
@@ -3259,8 +3283,8 @@ impl State {
                     return self.syntax(format!("`{op}` outside a `case`"));
                 }
                 Tok::Op(op) => {
-                    if *op != "&&" {
-                        self.sure_cd = false;
+                    if *op == "&&" {
+                        self.sure_cd = sure_cd;
                     }
                     sep = if *op == "&" { ";" } else { op };
                     i += 1;
@@ -3279,6 +3303,7 @@ impl State {
                     i += 1;
                 }
                 Tok::Word(w) if w == "!" => {
+                    self.sure_cd = sure_cd;
                     self.negated = true;
                     i += 1;
                 }
@@ -3374,7 +3399,7 @@ impl State {
                     // before `&&` or `||` always runs, in this shell. A pipeline stage and a
                     // background job (`… &`) run in a subshell: what they set, the commands
                     // after them never see.
-                    let after_sure_cd = sep == "&&" && std::mem::take(&mut self.sure_cd);
+                    let after_sure_cd = sep == "&&" && sure_cd;
                     let chained = matches!(sep, "&&" | "||" | "|") && !after_sure_cd
                         || matches!(toks.get(end), Some(Tok::Op("|" | "&")));
                     if self.cd_chain && sep != "&&" {
@@ -3595,7 +3620,7 @@ impl State {
                 if !local {
                     self.overrides(&name);
                     let value = canonical(&v).unwrap_or_else(|| UNREAD_VALUE.to_owned());
-                    self.push(parts, ";", format!("{name}={value}"))?;
+                    self.push(parts, ";", format!("{name}={value}"), false)?;
                 }
             }
             self.seq(body, depth + 1, parts)?;
@@ -4042,7 +4067,7 @@ impl State {
                 _ => return None,
             };
             self.push_redirs(&mut text, &redirs);
-            return self.push(parts, sep, text);
+            return self.push(parts, sep, text, false);
         }
 
         if words.is_empty() {
@@ -4105,7 +4130,7 @@ impl State {
             }
             self.push_redirs(&mut text, &redirs);
             if !text.is_empty() {
-                self.push(parts, sep, text)?;
+                self.push(parts, sep, text, false)?;
             }
             return Some(());
         }
@@ -4371,7 +4396,8 @@ impl State {
             }
         }
         self.unbind_set_names(&words);
-        self.push(parts, sep, text)
+        let stdin_dropped = !(here_strings.is_empty() && heredocs.is_empty());
+        self.push(parts, sep, text, stdin_dropped)
     }
 
     /// Appends each redirection, its target expanded.

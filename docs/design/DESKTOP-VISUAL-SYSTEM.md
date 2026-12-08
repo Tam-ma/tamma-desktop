@@ -26,7 +26,7 @@ none match Anthropic's palette).
 | C2 | Calm, full-height left sidebar: search at the top, then conversations and projects, with account-level destinations pinned at the bottom. | Sidebar (5.1) |
 | C3 | Conversation in a centred, readable column with generous line height. | Thread (5.2) |
 | C4 | The person's messages sit in soft rounded bubbles; the assistant's reply is plain prose with no bubble and no avatar column. | Thread (5.2) |
-| C5 | A single rounded composer floating at the bottom of the conversation that grows with the text, with its controls in one row inside it and a round send button. | Composer (5.3) |
+| C5 | A single composer docked to the bottom of the conversation, edge to edge across the centre pane under one top divider, that grows with the text, with its controls in one row inside it and a round send button. | Composer (5.3) |
 | C6 | Warm neutral surfaces in light and dark. Surfaces are separated by tone and hairlines, not by bright outlines. | Tokens (3) |
 | C7 | Restrained accent: only primary actions, focus and selection. Colour otherwise means status. | Tokens (3), buttons (5.6) |
 | C8 | Quiet settings: a section list on the left and one plain page of grouped rows on the right. | Settings (5.5) |
@@ -278,7 +278,7 @@ gap between related items 4 px. Conversation rows and the composer: the full wid
 | Token | Use |
 |-------|-----|
 | none | Everything in the page flow. Cards use a hairline, not a shadow. |
-| `shadow-composer` | The floating composer |
+| `shadow-composer` | Not used by the composer since it is docked (kept for themes) |
 | `shadow-pop` | Popovers, menus, dialogs, toasts (includes a 1 px ring so the edge holds on dark) |
 
 Dialogs sit on a `scrim` (black at 45 % dark / 30 % light).
@@ -327,7 +327,7 @@ Pattern C2. Full window height, `chrome` surface, a single hairline on its inner
 
 Patterns C3, C4.
 
-- Every row spans the centre pane on 24 px gutters, the same edges as the composer. Running
+- Every row spans the centre pane on 24 px gutters, the same edges as the composer's text. Running
   text (Tamma's replies, agent messages) keeps a 46 rem measure on the start edge; your
   message's bubble stays on the end edge, at most 85 % of the row or 46 rem.
 - **Live cards** (requirements, debug and coding runs, tool approvals, caller info, start
@@ -352,16 +352,18 @@ Patterns C3, C4.
 
 Pattern C5.
 
-- Floats over the bottom of the conversation across the full width of the centre pane, on
-  the rows' 24 px gutters,
-  `surface` fill, the 3:1 `border` edge (it is a text field), `rounded-composer`,
-  `shadow-composer`.
+- Docked to the bottom of the conversation, edge to edge across the centre pane: a `line`
+  top divider (the same hairline as the other pane dividers) and a `surface` fill, with no
+  outer radius, side or bottom border, shadow or gap. Padding is only inside, so the text
+  lines up with the rows' 24 px gutters. The thread keeps 24 px of room above the divider.
+- Cards opened from the composer (Tamma AI consent, `/usage-limits`) and the `/` menu sit
+  above the divider on the rows' 24 px gutters.
 - The text area starts at one line and grows with its content up to 240 px, then
   scrolls.
 - One control row inside the composer: on the start side a "Commands" button (opens the
   `/` menu) and a chip naming the active provider account (opens Settings → Providers);
   on the end side the send hint and a 32 px round primary send button.
-- Hover: the edge steps to `border-strong`. Focus: it becomes `accent`; no glow.
+- Focus: the top divider becomes `accent`; no glow.
 - The previous paperclip, `@` and `/` glyphs were inert decorations and are removed.
   File attachment is not built yet, so no attach button is shown.
 
@@ -369,7 +371,9 @@ Pattern C5.
 
 T3-style compact strip under the conversation. Hairline top edge, `chrome` header row
 with tabs (status dot + name); selected tab has `active` fill. The direct-message field
-is a single-line version of the composer. Teal marks direct steering only.
+is a single-line version of the composer, docked the same way: edge to edge under a `line`
+top divider on `surface`, no pill border; the divider turns teal on focus. Teal marks direct
+steering only.
 
 ### 5.5 Settings — `settings/SettingsView.svelte`, `lib/settings/pages.ts`
 

@@ -758,3 +758,114 @@ fn r15_one_account_out_of_quota_and_too_small_is_context_too_small() {
         "waits on nobody and is not called too small: {r}"
     );
 }
+
+/// #589: the work runs on a subscription account with quota left whose window is too small
+/// for its next prompt. Another account of the same vendor holds it, but was set aside because
+/// "the active subscription has not reached its limit". The active account cannot run this
+/// prompt, so its quota is no reason to keep the other one out: the turn runs there and does
+/// not ask the person to shorten the prompt.
+#[test]
+fn issue_589_a_too_small_active_subscription_does_not_set_aside_one_that_fits() {
+    let rig = Rig::new();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude", "model": ""},
+            {"instance_id": "claude-hamza", "model": ""},
+        ]}]})))
+        .unwrap();
+    let first = sized(&rig, "wf-589", 1_000, None);
+    assert_eq!(first["status"], "completed", "{first}");
+    assert_eq!(selected(&first), "claude", "{first}");
+    // The running account keeps its quota, but its window is now smaller than the next prompt.
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "claude", "context_tokens": 16_000}),
+        ))
+        .unwrap();
+    let r = sized(&rig, "wf-589", 50_000, None);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(selected(&r), "claude-hamza", "{r}");
+    assert_ne!(r["suspension"]["reason"], "context_too_small", "{r}");
+    assert_eq!(rig.turns_on("claude"), 1, "{r}");
+    assert_eq!(rig.turns_on("claude-hamza"), 1, "{r}");
+}
+
+/// #589 control: while the running subscription account holds the prompt and has quota, the
+/// vendor's other subscription account stays set aside and the work stays where it runs.
+#[test]
+fn issue_589_an_active_subscription_that_fits_still_keeps_its_sibling_aside() {
+    let rig = Rig::new();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude", "model": ""},
+            {"instance_id": "claude-hamza", "model": ""},
+        ]}]})))
+        .unwrap();
+    let first = sized(&rig, "wf-589c", 1_000, None);
+    assert_eq!(selected(&first), "claude", "{first}");
+    // At the boundary before the turn, the sibling is set aside by the vendor guard.
+    let guard = exclusions_of(&rig, "wf-589c", 50_000, "claude-hamza");
+    let r = sized(&rig, "wf-589c", 50_000, None);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(selected(&r), "claude", "{r}");
+    assert_eq!(rig.turns_on("claude-hamza"), 0, "{r}");
+    assert_eq!(
+        guard,
+        json!([{"reason": "active_subscription_has_quota", "vendor": "anthropic"}])
+    );
+}
+
+/// #589: the running account's model is too small for the prompt, but another of its own
+/// ranked models holds it. The account still has quota, so the work moves to that model and
+/// the vendor's other subscription stays set aside.
+#[test]
+fn issue_589_a_fitting_model_on_the_running_account_keeps_its_sibling_aside() {
+    let rig = Rig::new();
+    rig.hub
+        .set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+            {"instance_id": "claude", "model": ""},
+            {"instance_id": "claude-hamza", "model": ""},
+            {"instance_id": "claude", "model": "claude-opus-5-5"},
+        ]}]})))
+        .unwrap();
+    let first = sized(&rig, "wf-589m", 1_000, None);
+    assert_eq!(selected(&first), "claude", "{first}");
+    assert_eq!(first["selected"]["model"], "", "{first}");
+    rig.hub
+        .update(spec(
+            json!({"instance_id": "claude", "context_tokens": 16_000}),
+        ))
+        .unwrap();
+    // The model ranked by name is the person's choice: never skipped for its size.
+    // At the boundary before the turn, the sibling is set aside by the vendor guard.
+    let guard = exclusions_of(&rig, "wf-589m", 50_000, "claude-hamza");
+    let r = sized(&rig, "wf-589m", 50_000, None);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(selected(&r), "claude", "{r}");
+    assert_eq!(r["selected"]["model"], "claude-opus-5-5", "{r}");
+    assert_eq!(rig.turns_on("claude-hamza"), 0, "{r}");
+    assert_eq!(
+        guard,
+        json!([{"reason": "active_subscription_has_quota", "vendor": "anthropic"}])
+    );
+}
+
+/// The exclusions a selection for `wf`'s next prompt of `tokens` records on `id` (the
+/// decisions `PROVIDER_FAILOVER.SELECT.SUCCEEDED` carries; a turn that stays on its account
+/// emits none, and a completed turn's reply does not list them).
+fn exclusions_of(rig: &Rig, wf: &str, tokens: u64, id: &str) -> Value {
+    let view = rig
+        .hub
+        .select(spec(json!({
+            "workflow_id": wf, "role": "implementer", "task": "work",
+            "estimated_input_tokens": tokens,
+        })))
+        .unwrap();
+    view["decisions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no decisions: {view}"))
+        .iter()
+        .find(|d| d["instance_id"] == id)
+        .map(|d| d["exclusions"].clone())
+        .unwrap_or_else(|| panic!("no decision for {id}: {view}"))
+}

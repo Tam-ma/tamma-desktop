@@ -3066,9 +3066,10 @@ pub fn disables_sandbox(req: &ApprovalRequest) -> bool {
 }
 
 /// The input an allowed request runs with: the same, minus any request to turn the sandbox
-/// off. Tamma does not turn its sandbox off for one command, so an allowed
-/// [`SANDBOX_OFF_ACTION`] runs with the same limits as the agent's other commands, and
-/// Claude Code's own sandbox (when the person has it on) stays on too.
+/// off. Tamma never turns a sandbox off for one command: a flagged command runs exactly as it
+/// would without the flag, so Claude Code's own sandbox (when the person has it on) stays on
+/// too. The stream-json transport sends this input; the SDK bridge (protocol v2) is sent only
+/// `stripDisableSandbox: true` and drops the same one key itself.
 pub fn without_sandbox_escape(input: &serde_json::Value) -> serde_json::Value {
     match input {
         serde_json::Value::Object(map) if map.contains_key(SANDBOX_OFF_FLAG) => {

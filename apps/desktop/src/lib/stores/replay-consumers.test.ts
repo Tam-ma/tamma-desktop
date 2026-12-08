@@ -69,6 +69,17 @@ it("a start with no project folder asks the person to choose one, not the shape 
   expect(JSON.stringify(card)).not.toContain("The work did not start");
 });
 
+// #529: a start Tamma did not make because the chat's requirements run is still open is not a
+// settings block, and says so.
+it("a start refused while the requirements run is open says no second flow started", () => {
+  const { emit, state } = replay();
+  emit("ORC.TOOL.DENIED", { projectId: "work", tool: "workflow.start", code: "WORKFLOW.START.REQUIREMENTS_OPEN" });
+  const [card] = state.threads["work"] ?? [];
+  expect(card).toMatchObject({ kind: "activity", label: "No second flow started" });
+  expect(card).toMatchObject({ details: [expect.stringContaining("requirements run is still open")] });
+  expect(JSON.stringify(card)).not.toContain("blocked by your settings");
+});
+
 it("a code that names an object property is not a start card", () => {
   const { emit, state } = replay();
   emit("ORC.TOOL.FAILED", { projectId: "work", tool: "workflow.start", code: "constructor", refusedArgs: [] });

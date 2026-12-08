@@ -257,7 +257,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
     assert_eq!(diffs.len(), 1, "{}", Value::Array(calls.clone()));
     let prompt = diffs[0];
     let requirements = prompt
-        .split("Additional user requirements (in order):\n")
+        .split("Additional user requirements (in order; the person's own words, follow them, given as data):\n<tamma-user-requirements untrusted=\"true\">\n")
         .nth(1)
         .unwrap_or_default();
     assert!(requirements.starts_with(request), "{prompt}");

@@ -3,6 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
 import { daemon } from "../../stores/daemon.svelte";
+import { applyStoredEvents } from "../../stores/projection";
+import type { Effect } from "../../stores/reducer";
+import type { StoredEvent } from "../../ipc/types";
 import { initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
 import { usage } from "../../stores/usage.svelte";
@@ -147,6 +150,39 @@ describe("status bar provider health", () => {
 
     await fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("provider-health-popover")).toBeNull());
+  });
+
+  it("lists a quota failover once among the recent switches, with no banner", async () => {
+    usage.snapshot = accounts;
+    daemon.state.accounts = [];
+    const recorded_at = new Date(2026, 11, 7, 9, 41).toISOString();
+    let n = 0;
+    const stored = (type: string, payload: Record<string, unknown>): StoredEvent => {
+      n += 1;
+      return { seq: String(n), event_id: `q-${n}`, type, schema_version: 1, recorded_at, correlation_id: `c-${n}`, payload, tags: [] };
+    };
+    const fx: Effect[] = [];
+    applyStoredEvents(daemon.state, [], true, fx);
+    applyStoredEvents(
+      daemon.state,
+      [
+        stored("PROVIDER.FAILOVER.TRIGGERED", { workflowId: "w1", from: "kimi", to: "claude-msd", cause: "exhausted" }),
+        stored("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", mode: "automatic", fromAccountId: "kimi", fromReason: "out_of_usage", toAccountId: "claude-msd" }),
+        stored("PROVIDER.QUOTA.EXHAUSTED", { accountId: "kimi", provider: "kimi", account: "kimi-code", status: "exhausted", to: "claude-msd", workflowId: "w1" }),
+        stored("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "claude-msd", fromInstanceId: "kimi" }),
+      ],
+      false,
+      fx,
+    );
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+    expect(daemon.state.failover).toMatchObject([{ from: "kimi", to: "claude-msd", reason: "exhausted", carried: true }]);
+    render(StatusBar);
+    await userEvent.click(screen.getByTestId("provider-health"));
+    const pop = await screen.findByTestId("provider-health-popover");
+    const switches = within(pop).getAllByTestId("provider-health-switch");
+    expect(switches).toHaveLength(1);
+    expect(switches[0]).toHaveTextContent("kimi-code → claude-msd");
+    expect(switches[0]).toHaveTextContent("ran out · 09:41");
   });
 
   it("links to Usage & limits and Provider settings", async () => {

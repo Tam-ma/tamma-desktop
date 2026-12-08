@@ -74,6 +74,10 @@ const SECOND: Duration = Duration::from_secs(1);
 struct Config {
     lan: Lan,
     relay: Relay,
+    /// The person's own name for this computer, shown to paired devices and computers. Unset:
+    /// "This computer". The OS computer name is never sent (#294).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,8 +141,26 @@ pub(super) async fn settings(
 ) -> Result<Value, RpcError> {
     let invalid = |msg: String| RpcError::new(tamma_core::ErrorCode::InvalidParams, msg);
     if method == "remote.config.set" {
-        let cfg: Config =
-            serde_json::from_value(raw.unwrap_or_default()).map_err(|e| invalid(e.to_string()))?;
+        let mut raw = raw.unwrap_or_default();
+        // A caller that leaves `host_label` out (the Desktop's network settings) keeps the
+        // current one; an explicit null clears it.
+        if let Some(fields) = raw.as_object_mut() {
+            if !fields.contains_key("host_label") {
+                let current = read_config(state)
+                    .await
+                    .map_err(|e| invalid(e.to_string()))?
+                    .host_label;
+                if let Some(label) = current {
+                    fields.insert("host_label".into(), json!(label));
+                }
+            }
+        }
+        let mut cfg: Config = serde_json::from_value(raw).map_err(|e| invalid(e.to_string()))?;
+        // Stored as paired devices will see it; blank clears it.
+        cfg.host_label = cfg
+            .host_label
+            .as_deref()
+            .and_then(tamma_saqr::util::clean_host_label);
         relay::endpoint(&cfg.relay.url, "host").map_err(|e| invalid(e.to_string()))?;
         catalog(
             state,
@@ -148,6 +170,7 @@ pub(super) async fn settings(
         .await
         .map_err(|e| invalid(e.to_string()))?;
         if let Some(host) = &state.saqr {
+            host.set_host_label(cfg.host_label.clone());
             host.settings_changed.notify_one();
         }
         return Ok(json!(cfg));
@@ -155,6 +178,15 @@ pub(super) async fn settings(
     Ok(json!(read_config(state)
         .await
         .map_err(|e| invalid(e.to_string()))?))
+}
+
+/// Gives the Saqr host the person's computer label from the stored settings. The daemon calls
+/// it before it serves requests, so the first `device.list` or `device.peer.connect` already
+/// carries the label.
+pub(crate) async fn load_host_label(state: &ServerState) {
+    if let Some(host) = &state.saqr {
+        host.set_host_label(read_config(state).await.unwrap_or_default().host_label);
+    }
 }
 
 pub(crate) async fn supervise(state: Arc<ServerState>) {
@@ -168,7 +200,10 @@ pub(crate) async fn supervise(state: Arc<ServerState>) {
         let cfg = read_config(&state).await.unwrap_or_default();
         lan_port = reserve_lan_port(Some(lan_port), &cfg.lan);
         host.set_relay_base(cfg.relay.enabled.then(|| cfg.relay.url.clone()));
-        if previous.as_ref() != Some(&cfg) {
+        host.set_host_label(cfg.host_label.clone());
+        // Only the transports restart the sockets; a new label reaches the next reply as is.
+        let transports = (cfg.lan.clone(), cfg.relay.clone());
+        if previous.as_ref() != Some(&transports) {
             tasks.shutdown().await;
             if cfg.lan.enabled || cfg.relay.enabled {
                 let Some(host) = state.saqr.clone() else {
@@ -196,10 +231,10 @@ pub(crate) async fn supervise(state: Arc<ServerState>) {
                     if cfg.relay.enabled {
                         tasks.spawn(relay::run(host.clone(), svc, cfg.relay.url.clone()));
                     }
-                    previous = Some(cfg);
+                    previous = Some(transports);
                 }
             } else {
-                previous = Some(cfg);
+                previous = Some(transports);
             }
         }
         tokio::select! {()=state.shutdown.cancelled()=>break,()=host.settings_changed.notified()=>{},()=sleep(30*SECOND)=>{}}

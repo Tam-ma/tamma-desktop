@@ -293,6 +293,7 @@ fn check_switch(registry: &Registry, kind: &DriverKind) {
             from_tier: None,
             exhausted,
             past_threshold: false,
+            too_small: false,
         };
         let rows = evaluate(
             &ChainConfig::default(),
