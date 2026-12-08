@@ -1029,9 +1029,15 @@ pub(crate) fn start_completion_remediation(
     let Some((index, stage)) = skipped.or(target) else {
         return Ok(false);
     };
+    let checked = request["revision"]
+        .as_str()
+        .filter(|r| !r.is_empty())
+        .map(crate::done_gates::checked_where)
+        .unwrap_or_default();
     let mut review = json!({
         "verdict": "request_changes",
-        "summary": "The result did not pass completion. Fix the flagged gaps and preserve the rest of the delivery.",
+        "summary": format!("The result did not pass completion. Fix the flagged gaps and preserve the rest of the delivery. {checked}").trim_end(),
+        "checked_commit": request["revision"],
         "issues": issues,
         "evidence": {
             "excerpts": evidence["excerpts"],
@@ -8415,13 +8421,15 @@ impl Workflows {
             let review = json!({
                 "verdict": "request_changes",
                 "summary": format!(
-                    "Tamma's own checks failed before merge: {}. Fix only these checks.",
-                    fixing.join(", ")
+                    "Tamma's own checks failed before merge: {}. Fix only these checks. {}",
+                    fixing.join(", "),
+                    crate::done_gates::checked_where(&result.revision)
                 ),
                 "issues": issues,
                 "evidence": {
                     "excerpts": result.local["excerpts"],
                     "criteria_missing": result.local["criteria_missing"],
+                    "checked_commit": result.revision,
                 },
             });
             let mut outputs = wf.outputs.clone();

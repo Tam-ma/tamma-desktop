@@ -34,6 +34,7 @@
 //! [`ChatModel`]: crate::ports::ChatModel
 
 pub mod agent;
+mod chat_confirm;
 mod intent;
 pub mod peer;
 pub mod subthreads;
@@ -1148,7 +1149,16 @@ const ORC_START_INPUT_FIELDS: &[&str] = &["original_request", "test_command", "l
 /// The daemon's own `input` keys (the person's request, the chat messages it is made of, and
 /// the failed run a restart takes the asked items of): taken when a model copies them from a
 /// proposal, and always replaced.
-const DAEMON_INPUT_FIELDS: &[&str] = &["original_request", "request_messages", "asked_from"];
+const DAEMON_INPUT_FIELDS: &[&str] = &[
+    "original_request",
+    "request_messages",
+    "asked_from",
+    "chat_settled",
+];
+
+/// The most chat questions a start carries as settled, and the most text kept of each side.
+const CHAT_SETTLED_MAX: usize = 12;
+const CHAT_SETTLED_BYTES: usize = 4 * 1024;
 
 /// The most person messages one request gathers, and the most text kept of each.
 const REQUEST_MESSAGES_MAX: usize = 20;
@@ -1202,6 +1212,101 @@ fn request_messages(
         }
     }
     out.retain(|(_, text)| !text.trim().is_empty());
+    Ok(out)
+}
+
+/// One chat message of the person's in a request, with who sent it and what Tamma said
+/// since their message before it (what it answers).
+struct PersonSaid {
+    author: String,
+    text: String,
+    before: String,
+}
+
+/// The person's chat messages a start from `message_id` serves (the same ones as
+/// [`request_messages`]), each with its author and the Tamma messages it answers.
+fn person_said(conn: &Connection, project: &str, message_id: &str) -> Result<Vec<PersonSaid>> {
+    let mut stmt = conn.prepare(
+        "WITH cur AS (
+           SELECT seq FROM orc_messages
+           WHERE message_id = ?2 AND project_id = ?1 AND channel = 'chat'
+             AND direction = 'inbound' AND kind = 'user'
+         ),
+         anchor AS (
+           SELECT COALESCE(MAX(m.seq), 0) AS seq FROM orc_messages m, cur
+           WHERE m.project_id = ?1 AND m.channel = 'chat' AND m.direction = 'outbound'
+             AND m.kind = 'tool.result' AND m.seq < cur.seq
+             AND json_extract(m.body, '$.tool') = 'workflow.start'
+             AND (json_extract(m.body, '$.status') = 'approval_required'
+                  OR (json_extract(m.body, '$.status') = 'completed'
+                      AND json_extract(m.body, '$.workflow_id') IS NOT NULL))
+         )
+         SELECT COALESCE(json_extract(m.body, '$.author'), ''),
+                COALESCE(json_extract(m.body, '$.text'), ''),
+                COALESCE((
+                  SELECT group_concat(COALESCE(json_extract(o.body, '$.text'), ''), char(10))
+                  FROM orc_messages o
+                  WHERE o.project_id = ?1 AND o.channel = 'chat' AND o.direction = 'outbound'
+                    AND o.kind IN ('orc', 'reply') AND o.seq < m.seq
+                    AND o.seq > COALESCE((
+                      SELECT MAX(p.seq) FROM orc_messages p
+                      WHERE p.project_id = ?1 AND p.channel = 'chat' AND p.direction = 'inbound'
+                        AND p.kind = 'user' AND p.seq < m.seq), 0)
+                ), '')
+         FROM orc_messages m, cur, anchor
+         WHERE m.project_id = ?1 AND m.channel = 'chat' AND m.direction = 'inbound'
+           AND m.kind = 'user' AND m.seq > anchor.seq AND m.seq <= cur.seq
+         ORDER BY m.seq DESC LIMIT ?3",
+    )?;
+    let max = i64::try_from(REQUEST_MESSAGES_MAX).unwrap_or(i64::MAX);
+    let clip = |mut text: String| {
+        if text.len() > REQUEST_MESSAGE_BYTES {
+            let mut end = REQUEST_MESSAGE_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        text
+    };
+    let mut out = stmt
+        .query_map(params![project, message_id, max], |r| {
+            Ok(PersonSaid {
+                author: r.get(0)?,
+                text: clip(r.get(1)?),
+                before: clip(r.get(2)?),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    out.reverse();
+    Ok(out)
+}
+
+/// The questions Tamma asked in this request's chat and the person's replies to them, oldest
+/// first: each of the person's messages that answers Tamma's messages before it (a question:
+/// they hold a `?`). Only a person's own messages count, never Tamma's, an agent's or a
+/// schedule's.
+fn chat_settled(conn: &Connection, project: &str, message_id: &str) -> Result<Vec<Value>> {
+    let clip = |text: &str| -> String {
+        let text = text.trim();
+        let mut end = text.len().min(CHAT_SETTLED_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_owned()
+    };
+    let mut out: Vec<Value> = person_said(conn, project, message_id)?
+        .into_iter()
+        .filter(|s| {
+            crate::done_gates::by_person(&s.author)
+                && s.before.contains(['?', '\u{061F}'])
+                && !s.text.trim().is_empty()
+        })
+        .map(|s| json!({"question": clip(&s.before), "answer": clip(&s.text)}))
+        .collect();
+    if out.len() > CHAT_SETTLED_MAX {
+        out.drain(..out.len() - CHAT_SETTLED_MAX);
+    }
     Ok(out)
 }
 
@@ -1894,6 +1999,53 @@ impl Workflows {
             .collect())
     }
 
+    /// Whether the local person confirmed every one of `unconfirmed` (the start's checks that
+    /// would otherwise wait on its card) in their own chat messages of this request (see
+    /// [`chat_confirm`]). When they did, the commands are recorded as the project's confirmed
+    /// commands, as approving the card would, and the start may run without it.
+    fn checks_confirmed_in_chat(
+        &self,
+        project: &str,
+        message_id: &str,
+        args: &Value,
+        unconfirmed: &[StartCheck],
+        root: Option<&(String, String)>,
+    ) -> Result<bool> {
+        let argv =
+            |v: Option<&Value>| -> Option<Vec<String>> { serde_json::from_value(v?.clone()).ok() };
+        let test = argv(args.get("test_command"));
+        let lint = argv(args["input"].get("lint_command"));
+        let said = self.read(|c| person_said(c, project, message_id))?;
+        let mut by = None;
+        for check in unconfirmed {
+            let command = match check {
+                StartCheck::Test => test.as_deref(),
+                StartCheck::Lint => lint.as_deref(),
+            };
+            let Some(line) = command.and_then(chat_confirm::command_line) else {
+                return Ok(false);
+            };
+            let Some(said) = said.iter().rev().find(|s| {
+                crate::test_command::is_local_person(&s.author)
+                    && chat_confirm::confirms(&s.text, &s.before, &line)
+            }) else {
+                return Ok(false);
+            };
+            by.get_or_insert_with(|| said.author.clone());
+        }
+        let Some(by) = by else {
+            return Ok(false);
+        };
+        let has = |k: StartCheck| unconfirmed.contains(&k);
+        let checks = crate::test_command::StartChecks::confirmed(
+            test.filter(|_| has(StartCheck::Test)),
+            lint.filter(|_| has(StartCheck::Lint)),
+        );
+        let repo = root.map(|(_, path)| Path::new(path.as_str()));
+        self.confirm_chat_checks(project, message_id, repo, &checks, &by)?;
+        Ok(true)
+    }
+
     /// `project.jev_reasoning`: the per-project switch for the `jev.decide` tool (off by default).
     fn jev_reasoning_enabled(&self, root: Option<&(String, String)>) -> bool {
         let (Some((_, path)), Some(resolve)) =
@@ -2082,7 +2234,7 @@ impl Workflows {
                         Ok(unconfirmed) => unconfirmed,
                         Err(e) => return json!({"tool":name,"status":"failed","reason":e.message}),
                     };
-                    let can_start = unconfirmed.is_empty();
+                    let mut can_start = unconfirmed.is_empty();
                     if args["definition_id"]
                         .as_str()
                         .is_some_and(|v| v.starts_with("tamma-ai."))
@@ -2154,6 +2306,25 @@ impl Workflows {
                     if let Some(from) = asked_from {
                         args["input"]["asked_from"] = json!(from);
                     }
+                    // The questions Tamma asked in chat before this start, with the person's
+                    // answers: the requirements step reads them as settled and never asks them
+                    // again (a run started again keeps what its first start had).
+                    if original_request.is_none() {
+                        let settled =
+                            match self.read(|c| chat_settled(c, project, &chat.message_id)) {
+                                Ok(settled) => settled,
+                                Err(e) => {
+                                    return json!({"tool":name,"status":"failed","reason":e.message})
+                                }
+                            };
+                        if settled.is_empty() {
+                            if let Some(input) = args["input"].as_object_mut() {
+                                input.remove("chat_settled");
+                            }
+                        } else {
+                            args["input"]["chat_settled"] = json!(settled);
+                        }
+                    }
                     // A person's work request gathers its requirements before planning (a run
                     // started again after a failure keeps the request it already had).
                     if self.requirements_gate_enabled()
@@ -2162,6 +2333,28 @@ impl Workflows {
                     {
                         args["requirements"] =
                             json!({"origin": "chat", "request_id": chat.message_id});
+                    }
+                    // Checks the local person confirmed in their own chat words are their OK,
+                    // as on the card: no second ask (the v0.1.54 benchmark's "Yes, confirmed:
+                    // use npm run test and npm run lint" still waited on the button).
+                    if decision == Decision::Automated
+                        && !can_start
+                        && !cloud_enabled
+                        && args["dry_run"] != true
+                        && original_request.is_none()
+                    {
+                        match self.checks_confirmed_in_chat(
+                            project,
+                            &chat.message_id,
+                            &args,
+                            &unconfirmed,
+                            root,
+                        ) {
+                            Ok(confirmed) => can_start = confirmed,
+                            Err(e) => {
+                                return json!({"tool":name,"status":"failed","reason":e.message})
+                            }
+                        }
                     }
                     if decision == Decision::Automated && can_start && args["dry_run"] == true {
                         // A dry run plans and lands nothing: it is not work started, and it
@@ -2228,7 +2421,14 @@ impl Workflows {
                             )
                         }) {
                             Ok(id) => {
-                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"flow_title":definition.title,"flow_kind":definition.id,"action_key":"platform-task:workflow.control","next":START_AWAITS_PERSON})
+                                // Waiting only on the checks: the person may confirm them in
+                                // chat instead of on the card.
+                                let next = if decision == Decision::Automated && !cloud_enabled {
+                                    START_AWAITS_CHECKS
+                                } else {
+                                    START_AWAITS_PERSON
+                                };
+                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"flow_title":definition.title,"flow_kind":definition.id,"action_key":"platform-task:workflow.control","next":next})
                             }
                             Err(e) => Err(e),
                         }
@@ -3797,7 +3997,7 @@ fn strip_chat_proposals(reply: &mut Value) {
 }
 
 /// A check command a start asks to run, which the person must have confirmed.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartCheck {
     /// `test_command`, confirmed on the test command card.
     Test,
@@ -3819,6 +4019,10 @@ impl StartCheck {
 const DRY_RUN_NEEDS_PERSON: &str = "Dry run only: nothing was planned or started, and no card was made. A real start of this would need the person first, for each reason in needs_person: approval_setting means the current setting asks the person before this start; unconfirmed_test_command or unconfirmed_lint_command means the person has not confirmed that command for this project. Tell the person this plainly.";
 /// What the Orchestrator reads with a start that waits on the person.
 const START_AWAITS_PERSON: &str = "Nothing has started yet. The work starts only when the person presses Approve and start on the card at the end of the chat, which is also listed under Decisions. A reply in chat cannot approve it. Tell the person this plainly. Send another start only to change what it asks for: it replaces this card.";
+
+/// What the Orchestrator reads with a start that waits only on the person's OK for its check
+/// commands (the setting lets the start itself run).
+const START_AWAITS_CHECKS: &str = "Nothing has started yet: the person has not confirmed the check commands this start runs. They can press Approve and start on the card at the end of the chat (also listed under Decisions), or confirm in chat: ask them whether the work may use each command, written exactly as the start runs it. If they reply yes, or name those exact commands themselves, send the same start again and it starts. Tell the person this plainly. Send another start only to change what it asks for: it replaces this card.";
 
 /// The tools whose success means work began (here or in another project).
 const STARTS_WORK: &[&str] = &[

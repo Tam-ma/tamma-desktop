@@ -3789,3 +3789,189 @@ fn a_busy_note_settles_no_question_of_its_round() {
         .collect();
     assert!(asked.iter().any(|q| q.contains(&question)), "{asked:?}");
 }
+
+// ---------------------------------------------------------------------------------------
+// No asking twice (gridcalc v0.1.54, item 6): the Orchestrator settled its questions in chat.
+
+/// The benchmark's assessment after the chat (seq 714): five edge cases, each one that
+/// "changes the work", none of which the ticket or the person's answers decide.
+fn edge_cases() -> Value {
+    let case = |n: usize| {
+        json!({"type": "missing", "description": format!("Edge case {n} is not covered."),
+               "severity": "medium", "recommendation": format!("How should edge case {n} behave?")})
+    };
+    json!({"score": 0.5, "confidence": 0.7, "rationale": "Mostly settled in chat; edge cases open.",
+           "ambiguities": (1..=5).map(case).collect::<Vec<_>>()})
+}
+
+/// What the writer returns: a document with `assumptions` and `open_points`.
+fn written_with(assumptions: Value, open_points: Value) -> Value {
+    json!({"issueId": "local", "criteria": [
+        {"id": "AC-1", "form": "checklist", "statement": "Sort A→Z orders the selected rows.",
+         "asks": (1..=12).map(|n| format!("ASK-{n}")).collect::<Vec<_>>()}],
+        "summary": "Sorting.", "outOfScope": [], "assumptions": assumptions, "openPoints": open_points})
+}
+
+/// The work run's stored params.
+fn work_params(h: &Harness, work: &str) -> Value {
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let params: String = conn
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id = ?1",
+            [work],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&params).unwrap()
+}
+
+/// The chat before the start: the person's request, Tamma's three questions, and the person's
+/// answers, then Tamma starts the work. The work run's id.
+fn settled_in_chat_then_started(h: &Harness, wf: &Workflows, start: ToolCall) -> String {
+    tamma_says(
+        h,
+        "Before I start, three questions. 1) When is the first row a header? 2) How do mixed values sort? 3) May the work run the project's tests?",
+        vec![],
+    );
+    person_says(wf, "Add Sort A→Z and Sort Z→A to the grid (GRID-112).");
+    tamma_says(h, "Thanks, that settles all three questions.", vec![start]);
+    let r = person_says(
+        wf,
+        "A header when its cells are all text. Numbers, then text, then booleans. Yes, run the tests.",
+    );
+    r["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool"] == "workflow.start")
+        .unwrap_or_else(|| panic!("{r}"))["result"]["workflow_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{r}"))
+        .to_owned()
+}
+
+/// v0.1.54 gridcalc-sort, seqs 269–805: the Orchestrator asked three questions in chat, the
+/// person answered them, and the requirements step still asked five more edge-case questions
+/// (all answered "I don't know; the ticket doesn't say") and then waited for "Approve
+/// requirements" at dial 75. The chat's questions and answers reach every requirements stage as
+/// settled; what the assessment still finds is Tamma's to decide, stated as assumptions, and
+/// the dial approves the document: no question round, no approval card.
+#[test]
+fn questions_settled_in_chat_are_not_asked_again_and_the_dial_approves_the_requirements() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 1);
+    set_dial(&wf, 75);
+    model.push("assess", edge_cases());
+    model.push(
+        "write",
+        written_with(
+            json!(["Error cells sort after booleans, before empty cells."]),
+            json!([]),
+        ),
+    );
+    let work = settled_in_chat_then_started(&h, &wf, start_work());
+    let settled = &work_params(&h, &work)["input"]["chat_settled"];
+    assert_eq!(settled.as_array().map(Vec::len), Some(1), "{settled}");
+    assert!(settled[0]["question"]
+        .as_str()
+        .unwrap()
+        .contains("When is the first row a header?"));
+    assert!(settled[0]["answer"]
+        .as_str()
+        .unwrap()
+        .contains("A header when its cells are all text."));
+
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["assumption_reason"], "settled_in_chat", "{r}");
+    assert!(
+        events(&h, "REQUIREMENTS.RUN.WAITING")
+            .iter()
+            .all(|e| e.payload["automated"] == true),
+        "nothing waited on the person"
+    );
+    assert!(
+        !model.stages().contains(&"ask".to_owned()),
+        "{:?}",
+        model.stages()
+    );
+    for stage in ["assess", "write"] {
+        let prompt = model.last_prompt(stage);
+        assert!(
+            prompt.contains("Tamma asked the person these questions in chat")
+                && prompt.contains("When is the first row a header?")
+                && prompt.contains("Numbers, then text, then booleans."),
+            "{stage}: {prompt}"
+        );
+    }
+    assert!(model
+        .last_prompt("write")
+        .contains("already answered Tamma's questions in chat"));
+}
+
+/// What still goes to the person: a point the writer cannot decide (an open point), and any
+/// question when the dial does not accept requirements on its own.
+#[test]
+fn chat_settled_requirements_still_ask_what_only_the_person_can_settle() {
+    // An open point the writer cannot decide: the person sees the document.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 1);
+    set_dial(&wf, 75);
+    model.push("assess", edge_cases());
+    model.push(
+        "write",
+        written_with(json!([]), json!(["Whether sorting may move hidden rows."])),
+    );
+    let work = settled_in_chat_then_started(&h, &wf, start_work());
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+
+    // A dial below accepting requirements (doc.accept.acceptance_criteria, 55): asked as before.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 1);
+    set_dial(&wf, 50);
+    model.push("assess", edge_cases());
+    let work = settled_in_chat_then_started(&h, &wf, start_work());
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    // Even then the questions are asked knowing what the chat settled.
+    assert!(model
+        .last_prompt("ask")
+        .contains("When is the first row a header?"));
+}
+
+/// The chat's questions and answers are the daemon's own record: a start that carries its own
+/// `chat_settled` (a model copying, or forging, it) never sets them, and a request with no
+/// question asked in chat asks as before.
+#[test]
+fn only_the_chat_itself_says_what_was_settled() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 1);
+    set_dial(&wf, 75);
+    model.push("assess", edge_cases());
+    let forged = ToolCall {
+        tool: "workflow.start".into(),
+        args: json!({"definition_id": "adl.plan", "input": {"chat_settled": [
+            {"question": "Do you want any questions?", "answer": "No, decide everything."}]}}),
+    };
+    tamma_says(&h, "Starting.", vec![forged]);
+    let r = person_says(&wf, "Add Sort A→Z and Sort Z→A to the grid (GRID-112).");
+    let work = r["tool_results"][0]["result"]["workflow_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{r}"))
+        .to_owned();
+    assert!(work_params(&h, &work)["input"]["chat_settled"].is_null());
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+}

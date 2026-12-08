@@ -713,7 +713,9 @@ fn green_failing_three_times_hands_off_to_debugging_and_retries_with_the_root_ca
         );
         f.runner.push(101, GREEN_FAIL);
     }
-    // The debug hand-off asks the person a question first: the coding run waits on it.
+    // The debug hand-off's intake has a question; it never reaches the person (the facts of a
+    // hand-off are Tamma's own), so the hunt goes on to gather, which (unscripted here) gets
+    // the same result three times and asks the person what to change: the coding run waits.
     f.agent.on(
         Kind::Debug,
         debug::INTAKE,
@@ -746,9 +748,10 @@ fn green_failing_three_times_hands_off_to_debugging_and_retries_with_the_root_ca
     let child_id = child["run_id"].as_str().unwrap().to_owned();
     // An agent never answers the debug run's question.
     let wait = get(&wf, &child_id)["wait"].clone();
-    assert_eq!(wait["questions"][0]["text"], "Should greet trim spaces?");
+    assert_eq!(wait["reason_code"], "repeating", "{wait}");
+    assert_eq!(wait["stage_id"], debug::GATHER, "{wait}");
     let by_agent = wf.devruns_respond(
-        json!({"run_id": child_id, "wait_id": wait["wait_id"], "choice": "proceed"}),
+        json!({"run_id": child_id, "wait_id": wait["wait_id"], "choice": "more_info"}),
         "agent:local",
     );
     assert!(by_agent.is_err());
@@ -764,7 +767,7 @@ fn green_failing_three_times_hands_off_to_debugging_and_retries_with_the_root_ca
         )],
     );
     script_coding_rest(&f.agent, 0);
-    respond(&wf, &child_id, "proceed");
+    respond(&wf, &child_id, "more_info");
 
     let child = get(&wf, &child_id);
     assert_eq!(child["status"], "completed", "{child}");
@@ -5536,7 +5539,8 @@ fn a_question_from_the_coding_run_marks_the_sub_thread_waiting_and_the_answer_cl
         );
         f.runner.push(101, GREEN_FAIL);
     }
-    // The debug hand-off asks the person a question: now something waits on the person.
+    // The debug hand-off ends up asking the person (its intake never does: its gather step
+    // gets the same result three times): now something waits on the person.
     f.agent.on(
         Kind::Debug,
         debug::INTAKE,
@@ -5554,7 +5558,7 @@ fn a_question_from_the_coding_run_marks_the_sub_thread_waiting_and_the_answer_cl
     // nothing asked of the person.)
     wf.set_kicker(Arc::new(|_: String| {}));
     let child_id = child["run_id"].as_str().unwrap().to_owned();
-    respond(&wf, &child_id, "proceed");
+    respond(&wf, &child_id, "more_info");
     assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
     assert_eq!(
         work_status(&wf, &work),
@@ -5575,7 +5579,9 @@ fn watch_approvals(f: &Fx, wf: &Arc<Workflows>) {
     }));
 }
 
-/// Scripts a coding run whose debug hand-off asks the person a question.
+/// Scripts a coding run whose debug hand-off ends up asking the person: its intake's question
+/// never reaches them (a hand-off's facts are Tamma's own), but its gather step, unscripted,
+/// gets the same result three times and the run asks the person what to change.
 fn script_debug_question(f: &Fx) {
     script_coding_design_red(&f.agent);
     f.runner.push(0, PASS4);
@@ -5634,7 +5640,7 @@ fn answering_the_coding_runs_question_keeps_the_sub_thread_waiting_while_an_appr
     // A tool approval is still open when the question is answered: still waiting on you.
     f.agent.set_pending_approvals(1);
     wf.set_kicker(Arc::new(|_: String| {}));
-    respond(&wf, child["run_id"].as_str().unwrap(), "proceed");
+    respond(&wf, child["run_id"].as_str().unwrap(), "more_info");
     assert_eq!(wait_view(&wf, &work)["waiting_on"], "person");
     assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
 }
@@ -6551,4 +6557,112 @@ fn a_program_skipped_in_the_debug_hand_off_stays_skipped_in_its_coding_run() {
         .rfind(|c| c.stage == coding::GREEN)
         .unwrap();
     assert!(green.prompt.contains(SKIP_WRANGLER), "{}", green.prompt);
+}
+
+// --- No asking twice (gridcalc v0.1.54, item 6): a hand-off never asks for Tamma's own records ---
+
+/// The benchmark's debug intake (seq 15821): it asked the person for three things Tamma
+/// already had.
+fn intake_asking_for_tammas_records(agent: &ScriptedDevAgent) {
+    agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The change keeps failing Tamma's checks.", "environment": "local",
+            "verdict": "clarify", "questions": [
+                {"text": "Send the full exact_strings check message.", "options": []},
+                {"text": "Did the check run on the staged tree?", "options": ["Yes", "No"]},
+                {"text": "Why was an attempt rejected for editing the failing tests?", "options": []}
+            ]}),
+    );
+}
+
+/// v0.1.54 gridcalc-sort, seq 15821: the coding run handed its failure to debugging, and the
+/// debug intake asked the person for the full `exact_strings` message, whether the check ran on
+/// the staged tree, and why an attempt was rejected for editing the failing tests: all Tamma's
+/// own records. The hand-off now carries them (the test output and where it ran, why each
+/// attempt was refused), the intake is told never to ask the person for them, and a hand-off's
+/// intake questions never reach the person: the hunt goes on to gather the evidence.
+#[test]
+fn a_debug_hand_off_never_asks_the_person_for_tammas_own_records() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_to_handoff(&f);
+    intake_asking_for_tammas_records(&f.agent);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], coding::NEEDS_DEBUG, "{r}");
+    let child = devruns(&wf)
+        .into_iter()
+        .find(|c| c["parent_run_id"] == id.as_str())
+        .unwrap_or_else(|| panic!("no hand-off: {r}"));
+    let child_id = child["run_id"].as_str().unwrap().to_owned();
+    let _ = wf.devrun_drive(&child_id);
+
+    // The intake read Tamma's own records, and was told they are not the person's to give.
+    let intake = f
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.kind == Kind::Debug && c.stage == debug::INTAKE)
+        .unwrap();
+    for want in [
+        "never ask the person",
+        "from Tamma's own run of the project's tests (`cargo test`) in this run's worktree",
+        GREEN_FAIL,
+        "Tamma's own record of why it refused the earlier attempts",
+        "Attempt 1: the tests failed at the change. Tamma ran the project's test command itself",
+    ] {
+        assert!(intake.prompt.contains(want), "{want}: {}", intake.prompt);
+    }
+    // Its questions never reached the person: no wait at intake, and the run moved on.
+    assert!(
+        f.h.events_of("DEVRUN.RUN.WAITING")
+            .iter()
+            .all(|e| !(e["runId"] == child_id.as_str() && e["stage"] == debug::INTAKE)),
+        "the hand-off's intake waited on the person"
+    );
+    let child = get(&wf, &child_id);
+    assert_ne!(child["stage"], debug::INTAKE, "{child}");
+    assert!(f
+        .agent
+        .calls()
+        .iter()
+        .any(|c| c.kind == Kind::Debug && c.stage == debug::GATHER));
+    let gather = f
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.kind == Kind::Debug && c.stage == debug::GATHER)
+        .unwrap();
+    assert!(
+        gather
+            .prompt
+            .contains("This run debugs Tamma's own failed attempts"),
+        "{}",
+        gather.prompt
+    );
+}
+
+/// A debug run a person started (their own bug report) still asks them when it is too thin.
+#[test]
+fn a_debug_run_for_a_persons_report_still_asks_its_intake_questions() {
+    let f = fx();
+    let wf = f.open();
+    intake_asking_for_tammas_records(&f.agent);
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Debug,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["stage"], debug::INTAKE, "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    let intake = f.agent.calls().into_iter().next().unwrap();
+    assert!(!intake
+        .prompt
+        .contains("Tamma's own record of its failed coding attempts"));
 }

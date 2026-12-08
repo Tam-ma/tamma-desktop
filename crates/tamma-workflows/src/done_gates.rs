@@ -961,6 +961,15 @@ fn affirmed(note: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Where Tamma ran its own completion and pre-merge checks, as the agents that fix them read
+/// it: a fresh checkout of the committed change, so that nobody asks the person which tree a
+/// check saw.
+pub(crate) fn checked_where(revision: &str) -> String {
+    format!(
+        "Tamma ran these checks itself, in a fresh checkout of commit {revision} (the change as committed on the run's branch: uncommitted or only staged edits were not part of it). Its full results are above; never ask the person for them."
+    )
+}
+
 /// Whether a principal is a person (not the Orchestrator or a cancellation).
 pub(crate) fn by_person(principal: &str) -> bool {
     !principal.is_empty()
