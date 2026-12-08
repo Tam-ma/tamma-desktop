@@ -10,6 +10,9 @@ fn launcher_markers_are_readable_until_drop_and_only_its_own_files_are_removed()
     let seen_marker = file("seen");
     let pgids_dir = file("groups");
     std::fs::create_dir(&pgids_dir).unwrap();
+    let claude_tmpdir = file("claude-tmp");
+    std::fs::create_dir(&claude_tmpdir).unwrap();
+    std::fs::write(claude_tmpdir.join("claude-1-cwd"), b"/x\n").unwrap();
     // The turn's scratch folder belongs to the policy, not the launcher.
     let scratch = file("scratch");
     std::fs::create_dir(&scratch).unwrap();
@@ -30,6 +33,7 @@ fn launcher_markers_are_readable_until_drop_and_only_its_own_files_are_removed()
             seen_nonce: random_hex(32).unwrap(),
             pgids_dir,
             scratch: scratch.clone(),
+            claude_tmpdir,
             local_servers: LocalServers::Off,
             local_servers_unavailable: None,
             _tamma_ports: None,
@@ -55,7 +59,14 @@ fn launcher_markers_are_readable_until_drop_and_only_its_own_files_are_removed()
         guard.pgid_cleanup_handle()();
         assert!(guard.pgids_dir().is_dir());
     }
-    for name in ["launcher", "config", "failure", "seen", "groups"] {
+    for name in [
+        "launcher",
+        "config",
+        "failure",
+        "seen",
+        "groups",
+        "claude-tmp",
+    ] {
         assert!(!file(name).exists(), "{name}");
     }
     assert_eq!(std::fs::read(file("next-turn")).unwrap(), b"keep");

@@ -32,8 +32,14 @@ pub const EXEC_MARKER: &str = "tamma-sandbox-exec";
 /// Environment variable Claude Code uses to wrap every spawned shell command.
 pub const CLAUDE_SHELL_PREFIX_ENV: &str = "CLAUDE_CODE_SHELL_PREFIX";
 
-/// Folder Claude Code uses for its per-command cwd file (`claude-*-cwd`); defaults to `/tmp`.
+/// Folder Claude Code uses for its per-command cwd file (`claude-*-cwd`) and its per-session temp
+/// files; defaults to `/tmp`. Tamma points it at [`LauncherGuard::claude_tmpdir`], a private folder
+/// confined commands can neither read nor write (#474).
 pub const CLAUDE_TMPDIR_ENV: &str = "CLAUDE_CODE_TMPDIR";
+
+/// Longest cwd a confined command may relay back for Claude Code's cwd file.
+#[cfg(unix)]
+const CWD_RELAY_MAX: u64 = 4096;
 
 /// Per-turn random token passed only to Tamma's own injected `tamma mcp` stdio server so the
 /// launcher lets that exact control-plane bridge connect to `tammad`'s socket while confining
@@ -258,6 +264,9 @@ impl CommandSandbox {
             let failure_marker = launchers_dir.join(format!("{id}.failed"));
             let seen_marker = launchers_dir.join(format!("{id}.seen"));
             let pgids_dir = launchers_dir.join(format!("{id}.pgids"));
+            // Claude Code's own temp folder (`CLAUDE_CODE_TMPDIR`): under the state root, so no
+            // confined command can read or write it. The launcher writes the cwd file there.
+            let claude_tmpdir = launchers_dir.join(format!("{id}.tmp"));
 
             // Pre-create both the failure marker and the wrapper-seen marker as empty owner-only
             // (`0o600`) files and capture their exact `(dev, ino)` identities so both controller
@@ -277,6 +286,12 @@ impl CommandSandbox {
                 let _ = std::fs::remove_file(&seen_marker);
                 return Err(e);
             }
+            if let Err(e) = create_private_dir_new(&claude_tmpdir) {
+                let _ = std::fs::remove_file(&failure_marker);
+                let _ = std::fs::remove_file(&seen_marker);
+                let _ = std::fs::remove_dir_all(&pgids_dir);
+                return Err(e);
+            }
 
             let cfg = LauncherConfig {
                 probe: self.probe.clone(),
@@ -291,6 +306,7 @@ impl CommandSandbox {
                 seen_marker_id,
                 seen_nonce: seen_nonce.clone(),
                 pgids_dir: pgids_dir.clone(),
+                claude_tmpdir: Some(claude_tmpdir.clone()),
                 mcp_bypass,
                 network: match local_servers {
                     LocalServers::Off => CommandNetwork::Off,
@@ -307,6 +323,7 @@ impl CommandSandbox {
                 let _ = std::fs::remove_file(&failure_marker);
                 let _ = std::fs::remove_file(&seen_marker);
                 let _ = std::fs::remove_dir_all(&pgids_dir);
+                let _ = std::fs::remove_dir_all(&claude_tmpdir);
                 return Err(e);
             }
 
@@ -335,6 +352,7 @@ impl CommandSandbox {
                 let _ = std::fs::remove_file(&failure_marker);
                 let _ = std::fs::remove_file(&seen_marker);
                 let _ = std::fs::remove_dir_all(&pgids_dir);
+                let _ = std::fs::remove_dir_all(&claude_tmpdir);
                 return Err(e);
             }
             Ok(LauncherGuard {
@@ -347,6 +365,7 @@ impl CommandSandbox {
                 seen_nonce,
                 pgids_dir,
                 scratch: policy.scratch().to_path_buf(),
+                claude_tmpdir,
                 local_servers,
                 local_servers_unavailable,
                 _tamma_ports: tamma_ports,
@@ -421,6 +440,7 @@ pub struct LauncherGuard {
     seen_nonce: String,
     pgids_dir: PathBuf,
     scratch: PathBuf,
+    claude_tmpdir: PathBuf,
     local_servers: LocalServers,
     /// Why the turn's commands got no local servers although the setting is on.
     local_servers_unavailable: Option<&'static str>,
@@ -509,11 +529,20 @@ impl LauncherGuard {
         &self.script_path
     }
 
-    /// The turn's sandbox scratch folder, writable by confined commands. Claude Code must use
-    /// it as `CLAUDE_CODE_TMPDIR`: every Bash call ends with `pwd -P >| <tmpdir>/claude-*-cwd`,
-    /// and a write to the default `/tmp` is denied inside the sandbox, failing every command.
+    /// The turn's sandbox scratch folder, writable by confined commands.
     pub fn scratch(&self) -> &Path {
         &self.scratch
+    }
+
+    /// Claude Code's private temp folder for the turn (`CLAUDE_CODE_TMPDIR`, mode `0700`),
+    /// removed on drop. Confined commands can neither read nor write it, so nothing they run can
+    /// touch Claude Code's session files (`tasks/`, `scratchpad/`, staging files) (#474).
+    ///
+    /// Every Bash call Claude Code makes ends with `&& pwd -P >| <tmpdir>/claude-*-cwd`. The
+    /// launcher rewrites that one write to a relay file in the scratch folder and, after the
+    /// confined command exits, copies the validated cwd into this folder itself.
+    pub fn claude_tmpdir(&self) -> &Path {
+        &self.claude_tmpdir
     }
 
     pub fn failure_marker(&self) -> &Path {
@@ -561,6 +590,7 @@ impl Drop for LauncherGuard {
         let _ = std::fs::remove_file(&self.failure_marker);
         let _ = std::fs::remove_file(&self.seen_marker);
         let _ = std::fs::remove_dir_all(&self.pgids_dir);
+        let _ = std::fs::remove_dir_all(&self.claude_tmpdir);
     }
 }
 
@@ -1035,6 +1065,9 @@ struct LauncherConfig {
     seen_marker_id: MarkerIdentity,
     seen_nonce: String,
     pgids_dir: PathBuf,
+    /// Claude Code's private temp folder ([`LauncherGuard::claude_tmpdir`]).
+    #[serde(default)]
+    claude_tmpdir: Option<PathBuf>,
     #[serde(default)]
     mcp_bypass: Option<McpBypass>,
     #[serde(default)]
@@ -1413,10 +1446,22 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         };
         let policy = builder.build().map_err(|_| Unavailable::PolicyInvalid)?;
 
+        // Claude Code's cwd write targets its private temp folder, which the sandbox denies:
+        // relay it through the scratch folder instead (see `CwdRelay`).
+        let mut cwd_relay: Option<CwdRelay> = None;
         let (program, args): (PathBuf, Vec<OsString>) = if cmd_args.len() == 1 {
+            let mut command = cmd_args[0].clone();
+            if let Some(tmpdir) = cfg.claude_tmpdir.as_deref() {
+                if let Some((rewritten, relay)) =
+                    CwdRelay::rewrite(&command, tmpdir, policy.scratch())?
+                {
+                    command = rewritten;
+                    cwd_relay = Some(relay);
+                }
+            }
             (
                 single_command_shell(std::env::var_os("SHELL").as_deref()),
-                vec![OsString::from("-c"), cmd_args[0].clone()],
+                vec![OsString::from("-c"), command],
             )
         } else if Path::new(&cmd_args[0]).is_absolute() {
             (PathBuf::from(&cmd_args[0]), cmd_args[1..].to_vec())
@@ -1503,10 +1548,146 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             .child()
             .wait()
             .map_err(|_| Unavailable::SpawnFailed)?;
+        if let Some(relay) = cwd_relay {
+            relay.deliver();
+        }
         Ok(match status.code() {
             Some(c) => c,
             None => status.signal().map_or(1, |sig| 128 + sig),
         })
+    }
+}
+
+/// Claude Code ends every Bash command with `&& pwd -P >| <CLAUDE_CODE_TMPDIR>/claude-*-cwd` and
+/// reads that file once the command exits. Its temp folder is private (#474), so the launcher
+/// rewrites that last write to a fresh relay file in the turn's scratch folder, runs the command,
+/// then copies the relayed cwd into the real cwd file itself:
+///
+/// * only the exact trailing `&& pwd -P >| <file>` (or `>`) is rewritten, where `<file>` is one
+///   shell word naming a `claude-*-cwd` file directly inside the private folder; anything else is
+///   left untouched (and any write into the private folder stays denied by the sandbox);
+/// * the confined shell still runs `pwd -P` itself, so `cd` inside the command is honoured, and
+///   the command's exit status is unchanged (no `pwd` runs, and no cwd is written, on failure);
+/// * the relay is read without following links, must be one regular, singly-linked file of at
+///   most [`CWD_RELAY_MAX`] bytes holding one absolute path to an existing folder.
+///
+/// The confined command could already write any cwd it liked, so the relay gives it nothing new,
+/// while the private folder stays out of its reach entirely.
+#[cfg(unix)]
+#[derive(Debug)]
+struct CwdRelay {
+    /// Relay file in the scratch folder the confined shell writes `pwd -P` to.
+    relay: PathBuf,
+    /// The real cwd file inside Claude Code's private temp folder.
+    target: PathBuf,
+}
+
+#[cfg(unix)]
+impl CwdRelay {
+    const SUFFIX: &'static str = " && pwd -P >";
+
+    /// The cwd file a Claude-shaped `command` writes, if it is a `claude-*-cwd` file directly in
+    /// `tmpdir`, with the command up to that write.
+    fn claude_cwd_target<'a>(command: &'a str, tmpdir: &Path) -> Option<(&'a str, PathBuf)> {
+        let idx = command.rfind(Self::SUFFIX)?;
+        let head = &command[..idx];
+        let rest = &command[idx + Self::SUFFIX.len()..];
+        let rest = rest.strip_prefix('|').unwrap_or(rest).trim();
+        let mut words = shlex::split(rest)?;
+        if words.len() != 1 {
+            return None;
+        }
+        let word = words.pop()?;
+        // Spelled plainly: absolute, no `.`/`..`/empty segments, so the file sits directly in
+        // the folder, by name.
+        let plain = word.starts_with('/')
+            && word
+                .split('/')
+                .skip(1)
+                .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+        let target = PathBuf::from(word);
+        let name = target.file_name()?.to_str()?;
+        let valid_name = name.len() > "claude--cwd".len()
+            && name.starts_with("claude-")
+            && name.ends_with("-cwd")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !valid_name || !plain {
+            return None;
+        }
+        // The folder Claude Code names may be spelled differently (`/tmp` vs `/private/tmp`).
+        let parent = target.parent()?;
+        if parent != tmpdir {
+            let canon_parent = std::fs::canonicalize(parent).ok()?;
+            let canon_tmpdir = std::fs::canonicalize(tmpdir).ok()?;
+            if canon_parent != canon_tmpdir {
+                return None;
+            }
+        }
+        Some((head, tmpdir.join(name)))
+    }
+
+    /// The command with its cwd write sent to a new relay file in `scratch`, or `None` (command
+    /// untouched) when it is not Claude-shaped.
+    fn rewrite(
+        command: &OsString,
+        tmpdir: &Path,
+        scratch: &Path,
+    ) -> Result<Option<(OsString, Self)>, Unavailable> {
+        let Some((head, target)) = command
+            .to_str()
+            .and_then(|c| Self::claude_cwd_target(c, tmpdir))
+        else {
+            return Ok(None);
+        };
+        let relay = scratch.join(format!(".tamma-cwd-{}", random_hex(16)?));
+        let relay_s = single_quote(relay.to_str().ok_or(Unavailable::PolicyNotExpressible)?)?;
+        let rewritten = format!("{head} && pwd -P >| {relay_s}");
+        Ok(Some((OsString::from(rewritten), Self { relay, target })))
+    }
+
+    /// The relayed cwd, if the relay holds exactly one absolute path to an existing folder.
+    fn read_relay(&self) -> Option<String> {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(&self.relay)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > CWD_RELAY_MAX {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(CWD_RELAY_MAX + 1).read_to_end(&mut bytes).ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        let cwd = text.strip_suffix('\n').unwrap_or(&text);
+        let valid = !cwd.is_empty()
+            && !cwd.contains(['\n', '\r', '\0'])
+            && Path::new(cwd).is_absolute()
+            && Path::new(cwd).is_dir();
+        valid.then(|| cwd.to_owned())
+    }
+
+    /// After the confined command exits: copies a valid relayed cwd into the real cwd file and
+    /// removes the relay. Writes nothing when the command never reached its `pwd -P`.
+    fn deliver(self) {
+        if let Some(cwd) = self.read_relay() {
+            if write_private_file_atomic(&self.target, format!("{cwd}\n").as_bytes(), 0o600)
+                .is_err()
+            {
+                tracing::warn!("could not write Claude Code's cwd file");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CwdRelay {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.relay);
     }
 }
 
@@ -1599,6 +1780,16 @@ fn ensure_private_dir(dir: &Path) -> Result<(), Unavailable> {
             .create(dir)
             .map_err(|_| Unavailable::StateDir),
     }
+}
+
+/// Creates `dir` as a new owner-only (`0o700`) folder; fails if anything is already there.
+#[cfg(unix)]
+fn create_private_dir_new(dir: &Path) -> Result<(), Unavailable> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .map_err(|_| Unavailable::StateDir)
 }
 
 #[cfg(unix)]
@@ -2095,6 +2286,271 @@ fn write_private_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A private folder and a scratch folder, canonical, for the cwd relay tests.
+    #[cfg(unix)]
+    fn relay_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let tmpdir = base.join("launchers").join("id.tmp");
+        let scratch = base.join("scratch");
+        std::fs::create_dir_all(&tmpdir).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        (dir, tmpdir, scratch)
+    }
+
+    #[cfg(unix)]
+    fn claude_shaped(inner: &str, cwd_file: &str) -> String {
+        format!(
+            "source /x/snapshot.sh 2>/dev/null || true && eval '{inner}' < /dev/null && pwd -P >| {cwd_file}"
+        )
+    }
+
+    /// #474: only Claude Code's exact trailing cwd write, to a `claude-*-cwd` file directly in
+    /// its private folder, is redirected; every other command is left exactly as it was.
+    #[cfg(unix)]
+    #[test]
+    fn cwd_relay_rewrites_only_claude_codes_own_cwd_write() {
+        let (_d, tmpdir, scratch) = relay_dirs();
+        let t = tmpdir.display().to_string();
+        let rewrite = |cmd: &str| {
+            CwdRelay::rewrite(&OsString::from(cmd), &tmpdir, &scratch)
+                .unwrap()
+                .map(|(c, r)| (c.into_string().unwrap(), r))
+        };
+
+        for (cwd_file, name) in [
+            (format!("{t}/claude-a1b2-cwd"), "claude-a1b2-cwd"),
+            (format!("'{t}/claude-a1b2-cwd'"), "claude-a1b2-cwd"),
+            (format!("\"{t}/claude-x_y.z-cwd\"  "), "claude-x_y.z-cwd"),
+        ] {
+            let cmd = claude_shaped("cd sub && echo hi", &cwd_file);
+            let (out, relay) = rewrite(&cmd).unwrap_or_else(|| panic!("{cmd}"));
+            assert_eq!(relay.target, tmpdir.join(name));
+            assert_eq!(relay.relay.parent(), Some(scratch.as_path()));
+            assert!(relay
+                .relay
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".tamma-cwd-"));
+            assert_eq!(
+                out,
+                format!(
+                    "source /x/snapshot.sh 2>/dev/null || true && eval 'cd sub && echo hi' < /dev/null && pwd -P >| '{}'",
+                    relay.relay.display()
+                )
+            );
+            assert!(!out.contains(&t), "{out}");
+        }
+        // `>` instead of `>|` is the same write.
+        let cmd = format!("echo hi && pwd -P > {t}/claude-1-cwd");
+        assert!(rewrite(&cmd).is_some());
+
+        // A path with spaces, single-quoted the way a shell needs it.
+        let spaced_base = tmpdir.parent().unwrap().join("with space.tmp");
+        std::fs::create_dir_all(&spaced_base).unwrap();
+        let cmd = claude_shaped(
+            "echo hi",
+            &format!("'{}/claude-s-cwd'", spaced_base.display()),
+        );
+        let (_, relay) = CwdRelay::rewrite(&OsString::from(&cmd), &spaced_base, &scratch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(relay.target, spaced_base.join("claude-s-cwd"));
+
+        // Left untouched: the sandbox decides (and denies anything in the private folder).
+        let untouched = [
+            "echo hi".to_owned(),
+            "ls -la && pwd".to_owned(),
+            claude_shaped("echo hi", &format!("{t}/evil")),
+            claude_shaped("echo hi", &format!("{t}/claude-cwd")),
+            claude_shaped("echo hi", &format!("{t}/claude--cwd")),
+            claude_shaped("echo hi", &format!("{t}/claude-a/b-cwd")),
+            claude_shaped("echo hi", &format!("{t}/tasks/claude-a-cwd")),
+            claude_shaped("echo hi", &format!("{t}/../claude-a-cwd")),
+            claude_shaped("echo hi", &format!("{t}/./claude-a-cwd")),
+            claude_shaped("echo hi", &format!("{t}/sub/../claude-a-cwd")),
+            claude_shaped("echo hi", &format!("{t}/claude-$(id)-cwd")),
+            claude_shaped("echo hi", &format!("{t}/claude-a-cwd; rm -rf x")),
+            claude_shaped("echo hi", &format!("{t}/claude-a-cwd {t}/claude-b-cwd")),
+            claude_shaped("echo hi", &format!("'{t}/claude-a-cwd")),
+            claude_shaped("echo hi", "claude-a-cwd"),
+            claude_shaped("echo hi", &format!("{}/claude-a-cwd", scratch.display())),
+            claude_shaped("echo hi", "/tmp/claude-a-cwd"),
+            format!("echo hi && pwd -P >> {t}/claude-a-cwd"),
+            format!("echo hi; pwd -P >| {t}/claude-a-cwd"),
+        ];
+        for cmd in untouched {
+            assert!(rewrite(&cmd).is_none(), "{cmd}");
+        }
+        // Not UTF-8: untouched.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes =
+                claude_shaped("echo \u{fffd}", &format!("{t}/claude-a-cwd")).into_bytes();
+            bytes.push(0xff);
+            assert!(
+                CwdRelay::rewrite(&OsString::from_vec(bytes), &tmpdir, &scratch)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // A spelling of the private folder through a link still names that folder.
+        let link = tmpdir.parent().unwrap().join("alias.tmp");
+        std::os::unix::fs::symlink(&tmpdir, &link).unwrap();
+        let cmd = claude_shaped("echo hi", &format!("{}/claude-l-cwd", link.display()));
+        let (_, relay) = rewrite(&cmd).unwrap();
+        assert_eq!(relay.target, tmpdir.join("claude-l-cwd"));
+    }
+
+    /// The launcher writes only a valid relayed cwd, never follows a planted link, and removes
+    /// the relay either way; nothing is written when the command never ran its `pwd -P`.
+    #[cfg(unix)]
+    #[test]
+    fn cwd_relay_delivers_only_a_valid_cwd_and_always_removes_the_relay() {
+        let (_d, tmpdir, scratch) = relay_dirs();
+        let relay_for = |name: &str| CwdRelay {
+            relay: scratch.join(format!(".tamma-cwd-{name}")),
+            target: tmpdir.join(format!("claude-{name}-cwd")),
+        };
+        let sub = scratch.parent().unwrap().join("project").join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // A valid cwd (with `pwd`'s newline) is delivered, owner-only.
+        let r = relay_for("ok");
+        std::fs::write(&r.relay, format!("{}\n", sub.display())).unwrap();
+        let (relay, target) = (r.relay.clone(), r.target.clone());
+        r.deliver();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            format!("{}\n", sub.display())
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(!relay.exists());
+
+        // The command failed before `pwd -P`: no relay, no cwd file, nothing else written.
+        let r = relay_for("failed");
+        let target = r.target.clone();
+        r.deliver();
+        assert!(!target.exists());
+
+        // Rejected contents: not delivered, relay removed.
+        let secret = scratch.parent().unwrap().join("secret");
+        std::fs::write(&secret, "top-secret").unwrap();
+        let bad: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("relative", b"project/sub\n".to_vec()),
+            ("missing", b"/no/such/folder\n".to_vec()),
+            ("file", format!("{}\n", secret.display()).into_bytes()),
+            (
+                "twolines",
+                format!("{0}\n{0}\n", sub.display()).into_bytes(),
+            ),
+            ("nul", format!("{}\0\n", sub.display()).into_bytes()),
+            ("cr", format!("{}\r\n", sub.display()).into_bytes()),
+            ("notutf8", vec![b'/', 0xff, b'\n']),
+            ("huge", vec![b'/'; (CWD_RELAY_MAX + 1) as usize]),
+        ];
+        for (name, bytes) in bad {
+            let r = relay_for(name);
+            std::fs::write(&r.relay, bytes).unwrap();
+            let (relay, target) = (r.relay.clone(), r.target.clone());
+            r.deliver();
+            assert!(!target.exists(), "{name}");
+            assert!(!relay.exists(), "{name}");
+        }
+
+        // A planted link, a hard link to a file elsewhere, or a FIFO: never read.
+        let r = relay_for("symlink");
+        std::fs::write(scratch.join("cwd-src"), format!("{}\n", sub.display())).unwrap();
+        std::os::unix::fs::symlink(scratch.join("cwd-src"), &r.relay).unwrap();
+        let target = r.target.clone();
+        r.deliver();
+        assert!(!target.exists());
+
+        let r = relay_for("hardlink");
+        std::fs::hard_link(scratch.join("cwd-src"), &r.relay).unwrap();
+        let target = r.target.clone();
+        r.deliver();
+        assert!(!target.exists());
+
+        let r = relay_for("fifo");
+        nix::unistd::mkfifo(&r.relay, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let target = r.target.clone();
+        r.deliver(); // must not block
+        assert!(!target.exists());
+
+        // A link where the cwd file goes is replaced, not followed.
+        let r = relay_for("swap");
+        let outside = scratch.parent().unwrap().join("outside-target");
+        std::fs::write(&outside, "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, &r.target).unwrap();
+        std::fs::write(&r.relay, format!("{}\n", sub.display())).unwrap();
+        let target = r.target.clone();
+        r.deliver();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert!(std::fs::symlink_metadata(&target).unwrap().is_file());
+    }
+
+    /// Dropping the launcher guard removes Claude Code's private temp folder with everything in
+    /// it, along with the turn's other launcher files.
+    #[cfg(unix)]
+    #[test]
+    fn launcher_guard_drop_removes_claude_codes_temp_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let claude_tmpdir = base.join("id.tmp");
+        create_private_dir_new(&claude_tmpdir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&claude_tmpdir)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // Never reuses a folder that is already there.
+        assert!(create_private_dir_new(&claude_tmpdir).is_err());
+        std::fs::create_dir_all(claude_tmpdir.join("claude-501/p/s/tasks")).unwrap();
+        std::fs::write(claude_tmpdir.join("claude-501/p/s/tasks/t.output"), "x").unwrap();
+        std::fs::write(claude_tmpdir.join("claude-ab-cwd"), "/x\n").unwrap();
+        let pgids_dir = base.join("id.pgids");
+        std::fs::create_dir_all(&pgids_dir).unwrap();
+        let scratch = base.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let guard = LauncherGuard {
+            script_path: base.join("id.sh"),
+            config_path: base.join("id.json"),
+            failure_marker: base.join("id.failed"),
+            failure_marker_id: MarkerIdentity { dev: 0, ino: 0 },
+            seen_marker: base.join("id.seen"),
+            seen_marker_id: MarkerIdentity { dev: 0, ino: 0 },
+            seen_nonce: String::new(),
+            pgids_dir: pgids_dir.clone(),
+            scratch: scratch.clone(),
+            claude_tmpdir: claude_tmpdir.clone(),
+            local_servers: LocalServers::Off,
+            local_servers_unavailable: None,
+            _network: None,
+            _tamma_ports: None,
+        };
+        assert_eq!(guard.claude_tmpdir(), claude_tmpdir.as_path());
+        assert!(!guard.claude_tmpdir().starts_with(guard.scratch()));
+        drop(guard);
+        assert!(!claude_tmpdir.exists());
+        assert!(!pgids_dir.exists());
+        assert!(
+            scratch.exists(),
+            "the scratch folder is not the launcher's to remove"
+        );
+    }
 
     /// The turn's network failing to start leaves the turn on the plain sandbox, with its reason;
     /// the turn still gets its launcher, so its commands stay confined.
