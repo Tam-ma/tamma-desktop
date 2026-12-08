@@ -10,23 +10,16 @@
   import { requestQuit } from "../../shell/quit";
   import { i18n } from "../../i18n/i18n.svelte";
   import { reversible } from "../../reversible/actions.svelte";
+  import { approvalRecords } from "../../stores/approval-records.svelte";
   import { daemon } from "../../stores/daemon.svelte";
-  import { formatAccountDisplayName } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
-  import { isCrossCompanyRecovery } from "../../usage/handoff";
   import { connectionTitle } from "../../welcome/start-error";
   import AutonomyDial from "../canvas/AutonomyDial.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import ProviderHealth from "./ProviderHealth.svelte";
 
   const pending = $derived(daemon.pendingDecisions.length + daemon.approvals.length);
-  const failovers = $derived(daemon.state.failover.length);
-  const lastFailover = $derived(daemon.state.failover.at(-1) ?? null);
-  const recovered = $derived(isCrossCompanyRecovery(lastFailover, daemon.state.accounts));
-  const accountName = (id: string) => {
-    const a = daemon.state.accounts.find((x) => x.id === id);
-    return a ? formatAccountDisplayName(a.provider, a.account) || id : id;
-  };
 
   type Health = "ok" | "connecting" | "offline";
   const health = $derived.by((): Health => {
@@ -100,6 +93,13 @@
   });
   const aiPaid = $derived(tammaAi.status?.enabled ?? false);
 
+  // #590: answered approvals the store has not taken yet; it goes once Tamma has written them.
+  const recordsDetail = $derived(approvalRecords.waiting === null
+    ? i18n.t("status.approvalRecords.detail")
+    : approvalRecords.waiting === 1
+      ? i18n.t("status.approvalRecords.detailOne")
+      : i18n.t("status.approvalRecords.detailCount", { count: approvalRecords.waiting }));
+
   function toggleLocale(): void {
     i18n.setLocale(i18n.locale === "en" ? "ar" : "en");
   }
@@ -146,17 +146,13 @@
     <Icon name="flag" size={13} /><span class="font-mono tabular-nums">{pending}</span>
   </button>
 
-  <button
-    type="button"
-    class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg"
-    data-testid="failover-indicator"
-    aria-label={recovered && lastFailover ? i18n.t("status.recovered", { to: accountName(lastFailover.to) }) : i18n.t("status.failovers", { count: failovers })}
-    title={recovered && lastFailover ? i18n.t("status.recovered", { to: accountName(lastFailover.to) }) : i18n.t("status.failovers", { count: failovers })}
-    onclick={() => ui.openUsage("limits")}
-  >
-    <Icon name="swap" size={13} /><span class="font-mono tabular-nums">{failovers}</span>
-    {#if recovered}<span class="text-ok" data-testid="recovered-indicator">{i18n.t("status.switchedBack")}</span>{/if}
-  </button>
+  <ProviderHealth />
+
+  {#if approvalRecords.pending}
+    <span role="status" class="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap px-2 font-medium text-warn" data-testid="status-approval-records" title={recordsDetail}>
+      <Icon name="alert" size={13} />{i18n.t("status.approvalRecords.label")}<span class="sr-only">{recordsDetail}</span>
+    </span>
+  {/if}
 
   {#if daemon.approvals.length}
     <button type="button" class="btn btn-sm text-warn" onclick={openApproval} data-testid="status-approvals">Waiting on you ({daemon.approvals.length})</button>

@@ -14,6 +14,7 @@ import type { RightTab } from "./reducer";
 import { resolveSettingsTarget, type LegacySettingsSection, type SettingsSectionId } from "../settings/pages";
 import { i18n } from "../i18n/i18n.svelte";
 import { DESIGN_BUDGET_SETTING } from "../lawh/escalation";
+import { lawhAccess } from "../lawh/access.svelte";
 
 export type DockMode = "open" | "collapsed" | "maximized";
 export type DockPanel = "threads" | "terminal" | "tree";
@@ -75,6 +76,8 @@ const DOCK_MODES: readonly DockMode[] = ["open", "collapsed", "maximized"];
 
 /** Returns true when `tab` is visible for the active host experimental flags. */
 export function isRightTabEnabled(tab: RightTab, experimental: readonly string[] = i18n.experimental): boolean {
+  // Lawh is only for signed-in people who turned it on: otherwise, no Decisions tab.
+  if (tab === "lawh" && !lawhAccess.on) return false;
   const flag = EXPERIMENTAL_RIGHT_TABS[tab];
   if (!flag) return true;
   return experimental.some((f) => f.trim().toLowerCase() === flag);
@@ -82,7 +85,8 @@ export function isRightTabEnabled(tab: RightTab, experimental: readonly string[]
 
 /** Resolve a requested or persisted right-pane tab to a visible tab. */
 export function resolveRightTab(tab: RightTab, experimental: readonly string[] = i18n.experimental): RightTab {
-  return isRightTabEnabled(tab, experimental) ? tab : "lawh";
+  if (isRightTabEnabled(tab, experimental)) return tab;
+  return RIGHT_TABS.find((t) => isRightTabEnabled(t, experimental)) ?? "diff";
 }
 
 function sanitize(raw: unknown): Persisted {
@@ -365,6 +369,8 @@ export class UiStore {
 
   /** Open the Decisions pane on this decision's card. */
   openDecision(decisionId: string): void {
+    // Signed out (or turned off) the decision is answered inline in the chat; no pane to open.
+    if (!lawhAccess.on) return;
     this.focusDecision = decisionId;
     this.focusDecisionRequest += 1;
     this.openRight("lawh");

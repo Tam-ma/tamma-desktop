@@ -140,16 +140,18 @@
   </VirtualStream>
   {#if liveText && !reviewKind}<pre class="min-h-0 max-h-48 overflow-auto whitespace-pre-wrap px-4 text-xs">{readableOutput(liveText, true)}</pre>{/if}
   {#if outputGone && sub.lines.length === 0 && sub.status !== "running"}<p class="shrink-0 px-4 py-2 text-xs text-muted" role="status" data-testid="subthread-output-gone">{i18n.t("dock.outputGone")}</p>{/if}
-  {#if delivered || status}<p class="shrink-0 px-4 text-xs text-muted" role="status">{delivered ? i18n.t("chat.delivered") : status}</p>{/if}
+  {#if delivered || status}<p class="shrink-0 px-4 pb-1 text-xs text-muted" role="status">{delivered ? i18n.t("chat.delivered") : status}</p>{/if}
+  {#if error}<p class="shrink-0 px-4 pb-1 text-2xs text-danger" role="alert">{error}</p>{/if}
   <form
-    class="flex shrink-0 items-center gap-2 px-3 pt-1 pb-2.5"
+    class="flex shrink-0 items-center gap-2 border-t border-line bg-surface py-1 pe-1.5 ps-1 transition-colors focus-within:border-t-steer"
+    data-testid="subthread-direct-form"
     onsubmit={(e) => {
       e.preventDefault();
       void steer();
     }}
   >
     <input {...plainText}
-      class="h-8 min-w-0 flex-1 rounded-full border border-border bg-surface px-3.5 text-xs transition-colors placeholder:text-faint hover:border-border-strong focus:border-steer focus:outline-none"
+      class="h-8 min-w-0 flex-1 bg-transparent px-3 text-xs placeholder:text-faint focus:outline-none"
       placeholder={i18n.t("chat.direct", { agent: sub.agent })}
       aria-label={i18n.t("chat.direct", { agent: sub.agent })}
       data-testid="subthread-direct-input"
@@ -157,5 +159,4 @@
     />
     <button type="submit" data-testid="subthread-direct-send" aria-label={i18n.t("chat.sendDirect", { agent: sub.agent })} class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-steer/15 px-3.5 text-xs font-medium text-steer transition-colors hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim() || sending}><Icon name="send" size={13} />{i18n.t("chat.send")}</button>
   </form>
-  {#if error}<p class="px-4 pb-1 text-2xs text-danger" role="alert">{error}</p>{/if}
 </div>

@@ -636,6 +636,22 @@ impl BrainService {
         crate::github_app::seat_key(&session.brain_origin, &session.seat_jwt)
     }
 
+    /// Whether a Tamma account is signed in for the effective Brain origin (never reads or
+    /// returns the seat value).
+    pub fn is_signed_in(&self) -> bool {
+        self.signed_in()
+    }
+
+    /// The current seat value for another Tamma service bound to the same seat (hosted Lawh),
+    /// renewed silently when it is close to expiry. `NotSignedIn` when signed out. Callers
+    /// send it only with a DPoP proof from [`Self::device`] and never log it.
+    pub async fn seat_bearer(&self) -> BrainResult<zeroize::Zeroizing<String>> {
+        if self.current_session()?.is_none() {
+            return Err(BrainClientError::NotSignedIn);
+        }
+        self.seat_auth()?.bearer().await
+    }
+
     /// Stable account identity (`sub` or `user_id`) for the currently signed-in session, if any.
     /// Email-only sessions without a stable subject return `None` so peer verification fails closed.
     /// Never returns tokens.

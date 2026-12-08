@@ -3,6 +3,8 @@
 //! All functions take a connection that the caller has placed inside a read transaction, so the
 //! head and the rows they return describe one consistent committed state.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{types::Value, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tamma_core::{EventFilter, EventType, Seq, StoredEvent, Tag, REPLAY_WINDOW};
@@ -10,6 +12,7 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::projection::{self, ProjectionRow, PROJECTIONS};
+use crate::shred::{derive_scope, EventIdentity, Opener};
 
 /// Default byte budget for one page of events: leaves headroom under the 1 MiB frame ceiling
 /// for the JSON-RPC envelope.
@@ -110,6 +113,9 @@ pub enum SnapshotReason {
     GapExceedsBytes,
     /// The cursor is ahead of the committed head (foreign or restored store).
     CursorAhead,
+    /// A project's or person's data was erased since the cursor: events the client already
+    /// holds may now be erased, so it replaces its state.
+    ScopeShredded,
 }
 
 /// Current committed head (`0` for an empty store).
@@ -158,13 +164,14 @@ fn filtered_sql(filter: &EventFilter, columns: &str, params: &mut Vec<Value>) ->
 }
 
 const EVENT_COLUMNS: &str = "e.seq, e.event_id, e.type, e.schema_version, e.recorded_at, \
-                             e.correlation_id, e.causation_id, e.command_id, e.payload";
+                             e.correlation_id, e.causation_id, e.command_id, e.payload, \
+                             e.principal_id";
 
 fn parse_uuid(raw: String) -> Result<Uuid> {
     Uuid::parse_str(&raw).map_err(|_| StoreError::Corrupt(format!("bad uuid `{raw}`")))
 }
 
-fn load_tags(conn: &Connection, seq: Seq) -> Result<Vec<Tag>> {
+pub(crate) fn load_tags(conn: &Connection, seq: Seq) -> Result<Vec<Tag>> {
     let mut stmt = conn.prepare_cached(
         "SELECT tag_key, tag_value FROM dcb_event_tags WHERE seq = ?1 ORDER BY tag_key, tag_value",
     )?;
@@ -177,17 +184,37 @@ fn load_tags(conn: &Connection, seq: Seq) -> Result<Vec<Tag>> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn row_to_event(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<StoredEvent> {
+/// Reads one event row, opening a sealed payload (or returning its erased tombstone).
+fn row_to_event(
+    conn: &Connection,
+    row: &rusqlite::Row<'_>,
+    opener: &mut Opener<'_>,
+) -> Result<StoredEvent> {
     let seq = Seq::from_sql(row.get(0)?)?;
-    let event_type: String = row.get(2)?;
+    let event_id = parse_uuid(row.get(1)?)?;
+    let event_type = EventType::parse(&row.get::<_, String>(2)?)?;
     let schema_version: i64 = row.get(3)?;
-    let payload: String = row.get(8)?;
+    let schema_version = u32::try_from(schema_version)
+        .map_err(|_| StoreError::Corrupt(format!("schema_version {schema_version}")))?;
+    let stored: serde_json::Value = serde_json::from_str(&row.get::<_, String>(8)?)?;
+    let principal: Option<String> = row.get(9)?;
+    let tags = load_tags(conn, seq)?;
+    let payload = opener.open(
+        conn,
+        &EventIdentity {
+            event_id,
+            event_type: &event_type,
+            schema_version,
+            tags: &tags,
+            principal: principal.as_deref(),
+        },
+        stored,
+    )?;
     Ok(StoredEvent {
         seq,
-        event_id: parse_uuid(row.get(1)?)?,
-        event_type: EventType::parse(&event_type)?,
-        schema_version: u32::try_from(schema_version)
-            .map_err(|_| StoreError::Corrupt(format!("schema_version {schema_version}")))?,
+        event_id,
+        event_type,
+        schema_version,
         recorded_at: row.get(4)?,
         correlation_id: parse_uuid(row.get(5)?)?,
         causation_id: row
@@ -198,18 +225,76 @@ fn row_to_event(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<StoredEven
             .get::<_, Option<String>>(7)?
             .map(parse_uuid)
             .transpose()?,
-        payload: serde_json::from_str(&payload)?,
-        tags: load_tags(conn, seq)?,
+        payload,
+        tags,
     })
 }
 
-/// Matching events in `(after, through]`, at most `limit`.
-pub fn matching_events(
+/// The events that belong to one scope (see [`events_in_scope`]).
+pub(crate) struct ScopeEvents {
+    /// Sealed under the scope, under any of its keys.
+    pub sealed: BTreeSet<i64>,
+    /// Of those, sealed under the scope's current key.
+    pub sealed_under_active: u64,
+    /// Plaintext written before sealing existed that derives to the scope.
+    pub legacy: BTreeSet<i64>,
+}
+
+/// Events that belong to the scope `hash`. Scans the whole log; only an erase runs it.
+pub(crate) fn events_in_scope(
+    conn: &Connection,
+    hash: &str,
+    active_key: Option<&str>,
+) -> Result<ScopeEvents> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, type, principal_id,
+                json_extract(payload, '$.__tamma_sealed.scope'),
+                json_extract(payload, '$.__tamma_sealed.kid'),
+                CASE WHEN json_extract(payload, '$.__tamma_sealed') IS NULL THEN payload END
+         FROM dcb_events ORDER BY seq",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = ScopeEvents {
+        sealed: BTreeSet::new(),
+        sealed_under_active: 0,
+        legacy: BTreeSet::new(),
+    };
+    while let Some(row) = rows.next()? {
+        let seq: i64 = row.get(0)?;
+        if let Some(scope) = row.get::<_, Option<String>>(3)? {
+            if scope == hash {
+                out.sealed.insert(seq);
+                if active_key.is_some() && row.get::<_, Option<String>>(4)?.as_deref() == active_key
+                {
+                    out.sealed_under_active += 1;
+                }
+            }
+            continue;
+        }
+        let Some(text) = row.get::<_, Option<String>>(5)? else {
+            continue;
+        };
+        let event_type = EventType::parse(&row.get::<_, String>(1)?)?;
+        let principal: Option<String> = row.get(2)?;
+        let payload: serde_json::Value = serde_json::from_str(&text)?;
+        let tags = load_tags(conn, Seq::from_sql(seq)?)?;
+        if derive_scope(&event_type, &tags, &payload, principal.as_deref())
+            .is_some_and(|s| s.hash() == hash)
+        {
+            out.legacy.insert(seq);
+        }
+    }
+    Ok(out)
+}
+
+/// Matching events in `(after, through]`, at most `limit`, with payloads opened.
+pub(crate) fn matching_events(
     conn: &Connection,
     filter: &EventFilter,
     after: Seq,
     through: Seq,
     limit: usize,
+    opener: &mut Opener<'_>,
 ) -> Result<Vec<StoredEvent>> {
     let mut params = Vec::new();
     let sql = filtered_sql(filter, EVENT_COLUMNS, &mut params);
@@ -220,7 +305,7 @@ pub fn matching_events(
     let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        out.push(row_to_event(conn, row)?);
+        out.push(row_to_event(conn, row, opener)?);
     }
     Ok(out)
 }
@@ -269,7 +354,12 @@ fn encoded_len(event: &StoredEvent) -> Result<usize> {
 }
 
 /// Keyset page bounded by `query.limit` (≤ 128) and `byte_budget`.
-pub fn read_page(conn: &Connection, query: &EventQuery, byte_budget: usize) -> Result<EventPage> {
+pub(crate) fn read_page(
+    conn: &Connection,
+    query: &EventQuery,
+    byte_budget: usize,
+    opener: &mut Opener<'_>,
+) -> Result<EventPage> {
     query.filter.validate()?;
     let limit = query.limit.clamp(1, REPLAY_WINDOW);
     let head = head(conn)?;
@@ -282,7 +372,14 @@ pub fn read_page(conn: &Connection, query: &EventQuery, byte_budget: usize) -> R
             head,
         });
     }
-    let mut candidates = matching_events(conn, &query.filter, query.after_seq, through, limit + 1)?;
+    let mut candidates = matching_events(
+        conn,
+        &query.filter,
+        query.after_seq,
+        through,
+        limit + 1,
+        opener,
+    )?;
     let mut has_more = candidates.len() > limit;
     candidates.truncate(limit);
     let mut events = Vec::with_capacity(candidates.len());
@@ -331,11 +428,12 @@ pub(crate) fn snapshot_at(conn: &Connection, head: Seq, rows_per_table: usize) -
 }
 
 /// Cursor sync: a delta of ≤ 128 matching events within `byte_budget`, otherwise a snapshot.
-pub fn sync(
+pub(crate) fn sync(
     conn: &Connection,
     filter: &EventFilter,
     after_seq: Seq,
     byte_budget: usize,
+    opener: &mut Opener<'_>,
 ) -> Result<SyncResponse> {
     filter.validate()?;
     let head = head(conn)?;
@@ -349,10 +447,19 @@ pub fn sync(
     if after_seq > head {
         return snapshot_with(SnapshotReason::CursorAhead);
     }
+    if after_seq > Seq::ZERO {
+        let shredded = EventFilter {
+            types: vec![EventType::parse(crate::shred::SHREDDED_EVENT)?],
+            tags: Vec::new(),
+        };
+        if first_match(conn, &shredded, after_seq, head)?.is_some() {
+            return snapshot_with(SnapshotReason::ScopeShredded);
+        }
+    }
     if count_matching(conn, filter, after_seq, head, REPLAY_WINDOW + 1)? > REPLAY_WINDOW {
         return snapshot_with(SnapshotReason::GapExceedsWindow);
     }
-    let events = matching_events(conn, filter, after_seq, head, REPLAY_WINDOW)?;
+    let events = matching_events(conn, filter, after_seq, head, REPLAY_WINDOW, opener)?;
     let mut bytes = 0usize;
     for event in &events {
         bytes += encoded_len(event)?;

@@ -733,7 +733,7 @@ describe("Status and account-switch wording cleanup", () => {
     waitView.unmount();
   });
 
-  it("shows 'Back on {account}' ONLY for switches between different companies, never same-company accounts", () => {
+  it("shows 'Back on {account}' ONLY for switches between different companies, never same-company accounts (Usage view; the status bar has no switch banner)", () => {
     // Same company (two Anthropic Claude accounts): NEVER say "Back on".
     daemon.state.accounts = [
       makeAccount("claude-personal", "Claude", "Personal", "anthropic"),
@@ -743,11 +743,11 @@ describe("Status and account-switch wording cleanup", () => {
       { id: "fo-same", at: Date.now(), from: "claude-work", to: "claude-personal", reason: "recovered", task: "Fix pageCount" },
     ];
 
+    // The status bar's one provider-health control replaces the ⇆ counter and its "Back on" badge.
     const sameBar = render(StatusBar);
-    const indicator = screen.getByTestId("failover-indicator");
-    expect(indicator.getAttribute("aria-label") ?? "").not.toMatch(/Back on/);
-    expect(indicator.getAttribute("title") ?? "").not.toMatch(/Back on/);
+    expect(screen.queryByTestId("failover-indicator")).toBeNull();
     expect(screen.queryByTestId("recovered-indicator")).toBeNull();
+    expect(screen.getByTestId("provider-health").getAttribute("aria-label") ?? "").not.toMatch(/Back on/);
     sameBar.unmount();
 
     const sameDash = render(ProvidersDashboard);
@@ -779,9 +779,7 @@ describe("Status and account-switch wording cleanup", () => {
     ];
 
     const diffBar = render(StatusBar);
-    const diffIndicator = screen.getByTestId("failover-indicator");
-    expect(diffIndicator.getAttribute("aria-label") ?? "").toMatch(/Back on/);
-    expect(screen.getByTestId("recovered-indicator")).toBeInTheDocument();
+    expect(screen.queryByTestId("recovered-indicator")).toBeNull();
     diffBar.unmount();
 
     const diffDash = render(ProvidersDashboard);

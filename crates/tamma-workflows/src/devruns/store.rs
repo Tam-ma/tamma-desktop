@@ -221,6 +221,24 @@ pub(crate) fn for_work_stage(
         .optional()?)
 }
 
+/// The run of `kind` this computer holds for a server run, newest first.
+pub(crate) fn by_remote(
+    conn: &Connection,
+    kind: &str,
+    remote_run_id: &str,
+) -> Result<Option<DevRunRow>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "{SELECT} WHERE kind = ?1 AND remote_run_id = ?2 AND engine <> 'local'
+                 ORDER BY started_at_ms DESC, run_id DESC LIMIT 1"
+            ),
+            [kind, remote_run_id],
+            row,
+        )
+        .optional()?)
+}
+
 /// The debug hand-offs of a coding run, newest first.
 pub(crate) fn children(conn: &Connection, parent: &str) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(

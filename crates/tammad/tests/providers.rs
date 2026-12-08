@@ -440,6 +440,22 @@ async fn weekly_exhaustion_failover_handoff_and_verified_switchback() {
         .unwrap();
     assert_eq!(plan["strategy"], "delta");
     assert_eq!(plan["covered_runs"], json!([5]));
+    // A fresh-session step (a workflow step) of the same work is handed nothing here (no
+    // stopped attempt of its stage) and resumes no session, as its turn would be; so is a review.
+    for step in [
+        json!({"fresh_session": true, "stage_id": "implement"}),
+        json!({"review": true}),
+    ] {
+        let mut params = json!({"workflow_id": "wf-1", "target_instance_id": "codex-work"});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(step.as_object().unwrap().clone());
+        let fresh = c.call("provider.handoff.plan", params).await.unwrap();
+        assert_eq!(fresh["covered_runs"], json!([]), "{fresh}");
+        assert_eq!(fresh["summary"], "", "{fresh}");
+        assert!(fresh["target_native_thread_id"].is_null(), "{fresh}");
+    }
 
     let events = all_events(&mut c).await;
     let ex = of_type(&events, "PROVIDER.QUOTA.EXHAUSTED");
