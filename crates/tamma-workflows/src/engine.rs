@@ -2686,14 +2686,17 @@ impl Workflows {
 
     /// `workflow.ask_person`: the Orchestrator decided that the person is needed on a run
     /// held for its decision; the person gets the run's not-done question
-    /// ([`crate::done_gates::ask_person`]).
+    /// ([`crate::done_gates::ask_person`]). Optional `retry_recommended: false` and
+    /// `diagnosis` say that checking again cannot pass, and why: the card then does not
+    /// recommend "Check again".
     pub fn workflow_ask_person(&self, args: &Value) -> Result<Value> {
         let id = args["workflow_id"]
             .as_str()
             .ok_or_else(|| WorkflowError::invalid("workflow_id is required"))?
             .to_owned();
+        let advice = crate::done_gates::RetryAdvice::from_args(args)?;
         let now = self.now();
-        self.tx(|tx| crate::done_gates::ask_person(tx, &id, &now))
+        self.tx(|tx| crate::done_gates::ask_person(tx, &id, &advice, &now))
     }
 
     /// `workflow.cancel`: closes every open gate, cancels its tasks and bumps the generation
