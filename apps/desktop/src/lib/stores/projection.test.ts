@@ -1,7 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StoredEvent } from "../ipc/types";
 import { applyStoredEvents, codingStatusLines, codingWaitText, formatAccountDisplayName, MAX_DCB_LOG, providerHealthText, runApprovalCount, runChipText, seqGreater, subThreadWaitsOnApproval } from "./projection";
 import { initialDaemonState, type Effect } from "./reducer";
+
+// Every reset time below is shown relative to "now" (`Tue 23:39` inside six days, `Fri 18 Dec
+// 19:00` beyond), so pin the clock: Mon 30 Nov 2026, 12:00 local time, whatever day CI runs on.
+const NOW = new Date(2026, 10, 30, 12, 0);
+beforeEach(() => {
+  vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 let n = 0;
 function ev(type: string, payload: Record<string, unknown>, seq?: string): StoredEvent {
@@ -541,7 +551,7 @@ describe("live projection", () => {
       fx,
     );
     const texts = (s.threads["shop"] ?? []).flatMap((i) => (i.kind === "message" && i.role === "orc" ? [i.text] : []));
-    expect(texts[0]).toMatch(/^kimi-code is out until \w{3}( 18 Dec)? 19:00; I'll use claude-msd meanwhile\.$/);
+    expect(texts[0]).toBe("kimi-code is out until Fri 18 Dec 19:00; I'll use claude-msd meanwhile.");
     expect(texts.slice(1)).toEqual([
       "codex needs sign-in; I'll use claude-msd meanwhile.",
       "Gemini Ultra isn't responding, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → Providers.",
