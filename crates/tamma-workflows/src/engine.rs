@@ -2622,38 +2622,58 @@ impl Workflows {
     }
 
     /// Waits for `workflow_id` to reach a settled (terminal or waiting-on-person/stalled)
-    /// state, up to `timeout_ms` (1,000–600,000 ms). Used when `thread.wait` is given a
-    /// workflow run id.
-    pub fn workflow_wait(&self, workflow_id: &str, timeout_ms: u64) -> Result<Value> {
+    /// state, up to `timeout_ms` (1,000–600,000 ms), aborting promptly if `cancelled()` returns
+    /// `true` (e.g. daemon shutdown). Used when `thread.wait` is given a workflow run id.
+    pub fn workflow_wait(
+        &self,
+        workflow_id: &str,
+        timeout_ms: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Value> {
         if !(1000..=600_000).contains(&timeout_ms) {
             return Err(WorkflowError::invalid("timeout_ms must be 1000–600000"));
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         loop {
-            let status_val = self.workflow_status(json!({"workflow_id": workflow_id}))?;
-            let status = status_val["status"].as_str().unwrap_or("unknown");
-            let on = status_val["waiting_on"].as_str();
-            let pending = status_val["pending_tasks"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            let live = self.coding_live(workflow_id);
+            let (status, on, pending, stage) = self.read(|c| {
+                let wf = load_workflow(c, workflow_id)?;
+                let tasks = pending_tasks(c, &wf)?;
+                let coding = coding_view(c, &wf, &live)?;
+                let on = waiting_on(&wf, !tasks.is_empty(), coding.as_ref());
+                let stage = wf.graph.get(wf.stage_index).map(|s| s.id().to_owned());
+                Ok((wf.status, on, tasks, stage))
+            })?;
             let active = status == "running" || (status == "waiting" && on == Some("coding"));
             let done = !active;
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if done || remaining.is_zero() {
-                let stage_index = status_val["stage_index"].as_u64().unwrap_or(0) as usize;
-                let stage = status_val["stages"]
-                    .as_array()
-                    .and_then(|s| s.get(stage_index))
-                    .and_then(|s| s["stage_id"].as_str());
+            if done {
                 return Ok(json!({
-                    "timed_out": !done,
+                    "timed_out": false,
                     "kind": "workflow",
                     "workflow_id": workflow_id,
                     "status": status,
-                    "work_state": workflow_work_state(status, on, !pending.is_empty()),
-                    "waiting_on": status_val["waiting_on"],
-                    "pending_tasks": status_val["pending_tasks"],
+                    "work_state": workflow_work_state(&status, on, !pending.is_empty()),
+                    "waiting_on": on,
+                    "pending_tasks": pending,
+                    "stage": stage,
+                }));
+            }
+            if cancelled() {
+                return Err(WorkflowError::new(
+                    tamma_core::ErrorCode::ShuttingDown,
+                    "daemon is shutting down",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(json!({
+                    "timed_out": true,
+                    "kind": "workflow",
+                    "workflow_id": workflow_id,
+                    "status": status,
+                    "work_state": workflow_work_state(&status, on, !pending.is_empty()),
+                    "waiting_on": on,
+                    "pending_tasks": pending,
                     "stage": stage,
                 }));
             }

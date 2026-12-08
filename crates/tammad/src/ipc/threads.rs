@@ -104,13 +104,7 @@ fn projected_workflow_row(
     store: &tamma_store::Store,
     workflow_id: &str,
 ) -> Option<tamma_store::projection::ProjectionRow> {
-    let snap = store.snapshot().ok()?;
-    snap.tables
-        .into_iter()
-        .find(|t| t.name == "workflows")?
-        .rows
-        .into_iter()
-        .find(|r| r.id == workflow_id)
+    store.workflow_row(workflow_id).ok().flatten()
 }
 
 fn projected_work_state(status: &str) -> &str {
@@ -126,10 +120,13 @@ fn projected_work_state(status: &str) -> &str {
 
 /// Resolves a workflow run id passed to `thread.tree` or `thread.wait` when no durable thread
 /// has that id (so IDs shown by `tamma threads list` work seamlessly with `tree` and `wait`).
+#[allow(clippy::too_many_arguments)]
 fn resolve_workflow_thread_call(
     svc: &Threads,
     workflows: Option<&tamma_workflows::Workflows>,
     store: &tamma_store::Store,
+    shutdown: &tokio_util::sync::CancellationToken,
+    is_agent: bool,
     method: &str,
     raw: &Value,
     original: ThreadsError,
@@ -144,15 +141,21 @@ fn resolve_workflow_thread_call(
     if method == "thread.wait" && raw.get("after_message_id").is_some_and(|v| !v.is_null()) {
         return Err(rpc_error(original));
     }
-    let caller_project = if let Some(token) = raw
-        .get("agent_token")
-        .and_then(Value::as_str)
-        .filter(|t| !t.is_empty())
-    {
-        match svc.agent_identity(token) {
-            Ok((_, project_id)) => Some(project_id),
-            Err(_) => return Err(rpc_error(original)),
-        }
+    let raw_token = raw.get("agent_token");
+    let has_token_param = raw_token.is_some_and(|v| !v.is_null());
+    let caller_project = if is_agent || has_token_param {
+        let token = raw_token
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::InvalidRequest,
+                    "agent sessions must present a valid agent_token to read threads",
+                )
+                .with_data(json!({"code": super::governance::CODE_AGENT_FORBIDDEN}))
+            })?;
+        let (_, project_id) = svc.agent_identity(token).map_err(rpc_error)?;
+        Some(project_id)
     } else {
         None
     };
@@ -162,15 +165,17 @@ fn resolve_workflow_thread_call(
             Ok(project_id) => {
                 if let Some(ref caller) = caller_project {
                     if *caller != project_id {
-                        return Err(rpc_error(ThreadsError::denied(
-                            "agents can only read threads in their own project",
-                        )));
+                        // Return the same NotFound as a missing id so cross-project callers
+                        // cannot enumerate workflow ids in other projects.
+                        return Err(rpc_error(original));
                     }
                 }
                 return match method {
                     "thread.tree" => {
                         let mut tree = wf.workflow_tree(id).map_err(workflow_rpc_error)?;
-                        if let Ok((linked, linked_count)) = svc.workflow_linked_trees(id) {
+                        if let Ok((linked, linked_count)) =
+                            svc.workflow_linked_trees(id, caller_project.as_deref())
+                        {
                             if !linked.is_empty() {
                                 if let Some(children) = tree["root"]["children"].as_array_mut() {
                                     children.extend(linked);
@@ -189,7 +194,8 @@ fn resolve_workflow_thread_call(
                             .get("timeout_ms")
                             .and_then(Value::as_u64)
                             .unwrap_or(120_000);
-                        wf.workflow_wait(id, timeout_ms).map_err(workflow_rpc_error)
+                        wf.workflow_wait(id, timeout_ms, || shutdown.is_cancelled())
+                            .map_err(workflow_rpc_error)
                     }
                     _ => Err(rpc_error(original)),
                 };
@@ -206,7 +212,7 @@ fn resolve_workflow_thread_call(
             return match method {
                 "thread.tree" => {
                     let (linked, linked_count) = svc
-                        .workflow_linked_trees(id)
+                        .workflow_linked_trees(id, None)
                         .unwrap_or_else(|_| (Vec::new(), 0));
                     let title = ["title", "issue", "name", "definition_id", "issue_id"]
                         .iter()
@@ -251,11 +257,9 @@ fn resolve_workflow_thread_call(
                         let current =
                             projected_workflow_row(store, id).unwrap_or_else(|| row.clone());
                         let done = current.status != "running";
-                        let remaining =
-                            deadline.saturating_duration_since(std::time::Instant::now());
-                        if done || remaining.is_zero() {
+                        if done {
                             return Ok(json!({
-                                "timed_out": !done,
+                                "timed_out": false,
                                 "kind": "workflow",
                                 "workflow_id": current.id,
                                 "status": current.status,
@@ -264,7 +268,26 @@ fn resolve_workflow_thread_call(
                                 "pending_tasks": [],
                             }));
                         }
-                        std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+                        if shutdown.is_cancelled() {
+                            return Err(RpcError::new(
+                                ErrorCode::ShuttingDown,
+                                "daemon is shutting down",
+                            ));
+                        }
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Ok(json!({
+                                "timed_out": true,
+                                "kind": "workflow",
+                                "workflow_id": current.id,
+                                "status": current.status,
+                                "work_state": projected_work_state(&current.status),
+                                "waiting_on": Value::Null,
+                                "pending_tasks": [],
+                            }));
+                        }
+                        std::thread::sleep(remaining.min(std::time::Duration::from_millis(250)));
                     }
                 }
                 _ => Err(rpc_error(original)),
@@ -287,23 +310,27 @@ pub(crate) async fn dispatch(
             "threads are unavailable: thread state failed to open at daemon start",
         )
     })?;
-    if matches!(
+    let is_agent = if matches!(
         method,
-        "thread.messages" | "thread.get" | "thread.list" | "thread.tree"
+        "thread.messages" | "thread.get" | "thread.list" | "thread.tree" | "thread.wait"
     ) {
+        let is_agent = super::governance::peer_is_agent(state, peer).await;
         let has_token = raw
             .as_ref()
             .and_then(|v| v.get("agent_token"))
             .and_then(Value::as_str)
             .is_some_and(|t| !t.is_empty());
-        if !has_token && super::governance::peer_is_agent(state, peer).await {
+        if !has_token && is_agent {
             return Err(RpcError::new(
                 ErrorCode::InvalidRequest,
                 "agent sessions must present a valid agent_token to read threads",
             )
             .with_data(json!({"code": super::governance::CODE_AGENT_FORBIDDEN})));
         }
-    }
+        is_agent
+    } else {
+        false
+    };
     let changes_config = matches!(
         method,
         "config.set_local" | "config.reset_section" | "project.jev_reasoning.set"
@@ -327,6 +354,7 @@ pub(crate) async fn dispatch(
     let principal_for_forget = principal.clone();
     let workflows = state.workflows.clone();
     let store = state.store.clone();
+    let shutdown = state.shutdown.clone();
     let raw = raw.unwrap_or(Value::Null);
     match tokio::task::spawn_blocking(move || match svc.call(&method, &principal, raw.clone()) {
         Ok(v) => Ok(v),
@@ -334,7 +362,16 @@ pub(crate) async fn dispatch(
             if e.code == ErrorCode::NotFound
                 && matches!(method.as_str(), "thread.tree" | "thread.wait") =>
         {
-            resolve_workflow_thread_call(&svc, workflows.as_deref(), &store, &method, &raw, e)
+            resolve_workflow_thread_call(
+                &svc,
+                workflows.as_deref(),
+                &store,
+                &shutdown,
+                is_agent,
+                &method,
+                &raw,
+                e,
+            )
         }
         Err(e) => Err(rpc_error(e)),
     })

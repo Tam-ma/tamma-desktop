@@ -268,7 +268,12 @@ pub(crate) fn subtree(conn: &Connection, id: &str) -> Result<Vec<ThreadRow>> {
     Ok(out)
 }
 
-fn tree_node(c: &Connection, row: &ThreadRow, depth_offset: u32) -> Result<(Value, i64)> {
+fn tree_node(
+    c: &Connection,
+    row: &ThreadRow,
+    depth_offset: u32,
+    project_scope: Option<&str>,
+) -> Result<(Value, i64)> {
     let kids = children(c, &row.thread_id)?;
     let mut v = json!({
         "thread_id": row.thread_id,
@@ -289,7 +294,10 @@ fn tree_node(c: &Connection, row: &ThreadRow, depth_offset: u32) -> Result<(Valu
     let mut nodes = Vec::with_capacity(kids.len());
     let mut count = 1i64;
     for k in &kids {
-        let (child, child_count) = tree_node(c, k, depth_offset)?;
+        if project_scope.is_some_and(|scope| k.project_id != scope) {
+            continue;
+        }
+        let (child, child_count) = tree_node(c, k, depth_offset, project_scope)?;
         nodes.push(child);
         count += child_count;
     }
@@ -999,31 +1007,39 @@ impl Threads {
                     ));
                 }
             }
-            let (root_node, count) = tree_node(c, &root, 0)?;
+            let (root_node, count) = tree_node(c, &root, 0, caller_project.as_deref())?;
             Ok(json!({"root": root_node, "threads": count}))
         })
     }
 
     /// Returns tree nodes (and total thread count) for top-level durable threads linked to
-    /// `workflow_id` via `root_workflow_id`.
-    pub fn workflow_linked_trees(&self, workflow_id: &str) -> Result<(Vec<Value>, i64)> {
+    /// `workflow_id` via `root_workflow_id`. When `caller_project` is `Some`, every returned
+    /// root and descendant is restricted to that project (cross-project nodes are pruned).
+    pub fn workflow_linked_trees(
+        &self,
+        workflow_id: &str,
+        caller_project: Option<&str>,
+    ) -> Result<(Vec<Value>, i64)> {
         self.read(|c| {
             let mut stmt = c.prepare(&format!(
                 "SELECT {THREAD_COLS} FROM threads
                  WHERE root_workflow_id = ?1
+                   AND (?2 IS NULL OR project_id = ?2)
                    AND (parent_thread_id IS NULL
                         OR parent_thread_id NOT IN (
-                            SELECT thread_id FROM threads WHERE root_workflow_id = ?1
+                            SELECT thread_id FROM threads
+                            WHERE root_workflow_id = ?1
+                              AND (?2 IS NULL OR project_id = ?2)
                         ))
                  ORDER BY created_at, thread_id"
             ))?;
             let roots = stmt
-                .query_map([workflow_id], ThreadRow::from_row)?
+                .query_map(params![workflow_id, caller_project], ThreadRow::from_row)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut nodes = Vec::with_capacity(roots.len());
             let mut total = 0i64;
             for row in &roots {
-                let (n, count) = tree_node(c, row, 1)?;
+                let (n, count) = tree_node(c, row, 1, caller_project)?;
                 nodes.push(n);
                 total += count;
             }

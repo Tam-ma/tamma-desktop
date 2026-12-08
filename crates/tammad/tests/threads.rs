@@ -995,7 +995,8 @@ async fn thread_tree_and_wait_resolve_workflow_run_ids_with_linked_threads_and_s
     assert_eq!(wait["workflow_id"], wf_id);
     assert_eq!(wait["work_state"], "completed");
 
-    // Cross-project agent token cannot read or wait on `proj-alpha`'s workflow.
+    // Cross-project agent token gets the EXACT same NotFound error for an existing workflow in
+    // another project as for a nonexistent id (no workflow existence oracle).
     let other_thread = call(
         &mut c,
         "thread.create",
@@ -1007,28 +1008,68 @@ async fn thread_tree_and_wait_resolve_workflow_run_ids_with_linked_threads_and_s
         .or_else(|| other_thread["thread"]["thread_id"].as_str())
         .unwrap_or_else(|| panic!("unexpected thread.create response: {other_thread}"))
         .to_owned();
-    let token = "beta-agent-token-for-scope-check";
-    let token_hash = {
+    let hash_token = |raw: &str| {
         use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(token.as_bytes()))
+        hex::encode(Sha256::digest(raw.as_bytes()))
     };
+    let beta_token = "beta-agent-token-for-scope-check";
+    let alpha_token = "alpha-agent-token-for-scope-check";
     {
         let conn = rusqlite::Connection::open(&threads_db).unwrap();
         conn.execute(
             "INSERT INTO agent_tokens (token_hash, thread_id, attempt_id, project_id, hop, expires_at)
              VALUES (?1, ?2, 'att-beta', 'proj-beta', 0, unixepoch() + 3600)",
-            rusqlite::params![token_hash, other_id],
+            rusqlite::params![hash_token(beta_token), other_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_tokens (token_hash, thread_id, attempt_id, project_id, hop, expires_at)
+             VALUES (?1, ?2, 'att-alpha', 'proj-alpha', 0, unixepoch() + 3600)",
+            rusqlite::params![hash_token(alpha_token), linked_id],
         )
         .unwrap();
     }
-    for (method, params) in [
+    for method in ["thread.tree", "thread.wait"] {
+        let existing_params = if method == "thread.wait" {
+            json!({"thread_id": wf_id, "timeout_ms": 1000, "agent_token": beta_token})
+        } else {
+            json!({"thread_id": wf_id, "agent_token": beta_token})
+        };
+        let missing_params = if method == "thread.wait" {
+            json!({"thread_id": "wf-does-not-exist", "timeout_ms": 1000, "agent_token": beta_token})
+        } else {
+            json!({"thread_id": "wf-does-not-exist", "agent_token": beta_token})
+        };
+        let cross_err = c.call(method, existing_params).await.unwrap_err();
+        let missing_err = c.call(method, missing_params).await.unwrap_err();
+        let cross_rpc = cross_err.rpc().unwrap();
+        let missing_rpc = missing_err.rpc().unwrap();
+        assert_eq!(
+            cross_rpc.kind(),
+            Some(tamma_core::ErrorCode::NotFound),
+            "{method}: {cross_rpc:?}"
+        );
+        assert_eq!(cross_rpc.kind(), missing_rpc.kind(), "{method}");
+        assert_eq!(cross_rpc.data, missing_rpc.data, "{method}");
+    }
+
+    // Invalid or empty `agent_token` on a workflow id must propagate auth failure (never
+    // fall back to unscoped user or mask AGENT_TOKEN_INVALID as NotFound).
+    for (method, params, expected_code) in [
+        (
+            "thread.wait",
+            json!({"thread_id": wf_id, "timeout_ms": 1000, "agent_token": "bogus-token"}),
+            "AGENT_TOKEN_INVALID",
+        ),
         (
             "thread.tree",
-            json!({"thread_id": wf_id, "agent_token": token}),
+            json!({"thread_id": wf_id, "agent_token": "bogus-token"}),
+            "AGENT_TOKEN_INVALID",
         ),
         (
             "thread.wait",
-            json!({"thread_id": wf_id, "timeout_ms": 1000, "agent_token": token}),
+            json!({"thread_id": wf_id, "timeout_ms": 1000, "agent_token": ""}),
+            tammad::CODE_AGENT_FORBIDDEN,
         ),
     ] {
         let err = c.call(method, params).await.unwrap_err();
@@ -1038,10 +1079,219 @@ async fn thread_tree_and_wait_resolve_workflow_run_ids_with_linked_threads_and_s
                 .as_ref()
                 .and_then(|d| d.get("code"))
                 .and_then(Value::as_str),
-            Some("THREAD.SCOPE_MISMATCH"),
+            Some(expected_code),
             "{method}: {rpc:?}"
         );
     }
 
+    // Cross-project linked root or child threads under `wf_id` must NEVER leak to a
+    // `proj-alpha` scoped caller in `workflow_linked_trees` / `thread.tree`.
+    let rogue_root = call(
+        &mut c,
+        "thread.create",
+        json!({"title": "Secret beta root", "project_id": "proj-beta", "role": "developer"}),
+    )
+    .await;
+    let rogue_root_id = rogue_root["thread_id"].as_str().unwrap().to_owned();
+    let rogue_child = call(
+        &mut c,
+        "thread.create",
+        json!({"title": "Secret beta child", "project_id": "proj-beta", "role": "reviewer"}),
+    )
+    .await;
+    let rogue_child_id = rogue_child["thread_id"].as_str().unwrap().to_owned();
+    {
+        let conn = rusqlite::Connection::open(&threads_db).unwrap();
+        conn.execute(
+            "UPDATE threads SET root_workflow_id = ?1 WHERE thread_id = ?2",
+            rusqlite::params![wf_id, rogue_root_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE threads SET parent_thread_id = ?1, root_thread_id = ?1, root_workflow_id = ?2 WHERE thread_id = ?3",
+            rusqlite::params![linked_id, wf_id, rogue_child_id],
+        )
+        .unwrap();
+    }
+    let alpha_tree = call(
+        &mut c,
+        "thread.tree",
+        json!({"thread_id": wf_id, "agent_token": alpha_token}),
+    )
+    .await;
+    let serialized = alpha_tree.to_string();
+    assert!(serialized.contains(&linked_id), "{serialized}");
+    assert!(
+        !serialized.contains(&rogue_root_id)
+            && !serialized.contains(&rogue_child_id)
+            && !serialized.contains("Secret beta"),
+        "cross-project thread leaked in workflow tree: {serialized}"
+    );
+
     daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_pid_cannot_bypass_thread_wait_gate_for_workflows() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut setup = client(&daemon).await;
+
+    let started = call(
+        &mut setup,
+        "workflow.start",
+        json!({
+            "definition_id": "adl.plan",
+            "project_id": "proj-alpha",
+            "title": "Alpha Plan",
+            "brief": "Plan alpha",
+            "dry_run": true,
+        }),
+    )
+    .await;
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+
+    // Also seed a projected-only workflow in the event store.
+    call(
+        &mut setup,
+        "command.submit",
+        json!({
+            "command_id": tamma_core::CommandId::generate().to_string(),
+            "events": [{
+                "type": "WORKFLOW.START.COMPLETED",
+                "payload": {"workflow_id": "wf-projected-secret", "status": "waiting", "title": "Secret"},
+                "tags": [{"key": "workflowId", "value": "wf-projected-secret"}],
+            }],
+        }),
+    )
+    .await;
+
+    // Register this test process as an agent PID so peer_is_agent() returns true for local peers.
+    let _agent_guard = daemon.agent_pids().register(std::process::id());
+    let mut agent = Client::connect_and_hello(daemon.endpoint(), "agent-peer")
+        .await
+        .unwrap();
+
+    for target in [wf_id.as_str(), "wf-projected-secret"] {
+        for (params, expected_code) in [
+            (
+                json!({"thread_id": target, "timeout_ms": 1000}),
+                tammad::CODE_AGENT_FORBIDDEN,
+            ),
+            (
+                json!({"thread_id": target, "timeout_ms": 1000, "agent_token": ""}),
+                tammad::CODE_AGENT_FORBIDDEN,
+            ),
+            (
+                json!({"thread_id": target, "timeout_ms": 1000, "agent_token": "expired-or-bogus"}),
+                "AGENT_TOKEN_INVALID",
+            ),
+        ] {
+            let err = agent.call("thread.wait", params.clone()).await.unwrap_err();
+            let rpc = err.rpc().unwrap();
+            assert_eq!(
+                rpc.data
+                    .as_ref()
+                    .and_then(|d| d.get("code"))
+                    .and_then(Value::as_str),
+                Some(expected_code),
+                "target={target} params={params}: {rpc:?}"
+            );
+        }
+    }
+
+    drop(_agent_guard);
+    drop(agent);
+    drop(setup);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_wait_on_running_workflows_exits_promptly_on_daemon_shutdown() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut setup = client(&daemon).await;
+
+    // 1. A workflow row stuck in `running` inside workflows.sqlite.
+    let started = call(
+        &mut setup,
+        "workflow.start",
+        json!({
+            "definition_id": "adl.plan",
+            "project_id": "proj-alpha",
+            "title": "Running workflow",
+            "brief": "Plan",
+            "dry_run": true,
+        }),
+    )
+    .await;
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let workflows_db = fx.home.root.path().join("workflows/workflows.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&workflows_db).unwrap();
+        conn.execute(
+            "UPDATE workflows SET status = 'running' WHERE workflow_id = ?1",
+            [&wf_id],
+        )
+        .unwrap();
+    }
+
+    // 2. A projected-only workflow row in `running` inside the event store.
+    call(
+        &mut setup,
+        "command.submit",
+        json!({
+            "command_id": tamma_core::CommandId::generate().to_string(),
+            "events": [{
+                "type": "WORKFLOW.START.COMPLETED",
+                "payload": {"workflow_id": "wf-proj-running", "status": "running", "title": "Projected"},
+                "tags": [{"key": "workflowId", "value": "wf-proj-running"}],
+            }],
+        }),
+    )
+    .await;
+
+    let mut c1 = client(&daemon).await;
+    let mut c2 = client(&daemon).await;
+    let wf_id_clone = wf_id.clone();
+    let wait_live = tokio::spawn(async move {
+        c1.call(
+            "thread.wait",
+            json!({"thread_id": wf_id_clone, "timeout_ms": 600_000}),
+        )
+        .await
+    });
+    let wait_proj = tokio::spawn(async move {
+        c2.call(
+            "thread.wait",
+            json!({"thread_id": "wf-proj-running", "timeout_ms": 600_000}),
+        )
+        .await
+    });
+
+    // Give both long-polls a moment to enter their wait loops, then trigger daemon shutdown.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let started_shutdown = std::time::Instant::now();
+    daemon.shutdown().await;
+    let elapsed = started_shutdown.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "daemon shutdown stalled on thread.wait: {elapsed:?}"
+    );
+    let r1 = tokio::time::timeout(std::time::Duration::from_secs(3), wait_live)
+        .await
+        .expect("live workflow wait did not exit on shutdown")
+        .unwrap();
+    let r2 = tokio::time::timeout(std::time::Duration::from_secs(3), wait_proj)
+        .await
+        .expect("projected workflow wait did not exit on shutdown")
+        .unwrap();
+    assert!(
+        r1.is_err(),
+        "expected shutdown error/close for live wait: {r1:?}"
+    );
+    assert!(
+        r2.is_err(),
+        "expected shutdown error/close for projected wait: {r2:?}"
+    );
 }

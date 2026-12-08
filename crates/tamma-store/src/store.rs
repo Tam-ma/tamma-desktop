@@ -550,6 +550,14 @@ impl Store {
         self.read(|c| query::snapshot(c, query::SNAPSHOT_ROWS_PER_TABLE))
     }
 
+    /// Single projected workflow row by id (avoids materializing a full snapshot).
+    pub fn workflow_row(&self, workflow_id: &str) -> Result<Option<projection::ProjectionRow>> {
+        let Some(spec) = projection::spec_for("WORKFLOW") else {
+            return Ok(None);
+        };
+        self.read(|c| projection::read_row(c, spec, workflow_id))
+    }
+
     /// Digest of the live projection tables.
     pub fn projection_digest(&self) -> Result<String> {
         self.read(projection::digest)
