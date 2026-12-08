@@ -139,7 +139,7 @@ fn reads_in_original_checkout_match_run_folder_read_level() {
     );
     assert_eq!(
         (read_cls.action_id.as_str(), read_cls.level),
-        ("fs.read", 1)
+        ("fs.read", 0)
     );
 
     // `.env.example` stays an ordinary read.
@@ -152,7 +152,7 @@ fn reads_in_original_checkout_match_run_folder_read_level() {
     );
     assert_eq!(
         (example_cls.action_id.as_str(), example_cls.level),
-        ("fs.read", 1)
+        ("fs.read", 0)
     );
 
     // Shell file reads
@@ -166,7 +166,7 @@ fn reads_in_original_checkout_match_run_folder_read_level() {
         format!("find '{orig}/src' -type f"),
     ] {
         let (id, level) = classify_bash(&ctx, &cmd);
-        assert_eq!((id.as_str(), level), ("fs.read", 1), "cmd: {cmd}");
+        assert_eq!((id.as_str(), level), ("fs.read", 0), "cmd: {cmd}");
     }
 
     // Read-only git -C <orig> commands (index-refreshing `status` / working-tree `diff` require
@@ -183,7 +183,7 @@ fn reads_in_original_checkout_match_run_folder_read_level() {
         format!("git --no-optional-locks -c core.fsmonitor=false -C '{orig}' status"),
     ] {
         let (id, level) = classify_bash(&ctx, &cmd);
-        assert_eq!((id.as_str(), level), ("git.read", 1), "cmd: {cmd}");
+        assert_eq!((id.as_str(), level), ("git.read", 0), "cmd: {cmd}");
     }
 
     // Plain `git -C <orig> status` and working-tree `git -C <orig> diff` without

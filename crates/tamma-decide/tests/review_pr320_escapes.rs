@@ -291,21 +291,24 @@ fn h6_unsandboxed_code_asks() {
     );
     asks(&run, &confirmed, &["npm run build"]);
 
-    // In a verified sandbox the same commands follow the dial, but a script that may have made
-    // a link still floors the read after it.
+    // In a verified sandbox the same commands follow the dial. A read after a script that may
+    // have made a link follows it too (owner's rule, gridcalc v0.1.54): the sandbox keeps every
+    // read inside the run's read roots, through any link, so the write-then-read floor stays
+    // only where there is no sandbox.
     let sandboxed = ctx.clone().with_sandbox_verified(true);
     runs(&run, &sandboxed, &["python3 -c 'print(1)'", "cargo build"]);
-    asks(
-        &run,
-        &sandboxed,
-        &[
-            "python3 -c \"import os; os.symlink('/etc/passwd', 'lnk')\" && cat lnk",
-            "node scripts/x.mjs; cat lnk",
-            "node scripts/x.mjs | cat lnk",
-            "node scripts/x.mjs; cd lnk && ls",
-            "node scripts/x.mjs; grep -r x .",
-        ],
-    );
+    let linked = [
+        "python3 -c \"import os; os.symlink('/etc/passwd', 'lnk')\" && cat lnk",
+        "node scripts/x.mjs; cat lnk",
+        "node scripts/x.mjs | cat lnk",
+        "node scripts/x.mjs; cd lnk && ls",
+        "node scripts/x.mjs; grep -r x .",
+    ];
+    asks(&run, &ctx, &linked);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    runs(&run, &sandboxed, &linked);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    asks(&run, &sandboxed, &linked);
     // A filter reading only the script's output, or an echo, is not floored.
     runs(
         &run,
@@ -549,9 +552,12 @@ fn r2_2_npm_start_runs_code() {
         "{:?}",
         cls.part_decisions
     );
+    asks(&run, &ctx, &["npm start; cat lnk"]);
     let sandboxed = ctx.with_sandbox_verified(true);
     runs(&run, &sandboxed, &["npm start"]);
-    asks(&run, &sandboxed, &["npm start; cat lnk"]);
+    // No write-then-read floor inside the verified sandbox (owner's rule, gridcalc v0.1.54).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    runs(&run, &sandboxed, &["npm start; cat lnk"]);
 }
 
 /// R2-3: a `for` loop over a name the shell reads fails closed, and after any loop its name is
@@ -668,6 +674,9 @@ fn r2_7_s1_filters_open_no_file() {
     let run = Run::new();
     let ctx = run.ctx().with_sandbox_verified(true);
     let link = "python3 -c \"import os; os.symlink('/etc/passwd', 'lnk')\"";
+    // The floor stands only where there is no verified sandbox (owner's rule, gridcalc
+    // v0.1.54): there a move is the change before the filter.
+    let unsandboxed = run.ctx();
     let floored: Vec<String> = [
         "grep -e. lnk",
         "grep --regexp=. lnk",
@@ -681,10 +690,10 @@ fn r2_7_s1_filters_open_no_file() {
         "sort --compress-program=sh",
     ]
     .iter()
-    .map(|f| format!("{link}; {f}"))
+    .map(|f| format!("mv src/a.js lnk; {f}"))
     .collect();
     let floored: Vec<&str> = floored.iter().map(String::as_str).collect();
-    asks(&run, &ctx, &floored);
+    asks(&run, &unsandboxed, &floored);
     let fine: Vec<String> = [
         "tail -n 3",
         "head -c 100",
@@ -851,9 +860,12 @@ fn r3_4_git_hooks_run_code() {
         "{:?}",
         cls.part_decisions
     );
+    asks(&run, &ctx, &["git checkout -b feat; cat lnk"]);
     let sandboxed = ctx.clone().with_sandbox_verified(true);
     runs(&run, &sandboxed, &["git checkout -b feat"]);
-    asks(&run, &sandboxed, &["git checkout -b feat; cat lnk"]);
+    // No write-then-read floor inside the verified sandbox (owner's rule, gridcalc v0.1.54).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    runs(&run, &sandboxed, &["git checkout -b feat; cat lnk"]);
     std::fs::remove_file(&hook).unwrap();
     runs(&run, &ctx, &["git checkout -b feat"]);
     // A hooks path in config, wherever it points, counts as a hook.
@@ -997,7 +1009,7 @@ fn r3_11_line_breaks_outside_words() {
     let ctx = run.ctx();
     // A lone assignment runs nothing: it is read as the no-op `:`.
     let set = run.bash_in(&ctx, "x='a\nb'");
-    assert_eq!((set.action_id.as_str(), set.level), ("fs.read", 1));
+    assert_eq!((set.action_id.as_str(), set.level), ("fs.read", 0));
     asks(
         &run,
         &ctx,
@@ -1547,17 +1559,15 @@ fn node_check_takes_options_before_the_file_only() {
         assert!(cls.level > 75, "{cmd}: {} {}", cls.action_id, cls.level);
     }
     let cls = run.bash("node --check src/a.js");
-    assert_eq!((cls.action_id.as_str(), cls.level), ("fs.read", 1));
+    assert_eq!((cls.action_id.as_str(), cls.level), ("fs.read", 0));
 }
 
-/// Under `sandbox_verified: true`, `tamma-sandbox` intentionally permits reading and writing
-/// `.env*` inside `run_root`, so `S1WriteThenRead` must keep flooring:
-/// - any file-naming read/write (`cat`, `sed`, `grep`, `>`) after inline interpreters or code,
-/// - any later interpreter segment carrying an output or input file redirect (`> out.txt`, `< lnk`),
-/// - any read after link/move mutations (`ln`, `mv`).
-///
-/// Meanwhile, plain non-symlink in-run writes followed by reads, redirect-free sandboxed
-/// interpreter chains, and pipe filters opening no file still run.
+/// Owner's rule (gridcalc v0.1.54): the write-then-read floor stands only where there is no OS
+/// sandbox. Unsandboxed, a read or write that names a file after inline code, a link or a move
+/// still asks. Inside the verified sandbox (macOS and Linux) the same lines follow the dial:
+/// `tamma-sandbox` keeps every read inside the run's read roots, through any link a part made,
+/// and a sandboxed `node -e` could read any file there itself. What asks on its own still asks
+/// there: a link to `.env` (`ln` names a secret), a secret or a path outside the run.
 #[test]
 fn sandbox_verified_s1_blocks_interpreter_to_read_and_redirected_code() {
     let run = Run::new();
@@ -1569,29 +1579,36 @@ fn sandbox_verified_s1_blocks_interpreter_to_read_and_redirected_code() {
     let unsandboxed = run.ctx().with_scratch_root(&scratch_path);
     let sandboxed = unsandboxed.clone().with_sandbox_verified(true);
 
-    // Inline code / interpreters followed by file-naming reads, writes, or redirected
-    // interpreters MUST ask even when `sandbox_verified == true`.
+    // Inline code, a link or a move, then a part that names a file: unsandboxed, asks.
+    let floored = [
+        "node -e \"require('fs').symlinkSync('.env', 'lnk')\"; cat lnk",
+        "node -e \"require('fs').symlinkSync('.env', 'lnk')\"; sed -n 1,40p lnk",
+        "python3 -c \"import os; os.symlink('.env', 'lnk')\"; cat lnk",
+        "node -e \"console.log(1)\"; sed -n 1,40p scripts/lint.mjs",
+        "node --test > \"$TMPDIR/red.txt\"; grep -E \"^not ok\" \"$TMPDIR/red.txt\"",
+        "node -e \"console.log(1)\"; echo ok > src/out.txt",
+        "node -e \"require('fs').symlinkSync('.env', 'out.txt')\"; echo \"EVIL=1\" > out.txt",
+        "node -e \"require('fs').symlinkSync('.env', 'out.txt')\"; node -e \"console.log('EVIL=1')\" > out.txt",
+        "mv src/a.js src/b.js; cat src/b.js",
+        "node -e \"console.log(1)\"; rm src/a.js",
+    ];
+    asks(&run, &unsandboxed, &floored);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    runs(&run, &sandboxed, &floored);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    asks(&run, &sandboxed, &floored);
+
+    // What asks on its own asks inside the sandbox too.
     asks(
         &run,
         &sandboxed,
         &[
-            "node -e \"require('fs').symlinkSync('.env', 'lnk')\"; cat lnk",
-            "node -e \"require('fs').symlinkSync('.env', 'lnk')\"; sed -n 1,40p lnk",
-            "python3 -c \"import os; os.symlink('.env', 'lnk')\"; cat lnk",
-            "node -e \"console.log(1)\"; sed -n 1,40p scripts/lint.mjs",
-            "node --test > \"$TMPDIR/red.txt\"; grep -E \"^not ok\" \"$TMPDIR/red.txt\"",
-            "node -e \"console.log(1)\"; echo ok > src/out.txt",
-            "node -e \"require('fs').symlinkSync('.env', 'out.txt')\"; echo \"EVIL=1\" > out.txt",
-            // Later interpreter segment carrying an output or input file redirect is NOT exempt.
-            "node -e \"require('fs').symlinkSync('.env', 'out.txt')\"; node -e \"console.log('EVIL=1')\" > out.txt",
             "ln -s .env out.txt; python3 -c \"print('EVIL=1')\" > out.txt",
             "ln -s .env lnk; python3 -c \"import sys; print(sys.stdin.read())\" < lnk",
             "ln -s .env lnk; cat lnk",
-            "mv src/a.js src/b.js; cat src/b.js",
             "node -e \"console.log(1)\"; cat .env",
             "node -e \"console.log(1)\"; cat ~/.ssh/id_rsa",
             "node -e \"console.log(1)\"; cat /etc/passwd",
-            "node -e \"console.log(1)\"; rm src/a.js",
         ],
     );
 

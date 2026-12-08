@@ -34,6 +34,10 @@ pub(crate) enum Shape {
     /// project-relative by [`LocalPaths::scrub`], then it is redacted like a [`Shape::Scalar`].
     /// Anything but a string or null is left out.
     Prose,
+    /// A closed diagnostic code (`THREAD.FAILED`, `PROVIDER.QUOTA.EXHAUSTED`): an uppercase
+    /// dotted name of at most 80 bytes, kept as written, or null. Anything else (free text, a
+    /// path, a number, an object) is left out, so the field can never carry prose.
+    Code,
     /// A list whose every item is copied by the inner shape.
     List(&'static Shape),
     /// An object of which only the named fields are copied, each by its own shape.
@@ -47,7 +51,7 @@ pub(crate) enum Shape {
     NonEmptyFields(&'static [(&'static str, Shape)]),
 }
 
-use Shape::{Either, Fields, Keyed, List, NonEmptyFields, Prose, Scalar};
+use Shape::{Code, Either, Fields, Keyed, List, NonEmptyFields, Prose, Scalar};
 
 /// What a context-store reference (`ctx:v1:…`) in kept text becomes.
 pub(crate) const CONTEXT_REFERENCE: &str = "[context]";
@@ -145,8 +149,8 @@ impl LocalPaths {
     ///
     /// Each word is also read through every escape `tamma_core::homes` decodes (percent, JSON
     /// `\uXXXX` and `\/`, `\xHH`, shell and quote escapes, several layers deep). `Homes::scrub`
-    /// itself still finds another user's home in its usual location only as written; reading
-    /// it in every decoded layer there is a separate change to `tamma_core`.
+    /// reads another user's home in its usual location through the same layers, replacing only
+    /// the encoded bytes of the home; this pass still rewrites the other absolute paths it shows.
     pub(crate) fn scrub(&self, text: &str) -> String {
         // First as written, so every path a reading shows as written is rewritten before a
         // decoding can break it (a backslash reading halves the `\\` of `\\server\<name>`).
@@ -154,7 +158,7 @@ impl LocalPaths {
         // readings, and finding it here would rewrite only part of an encoded project path.
         let as_written = LocalPaths {
             roots: self.roots.clone(),
-            homes: Homes::default(),
+            homes: Homes::as_written(),
         };
         let written = as_written.scrub_plain(text);
         // Then each escaped word (`%2FUsers%2F<name>…`, `%252F…`, `\u002fUsers…`, `\/Users\/…`,
@@ -529,6 +533,22 @@ fn named(
         .collect()
 }
 
+/// `[A-Z][A-Z0-9_]*(\.[A-Z0-9_]+)+`, at most 80 bytes: the iOS `CompanionIssue` diagnostic
+/// code form, with at least one dot (a bare uppercase run could be a key id such as `AKIA…`),
+/// and nothing redaction would change.
+fn is_diagnostic_code(s: &str) -> bool {
+    let part = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    };
+    s.len() <= 80
+        && s.contains('.')
+        && s.starts_with(|c: char| c.is_ascii_uppercase())
+        && s.split('.').all(part)
+        && redact(s) == s
+}
+
 /// Copies `value` by `shape`, or `None` when its JSON kind does not match the shape. Fields
 /// absent from `value` stay absent, so a client sees no new nulls.
 pub(crate) fn project(value: &Value, shape: &Shape, paths: &LocalPaths) -> Option<Value> {
@@ -538,6 +558,8 @@ pub(crate) fn project(value: &Value, shape: &Shape, paths: &LocalPaths) -> Optio
         (Scalar, Value::Null | Value::Bool(_) | Value::Number(_)) => Some(value.clone()),
         (Prose, Value::String(s)) => Some(Value::String(redact(&paths.scrub(s)))),
         (Prose, Value::Null) => Some(Value::Null),
+        (Code, Value::String(s)) if is_diagnostic_code(s) => Some(value.clone()),
+        (Code, Value::Null) => Some(Value::Null),
         (List(item), Value::Array(items)) => Some(Value::Array(
             items.iter().filter_map(|v| project(v, item)).collect(),
         )),
@@ -703,7 +725,8 @@ const EVENTS_RESUME: Shape = Fields(&[
 /// branch, state, summary) and the ids they link by. iOS drops every thread whose
 /// `parent_thread_id` is absent, so it stays, null for a top-level thread. `task`, the thread's
 /// opening request in the person's words, stays only because Android shows it when a thread
-/// has no summary yet.
+/// has no summary yet. `last_error_code` is the closed code a phone shows its own words for
+/// (#549); the prose `last_error` stays on this computer.
 const THREAD_LIST: Shape = Fields(&[(
     "threads",
     List(&Fields(&[
@@ -717,6 +740,7 @@ const THREAD_LIST: Shape = Fields(&[(
         ("requires_approval", Scalar),
         ("summary", Prose),
         ("task", Prose),
+        ("last_error_code", Code),
     ])),
 )]);
 
@@ -762,6 +786,7 @@ const THREAD_READ: Shape = Fields(&[
             ("turns", Scalar),
             ("tokens", Scalar),
             ("last_error", Prose),
+            ("last_error_code", Code),
             ("created_at", Scalar),
             ("updated_at", Scalar),
         ]),
@@ -1133,6 +1158,7 @@ mod tests {
                     "task": "Fix the login page", "repo_path": repo(), "worktree_path": worktree(),
                     "options": {"env": {"TOKEN": tok}, "cwd": path()}, "branch": "fix/login",
                     "work_state": "working", "status": "running", "last_error": COMMAND,
+                    "last_error_code": "PROVIDER.QUOTA.EXHAUSTED",
                     "panel_id": CTX, "waiting_on": [act()],
                 }]}),
             ),
@@ -1144,6 +1170,7 @@ mod tests {
                                "last_error": format!(
                                    "auth failed {tok} in {}/src/lib.rs, log at {}/tmp/x.log, see /etc/hosts",
                                    repo(), home()),
+                               "last_error_code": "THREAD.FAILED",
                                "autonomy_level": 40},
                     "children": [{"thread_id": "t-2", "role_id": "coder", "work_state": "idle"}],
                     "messages": [{"message_id": "m-1", "state": "delivered", "text": "Hello",
@@ -1443,6 +1470,7 @@ mod tests {
         assert_eq!(row["title"], "Fix login [REDACTED]");
         assert_eq!(row["task"], "Fix the login page");
         assert_eq!(row["branch"], "fix/login");
+        assert_eq!(row["last_error_code"], "PROVIDER.QUOTA.EXHAUSTED");
         assert!(row.get("repo_path").is_none() && row.get("options").is_none());
 
         let read = out("thread.read");
@@ -1450,6 +1478,7 @@ mod tests {
             read["thread"],
             json!({"thread_id": "t-1", "work_state": "failed", "task": "Fix the login page",
                    "last_error": "auth failed [REDACTED] in src/lib.rs, log at ~/tmp/x.log, see <outside project>",
+                   "last_error_code": "THREAD.FAILED",
                    "autonomy_level": 40})
         );
         assert_eq!(
@@ -1675,6 +1704,58 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_failure_code_is_kept_only_as_a_closed_code() {
+        for code in [
+            "THREAD.FAILED",
+            "PROVIDER_FAILOVER.CHAIN.EXHAUSTED",
+            "PROVIDER.QUOTA.EXHAUSTED",
+            "THREAD.TURN_BUDGET_EXHAUSTED",
+        ] {
+            let read = reply("thread.read", json!({"thread": {"last_error_code": code}}));
+            assert_eq!(read, json!({"thread": {"last_error_code": code}}));
+            let list = reply(
+                "thread.list",
+                json!({"threads": [{"last_error_code": code}]}),
+            );
+            assert_eq!(list, json!({"threads": [{"last_error_code": code}]}));
+        }
+        let read = reply("thread.read", json!({"thread": {"last_error_code": null}}));
+        assert_eq!(read, json!({"thread": {"last_error_code": null}}));
+        // Free text, a path, a token, a lowercase or over-long name, or any other JSON kind is
+        // left out: the field never carries anything a phone could show as prose.
+        let long = format!("THREAD.{}", "X".repeat(80));
+        for leak in [
+            json!(format!("auth failed in {}/src/lib.rs", repo())),
+            json!(token()),
+            json!("thread.failed"),
+            json!("THREAD.FAILED: see /etc/hosts"),
+            json!("THREAD..FAILED"),
+            json!(".THREAD"),
+            json!("1THREAD"),
+            json!("THREAD"),
+            json!("AKIAIOSFODNN7EXAMPLE"),
+            json!("AWS.AKIAIOSFODNN7EXAMPLE"),
+            json!(""),
+            json!(long),
+            json!(-32004),
+            json!(true),
+            json!({"code": "THREAD.FAILED"}),
+            json!(["THREAD.FAILED"]),
+        ] {
+            let read = reply(
+                "thread.read",
+                json!({"thread": {"thread_id": "t-1", "last_error_code": leak}}),
+            );
+            assert_eq!(read, json!({"thread": {"thread_id": "t-1"}}), "{leak}");
+            let list = reply(
+                "thread.list",
+                json!({"threads": [{"thread_id": "t-1", "last_error_code": leak}]}),
+            );
+            assert_eq!(list, json!({"threads": [{"thread_id": "t-1"}]}), "{leak}");
+        }
+    }
+
+    #[test]
     fn prose_that_is_neither_text_nor_null_is_left_out() {
         let out = reply(
             "thread.read",
@@ -1805,7 +1886,7 @@ mod tests {
     /// How many [`Shape::Either`] nodes `shape` holds, counting both branches of each.
     fn eithers(shape: &Shape) -> usize {
         match shape {
-            Scalar | Prose => 0,
+            Scalar | Prose | Code => 0,
             List(item) => eithers(item),
             Fields(fields) | NonEmptyFields(fields) | Keyed(fields) => {
                 fields.iter().map(|(_, s)| eithers(s)).sum()
@@ -1822,7 +1903,7 @@ mod tests {
     /// every depth, including an `Either` inside another's first branch.
     fn fill(shape: &Shape, flipped: u64, next: &mut usize) -> Value {
         match shape {
-            Scalar | Prose => json!(sweep_probe()),
+            Scalar | Prose | Code => json!(sweep_probe()),
             List(item) => json!([fill(item, flipped, next)]),
             Fields(fields) | NonEmptyFields(fields) => Value::Object(
                 fields
@@ -2465,7 +2546,9 @@ mod tests {
     #[test]
     fn the_run_on_stops_after_six_words() {
         let paths = LocalPaths::new(Vec::new(), &[]);
-        let tail = ["Disk", "Users", "probeuser", "x"].join("/");
+        // `home` after a folder (not `/Volumes/<disk>/Users`, which `tamma_core::homes` knows
+        // itself), so only the run-on can find it.
+        let tail = ["Disk", "home", "probeuser", "x"].join("/");
         let six = format!("/Volumes/My w w w w w {tail}");
         assert_eq!(paths.scrub(&six), OUTSIDE_PROJECT);
         let seven = format!("/Volumes/My w w w w w w {tail}");
@@ -2542,7 +2625,11 @@ mod tests {
         for case in cases {
             let out = paths.scrub(&format!("opened {case} today"));
             assert!(!out.contains("probeuser"), "{case} -> {out}");
-            assert!(out.ends_with(&format!("{OUTSIDE_PROJECT} today")), "{out}");
+            // `tamma_core::homes` shortens `/Volumes/<disk>/Users/<name>` to `~` itself.
+            assert!(
+                out.ends_with(&format!("{OUTSIDE_PROJECT} today")) || out.ends_with(" ~/x today"),
+                "{out}"
+            );
         }
         // A relative path into a `users` folder after an absolute path cannot be told from the
         // rest of a folder name, so it goes with it (see `continues_the_path`).

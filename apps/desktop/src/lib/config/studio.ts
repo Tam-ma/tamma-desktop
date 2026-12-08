@@ -2,7 +2,7 @@ import type { ModelChoice } from "./settings-routing";
 /**
  * Config Studio model (Story D9-4 AC3/AC5): batteries-included presets, a
  * two-way TOML projection for Power Mode, schema validation with line numbers,
- * a structural diff, and the "Simulate Routing" dry run. Pure — no IO — so the
+ * and a structural diff. Pure — no IO — so the
  * Simple and Power editors, and tests all share one truth.
  */
 import type { FailoverReason } from "../ipc/types";

@@ -9,6 +9,23 @@ A shell line can change files and then read them in the same line. The change ma
 link where the read looks, so the read may follow it to a file the agent may not read. The rule
 below keeps a person in the loop for that.
 
+## Owner's rule: no floor inside the verified sandbox
+
+**Ruling:** the owner's, gridcalc v0.1.54 (19 asks, 57 clicks). The write-then-read floor stays
+only where there is no OS sandbox. When the sandbox is verified for the command
+(`sandbox_verified`, below) on macOS or Linux, no part of the line is floored for an earlier
+change or code run: `cat > "$TMPDIR/x.mjs" <<'EOF' … EOF; node "$TMPDIR/x.mjs"` and `python3 - <<'EOF'
+(edit a test) EOF; npm test` run within the dial. The sandbox already keeps every read, through
+any link a part made, inside the run's read roots, and sandboxed code (`node -e`, 40) could
+read any file there itself, so the floor added nothing. What asks on its own still asks there
+(`ln -s .env x`, `cat .env`, a write outside the run, `fs.read.outside`).
+
+Without a verified sandbox, and on every other platform, the rule below holds unchanged, and
+the sections on the sandbox describe the exceptions that applied before this ruling (they still
+decide the audit's reason, `map.s1_sandbox_unverified`, when the sandbox is not verified).
+
+A `cd` after a change also no longer falls back to `shell.run` inside the verified sandbox.
+
 ## The rule
 
 After a part of the line changes files or git state, every later part that names a file floors
@@ -105,3 +122,135 @@ The OS denies every read, and the script's own read of a file in the run succeed
   printf x > package.json; wait; cat "$TMPDIR/o"`, `…; node gen.js`);
 - the check writing into the run folder rather than scratch (`npm test > index.js`);
 - a part with a file redirect of its own, after code ran.
+
+## Other rules that lean on the verified sandbox (gridcalc v0.1.54)
+
+- **`kill` stops only what the command started, on macOS.** Seatbelt allows `signal` only to
+  `(target same-sandbox)` (`tamma-sandbox` `macos.rs`). With the sandbox verified, `kill` with any
+  operand (`kill $P` after `P=$!`, `kill "$(cat "$TMPDIR/server.pid")"`, a signal option) is
+  `process.stop.own` (25), form `kill.same_sandbox`, guard `requires_signal_confined`. On Linux
+  (Landlock scopes signals only from ABI 6) and without a verified sandbox it stays
+  `process.kill.other` (85). `pkill -P <pid>` (a process's children, `kill $SPID; pkill -P
+  $SPID`) is the same `process.stop.own` (form `pkill.children_same_sandbox`); `pkill` by name
+  and `killall` always stay `process.kill.other`.
+- **`tar -x` into scratch.** `git archive <run commit> | tar -x -C "$TMPDIR/base"` is not raised
+  as an archive extraction when the sandbox is verified on macOS or Linux and the one `-C`
+  (`--directory`) resolves inside the run's scratch folder. A second `-C`, a clustered `-xC`, or a
+  folder anywhere else keeps the raise.
+- **A loopback request to the line's own server.** A port is classed `run`
+  (`local_service::ports_the_line_serves`, `tamma_decide::matrix::ports_served_in_background`)
+  only when all of these hold; this does not need the sandbox:
+  - the same command starts a server on it in the background (`&`), unconditionally (not after
+    `&&`, `||` or `|`, not inside `if`/`while`/`for`/`case` or a function), before its first
+    `curl`/`wget`: `PORT=3917 node src/server.js &`, `PORT=3187 npm start &`;
+  - the runner is `node`, `npm`/`pnpm`/`yarn` (`start`, `run`, `dev`, `serve`, `preview`), `npx`,
+    `bun`, `deno` or `python`, with a script and no info or inline-code option (`--version`,
+    `-e`, `-c`, `-m`, `--check`, …), and a literal numeric `PORT` of 1024 or more;
+  - nothing listens on the port when the command is decided: the listener snapshot (which on
+    macOS cannot see other users' sockets) and a live bind of `0.0.0.0` and `[::]` without
+    address reuse both find it free;
+  - it is not a Tamma, control or risky port.
+  A request to a port no server in the line starts (gridcalc v0.1.54 ask 25, `curl
+  localhost:3187` alone) still asks.
+
+## Shell shapes the reader reads (gridcalc v0.1.54 full run, asks 20-69)
+
+- **`2>` to a file** is a write like `>`: the redirect's own rules judge where it goes
+  (`node src/server.js > "$D/srv.out" 2> "$D/srv.err" &` writes scratch; `2> ~/.zshrc` asks).
+- **`printf` after a literal format** prints data: `printf '%s' "$d"` with `d=$(…)` is a read.
+  `printf -v NAME` and an unknown format still ask.
+- **A loop's values inside double quotes** next to an unknown one are written back with `\"`,
+  `\$`, `\\` and `` \` ``, each one literal character (`echo "$n $t  $s"` over
+  `'data-testid="sort-asc"'` or `'$A$1'`). Any other backslash, backquote or `$(` there is still
+  unread shell.
+- **A loop's glob with `-` inside it** (`for f in .run-output/*-test-output.txt`) keeps naming
+  files; one that starts with `-` stays dynamic.
+- **A loop past 256 parts** (ask 42: 43 strings, six commands each) is read once ahead and
+  then once with its value unknown, as a list longer than 64 words is; whatever its body writes
+  is still judged. The flattened command may be 64 KB (known values such as `$TMPDIR` spelled
+  out in every pass); the typed command keeps its 16 KB cap.
+- **An unquoted heredoc that expands only plain parameters** (`cat > "$T/probe.mjs" <<EOF` with
+  `'$W/src/ops.js'` in it) is data written to its target, like a quoted one. `$(…)`, backquotes,
+  `$[…]` and `${…}` operators keep it code. The governance check reads its body as data; and a
+  word that is a path segment (`grep -v 'config/git'`) is not an argument to `tamma`.
+- **New read forms:** `cmp`, `git check-ignore`, `git for-each-ref`, `grep -f <file>`, `git show`
+  of several `<rev>:<path>` blobs, and `--no-ext-diff`/`--no-textconv` on `git log`; `curl
+  --path-as-is` on a local request.
+
+What still asks from that run: a request to a port no server in the line started (ask 25);
+`cd "$OLDPWD"` as the first command (ask 38: the folder the previous command left is not known);
+`git config --list --show-origin` (ask 57: every setting on the computer, credentials included);
+reads of Tamma's checkpoint commits by short id, `$(git rev-parse <short>)`, `git ls-tree <rev>`
+and `git grep <rev>` (asks 50-56, 62: #315 admits only the run's own commits as full ids). Ask
+58 (`git show` of the base's blobs without `--no-textconv`) goes to the Orchestrator, not the
+person.
+
+## PR #625 review hardening
+
+- **`perl -0`** takes its octal digits as one option (`-0777`, `-00`): `-0pi` is the in-place
+  form; `-0pi123`, `-08pi` and any in-place suffix are not, and an in-place edit of a file outside
+  the checkout asks.
+- **Process substitution** reads as the name `/dev/fd/tamma-process-pipe`, never a real path; a
+  line that spells that name, `/dev/fd/N` or `/proc/self/fd/N` itself is read as written.
+- **`cd` with `CDPATH`** set (inherited or assigned) leaves the folder unknown; `cd -` after
+  `OLDPWD` changes is unknown too.
+- **`.git` in any spelling** (`.GIT`, `.g?t`, `[.]git`, `\.git`, braces) counts as the git folder.
+- **`tar -x -C`** into scratch counts only when the folder, links followed, is inside scratch.
+- **A read-only step's own answer** (`read_only_step`) never covers a project write: `perl -i` on
+  a project file, or a `curl`/`wget` that saves outside scratch or sends data, goes to its rules.
+- **A tracked listing** (`$(git ls-files)`) stands for the index of the asked folder only when
+  no part of the line may change the index, the files or the programs: not before it, and not
+  after it either (a part put in the background with `&` or joined by `|` runs while the listing
+  does: `cat $(git ls-files) & git add .env`). No `cd`, `pushd` or `popd` may come before it
+  (`cd /other/repo && cat $(git ls-files)` lists another checkout). A program that may change
+  files may rewrite `.git/index` too, so the shell reader drops the listing after one.
+- **A name built from a value** (`"$D/index"`, `` `p`/x ``) or quoted apart (`?""g?t`,
+  `"."g'i't`) may be `.git`. Only `$TMPDIR` (the run's scratch folder) and a whole
+  `$(git ls-files)` are known not to be; a `$` in single quotes or that starts nothing
+  (`grep -E 'js$'`) is no expansion.
+- **Each tracked listing counts as one target** toward the judge's target limit, however many
+  files it names.
+
+### Review round 2
+
+- **`printf`** reads its operands as data only after a format typed whole whose `%` directives
+  print text: `%%`, and `%s`, `%b`, `%q`, `%c` with plain flags and a typed width or
+  precision. zsh reads the operand of a number directive (`%d`, `%x`, `%f`, …), a `*` width and
+  `%(…)T` as arithmetic, which runs `$(…)` in a subscript
+  (`X='x[$(id)]'; printf '%d' "$X"`); a format built from a value (`printf "a$FMT" "$X"`), or
+  with a positional `%1$s`, may be any of them. These ask as any program given an unknown value.
+- **`grep -f`** in any spelling reads its pattern file: attached (`-f.env`) or at the end of a
+  cluster (`-vf .env`). Of `e` and `f` in a cluster, the first takes the rest as its value.
+- **A quoted redirection target starting with `&`** (`> "&pwn"`) is a file of that name;
+  `2>&1` is still a duplication.
+- **`case` patterns**: a pattern's `)` closes no group when reading which servers a line starts,
+  so a server in a `case` branch stays conditional.
+- **`pkill -P`** keeps its sandbox exemption only when no value in it stands outside quotes
+  (an unquoted unknown value may split into `-F file` or `-l`); a `$!` the line set is a number.
+
+### Review round 3
+
+- **`printf`** is a read only with a text format, whatever its operands: zsh evaluates a number
+  directive's operand and assigns through `%n` even when the operand is typed
+  (`printf '%d' 'psvar[$(id)]'`, `printf '%n' PATH`). A format with a glob outside quotes
+  (`printf a* x`) or that starts with `-` is not a text format either. Each asks.
+- **A tracked listing** after a folder change asks however the `cd` is wrapped (`builtin cd`,
+  `command cd`, `time cd`, `! cd`). A part beside the listing is read with its unknown values
+  as they are (`cat $(git ls-files) & sort $(cat args)` may be `sort -o file`), and what runs
+  beside it is looked for inside command, process and heredoc substitutions too
+  (`echo $(cat $(git ls-files) & git add .env)`, `cat <(…) >(git add .env)`).
+- **`.git` through an expansion** is read with the quotes of the whole part, across `/` and `=`
+  (`touch "a/'$D/index"` expands `$D`); `$(git ls-files)` is known only as a whole component.
+- **The floor's flat reading** writes a process substitution's pipe as `/dev/null`: on Linux
+  `/dev/fd` is a link to `/proc/self/fd`, so the pipe's name read as a path went through `/proc`
+  and asked (`diff <(cat a) <(cat b)`). A descriptor path the line spells (`/dev/fd/63`,
+  `/proc/self/fd/63`) still asks.
+
+### Review round 4
+
+- **A `printf` format the shell expands** is no text format: a `{` or `~` outside quotes, or a
+  `=` starting the word (`printf ~+ x` is `$PWD`, which may hold `%d`; `printf {-v,PATH} …`
+  is `printf -v PATH …`). Quoted, braces are text (`printf '{"type":"module"}'`).
+- **A tracked listing** beside a `printf` that does not only print (`printf -v PATH …`,
+  `%n`, `%d`, a format built from a value) is unknown: such a `printf` may change files and
+  redefine programs as far as the listing is concerned.

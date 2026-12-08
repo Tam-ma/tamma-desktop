@@ -64,7 +64,7 @@ impl Repo {
 fn an_assignment_after_a_first_cd_into_an_open_folder_binds() {
     let repo = Repo::new();
     let line = format!("cd '{}' && f=README.md; cat \"$f\"", repo.root.display());
-    assert_eq!(repo.classify(&line), ("fs.read".to_owned(), 1));
+    assert_eq!(repo.classify(&line), ("fs.read".to_owned(), 0));
 }
 
 /// An earlier part removes the folder, so the `cd` fails when the line runs and `$f` is still

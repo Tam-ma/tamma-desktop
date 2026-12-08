@@ -9,7 +9,9 @@ use super::*;
 use crate::orchestrator_judge::{ApprovalJudge, JudgeReply, JudgeRequest};
 use std::sync::mpsc;
 
-/// Write then read: `out.txt` is written by the redirect, then read (`shell.run`, 85).
+/// Write then read: `out.txt` is written by the redirect, then read. Inside the verified
+/// sandbox these turns run in, no longer unclear (owner's rule, gridcalc v0.1.54): the rules
+/// run it, and the judge is never asked.
 const WRITE_THEN_READ: &str = "npm run test > out.txt 2>&1; echo done; grep x out.txt";
 /// A structural disqualifier: `nohup` in front of a known program (`shell.run`, 85).
 const DISQUALIFIED: &str = "nohup cat src/a.txt";
@@ -241,7 +243,6 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
     let judge = FakeJudge::new(ALLOW);
     run.judged_by(judge.clone(), Duration::from_secs(60));
     let cases = [
-        (bash("wtr", WRITE_THEN_READ), "shell.run", 85),
         (bash("dq", DISQUALIFIED), "shell.run", 85),
         (bash("missing", UNKNOWN_PROGRAM), "shell.run", 85),
         (
@@ -280,7 +281,7 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
         assert_eq!(
             a["reason"],
             "the rules allowed it once the Orchestrator's model named its actions (orc-model): \
-             fs.read 1, fs.write 25, each within the dial 75",
+             fs.read 0, fs.write 25, each within the dial 75",
             "{a}"
         );
         assert_eq!(a["routing"]["to"], "orchestrator", "{a}");
@@ -293,13 +294,13 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
             a["routing"]["judge"]["actions"][0]["action"], "fs.read",
             "{a}"
         );
-        assert_eq!(a["routing"]["judge"]["actions"][0]["level"], 1, "{a}");
+        assert_eq!(a["routing"]["judge"]["actions"][0]["level"], 0, "{a}");
         assert_eq!(
             a["routing"]["judge"]["actions"][0]["targets"][0]["allowed"], true,
             "{a}"
         );
         assert!(a["routing"]["judge"]["delayMs"].is_u64(), "{a}");
-        // The LLM path's delay is the judge's, not the rules' 100 ms budget.
+        // The LLM path's delay is the judge's, not the rules' budget.
         assert_eq!(a.get("delayMs"), None, "{a}");
         assert!(a["guard"].is_string(), "why it asked: {a}");
         // Dispatched, the call is not judged again.
@@ -310,12 +311,12 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
     }
     // A judged decision is never remembered: the same call asked again is mapped again.
     let calls = judge.calls();
-    let again = bash("wtr-again", WRITE_THEN_READ);
+    let again = bash("dq-again", DISQUALIFIED);
     let (_, decision, a) = ask_in(&run, "wf-unclear-again", "implement", true, &again);
     assert_eq!(decision, ApprovalDecision::AllowOnce, "{a}");
     assert_eq!(judge.calls(), calls + 1, "a judged decision was remembered");
     let seen = judge.seen.lock().unwrap();
-    assert_eq!(seen.len(), 5);
+    assert_eq!(seen.len(), 4);
     let mut keys = std::collections::BTreeSet::new();
     for r in seen.iter() {
         assert_eq!(r.project_id, "proj");
@@ -324,14 +325,25 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
         assert!(keys.insert(r.key.clone()), "a reused key");
     }
     assert!(
-        seen[0].prompt.contains("write_then_read"),
+        seen[0].prompt.contains("structural_disqualifier"),
         "{}",
         seen[0].prompt
     );
-    assert!(
-        seen[1].prompt.contains("structural_disqualifier"),
-        "{}",
-        seen[1].prompt
+    // Write then read, in the verified sandbox: the rules run it, the judge is not asked.
+    drop(seen);
+    let (turn, decision, _) = ask_in(
+        &run,
+        "wf-wtr",
+        "implement",
+        true,
+        &bash("wtr", WRITE_THEN_READ),
+    );
+    assert_eq!(decision, ApprovalDecision::AllowOnce);
+    assert!(!carded(&turn, "wtr"));
+    assert_eq!(
+        judge.calls(),
+        4,
+        "the judge was asked about a sandboxed write then read"
     );
 }
 
@@ -381,7 +393,7 @@ fn an_unreadable_reply_an_allow_or_a_list_the_engine_escalates_goes_to_the_perso
         ("Looks fine to me, allow it.", "unreadable"),
         (r#"{"verdict":"allow","reason":"It runs the tests."}"#, "unreadable"),
         (
-            r#"{"parts":[{"part":1,"actions":[{"action":"fs.write.outside","paths":["out.txt","test"]}]}]}"#,
+            r#"{"parts":[{"part":1,"actions":[{"action":"fs.write.outside","paths":["src/a.txt"]}]}]}"#,
             "escalated",
         ),
         (r#"{"parts":[{"part":1,"actions":[{"action":"fs.read"}]}]}"#, "unmapped"),
@@ -392,7 +404,7 @@ fn an_unreadable_reply_an_allow_or_a_list_the_engine_escalates_goes_to_the_perso
     {
         let run = Run::new();
         run.judged_by(FakeJudge::new(reply), Duration::from_secs(60));
-        let req = bash("unsure", WRITE_THEN_READ);
+        let req = bash("unsure", DISQUALIFIED);
         let (turn, decision, a) = ask_in(&run, &format!("wf-unsure-{i}"), "implement", true, &req);
         assert!(!decision.is_allow(), "{reply}");
         assert!(turn
@@ -451,8 +463,11 @@ fn only_the_asking_turn_waits_on_the_judge() {
     });
 }
 
-/// An ask that is unclear and also out of scope (here a read-only step writing a file it then
-/// reads) has a guard of its own: the person answers, and the judge is not asked.
+/// An ask that is unclear and also out of scope (here a read-only step writing a file) has a
+/// guard of its own: the person answers, and the judge is not asked. A read-only step running
+/// the tests into a file and reading it is no longer unclear in the verified sandbox (owner's
+/// rule, gridcalc v0.1.54): the Orchestrator answers it by rule, refusing the write into the
+/// project and allowing the one into the run's temp folder.
 #[test]
 fn an_unclear_ask_that_is_also_out_of_scope_goes_to_the_person() {
     let run = Run::new();
@@ -465,20 +480,39 @@ fn an_unclear_ask_that_is_also_out_of_scope_goes_to_the_person() {
         .display()
         .to_string()
         .replace('\\', "/");
-    for (i, command) in [
-        WRITE_THEN_READ.to_owned(),
-        format!("npm run test > {o} 2>&1; echo done; grep x {o}", o = out),
-        format!("cat $(ls src) > {o}", o = out),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let tests_into_scratch = format!("npm run test > {out} 2>&1; echo done; grep x {out}");
+    // Only the verified macOS and Linux sandboxes lift the write-then-read floor (the matcher's
+    // `s1_confined_by_sandbox`). Elsewhere the tests' output read back stays floored above the
+    // dial, a guard the person answers.
+    let lifted = cfg!(any(target_os = "macos", target_os = "linux"));
+    let mut rows = vec![(WRITE_THEN_READ.to_owned(), false)];
+    if lifted {
+        rows.push((tests_into_scratch.clone(), true));
+    } else {
+        let req = bash("floored", &tests_into_scratch);
+        let (_, decision, a) = ask_in(&run, "wf-floored", "verify", false, &req);
+        assert!(!decision.is_allow(), "{a}");
+        assert_eq!(a["guard"], "out_of_scope", "{a}");
+        assert_eq!(a["routing"]["to"], "person", "{a}");
+    }
+    for (i, (command, allowed)) in rows.into_iter().enumerate() {
+        let req = bash(&format!("rule-{i}"), &command);
+        let (turn, decision, a) = ask_in(&run, &format!("wf-rule-{i}"), "verify", false, &req);
+        assert_eq!(decision.is_allow(), allowed, "{a}");
+        assert!(!carded(&turn, &req.request_id), "{a}");
+        assert_eq!(a["decider"], "orchestrator", "{a}");
+        assert_eq!(a["routing"]["rule"], "read_only_step", "{a}");
+    }
+    for (i, command) in [format!("cat $(ls src) > {out}")].into_iter().enumerate() {
         let req = bash(&format!("ro-{i}"), &command);
         let (_, decision, a) = ask_in(&run, &format!("wf-ro-{i}"), "verify", false, &req);
         assert!(!decision.is_allow(), "{a}");
         assert_eq!(a["guard"], "out_of_scope", "{a}");
         assert_eq!(a["routing"]["to"], "person", "{a}");
-        assert_eq!(a["routing"]["rule"], "above_dial", "{a}");
+        // The Orchestrator sees it (#660), but no one can see what `$(ls src)` names before it
+        // runs, so the person answers with no model call.
+        assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+        assert_eq!(a["routing"]["kind"], "unseeable_value", "{a}");
     }
     assert_eq!(judge.calls(), 0);
 }

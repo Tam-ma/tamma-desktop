@@ -392,13 +392,20 @@ fn tabby_red_temp_output_patterns_match_expected_sandbox_and_s1_rules() {
         assert!(!allows(&unsandboxed, cmd), "{cmd}");
     }
     // Inside it the check's redirect into the run's own scratch folder (`$TMPDIR`, or its literal
-    // path), then a read of it, runs. The shared `/tmp` never counts for that rule, even where the
-    // private `/tmp` is mounted (supervisor's ruling on PR #579), so that line still asks.
-    // Only the macOS and Linux sandboxes are proven to keep a link the check makes from leading
-    // the read out of the run: elsewhere the floor stays (the matcher's `check_in_run`).
+    // path), then a read of it, runs. Inside the verified macOS or Linux sandbox the
+    // write-then-read floor no longer applies at all (owner's rule, gridcalc v0.1.54), so the
+    // `/tmp` line turns on where `/tmp` is: the shared one is a write outside the run and still
+    // asks; the run's private mounted `/tmp` is its own temp output, and the line runs.
+    // Only those sandboxes are proven to keep a link a part of the line makes from leading the
+    // read out of the run: elsewhere the floor stays (the matcher's `s1_confined_by_sandbox`).
     let spared = cfg!(any(target_os = "macos", target_os = "linux"));
+    assert!(!allows(&sandboxed_no_mount, &cmd21_tmp));
+    assert_eq!(
+        allows(&sandboxed_mounted, &cmd21_tmp),
+        spared,
+        "{cmd21_tmp}"
+    );
     for sandboxed in [&sandboxed_no_mount, &sandboxed_mounted] {
-        assert!(!allows(sandboxed, &cmd21_tmp));
         assert_eq!(allows(sandboxed, &cmd21_tmpdir), spared, "{cmd21_tmpdir}");
         assert_eq!(allows(sandboxed, &cmd21_literal), spared, "{cmd21_literal}");
     }

@@ -96,7 +96,7 @@ async fn the_daemons_own_git_runs_are_act_events_in_the_store() {
     }
     assert!(
         git.iter()
-            .any(|e| e.payload["actionId"] == "git.read" && e.payload["level"] == 1),
+            .any(|e| e.payload["actionId"] == "git.read" && e.payload["level"] == 0),
         "a read is `git.read` at its matrix level: {git:?}"
     );
 }

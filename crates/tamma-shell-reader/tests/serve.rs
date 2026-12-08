@@ -108,10 +108,10 @@ fn read_classifies_part_by_part_with_names_and_codes_only() {
         json!({
             "id": "1",
             "action_id": "fs.read",
-            "level": 1,
+            "level": 0,
             "parts": [
-                {"command": "ls", "action_id": "fs.read", "level": 1, "reason": "map", "opaque_cause": null},
-                {"command": "grep", "action_id": "fs.read", "level": 1, "reason": "map", "opaque_cause": null}
+                {"command": "ls", "action_id": "fs.read", "level": 0, "reason": "map", "opaque_cause": null},
+                {"command": "grep", "action_id": "fs.read", "level": 0, "reason": "map", "opaque_cause": null}
             ],
             "routing_kind": null
         })
@@ -302,7 +302,7 @@ fn judge_reply_reads_the_model_list_with_every_outcome() {
     assert_eq!(
         allowed,
         json!({"id": "a", "outcome": "allowed", "action_id": "fs.write", "level": 25,
-               "actions": [{"part": 1, "action_id": "fs.read", "level": 1}]})
+               "actions": [{"part": 1, "action_id": "fs.read", "level": 0}]})
     );
     let made_up = reader.ask(&judge_reply(
         "m",
@@ -638,10 +638,10 @@ fn roombook_and_gridcalc() -> Vec<(&'static str, String, (&'static str, u8, Valu
         ("v0151 ask 1", "cd \"$PWD\" && python3 - <<'EOF' 2>/dev/null || true\nprint('trailing spaces')\nEOF\nperl -pi -e 's/a/b/' test/move.test.js; npm run lint 2>&1 | tail -30".into(), local.clone()),
         ("v0151 ask 2", "perl -pi -e 's/a/b/' test/a.test.js; perl -pi -e 's/c/d/' test/b.test.js; perl -pi -e 's/e/f/' test/c.test.js; npm run lint 2>&1 | tail -5".into(), local.clone()),
         ("v0151 ask 3", "perl -pi -e 's/[ \\t]+$//' test/move.test.js && npm run lint 2>&1 | tail -2 && npm run test 2>&1 | grep -E \"^(not ok|ok) |^# (tests|pass|fail)\"".into(), local.clone()),
-        ("v0151 ask 4", "awk '/failing tests:/{f=1} f' \"$TMPDIR/run.txt\" | grep -E \"^✖|AssertionError|TypeError|ERR_MODULE|message:|Error \\[|is not a function|Cannot find\" | grep -vE \"^\\s+at \" | awk '!seen[$0]++' | head -150".into(), ("fs.read", 1, Value::Null)),
+        ("v0151 ask 4", "awk '/failing tests:/{f=1} f' \"$TMPDIR/run.txt\" | grep -E \"^✖|AssertionError|TypeError|ERR_MODULE|message:|Error \\[|is not a function|Cannot find\" | grep -vE \"^\\s+at \" | awk '!seen[$0]++' | head -150".into(), ("fs.read", 0, Value::Null)),
         ("v0151 ask 5", "printf '%s\\n' '' '## Moving a booking' '' '_New. Everything above keeps working exactly as described._' >> SPEC.md && tail -3 SPEC.md".into(), ("fs.write", 25, Value::Null)),
         ("v0151 ask 6", "for i in $(seq 1 3); do ( node --test --test-reporter=tap test/*.test.js > $TMPDIR/sa$i.txt 2>&1 & ); done; sleep 60; wait; node -e 'console.log(1)'; grep -l '^not ok' $TMPDIR/sa*.txt; grep -h -A30 '^not ok' $TMPDIR/sa*.txt | head -80".into(), local.clone()),
-        ("v0151 ask 7", "grep -c '^ok' $TMPDIR/sa*.txt; grep -h -A30 '^not ok' $TMPDIR/sa*.txt | head -60".into(), ("fs.read", 1, Value::Null)),
+        ("v0151 ask 7", "grep -c '^ok' $TMPDIR/sa*.txt; grep -h -A30 '^not ok' $TMPDIR/sa*.txt | head -60".into(), ("fs.read", 0, Value::Null)),
         ("v0151 ask 8", "for i in 1 2 3 4; do npm run test > $TMPDIR/full$i.txt 2>&1; grep -E '^ℹ fail' $TMPDIR/full$i.txt; done; grep -h -B2 -A25 'failing tests:' $TMPDIR/full*.txt | head -150".into(), local.clone()),
         ("v0151 ask 9", "cd \"$PWD\"; for r in 1 2 3; do for i in $(seq 1 3); do node --test test/a.test.js test/b.test.js test/c.test.js > $TMPDIR/p$r-$i.txt 2>&1 & done; wait; done 2>/dev/null; grep -l 'not ok' $TMPDIR/p*.txt".into(), local.clone()),
         ("v0151 ask 10", "for r in 1 2; do for i in $(seq 1 3); do npm run test > $TMPDIR/q$r-$i.txt 2>&1 & done; wait; done 2>/dev/null; grep -h '^ℹ fail' $TMPDIR/q*.txt; grep -h -A30 'failing tests:' $TMPDIR/q*.txt | head -120".into(), local.clone()),

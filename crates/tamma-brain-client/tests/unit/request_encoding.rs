@@ -7,7 +7,10 @@ async fn a_request_with_an_unencodable_body_is_rejected_locally() -> BrainResult
     let client = RemoteWorkflowBrain::new(
         reqwest::Client::new(),
         "http://127.0.0.1:0".into(),
-        Arc::new(DeviceIdentity::load_or_create(dir.path())?),
+        Arc::new(DeviceIdentity::load_or_create(
+            dir.path(),
+            &*crate::seat_vault::MemorySeatVault::for_dir(dir.path()),
+        )?),
         Some(Zeroizing::new("fixture".into())),
         store,
     );
@@ -27,7 +30,10 @@ async fn invalid_header_fields_and_methods_are_reported_before_a_request() -> Br
     let client = RemoteWorkflowBrain::new(
         reqwest::Client::new(),
         "http://127.0.0.1:0".into(),
-        Arc::new(DeviceIdentity::load_or_create(dir.path())?),
+        Arc::new(DeviceIdentity::load_or_create(
+            dir.path(),
+            &*crate::seat_vault::MemorySeatVault::for_dir(dir.path()),
+        )?),
         None,
         store,
     );

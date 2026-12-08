@@ -26,6 +26,22 @@ struct ThemeTests {
     }
 }
 
+@Suite("Thread list status")
+struct ThreadListStatusTests {
+    @Test func anIdleThreadWithAFailureCodeStandsOutAsPaused() {
+        var row = OrcThread(id: "t-1", projectId: "p", projectName: "p")
+        row.workState = "idle"
+        #expect(row.displayStatus.0 == "Idle")
+        row.lastErrorCode = "PROVIDER.QUOTA.EXHAUSTED"
+        #expect(row.displayStatus.0 == "Paused")
+        #expect(row.displayStatus.1 == .input)
+        row.workState = "working"
+        #expect(row.displayStatus.0 == "In progress")
+        row.workState = "failed"
+        #expect(row.displayStatus.0 == "Needs attention")
+    }
+}
+
 @Suite("Lawh Reading Room policy")
 struct ReadingRoomTests {
     @Test func attributesAndRtl() {

@@ -20,6 +20,7 @@ pub mod db;
 pub mod delegation;
 pub mod error;
 pub mod events;
+pub mod failure;
 pub mod import;
 mod messaging;
 mod projects;
@@ -30,6 +31,7 @@ pub mod tree;
 
 pub use error::{Result, ThreadsError};
 pub use events::{null_sink, store_sink, EventSink, ThreadEvent};
+pub use failure::FailureCode;
 pub use import::TrustedKey;
 pub use messaging::{AgentCheckout, AgentSessionInfo};
 pub use projects::WorktreeThreadLink;

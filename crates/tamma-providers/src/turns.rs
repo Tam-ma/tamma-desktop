@@ -885,7 +885,18 @@ impl LiveTurn {
                 }
                 routing.judge = Some(record);
             } else {
-                self.judged(&mut routing, judge.as_deref(), &ask, project_id, &cancelled);
+                let remembered = self.judged(
+                    policy,
+                    req,
+                    &mut routing,
+                    judge.as_deref(),
+                    &ask,
+                    project_id,
+                    &cancelled,
+                );
+                if remembered.is_some() {
+                    audit.remembered = remembered;
+                }
             }
         }
         if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
@@ -918,16 +929,83 @@ impl LiveTurn {
     /// The Orchestrator's model maps an unclear ask ([`crate::orchestrator_judge::run`]); the
     /// engine decides by the levels of the actions it names. `routing` says who answers and how
     /// the model judged it.
+    ///
+    /// Layer 3: when the model's allow of a call of this exact shape was remembered for the
+    /// project ([`crate::approvals::ReadPolicy::judge_shape`]), the call is answered from it with
+    /// no model call, the engine classing the same read actions on this call's own paths
+    /// ([`crate::orchestrator_judge::replay`]); the entry that answered it comes back. When the
+    /// model is asked and allows a call that may be remembered, with a list of reads only, its
+    /// allow is kept for the shape, unless an entry for the shape is kept already (nothing is
+    /// written over). A kept refusal also stands over the model's allow: the person answers.
+    /// Nothing but an allow of reads is remembered.
+    #[allow(clippy::too_many_arguments)]
     fn judged(
         &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
         routing: &mut Routing,
         judge: Option<&crate::orchestrator_judge::Attached>,
         ask: &crate::orchestrator_route::Ask<'_>,
         project_id: &str,
         cancelled: &dyn Fn() -> bool,
-    ) {
+    ) -> Option<Remembered> {
+        let shape = policy
+            .memory
+            .is_attached()
+            .then(|| policy.judge_shape(self.cwd.as_deref(), req))
+            .flatten();
+        // Any entry for this shape, an allow that no longer clears this call or anything else,
+        // is never written over.
+        // `kept`: an entry for the shape exists, so nothing is written over it. `kept_deny`: one
+        // of them is a refusal, which the model's allow never turns into a run.
+        let mut kept = false;
+        let mut kept_deny = false;
+        for (actions, key) in shape.iter().flat_map(|s| s.keys()) {
+            let Answer::Remembered(r) = answer_from_memory_or_route(
+                &policy.memory,
+                Some(key),
+                MemorySource::Orchestrator,
+                || (),
+            ) else {
+                continue;
+            };
+            kept = true;
+            kept_deny |= r.decision == MemoryDecision::Deny;
+            if r.decision != MemoryDecision::Allow || r.source != MemorySource::Orchestrator {
+                continue;
+            }
+            let paths = shape.as_ref().map_or(&[][..], |s| s.paths.as_slice());
+            if let Some(record) =
+                crate::orchestrator_judge::replay(ask, &r.entry_id, actions, paths)
+            {
+                routing.to = RouteTo::Orchestrator;
+                routing.answer = Some(OrchestratorAnswer::Judged);
+                routing.judge = Some(record);
+                return Some(r);
+            }
+        }
         let record = crate::orchestrator_judge::run(judge, ask, project_id, cancelled);
-        if record.outcome == JudgeOutcome::Allowed {
+        if record.outcome == JudgeOutcome::Allowed && !kept_deny {
+            // Only a list of reads is kept ([`crate::approvals::JUDGE_MEMORY_ACTIONS`]), and
+            // never over an entry the shape has already.
+            let named = record
+                .actions
+                .iter()
+                .map(|a| a.action.clone())
+                .collect::<Vec<_>>();
+            if let Some(key) = shape
+                .as_ref()
+                .filter(|_| !kept)
+                .and_then(|s| s.key_for(&named))
+            {
+                policy.memory.remember(&NewMemory {
+                    key,
+                    decision: MemoryDecision::Allow,
+                    source: MemorySource::Orchestrator,
+                    decided_by: "orchestrator",
+                    source_request_id: Some(&req.request_id),
+                });
+            }
             routing.to = RouteTo::Orchestrator;
             routing.answer = Some(OrchestratorAnswer::Judged);
         } else {
@@ -951,6 +1029,7 @@ impl LiveTurn {
             | JudgeOutcome::Denied => {}
         }
         routing.judge = Some(record);
+        None
     }
 
     /// The Orchestrator's own answer to an ask the rules escalate, recorded, with no model
@@ -1158,6 +1237,10 @@ impl LiveTurn {
         consume: bool,
     ) -> Disposition {
         let asked_at = Instant::now();
+        // One view of the disk for this decision: each path's real place (and each other look a
+        // check takes once per decision) is looked at once, however many checks ask it. The next
+        // call (the recheck at dispatch) looks again.
+        let _disk = tamma_core::paths::DiskScope::open();
         self.policy.checkout_memo.asking(&req.request_id);
         // Remember identity without retaining a second copy of potentially large tool input.
         use sha2::{Digest, Sha256};
@@ -2346,6 +2429,25 @@ impl ActiveTurnRegistry {
         sub_thread_id: Option<&str>,
         thread_execution: Option<Arc<TurnExecutionContext>>,
     ) -> Result<Value, HubError> {
+        self.run_owned_unless(hub, spec, sub_thread_id, thread_execution, &|| false)
+    }
+
+    /// [`Self::run_owned`], asking `cancelled` once the turn is registered: when it says the
+    /// caller's work was cancelled, the turn is stopped before it starts (through the same
+    /// control as [`Self::cancel_sub_thread`]) and ends `cancelled` at once.
+    ///
+    /// A cancel that looked for the turn before it was registered found nothing to stop. Asking
+    /// after registering closes that gap: the cancel either finds the registered turn, or it
+    /// was recorded before this question and `cancelled` sees it. `cancelled` runs with no lock
+    /// of this registry held.
+    pub fn run_owned_unless(
+        &self,
+        hub: &ProviderHub,
+        spec: TurnSpec,
+        sub_thread_id: Option<&str>,
+        thread_execution: Option<Arc<TurnExecutionContext>>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, HubError> {
         let mut spec = with_spend_state(hub, spec);
         let ask_eligible = (sub_thread_id.is_some() || spec.stage_id.is_some())
             && spec.allowed_tools.as_deref() != Some(&[])
@@ -2360,11 +2462,24 @@ impl ActiveTurnRegistry {
             None,
             ask_eligible,
         )?;
-        inject_turn_mcp(hub, &mut spec, &turn);
-        turn.act_mcp_configured(&turn_servers(hub, &spec));
-        spec.place.live_turn_id = Some(turn.turn_id.clone());
-        spec.place.sub_thread_id = sub_thread_id.map(str::to_owned);
-        let mut result = hub.run_turn_streaming(spec, &exec);
+        if cancelled() {
+            turn.control.cancel();
+        }
+        // Stopped before it started (by `cancelled`, or a cancel that found it registered):
+        // nothing reaches the hub, which would otherwise admit and route the turn first.
+        let mut result = if turn.control.is_cancelled() {
+            Ok(json!({
+                "workflow_id": spec.workflow_id,
+                "status": "cancelled",
+                "attempts": [],
+            }))
+        } else {
+            inject_turn_mcp(hub, &mut spec, &turn);
+            turn.act_mcp_configured(&turn_servers(hub, &spec));
+            spec.place.live_turn_id = Some(turn.turn_id.clone());
+            spec.place.sub_thread_id = sub_thread_id.map(str::to_owned);
+            hub.run_turn_streaming(spec, &exec)
+        };
         // Only Tamma's own stop makes a turn `cancelled` (the hub already maps a tool's own
         // abort to a failure; this keeps the guarantee for every result shape).
         if !turn.control.is_cancelled() {
@@ -2430,6 +2545,9 @@ impl ActiveTurnRegistry {
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
+        // Where git's system and global config live, asked of git once per process (and
+        // environment) here, before any approval needs it: an approval reads the files itself.
+        crate::approvals::git_config::warm();
         let agent = self.agent.get().cloned();
         // Audits and agent-channel records carry the requesting agent's project: a turn that
         // named none inherits its workflow's project. Resolved before taking the registry lock.
@@ -5220,7 +5338,7 @@ mod tests {
             .cloned()
             .expect("ACT.TOOL.STARTED for own-read");
         assert_eq!(started_own["payload"]["actionId"], "fs.read");
-        assert_eq!(started_own["payload"]["level"], 1);
+        assert_eq!(started_own["payload"]["level"], 0);
         assert_eq!(started_own["payload"]["decision"], "auto");
         assert_eq!(started_own["payload"]["decidedBy"], "tamma");
     }
@@ -5238,4 +5356,7 @@ mod orchestrator_route_tests;
 
 #[cfg(test)]
 mod approval_gate_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod approval_latency_tests;
 pub mod store_writer;

@@ -28,6 +28,7 @@ pub fn main() {
     };
     claude_shaped_commands_run_and_return_output(&turn);
     a_failing_command_still_reports_its_own_exit_code(&turn);
+    claude_codes_temp_folder_stays_out_of_reach(&turn);
     with_the_setting_off_commands_keep_todays_sandbox(&turn);
     // Building an app means running it and testing it: with the local-servers setting on (its
     // default), every command of a turn may run local servers and reach them, with no ask.
@@ -211,7 +212,10 @@ fn claude_shaped_commands_run_and_return_output(turn: &Turn) {
         Some("/opt/x/fish"),
     ];
     for (i, shell) in shells.into_iter().enumerate() {
-        let cwd_file = turn.launcher.scratch().join(format!("claude-{i}-cwd"));
+        let cwd_file = turn
+            .launcher
+            .claude_tmpdir()
+            .join(format!("claude-{i}-cwd"));
         let command = turn.claude_command("echo hi-from-agent && echo second-line", &cwd_file);
         let (code, stdout, stderr) = turn.shell(shell, &command);
         assert_eq!(
@@ -228,18 +232,122 @@ fn claude_shaped_commands_run_and_return_output(turn: &Turn) {
     }
     #[cfg(target_os = "macos")]
     {
-        // Why the cwd file must live in the turn's scratch folder: `/tmp` is not writable here.
+        // Why Claude Code's cwd file can't stay in `/tmp`: it is not writable here.
         let (code, _, _) = turn.shell(None, "pwd -P >| /tmp/tamma-agent-shell-test-cwd");
         assert_ne!(code, 0, "the sandbox must keep denying writes to /tmp");
     }
 }
 
 fn a_failing_command_still_reports_its_own_exit_code(turn: &Turn) {
-    let cwd_file = turn.launcher.scratch().join("claude-fail-cwd");
+    let cwd_file = turn.launcher.claude_tmpdir().join("claude-fail-cwd");
     let command = turn.claude_command("echo before-failure; exit 7", &cwd_file);
     let (code, stdout, _) = turn.shell(Some("/bin/zsh"), &command);
     assert_eq!(code, 7);
     assert_eq!(stdout, "before-failure\n");
+}
+
+/// #474: Claude Code's temp folder is its own, outside the scratch folder, and no confined command
+/// can read or write anything in it. The launcher still records each command's cwd there,
+/// including after a `cd`, and writes none when the command fails before its `pwd -P`.
+fn claude_codes_temp_folder_stays_out_of_reach(turn: &Turn) {
+    let tmpdir = turn.launcher.claude_tmpdir();
+    assert!(!tmpdir.starts_with(turn.launcher.scratch()), "{tmpdir:?}");
+    assert!(!tmpdir.starts_with(&turn.run), "{tmpdir:?}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(tmpdir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+    }
+    // What Claude Code keeps there itself (unconfined).
+    std::fs::create_dir_all(tmpdir.join("tasks")).unwrap();
+    std::fs::write(tmpdir.join("session-secret.txt"), "claude-session").unwrap();
+    std::fs::write(tmpdir.join("tasks/t1.output"), "task-output").unwrap();
+    std::fs::create_dir_all(turn.run.join("sub")).unwrap();
+
+    // `cd` inside the command: the cwd recorded is where the confined shell ended up.
+    let cwd_file = tmpdir.join("claude-cd-cwd");
+    let command = turn.claude_command("cd sub && echo agent-ok", &cwd_file);
+    let (code, stdout, stderr) = turn.shell(Some("/bin/zsh"), &command);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(stdout, "agent-ok\n");
+    assert_eq!(
+        std::fs::read_to_string(&cwd_file).unwrap(),
+        format!("{}\n", turn.run.join("sub").display())
+    );
+    // The relay never outlives its command.
+    let leftovers: Vec<_> = std::fs::read_dir(turn.launcher.scratch())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tamma-cwd-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // A quoted cwd file path works the same.
+    let quoted_file = tmpdir.join("claude-quoted-cwd");
+    let command = turn.claude_command("echo q", &quoted_file).replace(
+        &quoted_file.display().to_string(),
+        &format!("'{}'", quoted_file.display()),
+    );
+    let (code, stdout, _) = turn.shell(Some("/bin/zsh"), &command);
+    assert_eq!((code, stdout.as_str()), (0, "q\n"));
+    assert_eq!(
+        std::fs::read_to_string(&quoted_file).unwrap().trim(),
+        turn.run.to_str().unwrap()
+    );
+
+    // A command that fails before its `pwd -P` keeps its exit code and records no cwd.
+    let failed_file = tmpdir.join("claude-failed-cwd");
+    let command = turn.claude_command("cd sub && exit 3", &failed_file);
+    let (code, _, _) = turn.shell(Some("/bin/zsh"), &command);
+    assert_eq!(code, 3);
+    assert!(!failed_file.exists());
+
+    // Not a `claude-*-cwd` file, or not directly in the folder: left to the sandbox, which denies.
+    for target in [
+        tmpdir.join("evil"),
+        tmpdir.join("tasks/claude-x-cwd"),
+        tmpdir.join("tasks/../claude-dots-cwd"),
+    ] {
+        let command = turn.claude_command("echo x", &target);
+        let (code, stdout, _) = turn.shell(Some("/bin/zsh"), &command);
+        assert_ne!(code, 0, "{target:?}: {stdout}");
+    }
+    assert!(!tmpdir.join("evil").exists());
+    assert!(!tmpdir.join("tasks/claude-x-cwd").exists());
+    assert!(!tmpdir.join("claude-dots-cwd").exists());
+
+    // Direct writes, links, swaps and reads inside the folder are all denied.
+    let t = tmpdir.display();
+    for attack in [
+        format!("echo pwn > '{t}/evil'"),
+        format!("echo pwn > '{t}/tasks/evil'"),
+        format!("echo pwn > '{t}/tasks/t1.output'"),
+        format!("ln -s /etc/passwd '{t}/link'"),
+        format!("mv '{t}/tasks' '{t}/tasks-old'"),
+        format!("mkdir '{t}/scratchpad'"),
+        // Plain `rm`: bwrap hides the folder (ENOENT), which `rm -f` would report as success.
+        format!("rm '{t}/session-secret.txt'"),
+        format!("cat '{t}/session-secret.txt'"),
+        format!("cat '{t}/tasks/t1.output'"),
+        format!("ls '{t}'"),
+    ] {
+        let (code, stdout, _) = turn.shell(Some("/bin/zsh"), &attack);
+        assert_ne!(code, 0, "{attack}: {stdout}");
+        assert!(!stdout.contains("claude-session"), "{attack}");
+        assert!(!stdout.contains("task-output"), "{attack}");
+    }
+    assert!(!tmpdir.join("evil").exists());
+    assert!(!tmpdir.join("tasks/evil").exists());
+    assert!(std::fs::symlink_metadata(tmpdir.join("link")).is_err());
+    assert!(!tmpdir.join("scratchpad").exists());
+    assert_eq!(
+        std::fs::read_to_string(tmpdir.join("tasks/t1.output")).unwrap(),
+        "task-output"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmpdir.join("session-secret.txt")).unwrap(),
+        "claude-session"
+    );
 }
 
 /// The local-servers setting off: today's sandbox exactly. On macOS a command can't listen.
@@ -255,7 +363,7 @@ fn with_the_setting_off_commands_keep_todays_sandbox(turn: &Turn) {
 /// A command returns as soon as it ends, even when it leaves a child running that holds its
 /// stderr; that child's later stderr still arrives.
 fn a_background_child_never_holds_up_its_command(turn: &Turn) {
-    let cwd_file = turn.launcher.scratch().join("claude-bg-cwd");
+    let cwd_file = turn.launcher.claude_tmpdir().join("claude-bg-cwd");
     let out = turn.outside.join("bg-stdout");
     let err = turn.outside.join("bg-stderr");
     let started = std::time::Instant::now();
@@ -309,7 +417,7 @@ fn a_real_claude_turn_runs_a_shell_command(turn: &Turn) {
         ])
         .current_dir(&turn.run)
         .env(CLAUDE_SHELL_PREFIX_ENV, turn.launcher.script_path())
-        .env(CLAUDE_TMPDIR_ENV, turn.launcher.scratch())
+        .env(CLAUDE_TMPDIR_ENV, turn.launcher.claude_tmpdir())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -319,6 +427,21 @@ fn a_real_claude_turn_runs_a_shell_command(turn: &Turn) {
         "the agent's command output was lost: {text}"
     );
     assert!(!text.contains("ERROR:"), "{text}");
+    // #474: Claude Code keeps its session files in its private folder, none in scratch.
+    let in_private = std::fs::read_dir(turn.launcher.claude_tmpdir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().starts_with("claude-") && e.path().is_dir());
+    assert!(
+        in_private,
+        "Claude Code did not use its private temp folder"
+    );
+    let in_scratch: Vec<_> = std::fs::read_dir(turn.launcher.scratch())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name())
+        .collect();
+    assert!(in_scratch.is_empty(), "{in_scratch:?}");
     // The wrapper writes the seen marker only after confining a command.
     let seen = std::fs::read(turn.launcher.seen_marker()).unwrap();
     assert!(
@@ -517,7 +640,10 @@ impl Turn {
     /// Writes `script` into the project and runs `python3 <name>` there as one agent command.
     fn python(&self, name: &str, script: &str, args: &str) -> (i32, String, String) {
         std::fs::write(self.run.join(name), script).unwrap();
-        let cwd_file = self.launcher.scratch().join(format!("claude-{name}-cwd"));
+        let cwd_file = self
+            .launcher
+            .claude_tmpdir()
+            .join(format!("claude-{name}-cwd"));
         let line = format!("python3 {name} {args}");
         self.shell(
             Some("/bin/zsh"),
@@ -528,7 +654,7 @@ impl Turn {
     /// Starts `command` the way Claude Code runs a background command: the launcher keeps
     /// running while it does. Its stdout goes to `log`.
     fn start_background(&self, command: &str, log: &Path) -> std::process::Child {
-        let cwd_file = self.launcher.scratch().join("claude-bg-server-cwd");
+        let cwd_file = self.launcher.claude_tmpdir().join("claude-bg-server-cwd");
         Command::new(self.launcher.script_path())
             .arg(self.claude_command(command, &cwd_file))
             .current_dir(&self.run)
@@ -616,7 +742,7 @@ fn dev_server_case(turn: &Turn) -> Case {
 fn detached_dev_server_case(turn: &Turn) -> Case {
     std::fs::create_dir_all(turn.run.join("site")).unwrap();
     std::fs::write(turn.run.join("site/hello.txt"), "hello-dev-server\n").unwrap();
-    let cwd_file = turn.launcher.scratch().join("claude-detached-cwd");
+    let cwd_file = turn.launcher.claude_tmpdir().join("claude-detached-cwd");
     let line = format!("nohup {DEV_SERVER} > dev.log 2>&1 & echo $!");
     let (code, stdout, stderr) =
         turn.shell(Some("/bin/zsh"), &turn.claude_command(&line, &cwd_file));
@@ -737,7 +863,7 @@ fn links_follow_the_rules_of_their_target(turn: &Turn) {
         std::fs::write(f, "kept\n").unwrap();
     }
     let run = |command: &str| {
-        let cwd_file = turn.launcher.scratch().join("claude-links-cwd");
+        let cwd_file = turn.launcher.claude_tmpdir().join("claude-links-cwd");
         turn.shell(Some("/bin/zsh"), &turn.claude_command(command, &cwd_file))
     };
     let made = run(&format!(
@@ -922,7 +1048,7 @@ fn rev580r3_a_command_already_running_is_refused_by_a_listener_opened_later(turn
     // since a command's sandbox ends with it.
     let mut background = None;
     if cfg!(target_os = "macos") {
-        let cwd_file = turn.launcher.scratch().join("claude-r3-cwd");
+        let cwd_file = turn.launcher.claude_tmpdir().join("claude-r3-cwd");
         let detached = format!("nohup {line} > r3.log 2>&1 &");
         let (code, _, err) =
             turn.shell(Some("/bin/zsh"), &turn.claude_command(&detached, &cwd_file));

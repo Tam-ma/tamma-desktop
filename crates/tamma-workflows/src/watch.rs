@@ -894,6 +894,7 @@ impl Workflows {
     /// Restart hook: a trigger recorded but never started is woken now; one whose turn was
     /// cut off by the restart is marked `interrupted` (surfaced, never re-run).
     pub(crate) fn watch_recover(&self) -> Result<usize> {
+        let mut cut_off = Vec::new();
         let pending: Vec<(String, String)> = self.tx(|tx| {
             let interrupted: Vec<(String, String)> = {
                 let mut stmt = tx.prepare(
@@ -915,6 +916,7 @@ impl Workflows {
                 )
                 .tag("projectId", project_id)
                 .emit(tx)?;
+                cut_off.push(message_id.clone());
             }
             let mut stmt = tx.prepare(
                 "SELECT message_id, project_id FROM orc_messages
@@ -925,6 +927,10 @@ impl Workflows {
                 .collect::<rusqlite::Result<_>>()?;
             Ok(rows)
         })?;
+        // A turn cut off never runs again: the questions it held go to the person.
+        for message_id in &cut_off {
+            self.release_asks_of_wake(message_id)?;
+        }
         // Recorded triggers wait for the automation tutorial; finishing it starts them.
         if !self.unprompted_work_allowed()? {
             return Ok(0);

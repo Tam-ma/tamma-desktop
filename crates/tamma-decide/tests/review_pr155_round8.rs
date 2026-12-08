@@ -149,7 +149,7 @@ fn h1_cd_and_pushd_to_glob_expands_on_disk_and_catches_symlink_escape() {
 
     // Single unambiguous in-run glob (`src/goo?` -> `src/good`) stays inside the run.
     let (id, lv) = bash_with(&c, "cd src/goo? && cat a.rs");
-    assert_eq!((id.as_str(), lv), ("fs.read", 1));
+    assert_eq!((id.as_str(), lv), ("fs.read", 0));
 }
 
 #[cfg(unix)]
@@ -173,9 +173,9 @@ fn h2_leading_var_and_glob_option_injection() {
     table(
         "H2 benign $PATH and non-leading globs stay low",
         &[
-            ("echo $PATH", "fs.read", 1),
-            ("ls src/*.rs", "fs.read", 1),
-            ("cat -- src/x.rs", "fs.read", 1),
+            ("echo $PATH", "fs.read", 0),
+            ("ls src/*.rs", "fs.read", 0),
+            ("cat -- src/x.rs", "fs.read", 0),
         ],
     );
 
@@ -203,7 +203,7 @@ fn h2_leading_var_and_glob_option_injection() {
 
     // In a clean directory with no `-`-named files, `wc -l *.rs` stays low (1).
     let (id, lv) = bash_with(&c, "cd src/clean && wc -l *.rs");
-    assert_eq!((id.as_str(), lv), ("fs.read", 1));
+    assert_eq!((id.as_str(), lv), ("fs.read", 0));
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn h3_control_bytes_and_h4_zsh_equals_expansion() {
     // Quoted `'=x'` as a grep pattern stays low (1).
     table(
         "H4 quoted '=x' stays low",
-        &[("grep '=x' src/x.rs", "fs.read", 1)],
+        &[("grep '=x' src/x.rs", "fs.read", 0)],
     );
 }
 
@@ -404,15 +404,15 @@ fn m1_recursive_secret_search_and_m2_ls_lr_and_low_pwd_home_taint() {
         let (id, lv) = bash_with(&c_env, cmd);
         assert_eq!(
             (id.as_str(), lv),
-            ("fs.read", 1),
+            ("fs.read", 0),
             "M1/H10 clean subdir `{cmd}`"
         );
     }
     // Project WITHOUT `.env`: `grep -rn` stays low (1); `rg --hidden` / `rg -uu` / `grep --include`
     // are intentionally omitted from the initial map -> 85.
     for (cmd, want_id, want_lv) in [
-        ("grep -rn foo .", "fs.read", 1),
-        ("rg --smart-case foo", "fs.read", 1),
+        ("grep -rn foo .", "fs.read", 0),
+        ("rg --smart-case foo", "fs.read", 0),
         ("rg --smart-case --hidden foo", "shell.run", 85),
         ("rg -uu foo", "shell.run", 85),
         ("grep -rn foo --include='*.rs' .", "shell.run", 85),
@@ -459,12 +459,12 @@ fn over_raises_git_config_read_and_fact_gated_git_and_db_rules() {
     table(
         "git config safe / --local reads -> git.read (1)",
         &[
-            ("git config user.name", "git.read", 1),
-            ("git config --get user.name", "git.read", 1),
-            ("git config get user.name", "git.read", 1),
-            ("git config --local --list", "git.read", 1),
-            ("git config --local -l", "git.read", 1),
-            ("git config --local --get x", "git.read", 1),
+            ("git config user.name", "git.read", 0),
+            ("git config --get user.name", "git.read", 0),
+            ("git config get user.name", "git.read", 0),
+            ("git config --local --list", "git.read", 0),
+            ("git config --local -l", "git.read", 0),
+            ("git config --local --get x", "git.read", 0),
         ],
     );
     floor(

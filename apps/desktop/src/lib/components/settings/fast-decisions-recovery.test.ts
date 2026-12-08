@@ -76,3 +76,15 @@ it("keeps the active consent and decision policy when their writes fail", async 
   expect(await screen.findByTestId("fast-decisions-point-error")).toHaveTextContent("Settings are read-only");
   expect(toggle).toHaveAttribute("aria-checked", "false");
 });
+
+it("puts a point's saved mode back in its select after a refused mode change", async () => {
+  daemon.state.fastDecisions.points.P4 = { ...daemon.state.fastDecisions.points.P4, mode: "observe" };
+  vi.spyOn(daemon, "setFastDecisionPoint").mockRejectedValue(new Error("Settings write refused"));
+  render(FastDecisionsPanel);
+  await fireEvent.click(screen.getByTestId("fast-decisions-tab-points"));
+  const select = screen.getByTestId("fast-decision-mode-P4");
+  expect(select).toHaveValue("observe");
+  await fireEvent.change(select, { target: { value: "recommend" } });
+  expect(await screen.findByText("Settings write refused")).toBeVisible();
+  expect(select).toHaveValue("observe");
+});

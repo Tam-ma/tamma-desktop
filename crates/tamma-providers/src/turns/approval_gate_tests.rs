@@ -845,7 +845,7 @@ fn read_only_request(id: &str) -> ApprovalRequest {
 /// ones (8 KiB) `retire` compacts: a temporary file, `sync_all` (F_FULLFSYNC on macOS), a
 /// rename and a reopen, all on the thread that is answering, inside the journal's lock that
 /// every other answer's journal write waits on. The supervisor's ruling is a plain write, no
-/// fsync, before the answer; the owner's budget for an answer the rules give is 100 ms. Here
+/// fsync, before the answer; the owner's budget for an answer the rules give is 10 ms. Here
 /// nothing but the answering thread touches the journal (no record is queued, so the writer
 /// thread never retires anything), so a changed inode means the answers did the rewrite.
 #[cfg(unix)]

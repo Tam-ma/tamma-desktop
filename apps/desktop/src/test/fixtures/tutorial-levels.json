@@ -15,13 +15,13 @@
     {
       "about": "Read or search files inside the project folder.",
       "id": "fs.read",
-      "level": 1,
+      "level": 0,
       "locked": false
     },
     {
       "about": "Look at local history and changes.",
       "id": "git.read",
-      "level": 1,
+      "level": 0,
       "locked": false
     },
     {

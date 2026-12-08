@@ -1004,6 +1004,7 @@ fn npm_shim_checked_target(
 #[cfg(test)]
 thread_local! {
     static GIT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GIT_SPAWN_ARGS: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// How many `git` commands [`build_command_no_window`] has built on this thread (tests count
@@ -1011,6 +1012,13 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn git_spawns() -> usize {
     GIT_SPAWNS.with(std::cell::Cell::get)
+}
+
+/// The arguments of every `git` command [`build_command_no_window`] has built on this thread,
+/// in order (tests name which probes an approval starts).
+#[cfg(test)]
+pub(crate) fn git_spawn_args() -> Vec<Vec<String>> {
+    GIT_SPAWN_ARGS.with(|a| a.borrow().clone())
 }
 
 /// Builds a `std::process::Command` for `program` ([`launch_target`]: resolved, and an npm
@@ -1025,6 +1033,7 @@ pub fn build_command_no_window(
     #[cfg(test)]
     if program == "git" {
         GIT_SPAWNS.with(|n| n.set(n.get() + 1));
+        GIT_SPAWN_ARGS.with(|a| a.borrow_mut().push(args.to_vec()));
     }
     let (resolved, args) = launch_target(program, args, env, cfg!(windows))?;
     // Rust's Windows launcher wraps .cmd/.bat with cmd /d /c and escapes the

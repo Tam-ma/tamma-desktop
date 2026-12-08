@@ -66,7 +66,7 @@ fn signed_command_map_envelope_verifies_and_classifies() {
         &ShippedLevels,
     );
     assert_eq!(ls.action_id, "fs.read");
-    assert_eq!(ls.level, 1);
+    assert_eq!(ls.level, 0);
     assert_eq!(ls.matched_form_id.as_deref(), Some("ls.read"));
 }
 

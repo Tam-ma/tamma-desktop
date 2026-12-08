@@ -35,6 +35,7 @@ extension OrcThread {
         case "waiting_for_approval": ("Review", .approval)
         case "waiting_for_children", "waiting_for_ci": ("Waiting", .input)
         case "failed": ("Needs attention", .approval)
+        case "idle" where !(lastErrorCode ?? "").isEmpty: ("Paused", .input)
         case "completed", "succeeded", "done": ("Complete", .completed)
         default: ("Idle", .textSecondary)
         }

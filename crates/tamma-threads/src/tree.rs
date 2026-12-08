@@ -99,13 +99,15 @@ pub struct ThreadRow {
     pub tokens: i64,
     pub summary: Option<String>,
     pub last_error: Option<String>,
+    /// Why the thread failed or stopped, as a closed code a phone can read (never prose).
+    pub last_error_code: Option<crate::failure::FailureCode>,
     pub created_at: String,
     pub updated_at: String,
 }
 
 /// `threads.options` key holding the entry a person switched to for the next turn only.
 pub(crate) const NEXT_TURN_START: &str = "next_turn_start";
-pub(crate) const THREAD_COLS: &str = "thread_id, parent_thread_id, root_thread_id, root_workflow_id, project_id, kind, role_id, title, task, provider_instance_id, model_id, target_instance_id, options, workspace_mode, workspace_state, repo_path, base_ref, worktree_id, worktree_path, branch, work_state, autonomy_level, depth, generation, cancel_fenced, requires_approval, one_shot, panel_id, family, fork_of, fork_point, turns, tokens, summary, last_error, created_at, updated_at";
+pub(crate) const THREAD_COLS: &str = "thread_id, parent_thread_id, root_thread_id, root_workflow_id, project_id, kind, role_id, title, task, provider_instance_id, model_id, target_instance_id, options, workspace_mode, workspace_state, repo_path, base_ref, worktree_id, worktree_path, branch, work_state, autonomy_level, depth, generation, cancel_fenced, requires_approval, one_shot, panel_id, family, fork_of, fork_point, turns, tokens, summary, last_error, created_at, updated_at, last_error_code";
 
 impl ThreadRow {
     pub(crate) fn from_row_pub(r: &Row<'_>) -> rusqlite::Result<Self> {
@@ -152,6 +154,10 @@ impl ThreadRow {
             last_error: r.get(34)?,
             created_at: r.get(35)?,
             updated_at: r.get(36)?,
+            last_error_code: r
+                .get::<_, Option<String>>(37)?
+                .as_deref()
+                .and_then(crate::failure::FailureCode::parse),
         })
     }
 
@@ -193,6 +199,7 @@ impl ThreadRow {
             "tokens": self.tokens,
             "summary": self.summary,
             "last_error": self.last_error,
+            "last_error_code": self.last_error_code.map(crate::failure::FailureCode::as_str),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         })
@@ -465,11 +472,16 @@ fn complete(tx: &Transaction<'_>, row: &mut ThreadRow) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn fail(tx: &Transaction<'_>, row: &mut ThreadRow, error: &str) -> Result<()> {
-    row.last_error = Some(clip(error, 500));
+pub(crate) fn fail(
+    tx: &Transaction<'_>,
+    row: &mut ThreadRow,
+    error: &str,
+    code: crate::failure::FailureCode,
+) -> Result<()> {
+    mark_last_error(row, clip(error, 500), code);
     tx.execute(
-        "UPDATE threads SET last_error = ?2 WHERE thread_id = ?1",
-        params![row.thread_id, row.last_error],
+        SET_LAST_ERROR,
+        params![row.thread_id, row.last_error, code.as_str()],
     )?;
     tx.execute(
         "UPDATE thread_messages SET state = 'failed' WHERE thread_id = ?1 AND state IN ('queued', 'active')",
@@ -481,6 +493,17 @@ pub(crate) fn fail(tx: &Transaction<'_>, row: &mut ThreadRow, error: &str) -> Re
         crate::delegation::panel_member_settled(tx, &panel, row)?;
     }
     Ok(())
+}
+
+/// Saves why the thread stopped (`?1` thread, `?2` prose for this computer, `?3` the closed
+/// code for a phone). Written by each caller next to the event it records.
+pub(crate) const SET_LAST_ERROR: &str =
+    "UPDATE threads SET last_error = ?2, last_error_code = ?3 WHERE thread_id = ?1";
+
+/// Why the thread stopped, on the row: then save it with [`SET_LAST_ERROR`].
+fn mark_last_error(row: &mut ThreadRow, error: String, code: crate::failure::FailureCode) {
+    row.last_error = Some(error);
+    row.last_error_code = Some(code);
 }
 
 // ------------------------------------------------------------------ params
@@ -745,7 +768,7 @@ impl Threads {
             }
             let ts = now();
             tx.execute(
-                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, '{{}}', ?7, ?11, ?8, ?12, NULL, NULL, NULL, 'idle', ?9, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?10, ?10)"),
+                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, '{{}}', ?7, ?11, ?8, ?12, NULL, NULL, NULL, 'idle', ?9, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?10, ?10, NULL)"),
                 params![id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts, ws_state, base_ref],
             )?;
             ev(
@@ -950,6 +973,7 @@ impl Threads {
                     "panel_id": row.panel_id,
                     "depth": row.depth,
                     "last_error": row.last_error,
+                    "last_error_code": row.last_error_code.map(crate::failure::FailureCode::as_str),
                     "waiting_on": limits_waiting_on(c, row)?,
                 });
                 let nodes = kids
@@ -1405,7 +1429,7 @@ impl Threads {
                     set_state(tx, &mut row, "working")?;
                     kick = Some(thread_id.clone());
                 }
-                _ => fail(tx, &mut row, "rejected by reviewer")?,
+                _ => fail(tx, &mut row, "rejected by reviewer", crate::failure::FailureCode::ReviewRejected)?,
             }
             let response = json!({"approval_id": approval_id, "thread_id": thread_id, "decision": resolved, "work_state": row.work_state});
             if let Some((cid, (d, None))) = &receipt {
@@ -1586,12 +1610,17 @@ impl Threads {
         self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
             let note = clip(&format!("waiting: {why}"), 300);
-            if row.last_error.as_deref() != Some(note.as_str()) {
-                row.last_error = Some(note.clone());
+            let code = crate::failure::FailureCode::of_resume_block(why);
+            // Said once; a note from before the code (a v4 database) still gets its code.
+            let said = row.last_error.as_deref() == Some(note.as_str());
+            if !said || row.last_error_code.is_none() {
+                mark_last_error(&mut row, note, code);
                 tx.execute(
-                    "UPDATE threads SET last_error = ?2 WHERE thread_id = ?1",
-                    params![row.thread_id, note],
+                    SET_LAST_ERROR,
+                    params![row.thread_id, row.last_error, code.as_str()],
                 )?;
+            }
+            if !said {
                 ev(
                     "THREAD.RESUME.BLOCKED",
                     json!({"threadId": row.thread_id, "reason": why}),
@@ -1813,7 +1842,12 @@ impl Threads {
             };
             let max_turns = resolved.role(&row.role_id).and_then(|r| r["max_turns"].as_i64()).unwrap_or(80);
             if row.turns >= max_turns {
-                fail(tx, &mut row, &format!("role turn budget of {max_turns} exhausted"))?;
+                fail(
+                    tx,
+                    &mut row,
+                    &format!("role turn budget of {max_turns} exhausted"),
+                    crate::failure::FailureCode::TurnBudgetExhausted,
+                )?;
                 return Ok(None);
             }
             let mut steers: Vec<(String, String)> = {
@@ -1852,6 +1886,16 @@ impl Threads {
                 tx.execute(
                     "UPDATE thread_messages SET state = 'applied', attempt_id = ?2 WHERE message_id = ?1",
                     params![sid, attempt_id],
+                )?;
+            }
+            // A new attempt is running: why the last one stopped no longer applies, even if
+            // this one is cancelled before it settles.
+            if row.last_error.is_some() || row.last_error_code.is_some() {
+                row.last_error = None;
+                row.last_error_code = None;
+                tx.execute(
+                    "UPDATE threads SET last_error = NULL, last_error_code = NULL WHERE thread_id = ?1",
+                    [&row.thread_id],
                 )?;
             }
             set_state(tx, &mut row, "working")?;
@@ -1979,7 +2023,7 @@ impl Threads {
                         "UPDATE thread_attempts SET state = 'failed', output = ?2, finished_at = ?3 WHERE attempt_id = ?1",
                         params![intent.attempt_id, clip(&e.message, 500), now()],
                     )?;
-                    fail(tx, &mut row, &e.message)?;
+                    fail(tx, &mut row, &e.message, crate::failure::FailureCode::of_turn_error(&e))?;
                     Ok(true)
                 }
                 Ok(r) if r.reason.as_ref().is_some_and(|v| v["reconcile_required"] == true) => {
@@ -1992,7 +2036,7 @@ impl Threads {
                         "UPDATE thread_messages SET state = 'failed' WHERE message_id = ?1",
                         [&intent.message_id],
                     )?;
-                    fail(tx, &mut row, detail)?;
+                    fail(tx, &mut row, detail, crate::failure::FailureCode::ReconcileRequired)?;
                     Ok(true)
                 }
                 Ok(r) if r.status != "completed" => {
@@ -2009,10 +2053,15 @@ impl Threads {
                         [&intent.attempt_id],
                     )?;
                     let reason = r.reason.clone().unwrap_or_else(|| json!({"status": r.status}));
-                    row.last_error = Some(clip(&format!("suspended: {}", reason["reason"].as_str().unwrap_or("unavailable")), 300));
+                    let code = crate::failure::FailureCode::of_suspension(&reason);
+                    mark_last_error(
+                        &mut row,
+                        clip(&format!("suspended: {}", reason["reason"].as_str().unwrap_or("unavailable")), 300),
+                        code,
+                    );
                     tx.execute(
-                        "UPDATE threads SET last_error = ?2 WHERE thread_id = ?1",
-                        params![row.thread_id, row.last_error],
+                        SET_LAST_ERROR,
+                        params![row.thread_id, row.last_error, code.as_str()],
                     )?;
                     set_state(tx, &mut row, "idle")?;
                     ev(
@@ -2067,12 +2116,14 @@ impl Threads {
         row.turns += 1;
         row.tokens += i64::try_from(r.output_tokens).unwrap_or(0);
         row.summary = Some(summary.clone());
+        row.last_error = None;
+        row.last_error_code = None;
         if r.instance_id.is_some() {
             row.provider_instance_id = r.instance_id.clone();
             row.model_id = r.model.clone();
         }
         tx.execute(
-            "UPDATE threads SET turns = ?2, tokens = ?3, summary = ?4, provider_instance_id = ?5, model_id = ?6, last_error = NULL, updated_at = ?7 WHERE thread_id = ?1",
+            "UPDATE threads SET turns = ?2, tokens = ?3, summary = ?4, provider_instance_id = ?5, model_id = ?6, last_error = NULL, last_error_code = NULL, updated_at = ?7 WHERE thread_id = ?1",
             params![row.thread_id, row.turns, row.tokens, row.summary, row.provider_instance_id, row.model_id, now()],
         )?;
         record_outputs(tx, row, &intent.attempt_id, &output)?;

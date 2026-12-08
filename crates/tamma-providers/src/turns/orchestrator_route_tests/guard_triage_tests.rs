@@ -94,7 +94,9 @@ fn a_host_wide_ps_is_refused_by_rule_with_how_to_check_the_server() {
         assert!(
             a["delayMs"]
                 .as_u64()
-                .is_some_and(|ms| ms <= tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS * 10),
+                // Generous for a debug build on a busy machine; the budget itself is the
+                // release build's (`approval_latency_tests`).
+                .is_some_and(|ms| ms < 1_000),
             "{a}"
         );
     }

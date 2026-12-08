@@ -8,7 +8,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use tamma_decide::matrix::local_hosts::{
-    analyze_curl, analyze_wget, HttpCommandAnalysis, ParsedUrlTarget, TargetFamily, UrlHostClass,
+    analyze_curl, analyze_wget, HttpCommandAnalysis, ParsedUrlTarget, RequestMethodKind,
+    TargetFamily, UrlHostClass,
 };
 use tamma_decide::matrix::risky_services::{
     classify_tcp_listener, classify_unidentified_port, classify_unix_socket, ListenerFacts,
@@ -47,6 +48,59 @@ pub struct ServiceCheckContext<'a> {
     pub current_uid: Option<u32>,
     /// Tamma's own in-memory runtime ports and `state_root`.
     pub tamma_endpoints: &'a TammaEndpoints,
+    /// Ports a server the command itself starts listens on ([`ports_the_line_serves`]).
+    pub line_ports: &'a [u16],
+}
+
+/// The ports a project server this command surely starts in the background, before its first
+/// request, listens on (`PORT=3917 node src/server.js & … curl …`): see
+/// [`tamma_decide::matrix::ports_served_in_background`]. A server after a condition (`false &&
+/// …`), one run for its version or help, one in the foreground, or one after the request
+/// serves nothing. A loopback request to such a port that nothing listens on now can only reach
+/// that server (see [`classify_loopback_url`]).
+pub fn ports_the_line_serves(command: &str) -> Vec<u16> {
+    tamma_decide::matrix::ports_served_in_background(command)
+}
+
+/// Whether nothing is bound to TCP `port` on any local address right now, checked live (never
+/// from the cached listener snapshot): a socket of this process binds the IPv4 and IPv6
+/// wildcard addresses without `SO_REUSEADDR`, which fails while any socket holds the port, a
+/// listener of another user or of root included (which a process listing may not see).
+/// `false` whenever that cannot be shown; an IPv6 stack that is not there holds nothing.
+fn port_unbound_now(port: u16) -> bool {
+    use socket2::{Domain, Socket, Type};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    let free = |domain: Domain, addr: SocketAddr| -> Option<bool> {
+        let socket = match Socket::new(domain, Type::STREAM, None) {
+            Ok(s) => s,
+            Err(_) if domain == Domain::IPV6 => return None,
+            Err(_) => return Some(false),
+        };
+        if socket.set_reuse_address(false).is_err() {
+            return Some(false);
+        }
+        if domain == Domain::IPV6 && socket.set_only_v6(true).is_err() {
+            return Some(false);
+        }
+        match socket.bind(&addr.into()) {
+            Ok(()) => Some(true),
+            Err(e)
+                if domain == Domain::IPV6 && e.kind() == std::io::ErrorKind::AddrNotAvailable =>
+            {
+                None
+            }
+            Err(_) => Some(false),
+        }
+    };
+    let v4 = free(
+        Domain::IPV4,
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+    );
+    let v6 = free(
+        Domain::IPV6,
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+    );
+    v4 == Some(true) && v6 != Some(false)
 }
 
 /// Output of inspecting one or more `curl`/`wget` parts in a shell command.
@@ -145,6 +199,7 @@ fn classify_loopback_url(
     snapshot: &ProbeSnapshot,
     url: &ParsedUrlTarget,
     ctx: &ServiceCheckContext<'_>,
+    one_plain_read: bool,
 ) -> (
     LocalServiceClass,
     Option<&'static str>,
@@ -163,6 +218,36 @@ fn classify_loopback_url(
     let lookup = listeners_for_target(snapshot, target_addr_for_url(url), port);
     if lookup.result != IdentResult::Ok || lookup.listeners.is_empty() {
         let (svc, kind) = classify_unidentified_port(port, ctx.tamma_endpoints);
+        // Nothing listens on the port yet and the command itself starts a server there: the
+        // request can only reach that server, the run's own. A Tamma, control or risky port
+        // keeps its class.
+        // The snapshot may be a second old, and on macOS it does not see another user's
+        // listener (`libproc` is refused for it and reports none): the port must be free now,
+        // checked live.
+        let own_server = matches!(lookup.result, IdentResult::Ok | IdentResult::NoListener)
+            && lookup.listeners.is_empty()
+            && svc == LocalServiceClass::Unidentified
+            && ctx.line_ports.contains(&port)
+            && port_unbound_now(port);
+        if own_server {
+            return (LocalServiceClass::Run, None, lookup.backend, lookup.result);
+        }
+        // Nothing listens on the port, checked live: the request is refused and reaches no
+        // service (gridcalc v0.1.54 ask 25, `curl localhost:3187` after the run's own server
+        // stopped). Same live check, same Tamma, control and risky exceptions as above. Only a
+        // single read (a GET or HEAD with no body, no retry, no wait before or around it): a
+        // write, or a request that waits for a server to come up, may reach one that binds the
+        // port after the check. On Windows a socket bound with `SO_REUSEADDR` can share a port
+        // our bind finds free, so the check proves nothing there.
+        let nothing_there = one_plain_read
+            && !cfg!(windows)
+            && matches!(lookup.result, IdentResult::Ok | IdentResult::NoListener)
+            && lookup.listeners.is_empty()
+            && svc == LocalServiceClass::Unidentified
+            && port_unbound_now(port);
+        if nothing_there {
+            return (LocalServiceClass::Run, None, lookup.backend, lookup.result);
+        }
         return (svc, kind, lookup.backend, lookup.result);
     }
 
@@ -245,12 +330,17 @@ fn classify_loopback_url(
 
 /// Inspects one parsed `curl` or `wget` command against `probe`/`snapshot` and returns the
 /// `local.service` classification, run-owned ports, and closed-code [`NetTargetEvent`].
+///
+/// `line_may_wait`: the shell line may wait or retry around the request ([`line_may_wait`]).
 pub fn inspect_http_analysis(
     probe: &dyn ListenerProbe,
     snapshot: &ProbeSnapshot,
     analysis: &HttpCommandAnalysis,
     ctx: &ServiceCheckContext<'_>,
+    line_may_wait: bool,
 ) -> Option<LocalServiceInspection> {
+    let one_plain_read =
+        analysis.method == RequestMethodKind::Read && !analysis.unclassifiable && !line_may_wait;
     if analysis.urls.is_empty() && analysis.unix_socket.is_none() {
         return None;
     }
@@ -296,7 +386,8 @@ pub fn inspect_http_analysis(
 
     for url in &analysis.urls {
         let (svc_opt, kind_opt, backend, result) = if url.host_class == UrlHostClass::Loopback {
-            let (svc, kind, b, r) = classify_loopback_url(probe, snapshot, url, ctx);
+            let (svc, kind, b, r) =
+                classify_loopback_url(probe, snapshot, url, ctx, one_plain_read);
             if let Some(target) = run_target_for_url(url) {
                 if let Some((_, existing)) = target_services.iter_mut().find(|(t, _)| *t == target)
                 {
@@ -411,6 +502,7 @@ fn inspect_shell_command_depth(
     snapshot: &ProbeSnapshot,
     command: &str,
     ctx: &ServiceCheckContext<'_>,
+    may_wait: bool,
     depth: u8,
 ) -> Option<LocalServiceInspection> {
     const MAX_NESTED_DEPTH: u8 = 4;
@@ -430,7 +522,8 @@ fn inspect_shell_command_depth(
                 _ => None,
             };
             if let Some(analysis) = analysis {
-                if let Some(insp) = inspect_http_analysis(probe, snapshot, &analysis, ctx) {
+                if let Some(insp) = inspect_http_analysis(probe, snapshot, &analysis, ctx, may_wait)
+                {
                     combined = Some(merge_inspection(combined, insp));
                 }
             }
@@ -438,7 +531,7 @@ fn inspect_shell_command_depth(
         if depth < MAX_NESTED_DEPTH {
             for script in &stripped.nested_scripts {
                 if let Some(insp) =
-                    inspect_shell_command_depth(probe, snapshot, script, ctx, depth + 1)
+                    inspect_shell_command_depth(probe, snapshot, script, ctx, may_wait, depth + 1)
                 {
                     combined = Some(merge_inspection(combined, insp));
                 }
@@ -456,7 +549,49 @@ pub fn inspect_shell_command(
     command: &str,
     ctx: &ServiceCheckContext<'_>,
 ) -> Option<LocalServiceInspection> {
-    inspect_shell_command_depth(probe, snapshot, command, ctx, 0)
+    let may_wait = line_may_wait(command);
+    inspect_shell_command_depth(probe, snapshot, command, ctx, may_wait, 0)
+}
+
+/// Whether a shell line may wait, loop or retry around a request: a `sleep`, `wait`, `watch`,
+/// `timeout` or a loop, or a curl or wget retry option (wget's `-t N` also as `-t3` or in a
+/// cluster such as `-qt3`). Read from its words, so a quoted mention counts too (it only keeps
+/// a request from counting as one plain read).
+fn line_may_wait(command: &str) -> bool {
+    // A cluster of short options with `t` among its letters, its count attached or not.
+    let short_tries = |w: &str| {
+        w.strip_prefix('-')
+            .filter(|f| !f.starts_with('-'))
+            .is_some_and(|f| {
+                let letters = f.trim_end_matches(|c: char| c.is_ascii_digit());
+                !letters.is_empty()
+                    && letters.bytes().all(|b| b.is_ascii_alphabetic())
+                    && letters.contains('t')
+            })
+    };
+    command
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '{' | '}')
+        })
+        .map(|w| w.trim_matches(|c| c == '\'' || c == '"' || c == '$'))
+        .any(|w| {
+            matches!(
+                w,
+                "sleep"
+                    | "wait"
+                    | "watch"
+                    | "timeout"
+                    | "gtimeout"
+                    | "until"
+                    | "while"
+                    | "for"
+                    | "do"
+            ) || short_tries(w)
+                || w.starts_with("--retry")
+                || w.starts_with("--tries")
+                || w.starts_with("--wait")
+                || w.starts_with("--connect-timeout")
+        })
 }
 
 /// Convenience helper for tests and callers: runs `inspect_shell_command` with an injected
@@ -493,6 +628,31 @@ mod tests {
         AbstractContext, ActionRef, ChoiceSet, DecisionKind, DecisionModule, DecisionRequest,
         LocalContext,
     };
+
+    /// wget's retry count, however it is spelled, keeps a request from counting as one read;
+    /// an option without `t`, or a word that is no option cluster, does not.
+    #[test]
+    fn a_retry_count_may_wait_however_spelled() {
+        for line in [
+            "wget -t 3 http://127.0.0.1:3000/",
+            "wget -t3 http://127.0.0.1:3000/",
+            "wget -qt3 http://127.0.0.1:3000/",
+            "wget -qt 3 http://127.0.0.1:3000/",
+            "wget --tries=3 http://127.0.0.1:3000/",
+            "curl --retry 3 http://127.0.0.1:3000/",
+            "sleep 1; curl -s http://127.0.0.1:3000/",
+        ] {
+            assert!(line_may_wait(line), "{line}");
+        }
+        for line in [
+            "curl -s http://127.0.0.1:3000/",
+            "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/",
+            "wget -qO- http://127.0.0.1:3000/",
+            "sort -t, -k2 out.txt; curl -s http://127.0.0.1:3000/",
+        ] {
+            assert!(!line_may_wait(line), "{line}");
+        }
+    }
 
     fn pinfo(pid: u32, ppid: u32, uid: u32, start: u64, exe: &str, cwd: &str) -> ProcessInfo {
         ProcessInfo {
@@ -533,6 +693,7 @@ mod tests {
             run_started_at: Some(ProcStartTime(1000)),
             current_uid: Some(501),
             tamma_endpoints: &tamma,
+            line_ports: &[],
         };
 
         let probe = FakeProbe::new(IdentBackend::Libproc)
@@ -773,21 +934,110 @@ mod tests {
             ("net.request.local.tamma", 101)
         );
 
-        // 10. No listener on generic port 7777 -> Unidentified 90 (`ident_result = no_listener`)!
+        // 10. No listener on a free generic port. One plain GET reaches nothing and runs
+        // (gridcalc v0.1.54 ask 25); a write, or a request that waits or retries for a server
+        // to come up, stays `net.request.internal` (90) with `ident_result = no_listener`.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .unwrap();
         let none = classify_shell_with_probe(
             &probe,
-            "curl -s http://127.0.0.1:7777/",
+            &format!("curl -s http://127.0.0.1:{gone}/"),
             base_match_ctx(),
             &svc_ctx,
         );
-        assert_eq!(
-            (none.action_id.as_str(), none.level),
-            ("net.request.internal", 90)
-        );
+        if cfg!(windows) {
+            assert_eq!(
+                (none.action_id.as_str(), none.level),
+                ("net.request.internal", 90)
+            );
+        } else {
+            assert!(none.level <= 75, "{} {}", none.action_id, none.level);
+        }
         assert_eq!(
             none.net_target.as_ref().map(|t| t.ident_result.as_str()),
             Some("no_listener")
         );
+        for line in [
+            format!("curl -s -X POST http://127.0.0.1:{gone}/admin"),
+            format!("curl -s -d x=1 http://127.0.0.1:{gone}/"),
+            format!("curl -s -T f http://127.0.0.1:{gone}/"),
+            format!("curl -s -X DELETE http://127.0.0.1:{gone}/x"),
+            format!("wget -q --post-data=x http://127.0.0.1:{gone}/"),
+            format!("curl -s --retry 30 --retry-connrefused http://127.0.0.1:{gone}/"),
+            format!("curl -s --retry-all-errors http://127.0.0.1:{gone}/"),
+            format!("sleep 5; curl -s http://127.0.0.1:{gone}/"),
+            format!("until curl -s http://127.0.0.1:{gone}/; do :; done"),
+            format!("while true; do curl -s http://127.0.0.1:{gone}/; done"),
+            format!("wget -q --tries=50 http://127.0.0.1:{gone}/"),
+        ] {
+            let c = classify_shell_with_probe(&probe, &line, base_match_ctx(), &svc_ctx);
+            assert!(c.level >= 90, "{line}: {} {}", c.action_id, c.level);
+        }
+
+        // 10b. No listener yet on a port the same line starts its own server on: the run's.
+        // A free port of this machine, so the live check finds nothing bound there.
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .unwrap();
+        let line_ports = ports_the_line_serves(&format!(
+            "PORT={free} node src/server.js > log 2>&1 & PORT=5432 node src/server.js & \
+             curl -s http://127.0.0.1:{free}/"
+        ));
+        assert_eq!(line_ports, [free, 5432]);
+        let own_ctx = ServiceCheckContext {
+            line_ports: &line_ports,
+            ..svc_ctx.clone()
+        };
+        // (The request alone: the server's own `node` asks here, outside any sandbox.)
+        let own = classify_shell_with_probe(
+            &probe,
+            &format!("curl -s http://127.0.0.1:{free}/"),
+            base_match_ctx(),
+            &own_ctx,
+        );
+        assert!(own.level <= 75, "{} {}", own.action_id, own.level);
+        // A risky port keeps its class, and a port with a listener is decided by who listens.
+        let pg = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:5432/",
+            base_match_ctx(),
+            &own_ctx,
+        );
+        assert!(pg.level >= 90, "{} {}", pg.action_id, pg.level);
+        assert!(
+            ports_the_line_serves("PORT=80 node s.js & PORT=x node s.js & PORT=3000 cat f &")
+                .is_empty()
+        );
+
+        // 10c. PR #625 review, blocking 2: a listener the snapshot does not see (macOS
+        // `libproc` is refused another user's or root's sockets, and the snapshot is cached)
+        // still holds the port: checked live, the request is not the line's own server's.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held_port = held.local_addr().unwrap().port();
+        let held_ports = [held_port];
+        let blind_ctx = ServiceCheckContext {
+            line_ports: &held_ports,
+            ..svc_ctx.clone()
+        };
+        let blind = classify_shell_with_probe(
+            &probe,
+            &format!("curl -s -X POST http://127.0.0.1:{held_port}/admin"),
+            base_match_ctx(),
+            &blind_ctx,
+        );
+        assert!(blind.level > 75, "{} {}", blind.action_id, blind.level);
+        drop(held);
+        // The spoofed launches serve no port: run for their version, or after `false &&`.
+        for line in [
+            "PORT=8080 node --version; curl -s -X POST http://127.0.0.1:8080/admin",
+            "false && PORT=5000 python3 --version; curl -s http://127.0.0.1:5000/",
+            "false && PORT=5000 python3 app.py & curl -s http://127.0.0.1:5000/",
+        ] {
+            assert!(ports_the_line_serves(line).is_empty(), "{line}");
+        }
 
         // 11. No listener on distinctive Postgres port 5432 -> Risky 95!
         let dnat_pg = classify_shell_with_probe(
@@ -906,7 +1156,9 @@ mod tests {
         assert!(!after_drop.ports.contains(&47821));
 
         // 16. Finding #4 regressions: run/project ownership NEVER leaks across shell segments
-        //     or wrapped commands!
+        //     or wrapped commands! Port 44444 is held by a listener the snapshot does not see,
+        //     so the live check finds it bound and the request is no "nothing there" read.
+        let _held_44444 = std::net::TcpListener::bind("127.0.0.1:44444");
         let wrapped_unowned = classify_shell_with_probe(
             &probe,
             "curl -s http://127.0.0.1:3000/ && env curl -s http://127.0.0.1:44444/",
@@ -1063,6 +1315,7 @@ mod tests {
             run_started_at: None,
             current_uid: Some(501),
             tamma_endpoints: &tamma,
+            line_ports: &[],
         };
         let match_ctx_sub = MatchContext::for_run(&wt)
             .with_cwd(&wt_sub)
