@@ -246,12 +246,13 @@ function pendingStart(item: OrcItem | undefined): boolean {
 /**
  * Adds a new row to a chat timeline. A start card still waiting on the person stays below the
  * latest message: the daemon records the card (`ORC.TOOL.APPROVAL_REQUIRED`) inside the turn,
- * before the reply that asks about it (`ORC.MESSAGE.APPENDED`), so a newer row goes above any
- * waiting cards at the end. Live and replayed events place rows the same way.
+ * before the reply that asks about it (`ORC.MESSAGE.APPENDED`), so a newer message goes above
+ * any waiting start cards at the end. Any other new row (another card, a note) is newer than
+ * the card and goes last. Live and replayed events place rows the same way.
  */
 export function placeNewRow(thread: OrcItem[], item: OrcItem): void {
   let at = thread.length;
-  if (!pendingStart(item)) {
+  if (item.kind === "message") {
     while (at > 0 && pendingStart(thread[at - 1])) at -= 1;
   }
   thread.splice(at, 0, item);
