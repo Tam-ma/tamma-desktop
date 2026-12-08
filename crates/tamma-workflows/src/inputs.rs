@@ -782,6 +782,21 @@ pub(crate) fn kept(conn: &Connection, scope: &str, key: &str) -> Result<Option<V
     Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
 }
 
+/// Everything kept under `scope`, as `(key, value)` pairs.
+pub(crate) fn kept_all(conn: &Connection, scope: &str) -> Result<Vec<(String, Value)>> {
+    let mut stmt =
+        conn.prepare("SELECT command_id, response FROM receipts WHERE scope = ?1 ORDER BY rowid")?;
+    let rows = stmt
+        .query_map([format!("{KEEP_PREFIX}{scope}")], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(k, v)| serde_json::from_str(&v).ok().map(|v| (k, v)))
+        .collect())
+}
+
 /// Forgets what [`keep`] kept under `(scope, key)`.
 pub(crate) fn forget(conn: &Connection, scope: &str, key: &str) -> Result<()> {
     conn.execute(

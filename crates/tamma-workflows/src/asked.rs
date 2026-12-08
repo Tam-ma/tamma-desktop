@@ -1920,9 +1920,12 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
             .find(|&&e| e > end)
             .copied()
             .unwrap_or(text.len());
-        // Marked exact before it in its sentence, or right after it.
+        // Marked exact before it in its sentence, or right after it. A mark before a string
+        // given as an example ("Tests that assert formula text compare it exactly, for example
+        // "=B2*C2"") is about a kind of text: the example is not a string to show.
         let after = lower_words(&text[end..stop]);
-        if marked(&lower_words(&text[start..at]), &text[start..at])
+        if (marked(&lower_words(&text[start..at]), &text[start..at])
+            && !given_as_example(&text[start..at]))
             || after.first().is_some_and(|w| marks_exact(w))
             || text[end..stop]
                 .trim_start_matches(QUOTES)
@@ -1977,6 +1980,18 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         }
     }
     !found
+}
+
+/// Whether `head` (a sentence up to a quoted string) gives the string as an example: its last
+/// words are "for example", "for instance", "e.g." or "such as" ("compare it exactly, for
+/// example "=B2*C2"").
+fn given_as_example(head: &str) -> bool {
+    let ws = lower_words(head);
+    let last = |n: usize| ws[ws.len().saturating_sub(n)..].join(" ");
+    matches!(
+        last(2).as_str(),
+        "for example" | "for instance" | "such as" | "e g"
+    ) || last(1) == "eg"
 }
 
 /// Whether the words `after` a quoted string (in its clause) make the string the one that
@@ -3429,5 +3444,42 @@ mod tests {
             exact_to_show(&Ledger::default(), Some(doc)),
             [("=SUM(A1:A4)".to_owned(), "AC-28".to_owned())]
         );
+    }
+
+    /// gridcalc-sort, v0.1.54, AC-34: "Tests that assert formula text compare it exactly, for
+    /// example "=B2*C2"". The mark is about a kind of text; the quoted string is an example of
+    /// it, not a string the program must show. It stayed asked after #627, and the run's
+    /// tests only feed it in, so `exact_strings` could never pass.
+    #[test]
+    fn an_example_of_a_kind_of_text_marked_exact_is_not_a_string_to_show() {
+        let to_show = |text: &str| -> Vec<String> {
+            exact_to_show(&build(&[message("m1", text)]), None)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect()
+        };
+        for text in [
+            "Tests that assert formula text compare it exactly, for example \"=B2*C2\".",
+            "Tests compare formula text exactly, for instance `=A1+B1`.",
+            "Compare formula text exactly, e.g. `=A1+B1`.",
+            "Compare formula text exactly, e.g., `=A1+B1`.",
+            "Compare it exactly, eg `=A1+B1`.",
+            "Tests compare labels exactly, such as `Total`.",
+        ] {
+            assert!(to_show(text).is_empty(), "{text}: {:?}", to_show(text));
+        }
+        let doc = "## Acceptance criteria\n- AC-34: New automated tests exist for the sort. Tests that assert formula text compare it exactly, for example \"=B2*C2\".\n";
+        assert!(exact_to_show(&Ledger::default(), Some(doc)).is_empty());
+        // A string marked exact itself, or one an output word governs, is still asked.
+        for (text, exact) in [
+            ("Show exactly `Total: 5` in the footer.", "Total: 5"),
+            (
+                "For example, the footer shows `Total: 5` exactly.",
+                "Total: 5",
+            ),
+            ("Keep the header verbatim: `X-Rate: 1`.", "X-Rate: 1"),
+        ] {
+            assert_eq!(to_show(text), [exact], "{text}");
+        }
     }
 }

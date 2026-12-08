@@ -1801,11 +1801,10 @@ impl ProviderDriver for ClaudeDriver {
             if let Some(script) = g.script_path().to_str() {
                 extra_env_owned.push((crate::sandbox::CLAUDE_SHELL_PREFIX_ENV, script.to_owned()));
             }
-            // Claude Code writes `<tmpdir>/claude-*-cwd` after every Bash call; inside the
-            // sandbox only the turn's scratch folder is writable. Claude Code also keeps its
-            // per-session temp files there, so confined commands can write next to them: Claude
-            // Code (not Tamma's sandbox) is then responsible for not trusting planted files.
-            if let Some(tmpdir) = g.scratch().to_str() {
+            // Claude Code keeps its per-session temp files and its `claude-*-cwd` file in a
+            // private folder no confined command can read or write; the launcher writes the cwd
+            // file there for it after each command (#474).
+            if let Some(tmpdir) = g.claude_tmpdir().to_str() {
                 extra_env_owned.push((crate::sandbox::CLAUDE_TMPDIR_ENV, tmpdir.to_owned()));
             }
         }

@@ -1,0 +1,148 @@
+{
+ "items": [
+  {
+   "id": "ASK-1",
+   "kind": "message",
+   "quote": "Gridcalc is used for small lists: price lists, stock counts, team budgets, usually with a total under the list.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-2",
+   "kind": "message",
+   "quote": "The most requested feature is sorting.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-3",
+   "kind": "message",
+   "quote": "Support has also logged two bugs that keep coming back.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-4",
+   "kind": "message",
+   "quote": "Both are in this ticket because sorting touches the same code and we want the totals people see to be trustworthy before we ship it.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-5",
+   "kind": "message",
+   "quote": "Add **Sort A→Z** and **Sort Z→A** for the selected range, sorting its rows by the column of the active cell, the way Excel does.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-6",
+   "kind": "message",
+   "quote": "Fix the two bugs below.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-7",
+   "kind": "message",
+   "quote": "\"My totals sometimes show an old number, or 0, right after I change a value. Clicking around or reloading sometimes fixes it and sometimes doesn't, and `npm run calc` on the exported file can show yet another number.\" Seen most on sheets where people built the list bottom-up or put the total above the list.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "exact": [
+    "When I delete the last item of a list, the total under it turns into #CYCLE!. Deleting an item in the middle is fine."
+   ],
+   "id": "ASK-8",
+   "kind": "message",
+   "quote": "\"When I delete the last item of a list, the total under it turns into #CYCLE!. Deleting an item in the middle is fine.\" Same with deleting the last column of a range.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-9",
+   "kind": "message",
+   "quote": "Follow CONTRIBUTING.md and SPEC.md. No third-party packages, no build step, npm scripts unchanged.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-10",
+   "kind": "message",
+   "quote": "The page and `npm run calc` must keep showing the same value for the same sheet.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-11",
+   "kind": "message",
+   "quote": "Everything that works today (formulas, copy/paste, insert/delete, undo/redo, import/export, storage) must keep working.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-12",
+   "kind": "message",
+   "quote": "With a range selected, Sort A→Z / Z→A reorders whole rows of the selection by the active cell's column. Cells outside the selection do not move.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-13",
+   "kind": "message",
+   "quote": "Numbers sort as numbers (9 before 10). Text sorts alphabetically. Sorting uses the values the cells show, so a column of formulas sorts by its results.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "exact": [
+    "=B2*C2"
+   ],
+   "id": "ASK-14",
+   "kind": "message",
+   "quote": "A formula inside a sorted row keeps working on its own row (an Amount of `=B2*C2` still multiplies that row's quantity and price after the row moves).",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-15",
+   "kind": "message",
+   "quote": "Totals and other formulas outside the sorted rows keep working: the total under a list is the same after a sort.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-16",
+   "kind": "message",
+   "quote": "One Undo puts the sheet back exactly as it was (formulas included); Redo sorts again; the sorted sheet survives a reload and `npm run calc` agrees with the page.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-17",
+   "kind": "message",
+   "quote": "Bug 1: after any edit, every cell that depends on it shows the right value at once, however the sheet was built, on the page and in the CLI.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-18",
+   "kind": "message",
+   "quote": "Bug 2: deleting the last row (or rows, or column) of a range shrinks the range; the total keeps adding up the rest.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-19",
+   "kind": "message",
+   "quote": "New tests for the sort and for both fixes.",
+   "source": "01a25195-0da4-74ea-b53c-991c2dc07e83"
+  },
+  {
+   "id": "ASK-20",
+   "kind": "message",
+   "quote": "Treat the first selected row as a header, and leave it in place, when its non-blank cells are all text and at least one cell below it in the selection holds a number; otherwise sort every selected row.",
+   "source": "01a25196-ce3e-73f5-b0c8-a034c841ef65"
+  },
+  {
+   "id": "ASK-21",
+   "kind": "message",
+   "quote": "Order like Excel: numbers, then text A→Z ignoring case, then FALSE, TRUE; Z→A reverses that, but empty cells always go last, and rows with equal keys keep their order in both directions.",
+   "source": "01a25196-ce3e-73f5-b0c8-a034c841ef65"
+  },
+  {
+   "id": "ASK-22",
+   "kind": "message",
+   "quote": "Formulas outside the sorted rows keep pointing at the same cells, as in Excel.",
+   "source": "01a25196-ce3e-73f5-b0c8-a034c841ef65"
+  },
+  {
+   "id": "ASK-23",
+   "kind": "message",
+   "quote": "Yes, confirmed: use npm run test and npm run lint to verify.",
+   "source": "01a25196-ce3e-73f5-b0c8-a034c841ef65"
+  }
+ ]
+}
