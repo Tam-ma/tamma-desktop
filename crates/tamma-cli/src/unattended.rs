@@ -303,7 +303,19 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
             ))
         }
         UnattendedAction::Approvals { action } => approvals(ctx, action).await,
-        UnattendedAction::ApproveStart { project, proposal } => {
+        UnattendedAction::ApproveStart {
+            project,
+            proposal,
+            proposal_flag,
+        } => {
+            let proposal = proposal
+                .as_deref()
+                .or(proposal_flag.as_deref())
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| {
+                    CliError::usage("give the proposal's id as PROPOSAL or --proposal ID")
+                })?;
             let mut s = ctx.session().await?;
             let v = s
                 .client

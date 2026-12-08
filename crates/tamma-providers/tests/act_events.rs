@@ -750,6 +750,7 @@ fn web_mcp_and_session_facts_carry_targets_never_bodies() {
             slash_commands: vec!["review".into()],
             agents: vec![],
             tools: 12,
+            ..SessionInventory::default()
         }));
         emit(TurnEvent::SessionInventory(SessionInventory::default()));
     });
@@ -868,6 +869,7 @@ fn realistic_turn(r: &Path, turn: usize, emit: &dyn Fn(TurnEvent)) {
         slash_commands: names("command", 20),
         agents: names("agent", 5),
         tools: 40,
+        ..SessionInventory::default()
     }));
     let call = |kind: &str, i: usize| format!("toolu_01{kind}{turn}{i:09}");
     for i in 0..5 {

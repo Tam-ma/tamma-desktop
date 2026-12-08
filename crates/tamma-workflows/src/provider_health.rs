@@ -1,7 +1,8 @@
 //! The Orchestrator tells the person about its accounts in the chat, as a normal message: an
 //! account ran out, needs sign-in, stopped answering or can't run, which account takes its
 //! work meanwhile (or that none is ready), when one is back, and when it moved work to
-//! another account. The message goes to the project the person last wrote in (one place, not
+//! another account. Also when an account's own harness plugin or config hides Tamma's tools
+//! from the model, and when they reach it again (Tamma never changes that config). The message goes to the project the person last wrote in (one place, not
 //! every project), is part of the Orchestrator's own mailbox, and is never repeated for the
 //! state it already reported for that account, across restarts too.
 //!
@@ -30,6 +31,9 @@ pub enum ProviderNotice {
         account: NamedAccount,
         switched_back: bool,
     },
+    /// Tamma's tools reach the account's model again, after it was reported hiding them
+    /// ([`HealthIssue::ToolsHidden`]). Reported as the state `back`, like [`Self::Back`].
+    ToolsVisible { account: NamedAccount },
     /// Tamma moved work from one account to another (`reason`: `preemptive` or `error`).
     Switched {
         from: NamedAccount,
@@ -43,7 +47,9 @@ impl ProviderNotice {
     pub fn account(&self) -> &NamedAccount {
         match self {
             ProviderNotice::Issue(h) => &h.account,
-            ProviderNotice::Back { account, .. } => account,
+            ProviderNotice::Back { account, .. } | ProviderNotice::ToolsVisible { account } => {
+                account
+            }
             ProviderNotice::Switched { from, .. } => from,
         }
     }
@@ -53,7 +59,7 @@ impl ProviderNotice {
     pub fn state(&self) -> String {
         match self {
             ProviderNotice::Issue(h) => h.issue.map_or("ok", HealthIssue::as_str).to_owned(),
-            ProviderNotice::Back { .. } => "back".to_owned(),
+            ProviderNotice::Back { .. } | ProviderNotice::ToolsVisible { .. } => "back".to_owned(),
             ProviderNotice::Switched { to, reason, .. } => {
                 format!("switched:{reason}:{}", to.account_id.to_ascii_lowercase())
             }
@@ -63,6 +69,10 @@ impl ProviderNotice {
     /// The message, in English (the Desktop shows `providerHealth` in the person's language).
     pub fn text(&self) -> String {
         match self {
+            ProviderNotice::Issue(h) if h.issue == Some(HealthIssue::ToolsHidden) => format!(
+                "{}'s own plugins or settings are hiding Tamma's tools from the model, so its turns run without them. Tamma doesn't change that tool's own config: check its plugins and tool settings (for OpenCode, its global config folder), and the next turn will pick the tools up.",
+                h.account.display_name()
+            ),
             ProviderNotice::Issue(h) => {
                 let name = h.account.display_name();
                 let what = match h.issue {
@@ -78,7 +88,8 @@ impl ProviderNotice {
                     Some(HealthIssue::CannotRun) => {
                         format!("{name} can't run with the installed tool")
                     }
-                    None => format!("{name} is ready"),
+                    // Told above.
+                    Some(HealthIssue::ToolsHidden) | None => format!("{name} is ready"),
                 };
                 match (&h.fallback, h.issue) {
                     (Some(fb), Some(HealthIssue::Out)) if h.resets_at_ms.is_none() => {
@@ -100,6 +111,10 @@ impl ProviderNotice {
             ProviderNotice::Back { account, .. } => {
                 format!("{} is back and ready again.", account.display_name())
             }
+            ProviderNotice::ToolsVisible { account } => format!(
+                "Tamma's tools reach {} again.",
+                account.display_name()
+            ),
             ProviderNotice::Switched { from, to, reason } => {
                 let (from, to) = (from.display_name(), to.display_name());
                 if reason == "preemptive" {
@@ -124,6 +139,9 @@ impl ProviderNotice {
                 account,
                 switched_back,
             } => json!({"event": "back", "account": account, "switchedBack": switched_back}),
+            ProviderNotice::ToolsVisible { account } => {
+                json!({"event": "tools_back", "account": account})
+            }
             ProviderNotice::Switched { from, to, reason } => {
                 json!({"event": "switched", "account": from, "to": to, "reason": reason})
             }
@@ -308,6 +326,23 @@ mod tests {
             .text(),
             "kimi-code is nearly used up, so I moved work to claude-msd."
         );
+    }
+
+    #[test]
+    fn hidden_tools_are_told_plainly_without_a_fallback_and_their_return_too() {
+        let n = issue(HealthIssue::ToolsHidden, None, None);
+        let text = n.text();
+        assert!(text.starts_with("kimi-code's own plugins or settings are hiding Tamma's tools"));
+        assert!(text.contains("Tamma doesn't change that tool's own config"));
+        assert!(!text.contains("meanwhile"));
+        assert_eq!(n.state(), "tools_hidden");
+        assert_eq!(n.payload()["event"], "tools_hidden");
+        let back = ProviderNotice::ToolsVisible {
+            account: named("kimi", "kimi", "kimi-code"),
+        };
+        assert_eq!(back.text(), "Tamma's tools reach kimi-code again.");
+        assert_eq!(back.state(), "back");
+        assert_eq!(back.payload()["event"], "tools_back");
     }
 
     #[test]

@@ -21,6 +21,9 @@ pub const ACCOUNT_REMOVED: &str = "PROVIDER.ACCOUNT.REMOVED";
 pub const ACCOUNT_SIGNED_OUT: &str = "PROVIDER.ACCOUNT.SIGNED_OUT";
 pub const ACCOUNT_LOGIN_COMPLETED: &str = "PROVIDER.ACCOUNT.LOGIN_COMPLETED";
 pub const ACCOUNT_MODELS_REFRESHED: &str = "PROVIDER.ACCOUNT.MODELS_REFRESHED";
+/// An account's harness started or stopped hiding Tamma's own MCP tools from the model
+/// (`accountId`, `hidden`, `reason`).
+pub const ACCOUNT_TOOLS_HIDDEN: &str = "PROVIDER.ACCOUNT.TOOLS_HIDDEN";
 pub const CREDENTIAL_REPLACED: &str = "PROVIDER.CREDENTIAL.REPLACED";
 pub const QUOTA_UPDATED: &str = "PROVIDER.QUOTA.UPDATED";
 pub const QUOTA_EXHAUSTED: &str = "PROVIDER.QUOTA.EXHAUSTED";

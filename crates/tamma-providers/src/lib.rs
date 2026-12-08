@@ -62,6 +62,7 @@ pub mod limits;
 pub mod local_service;
 pub mod mcp_client;
 pub mod mcp_config;
+pub mod mcp_visibility;
 pub mod model_kinds;
 pub mod orchestrator_judge;
 pub mod orchestrator_route;

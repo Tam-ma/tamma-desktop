@@ -76,6 +76,12 @@ export interface LimitAccount {
   staleReason?: string | null;
   /** When the account runs out and comes back (`limits` from the hub). */
   limit?: AccountLimit | null;
+  /**
+   * Why the account's own harness plugin or config hides Tamma's tools from the model
+   * (`not_loaded`, `disabled`, `tools_stripped`, `never_listed`), else null. Tamma keeps using
+   * the account and never changes that config (#677).
+   */
+  toolsHidden?: string | null;
 }
 
 export type LimitState = "ok" | "near" | "out" | "unknown";
@@ -245,6 +251,7 @@ export function normalizeQuotaSnapshot(raw: unknown): QuotaReading[] {
         renewal: renewalOf(o["renewal"]),
         staleReason: sOrNull(o["stale_reason"]),
         limit: normalizeLimit(o["limits"]),
+        toolsHidden: sOrNull(obj(o["tools_hidden"])["reason"]),
       };
     })
     .filter((a): a is QuotaReading => a !== null);
