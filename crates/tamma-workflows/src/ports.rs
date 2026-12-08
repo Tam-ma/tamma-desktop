@@ -692,7 +692,7 @@ impl HubAgent {
         spec: tamma_providers::hub::TurnSpec,
         sub_thread_id: &str,
     ) -> Result<Value, PortError> {
-        run_provider_turn(&self.hub, &self.turns, spec, Some(sub_thread_id))
+        run_provider_turn(&self.hub, &self.turns, spec, Some(sub_thread_id), &|| false)
     }
 }
 
@@ -717,6 +717,7 @@ fn run_provider_turn(
     turns: &tamma_providers::turns::ActiveTurnRegistry,
     mut spec: tamma_providers::hub::TurnSpec,
     sub_thread_id: Option<&str>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Value, PortError> {
     spec.approval_policy.workflow_step = true;
     let stopping = |e: PortError| {
@@ -731,7 +732,7 @@ fn run_provider_turn(
         }
     };
     let v = turns
-        .run_owned(hub, spec, sub_thread_id, None)
+        .run_owned_unless(hub, spec, sub_thread_id, None, cancelled)
         .map_err(|e| PortError {
             reason: e
                 .data
@@ -891,7 +892,7 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
         spec.place.step_role = Some(crate::requirements::stages::PROMPT_ROLE.into());
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
-        let v = run_provider_turn(&self.hub, &self.turns, spec, None)?;
+        let v = run_provider_turn(&self.hub, &self.turns, spec, None, &|| false)?;
         Ok(v["output"].as_str().unwrap_or_default().to_owned())
     }
 }
@@ -928,6 +929,14 @@ impl crate::devruns::stages::DevAgent for HubAgent {
         &self,
         turn: &crate::devruns::stages::DevTurn,
     ) -> Result<crate::devruns::stages::DevReply, PortError> {
+        self.turn_unless(turn, &|| false)
+    }
+
+    fn turn_unless(
+        &self,
+        turn: &crate::devruns::stages::DevTurn,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::devruns::stages::DevReply, PortError> {
         let mut spec = step_turn_spec(json!({
             "workflow_id": turn.workflow_id,
             "input": turn.prompt,
@@ -944,7 +953,7 @@ impl crate::devruns::stages::DevAgent for HubAgent {
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
-        let v = self.run_owned(spec, &sub)?;
+        let v = run_provider_turn(&self.hub, &self.turns, spec, Some(&sub), cancelled)?;
         Ok(crate::devruns::stages::DevReply {
             raw: v["output"].as_str().unwrap_or_default().to_owned(),
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),

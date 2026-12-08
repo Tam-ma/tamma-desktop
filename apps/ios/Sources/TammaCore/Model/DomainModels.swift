@@ -146,6 +146,9 @@ public struct OrcThread: Identifiable, Sendable, Equatable, Codable {
     public var workflowId: String?
     public var branch: String?
     public var workState: String?
+    /// The desktop's closed failure code (`last_error_code`): why the thread failed, or why an
+    /// idle thread is paused (out of usage, signed out, waiting on new rules...).
+    public var lastErrorCode: String?
     public var messages: [ThreadMessage]
     public var steerCards: [SteerCard]
     public init(id: String, projectId: String, projectName: String, messages: [ThreadMessage] = [], steerCards: [SteerCard] = []) {

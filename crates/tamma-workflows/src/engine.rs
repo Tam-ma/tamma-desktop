@@ -2322,7 +2322,8 @@ impl Workflows {
         lock(&self.driving).keys().cloned().collect()
     }
 
-    /// What [`coding_view`] reads live for one work run (outside the store's connection).
+    /// What [`coding_view`] reads live for one work run: not stored, so a caller that must
+    /// agree with the store reads it inside its transaction.
     fn coding_live(&self, workflow_id: &str) -> CodingLive {
         CodingLive {
             approvals: self.coding_approvals(workflow_id),
@@ -2685,14 +2686,17 @@ impl Workflows {
 
     /// `workflow.ask_person`: the Orchestrator decided that the person is needed on a run
     /// held for its decision; the person gets the run's not-done question
-    /// ([`crate::done_gates::ask_person`]).
+    /// ([`crate::done_gates::ask_person`]). Optional `retry_recommended: false` and
+    /// `diagnosis` say that checking again cannot pass, and why: the card then does not
+    /// recommend "Check again".
     pub fn workflow_ask_person(&self, args: &Value) -> Result<Value> {
         let id = args["workflow_id"]
             .as_str()
             .ok_or_else(|| WorkflowError::invalid("workflow_id is required"))?
             .to_owned();
+        let advice = crate::done_gates::RetryAdvice::from_args(args)?;
         let now = self.now();
-        self.tx(|tx| crate::done_gates::ask_person(tx, &id, &now))
+        self.tx(|tx| crate::done_gates::ask_person(tx, &id, &advice, &now))
     }
 
     /// `workflow.cancel`: closes every open gate, cancels its tasks and bumps the generation
@@ -4704,7 +4708,6 @@ impl Workflows {
                 Ok(None)
             }
             Step::Waiting { bookmark_id, kind } => {
-                let live = (kind == "devrun").then(|| self.coding_live(&wf.workflow_id));
                 let cloud_retry_after: Option<i64> = self.tx(|tx| {
                     let retry_after_ms = if kind == "cloud_backoff" {
                         load_workflow(tx, &wf.workflow_id)?
@@ -4740,6 +4743,11 @@ impl Workflows {
                         if let Some(until) = retry_after_ms {
                             payload["retry_after_ms"] = json!(until);
                         }
+                        // Read in the transaction, as `coding_approvals_changed` reads it: an
+                        // approval raised before this read is seen here, and one raised after
+                        // it syncs again once this commits (it waits on this transaction), so
+                        // the event never records `running` past an open approval.
+                        let live = (kind == "devrun").then(|| self.coding_live(&wf.workflow_id));
                         if let Some(live) = &live {
                             // Waiting on its own coding run is not waiting on the person: say
                             // which (the run's own waits and approvals have their own events).
