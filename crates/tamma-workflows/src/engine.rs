@@ -1986,6 +1986,17 @@ impl Workflows {
         self.start_workflow(raw, principal, true, Some(thread))
     }
 
+    /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
+    /// run: an issue a Tamma turn takes on (`issue.work`, #529).
+    pub(crate) fn workflow_start_unless_requirements_open(
+        &self,
+        raw: Value,
+        principal: &str,
+        thread: &str,
+    ) -> Result<Value> {
+        self.start_workflow(raw, principal, false, Some(thread))
+    }
+
     fn start_workflow(
         &self,
         raw: Value,
@@ -2218,9 +2229,7 @@ impl Workflows {
             }
             if let Some(thread) = unless_open_on {
                 let project_id = p.project_id.as_deref().unwrap_or("default");
-                if let Some(open) = crate::requirements::driver::open_thread_run(tx, project_id, thread)? {
-                    return Err(crate::requirements::driver::requirements_open_error(&open.run_id));
-                }
+                crate::requirements::driver::refuse_if_requirements_open(tx, project_id, thread)?;
             }
             let workflow_id = format!("wf-{}", new_id());
             let issue_id = p.issue_id.clone().unwrap_or_else(|| format!("local-{}", new_id()));

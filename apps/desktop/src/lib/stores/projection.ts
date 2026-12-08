@@ -204,6 +204,11 @@ const START_FAILURES = new Map<string, { label: MessageKey; detail: MessageKey }
   ["ORC.START.NO_FOLDER", { label: "chat.startNoFolder.label", detail: "chat.startNoFolder.detail" }],
 ]);
 
+/** A start Tamma's turn did not make for a reason other than the person's settings (#529). */
+const START_REFUSALS = new Map<string, { label: MessageKey; detail: MessageKey }>([
+  ["WORKFLOW.START.REQUIREMENTS_OPEN", { label: "chat.startRequirementsOpen.label", detail: "chat.startRequirementsOpen.detail" }],
+]);
+
 /** Why a turn that meant to start work ended with none started and none waiting on you. */
 const NOT_STARTED_DETAILS = new Map<string, MessageKey>([
   ["refused", "chat.notStarted.refused"],
@@ -1187,8 +1192,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const flowLabel = plainFlowKind(str(p, "flowKind")) ?? plainFlowTitle(str(p, "flowTitle"));
       // A start refused for its argument shape, or for a missing project folder, says what it
       // means by its closed code; every other failure keeps the general card.
+      // A start refused because the thread's requirements run is still open is no settings block.
       const startCard = ev.type === "ORC.TOOL.FAILED" && p["tool"] === "workflow.start"
-        ? START_FAILURES.get(String(p["code"])) : undefined;
+        ? START_FAILURES.get(String(p["code"]))
+        : ev.type === "ORC.TOOL.DENIED" ? START_REFUSALS.get(String(p["code"])) : undefined;
       if (startCard) {
         pushThread(state, projectId, {
           kind: "activity", id: ev.event_id, at: at(ev), label: i18n.t(startCard.label), projectId,

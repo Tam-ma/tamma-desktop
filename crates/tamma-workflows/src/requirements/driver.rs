@@ -2371,6 +2371,19 @@ pub(crate) const REQUIREMENTS_OPEN_CODE: &str = "WORKFLOW.START.REQUIREMENTS_OPE
 /// What Tamma reads when it tries to start work while the thread's requirements run is open.
 pub(crate) const REQUIREMENTS_OPEN_REASON: &str = "Work is already being set up on this thread: its requirements run is still open, so no second flow starts beside it. Tell the person the open run goes on and takes their reply; if they want separate work, they can say it is a new request.";
 
+/// Refuses a start (with [`requirements_open_error`]) while `thread` has an open requirements
+/// run. Called in the transaction that would create the run or its card (#529).
+pub(crate) fn refuse_if_requirements_open(
+    conn: &Connection,
+    project: &str,
+    thread: &str,
+) -> Result<()> {
+    match open_thread_run(conn, project, thread)? {
+        Some(open) => Err(requirements_open_error(&open.run_id)),
+        None => Ok(()),
+    }
+}
+
 /// The refusal of a start while `run_id` is open on the thread.
 pub(crate) fn requirements_open_error(run_id: &str) -> WorkflowError {
     WorkflowError::conflict(REQUIREMENTS_OPEN_REASON)
