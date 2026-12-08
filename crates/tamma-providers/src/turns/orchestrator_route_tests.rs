@@ -737,7 +737,7 @@ fn an_inline_node_script_in_a_read_only_step_is_a_local_run_the_orchestrator_all
     assert_eq!(a["decider"], "orchestrator", "{a}");
 }
 
-/// Under automation the accepted delay for an approval is 100 ms (owner, 2026-12-06). The
+/// Under automation the accepted delay for an approval is 10 ms (owner, 2026-12-07). The
 /// Orchestrator's own answers are made by the rules, synchronously: no model is asked on that
 /// path, even with the fast-decisions point on. The model-call count is the gate; the time
 /// bound is generous so it holds on a loaded CI machine.

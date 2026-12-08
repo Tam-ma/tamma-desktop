@@ -1576,9 +1576,10 @@ pub enum RouteKind {
     AgentQuestion,
 }
 
-/// The accepted delay for an approval that needs no person (owner, 2026-12-06). An audit of
-/// an automatic answer carries `delayMs`, from the request reaching the turn to the answer.
-pub const AUTO_APPROVAL_BUDGET_MS: u64 = 100;
+/// The accepted delay for an approval that needs no person: 10 ms (owner, 2026-12-07; 100 ms
+/// from 2026-12-06). An audit of an automatic answer carries `delayMs`, from the request
+/// reaching the turn to the answer; one over this says `slow_auto_approval`.
+pub const AUTO_APPROVAL_BUDGET_MS: u64 = 10;
 
 /// Structured audit event emitted under [`DECISION_MADE_EVENT`] for every governed decision,
 /// human resolution, or aggregated read-only summary (feeds the future Activity view).

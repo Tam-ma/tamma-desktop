@@ -3306,8 +3306,10 @@ impl State {
                 && no_cdpath
                 && parts.is_empty()
                 && self.cwd.as_deref().is_some_and(|d| {
-                    super::host_disk::read_dir(d).is_ok()
-                        && super::host_disk::symlink_metadata(Path::new(d).join(".")).is_ok()
+                    tamma_core::paths::looked_once("cd_enterable", Path::new(d), || {
+                        super::host_disk::read_dir(d).is_ok()
+                            && super::host_disk::symlink_metadata(Path::new(d).join(".")).is_ok()
+                    })
                 });
             // Only a `cd` that surely runs and succeeds sets `$OLDPWD` to a folder known here.
             self.oldpwd = left.filter(|_| self.sure_cd);
