@@ -1935,7 +1935,8 @@ impl Workflows {
                     (
                         "The whole change (diff against the base, uncommitted edits included)"
                             .to_owned(),
-                        trusted::diff_against(g, &root, against),
+                        // Unreadable: no diff input, never an empty one.
+                        trusted::diff_against(g, &root, against).unwrap_or_default(),
                     )
                 }),
                 _ => None,
@@ -2918,12 +2919,11 @@ impl Workflows {
             ));
         }
         let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
-        let diff = git
-            .map(|g| trusted::diff_against(g, root, &base))
-            .unwrap_or_default();
-        let found = trusted::masking_in_diff(&diff);
+        // `None`: the change could not be read whole (a checkout Tamma will not read safely,
+        // or a git command that failed). It is never read as an empty change.
+        let diff = git.and_then(|g| trusted::diff_against(g, root, &base));
         if stage == debug::FIX {
-            if !diff.trim().is_empty() {
+            if let Some(diff) = diff.filter(|d| !d.trim().is_empty()) {
                 docs.retain(|(k, _)| *k != DocKind::Patch);
                 docs.push((DocKind::Patch, diff));
             }
@@ -2942,12 +2942,16 @@ impl Workflows {
             }
             let d = receipt.debug.get_or_insert_with(Default::default);
             let mut masking = d.masking.clone().unwrap_or_default();
-            masking.extend(found);
+            if let Some(diff) = &diff {
+                masking.extend(trusted::masking_in_diff(diff));
+            }
             masking.sort();
             masking.dedup();
             // Masking is always reported at verify: Desktop's own reading of the diff counts
-            // even when the model reported none.
-            d.masking = Some(masking.clone());
+            // even when the model reported none. A diff Desktop could not read certifies
+            // nothing: the masking stays unreported (verify is then incomplete), whatever the
+            // model said.
+            d.masking = diff.is_some().then(|| masking.clone());
             facts.masking = masking;
         }
         Ok(())
