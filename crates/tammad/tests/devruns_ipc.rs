@@ -425,3 +425,130 @@ async fn desktop_runs_a_held_step_again() {
     );
     daemon.shutdown().await;
 }
+
+/// The latest status the stored events gave a sub-thread of work run `work`, and what it said
+/// it waits on.
+async fn sub_thread_status(c: &mut Client, work: &str) -> (Value, Value) {
+    let mut latest = (Value::Null, Value::Null);
+    let mut after = json!("0");
+    loop {
+        let page = c
+            .call("events.replay", json!({"after_seq": after, "limit": 128}))
+            .await
+            .unwrap();
+        for e in page["events"].as_array().unwrap() {
+            let ty = e["type"].as_str();
+            if matches!(
+                ty,
+                Some("SUBTHREAD.SPAWN.RECORDED" | "SUBTHREAD.STATUS.CHANGED")
+            ) && e["payload"]["workflowId"] == work
+            {
+                latest = (
+                    e["payload"]["status"].clone(),
+                    e["payload"]["waitingOn"].clone(),
+                );
+            }
+        }
+        if page["has_more"] != true {
+            return latest;
+        }
+        after = page["next_after_seq"].clone();
+    }
+}
+
+async fn until_sub_thread(c: &mut Client, work: &str, status: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (now, on) = sub_thread_status(c, work).await;
+            if now == status {
+                return on;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the sub-thread never said {status}"))
+}
+
+/// #487: the daemon itself installs the listener that a coding or debug turn's tool approval
+/// tells (no test installs it by hand): raising one marks the stage sub-thread "Waiting on
+/// you", resolving it marks it working again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_tells_the_sub_thread_when_a_debug_turn_raises_or_resolves_a_tool_approval() {
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let repo = home.dir.path().join("shop");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "shop\n").unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "init"],
+    );
+
+    let agent = ScriptedDevAgent::new();
+    agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Export crashes.", "environment": "local",
+            "verdict": "clarify", "questions": [{"text": "Which format crashes?", "options": ["CSV", "PDF"]}]}),
+    );
+    agent.hold(debug::INTAKE);
+    // A failed assertion still lets the held turn go, so the daemon can stop.
+    struct Release(std::sync::Arc<ScriptedDevAgent>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _release = Release(agent.clone());
+    let mut cfg = home.config();
+    cfg.workflows.devruns.enabled = true;
+    cfg.workflow_ports_injected = true;
+    cfg.workflows.ports.agent = ScriptedAgent::new();
+    cfg.workflows.ports.runner = ScriptedRunner::new();
+    let dev: std::sync::Arc<dyn tamma_workflows::devruns::stages::DevAgent> = agent.clone();
+    cfg.workflows.ports.dev_agent = Some(dev);
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    c.call("governance.dial.set", json!({"value": 90}))
+        .await
+        .unwrap();
+    confirm_test_command(&mut c, &repo, &["cargo", "test"]).await;
+    let started = c
+        .call(
+            "workflow.start",
+            json!({"definition_id": "adl.issue-to-pr", "project_id": "shop", "issue_id": "ISSUE-4",
+                "title": "Fix crash on export", "brief": "Export crashes", "wait": false,
+                "repo_path": repo.to_string_lossy(), "test_command": ["cargo", "test"],
+                "input": {"cause_unknown": true}}),
+        )
+        .await
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap().to_owned();
+
+    // The debug run's turn is working, and the work run waits on it: not on the person.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !agent.holding() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the debug turn never started");
+    assert_eq!(until_sub_thread(&mut c, &work, "running").await, "coding");
+
+    // The turn asks the person to approve a tool: only the daemon's listener hears it.
+    agent.raise_pending_approvals(&work, 1);
+    assert_eq!(until_sub_thread(&mut c, &work, "waiting").await, "person");
+    // Answered: working again.
+    agent.raise_pending_approvals(&work, 0);
+    assert_eq!(until_sub_thread(&mut c, &work, "running").await, "coding");
+
+    agent.release();
+    let run = debug_run(&mut c).await;
+    assert_eq!(run["waiting_for_you"], true);
+    daemon.shutdown().await;
+}

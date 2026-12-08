@@ -2346,6 +2346,25 @@ impl ActiveTurnRegistry {
         sub_thread_id: Option<&str>,
         thread_execution: Option<Arc<TurnExecutionContext>>,
     ) -> Result<Value, HubError> {
+        self.run_owned_unless(hub, spec, sub_thread_id, thread_execution, &|| false)
+    }
+
+    /// [`Self::run_owned`], asking `cancelled` once the turn is registered: when it says the
+    /// caller's work was cancelled, the turn is stopped before it starts (through the same
+    /// control as [`Self::cancel_sub_thread`]) and ends `cancelled` at once.
+    ///
+    /// A cancel that looked for the turn before it was registered found nothing to stop. Asking
+    /// after registering closes that gap: the cancel either finds the registered turn, or it
+    /// was recorded before this question and `cancelled` sees it. `cancelled` runs with no lock
+    /// of this registry held.
+    pub fn run_owned_unless(
+        &self,
+        hub: &ProviderHub,
+        spec: TurnSpec,
+        sub_thread_id: Option<&str>,
+        thread_execution: Option<Arc<TurnExecutionContext>>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, HubError> {
         let mut spec = with_spend_state(hub, spec);
         let ask_eligible = (sub_thread_id.is_some() || spec.stage_id.is_some())
             && spec.allowed_tools.as_deref() != Some(&[])
@@ -2360,11 +2379,24 @@ impl ActiveTurnRegistry {
             None,
             ask_eligible,
         )?;
-        inject_turn_mcp(hub, &mut spec, &turn);
-        turn.act_mcp_configured(&turn_servers(hub, &spec));
-        spec.place.live_turn_id = Some(turn.turn_id.clone());
-        spec.place.sub_thread_id = sub_thread_id.map(str::to_owned);
-        let mut result = hub.run_turn_streaming(spec, &exec);
+        if cancelled() {
+            turn.control.cancel();
+        }
+        // Stopped before it started (by `cancelled`, or a cancel that found it registered):
+        // nothing reaches the hub, which would otherwise admit and route the turn first.
+        let mut result = if turn.control.is_cancelled() {
+            Ok(json!({
+                "workflow_id": spec.workflow_id,
+                "status": "cancelled",
+                "attempts": [],
+            }))
+        } else {
+            inject_turn_mcp(hub, &mut spec, &turn);
+            turn.act_mcp_configured(&turn_servers(hub, &spec));
+            spec.place.live_turn_id = Some(turn.turn_id.clone());
+            spec.place.sub_thread_id = sub_thread_id.map(str::to_owned);
+            hub.run_turn_streaming(spec, &exec)
+        };
         // Only Tamma's own stop makes a turn `cancelled` (the hub already maps a tool's own
         // abort to a failure; this keeps the guarantee for every result shape).
         if !turn.control.is_cancelled() {

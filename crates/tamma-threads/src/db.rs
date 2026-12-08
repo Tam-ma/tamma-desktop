@@ -21,7 +21,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::Result;
 
 /// Bumped with each additive migration.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS threads (
     tokens INTEGER NOT NULL DEFAULT 0,
     summary TEXT,
     last_error TEXT,
+    last_error_code TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -357,18 +358,30 @@ pub fn open(path: &Path) -> Result<Connection> {
             "unsupported thread schema version",
         ));
     }
+    // Additive columns, each checked by name: a database opened by a build that already had
+    // one must not fail on a second ALTER.
+    let mut columns: Vec<(&str, &str)> = Vec::new();
     if version < 4 {
         // Who answered an approval, and on which computer or phone.
-        let columns: Vec<String> = tx
-            .prepare("SELECT name FROM pragma_table_info('thread_approvals')")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for column in ["answered_by", "answered_on_device_id"] {
-            if !columns.iter().any(|c| c == column) {
-                tx.execute_batch(&format!(
-                    "ALTER TABLE thread_approvals ADD COLUMN {column} TEXT"
-                ))?;
-            }
+        columns.extend([
+            ("thread_approvals", "answered_by"),
+            ("thread_approvals", "answered_on_device_id"),
+        ]);
+    }
+    if version < 5 {
+        // The closed failure code a paired phone reads (#549).
+        columns.push(("threads", "last_error_code"));
+    }
+    for (table, column) in columns {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            tx.execute_batch(&format!(
+                "ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" TEXT DEFAULT NULL"
+            ))?;
         }
     }
     tx.execute(

@@ -27,6 +27,7 @@ pub mod debug;
 pub(crate) mod driver;
 pub mod missing_tool;
 pub mod receipt;
+pub mod runner_report;
 pub mod shell;
 pub mod stages;
 pub(crate) mod store;

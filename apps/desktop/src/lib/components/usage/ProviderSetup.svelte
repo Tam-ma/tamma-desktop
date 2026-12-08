@@ -61,12 +61,14 @@
   function track(view: LoginView | null): void {
     login = view;
     stopPolling();
+    // Once the view is gone, a late reply neither opens a page nor starts another poll.
+    if (destroyed || view?.status !== "pending") return;
     // A sign-in that waits for a code: open its Google page once.
-    if (view?.status === "pending" && view.awaitingCode && view.verificationUri && openedFor !== view.loginId) {
+    if (view.awaitingCode && view.verificationUri && openedFor !== view.loginId) {
       openedFor = view.loginId;
       void openGooglePage(view.verificationUri);
     }
-    if (view?.status === "pending" && !destroyed) timer = setTimeout(() => void poll(view.loginId), pollMs);
+    timer = setTimeout(() => void poll(view.loginId), pollMs);
   }
 
   async function poll(loginId: string): Promise<void> {

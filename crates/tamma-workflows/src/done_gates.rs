@@ -1439,6 +1439,89 @@ pub(crate) fn hold(
     check: &Value,
     now: &str,
 ) -> Result<Option<String>> {
+    hold_advised(tx, wf, check, &RetryAdvice::default(), now)
+}
+
+/// What the Orchestrator says about checking again when it gives the person a run's not-done
+/// question (`workflow.ask_person`): `retry_recommended: false` when it found that checking
+/// again cannot pass, and its `diagnosis`, which the card shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RetryAdvice {
+    pub retry_recommended: Option<bool>,
+    pub diagnosis: Option<String>,
+}
+
+impl RetryAdvice {
+    /// The advice in `workflow.ask_person`'s arguments: optional `retry_recommended` (a
+    /// boolean) and `diagnosis` (text).
+    pub(crate) fn from_args(args: &Value) -> Result<Self> {
+        let retry_recommended = match &args["retry_recommended"] {
+            Value::Null => None,
+            Value::Bool(b) => Some(*b),
+            _ => {
+                return Err(crate::error::WorkflowError::invalid(
+                    "retry_recommended must be true or false.",
+                ))
+            }
+        };
+        let diagnosis = match &args["diagnosis"] {
+            Value::Null => None,
+            Value::String(s) => Some(s.trim().to_owned()).filter(|s| !s.is_empty()),
+            _ => {
+                return Err(crate::error::WorkflowError::invalid(
+                    "diagnosis must be text.",
+                ))
+            }
+        };
+        Ok(Self {
+            retry_recommended,
+            diagnosis,
+        })
+    }
+}
+
+/// Whether an earlier not-done question of the run failed on exactly the checks in `failed`: the
+/// run was released from it (checked again or repaired) and the same checks failed once more.
+/// A question that asked to confirm commands or completion does not count.
+fn failed_the_same_before(tx: &Connection, workflow_id: &str, failed: &[String]) -> Result<bool> {
+    let mut want = failed.to_vec();
+    want.sort_unstable();
+    let mut stmt = tx.prepare(
+        "SELECT request FROM bookmarks WHERE workflow_id = ?1 AND gate = ?2 AND subject_id = ?3",
+    )?;
+    let requests = stmt
+        .query_map(params![workflow_id, GATE, NOT_DONE], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(requests.iter().any(|raw| {
+        let request: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+        // A card that only asked to confirm commands or completion was no failed retry.
+        if needs_command_confirmation(&request) || request["confirm_completion"] == true {
+            return false;
+        }
+        let mut had: Vec<String> = request["failed_checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect();
+        had.sort_unstable();
+        had == want
+    }))
+}
+
+/// [`hold`], with the Orchestrator's `advice` on checking again. "Check again" is not the
+/// recommended answer when the Orchestrator says checking again cannot pass, or when the very
+/// same checks already failed on an earlier not-done question of this run: recommending it
+/// again only loops. The card then says why.
+pub(crate) fn hold_advised(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    check: &Value,
+    advice: &RetryAdvice,
+    now: &str,
+) -> Result<Option<String>> {
     let failures = failing_checks(check);
     let mut failed: Vec<String> = failures
         .iter()
@@ -1487,6 +1570,14 @@ pub(crate) fn hold(
         attempt: attempt + 1,
     };
     let confirm_completion = failed == [DoneGate::DecisionGate.id()];
+    let failed_again = failed_the_same_before(tx, &wf.workflow_id, &failed)?;
+    let retry_recommended = advice.retry_recommended != Some(false) && !failed_again;
+    let diagnosis = advice
+        .diagnosis
+        .as_deref()
+        .map(|d| tamma_core::redact::sanitize(d, 600))
+        .map(|d| d.trim().trim_end_matches('.').to_owned())
+        .filter(|d| !d.is_empty());
     let request = json!({
         "kind": NOT_DONE,
         "confirm_completion": confirm_completion,
@@ -1497,14 +1588,26 @@ pub(crate) fn hold(
         "counts": evidence["counts"],
         "repair_stalled": repair_stalled,
         "no_plan": no_plan,
+        "retry_recommended": retry_recommended,
+        "failed_again": failed_again,
     });
     let (bm, _) = open_bookmark(tx, &gate, &request, "not-done/v1", now)?;
+    // Why checking again will not pass, first: the Orchestrator's diagnosis, else that the
+    // same checks failed again.
+    let not_again = match (&diagnosis, failed_again) {
+        _ if retry_recommended => String::new(),
+        (Some(why), _) => format!(" Checking again is not likely to pass: {why}."),
+        (None, true) => " Checking again is not likely to pass: the same checks already failed again after the last check.".to_owned(),
+        (None, false) => " Checking again is not likely to pass without changes.".to_owned(),
+    };
     let mut summary = if repair_stalled {
         format!(
-            "{message}. The last repair round left the same tasks, requests or criteria open. Check again re-runs the check without another round; reply with what to change to start one, or stop the run."
+            "{message}.{not_again} The last repair round left the same tasks, requests or criteria open. Check again re-runs the check without another round; reply with what to change to start one, or stop the run."
         )
     } else if no_plan {
-        format!("{message}. Check again re-runs the check; it cannot make a plan.")
+        format!("{message}.{not_again} Check again re-runs the check; it cannot make a plan.")
+    } else if !retry_recommended {
+        format!("{message}.{not_again} Reply with what to change, or stop the run.")
     } else {
         format!("{message}. Fix the failing checks and check again, or stop the run.")
     };
@@ -1544,7 +1647,7 @@ pub(crate) fn hold(
             project_id: wf.project_id.clone(),
             title: message.clone(),
             summary,
-            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty(), "confirm_completion": confirm_completion, "open": open_work(&failures, &local)}),
+            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty(), "confirm_completion": confirm_completion, "retry_recommended": retry_recommended, "open": open_work(&failures, &local)}),
             action_key: crate::completion::COMPLETION_ACTION_KEY.into(),
             reason: message.clone(),
             always_escalate: true,
@@ -1692,8 +1795,14 @@ fn hold_for_orchestrator(
 
 /// `workflow.ask_person`: the Orchestrator decided the person is needed on a run held for it
 /// ([`hold_for_orchestrator`]). The run is held for the person as any not-done run is
-/// ([`hold`]): their not-done question, with the failing check and its reason.
-pub(crate) fn ask_person(tx: &Connection, workflow_id: &str, now: &str) -> Result<Value> {
+/// ([`hold_advised`]): their not-done question, with the failing check and its reason, and
+/// the Orchestrator's `advice` on checking again.
+pub(crate) fn ask_person(
+    tx: &Connection,
+    workflow_id: &str,
+    advice: &RetryAdvice,
+    now: &str,
+) -> Result<Value> {
     let wf = crate::engine::load_workflow(tx, workflow_id)?;
     if !held_for_orchestrator(&wf) {
         return Err(crate::error::WorkflowError::invalid(
@@ -1706,7 +1815,7 @@ pub(crate) fn ask_person(tx: &Connection, workflow_id: &str, now: &str) -> Resul
         [workflow_id],
     )?;
     let wf = crate::engine::load_workflow(tx, workflow_id)?;
-    hold(tx, &wf, &check, now)?;
+    hold_advised(tx, &wf, &check, advice, now)?;
     // The Orchestrator asked for this: its own wake-up about the card is only noted.
     tx.execute(
         "UPDATE orc_messages SET state = 'noted'
@@ -1883,6 +1992,40 @@ pub(crate) fn release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an earlier not-done question that failed on the same checks makes a failure a
+    /// repeat: one that only asked to confirm commands or completion does not.
+    #[test]
+    fn a_confirmation_only_question_is_not_a_failed_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let failed = vec!["exact_strings".to_owned()];
+        let open = |n: i64, request: Value| {
+            conn.execute(
+                "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                    subject_revision, attempt, request, response_schema, opened_at)
+                 VALUES (?1, 'wf-1', 0, ?2, ?3, 'check', ?4, ?5, 'not-done/v1', '2026-01-01')",
+                params![format!("bm-{n}"), GATE, NOT_DONE, n, request.to_string()],
+            )
+            .unwrap();
+        };
+        assert!(!failed_the_same_before(&conn, "wf-1", &failed).unwrap());
+        open(
+            1,
+            json!({"failed_checks": ["exact_strings"], "needs_confirmation": ["d1"]}),
+        );
+        open(
+            2,
+            json!({"failed_checks": ["exact_strings"], "confirm_completion": true}),
+        );
+        open(3, json!({"failed_checks": ["exact_strings", "acceptance"]}));
+        assert!(!failed_the_same_before(&conn, "wf-1", &failed).unwrap());
+        open(
+            4,
+            json!({"failed_checks": ["exact_strings"], "needs_confirmation": []}),
+        );
+        assert!(failed_the_same_before(&conn, "wf-1", &failed).unwrap());
+    }
 
     /// A run held for the Orchestrator's decision is not released by a check-again or resume:
     /// it stays held, with nothing changed.

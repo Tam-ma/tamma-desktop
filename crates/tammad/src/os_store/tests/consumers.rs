@@ -1,9 +1,10 @@
 use super::{memory, StoreError};
+use crate::brain_keychain::BrainKeychain;
 use crate::net_digests::{DigestVault, KeychainVault};
 use crate::provider_keychain::ProviderKeychain;
 use crate::sign_in_keychain::SignInKeychain;
 use std::path::Path;
-use tamma_brain_client::IssuerVault;
+use tamma_brain_client::{IssuerVault, SeatVault};
 use tamma_providers::env_secrets::{EnvSecretKey, EnvSecretStore};
 
 #[test]
@@ -108,4 +109,40 @@ fn provider_variables_resolve_by_home_account_nonce_and_generation() {
     assert_eq!(store.get(&key).unwrap().as_deref(), Some("fixture-value"));
     store.delete(&key).unwrap();
     assert_eq!(store.get(&key).unwrap(), None);
+}
+
+#[test]
+fn each_daemon_home_keeps_its_own_seat_sign_in_and_device_key() {
+    use tamma_brain_client::seat_vault::{DEVICE_SEED_ITEM, SESSION_ITEM};
+    memory::install();
+    let home = BrainKeychain::for_state_root(Path::new("brain-home"));
+    let other = BrainKeychain::for_state_root(Path::new("brain-other-home"));
+    home.set(SESSION_ITEM, "session-fixture").unwrap();
+    home.set(DEVICE_SEED_ITEM, "seed-fixture").unwrap();
+    assert!(other.get(SESSION_ITEM).unwrap().is_none());
+    assert!(other.get(DEVICE_SEED_ITEM).unwrap().is_none());
+    assert_eq!(
+        BrainKeychain::for_state_root(Path::new("brain-home"))
+            .get(DEVICE_SEED_ITEM)
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        "seed-fixture"
+    );
+    home.delete(SESSION_ITEM).unwrap();
+    assert!(home.get(SESSION_ITEM).unwrap().is_none());
+    home.delete(SESSION_ITEM).unwrap();
+    memory::fail_with(Some(StoreError::Unavailable));
+    for error in [
+        home.get(DEVICE_SEED_ITEM).unwrap_err(),
+        home.set(SESSION_ITEM, "fixture").unwrap_err(),
+        home.delete(DEVICE_SEED_ITEM).unwrap_err(),
+    ] {
+        assert_eq!(
+            error,
+            tamma_brain_client::BrainClientError::KeychainUnavailable
+        );
+        assert!(!error.to_string().contains("fixture"));
+    }
+    memory::fail_with(None);
 }

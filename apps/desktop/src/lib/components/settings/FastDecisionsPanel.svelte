@@ -291,8 +291,13 @@
   }
 
   /** The select offers only active modes, and keeps "act" disabled until thresholds are calibrated. */
-  function changePointMode(pointId: DecisionPointId, mode: (typeof ACTIVE_DECISION_MODES)[number]): void {
-    void commitPoint(pointId, { ...settings.points[pointId], mode });
+  async function changePointMode(pointId: DecisionPointId, select: HTMLSelectElement): Promise<void> {
+    const mode = select.value as (typeof ACTIVE_DECISION_MODES)[number];
+    if (await commitPoint(pointId, { ...settings.points[pointId], mode })) return;
+    // The daemon kept the saved mode; it did not change, so Svelte will not rewrite the
+    // select on its own: put the saved mode back.
+    const saved = settings.points[pointId].mode;
+    select.value = saved !== "off" ? saved : "observe";
   }
 
   async function saveRolePair(event: Event): Promise<void> {
@@ -716,7 +721,7 @@
                 value={enabled ? policy.mode : "observe"}
                 disabled={!settings.consent || !enabled || busy}
                 data-testid="fast-decision-mode-{point.id}"
-                onchange={(e) => changePointMode(point.id, e.currentTarget.value as (typeof ACTIVE_DECISION_MODES)[number])}
+                onchange={(e) => void changePointMode(point.id, e.currentTarget)}
               >
                 {#each ACTIVE_DECISION_MODES as mode (mode)}
                   <option
