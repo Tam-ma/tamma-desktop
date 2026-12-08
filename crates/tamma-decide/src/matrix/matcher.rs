@@ -8624,18 +8624,24 @@ fn classify_s1_segment_state_role(matrix: &ActionMatrix, seg_clean: &str) -> Seg
                     return SegmentStateRole::Mutates;
                 }
                 "config" => {
-                    let is_ro_flag = stripped.argv.iter().skip(2).any(|a| {
-                        matches!(
-                            a.as_str(),
-                            "-l" | "--list"
-                                | "--get"
-                                | "--get-all"
-                                | "--get-regexp"
-                                | "--get-urlmatch"
-                                | "--get-color"
-                                | "--get-colorbool"
-                        )
-                    });
+                    // Options only before `--`: after it a `--get` is a value.
+                    let is_ro_flag = stripped
+                        .argv
+                        .iter()
+                        .skip(2)
+                        .take_while(|a| a.as_str() != "--")
+                        .any(|a| {
+                            matches!(
+                                a.as_str(),
+                                "-l" | "--list"
+                                    | "--get"
+                                    | "--get-all"
+                                    | "--get-regexp"
+                                    | "--get-urlmatch"
+                                    | "--get-color"
+                                    | "--get-colorbool"
+                            )
+                        });
                     let has_mut_flag = stripped.argv.iter().skip(2).any(|a| {
                         matches!(
                             a.as_str(),
@@ -10934,9 +10940,14 @@ fn recursive_link_follow_operands(cmd0: &str, argv: &[String]) -> Option<Vec<Str
             }
         }
         "zip" => {
-            let keeps_symlinks = argv.iter().skip(1).any(|a| {
-                a == "--symlinks" || (!a.starts_with("--") && short_flag_contains(a, 'y'))
-            });
+            // Options only before `--`: after it `--symlinks` is a file name.
+            let keeps_symlinks = argv
+                .iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    a == "--symlinks" || (!a.starts_with("--") && short_flag_contains(a, 'y'))
+                });
             let recursive = argv.iter().skip(1).any(|a| {
                 a == "--recurse-paths" || (!a.starts_with("--") && short_flag_contains(a, 'r'))
             });
@@ -11835,7 +11846,11 @@ fn walk_recursive_search_targets(
         "diff" => {
             is_search_cmd = true;
             // GNU `diff -r` follows symlinks unless `--no-dereference` is given.
-            follow_links = !argv.iter().any(|a| a == "--no-dereference");
+            // Only before `--`: after it `--no-dereference` is a folder name.
+            follow_links = !argv
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == "--no-dereference");
             let recursive = argv
                 .iter()
                 .skip(1)
@@ -12679,6 +12694,57 @@ fn perl_option_takes_next_word(opt: char) -> bool {
     matches!(opt, 'e' | 'E' | 'I')
 }
 
+/// Whether a `git diff` line turns both the external diff and the text conversion programs off
+/// itself (`--no-ext-diff --no-textconv`). Only words before `--` are options: after it the
+/// same words are paths, and the repository's programs still run (#591). As in git, the last of
+/// `--ext-diff` / `--no-ext-diff` (and of `--textconv` / `--no-textconv`) wins.
+fn diff_programs_off_by_flags(argv: &[String]) -> bool {
+    let (no_ext_diff, no_textconv) = argv.iter().take_while(|a| a.as_str() != "--").fold(
+        (false, false),
+        |(ext, conv), a| match a.as_str() {
+            "--no-ext-diff" => (true, conv),
+            "--ext-diff" => (false, conv),
+            "--no-textconv" => (ext, true),
+            "--textconv" => (ext, false),
+            _ => (ext, conv),
+        },
+    );
+    no_ext_diff && no_textconv
+}
+
+#[cfg(test)]
+mod diff_programs_off_tests {
+    use super::diff_programs_off_by_flags;
+
+    fn v(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn only_words_before_dd_are_options() {
+        assert!(diff_programs_off_by_flags(&v(
+            "git diff --no-ext-diff --no-textconv HEAD~1 -- a"
+        )));
+        assert!(diff_programs_off_by_flags(&v(
+            "git diff --no-ext-diff --no-textconv HEAD~1"
+        )));
+        for line in [
+            "git diff HEAD~1 -- --no-ext-diff --no-textconv",
+            "git diff --no-ext-diff HEAD~1 -- --no-textconv",
+            "git diff --no-textconv HEAD~1 -- --no-ext-diff",
+            "git diff HEAD~1 -- -- --no-ext-diff --no-textconv",
+            "git diff --no-ext-diff HEAD~1",
+            "git diff --no-ext-diff --no-textconv --ext-diff HEAD~1",
+            "git diff --no-ext-diff --no-textconv --textconv HEAD~1",
+        ] {
+            assert!(!diff_programs_off_by_flags(&v(line)), "{line}");
+        }
+        assert!(diff_programs_off_by_flags(&v(
+            "git diff --ext-diff --textconv --no-ext-diff --no-textconv HEAD~1"
+        )));
+    }
+}
+
 /// Returns `true` when `cmd0` explicitly supports `--` with path-checked operands after `--`.
 fn command_allows_double_dash_paths(cmd0: &str, argv: &[String]) -> bool {
     match cmd0 {
@@ -13312,8 +13378,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     (Some(r), Some(e)) => r.git_dir == e.git_dir,
                     _ => false,
                 };
-                let flags_off = argv.iter().any(|a| a == "--no-ext-diff")
-                    && argv.iter().any(|a| a == "--no-textconv");
+                let flags_off = diff_programs_off_by_flags(argv);
                 same && self.eff_ctx.git_no_other_program
                     && (self.eff_ctx.git_no_diff_program || flags_off)
             }
@@ -17735,7 +17800,12 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
                         .iter()
                         .skip(2)
                         .any(|a| matches!(a.as_str(), "-f" | "--file") || a.starts_with("--file="));
-                    let is_local = argv.iter().skip(2).any(|a| a == "--local");
+                    // Options only before `--`: after it `--local` is a value.
+                    let is_local = argv
+                        .iter()
+                        .skip(2)
+                        .take_while(|a| a.as_str() != "--")
+                        .any(|a| a == "--local");
                     if is_global {
                         facts.set("git.config.scope", "global");
                     } else if !has_file_flag
@@ -17918,7 +17988,12 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
             && argv.get(2).map(String::as_str) == Some("create")
             && !facts.contains_key("repo.visibility")
         {
-            if argv.iter().any(|a| a == "--private") {
+            // `--private` only before `--`: after it the word is not an option.
+            if argv
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == "--private")
+            {
                 facts.set("repo.visibility", "private");
             } else if argv.iter().any(|a| a == "--public") {
                 facts.set("repo.visibility", "public");
