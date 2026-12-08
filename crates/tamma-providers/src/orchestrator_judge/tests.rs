@@ -102,7 +102,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        // In the temporary folder's canonical spelling, as a project folder reaches the rules
+        // (on macOS `/var/folders/…` is a link to `/private/var/folders/…`), so a call that
+        // names the folder by the path it is shown is seen inside it.
+        let temp = tamma_core::paths::canonicalize(std::env::temp_dir()).unwrap();
+        let root = tempfile::tempdir_in(temp).unwrap();
         std::fs::create_dir_all(root.path().join("src")).unwrap();
         std::fs::write(root.path().join("src/a.txt"), "a").unwrap();
         Self {

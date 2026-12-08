@@ -992,10 +992,10 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        // 342: the secret request and save actions (`secret.request`, `secret.store.*`,
-        // `secret.gitignore.add`), the added-MCP-server tools (`mcp.servers.read`,
-        // `mcp.servers.call`) and Tamma's own start of a server (`mcp.server.start`).
-        assert_eq!(m.actions.len(), 342);
+        // 344: 332 + 7 secret request/save actions (#125) + 2 disk-cache cleanup actions
+        // (#200) + the added-MCP-server tools (`mcp.servers.read`, `mcp.servers.call`) and
+        // Tamma's own start of a server (`mcp.server.start`).
+        assert_eq!(m.actions.len(), 344);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 

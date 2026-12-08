@@ -847,7 +847,21 @@ mod tests {
             AgyLayout::GeminiHome
         );
         // A self-update rewrites the same file in place, at the same size: still a new answer.
-        fake_agy(dir.path(), "1.5.22");
+        // The filesystem records times at its own granularity (a few milliseconds on Linux), so
+        // a rewrite within the same tick is indistinguishable from no rewrite at all; write
+        // again until the times it records have moved on, as they have for any real update.
+        let before = Fingerprint::of(&std::fs::metadata(&agy).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            fake_agy(dir.path(), "1.5.22");
+            let after = Fingerprint::of(&std::fs::metadata(&agy).unwrap());
+            assert_eq!(after.len, before.len, "the rewrite keeps the size");
+            if after != before {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the file's times never moved on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(
             layout(&agy.to_string_lossy(), &env, &pids),
             AgyLayout::KeyringSignIn

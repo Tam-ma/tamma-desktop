@@ -772,6 +772,21 @@ fn spawn_and_wait_cdp(
     let (mut guard, mut cdp) = ChromeProcessGuard::spawn(bin, &args)?;
     match wait_until_cdp_answers(&mut guard, &mut cdp, STARTUP_TIMEOUT) {
         Ok(()) => Ok((guard, cdp)),
+        // A browser's first start after it is installed or updated can wait on the antivirus
+        // scan (Microsoft Defender on Windows) for longer than a start may take; once scanned
+        // it starts quickly. A start that timed out (never one that exited) is tried once more,
+        // with the longer first-start wait, once for each build of the browser.
+        Err(StartupFailure::TimedOut { .. }) if tamma_core::first_start::retry_slow_start(bin) => {
+            drop(guard);
+            let (mut retry_guard, mut cdp) = ChromeProcessGuard::spawn(bin, &args)?;
+            wait_until_cdp_answers(
+                &mut retry_guard,
+                &mut cdp,
+                tamma_core::first_start::FIRST_START_TIMEOUT,
+            )
+            .map_err(StartupFailure::into_error)?;
+            Ok((retry_guard, cdp))
+        }
         Err(first_failure) => {
             drop(guard);
             #[cfg(target_os = "linux")]

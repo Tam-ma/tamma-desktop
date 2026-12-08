@@ -662,22 +662,28 @@ async fn peer_messages_go_through_the_relay_live_held_and_rejected() {
     assert_eq!(completed["label"], "Paired computer");
     let device = completed["deviceId"].as_str().unwrap().to_owned();
 
-    // B's mailbox is the thumbprint of B's signing key, which A pinned at pairing.
+    // B's mailbox is the thumbprint of B's signing key, which A pinned at pairing. Since #288
+    // A's own mailbox lists the pair's device id too (it admits B's key), so B's mailbox is
+    // named exactly rather than found by the device id.
     let handle_b = {
+        let signing: [u8; 32] =
+            tamma_saqr::util::b64url_decode(start_b["bundle"]["signingKey"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let handle = tamma_saqr::dpop::jwk_thumbprint(&signing);
         let relay = relay.clone();
         let device = device.clone();
-        let mut found = None;
+        let wanted = handle.clone();
         eventually("B to register A's device on the relay", || {
-            found = relay.with(|s| {
+            relay.with(|s| {
                 s.mailboxes
-                    .iter()
-                    .find(|(_, m)| m.allowlist.contains_key(&device) && m.synced)
-                    .map(|(h, _)| h.clone())
-            });
-            found.is_some()
+                    .get(&wanted)
+                    .is_some_and(|m| m.allowlist.contains_key(&device) && m.synced)
+            })
         })
         .await;
-        found.unwrap()
+        handle
     };
     assert!(relay.knows_device(&handle_b, &device));
 
