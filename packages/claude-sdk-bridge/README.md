@@ -30,7 +30,7 @@ pnpm --filter @tamma/claude-sdk-bridge build
 
 If the SDK is missing, the bridge replies with an `error` frame ("… is not installed") and the driver reports the turn as failed. Nothing runs.
 
-## Protocol (v1)
+## Protocol (v2)
 
 One JSON object per line. The full schema lives in [`src/protocol.ts`](./src/protocol.ts) (TypeScript) and `BridgeWire` in `crates/tamma-providers/src/drivers/claude.rs` (Rust).
 
@@ -38,7 +38,7 @@ One JSON object per line. The full schema lives in [`src/protocol.ts`](./src/pro
 |---|---|---|
 | driver → bridge | `start` | Sent once, first: `protocol`, `prompt`, `model`, `resume`, `forkSession`, `mcpServers`, `cwd`, `claudeBinary`, `includePartialMessages` |
 | driver → bridge | `user` | Mid-turn steering text (accepted until the first `result`) |
-| driver → bridge | `approval` | `requestId`, `behavior` (`allow`/`deny`), `scope` (`once`/`session`), `message`, `updatedPermissions`, `updatedInput` (the input an allowed tool runs with; Tamma uses it to keep the sandbox on) |
+| driver → bridge | `approval` | `requestId`, `behavior` (`allow`/`deny`), `scope` (`once`/`session`), `message`, `updatedPermissions`, `stripDisableSandbox` (`true` on an `allow` only: the bridge runs the tool with its own input minus `dangerouslyDisableSandbox`, so Tamma keeps the sandbox on; the driver cannot change any other part of the input) |
 | driver → bridge | `interrupt` | Cooperative `query.interrupt()`, then abort after a 5 s grace |
 | bridge → driver | `ready` | `protocol`, `sdkVersion` |
 | bridge → driver | `sdk_message` | A raw SDK message (same shape as `claude --output-format stream-json`) |
@@ -47,6 +47,8 @@ One JSON object per line. The full schema lives in [`src/protocol.ts`](./src/pro
 | bridge → driver | `done` | The session ended |
 
 Approvals fail closed. An unanswered request is denied after 10 minutes, on interrupt, or when the driver closes stdin. Unknown frames, unknown fields and protocol-version mismatches are rejected.
+
+v2 replaced v1's freeform `approval.updatedInput` with `stripDisableSandbox` (#478). A v1 bridge and a v2 driver (or the reverse) fail at the `start`/`ready` handshake, before any tool runs, rather than on the first sandbox-off request.
 
 ## Development
 
