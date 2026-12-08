@@ -120,7 +120,8 @@ impl Gridcalc {
         // The test file the run's debug step added, untracked (asks 55, 56).
         std::fs::write(worktree.join("test/debug-exact-strings.test.js"), "x\n").unwrap();
         // Tamma's checkpoint commits, which asks 50-56 name by the short ids the run printed:
-        // commits of the same repository on refs no branch checks out.
+        // commits of the same repository pinned where Tamma pins them (`refs/tamma/cp/<id>/
+        // <label>`), on no branch.
         let mut parent = base.clone();
         let checkpoints = CHECKPOINTS
             .iter()
@@ -135,7 +136,7 @@ impl Gridcalc {
                     &project,
                     &[
                         "update-ref",
-                        &format!("refs/tamma/checkpoints/{recorded}"),
+                        &format!("refs/tamma/cp/{recorded}/after"),
                         &id,
                     ],
                 );

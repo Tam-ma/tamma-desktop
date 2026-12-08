@@ -2909,7 +2909,8 @@ impl ReadPolicy {
                 return true;
             }
             // `git grep` at a revision: each word after its pattern is a path here or a commit
-            // (never a `REV:path`, tree or blob, which would search one file's content).
+            // in `HEAD`'s history (never a `REV:path`, tree or blob, which would search one
+            // file's content, nor a commit off that history).
             if sub == "grep" {
                 let Some((operands, _, _)) = grep_operands(&args) else {
                     return true;
@@ -2917,7 +2918,7 @@ impl ReadPolicy {
                 return operands.iter().any(|w| {
                     w.contains(':')
                         || w.starts_with('-')
-                        || (!eff_cwd.join(w).exists() && rev_kind(&eff_cwd, w) != RevKind::Commit)
+                        || (!eff_cwd.join(w).exists() && !extra.head_commit(&eff_cwd, w))
                 });
             }
             matches!(sub, "diff" | "log" | "show")
@@ -5104,6 +5105,28 @@ impl<'a> Readable<'a> {
                 || self.in_head_history(cwd, resolved))
     }
 
+    /// Whether `rev` resolves in `cwd` to a commit of the run's own history: `HEAD`'s
+    /// ([`in_head_history`]) or one of Tamma's checkpoints ([`in_checkpoint_history`]).
+    fn head_commit(&self, cwd: &Path, rev: &str) -> bool {
+        let spec = format!("{rev}^{{commit}}");
+        git_output(
+            cwd,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &spec,
+            ],
+            &[0],
+        )
+        .is_some_and(|(_, out)| {
+            let oid = String::from_utf8_lossy(&out);
+            let oid = oid.trim();
+            self.in_head_history(cwd, oid) || in_checkpoint_history(cwd, oid)
+        })
+    }
+
     /// [`in_head_history`], asked of git once per folder and commit for this check.
     fn in_head_history(&self, cwd: &Path, oid: &str) -> bool {
         *self
@@ -5113,14 +5136,18 @@ impl<'a> Readable<'a> {
             .or_insert_with(|| in_head_history(cwd, oid))
     }
 
-    /// Whether every revision `git diff`, `log` or `show` names here is a commit of this
-    /// repository (or names no object at all, which git refuses): reading the project's own history is a read like any other (owner's rule:
-    /// reads are level 0), whichever step made the commit (gridcalc v0.1.54 asks 50-56, a
-    /// checkpoint commit named by its short id). Each one is a plain name (no option, `@{`,
-    /// `$`) that git resolves to a commit, alone or as `a..b`/`a...b`; for `show`, `<rev>:<path>`
+    /// Whether every revision `git diff`, `log` or `show` names here is a commit in `HEAD`'s
+    /// history (or names no object at all, which git refuses): reading the project's own
+    /// history is a read like any other (owner's rule: reads are level 0), whichever step made
+    /// the commit (gridcalc v0.1.54 asks 50-56, a checkpoint commit named by its short id). A
+    /// commit off that history (another branch) is not the run's and is held, as #660 holds
+    /// it. Each one is a plain name (no option, `@{`, `$`) that git resolves to a commit, alone
+    /// or as `a..b`/`a...b`; for `show`, `<rev>:<path>`
     /// with a path [`git_object_path`] admits (never a secret file). Paths after `--` stay
-    /// inside the root. The options themselves are the map's to judge, and what a patch shows
-    /// is the secret check's ([`git_command_patch_secret_status`]).
+    /// inside the root. The options themselves are the map's to judge, but for one that writes
+    /// a file (`--output`) or starts a program (`--ext-diff`, `--textconv`), which is never
+    /// admitted here; what a patch shows is the secret check's
+    /// ([`git_command_patch_secret_status`]).
     fn repo_revisions(&self, sub: &str, args: &[&str], root: &Path, cwd: &Path) -> bool {
         let (before, paths) = match args.iter().position(|a| *a == "--") {
             Some(at) => (&args[..at], &args[at + 1..]),
@@ -5135,13 +5162,29 @@ impl<'a> Readable<'a> {
                         || matches!(b, b'_' | b'-' | b'.' | b'/' | b'~' | b'^')
                 })
         };
-        // A commit, or a name git resolves to no object at all (git then fails and reads
-        // nothing). A tree, blob or tag id is neither: `git show <blob>` prints the file.
-        let resolves =
-            |r: &str| plain(r) && matches!(rev_kind(cwd, r), RevKind::Commit | RevKind::NoObject);
+        // A commit in `HEAD`'s history, or a name git resolves to no object at all (git then
+        // fails and reads nothing). A tree, blob or tag id is neither: `git show <blob>` prints
+        // the file.
+        let resolves = |r: &str| {
+            plain(r)
+                && match rev_kind(cwd, r) {
+                    RevKind::Commit => self.head_commit(cwd, r),
+                    RevKind::NoObject => true,
+                    RevKind::Other => false,
+                }
+        };
         let mut words = before.iter();
         while let Some(&w) = words.next() {
             if w.starts_with('-') {
+                // An option that writes a file or starts a program reaches past a read of the
+                // history: held as #660 holds it (`git_out_of_scope`).
+                if w == "--output"
+                    || w.starts_with("--output=")
+                    || w == "--ext-diff"
+                    || w == "--textconv"
+                {
+                    return false;
+                }
                 if GIT_VALUE_OPTIONS.contains(&w) {
                     words.next();
                 }
@@ -5296,6 +5339,31 @@ fn in_head_history(cwd: &Path, oid: &str) -> bool {
             &[0],
         )
         .is_some()
+}
+
+/// Whether commit `oid` (a full id git resolved) is one of Tamma's turn checkpoints in `cwd`'s
+/// repository or an ancestor of one: the commits pinned under `refs/tamma/cp/`
+/// ([`tamma_git::checkpoint`]), which the run's steps name by short id (gridcalc v0.1.54 asks
+/// 50-56). Asked as every preflight is.
+fn in_checkpoint_history(cwd: &Path, oid: &str) -> bool {
+    !oid.is_empty()
+        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        && git_preflight_output(
+            cwd,
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                "--contains",
+                oid,
+                "refs/tamma/cp/",
+            ],
+            &[0],
+        )
+        .is_some_and(|(_, out)| !out.trim_ascii().is_empty())
 }
 
 /// The `<path>` of a `git show <commit>:<path>`: one file of the commit, inside the checkout.
