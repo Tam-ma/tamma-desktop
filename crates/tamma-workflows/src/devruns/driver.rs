@@ -664,8 +664,12 @@ fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
     let kind = kind_of(row);
     let mut v = serde_json::to_value(row)?;
     let human = row.phase == phase::HUMAN && row.waiting_for == "human";
+    let held = match row.wait.as_ref().filter(|_| human) {
+        Some(w) => crate::orc::asks::held(conn, crate::orc::asks::DEVRUN, &row.run_id, &w.wait_id)?,
+        None => false,
+    };
     v["stage_label"] = json!(if row.status == status::ACTIVE {
-        kind.stage_label(&row.stage, human)
+        kind.stage_label(&row.stage, human && !held)
     } else {
         match (row.status.as_str(), kind) {
             (status::COMPLETED, Kind::Debug) => "Root cause found and fixed",
@@ -675,7 +679,11 @@ fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
             _ => "Stopped",
         }
     });
-    v["waiting_for_you"] = json!(row.status == status::ACTIVE && human);
+    // A wait held for the Orchestrator is not the person's yet (see `crate::orc::asks`).
+    v["waiting_for_you"] = json!(row.status == status::ACTIVE && human && !held);
+    if held {
+        v["held_for"] = json!(crate::orc::asks::BY);
+    }
     v["name"] = json!(kind.name());
     let facts = store::data(conn, &row.run_id)
         .map(|d| d.facts)
@@ -1006,6 +1014,8 @@ impl Workflows {
         }
         loop {
             let result = self.devrun_pass(run_id);
+            // A wait held for the Orchestrator wakes it now that the pass has committed.
+            self.flush_ask_wakes();
             let mut driving = lock(&self.driving);
             // A stopping daemon starts no further pass.
             if result.is_ok()
@@ -3209,7 +3219,6 @@ impl Workflows {
                     // Its work run's stage now waits on the person (or, for a hand-off, not).
                     resync = fresh || recovered;
                     if fresh {
-                        devrun_event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
                         let note = match reason.as_deref() {
                             Some(coding::NEEDS_DEBUG) => "The change did not get through its attempts. Tamma is handing it to debugging; the card says what failed and what the tests showed.",
                             Some(debug::REPEATING) => "Tamma got the same result again and again, so it stopped instead of trying again the same way. Tell it what to change, or stop.",
@@ -3219,10 +3228,28 @@ impl Workflows {
                             _ if questions == 1 => "Tamma has a question about this bug.",
                             _ => "Tamma has questions about this bug.",
                         };
-                        thread_note(tx, &row, note, &now)?;
+                        // The Orchestrator's run asks the Orchestrator first: no card and no
+                        // note reach the person unless it gives them the question.
+                        let held = if handoff {
+                            false
+                        } else {
+                            self.hold_devrun_wait(tx, &row, note, &now)?
+                        };
+                        let mut payload = json!({"waitId": wait_id, "reasonCode": reason, "questions": questions});
+                        if held {
+                            payload["heldFor"] = json!(crate::orc::asks::BY);
+                        }
+                        devrun_event(tx, "DEVRUN.RUN.WAITING", &row, payload)?;
+                        if !held {
+                            thread_note(tx, &row, note, &now)?;
+                        }
                     } else if recovered {
                         // Back on the same wait after a failed call: said again, no new note.
-                        devrun_event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
+                        let mut payload = json!({"waitId": wait_id, "reasonCode": reason, "questions": questions});
+                        if crate::orc::asks::held(tx, crate::orc::asks::DEVRUN, &row.run_id, &wait_id)? {
+                            payload["heldFor"] = json!(crate::orc::asks::BY);
+                        }
+                        devrun_event(tx, "DEVRUN.RUN.WAITING", &row, payload)?;
                     }
                 }
                 DevDecision::Complete { body } => {
@@ -3492,13 +3519,19 @@ impl Workflows {
     /// answers: an agent never answers its own wait, and a `needs_debug` retry comes only from
     /// a finished debug run.
     pub fn devruns_respond(&self, raw: Value, principal: &str) -> Result<Value> {
-        let normalized = raw.clone();
-        let p: RespondParams = parse(raw)?;
         if is_agent_principal(principal) {
             return Err(WorkflowError::invalid(
                 "Only the person can answer Tamma's debugging and coding questions.",
             ));
         }
+        self.devruns_answer(raw, principal, "person")
+    }
+
+    /// An answer at a wait, recorded as given `by` the person or, through `workflow.answer`,
+    /// the Orchestrator ([`crate::orc::asks`]). Any answer ends a hold on the wait.
+    pub(crate) fn devruns_answer(&self, raw: Value, principal: &str, by: &str) -> Result<Value> {
+        let normalized = raw.clone();
+        let p: RespondParams = parse(raw)?;
         let choice = p.choice.trim().to_ascii_lowercase();
         let now_ms = self.now_ms();
         let on_device = self.device_of(principal);
@@ -3579,9 +3612,10 @@ impl Workflows {
             let mut cancel_root = None;
             row.choice_at_ms = Some(now_ms);
             row.choice_command_id.clone_from(&p.command_id);
-            row.answered_by = Some("person".into());
+            row.answered_by = Some(by.into());
             row.answered_on_device_id.clone_from(&on_device);
             row.updated_at_ms = now_ms;
+            crate::orc::asks::settled(tx, crate::orc::asks::DEVRUN, &p.run_id)?;
             if stop_wait && choice == coding::CHOICE_ABORT {
                 cancel_root = Some(root_run_id(tx, &row)?);
             } else if reason == Some(shell::CANNOT_RUN_COMMANDS) {
@@ -3601,7 +3635,7 @@ impl Workflows {
                 }
             }
             store::save(tx, &row)?;
-            devrun_event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": "person", "answeredOnDeviceId": on_device, "answers": count}))?;
+            devrun_event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": by, "answeredOnDeviceId": on_device, "answers": count}))?;
             self.sync_work_sub_thread(tx, &row)?;
             let response = view(tx, &row)?;
             if let Some((cid, digest)) = receipt_entry {
@@ -3610,9 +3644,9 @@ impl Workflows {
             Ok((response, false, cancel_root))
         })?;
         if let Some(root) = cancel_root {
-            self.devrun_cancel_run(&root, "person", false, true)?;
+            self.devrun_cancel_run(&root, by, false, true)?;
             // A root that had already ended leaves the answered run to end on its own.
-            self.devrun_cancel_run(&p.run_id, "person", false, true)?;
+            self.devrun_cancel_run(&p.run_id, by, false, true)?;
             let mut v = self.read(|c| view(c, &store::load(c, &p.run_id)?))?;
             if replayed {
                 v["replayed"] = json!(true);
@@ -3637,6 +3671,86 @@ impl Workflows {
             })?;
         }
         Ok(latest)
+    }
+
+    /// Holds a fresh wait of the Orchestrator's run for the Orchestrator
+    /// ([`crate::orc::asks`]). Returns whether it is held.
+    fn hold_devrun_wait(
+        &self,
+        tx: &Connection,
+        row: &DevRunRow,
+        note: &str,
+        now: &str,
+    ) -> Result<bool> {
+        let Some(wait) = row.wait.as_ref() else {
+            return Ok(false);
+        };
+        let Some(wf) =
+            crate::orc::asks::mediating_run(tx, self.has_waker(), row.work_workflow_id.as_deref())?
+        else {
+            return Ok(false);
+        };
+        let questions: Vec<Value> = wait
+            .questions
+            .iter()
+            .map(|q| json!({"id": q.id, "text": q.text, "options": q.options}))
+            .collect();
+        let flow = if row.kind == "debug" {
+            "debugging"
+        } else {
+            "coding"
+        };
+        let message_id = crate::orc::asks::hold(
+            tx,
+            &wf,
+            &crate::orc::asks::Ask {
+                kind: crate::orc::asks::DEVRUN,
+                id: &row.run_id,
+                wait_id: &wait.wait_id,
+                run_id: &row.run_id,
+                flow,
+                stage: &row.stage,
+                reason: wait.reason_code.as_deref(),
+                question: &wait.question,
+                questions: Value::Array(questions),
+                options: wait.options.iter().map(|o| o.id.clone()).collect(),
+                note,
+                task: Value::Null,
+            },
+            now,
+        )?;
+        self.queue_ask_wake(&wf.project_id, &message_id);
+        Ok(true)
+    }
+
+    /// A wait held for the Orchestrator reaches the person: its card shows and the thread
+    /// says so. Returns `false` when the run no longer waits there.
+    pub(crate) fn devrun_release_held(
+        &self,
+        tx: &Connection,
+        run_id: &str,
+        wait_id: &str,
+        note: &str,
+        now: &str,
+    ) -> Result<bool> {
+        let Some(row) = store::find(tx, run_id)? else {
+            return Ok(false);
+        };
+        let Some(wait) = row.wait.as_ref().filter(|w| {
+            w.wait_id == wait_id && row.status == status::ACTIVE && row.phase == phase::HUMAN
+        }) else {
+            return Ok(false);
+        };
+        crate::orc::asks::settled(tx, crate::orc::asks::DEVRUN, run_id)?;
+        devrun_event(
+            tx,
+            "DEVRUN.RUN.WAITING",
+            &row,
+            json!({"waitId": wait.wait_id, "reasonCode": wait.reason_code, "questions": wait.questions.len(), "askedBy": crate::orc::asks::BY}),
+        )?;
+        thread_note(tx, &row, note, now)?;
+        self.sync_work_sub_thread(tx, &row)?;
+        Ok(true)
     }
 
     /// Says on the work run's stage sub-thread whether the person is now needed, after this

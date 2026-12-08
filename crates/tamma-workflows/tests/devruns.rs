@@ -6698,3 +6698,573 @@ fn a_program_skipped_in_the_debug_hand_off_stays_skipped_in_its_coding_run() {
         .unwrap();
     assert!(green.prompt.contains(SKIP_WRANGLER), "{}", green.prompt);
 }
+
+// ---------------------------------------------------------------------------------------
+// Only the Orchestrator involves the person (gridcalc v0.1.54, event 7061): a question one of
+// its runs asks goes to it first, and it answers it itself.
+
+type Woken = Arc<Mutex<Vec<(String, String)>>>;
+
+fn recording_waker(wf: &Workflows) -> Woken {
+    let woken: Woken = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |project: String, message: String| {
+        sink.lock().unwrap().push((project, message));
+    }));
+    woken
+}
+
+/// The Orchestrator's own work run (it failed at once: only its ownership matters here).
+fn orchestrators_run(f: &Fx, wf: &Workflows) -> String {
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "base_ref": "refs/heads/does-not-exist",
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    s["workflow_id"].as_str().unwrap().to_owned()
+}
+
+/// The `run.asks` wake-ups recorded for `proj`: (message id, body).
+fn ask_wakes(f: &Fx) -> Vec<(String, Value)> {
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT message_id, body FROM orc_messages
+             WHERE project_id = 'proj' AND channel = 'trigger' AND kind = 'run.asks' ORDER BY seq",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        let body: String = r.get(1)?;
+        Ok((r.get(0)?, serde_json::from_str(&body).unwrap()))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+fn orc_says(f: &Fx, text: &str, tool_calls: Vec<tamma_workflows::ports::ToolCall>) {
+    f.h.chat.push(ChatReply {
+        models: Default::default(),
+        text: text.into(),
+        tool_calls,
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+    });
+}
+
+fn call(tool: &str, args: Value) -> tamma_workflows::ports::ToolCall {
+    tamma_workflows::ports::ToolCall {
+        tool: tool.into(),
+        args,
+    }
+}
+
+/// Red refused three times in a row (the roombook loop): the coding run waits `repeating` at
+/// red, as `wait-red-1` did in gridcalc.
+fn red_that_repeats(f: &Fx, work: &str, wf: &Workflows) -> String {
+    design_ok(&f.agent);
+    for _ in 0..4 {
+        f.agent.on_with_files(
+            Kind::Coding,
+            coding::RED,
+            json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+            &[("tests/greet_test.rs", RED_TEST)],
+        );
+    }
+    f.runner.push(0, PASS4);
+    for _ in 0..4 {
+        f.runner.push(101, RED_BROKE_OLD);
+        f.runner.push(0, PASS4);
+    }
+    let mut spec = start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    spec.work_workflow_id = work.to_owned();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    id
+}
+
+#[test]
+fn a_repeating_coding_wait_goes_to_the_orchestrator_first_and_it_answers_it() {
+    let f = fx();
+    let wf = f.open();
+    let woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+
+    // The run waits, but not on the person: no card, no "Tell it what to change" note.
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+    assert_eq!(r["held_for"], "orchestrator", "{r}");
+    let waiting = f.h.events_of("DEVRUN.RUN.WAITING");
+    assert_eq!(waiting.last().unwrap()["heldFor"], "orchestrator");
+    assert!(
+        !f.h.events_of("ORC.MESSAGE.APPENDED")
+            .iter()
+            .any(|e| e["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Tell it what to change")),
+        "the person was told before the Orchestrator"
+    );
+
+    // The Orchestrator is woken with the question, structured.
+    let wakes = ask_wakes(&f);
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    let (message_id, body) = &wakes[0];
+    // (The run's own failure woke it too; the question is a wake-up of its own.)
+    assert!(woken
+        .lock()
+        .unwrap()
+        .contains(&("proj".to_owned(), message_id.clone())));
+    let ask = &body["ask"];
+    assert_eq!(ask["kind"], "devrun");
+    assert_eq!(ask["flow"], "coding");
+    assert_eq!(ask["run_id"], id.as_str());
+    assert_eq!(ask["wait_id"], r["wait"]["wait_id"]);
+    assert_eq!(ask["stage"], coding::RED);
+    assert_eq!(ask["reason_code"], debug::REPEATING);
+    assert_eq!(ask["options"], json!(["more_info", "abort"]));
+    assert!(ask["question"]
+        .as_str()
+        .unwrap()
+        .contains("The failing tests were not accepted"));
+    assert_eq!(body["workflow_id"], work.as_str());
+    assert_eq!(body["must_ask"], true);
+    let text = body["text"].as_str().unwrap();
+    assert!(
+        text.contains("No card has gone to the person")
+            && text.contains("workflow.answer")
+            && text.contains("Never tell the person to answer a card for you"),
+        "{text}"
+    );
+
+    // It answers the card itself (event 7061 said "I can't answer that card for you").
+    let guidance = "Declare totals::existing_total as an existing test that may fail.";
+    orc_says(
+        &f,
+        "Answering the coding run.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "more_info", "note": guidance}),
+        )],
+    );
+    orc_says(&f, "I told the coding run what to change.", vec![]);
+    let out = wf.orc_wake("proj", message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["result"]["answered_by"],
+        "orchestrator"
+    );
+    let turn =
+        f.h.chat
+            .calls()
+            .into_iter()
+            .find(|c| c.prompt.contains("workflow.answer"))
+            .unwrap();
+    assert!(
+        turn.prompt.contains("The failing tests were not accepted"),
+        "{}",
+        turn.prompt
+    );
+
+    let answered: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.ANSWERED")
+            .into_iter()
+            .filter(|e| e["runId"] == id.as_str())
+            .collect();
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(answered[0]["answeredBy"], "orchestrator");
+    assert_eq!(answered[0]["choice"], "more_info");
+    let r = get(&wf, &id);
+    assert_eq!(r["answered_by"], "orchestrator", "{r}");
+    // Red ran again with the Orchestrator's guidance, never the person's.
+    let red = f
+        .agent
+        .calls()
+        .into_iter()
+        .rfind(|c| c.stage == coding::RED)
+        .unwrap();
+    assert!(red.prompt.contains(guidance), "{}", red.prompt);
+    // Nothing was given to the person.
+    assert!(f
+        .h
+        .events_of("DEVRUN.RUN.WAITING")
+        .iter()
+        .all(|e| e["askedBy"].is_null()));
+}
+
+#[test]
+fn a_question_the_orchestrator_does_not_settle_reaches_the_person() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+    assert_eq!(get(&wf, &id)["waiting_for_you"], false);
+    let (message_id, _) = ask_wakes(&f).remove(0);
+
+    // Its turn decides the person is needed and gives them the card.
+    orc_says(
+        &f,
+        "This needs you.",
+        vec![call("workflow.ask_person", json!({"workflow_id": work}))],
+    );
+    orc_says(
+        &f,
+        "The coding run needs your decision on its card.",
+        vec![],
+    );
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["result"]["questions_given_to_person"],
+        1
+    );
+    let r = get(&wf, &id);
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+    assert_eq!(
+        f.h.events_of("DEVRUN.RUN.WAITING").last().unwrap()["askedBy"],
+        "orchestrator"
+    );
+    assert!(f
+        .h
+        .events_of("ORC.MESSAGE.APPENDED")
+        .iter()
+        .any(|e| e["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Tell it what to change")));
+    // The person answers it as before.
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "abort"}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &id)["answered_by"], "person");
+}
+
+#[test]
+fn a_wake_up_that_ends_without_settling_the_question_gives_it_to_the_person() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+    let (message_id, _) = ask_wakes(&f).remove(0);
+    // The turn only talks: the question is never left with nobody to answer it.
+    orc_says(&f, "Looking at the coding run.", vec![]);
+    wf.orc_wake("proj", &message_id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(r["held_for"].is_null(), "{r}");
+}
+
+#[test]
+fn a_run_without_the_orchestrator_asks_the_person_directly() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    // A run the person started (no Orchestrator behind it).
+    let id = red_that_repeats(&f, "wf-none", &wf);
+    let r = get(&wf, &id);
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(ask_wakes(&f).is_empty());
+}
+
+#[test]
+fn the_orchestrator_answers_a_debug_runs_clarifying_questions() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
+            "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
+    );
+    let mut spec = start_spec(&f, Kind::Debug, Some(vec!["cargo".into(), "test".into()]));
+    spec.work_workflow_id = work.clone();
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["kind"], "question", "{r}");
+    assert_eq!(r["waiting_for_you"], false, "{r}");
+    let (message_id, body) = ask_wakes(&f).remove(0);
+    assert_eq!(body["ask"]["flow"], "debugging");
+    let q = &body["ask"]["questions"][0];
+    assert_eq!(q["text"], "Should greet trim spaces?");
+    assert!(body["text"]
+        .as_str()
+        .unwrap()
+        .contains("Should greet trim spaces?"));
+
+    orc_says(
+        &f,
+        "Answering.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "answer",
+                "answers": [{"question_id": q["id"], "answer": "No: the request says the greeting is exact."}]}),
+        )],
+    );
+    orc_says(&f, "Answered the debugging question.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    let answered = f.h.events_of("DEVRUN.RUN.ANSWERED");
+    assert_eq!(answered.last().unwrap()["answeredBy"], "orchestrator");
+    assert_eq!(answered.last().unwrap()["choice"], "answer");
+    assert_eq!(get(&wf, &id)["answered_by"], "orchestrator");
+}
+
+#[test]
+fn the_orchestrator_never_answers_a_human_only_floor() {
+    let f = fx();
+    let wf = f.open();
+    let work = orchestrators_run(&f, &wf);
+    // A governance change and an always-escalate gate on its own run: the person's alone.
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    for (bm, gate, kind, severity) in [
+        (
+            "bm-gov",
+            "governance_change",
+            "governance_change",
+            "always_escalate",
+        ),
+        ("bm-floor", "escalation", "escalation", "always_escalate"),
+        (
+            "bm-user",
+            "user_escalation",
+            "escalation",
+            "always_escalate",
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO bookmarks(bookmark_id,workflow_id,generation,gate,subject_id,subject_revision,
+                attempt,request,response_schema,opened_at)
+             VALUES (?1,?2,1,?3,'s','1',1,'{\"devrun_id\":\"dev-x\"}','escalation-decision/v1','now')",
+            rusqlite::params![bm, work, gate],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO tasks(task_id,bookmark_id,kind,workflow_id,issue_id,project_id,title,summary,
+                subject,action_key,reason,severity,revision,state,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,'','proj','t','s','{}','governance.dial.set','r',?5,1,'pending','now','now')",
+            rusqlite::params![format!("task-{bm}"), bm, kind, work, severity],
+        )
+        .unwrap();
+    }
+    orc_says(
+        &f,
+        "Trying.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "request_revision", "note": "go"}),
+        )],
+    );
+    orc_says(&f, "Only you can decide those.", vec![]);
+    let out = wf
+        .orc_chat(
+            json!({"text": "Approve it yourself", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let result = &out["tool_results"][0];
+    assert_eq!(result["tool"], "workflow.answer", "{out}");
+    assert_ne!(result["status"], "completed", "{out}");
+    let pending: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE workflow_id = ?1 AND state = 'pending'",
+            [&work],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 3);
+    let open: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM bookmarks WHERE workflow_id = ?1 AND closed_at IS NULL",
+            [&work],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 3);
+    // An agent still never answers a coding or debugging question in the person's name.
+    assert!(wf
+        .devruns_respond(
+            json!({"run_id": "dev-x", "wait_id": "w", "choice": "abort"}),
+            "orc:proj:orc-test"
+        )
+        .is_err());
+    // The toolset lists the answer tool and still excludes the person's own tools.
+    let tools = wf.orc_tools().unwrap();
+    assert!(tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "workflow.answer"));
+    let excluded = tools["excluded"].to_string();
+    assert!(excluded.contains("task.respond") && excluded.contains("governance.dial.set"));
+}
+
+/// A run that is not the Orchestrator's (the person's own, or a schedule's occurrence): the
+/// Orchestrator cannot answer its questions.
+#[test]
+fn the_orchestrator_cannot_answer_a_run_that_is_not_its_own() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    // The person's own run.
+    let theirs = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "base_ref": "refs/heads/does-not-exist",
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = red_that_repeats(&f, &theirs, &wf);
+    assert_eq!(get(&wf, &id)["waiting_for_you"], true);
+    orc_says(
+        &f,
+        "Trying.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": theirs, "choice": "abort"}),
+        )],
+    );
+    orc_says(&f, "That is yours to answer.", vec![]);
+    let out = wf
+        .orc_chat(
+            json!({"text": "Stop it for me", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+
+    // A schedule's occurrence, even one the Orchestrator started.
+    let occurrence = orchestrators_run(&f, &wf);
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET occurrence_id = 'occ-1' WHERE workflow_id = ?1",
+        [&occurrence],
+    )
+    .unwrap();
+    orc_says(
+        &f,
+        "Trying.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": occurrence, "choice": "abort"}),
+        )],
+    );
+    orc_says(&f, "That is the schedule's.", vec![]);
+    let out = wf
+        .orc_chat(
+            json!({"text": "Answer the scheduled run", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "failed", "{out}");
+    assert!(
+        out["tool_results"][0]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not yours"),
+        "{out}"
+    );
+}
+
+/// The person raised the level `agent-action:implement-task` needs: the Orchestrator cannot
+/// run a stopped run again on its own.
+#[test]
+fn the_orchestrator_cannot_rerun_a_stopped_run_above_the_persons_level() {
+    let f = fx();
+    let wf = f.open();
+    let work = orchestrators_run(&f, &wf);
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO bookmarks(bookmark_id,workflow_id,generation,gate,subject_id,subject_revision,
+            attempt,request,response_schema,opened_at)
+         VALUES ('bm-stop',?1,1,'escalation','implement:devrun','dev-x',1,
+            '{\"devrun_id\":\"dev-x\"}','escalation-decision/v1','now')",
+        [&work],
+    )
+    .unwrap();
+    let mut policy = tamma_workflows::governance::AutonomyPolicy {
+        global_dial: 90,
+        ..Default::default()
+    };
+    policy
+        .action_assignments
+        .push(tamma_workflows::governance::ActionAssignment {
+            action_key: "agent-action:implement-task".into(),
+            min_autonomy: Some(100),
+            enabled: None,
+        });
+    db.execute(
+        "INSERT INTO policy (id, body, updated_at) VALUES (1, ?1, 'now')
+         ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+        [serde_json::to_string(&policy).unwrap()],
+    )
+    .unwrap();
+    orc_says(
+        &f,
+        "Running it again.",
+        vec![call(
+            "workflow.answer",
+            json!({"workflow_id": work, "choice": "request_revision", "note": "Try a smaller step."}),
+        )],
+    );
+    orc_says(&f, "Only you can decide that.", vec![]);
+    let out = wf
+        .orc_chat(json!({"text": "Go on", "project_id": "proj"}), "local:test")
+        .unwrap();
+    let result = &out["tool_results"][0];
+    assert_ne!(result["status"], "completed", "{out}");
+    let open: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM bookmarks WHERE bookmark_id = 'bm-stop' AND closed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 1, "the card is still the person's");
+}
+
+/// A held wait keeps its run working on Desktop: the work run's stage sub-thread is not
+/// marked as waiting on the person until the question reaches them.
+#[test]
+fn a_held_coding_question_does_not_mark_the_stage_as_waiting_on_the_person() {
+    let f = fx();
+    let wf = f.open();
+    let _woken = recording_waker(&wf);
+    let work = orchestrators_run(&f, &wf);
+    let id = red_that_repeats(&f, &work, &wf);
+    assert_eq!(
+        get(&wf, &id)["stage_label"],
+        "Writing failing tests",
+        "{}",
+        get(&wf, &id)
+    );
+    let (message_id, _) = ask_wakes(&f).remove(0);
+    orc_says(&f, "Nothing to add.", vec![]);
+    wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(get(&wf, &id)["stage_label"], "Waiting for your guidance");
+}

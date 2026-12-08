@@ -307,6 +307,65 @@ describe("live projection", () => {
     expect(s.projects.find((p) => p.id === "shop")!.status).toBe("running");
   });
 
+  it("a coding question held for the Orchestrator does not ask you until it gives it to you", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const coding = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { runId: "cod-1", kind: "coding", projectId: "shop", workId: "wf-1", status: "active", ...payload })], false, fx);
+    const work = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { workflow_id: "wf-1", project_id: "shop", ...payload })], false, fx);
+    work("WORKFLOW.RUN.STARTED", { status: "running" });
+    work("WORKFLOW.RUN.WAITING", { status: "waiting", stage_id: "implement", gate: "devrun", waiting_on: "coding", coding: { kind: "coding", step: "red" } });
+    coding("DEVRUN.RUN.WAITING", { stage: "red", reasonCode: "repeating", heldFor: "orchestrator" });
+    expect(s.workflowRuns["wf-1"]!.codingAsks).toBeUndefined();
+    expect(s.workflowRuns["wf-1"]!.codingWait).toEqual({ kind: "coding", step: "red" });
+    // The Orchestrator gave it to the person: now it asks you.
+    coding("DEVRUN.RUN.WAITING", { stage: "red", reasonCode: "repeating", askedBy: "orchestrator" });
+    expect(s.workflowRuns["wf-1"]!.codingAsks).toEqual({ kind: "coding", step: "red" });
+  });
+
+  it("a question held for the Orchestrator keeps its project running until the person gets it", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const work = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { workflow_id: "wf-1", project_id: "shop", ...payload })], false, fx);
+    const coding = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { runId: "cod-1", kind: "coding", projectId: "shop", workId: "wf-1", status: "active", ...payload })], false, fx);
+    const stage = { subThreadId: "wf-1:implement", workflowId: "wf-1", projectId: "shop", agent: "implementer", title: "Implement" };
+    const sub = () => s.subThreads.find((t) => t.id === "wf-1:implement")!;
+    const project = () => s.projects.find((p) => p.id === "shop")!;
+    work("WORKFLOW.RUN.STARTED", { status: "running" });
+    applyStoredEvents(s, [ev("SUBTHREAD.SPAWN.RECORDED", { ...stage, status: "running" })], false, fx);
+    work("WORKFLOW.RUN.WAITING", { status: "waiting", stage_id: "implement", gate: "devrun", waiting_on: "coding", coding: { kind: "coding", step: "red" } });
+
+    // The coding run's question is held: the stage still works (tammad says so too).
+    coding("DEVRUN.RUN.WAITING", { stage: "red", reasonCode: "repeating", heldFor: "orchestrator" });
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", { ...stage, status: "running", waitingOn: "coding" })], false, fx);
+    expect(sub().status).toBe("running");
+    expect(project().status).toBe("running");
+
+    // The Orchestrator gives it to the person: now it needs you.
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", { ...stage, status: "waiting", waitingOn: "person" })], false, fx);
+    coding("DEVRUN.RUN.WAITING", { stage: "red", reasonCode: "repeating", askedBy: "orchestrator" });
+    expect(sub().status).toBe("waiting");
+    expect(project().status).toBe("waiting_decision");
+
+    // A stopped run's card held for the Orchestrator: the run works on.
+    coding("DEVRUN.RUN.ESCALATED", { stage: "red", status: "escalated" });
+    work("WORKFLOW.RUN.WAITING", { status: "waiting", stage_id: "implement", gate: "escalation", waiting_on: "orchestrator", held_for: "orchestrator" });
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", { ...stage, status: "running", waitingOn: "orchestrator" })], false, fx);
+    expect(s.workflowRuns["wf-1"]!.heldForOrchestrator).toBe(true);
+    expect(sub().status).toBe("running");
+    expect(project().status).toBe("running");
+
+    // It reaches the person: their card waits on them.
+    work("WORKFLOW.RUN.WAITING", { status: "waiting", stage_id: "implement", gate: "escalation", waiting_on: "person", asked_by: "orchestrator" });
+    applyStoredEvents(s, [ev("SUBTHREAD.STATUS.CHANGED", { ...stage, status: "waiting", waitingOn: "person" })], false, fx);
+    expect(s.workflowRuns["wf-1"]!.heldForOrchestrator).toBeUndefined();
+    expect(sub().status).toBe("waiting");
+    expect(project().status).toBe("waiting_decision");
+  });
+
   it("refreshes requirements when a held message is resolved", () => {
     const s = live();
     const fx: Effect[] = [];
