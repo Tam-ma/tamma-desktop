@@ -489,8 +489,27 @@ pub fn record(conn: &Connection, turn: TurnOf<'_>, set: &InputSet) -> Result<()>
 /// Text given as data: fenced, the fence's closing tag neutralised, bounded to `max` bytes
 /// (the end is kept: the end of an output is where a failure shows).
 pub(crate) fn fenced(tag: &str, text: &str, max: usize) -> String {
-    let text = text.trim();
-    let text = if text.len() > max {
+    format!(
+        "<{tag} untrusted=\"true\">\n{}\n</{tag}>",
+        escape_closing_tags(&bounded(text, max))
+    )
+}
+
+/// [`fenced`] on one line, for a prompt line that must stay one line (a `Violation …` line):
+/// the caller makes `text` one line first.
+pub(crate) fn fenced_inline(tag: &str, text: &str, max: usize) -> String {
+    format!(
+        "<{tag} untrusted=\"true\">{}</{tag}>",
+        escape_closing_tags(&bounded(text, max))
+    )
+}
+
+/// `text` without blank lines at its start or whitespace at its end, its end kept within `max`
+/// bytes. A first line's indent is kept: it is part of the data (an indented reply keeps a
+/// `## …` line from reading as a heading of the prompt).
+fn bounded(text: &str, max: usize) -> String {
+    let text = text.trim_start_matches(['\n', '\r']).trim_end();
+    if text.len() > max {
         let mut start = text.len() - max;
         while !text.is_char_boundary(start) {
             start += 1;
@@ -498,11 +517,7 @@ pub(crate) fn fenced(tag: &str, text: &str, max: usize) -> String {
         format!("…{}", &text[start..])
     } else {
         text.to_owned()
-    };
-    format!(
-        "<{tag} untrusted=\"true\">\n{}\n</{tag}>",
-        escape_closing_tags(&text)
-    )
+    }
 }
 
 /// Breaks every closing `</tamma-…` tag in `text`, in any letter case, so data cannot end
@@ -637,6 +652,22 @@ mod tests {
             assert!(f.ends_with("</tamma-x>"), "{f}");
         }
         assert!(fenced("tamma-x", "a </b> c", 64).contains("</b>"));
+    }
+
+    #[test]
+    fn an_inline_fence_stays_one_line_and_cannot_be_closed_from_inside() {
+        let f = fenced_inline("tamma-x", "a </TAMMA-X> b", 1024);
+        assert_eq!(f, "<tamma-x untrusted=\"true\">a <\\/TAMMA-X> b</tamma-x>");
+        assert!(!f.contains('\n'));
+    }
+
+    #[test]
+    fn a_fence_keeps_the_first_line_indent() {
+        let f = fenced("tamma-x", "\n    ## heading\n    b\n", 1024);
+        assert_eq!(
+            f,
+            "<tamma-x untrusted=\"true\">\n    ## heading\n    b\n</tamma-x>"
+        );
     }
 
     #[test]
