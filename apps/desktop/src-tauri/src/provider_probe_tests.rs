@@ -4,9 +4,9 @@ use serde_json::json;
 
 #[cfg(unix)]
 fn program(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Written so that nothing (not even a child another test forks) holds it open for writing:
+    // a refused exec must never stand in for the probe's own answer.
+    tamma_core::spawn_retry::write_executable(path, format!("#!/bin/sh\n{body}\n")).unwrap();
 }
 
 #[cfg(unix)]
@@ -231,7 +231,7 @@ fn probe_failures_survive_the_detection_wire_format() {
     assert_eq!(failed["auth_state"], "unknown");
     assert_eq!(failed["auth_detail"], "`--version` exited with Some(19).");
     assert!(failed.get("version").is_none());
-    std::fs::write(
+    tamma_core::spawn_retry::write_executable(
         &bin,
         format!("#!{}\n", dir.path().join("absent-interpreter").display()),
     )

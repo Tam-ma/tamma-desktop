@@ -1,5 +1,5 @@
 /**
- * Settings → Agents → Sites and secrets: the secret scan's per-project hosts (H6).
+ * Settings → Automation → Sites and secrets: the secret scan's per-project hosts (H6).
  *
  * Approved hosts may receive a secret at level 55 instead of asking every time. Sites that
  * asked who is calling sit on the warn list (later requests ask) or the block list (later

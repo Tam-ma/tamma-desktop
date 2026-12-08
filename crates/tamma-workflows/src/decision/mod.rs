@@ -206,7 +206,7 @@ pub fn acceptance_request_for(
         .with_force_human(force_human, force_reason);
 
     let level_source = match resolved.source {
-        ThresholdSource::ActionOverride | ThresholdSource::GroupOverride => LevelSource::Override,
+        ThresholdSource::ActionOverride => LevelSource::Override,
         ThresholdSource::Shipped | ThresholdSource::AlwaysEscalateFloor => LevelSource::Shipped,
     };
     let mut abstract_view = if let Some(act) = matrix_action {

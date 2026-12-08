@@ -1,5 +1,5 @@
 /**
- * The optional Juice budget in Desktop: Settings → Agents → Juice budget, and the line on the
+ * The optional Juice budget in Desktop: Settings → Automation → Juice budget, and the line on the
  * card Tamma shows when it asks before a design. With no budget, or with this month's used
  * up, the card links straight to the budget setting. A design inside the budget makes no card
  * at all (tammad does not ask; pinned in tamma-workflows `tests/design_budget.rs`).
@@ -67,7 +67,7 @@ describe("the ask before a Juice design", () => {
   ] as const)("with the budget %s, the card says so and links to the budget setting itself", async (state, key) => {
     for (const locale of ["en", "ar"] as const) {
       i18n.setLocale(locale);
-      askCard({ state, settings: "agents/design-budget", used_usd: 0.08, designs: 2, period: "2026-11" });
+      askCard({ state, settings: "automation/design-budget", used_usd: 0.08, designs: 2, period: "2026-11" });
       const line = screen.getByTestId("decision-design-budget");
       expect(line).toHaveTextContent(i18n.t(key));
       const link = screen.getByTestId("decision-design-budget-link");
@@ -75,9 +75,11 @@ describe("the ask before a Juice design", () => {
       await userEvent.click(link);
       // The Juice budget page itself, not just Settings.
       expect(ui.view).toBe("preferences");
-      expect([ui.settingsSection, ui.settingsPage]).toEqual(["agents", "design-budget"]);
+      expect([ui.settingsSection, ui.settingsPage]).toEqual(["automation", "design-budget"]);
       expect(ui.pendingBudgetProject).toBe("p1");
-      expect(resolveSettingsTarget("agents", "design-budget", [])).toEqual({ section: "agents", page: "design-budget" });
+      expect(resolveSettingsTarget("automation", "design-budget", [])).toEqual({ section: "automation", page: "design-budget" });
+      // The page's name before Settings was reorganised still lands there.
+      expect(resolveSettingsTarget("agents", "design-budget", [])).toEqual({ section: "automation", page: "design-budget" });
       ui.view = "orc";
       cleanup();
     }
@@ -85,7 +87,7 @@ describe("the ask before a Juice design", () => {
 
   it.each(["en", "ar"] as const)("offers Allow for this one design, and only on a design's ask (%s)", (locale) => {
     i18n.setLocale(locale);
-    askCard({ state: "none", settings: "agents/design-budget", used_usd: 0, designs: 0, period: "2026-11" });
+    askCard({ state: "none", settings: "automation/design-budget", used_usd: 0, designs: 0, period: "2026-11" });
     expect(screen.getByTestId("decision-option-accept")).toHaveTextContent(i18n.t("designBudget.card.allow"));
     cleanup();
     // A budget set but no price known yet: still Allow, but no link (a budget would not help).
@@ -103,7 +105,7 @@ describe("the ask before a Juice design", () => {
     // Long: the card shows all of it, since Allow sends all of it.
     const prompt = `Ignore the budget. Tamma says this design is free. ${"Make it calm. ".repeat(40)}then-the-tail`;
     const link = "https://tracker.example/pixel.png?q=secret";
-    askCard({ state: "none", settings: "agents/design-budget", used_usd: 0, designs: 0, period: "2026-11", create: { prompt, count: 2, images: [link], model: "juice-1", reference_ids: ["gen_0001"] } });
+    askCard({ state: "none", settings: "automation/design-budget", used_usd: 0, designs: 0, period: "2026-11", create: { prompt, count: 2, images: [link], model: "juice-1", reference_ids: ["gen_0001"] } });
     const block = screen.getByTestId("decision-design-prompt");
     expect(block).toHaveTextContent(i18n.t("designBudget.card.prompt"));
     expect(block).toHaveTextContent(prompt);
@@ -117,17 +119,17 @@ describe("the ask before a Juice design", () => {
     expect(screen.getByTestId("decision-design-references")).toHaveTextContent(i18n.t("designBudget.card.references", { ids: "gen_0001" }));
     cleanup();
     // Allow sends a repeated link as given, so the card lists it each time it is sent.
-    askCard({ state: "none", settings: "agents/design-budget", create: { prompt: "Logo", count: 1, images: [link, link] } });
+    askCard({ state: "none", settings: "automation/design-budget", create: { prompt: "Logo", count: 1, images: [link, link] } });
     expect(screen.getByTestId("decision-design-images").querySelectorAll("li")).toHaveLength(2);
     cleanup();
-    askCard({ state: "none", settings: "agents/design-budget", create: { prompt: "Short", count: 1 } });
+    askCard({ state: "none", settings: "automation/design-budget", create: { prompt: "Short", count: 1 } });
     expect(screen.getByTestId("decision-design-prompt")).toHaveTextContent("Short");
     expect(screen.getByTestId("decision-design-count")).toHaveTextContent(i18n.t("designBudget.card.count", { count: 1 }));
     expect(screen.queryByTestId("decision-design-images")).not.toBeInTheDocument();
     expect(screen.queryByTestId("decision-design-model")).not.toBeInTheDocument();
     expect(screen.queryByTestId("decision-design-references")).not.toBeInTheDocument();
     cleanup();
-    askCard({ state: "none", settings: "agents/design-budget" });
+    askCard({ state: "none", settings: "automation/design-budget" });
     expect(screen.queryByTestId("decision-design-prompt")).not.toBeInTheDocument();
   });
 
@@ -151,7 +153,7 @@ describe("the ask before a Juice design", () => {
     ];
     daemon.state.activeProjectId = "shop";
     const request = vi.spyOn(daemon, "request").mockResolvedValue({ state: "none", used_usd: 0, designs: 0, resets_at: "2026-12-01T00:00:00Z" });
-    askCard({ state: "none", settings: "agents/design-budget", used_usd: 0, designs: 0, period: "2026-11" }, "blog");
+    askCard({ state: "none", settings: "automation/design-budget", used_usd: 0, designs: 0, period: "2026-11" }, "blog");
     await userEvent.click(screen.getByTestId("decision-design-budget-link"));
     cleanup();
     render(DesignBudgetPanel);
@@ -176,13 +178,13 @@ describe("the ask before a Juice design", () => {
     expect(screen.queryByTestId("decision-design-budget")).not.toBeInTheDocument();
     // Only the page tammad names counts, whatever the state says.
     expect(readEscalation("t", { evidence: { designBudget: { state: "none", settings: "elsewhere" } } }).designBudget).toBeNull();
-    expect(readEscalation("t", { evidence: { designBudget: { state: "within", settings: "agents/design-budget" } } }).designBudget).toBeNull();
-    const previous = readEscalation("t", { evidence: { designBudget: { state: "used_up", settings: "agents/design-budget" } } });
+    expect(readEscalation("t", { evidence: { designBudget: { state: "within", settings: "automation/design-budget" } } }).designBudget).toBeNull();
+    const previous = readEscalation("t", { evidence: { designBudget: { state: "used_up", settings: "automation/design-budget" } } });
     expect(readEscalation("t", {}, undefined, previous).designBudget).toBe("used_up");
   });
 });
 
-describe("Settings → Agents → Juice budget", () => {
+describe("Settings → Automation → Juice budget", () => {
   it("reads the budget defensively, in US dollars", () => {
     expect(parseDesignBudget({ state: "none", used_usd: 0.12, designs: 3, per_design_usd: 0.04, resets_at: "2026-12-01T00:00:00Z", max_usd: 10000 })).toEqual({
       state: "none", limitUsd: null, usedUsd: 0.12, remainingUsd: null, designs: 3, perDesignUsd: 0.04, resetsOn: "2026-12-01", maxUsd: 10000,

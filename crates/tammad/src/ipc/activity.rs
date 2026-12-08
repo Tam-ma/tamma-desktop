@@ -48,6 +48,11 @@ const CONTEXT_TYPES: &[&str] = &[
 ];
 
 const ACTIVITY_TYPES: &[&str] = &[
+    // Secret requests and saves: metadata only (never a value; see `secret_target_label`).
+    "SECRET.REQUEST.OPENED",
+    "SECRET.REQUEST.CLOSED",
+    "SECRET.STORE.COMPLETED",
+    "SECRET.STORE.FAILED",
     "ORC.MESSAGE.SUBMITTED",
     "ORC.MESSAGE.APPENDED",
     "WORKFLOW.RUN.STARTED",
@@ -944,6 +949,19 @@ fn looks_secret_like(raw: &str) -> bool {
     })
 }
 
+/// Plain name of where a secret was saved. Only these fixed words reach Activity; the secret
+/// name, label and reason are never copied (they may describe the secret).
+fn secret_target_label(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("github_secret") => "a GitHub secret",
+        Some("github_env_secret") => "a GitHub environment secret",
+        Some("cloudflare_secret") => "a Cloudflare Worker secret",
+        Some("keychain") => "this computer's keychain",
+        Some("file") => "a git-ignored project file",
+        _ => "its destination",
+    }
+}
+
 fn display_metadata(raw: Option<&str>) -> Option<String> {
     raw.filter(|value| {
         (1..=160).contains(&value.len())
@@ -1817,6 +1835,55 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 ActivityCategory::Usage,
                 "Turn usage",
                 Some(detail),
+            )
+        }
+        "SECRET.REQUEST.OPENED" => item(
+            event,
+            project,
+            run,
+            payload_agent,
+            ActivityCategory::Approval,
+            "Asked you for a secret in a private card",
+            None,
+        ),
+        "SECRET.REQUEST.CLOSED" => {
+            let title = match string(p, &["status"]) {
+                Some("saved") => "You answered a secret request",
+                Some("declined") => "You declined a secret request",
+                Some("timed_out") => "A secret request timed out",
+                _ => "A secret request was closed",
+            };
+            item(
+                event,
+                project,
+                run,
+                payload_agent,
+                ActivityCategory::Approval,
+                title,
+                None,
+            )
+        }
+        "SECRET.STORE.COMPLETED" | "SECRET.STORE.FAILED" => {
+            let target = secret_target_label(string(p, &["target"]));
+            let (category, title) = if ty == "SECRET.STORE.COMPLETED" {
+                (
+                    ActivityCategory::Change,
+                    format!("Saved a secret to {target}"),
+                )
+            } else {
+                (
+                    ActivityCategory::Error,
+                    format!("Couldn't save a secret to {target}"),
+                )
+            };
+            item(
+                event,
+                project,
+                run,
+                payload_agent,
+                category,
+                title,
+                Some("You approved it".into()),
             )
         }
         "WORKFLOW.COMPLETION.CHECKED" => {
@@ -3122,6 +3189,16 @@ mod tests {
         let mut context = ProjectionContext::default();
         let mut cases = vec![
             case("ORC.MESSAGE.SUBMITTED", json!({"text": "private body"})),
+            case("SECRET.REQUEST.OPENED", json!({"label": "private label"})),
+            case("SECRET.REQUEST.CLOSED", json!({"status": "saved"})),
+            case(
+                "SECRET.STORE.COMPLETED",
+                json!({"target": "keychain", "name": "PRIVATE_NAME"}),
+            ),
+            case(
+                "SECRET.STORE.FAILED",
+                json!({"target": "cloudflare_secret"}),
+            ),
             case("ORC.MESSAGE.APPENDED", json!({"text": "private reply"})),
             case("WORKFLOW.RUN.STARTED", json!({})),
             case("WORKFLOW.RUN.WAITING", json!({"stage_id": "plan"})),
@@ -3743,6 +3820,62 @@ mod tests {
             "Done — everything you asked for is finished"
         );
         assert!(!after.to_string().contains(MARKER));
+    }
+
+    #[test]
+    fn secret_events_show_only_fixed_metadata() {
+        let (_dir, store) = fixture();
+        const MARKER: &str = "activity-secret-label-marker";
+        append(
+            &store,
+            vec![
+                case(
+                    "SECRET.REQUEST.OPENED",
+                    json!({"request_id": "sr_1", "label": MARKER, "reason": MARKER, "placeholder": MARKER, "destination": {"name": MARKER, "repo": MARKER}, "role": "implementer"}),
+                ),
+                case(
+                    "SECRET.REQUEST.CLOSED",
+                    json!({"request_id": "sr_1", "status": "declined"}),
+                ),
+                case(
+                    "SECRET.STORE.COMPLETED",
+                    json!({"request_id": "sr_2", "target": "github_secret", "name": MARKER, "status": "set", "approved_by": "you"}),
+                ),
+                case(
+                    "SECRET.STORE.FAILED",
+                    json!({"request_id": "sr_3", "target": "file", "name": MARKER}),
+                ),
+            ],
+        );
+        let listed = call(&store, "activity.list", Some(json!({"project_id": "p1"}))).unwrap();
+        let text = listed.to_string();
+        assert!(!text.contains(MARKER), "{text}");
+        for title in [
+            "Asked you for a secret in a private card",
+            "You declined a secret request",
+            "Saved a secret to a GitHub secret",
+            "Couldn't save a secret to a git-ignored project file",
+        ] {
+            assert!(text.contains(title), "missing {title}");
+        }
+    }
+
+    #[test]
+    fn a_held_secret_never_reaches_any_event_activity_reads() {
+        let (_dir, store) = fixture();
+        let _held = tamma_secrets::SecretValue::new("activity-held-value-4242").unwrap();
+        for ty in ACTIVITY_TYPES.iter().chain(CONTEXT_TYPES) {
+            let ev = tamma_core::NewEvent::new(
+                EventType::parse(ty).unwrap(),
+                json!({"project_id": "p1", "text": "x activity-held-value-4242 y"}),
+            );
+            assert!(
+                store.append(AppendRequest::events(vec![ev])).is_err(),
+                "{ty} accepted a held secret"
+            );
+        }
+        let listed = call(&store, "activity.list", Some(json!({"project_id": "p1"}))).unwrap();
+        assert!(!listed.to_string().contains("activity-held-value"));
     }
 
     #[test]

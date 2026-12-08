@@ -1,5 +1,5 @@
 <!--
-  Settings → Agents → Sites and secrets (H6): per project, the sites approved to receive
+  Settings → Automation → Sites and secrets (H6): per project, the sites approved to receive
   secrets and the sites that asked who is calling (warn and block lists). Only the person
   changes them; tammad refuses agents and the CLI.
 -->

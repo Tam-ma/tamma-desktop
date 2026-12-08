@@ -150,6 +150,18 @@ pub(crate) enum Split {
 
 /// Lexes `command` once: refuses a list with a missing command, then flattens it.
 pub(crate) fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Split {
+    split_from(command, scratch, cwd, None)
+}
+
+/// [`split`], with the shell session's known `$OLDPWD` when the caller knows it
+/// ([`super::MatchContext::oldpwd`]): `$OLDPWD` and `cd -` read as that folder until the line
+/// itself may change directory or set `OLDPWD`.
+pub(crate) fn split_from(
+    command: &str,
+    scratch: Option<&Path>,
+    cwd: Option<&Path>,
+    oldpwd: Option<&Path>,
+) -> Split {
     let command = join_continuations(command);
     if nesting_depth(&command) > MAX_NESTING {
         return Split::Unread(Why::Limit("nesting deeper than 64"));
@@ -164,7 +176,7 @@ pub(crate) fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -
     if let Err(why) = well_formed_checked(&toks) {
         return Split::Unread(why);
     }
-    match flatten_checked(&toks, scratch, cwd) {
+    match flatten_checked(&toks, scratch, cwd, oldpwd) {
         Ok(f) => Split::Parts(f),
         Err(why) => Split::Unread(why),
     }
@@ -214,6 +226,300 @@ pub(crate) fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>)
     }
 }
 
+/// [`flatten`], with the shell session's known `$OLDPWD` ([`split_from`]).
+pub(crate) fn flatten_from(
+    command: &str,
+    scratch: Option<&Path>,
+    cwd: Option<&Path>,
+    oldpwd: Option<&Path>,
+) -> Option<Flat> {
+    match split_from(command, scratch, cwd, oldpwd) {
+        Split::Parts(f) => Some(f),
+        Split::Unread(_) => None,
+    }
+}
+
+/// Whether `d`, a folder as [`shell_spelling`] writes it, is absolute: `/…`, or a drive path
+/// (`C:/…`) on Windows.
+fn absolute(d: &str) -> bool {
+    d.starts_with('/') || Path::new(d).is_absolute()
+}
+
+/// Whether `d` is an absolute folder with nothing the shell expands in it.
+fn plain_folder(d: &str) -> bool {
+    absolute(d) && !d.contains(['$', '`', '*', '?', '[', '{', '~', '\\'])
+}
+
+/// The words of a part as the shell reads them; `None` when it cannot be split.
+fn part_words(text: &str) -> Option<Vec<String>> {
+    shlex::split(text)
+}
+
+/// The commands that may change the shell's folder or its variables in ways a line's own text
+/// does not show (`eval "cd /"`, a sourced file, `exec`), or set `OLDPWD`/`PWD` by name
+/// (`printf -v`, `read`, `declare`, `export`, …).
+const FOLDER_OPAQUE: &[&str] = &[
+    "eval",
+    "source",
+    ".",
+    "exec",
+    "builtin",
+    "command",
+    "enable",
+    "alias",
+    "unalias",
+    "local",
+    "readonly",
+    "declare",
+    "typeset",
+    "export",
+    "unset",
+    "read",
+    "mapfile",
+    "readarray",
+    "trap",
+    "hash",
+    "set",
+    "shopt",
+    "pushd",
+    "popd",
+    "dirs",
+];
+
+/// The agent shell session's `(PWD, OLDPWD)` after `command` ran in it successfully, from
+/// `(pwd, oldpwd)` before (`None`: unknown), as far as the line itself shows. The shell keeps
+/// both between calls only when the agent's harness keeps one shell; the caller weighs that
+/// ([`super::MatchContext::oldpwd`]). Read through the shell reader, so quoting (`c''d`, `\cd`)
+/// and heredoc bodies read as the shell reads them:
+///
+/// - a line that changes no folder and names no `PWD`, `OLDPWD` or `CDPATH` but as `$PWD` or
+///   `$OLDPWD` leaves both as they were;
+/// - a line whose only change of folder is a `cd` that is its first part, outside any branch,
+///   into a folder that is there and can be entered ([`Flat::sure_cd`]) moves `PWD` there and
+///   `OLDPWD` to where it was (so `cd "$OLDPWD"` swaps them, as the shell does);
+/// - anything else (a `cd` that may not run or may fail, a second one, `pushd`, `popd`, a
+///   folder change in a function, `eval`, `source`, any other way of setting `OLDPWD`, `PWD` or
+///   `CDPATH`, a line the reader cannot read) leaves both unknown.
+pub fn session_folders_after(
+    command: &str,
+    pwd: Option<&Path>,
+    scratch: Option<&Path>,
+    oldpwd: Option<&Path>,
+) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    const UNKNOWN: (Option<std::path::PathBuf>, Option<std::path::PathBuf>) = (None, None);
+    let Some(pwd) = pwd.filter(|p| p.is_absolute()) else {
+        return UNKNOWN;
+    };
+    // A parameter operation on them (`${OLDPWD:=/etc}`, `${PWD#/}`) may assign them, or reads
+    // them in a way the folders do not follow: unknown, whatever it does.
+    let operated = ["${OLDPWD", "${PWD", "${CDPATH", "${!"].iter().any(|name| {
+        command
+            .match_indices(name)
+            .any(|(i, _)| !command[i + name.len()..].starts_with('}'))
+    });
+    if operated {
+        return UNKNOWN;
+    }
+    let Some(flat) = flatten_from(command, scratch, Some(pwd), oldpwd) else {
+        return UNKNOWN;
+    };
+    // `PWD`, `OLDPWD` and `CDPATH` may only be read, as `$PWD` or `$OLDPWD` the reader resolved
+    // or left as they are: any other spelling (`OLDPWD+=x`, `${OLDPWD:=/etc}`, `printf -v
+    // OLDPWD`) may set them.
+    let joined = flat.joined();
+    let rest = [
+        "\"$OLDPWD\"",
+        "${OLDPWD}",
+        "$OLDPWD",
+        "\"$PWD\"",
+        "${PWD}",
+        "$PWD",
+    ]
+    .iter()
+    .fold(joined.clone(), |t, r| t.replace(r, " "));
+    if rest.contains("PWD") || rest.contains("CDPATH") {
+        return UNKNOWN;
+    }
+    let mut changes = 0usize;
+    for part in &flat.parts {
+        let Some(words) = part_words(&part.text) else {
+            return UNKNOWN;
+        };
+        for w in &words {
+            let name = w.rsplit(['/', '\\']).next().unwrap_or(w);
+            if FOLDER_OPAQUE.contains(&name) {
+                return UNKNOWN;
+            }
+            if name == "cd" {
+                changes += 1;
+            }
+        }
+        // A function's body, a subshell or a group: a `cd` inside it is counted above, and
+        // whether it runs is not known.
+        if part.text.contains(['(', '{']) && words.iter().any(|w| w.contains("cd")) {
+            return UNKNOWN;
+        }
+    }
+    if changes == 0 {
+        return (Some(pwd.to_path_buf()), oldpwd.map(Path::to_path_buf));
+    }
+    match flat.sure_cd.as_deref() {
+        Some(entered) if changes == 1 && plain_folder(entered) => (
+            Some(std::path::PathBuf::from(entered)),
+            Some(pwd.to_path_buf()),
+        ),
+        _ => UNKNOWN,
+    }
+}
+
+/// Names a line may not read or write while the folder it is in is not known: system and
+/// credential files, git's and the agents' own settings.
+const SENSITIVE_NAMES: &[&str] = &[
+    "passwd",
+    "shadow",
+    "group",
+    "gshadow",
+    "sudoers",
+    "hosts",
+    "config",
+    "credentials",
+    "netrc",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".claude",
+    ".codex",
+    ".cursor",
+    ".github",
+    ".vscode",
+    ".idea",
+    "settings.json",
+    "settings.local.json",
+    "known_hosts",
+    "authorized_keys",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "node_modules",
+    ".bin",
+    "hooks",
+];
+
+fn sensitive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_NAMES.iter().any(|s| s.eq_ignore_ascii_case(name))
+        || lower.starts_with(".env")
+        || lower.starts_with("id_")
+        || [".pem", ".key", ".p12", ".pfx", ".kdbx"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+}
+
+/// Whether every path `command` names, read with its `cd` to the shell session's previous
+/// folder unknown, is one that folder cannot turn into something else that matters (gridcalc
+/// v0.1.54 ask 38; [`crate::orchestrator::route::unknown_folder_only`]). The rules read the line
+/// with that folder taken as `start`; where it really lands is not known, so:
+///
+/// - a relative redirect (`> settings.json`, `< config`) is refused: a write or a read there;
+/// - a relative path must name something in a project folder that is there in `start`
+///   (`src/*.js`), or a file or folder that is there in `start`, and no part of it may be a
+///   system, credential or settings name ([`SENSITIVE_NAMES`]): `cat passwd`, `cat config` and
+///   `cat .git/config` are refused;
+/// - a word whose value the reader does not know (`$R/x`) is refused, but for an assignment;
+/// - absolute paths are the rules' own to class, as they did.
+///
+/// `echo`, `printf`, `true`, `false` and `:` only print their words. Anything the reader cannot
+/// read is refused.
+pub fn unknown_folder_words_ok(command: &str, start: &Path, scratch: Option<&Path>) -> bool {
+    let Some(flat) = flatten_from(command, scratch, Some(start), None) else {
+        return false;
+    };
+    let relative_ok = |w: &str| {
+        let comps = w
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect::<Vec<_>>();
+        if comps.is_empty() || comps.iter().any(|c| *c == ".." || sensitive_name(c)) {
+            return false;
+        }
+        let first = start.join(comps[0]);
+        if comps.len() > 1 {
+            super::host_disk::metadata(&first).is_ok_and(|m| m.is_dir())
+        } else {
+            super::host_disk::symlink_metadata(&first).is_ok()
+        }
+    };
+    let redirect_ok = |t: &str| {
+        let t = t.trim_start_matches('&');
+        (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) || t == "-")
+            || (plain_folder(t) && !t.split('/').any(sensitive_name))
+    };
+    for part in &flat.parts {
+        let Some(words) = part_words(&part.text) else {
+            return false;
+        };
+        let mut rest = words
+            .iter()
+            .skip_while(|w| w.split_once('=').is_some_and(|(k, _)| is_name(k)));
+        let Some(program) = rest.next() else {
+            continue;
+        };
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        if name == "cd" {
+            continue;
+        }
+        if program.contains(['$', '`']) {
+            return false;
+        }
+        let prints = matches!(name, "echo" | "printf" | "true" | "false" | ":");
+        let mut target = false;
+        for w in rest {
+            if target {
+                if !redirect_ok(w) {
+                    return false;
+                }
+                target = false;
+                continue;
+            }
+            // A redirect, glued (`2>/dev/null`, `>out`) or with its target next.
+            if let Some(i) = w.rfind(['>', '<']).filter(|i| {
+                w[..*i]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '&' | '>' | '<'))
+            }) {
+                let t = &w[i + 1..];
+                if t.is_empty() {
+                    target = true;
+                } else if !redirect_ok(t) {
+                    return false;
+                }
+                continue;
+            }
+            if w.contains(['$', '`']) {
+                return false;
+            }
+            if prints || w.starts_with('-') || absolute(w) {
+                if absolute(w) && w.split('/').any(sensitive_name) {
+                    return false;
+                }
+                continue;
+            }
+            if !relative_ok(w) {
+                return false;
+            }
+        }
+        if target {
+            return false;
+        }
+    }
+    true
+}
+
 /// A folder as a shell word may hold it. On Windows `\` becomes `/` (the same path there,
 /// and one the shell reads the same way in every quoting); elsewhere it is unchanged.
 fn shell_spelling(p: &Path) -> String {
@@ -226,16 +532,21 @@ fn shell_spelling(p: &Path) -> String {
 }
 
 fn flatten_toks(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
-    flatten_checked(toks, scratch, cwd).ok()
+    flatten_checked(toks, scratch, cwd, None).ok()
 }
 
-fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Result<Flat, Why> {
+fn flatten_checked(
+    toks: &[Tok],
+    scratch: Option<&Path>,
+    cwd: Option<&Path>,
+    oldpwd: Option<&Path>,
+) -> Result<Flat, Why> {
     // A listing (`$(ls …)`, `$(git ls-files …)`) is known only when no part of the script
     // may change what it lists, before it or beside it (a pipeline, a background job): a part
     // read after it that may is found only then, and the script is read again without
     // listings.
-    match flatten_pass(toks, scratch, cwd, false) {
-        (_, true) => flatten_pass(toks, scratch, cwd, true).0,
+    match flatten_pass(toks, scratch, cwd, oldpwd, false) {
+        (_, true) => flatten_pass(toks, scratch, cwd, oldpwd, true).0,
         (first, false) => first,
     }
 }
@@ -246,9 +557,12 @@ fn flatten_pass(
     toks: &[Tok],
     scratch: Option<&Path>,
     cwd: Option<&Path>,
+    oldpwd: Option<&Path>,
     listings_off: bool,
 ) -> (Result<Flat, Why>, bool) {
     let mut st = new_state(scratch, cwd, listings_off);
+    // The session's `$OLDPWD`, when the caller knows it: an absolute folder only.
+    st.oldpwd = oldpwd.filter(|p| p.is_absolute()).map(shell_spelling);
     let r = st.read_all(toks);
     (r, st.listing_invalidated)
 }
@@ -1957,7 +2271,7 @@ fn ansi_c(word: &str, start: usize) -> Option<(String, usize)> {
 fn back_to_oldpwd(text: &str) -> bool {
     let mut words = text.split(' ').filter(|w| !w.is_empty());
     words.next() == Some("cd")
-        && words.next() == Some("-")
+        && matches!(words.next(), Some("-" | "~-"))
         && words.all(|w| matches!(w, ">/dev/null" | "1>/dev/null" | "2>/dev/null" | "2>&1"))
 }
 
@@ -3271,7 +3585,36 @@ impl State {
         // change directory makes it unknown.
         let words: Vec<&str> = text.split(' ').collect();
         let plain_chain = self.cond == self.chain && self.next_and && matches!(sep, ";" | "&&");
-        if let (true, ["cd", dir]) = (plain_chain, words.as_slice()) {
+        // A `cd` into the folder the line is already in (`cd "$OLDPWD" 2>/dev/null` when the
+        // session's previous folder is this one) leaves `$PWD` where it was whether it runs,
+        // succeeds or fails, whatever separates it from the next part. `$OLDPWD` holds only
+        // when it already named this folder.
+        let plain_cd = plain_chain && matches!(words.as_slice(), ["cd", _]);
+        // Read word by word as the shell reads them, so a folder with a space in it is one word.
+        let same_folder = !plain_cd
+            && text.starts_with("cd ")
+            && shlex::split(&text).is_some_and(|w| match w.as_slice() {
+                [cd, dir, rest @ ..]
+                    if cd == "cd"
+                        && rest.iter().all(|w| {
+                            matches!(
+                                w.as_str(),
+                                ">/dev/null" | "1>/dev/null" | "2>/dev/null" | "2>&1"
+                            )
+                        }) =>
+                {
+                    let here = self.cwd.as_deref().map(|c| c.trim_end_matches('/'));
+                    plain_folder(dir) && here.is_some_and(|h| dir.trim_end_matches('/') == h)
+                }
+                _ => false,
+            });
+        if same_folder {
+            if self.oldpwd.as_deref().map(|o| o.trim_end_matches('/'))
+                != self.cwd.as_deref().map(|c| c.trim_end_matches('/'))
+            {
+                self.oldpwd = None;
+            }
+        } else if let (true, ["cd", dir]) = (plain_chain, words.as_slice()) {
             let dir = literal(dir).filter(|d| !d.starts_with(['-', '~']) && !d.is_empty());
             let left = self.cwd.clone();
             // With `CDPATH` set a relative name may be found on it (`cd src` enters
@@ -3281,7 +3624,7 @@ impl State {
             // first when it is set (inherited or assigned in the line): the `cd` may land
             // elsewhere, or fail.
             let no_cdpath = dir.as_deref().is_some_and(|d| {
-                d.starts_with('/')
+                absolute(d)
                     || d == "."
                     || d == ".."
                     || d.starts_with("./")
@@ -3289,7 +3632,7 @@ impl State {
                     || !cdpath
             });
             self.cwd = match (dir, self.cwd.take()) {
-                (Some(d), _) if d.starts_with('/') => Some(d),
+                (Some(d), _) if absolute(&d) => Some(d),
                 (Some(d), Some(cwd)) if !cdpath => {
                     Some(format!("{}/{d}", cwd.trim_end_matches('/')))
                 }

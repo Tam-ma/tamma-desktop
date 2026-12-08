@@ -94,6 +94,7 @@ impl Fx {
             clock: Arc::new(tamma_providers::clock::SystemClock),
             ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
             default_mcp_servers: Vec::new(),
+            secrets: None,
             env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
             sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
         };
@@ -573,6 +574,7 @@ async fn auto_drive_runs_children_on_the_blocking_pool_and_wakes_the_parent() {
         clock: Arc::new(tamma_providers::clock::SystemClock),
         ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
         default_mcp_servers: Vec::new(),
+        secrets: None,
         env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
         sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
     };

@@ -40,7 +40,7 @@ mod tests {
         let root = temp.path().join("vault");
         let vault = FileVault::open(root.clone()).unwrap();
         vault
-            .stage("acct", 1, &Secret::new("fixture").unwrap())
+            .stage("acct", 1, &Secret::new("fixture-acl-token-0001").unwrap())
             .unwrap();
         let owner_rights: LocalBox<Sid> = "S-1-3-4".parse().unwrap();
         for path in [&root, &root.join("acct"), &root.join("acct/cred-1.secret")] {

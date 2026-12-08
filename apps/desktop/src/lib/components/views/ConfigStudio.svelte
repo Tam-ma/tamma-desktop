@@ -1,18 +1,15 @@
 <script lang="ts">
   import { plainText } from "../../text-entry";
-  import { startFailureMessage } from "../../ipc/transport";
   import {
     PRESET_IDS,
     PRESET_META,
     TASK_KINDS,
-
     cloneConfig,
     diffConfig,
     fromToml,
     markCustom,
     presetConfig,
     resetSection,
-
     toToml,
     validateConfig,
     type ConfigIssue,
@@ -23,25 +20,23 @@
   } from "../../config/studio";
   import { untrack } from "svelte";
   import { arr, obj } from "../../ipc/daemon-ops";
-  import { adaptPreset, ROUTING_ROLE } from "../../config/settings-routing";
+  import { keepRankings, ROUTING_ROLE } from "../../config/settings-routing";
   import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
-  import { ui } from "../../stores/ui.svelte";
-  import AgentsMessagingSection from "./AgentsMessagingSection.svelte";
   import ConfigLayersPanel from "./ConfigLayersPanel.svelte";
   import Icon from "../primitives/Icon.svelte";
   import Toggle from "../primitives/Toggle.svelte";
 
   /**
-   * Settings shows the studio one page at a time (lib/settings/pages.ts). With no
-   * `page` it renders everything, as before. One instance serves every page, so
-   * the draft and its Apply bar carry across them.
+   * Settings shows the studio one page at a time (lib/settings/pages.ts). One
+   * instance serves every page, so the draft and its Apply bar carry across them.
+   * Each setting appears on exactly one page.
    */
-  type StudioPage = "presets" | "approvals" | "fallback" | "file" | "layers" | "assistant";
-  let { page = undefined }: { page?: StudioPage } = $props();
-  const show = (...pages: StudioPage[]): boolean => page === undefined || pages.includes(page);
+  type StudioPage = "presets" | "approvals" | "fallback" | "file" | "layers";
+  let { page }: { page: StudioPage } = $props();
+  const show = (...pages: StudioPage[]): boolean => pages.includes(page);
   const editorPage = $derived(show("approvals", "fallback", "file"));
-  const railPage = $derived(show("presets", "fallback", "layers", "assistant"));
+  const railPage = $derived(show("presets", "fallback", "layers"));
 
   const committed = $derived({...daemon.state.config, autonomy: daemon.state.autonomy});
   let draft = $state<StudioConfig>(cloneConfig(daemon.state.config));
@@ -68,7 +63,7 @@
   const issues = $derived(validateConfig(draft, daemon.choices));
   const changes = $derived(diffConfig(committed, draft));
   const dirty = $derived(changes.length > 0);
-  const presetDrift = $derived(draft.preset === "custom" ? null : diffConfig(presetConfig(draft.preset), draft).length);
+  const presetDrift = $derived(draft.preset === "custom" ? null : diffConfig(keepRankings(presetConfig(draft.preset), draft), draft).length);
 
   function edit(mutator: (c: StudioConfig) => void): void {
     const next = cloneConfig(draft);
@@ -77,19 +72,19 @@
     message = null;
   }
 
+  /**
+   * A preset sets autonomy, approvals and switching. Which accounts and models do each kind
+   * of work (rankings and role rules) belong to AI accounts → Roles alone, so a preset keeps
+   * the current ones.
+   */
   function choosePreset(id: PresetId): void {
-    draft = adaptPreset(presetConfig(id), daemon.choices);
+    draft = keepRankings(presetConfig(id), draft);
     message = null;
     if (mode === "power") syncToml();
   }
 
   function reset(section: ConfigSection): void {
-    if (section === "general") {
-      draft = resetSection(page === undefined ? resetSection(draft, "general") : draft, "review");
-      return;
-    }
     draft = resetSection(draft, section);
-    if (section === "tasks") draft = adaptPreset(draft, daemon.choices);
   }
 
   function syncToml(): void {
@@ -104,7 +99,6 @@
 
   // The configuration-file page is the text editor; every other page is the visual one.
   $effect(() => {
-    if (page === undefined) return;
     const want = page === "file" ? "power" : "simple";
     untrack(() => {
       if (mode !== want) setMode(want);
@@ -150,24 +144,6 @@
   let entries = $state<string[]>([]);
   let automatic = $state(false);
   let selected = $state("");
-  let question = $state("");
-  let answer = $state("");
-  let chatError = $state("");
-  let asking = $state(false);
-  async function askTamma() {
-    const request = question.trim();
-    if (!request || asking) return;
-    asking = true;
-    answer = "";
-    chatError = "";
-    try {
-      answer = await daemon.sendOrc(i18n.t("routing.askPrompt", { request })) ?? i18n.t("routing.sent");
-    } catch (cause) {
-      chatError = startFailureMessage(cause, i18n.t("chat.uncertain"));
-    } finally {
-      asking = false;
-    }
-  }
   let previewError = $state("");
   const providerEvent = $derived(daemon.state.dcb.slice().reverse().find(e => /^PROVIDER[._](ACCOUNT|AUTH|LOGIN|MODELS|FAILOVER)/.test(e.type))?.event_id);
 
@@ -216,7 +192,7 @@
   };
 </script>
 
-{#snippet sectionHead(title: string, hint: string, section: ConfigSection)}
+{#snippet sectionHead(title: string, hint: string, section: Extract<ConfigSection, "review" | "switching">)}
   <div class="mb-3 flex items-start justify-between gap-3">
     <div>
       <h3 class="text-sm font-semibold">{title}</h3>
@@ -228,17 +204,9 @@
   </div>
 {/snippet}
 
-<div class="mx-auto flex {page === undefined ? 'max-w-6xl p-5' : 'max-w-5xl px-6 pb-6'} flex-col gap-4" data-testid="config-studio" data-page={page}>
+<div class="mx-auto flex max-w-5xl flex-col gap-4 px-6 pb-6" data-testid="config-studio" data-page={page}>
   <!-- Toolbar -->
   <div class="flex flex-wrap items-center gap-2">
-    <div class="inline-flex rounded-lg border border-line bg-surface p-0.5" role="tablist" aria-label="Editor mode" hidden={page !== undefined}>
-      <button type="button" role="tab" aria-selected={mode === "simple"} class="flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium {mode === 'simple' ? 'bg-raised text-fg' : 'text-muted hover:text-fg'}" onclick={() => setMode("simple")} data-testid="config-mode-simple">
-        <Icon name="sliders" size={14} />Simple Mode
-      </button>
-      <button type="button" role="tab" aria-selected={mode === "power"} class="flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium {mode === 'power' ? 'bg-raised text-fg' : 'text-muted hover:text-fg'}" onclick={() => setMode("power")} data-testid="config-mode-power">
-        <Icon name="code" size={14} />Power TOML
-      </button>
-    </div>
     <span class="text-xs {dirty ? 'text-warn' : 'text-muted'}" data-testid="config-status">
       {dirty ? `${changes.length} unapplied change${changes.length === 1 ? "" : "s"}` : "All changes saved"}
     </span>
@@ -258,6 +226,7 @@
 
   <!-- Presets -->
   {#if show("presets")}
+  <h3 class="-mb-2 text-sm font-semibold" data-testid="preset-heading">Start from a preset</h3>
   <div class="grid grid-cols-2 gap-2 xl:grid-cols-4" role="radiogroup" aria-label="Smart presets">
     {#each PRESET_IDS as id (id)}
       {@const selected = draft.preset === id}
@@ -289,13 +258,9 @@
     <div class="flex min-w-0 flex-col gap-4" hidden={!editorPage && !(issues.length > 0 && mode === "simple")}>
       {#if mode === "simple"}
         {#if show("approvals")}
-        <section class="card p-4" aria-label="General">
-          {@render sectionHead(page === undefined ? "General" : "Approvals", page === undefined ? "Autonomy and review gates." : "What always needs a person.", "general")}
-          <!-- In Settings the autonomy level has one home: Agents → Autonomy. -->
-          <label class="block" hidden={page !== undefined}>
-            <span class="mb-1 flex items-center justify-between text-[13px]">Autonomy dial <span class="font-mono font-semibold tabular-nums">{draft.autonomy}</span></span>
-            <input type="range" min="0" max="100" step="1" value={draft.autonomy} aria-label="Autonomy" data-testid="config-autonomy" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.autonomy = Number(e.currentTarget.value)))} />
-          </label>
+        <section class="card p-4" aria-label="Approvals">
+          {@render sectionHead("Approvals", "What always needs a person.", "review")}
+          <!-- The autonomy level has one home: Automation → Autonomy. -->
           <Toggle testId="config-human-on-breaking" label="Humans approve breaking changes" hint="A person is always asked about breaking changes, whatever the autonomy level." checked={draft.review.humanOnBreaking} onchange={(v) => edit((c) => (c.review.humanOnBreaking = v))} />
           <div class="flex items-center justify-between gap-4 py-1.5">
             <span class="text-[13px]">Required review approvals</span>
@@ -320,14 +285,6 @@
         </section>
         {/if}
 
-        {#if page === undefined}
-        <AgentsMessagingSection />
-
-        <section class="card p-4" aria-label="Desktop app">
-          <h3 class="mb-2 text-sm font-semibold">Desktop app</h3>
-          <Toggle testId="config-auto-open" label="Auto-open the right pane" hint="On new decisions, previews and simulators (never in focus mode)." checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
-        </section>
-        {/if}
       {:else}
         <section class="card flex min-h-[28rem] flex-col p-0" aria-label="Power TOML">
           <div class="flex items-center gap-2 border-b border-line px-4 py-2 text-xs text-muted">
@@ -393,19 +350,6 @@
         {#if selected}<p class="mt-2 border-t border-line pt-2 text-xs" data-testid="sim-result">{i18n.t("routing.next", {name:selected})}</p>{/if}
         {#if previewError}<p class="mt-2 text-xs text-danger" role="alert">{previewError}</p>{/if}
       </section>
-      {/if}
-
-      {#if show("assistant")}
-
-      <form class="card flex flex-col gap-2 p-4" onsubmit={(event) => { event.preventDefault(); void askTamma(); }}>
-        <label class="block text-sm font-semibold" for="settings-question">{i18n.t("routing.ask")}</label>
-        <textarea {...plainText} id="settings-question" data-testid="config-ask-input" class="field min-h-16" bind:value={question} placeholder={i18n.t("routing.askHint")}></textarea>
-        <button type="submit" class="btn btn-sm self-end" disabled={asking || !question.trim() || !daemon.chatProjectId} data-testid="config-ask-submit">
-          {i18n.t(asking ? "routing.asking" : "routing.ask")}
-        </button>
-        {#if answer}<p class="whitespace-pre-wrap text-sm" role="status">{answer}</p>{/if}
-        {#if chatError}<p class="text-sm text-danger" role="alert">{chatError}</p>{/if}
-      </form>
       {/if}
 
       {#if show("layers")}

@@ -1164,7 +1164,7 @@ impl Workflows {
                 let mut applied = None;
                 if p.response == TaskResponse::Accept {
                     let req: crate::policy::DialRequestParams =
-                        serde_json::from_value(task.subject["requested"].clone()).map_err(|e| {
+                        serde_json::from_value(crate::policy::requested_dial(&task.subject["requested"])?).map_err(|e| {
                             WorkflowError::internal(format!("malformed governance_change subject: {e}"))
                         })?;
                     applied = Some(crate::policy::apply_requested_dial_tx(tx, &req, principal, &now)?);

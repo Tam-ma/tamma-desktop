@@ -2027,7 +2027,20 @@ impl Threads {
                     Ok(true)
                 }
                 Ok(r) if r.reason.as_ref().is_some_and(|v| v["reconcile_required"] == true) => {
-                    let detail = "A previous tool call may have changed the workspace. Inspect its state before starting new work.";
+                    // A full disk is still the reason it stopped: the thread fails with
+                    // `DISK.FULL`, and says the workspace needs a look too.
+                    let disk_full = r.reason.as_ref().is_some_and(|v| v["error_kind"] == "disk_full");
+                    let (detail, code) = if disk_full {
+                        (
+                            "The disk is full. Free space (Settings → Storage → Free space), then continue. A previous tool call may have changed the workspace; inspect its state before starting new work.",
+                            crate::failure::FailureCode::DiskFull,
+                        )
+                    } else {
+                        (
+                            "A previous tool call may have changed the workspace. Inspect its state before starting new work.",
+                            crate::failure::FailureCode::ReconcileRequired,
+                        )
+                    };
                     tx.execute(
                         "UPDATE thread_attempts SET state = 'failed', output = ?2, finished_at = ?3 WHERE attempt_id = ?1",
                         params![intent.attempt_id, detail, now()],
@@ -2036,7 +2049,7 @@ impl Threads {
                         "UPDATE thread_messages SET state = 'failed' WHERE message_id = ?1",
                         [&intent.message_id],
                     )?;
-                    fail(tx, &mut row, detail, crate::failure::FailureCode::ReconcileRequired)?;
+                    fail(tx, &mut row, detail, code)?;
                     Ok(true)
                 }
                 Ok(r) if r.status != "completed" => {
@@ -2054,11 +2067,13 @@ impl Threads {
                     )?;
                     let reason = r.reason.clone().unwrap_or_else(|| json!({"status": r.status}));
                     let code = crate::failure::FailureCode::of_suspension(&reason);
-                    mark_last_error(
-                        &mut row,
-                        clip(&format!("suspended: {}", reason["reason"].as_str().unwrap_or("unavailable")), 300),
-                        code,
-                    );
+                    // A full disk names itself: free space, then continue.
+                    let why = if code == crate::failure::FailureCode::DiskFull {
+                        "disk_full"
+                    } else {
+                        reason["reason"].as_str().unwrap_or("unavailable")
+                    };
+                    mark_last_error(&mut row, clip(&format!("suspended: {why}"), 300), code);
                     tx.execute(
                         SET_LAST_ERROR,
                         params![row.thread_id, row.last_error, code.as_str()],
@@ -2066,7 +2081,14 @@ impl Threads {
                     set_state(tx, &mut row, "idle")?;
                     ev(
                         "THREAD.ATTEMPT.SUSPENDED",
-                        json!({"threadId": row.thread_id, "attemptId": intent.attempt_id, "reason": reason["reason"], "nextEligibleAtMs": reason["next_eligible_at_ms"]}),
+                        json!({
+                            "threadId": row.thread_id, "attemptId": intent.attempt_id, "reason": reason["reason"],
+                            "nextEligibleAtMs": reason["next_eligible_at_ms"],
+                            // A full disk stops the thread with the typed outcome and the cleanup
+                            // that frees space: never a silent failure.
+                            "diskFull": (code == crate::failure::FailureCode::DiskFull)
+                                .then(tamma_core::disk_full::outcome_json),
+                        }),
                     )
                     .tag("threadId", &row.thread_id)
                     .emit(tx)?;

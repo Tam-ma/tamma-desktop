@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 tamma-core.workspace = true
+tamma-secrets.workspace = true
 tamma-sensitive-paths.workspace = true
 flate2.workspace = true
 hex.workspace = true

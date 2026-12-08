@@ -156,8 +156,17 @@ async fn connect_bind_route_and_unbind_through_the_background_service() {
         mock.github_bindings() == vec![(77, repo_id)]
     })
     .await;
-    let s = call(&mut c, "brain.github.status", json!({})).await;
-    assert_eq!(s["repos"][0]["project_id"], project_id.as_str());
+    // The gateway records the binding first and this computer saves it after: wait for the
+    // saved one too, which is what the status reads.
+    let mut s = Value::Null;
+    for _ in 0..300 {
+        s = call(&mut c, "brain.github.status", json!({})).await;
+        if s["repos"][0]["bound"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(s["repos"][0]["project_id"], project_id.as_str(), "{s}");
     assert_eq!(s["repos"][0]["repo"], "acme/app");
     assert_eq!(s["repos"][0]["bound"], true);
 

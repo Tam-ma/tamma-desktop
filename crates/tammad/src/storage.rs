@@ -35,6 +35,8 @@ use serde_json::{json, Value};
 use tamma_core::{act_events, EventType, NewEvent};
 use tamma_store::AppendRequest;
 
+pub(crate) mod caches;
+pub(crate) mod disk;
 mod sections;
 pub(crate) mod walk;
 
@@ -253,9 +255,31 @@ pub(crate) struct ClearAct {
     store: tamma_store::Store,
     action: &'static str,
     allowed: Allowed,
+    /// Set for a clear whose items are named by category only (build caches): its events
+    /// carry the category instead of the path.
+    category: Option<&'static str>,
 }
 
 impl ClearAct {
+    pub(crate) fn new(store: tamma_store::Store, action: &'static str, allowed: Allowed) -> Self {
+        ClearAct {
+            store,
+            action,
+            allowed,
+            category: None,
+        }
+    }
+
+    /// The same recorder, naming each item by `category` and never by its path.
+    pub(crate) fn pathless(&self, category: &'static str) -> ClearAct {
+        ClearAct {
+            store: self.store.clone(),
+            action: self.action,
+            allowed: self.allowed,
+            category: Some(category),
+        }
+    }
+
     /// Records one item: `op` (`removed`, `emptied`, `truncated`) on `path`, shown relative to
     /// Tamma's folder `root` (else with the home folder as `~`), and what it freed. `done` is
     /// false when the item failed, wholly or part way.
@@ -272,7 +296,7 @@ impl ClearAct {
             (false, true) => "failed",
             (false, false) => "partial",
         };
-        let payload = json!({
+        let mut payload = json!({
             "workflowId": null,
             "turnId": null,
             "toolCallId": null,
@@ -281,11 +305,18 @@ impl ClearAct {
             "decision": self.allowed.by.decision().as_str(),
             "decidedBy": "tamma",
             "op": op,
-            "path": act_events::shown_path(&path.to_string_lossy(), Some(root)),
             "bytes": freed.bytes,
             "files": freed.files,
             "status": status,
         });
+        // A build cache is named by its category only: no path reaches the event store.
+        match self.category {
+            Some(category) => payload["category"] = json!(category),
+            None => {
+                payload["path"] =
+                    json!(act_events::shown_path(&path.to_string_lossy(), Some(root)));
+            }
+        }
         let ty = EventType::parse(act_events::STORAGE_CLEARED).expect("an act event type parses");
         if let Err(e) = self
             .store
@@ -412,6 +443,13 @@ impl Gates {
         });
         out.expect("a hold runs its closure once")
     }
+
+    /// Runs `f` with agent launches paused (not runs): for an item only agents could be using.
+    /// `f` gets whether no agent runs and none started within the launch settle time.
+    pub(crate) fn hold_launches<T>(&self, f: impl FnOnce(bool) -> T) -> T {
+        let launches = self.agents.hold_launches();
+        f(launches.idle(self.launch_settle))
+    }
 }
 
 pub(crate) fn not_clearable(section: &str, row: &str) -> ClearError {
@@ -428,6 +466,10 @@ pub(crate) struct Report {
     pub took_ms: u64,
     pub total_bytes: u64,
     pub sections: Vec<SectionReport>,
+    /// Free space on each disk Tamma's work lives on (roles and sizes, no path).
+    pub disks: Vec<disk::Disk>,
+    /// The size per category the Free space flow shows ([`disk::breakdown`]).
+    pub breakdown: Value,
 }
 
 #[derive(Debug, Default)]
@@ -440,9 +482,12 @@ struct Cache {
 }
 
 /// The registry of sections, the cached report and the open previews.
-#[derive(Debug)]
 pub(crate) struct Storage {
     sections: Mutex<Vec<Arc<dyn Section>>>,
+    /// The folders whose disks' free space is checked (none: no disk is checked).
+    places: Option<disk::Places>,
+    /// Below this much free space a disk is low ([`disk::LOW_FREE_BYTES`]).
+    low_below: u64,
     cache: Mutex<Cache>,
     gates: Gates,
     previews: Mutex<HashMap<String, (ClearPlan, Instant)>>,
@@ -450,10 +495,22 @@ pub(crate) struct Storage {
     preview_ttl: Duration,
 }
 
+impl std::fmt::Debug for Storage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Storage")
+            .field("sections", &self.sections)
+            .field("places", &self.places.is_some())
+            .field("low_below", &self.low_below)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for Storage {
     fn default() -> Self {
         Storage {
             sections: Mutex::default(),
+            places: None,
+            low_below: disk::LOW_FREE_BYTES,
             cache: Mutex::default(),
             gates: Gates::default(),
             previews: Mutex::default(),
@@ -493,8 +550,14 @@ impl Storage {
                     .unwrap_or_default()
             }),
             agents_busy: Arc::new(move || !agent_pids.snapshot().is_empty()),
+            projects: project_folders(state.threads.clone()),
+            package_caches: Arc::new(caches::package_caches_from_env),
         };
-        let storage = Arc::new(Storage::with_gates(gates));
+        let projects = loc.projects.clone();
+        let root = loc.root.clone();
+        let mut storage = Storage::with_gates(gates);
+        storage.places = Some(Arc::new(move || disk::places(&root, &projects())));
+        let storage = Arc::new(storage);
         for section in shipped_sections(&loc) {
             storage.register(section);
         }
@@ -528,11 +591,46 @@ impl Storage {
         for s in sections {
             out.push(s.measure(cancel)?);
         }
-        Ok(Report {
+        let mut report = Report {
             measured_at: tamma_core::now_rfc3339(),
             took_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             total_bytes: out.iter().map(|s| s.bytes).fold(0, u64::saturating_add),
             sections: out,
+            disks: self.disks(),
+            breakdown: Value::Null,
+        };
+        report.breakdown = disk::breakdown(&report);
+        Ok(report)
+    }
+
+    /// Free space on each disk now (cheap: one system call per disk, no walk).
+    pub(crate) fn disks(&self) -> Vec<disk::Disk> {
+        self.places
+            .as_ref()
+            .map(|places| disk::disks(&places(), self.low_below))
+            .unwrap_or_default()
+    }
+
+    /// Checks these folders' disks, low below `low_below` bytes.
+    #[cfg(test)]
+    pub(crate) fn with_places(mut self, places: disk::Places, low_below: u64) -> Self {
+        self.places = Some(places);
+        self.low_below = low_below;
+        self
+    }
+
+    /// The health finding for low free space on any disk, with the Free space action (the size
+    /// per category comes from the last measurement). `None` when every disk has room.
+    pub(crate) fn low_space_finding(&self) -> Option<crate::telemetry::Finding> {
+        let disks = self.disks();
+        let detail = disk::low_detail(&disks)?;
+        let cache = lock(&self.cache);
+        let report = cache.report.as_ref().map(|(r, _)| r);
+        Some(crate::telemetry::Finding {
+            code: disk::FINDING_CODE,
+            detail,
+            healable: false,
+            action: Some(disk::free_space_action(&disks, report)),
         })
     }
 
@@ -658,6 +756,7 @@ impl Storage {
             "action": plan.action,
             "section": plan.section,
             "row": plan.row,
+            "category": plan.kind,
             "bytes_freed": freed.bytes,
             "items_removed": freed.items,
             "items_failed": freed.failed,
@@ -716,11 +815,7 @@ impl Storage {
             .as_deref()
             .and_then(|s| s.clearing())
             .ok_or_else(|| not_clearable(section, row))?;
-        let act = ClearAct {
-            store: store.clone(),
-            action: preview.action,
-            allowed,
-        };
+        let act = ClearAct::new(store.clone(), preview.action, allowed);
         let freed = clearing.clear(&preview, &self.gates, &act)?;
         Ok((preview, freed))
     }
@@ -730,6 +825,19 @@ fn expired(section: &str, row: &str) -> ClearError {
     ClearError::PreviewExpired(format!(
         "no current preview for `{section}/{row}`; preview it again"
     ))
+}
+
+/// Tracked projects' folders, read from the threads service each time (none without it).
+fn project_folders(threads: Option<Arc<tamma_threads::Threads>>) -> caches::ProjectFolders {
+    Arc::new(move || {
+        threads
+            .as_ref()
+            .and_then(|t| t.project_folders().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, _, path)| std::path::PathBuf::from(path))
+            .collect()
+    })
 }
 
 /// Marks a measurement done when dropped, unless a newer one replaced it.
@@ -747,13 +855,14 @@ impl Drop for Finished {
     }
 }
 
-/// The act-only payload of [`CLEARED_EVENT`]: the action, the section and row kind, and
-/// counts. Never a path, a reason or a file's contents.
+/// The act-only payload of [`CLEARED_EVENT`]: the action, the section and row kind (also as
+/// `category`, what a build cache's receipt names), and counts. Never a path, a reason or a file's contents.
 fn cleared_payload(plan: &ClearPlan, freed: &Freed, by: &str) -> Value {
     json!({
         "action": plan.action,
         "section": plan.section,
         "kind": plan.kind,
+        "category": plan.kind,
         "bytes_freed": freed.bytes,
         "items_removed": freed.items,
         "items_failed": freed.failed,

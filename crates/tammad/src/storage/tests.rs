@@ -37,6 +37,10 @@ struct Fixture {
     finished: Ids,
     agents: AgentPidRegistry,
     workspace: Option<Arc<tamma_git::Workspace>>,
+    /// Tracked projects' folders.
+    projects: Arc<Mutex<Vec<PathBuf>>>,
+    /// Package managers' global caches.
+    packages: Arc<Mutex<Vec<caches::PackageCache>>>,
 }
 
 /// A hold that reads `ids` under its lock, as the workflows and threads services do.
@@ -57,18 +61,24 @@ impl Fixture {
             finished: Arc::default(),
             agents: AgentPidRegistry::new(),
             workspace: None,
+            projects: Arc::default(),
+            packages: Arc::default(),
         }
     }
 
     fn locations(&self) -> Locations {
         let finished = self.finished.clone();
         let agents = self.agents.clone();
+        let projects = self.projects.clone();
+        let packages = self.packages.clone();
         Locations {
             root: self.root.clone(),
             store: self.store.clone(),
             workspace: self.workspace.clone(),
             finished: Arc::new(move || finished.lock().unwrap().clone()),
             agents_busy: Arc::new(move || !agents.snapshot().is_empty()),
+            projects: Arc::new(move || projects.lock().unwrap().clone()),
+            package_caches: Arc::new(move || packages.lock().unwrap().clone()),
         }
     }
 
@@ -111,11 +121,7 @@ impl Fixture {
 
     /// Records the person's clears of old logs in this fixture's store.
     fn act(&self) -> ClearAct {
-        ClearAct {
-            store: self.store.clone(),
-            action: "storage.clear.logs",
-            allowed: PERSON,
-        }
+        ClearAct::new(self.store.clone(), "storage.clear.logs", PERSON)
     }
 
     /// The `ACT.STORAGE.CLEARED` payloads recorded so far, oldest first.
@@ -198,6 +204,7 @@ fn sizes_of_a_state_root_with_known_files() {
             "sandbox",
             "logs",
             "evidence",
+            "build_caches",
             "provider_tools",
             "databases",
             "context_store"
@@ -1408,3 +1415,6 @@ fn a_deleted_projects_checkpoints_are_listed_without_a_size() {
     assert_eq!(cps[0].bytes, 0);
     assert!(rec.worktree_path.exists());
 }
+
+#[path = "caches_tests.rs"]
+mod caches_tests;

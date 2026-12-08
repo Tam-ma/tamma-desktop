@@ -182,9 +182,18 @@ fn default_computer_name() -> String {
 /// Rejects payloads containing known secret shapes or sensitive metadata keys.
 ///
 /// Uses `tamma_core::redact` for known credential shapes and key names.
-// TODO(secrets): when the user/project secret store helper lands, also check text and metadata
-// values against stored secret values so exact user secrets are always rejected.
+/// Also refuses any exact value Tamma holds or saved (the secret guard, by value or keyed
+/// fingerprint), whatever its shape.
 pub fn reject_secrets(text: &str, metadata: &Value) -> Result<()> {
+    if tamma_secrets::guard::content_has_secret(text.as_bytes())
+        || tamma_secrets::guard::json_has_secret(metadata)
+    {
+        return Err(WorkflowError::coded(
+            ErrorCode::InvalidParams,
+            "PEER.SECRET_REJECTED",
+            "Peer messages cannot carry secrets or credentials.",
+        ));
+    }
     if tamma_core::redact::redact(text) != text {
         return Err(WorkflowError::coded(
             ErrorCode::InvalidParams,
@@ -2079,6 +2088,15 @@ mod tests {
         assert_eq!(err.code, ErrorCode::InvalidParams);
 
         let meta_err = reject_secrets("normal text", &json!({"api_key": "anything"})).unwrap_err();
+        // Exact values Tamma holds are refused whatever their shape (no token-like pattern).
+        let _held = tamma_secrets::SecretValue::new("plain words held by tamma 31").unwrap();
+        assert!(reject_secrets("see plain words held by tamma 31 here", &json!({})).is_err());
+        assert!(reject_secrets("fine", &json!({"note": "plain words held by tamma 31"})).is_err());
+        let _pin = tamma_secrets::SecretValue::new("30914472").unwrap();
+        assert!(reject_secrets("the pin is 30914472", &json!({})).is_err());
+        assert!(reject_secrets("invoice 1130914472008", &json!({})).is_ok());
+        tamma_secrets::guard::add_fingerprint("peer fingerprint only value 32");
+        assert!(reject_secrets("peer fingerprint only value 32", &json!({})).is_err());
         assert_eq!(meta_err.code, ErrorCode::InvalidParams);
 
         let nested_err = reject_secrets(

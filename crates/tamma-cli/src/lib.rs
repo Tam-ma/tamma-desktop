@@ -26,6 +26,7 @@ pub mod handoff;
 pub mod hooks;
 pub mod model;
 pub mod ops;
+mod secrets_guard;
 pub mod session;
 pub mod stream;
 pub mod timing;
@@ -199,6 +200,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
                 .await;
             }
             Some(Command::Desktop(args)) => commands::desktop(&args),
+            Some(Command::Secrets { action }) => secrets_guard::run(&ctx, &action).await,
             Some(Command::Unattended { action }) => unattended::run(&ctx, &action).await,
             Some(Command::Mcp(_) | Command::Hook { .. } | Command::Hooks { .. }) => {
                 unreachable!("`mcp`, `hook` and `hooks` returned above")

@@ -20,7 +20,7 @@ interface Caller {
   call(op: DaemonOp): Promise<unknown>;
 }
 interface Navigator {
-  showSettings(section: "agents", page?: string): void;
+  showSettings(section: "ai-accounts", page?: string): void;
   notice: { level: "info" | "error"; message: string; action?: { label: string; run: () => void } } | null;
 }
 
@@ -42,7 +42,7 @@ function storage(): Seen | null {
   }
 }
 
-/** The Settings page id of Agents → Roles. */
+/** The Settings page id of AI accounts → Roles. */
 export const ROLES_PAGE = "roles";
 
 export class RolesPrompt {
@@ -112,7 +112,7 @@ export class RolesPrompt {
     const message = fresh
       .map((a) => i18n.t(a.workRoles.length === 1 ? "roles.appendedOne" : "roles.appendedMany", { account: a.account, count: a.workRoles.length }))
       .join(" ");
-    return { level: "info", message, action: { label: i18n.t("roles.openRoles"), run: () => this.ui.showSettings("agents", ROLES_PAGE) } };
+    return { level: "info", message, action: { label: i18n.t("roles.openRoles"), run: () => this.ui.showSettings("ai-accounts", ROLES_PAGE) } };
   }
 
   /**
@@ -172,9 +172,9 @@ export class RolesPrompt {
     }
   }
 
-  /** Opens Settings → Agents → Roles; the run waits for the person to start it again. */
+  /** Opens Settings → AI accounts → Roles; the run waits for the person to start it again. */
   chooseInSettings(): void {
-    this.ui.showSettings("agents", ROLES_PAGE);
+    this.ui.showSettings("ai-accounts", ROLES_PAGE);
     this.finish(false);
   }
 

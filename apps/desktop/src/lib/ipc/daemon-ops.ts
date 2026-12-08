@@ -30,7 +30,7 @@ export interface DecisionPointPolicyWire {
 export type DaemonOp =
   | { op: "governance_dial_get" }
   | { op: "governance_dial_set"; value: number; surface?: string }
-  // Settings → Agents → Environments: labels for the environment access floor.
+  // Settings → Automation → Environments: labels for the environment access floor.
   | { op: "governance_environments_list" }
   | {
       op: "governance_environments_set";
@@ -46,7 +46,7 @@ export type DaemonOp =
   // removing one so Tamma asks again for that shape. Desktop only.
   | { op: "governance_memory_list"; project_id?: string }
   | { op: "governance_memory_remove"; entry_id: string }
-  // Settings → Agents → Juice budget: US dollars the designer may spend per project, per
+  // Settings → Automation → Juice budget: US dollars the designer may spend per project, per
   // calendar month (UTC), without asking. 0 turns it off. Only the person sets it.
   | { op: "governance_design_budget_get"; project_id: string }
   | { op: "governance_design_budget_set"; project_id: string; usd: number }
@@ -62,7 +62,7 @@ export type DaemonOp =
   | { op: "governance_tutorial_levels" }
   | { op: "governance_tutorial_complete"; version: number; level: number; ticks: TutorialTickWire[] }
   | { op: "routing_order_get"; role: string; project_id?: string }
-  // Settings → Agents → Roles: each kind of work and its ranked accounts and models.
+  // Settings → AI accounts → Roles: each kind of work and its ranked accounts and models.
   | { op: "roles_get"; project_id?: string }
   // `rules` replaces the role's allow / deny rules (omitted: kept).
   | { op: "roles_set"; roles: { role: string; entries: SettingsEntry[]; rules?: RoleRules }[]; expected_revision?: number }
@@ -226,7 +226,7 @@ export type DaemonOp =
   | { op: "config_layers"; repo_path?: string }
   | { op: "config_validate"; content: string; json?: boolean; repo_path?: string }
   | { op: "config_provenance"; path: string; repo_path?: string }
-  // Settings → Agents → Prompts: role+action prompts, their source, edit and reset. `scope`
+  // Settings → Automation → Prompts: role+action prompts, their source, edit and reset. `scope`
   // "user" (default) is your edit on this computer; "project" (with repo_path) is an edit for
   // that project kept in Tamma's own settings, never in the repository.
   | { op: "config_prompts"; repo_path?: string }
@@ -363,12 +363,29 @@ export type DaemonOp =
   | { op: "decision_key_clear" }
   | { op: "decision_key_check" }
   | { op: "decision_key_verify" }
+  | { op: "decision_key_reference"; provider: string; reference: string }
   // Juice design connector: the person's sign-in only. No op reads a saved key or token back.
   | { op: "connector_juice_status" }
   | { op: "connector_juice_sign_in_start" }
   | { op: "connector_juice_sign_in_cancel" }
   | { op: "connector_juice_key_set"; key: string }
-  | { op: "connector_juice_sign_out" };
+  | { op: "connector_juice_sign_out" }
+  // Secret references and private secret requests. Values go to Tamma and never come back.
+  | { op: "secret_providers_list" }
+  | { op: "secret_request_list" }
+  | {
+      op: "secret_request_answer";
+      request_id: string;
+      value?: string;
+      provider?: string;
+      reference?: string;
+      approve?: boolean;
+      decline?: boolean;
+      add_to_gitignore?: boolean;
+    }
+  | { op: "provider_secret_env_list"; instance_id: string }
+  | { op: "provider_secret_env_set"; instance_id: string; name: string; value?: string; provider?: string; reference?: string }
+  | { op: "provider_secret_env_remove"; instance_id: string; name: string };
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 

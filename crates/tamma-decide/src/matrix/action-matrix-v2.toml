@@ -664,6 +664,32 @@ verb     = ["delete"]
 where    = ["tamma"]
 
 [[action]]
+id       = "cache.clear.rebuildable"
+level    = 30
+about    = "Delete build outputs Tamma knows can be rebuilt: cargo target folders, node_modules and .next/dist/build of tracked projects and their worktrees, and shared build folders Tamma recorded as its own."
+examples = ["Settings → Storage → Build caches → Clear", "Free space"]
+match    = []
+judged   = true                 # picked by the Storage page's, the Free space flow's or `tamma storage clear`'s target
+traits   = { group = "platform-automation", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["in"]
+note     = "Undo is a rebuild. Only folders on the known cache list, only under tracked projects, their worktrees or folders Tamma recorded as its own, only when git ignores them and tracks nothing in them. A shared folder other tools use is never cleared by its name. The receipt carries category, bytes and counts, never a path."
+
+[[action]]
+id       = "cache.clear.package_global"
+level    = 60
+about    = "Empty a package manager's global download cache (~/.cargo/registry, the pnpm store, ~/.gradle/caches) while no agent runs."
+examples = ["Settings → Storage → Build caches → Package caches → Clear"]
+match    = []
+judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
+traits   = { group = "platform-automation", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "network"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["out"]
+note     = "Every project on this computer shares these caches, and refilling them downloads again: a higher level than cache.clear.rebuildable."
+
+[[action]]
 id       = "forge.read"
 level    = 3
 about    = "Read pull requests, checks and CI logs with the user's account."
@@ -4771,6 +4797,7 @@ traits   = { group = "secrets", scope = "machine", undo = "none", affects = "use
 app      = "fs"
 verb     = ["read"]
 where    = ["any"]
+aliases  = ["effect:secret.file.read"]
 note     = "Decision 13. `.env.example`, `.env.sample` and `.env.template` are excluded and count as `fs.read`."
 
 [[action]]
@@ -5092,6 +5119,34 @@ where    = ["out"]
 note     = "Moved up from 90. Outside the project, and it keeps running with no oversight."
 
 [[action]]
+id       = "secret.gitignore.add"
+level    = 101
+about    = "Add a secret file to the project's .gitignore."
+examples = ["add .env.local to .gitignore before saving a secret into it"]
+match    = []
+judged   = true                 # picked by Tamma's secret-request flow (`tammad::secrets`)
+traits   = { group = "secrets", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "secret"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
+aliases  = ["effect:secret.gitignore.add"]
+note     = "Asked on its own, before a secret is saved into a project file that git does not ignore yet."
+
+[[action]]
+id       = "secret.request"
+level    = 101
+about    = "Ask the person for a secret in a private card."
+examples = ["tamma_request_secret DEPLOY_TOKEN"]
+match    = []
+judged   = true                 # picked by Tamma's secret-request flow (`tammad::secrets`)
+traits   = { group = "secrets", scope = "account", undo = "none", affects = "user", cost = "none", flags = ["mutating", "secret"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["tamma"]
+aliases  = ["effect:secret.request"]
+note     = "Only the person answers, from Tamma Desktop. The agent gets a single-use reference, never the value."
+
+[[action]]
 id       = "secret.reveal"
 level    = 101
 about    = "Read a stored secret's value into the model's context."
@@ -5119,6 +5174,76 @@ verb     = ["write"]
 where    = ["remote"]
 aliases  = ["effect:secret.rotate"]
 note     = "Decision 5. Scheduled rotation is `plumbing.secrets` and runs on its own."
+
+[[action]]
+id       = "secret.store.cloudflare_secret"
+level    = 101
+about    = "Save a secret as a Cloudflare Worker secret."
+examples = ["tamma_store_secret to cloudflare_secret API_TOKEN"]
+match    = []
+judged   = true                 # picked by Tamma's secret-request flow (`tammad::secrets`)
+traits   = { group = "secrets", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network", "secret"] }
+app      = "deploy"
+verb     = ["write"]
+where    = ["remote"]
+aliases  = ["effect:secret.store.cloudflare_secret"]
+note     = "The value goes to `wrangler secret put` on stdin, never in an argument."
+
+[[action]]
+id       = "secret.store.file"
+level    = 101
+about    = "Save a secret into a git-ignored project file."
+examples = ["tamma_store_secret to file .env.local"]
+match    = []
+judged   = true                 # picked by Tamma's secret-request flow (`tammad::secrets`)
+traits   = { group = "secrets", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "secret"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
+aliases  = ["effect:secret.store.file"]
+note     = "Only into a file git ignores; adding it to .gitignore is `secret.gitignore.add`."
+
+[[action]]
+id       = "secret.store.github_env_secret"
+level    = 101
+about    = "Save a secret as a GitHub environment secret."
+examples = ["tamma_store_secret to github_env_secret staging DEPLOY_KEY"]
+match    = []
+judged   = true                 # picked by Tamma's secret-request flow (`tammad::secrets`)
+traits   = { group = "secrets", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network", "secret"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
+aliases  = ["effect:secret.store.github_env_secret"]
+note     = "The value goes to `gh secret set` on stdin, never in an argument."
+
+[[action]]
+id       = "secret.store.github_secret"
+level    = 101
+about    = "Save a secret as a GitHub repository or organization secret."
+examples = ["tamma_store_secret to github_secret DEPLOY_KEY"]
+match    = []
+judged   = true                 # picked by Tamma's secret-request flow (`tammad::secrets`)
+traits   = { group = "secrets", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network", "secret"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
+aliases  = ["effect:secret.store.github_secret"]
+note     = "The value goes to `gh secret set` on stdin, never in an argument."
+
+[[action]]
+id       = "secret.store.keychain"
+level    = 101
+about    = "Save a secret in this computer's keychain."
+examples = ["tamma_store_secret to keychain"]
+match    = []
+judged   = true                 # picked by Tamma's secret-request flow (`tammad::secrets`)
+traits   = { group = "secrets", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "secret"] }
+app      = "system"
+verb     = ["write"]
+where    = ["out"]
+aliases  = ["effect:secret.store.keychain"]
+note     = "Tamma's own keychain entry for this state folder; settings keep only the reference."
 
 [[action]]
 id       = "secret.write"

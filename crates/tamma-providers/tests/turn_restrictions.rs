@@ -32,6 +32,7 @@ fn hub(dir: &std::path::Path, ids: &[&str]) -> (Arc<ScriptedFactory>, Arc<Provid
                 clock: Arc::new(SystemClock),
                 ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
                 default_mcp_servers: Vec::new(),
+                secrets: None,
                 env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
                 sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
             },
@@ -83,7 +84,7 @@ fn turns_without_a_saved_ranking_ask_and_never_run() {
     );
     assert_eq!(data["roles"], json!(["chat"]), "{data}");
     assert!(
-        error.message.contains("Settings → Agents → Roles"),
+        error.message.contains("Settings → AI accounts → Roles"),
         "{error:?}"
     );
     assert_eq!(factory.account("only").counters().turns, 0);
@@ -274,6 +275,7 @@ fn default_chain_fails_closed_and_reviews_stay_on_enforcing_accounts() {
                     ),
                 ]),
                 default_mcp_servers: Vec::new(),
+                secrets: None,
                 env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
                 sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
             },

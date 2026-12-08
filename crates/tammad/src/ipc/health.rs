@@ -83,6 +83,8 @@ pub(crate) async fn dispatch(
                 let mut findings = state.health.check(&inputs, p.deep)?;
                 findings.extend(records_pending(state.turns.store_pending()));
                 findings.extend(journal_unavailable(state.turns.journal_trouble()));
+                // Low free space on Tamma's, a project's or the build disk: the Free space flow.
+                findings.extend(state.storage.low_space_finding());
                 let healthy = findings.is_empty();
                 if !healthy && !p.quiet {
                     super::record_event(
@@ -120,6 +122,7 @@ fn records_pending(waiting: usize) -> Option<crate::telemetry::Finding> {
         code: "APPROVAL_RECORDS_PENDING",
         detail: format!("{waiting} approval records wait to be written to the store"),
         healable: false,
+        action: None,
     })
 }
 
@@ -132,6 +135,7 @@ fn journal_unavailable(trouble: Option<String>) -> Option<crate::telemetry::Find
             "the approval journal is in trouble ({error}): a process kill could lose a record"
         ),
         healable: false,
+        action: None,
     })
 }
 

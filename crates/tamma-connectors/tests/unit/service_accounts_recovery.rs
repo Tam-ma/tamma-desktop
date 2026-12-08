@@ -4,7 +4,7 @@ use super::*;
 fn credential_debug_exposes_only_the_kind_and_redaction_marker() {
     let credential = CredentialSpec {
         kind: "fixture-kind".into(),
-        secret: "fixture-value".into(),
+        secret: tamma_secrets::SecretInput::Plain("fixture-value".into()),
         username: Some("fixture-name".into()),
     };
     let diagnostic = format!("{credential:?}");
@@ -19,7 +19,10 @@ fn a_tracker_account_cannot_supply_a_forge_adapter() -> Result<()> {
     use std::sync::Arc;
     let dir = tempfile::tempdir()?;
     let fake = Arc::new(crate::testing::FakeProviders::new());
-    fake.add_token("fixture", "fixture-user", "Fixture");
+    // A distinctive credential: the secret guard holds it, so it must not also be a word that
+    // appears in the account's own events (like the login "fixture-user").
+    let token = format!("tracker-credential-{}", 4417);
+    fake.add_token(&token, "fixture-user", "Fixture");
     let mut cfg = ConnectorsConfig::new(dir.path().to_owned());
     cfg.transport = fake;
     cfg.vault = Some(Arc::new(crate::vault::MemoryVault::new()));
@@ -27,7 +30,7 @@ fn a_tracker_account_cannot_supply_a_forge_adapter() -> Result<()> {
     svc.call(
         "connector.account.bind",
         "fixture",
-        json!({"account_id":"tracker","kind":"linear","credential":{"secret":"fixture"}}),
+        json!({"account_id":"tracker","kind":"linear","credential":{"secret":token}}),
     )?;
     let account = svc.require_account("tracker")?;
     assert!(
