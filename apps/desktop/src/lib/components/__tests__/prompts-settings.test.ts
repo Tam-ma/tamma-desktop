@@ -1,5 +1,5 @@
 /**
- * Settings → Agents → Prompts: every workflow step's role+action prompt with
+ * Settings → Automation → Prompts: every workflow step's role+action prompt with
  * where it comes from (built in, your edit, this project), edit and reset.
  * With no project picked they act on your edit; with one picked, on that
  * project's edit, which Tamma keeps in its own settings (never the repository).
@@ -30,7 +30,7 @@ const row = (panel: HTMLElement, key: string) => {
   return found;
 };
 
-describe("Settings → Agents → Prompts", () => {
+describe("Settings → Automation → Prompts", () => {
   beforeEach(() => {
     localStorage.clear();
     ui.load();
@@ -42,9 +42,9 @@ describe("Settings → Agents → Prompts", () => {
     vi.restoreAllMocks();
   });
 
-  it("is a page under Agents that search finds", () => {
-    expect(searchSettings("prompts")).toContainEqual({ section: "agents", page: "prompts", sectionLabel: "Agents", pageLabel: "Prompts" });
-    expect(searchSettings("implement fix").map((h) => `${h.section}/${h.page}`)).toContain("agents/prompts");
+  it("is a page under Automation that search finds", () => {
+    expect(searchSettings("prompts")).toContainEqual({ section: "automation", page: "prompts", sectionLabel: "Automation", pageLabel: "Prompts" });
+    expect(searchSettings("implement fix").map((h) => `${h.section}/${h.page}`)).toContain("automation/prompts");
   });
 
   it("lists each workflow step's prompt with its source", async () => {

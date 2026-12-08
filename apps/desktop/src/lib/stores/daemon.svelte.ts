@@ -8,6 +8,7 @@
  * one reactive update.
  */
 import { normalizeTurnPage, type CallerInfoNotice, type PendingApproval, type TurnStreamEvent } from "../usage/provider-setup";
+import { keyStoreReady, parseSecretEnv, parseSecretRequests, type SecretEnvVar, type SecretRequestItem } from "../secrets/secrets";
 import type { ConnectionInfo, Transport, Unsubscribe } from "../ipc/transport";
 import { toTransportError } from "../ipc/transport";
 import type { StudioConfig } from "../config/studio";
@@ -43,6 +44,7 @@ import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTit
 import { readEscalation } from "../lawh/escalation";
 import { readNotDoneOpenWork } from "../workflows/not-done";
 import { i18n } from "../i18n/i18n.svelte";
+import { builtInLevels } from "../policy/custom-levels";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
@@ -134,6 +136,14 @@ const TEST_COMMAND_RETRY_MS = [0, 1_000, 3_000];
 
 export class DaemonStore {
   policyReadError = $state<string | null>(null);
+  /** When Tamma dropped saved per-action custom levels (drives a notice until dismissed). */
+  customLevelsRemovedAt = $state<string | null>(null);
+  /** Every action's built-in level (`built_in_levels` on `governance.dial.get`). */
+  builtInLevels = $state<ActionClassThreshold[]>([]);
+  /** Private "Needs you" secret cards (metadata only; values never come back). */
+  secretRequests = $state<SecretRequestItem[]>([]);
+  /** Cards whose save failed, kept with the message until the person dismisses them. */
+  failedSecretRequests = $state<SecretRequestItem[]>([]);
   chatProvider = $state<string | null>(null);
   /** The account and model the project's chat resolves to when no turn picks one. */
   chatModel = $state<ChatModelPick | null>(null);
@@ -271,6 +281,7 @@ export class DaemonStore {
           if (stale()) return;
           void this.refreshTasks().catch(() => {});
         }
+        if (info.daemonStatus?.connected) void this.refreshSecretRequests().catch(() => {});
         if (features.includes("providers")) {
           void this.loadChatProvider();
         }
@@ -420,10 +431,12 @@ export class DaemonStore {
 
   private flush(batch: DaemonEvent[]): void {
     const effects = applyBatch(this.state, batch);
+    let secretsChanged = false;
     this.settleRetry(batch);
     for (const item of batch) {
       if (item.kind !== "tammad.events") continue;
       for (const ev of item.events) {
+        if (ev.type.startsWith("SECRET.")) secretsChanged = true;
         if (ev.type !== "ORC.MESSAGE.APPENDED") continue;
         const payload = ev.payload && typeof ev.payload === "object" ? (ev.payload as Record<string, unknown>) : null;
         const projectId = typeof payload?.["projectId"] === "string" ? payload["projectId"] : null;
@@ -477,6 +490,7 @@ export class DaemonStore {
         void this.hydratePeerMessages(projectId).catch(() => {});
       }
     }
+    if (secretsChanged && this.transport) void this.refreshSecretRequests().catch(() => {});
   }
 
   // ---------------------------------------------------------------- commands
@@ -687,6 +701,90 @@ export class DaemonStore {
     this.state.fastDecisionKeyPresent = present;
     this.state.fastDecisionKeyLast4 = last4;
     return { present, last4 };
+  }
+
+  /** Loads the open secret cards. Only Tamma Desktop may see them. */
+  async refreshSecretRequests(): Promise<SecretRequestItem[]> {
+    const raw = await this.request("daemon_call", { op: { op: "secret_request_list" } });
+    this.secretRequests = parseSecretRequests(raw);
+    return this.secretRequests;
+  }
+
+  /**
+   * Answers a secret card: a typed value, a 1Password reference, an approval or "not now".
+   * The value is passed through once and never stored here or read back.
+   */
+  async answerSecretRequest(
+    id: string,
+    answer:
+      | { value: string; addToGitignore?: boolean }
+      | { provider: string; reference: string; addToGitignore?: boolean }
+      | { approve: true; addToGitignore?: boolean }
+      | { decline: true },
+  ): Promise<{ status: string; message: string | null }> {
+    const op: Record<string, unknown> = { op: "secret_request_answer", request_id: id };
+    if ("decline" in answer) op["decline"] = true;
+    else {
+      if ("value" in answer) op["value"] = answer.value;
+      if ("provider" in answer) {
+        op["provider"] = answer.provider;
+        op["reference"] = answer.reference;
+      }
+      if ("approve" in answer) op["approve"] = true;
+      if (answer.addToGitignore) op["add_to_gitignore"] = true;
+    }
+    // Taken before the call: the failure event can refresh the list (dropping this card)
+    // before the answer itself comes back.
+    const card = this.secretRequests.find((r) => r.id === id);
+    const raw = obj(await this.request("daemon_call", { op: op as never }));
+    const status = s(raw["status"]) || "saved";
+    const message = sOrNull(raw["message"]);
+    this.secretRequests = this.secretRequests.filter((r) => r.id !== id);
+    if (status === "failed" && card) {
+      // The daemon closed the card; keep it here so the person can read why.
+      const failure = message ?? "The secret could not be saved.";
+      this.failedSecretRequests = [...this.failedSecretRequests.filter((r) => r.id !== id), { ...card, failure }];
+    }
+    void this.refreshSecretRequests().catch(() => {});
+    return { status, message };
+  }
+
+  /** Dismisses a card whose save failed. */
+  dismissSecretRequest(id: string): void {
+    this.failedSecretRequests = this.failedSecretRequests.filter((r) => r.id !== id);
+  }
+
+  /** Whether this computer's secure key store is ready (null when unknown). */
+  async keyStoreReady(): Promise<boolean | null> {
+    const raw = await this.request("daemon_call", { op: { op: "secret_providers_list" } });
+    return keyStoreReady(raw);
+  }
+
+  /** Settings: an account's credential variables ("set" and last 4 only). */
+  async accountSecrets(instanceId: string): Promise<SecretEnvVar[]> {
+    const raw = await this.request("daemon_call", { op: { op: "provider_secret_env_list", instance_id: instanceId } });
+    return parseSecretEnv(raw);
+  }
+
+  async setAccountSecret(
+    instanceId: string,
+    name: string,
+    input: { value: string } | { provider: string; reference: string },
+  ): Promise<SecretEnvVar[]> {
+    const raw = await this.request("daemon_call", {
+      op: { op: "provider_secret_env_set", instance_id: instanceId, name, ...input },
+    });
+    return parseSecretEnv(raw);
+  }
+
+  async removeAccountSecret(instanceId: string, name: string): Promise<SecretEnvVar[]> {
+    const raw = await this.request("daemon_call", { op: { op: "provider_secret_env_remove", instance_id: instanceId, name } });
+    return parseSecretEnv(raw);
+  }
+
+  async setFastDecisionKeyReference(provider: string, reference: string): Promise<DecisionKeyStatus> {
+    const raw = await this.request("daemon_call", { op: { op: "decision_key_reference", provider, reference } });
+    return this.parseFastDecisionKeyStatus(raw);
   }
 
   async checkFastDecisionKey(): Promise<DecisionKeyStatus> {
@@ -1180,6 +1278,12 @@ export class DaemonStore {
     }
     this.policyReadError = null;
     this.state.autonomy = value;
+    // Every action's built-in level, for Settings → Automation → Autonomy (the dial keeps the
+    // short `dial_summary` list above).
+    const builtIn = builtInLevels(raw["built_in_levels"]);
+    if (builtIn.length > 0) this.builtInLevels = builtIn;
+    const removedAt = raw["custom_levels_removed_at"];
+    this.customLevelsRemovedAt = typeof removedAt === "string" && removedAt ? removedAt : null;
     return value;
   }
 
@@ -1799,6 +1903,7 @@ export class DaemonStore {
     const saved: string[] = [];
     try {
       if (changedSwitching) {
+        // Switching settings only: never resends rankings.
         await this.call({
           op: "routing_switching_set",
           expected_revision: revision,
@@ -1806,7 +1911,7 @@ export class DaemonStore {
           within_tier: config.switching.autoWithinTier,
           switch_back: config.switching.autoReturnOnRecovery,
         });
-        saved.push(i18n.t("routing.order"));
+        saved.push(i18n.t("settings.switchingSaved"));
       }
       if (config.autonomy !== this.state.autonomy) {
         await this.setAutonomy(config.autonomy, "settings");

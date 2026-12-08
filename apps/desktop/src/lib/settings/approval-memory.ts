@@ -1,5 +1,5 @@
 /**
- * Settings → Agents → Environments: the approval decisions Tamma remembers per project.
+ * Settings → Automation → Environments: the approval decisions Tamma remembers per project.
  *
  * When the person (or the Orchestrator) answers an approval with "Always allow" or "Always
  * refuse", tammad keeps the request's normalised command shape for that project and answers

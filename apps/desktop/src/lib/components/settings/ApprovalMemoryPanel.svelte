@@ -1,5 +1,5 @@
 <!--
-  Settings → Agents → Environments, below the environment labels: every approval decision Tamma
+  Settings → Automation → Environments, below the environment labels: every approval decision Tamma
   remembers, in every project. Each row shows the command shape, whether it is always allowed or
   always refused, who decided (the person or the Orchestrator), when, the request it came from and
   the project. Remove makes Tamma ask again for that shape; tammad records the removal.

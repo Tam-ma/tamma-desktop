@@ -78,7 +78,7 @@ fn invalid_saved_governance_requests_leave_the_card_and_policy_intact() {
     let wf = h.open();
     let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
     let policy = wf.governance_dial_get().unwrap();
-    let valid = json!({"value":70,"document_type":"plan"});
+    let valid = json!({"value":70});
     let pending = wf
         .governance_dial_request(valid.clone(), "cli", true)
         .unwrap();
@@ -90,9 +90,10 @@ fn invalid_saved_governance_requests_leave_the_card_and_policy_intact() {
             "malformed governance_change subject:",
         ),
         (json!({"value":777}), "dial 777 is outside"),
+        // A card saved before per-document levels were removed is refused, never half-applied.
         (
-            json!({"value":60,"document_type":"deleted-type"}),
-            "unknown document_type",
+            json!({"value":60,"document_type":"plan"}),
+            "per-action custom levels were removed",
         ),
     ] {
         db.execute(
@@ -104,7 +105,14 @@ fn invalid_saved_governance_requests_leave_the_card_and_policy_intact() {
             .task_respond(answer.clone(), "local-uid:501")
             .unwrap_err();
         assert!(err.message.starts_with(message), "{err:?}");
-        let saved = h.open().task_inbox(json!({"state":"pending"})).unwrap();
+        // The failed answer rolled back: the card is still pending at its revision. (A card
+        // that asked for a per-document level is closed the next time Tamma opens, so this
+        // reads the running instance; the others are read from a fresh one.)
+        let saved = if request.get("document_type").is_some() {
+            wf.task_inbox(json!({"state":"pending"})).unwrap()
+        } else {
+            h.open().task_inbox(json!({"state":"pending"})).unwrap()
+        };
         assert!(saved["tasks"]
             .as_array()
             .unwrap()

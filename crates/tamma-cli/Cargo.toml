@@ -17,6 +17,7 @@ name = "tamma_cli"
 path = "src/lib.rs"
 
 [dependencies]
+tamma-secrets.workspace = true
 tamma-core.workspace = true
 tamma-git.workspace = true
 tamma-mcp.workspace = true

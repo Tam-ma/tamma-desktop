@@ -53,11 +53,7 @@ impl SecretVault for JuiceKeychain {
     fn stage(&self, account: &str, generation: u64, secret: &Secret) -> Result<SecretRef> {
         check(account, generation)?;
         crate::os_store::set(SERVICE, &self.0, secret.expose()).map_err(unavailable)?;
-        Ok(SecretRef {
-            backend: BACKEND.into(),
-            account_id: account.into(),
-            generation,
-        })
+        Ok(SecretRef::local(BACKEND, account, generation))
     }
     fn resolve(&self, account: &str, reference: &SecretRef) -> Result<Secret> {
         check_reference(account, reference)?;
@@ -83,11 +79,7 @@ mod tests {
     use super::*;
 
     fn reference(backend: &str, account: &str, generation: u64) -> SecretRef {
-        SecretRef {
-            backend: backend.into(),
-            account_id: account.into(),
-            generation,
-        }
+        SecretRef::local(backend, account, generation)
     }
 
     #[test]
@@ -112,7 +104,7 @@ mod tests {
         // A test binary must never reach the real store: these all return before it.
         let vault = JuiceKeychain("scope".into());
         assert_eq!(vault.backend(), "os-keychain");
-        let secret = Secret::new("value").unwrap();
+        let secret = Secret::new("juice-wrong-ref-7713").unwrap();
         assert!(vault.stage("other", 1, &secret).is_err());
         assert!(vault.stage(VAULT_ACCOUNT, 2, &secret).is_err());
         assert!(vault

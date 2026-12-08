@@ -80,22 +80,23 @@ fn locked_and_unclassified_actions_preserve_their_review_requirement_in_catalog_
 mod common;
 
 #[test]
-fn a_replaced_document_override_request_changes_the_stored_policy_only_after_acceptance() {
+fn a_replaced_dial_request_changes_the_stored_policy_only_after_acceptance() {
     use serde_json::json;
     let h = common::Harness::new();
     let wf = h.open();
     let original = wf.governance_dial_get().unwrap();
+    // Per-document levels were removed: a request names the level only.
     for invalid in [
         json!({}),
         json!({"value":101}),
-        json!({"document_type":"unknown","value":45}),
+        json!({"document_type":"plan","value":45}),
         json!({"document_type":"plan","document_overrides":[]}),
     ] {
         assert!(wf.governance_dial_request(invalid, "cli", true).is_err());
         assert_eq!(wf.task_inbox(json!({})).unwrap()["tasks"], json!([]));
     }
     let request = |value| {
-        wf.governance_dial_request(json!({"document_type":"plan","value":value}), "cli", true)
+        wf.governance_dial_request(json!({"value":value}), "cli", true)
             .unwrap()
     };
     let superseded = request(65);
@@ -109,14 +110,8 @@ fn a_replaced_document_override_request_changes_the_stored_policy_only_after_acc
             "command_id":format!("answer-{expected}"),"response":"accept"});
         wf.task_respond(card, "local-uid:fixture").unwrap();
         let stored = h.open().effective_autonomy_policy().unwrap();
-        let plans: Vec<_> = stored
-            .document_overrides
-            .iter()
-            .filter(|o| o.document_type == tamma_workflows::documents::DocumentTypeKey::Plan)
-            .collect();
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].autonomy, Some(expected));
-        assert_eq!(json!(stored.global_dial), original["value"]);
+        assert_eq!(stored.global_dial, expected);
+        assert!(!stored.has_custom_levels());
     }
 }
 

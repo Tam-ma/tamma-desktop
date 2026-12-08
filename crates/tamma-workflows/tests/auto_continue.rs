@@ -289,7 +289,7 @@ fn only_a_weaker_model_left_stops_at_once_and_asks_the_person() {
 fn a_prompt_too_big_for_every_model_stops_at_once_with_the_hub_words() {
     let (h, repo) = Harness::new().with_git();
     let wf = opened(&h);
-    let words = "The prompt needs about 20000 tokens but the largest available model in chain `c` holds 8192: shorten the prompt or rank a larger-window model by name in Settings → Agents → Roles. `ollama` (needs about 20000 tokens; window 8192).";
+    let words = "The prompt needs about 20000 tokens but the largest available model in chain `c` holds 8192: shorten the prompt or rank a larger-window model by name in Settings → AI accounts → Roles. `ollama` (needs about 20000 tokens; window 8192).";
     h.agent.push(
         DocumentTypeKey::Review,
         fail(Some(tamma_workflows::ports::CONTEXT_TOO_SMALL), words),

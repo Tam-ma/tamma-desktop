@@ -1,7 +1,7 @@
 <!--
   H6 caller-info card: a site an agent reached asked who is calling (it set a cookie,
   redirected, or asked to sign in), so Tamma put it on the project's warn or block list.
-  Shown every time. The event names no site; Settings → Agents → Sites and secrets does.
+  Shown every time. The event names no site; Settings → Automation → Sites and secrets does.
 -->
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
@@ -33,7 +33,7 @@
     {i18n.t(blocked ? "callerInfo.body.block" : "callerInfo.body.warn", { reason })}
   </p>
   <div class="mt-2 flex flex-wrap items-center gap-2">
-    <button type="button" class="btn btn-sm" data-testid="caller-info-review" onclick={() => ui.showSettings("agents", "net-hosts")}>{i18n.t("callerInfo.review")}</button>
+    <button type="button" class="btn btn-sm" data-testid="caller-info-review" onclick={() => ui.showSettings("automation", "net-hosts")}>{i18n.t("callerInfo.review")}</button>
     <button type="button" class="btn btn-sm btn-ghost" data-testid="caller-info-dismiss" onclick={() => daemon.dismissCallerInfo(notice.id)}>{i18n.t("callerInfo.dismiss")}</button>
   </div>
 </div>

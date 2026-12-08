@@ -82,7 +82,7 @@
   function go(where: "usage" | "settings"): void {
     open = false;
     if (where === "usage") ui.openUsage("limits");
-    else ui.showSettings("providers");
+    else ui.showSettings("ai-accounts", "accounts");
   }
 
   const label = $derived(issues > 0 ? i18n.t("providerHealth.label.issues", { count: issues }) : i18n.t("providerHealth.label.ok"));

@@ -406,7 +406,7 @@ fn mid_run_lockfile_change_drops_link_without_blocking_non_exec_then_blocks_test
 }
 
 #[test]
-fn approval_bound_to_full_plan_and_policy_overrides_and_failed_deps_block_exec() {
+fn approval_bound_to_full_plan_and_built_in_levels_and_failed_deps_block_exec() {
     let (h, repo) = common::Harness::new().with_git();
     std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
     std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
@@ -525,26 +525,31 @@ fn approval_bound_to_full_plan_and_policy_overrides_and_failed_deps_block_exec()
     assert_eq!(updated.action_id.as_deref(), Some("deps.install.scripts"));
     assert_eq!(updated.action_level, Some(85));
 
-    // 2. Policy resolver honors per-action overrides even when global_dial is higher than shipped level.
-    let mut custom_policy = AutonomyPolicy {
-        global_dial: 75,
-        ..AutonomyPolicy::default()
-    };
-    custom_policy
-        .action_assignments
-        .push(tamma_workflows::governance::ActionAssignment {
-            action_key: "deps.install.locked".into(),
-            enabled: Some(true),
-            min_autonomy: Some(90),
-        });
-    let resolved = resolve_threshold(
-        shipped_catalog(),
-        &custom_policy,
-        "deps.install.locked",
-        custom_policy.global_dial,
-    );
-    assert_eq!(resolved.decision, Decision::Human);
-    assert_eq!(resolved.min_autonomy, 90);
+    // 2. The resolver ignores per-action levels saved by an older Tamma: a saved 90 neither
+    // raises nor (saved 0) lowers deps.install.locked's built-in level (50).
+    for saved in [90, 0] {
+        let mut custom_policy = AutonomyPolicy {
+            global_dial: 49,
+            ..AutonomyPolicy::default()
+        };
+        custom_policy
+            .action_assignments
+            .push(tamma_workflows::governance::ActionAssignment {
+                action_key: "deps.install.locked".into(),
+                enabled: Some(true),
+                min_autonomy: Some(saved),
+            });
+        for (dial, expected) in [(49, Decision::Human), (50, Decision::Automated)] {
+            let resolved = resolve_threshold(
+                shipped_catalog(),
+                &custom_policy,
+                "deps.install.locked",
+                dial,
+            );
+            assert_eq!(resolved.decision, expected, "saved {saved}, dial {dial}");
+            assert_eq!(resolved.min_autonomy, 50, "saved {saved}");
+        }
+    }
 
     // 3. Unsandboxed execution against Linked deps MUST fail closed!
     ws.set_deps_hooks(DepsHooks {

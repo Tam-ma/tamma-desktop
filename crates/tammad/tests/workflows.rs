@@ -765,6 +765,7 @@ async fn a_benchmark_kit_approves_a_start_but_never_presets_a_test_command() {
     let home = Home {
         dir,
         root,
+        secrets: Home::memory_secrets(),
         saqr_vault: Default::default(),
     };
     home.seed_finished_tutorial();
@@ -878,7 +879,14 @@ async fn ac5_dial_floor_and_competing_task_view_cas() {
         call(&mut c, "governance.dial.get", json!({})).await["value"],
         0
     );
-    call(&mut c, "governance.dial.set", json!({"value": 100, "document_overrides": [{"documentType": "plan", "acceptor": "human"}]})).await;
+    call(&mut c, "governance.dial.set", json!({"value": 100})).await;
+    // Per-action custom levels were removed: the dial refuses them.
+    call_err(
+        &mut c,
+        "governance.dial.set",
+        json!({"value": 100, "document_overrides": [{"documentType": "plan", "acceptor": "human"}]}),
+    )
+    .await;
     let floor = call(
         &mut c,
         "governance.policy.check",
@@ -902,6 +910,8 @@ async fn ac5_dial_floor_and_competing_task_view_cas() {
         100
     );
 
+    // Below plan acceptance's built-in level (45), accepting the plan waits for a person.
+    call(&mut c, "governance.dial.set", json!({"value": 44})).await;
     let s = call(
         &mut c,
         "workflow.start",
@@ -910,7 +920,7 @@ async fn ac5_dial_floor_and_competing_task_view_cas() {
     .await;
     assert_eq!(
         s["status"], "waiting",
-        "plan override routes to a human even at 100"
+        "plan acceptance waits for a person below its built-in level"
     );
     let id = s["workflow_id"].as_str().unwrap().to_owned();
     let task = first_task(&mut c, &id).await;
@@ -1606,13 +1616,9 @@ async fn chat_context_reflects_live_run_status_after_completion() {
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
 
-    // 1. Start a workflow that pauses at human acceptance (status: waiting).
-    call(
-        &mut c,
-        "governance.dial.set",
-        json!({"value": 75, "document_overrides": [{"documentType": "plan", "acceptor": "human"}]}),
-    )
-    .await;
+    // 1. Start a workflow that pauses at human acceptance (status: waiting): at 44 the plan
+    // (acceptance built-in level 45) waits for a person.
+    call(&mut c, "governance.dial.set", json!({"value": 44})).await;
     let started = call(
         &mut c,
         "workflow.start",
@@ -2284,8 +2290,8 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
         other_agent_token: String,
         task_tx: std::sync::mpsc::Sender<String>,
         answer_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
-        dial15_tx: std::sync::mpsc::Sender<()>,
-        dial15_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        raise_dial_tx: std::sync::mpsc::Sender<()>,
+        raise_dial_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
         observed_answer: Arc<Mutex<Option<Value>>>,
         observed_auto_answer: Arc<Mutex<Option<Value>>>,
         generic_start_seen: Arc<Mutex<Option<bool>>>,
@@ -2395,8 +2401,8 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
             let other_tok = self.other_agent_token.clone();
             let task_tx = self.task_tx.clone();
             let answer_rx = self.answer_rx.lock().unwrap().take().unwrap();
-            let dial15_tx = self.dial15_tx.clone();
-            let dial15_rx = self.dial15_rx.lock().unwrap().take().unwrap();
+            let raise_dial_tx = self.raise_dial_tx.clone();
+            let raise_dial_rx = self.raise_dial_rx.lock().unwrap().take().unwrap();
 
             let (answer, auto_answer) = rt.block_on(async move {
                 let mut c = Client::connect_and_hello(&endpoint, "stage-turn-mcp")
@@ -2445,9 +2451,9 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
                     "agent token does not match the running turn"
                 );
 
-                // 3. Authenticated stage turn asks a benign read-only question at dial 10 (< 15)
-                //    even though `findings` itself is overridden to autonomy 5 -> escalates to
-                //    `needs_you` strictly due to the level-15 `orc.ask` floor.
+                // 3. Authenticated stage turn asks a benign read-only question at dial 10, below
+                //    the level-15 `orc.ask` floor and the stage's own level -> escalates to
+                //    `needs_you`.
                 let asked = c
                     .call(
                         "orc.tool.orc.ask",
@@ -2483,11 +2489,12 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
                     .await
                     .unwrap();
 
-                // 4. Signal Desktop to raise dial to 15 and confirm a benign ask now auto-answers.
-                let _ = dial15_tx.send(());
-                dial15_rx
+                // 4. Signal Desktop to raise the dial to the stage's level (35) and confirm a
+                //    benign ask now auto-answers.
+                let _ = raise_dial_tx.send(());
+                raise_dial_rx
                     .recv_timeout(Duration::from_secs(10))
-                    .expect("desktop raised dial to 15");
+                    .expect("desktop raised the dial");
                 let auto_ans = c
                     .call(
                         "orc.tool.orc.ask",
@@ -2535,8 +2542,8 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
         "tamma_agent_111122223333444455556666777788889999aaaabbbbccccddddeeeeffff00001111";
     let (task_tx, task_rx) = std::sync::mpsc::channel();
     let (answer_tx, answer_rx) = std::sync::mpsc::channel();
-    let (dial15_tx, dial15_ready_rx) = std::sync::mpsc::channel();
-    let (dial15_done_tx, dial15_rx) = std::sync::mpsc::channel();
+    let (raise_dial_tx, raise_dial_ready_rx) = std::sync::mpsc::channel();
+    let (raise_dial_done_tx, raise_dial_rx) = std::sync::mpsc::channel();
     let endpoint_slot: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
     let observed_answer: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let observed_auto_answer: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
@@ -2547,8 +2554,8 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
         other_agent_token: other_tok.to_owned(),
         task_tx,
         answer_rx: Arc::new(Mutex::new(Some(answer_rx))),
-        dial15_tx,
-        dial15_rx: Arc::new(Mutex::new(Some(dial15_rx))),
+        raise_dial_tx,
+        raise_dial_rx: Arc::new(Mutex::new(Some(raise_dial_rx))),
         observed_answer: observed_answer.clone(),
         observed_auto_answer: observed_auto_answer.clone(),
         generic_start_seen: generic_start_seen.clone(),
@@ -2616,29 +2623,9 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
         .unwrap();
     }
 
-    // Override `document-type:findings` to min_autonomy = 5 so at dial 10 the stage itself is
-    // below 15 while `orc.ask` (level 15) forces escalation, and at dial 15 benign asks auto-answer.
-    {
-        let db =
-            rusqlite::Connection::open(home.dir.path().join("workflows/workflows.sqlite")).unwrap();
-        let mut policy = tamma_workflows::governance::AutonomyPolicy {
-            global_dial: 10,
-            ..Default::default()
-        };
-        policy
-            .action_assignments
-            .push(tamma_workflows::governance::ActionAssignment {
-                action_key: "document-type:findings".into(),
-                min_autonomy: Some(5),
-                enabled: Some(true),
-            });
-        db.execute(
-            "INSERT INTO policy (id, body, updated_at) VALUES (1, ?1, 'now')
-             ON CONFLICT (id) DO UPDATE SET body = excluded.body",
-            [serde_json::to_string(&policy).unwrap()],
-        )
-        .unwrap();
-    }
+    // At dial 10 the stage's ask is below both `orc.ask` (level 15) and the stage's own action
+    // (`findings` acceptance, built-in level 35), so it escalates; from 35 a benign ask
+    // auto-answers. Per-action custom levels were removed, so no saved level can lower either.
     call(&mut desktop, "governance.dial.set", json!({"value": 10})).await;
 
     // Start adl.plan in background because workflow.start drives synchronously until the first wait.
@@ -2693,13 +2680,13 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
     assert_eq!(responded["task"]["state"], "resolved");
     let _ = answer_tx.send(());
 
-    // Wait for the stage turn to finish reading the human answer, then raise dial to 15.
-    tokio::task::spawn_blocking(move || dial15_ready_rx.recv_timeout(Duration::from_secs(10)))
+    // Wait for the stage turn to finish reading the human answer, then raise the dial to 35.
+    tokio::task::spawn_blocking(move || raise_dial_ready_rx.recv_timeout(Duration::from_secs(10)))
         .await
         .unwrap()
-        .expect("stage turn requested dial 15 check");
-    call(&mut desktop, "governance.dial.set", json!({"value": 15})).await;
-    let _ = dial15_done_tx.send(());
+        .expect("stage turn requested the dial raise");
+    call(&mut desktop, "governance.dial.set", json!({"value": 35})).await;
+    let _ = raise_dial_done_tx.send(());
 
     // Wait for workflow.start to settle after the stage turn completes.
     let started = wf_task.await.unwrap();
@@ -2723,7 +2710,7 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
         .lock()
         .unwrap()
         .clone()
-        .expect("stage turn received auto answer at dial 15");
+        .expect("stage turn received auto answer at dial 35");
     assert_eq!(auto_answer["state"], "answered");
     assert_eq!(auto_answer["answer"]["writer"], "template");
     assert_eq!(

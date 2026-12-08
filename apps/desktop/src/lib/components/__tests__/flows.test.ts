@@ -69,7 +69,7 @@ describe("Global views & interactive panes", () => {
   it("shows a Git identity warning after adding a project in Settings", async () => {
     await renderShell();
     ui.openSettings();
-    ui.setSettingsSection("git", "projects");
+    ui.setSettingsSection("projects", "projects");
     const add = within(await screen.findByTestId("projects-settings")).getByRole("button", {name: "Add project…"});
     const warning = "Set your name and email for git first.";
     daemon.state.live = {state: "connected", daemon: null, reason: null};
@@ -125,8 +125,8 @@ describe("Global views & interactive panes", () => {
   it("Config Studio: preset → apply, Power TOML errors, simulate routing failover", async () => {
     await renderShell();
     await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
-    await userEvent.click(screen.getByTestId("settings-nav-advanced"));
-    expect(screen.getByTestId("settings-content")).toHaveAttribute("data-page", "presets");
+    await userEvent.click(screen.getByTestId("settings-page-automation-autonomy"));
+    expect(screen.getByTestId("settings-content")).toHaveAttribute("data-page", "autonomy");
     const studio = await screen.findByTestId("config-studio");
     expect(within(studio).getByTestId("config-status")).toHaveTextContent("All changes saved");
 
@@ -135,7 +135,7 @@ describe("Global views & interactive panes", () => {
     await userEvent.click(within(studio).getByRole("button", { name: /^Apply$/ }));
     await waitFor(() => expect(within(studio).getByTestId("config-status")).toHaveTextContent("All changes saved"));
     // The daemon's committed autonomy follows the preset.
-    await waitFor(() => expect(screen.getByRole("button", { name: /Autonomy dial 100/ })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId("dial-trigger")).toHaveAccessibleName(/Autonomy dial 100/));
     expect(within(studio).getByRole("button", { name: /Undo/ })).toBeEnabled();
 
     // The configuration file page: a bad value surfaces a line-numbered issue and blocks Apply.
@@ -147,9 +147,9 @@ describe("Global views & interactive panes", () => {
     expect(within(studio).getByRole("button", { name: /^Apply$/ })).toBeDisabled();
     await userEvent.click(within(studio).getByRole("button", { name: "Discard" }));
 
-    // Providers → When one runs out shows the saved fallback order and what would be used next.
-    await userEvent.click(screen.getByTestId("settings-nav-providers"));
-    await userEvent.click(screen.getByTestId("settings-page-providers-fallback"));
+    // AI accounts → When one runs out shows the current order and what would be used next.
+    // Applying a preset never saved a ranking (only Roles does), so the order is automatic.
+    await userEvent.click(screen.getByTestId("settings-page-ai-accounts-fallback"));
     const sim = await within(studio).findByTestId("simulate-routing");
     // Nothing is ranked yet, so the page says work will ask instead of guessing an order.
     expect(await within(sim).findByText(/No order chosen yet/)).toBeInTheDocument();
@@ -159,14 +159,13 @@ describe("Global views & interactive panes", () => {
   it("sends a configuration question through project chat and displays the reply", async () => {
     await renderShell();
     await userEvent.click(within(nav()).getByRole("button", { name: /^Settings/ }));
-    await userEvent.click(screen.getByTestId("settings-nav-advanced"));
-    await userEvent.click(screen.getByTestId("settings-page-advanced-assistant"));
-    const studio = within(await screen.findByTestId("config-studio"));
+    // The "Describe a change…" box sits at the top of every Settings page.
+    const ask = within(await screen.findByTestId("settings-ask"));
     const chat = vi.spyOn(daemon, "request").mockResolvedValueOnce({reply:"Select a second provider in Settings."});
-    await userEvent.type(studio.getByLabelText("Ask Tamma to configure"), "How do I add a fallback?");
-    await userEvent.click(studio.getByRole("button", {name:"Ask Tamma to configure"}));
+    await userEvent.type(ask.getByLabelText("Describe a change…"), "How do I add a fallback?");
+    await userEvent.click(ask.getByRole("button", {name:"Ask Tamma"}));
     expect(chat).toHaveBeenCalledWith("daemon_call", {op:{op:"orc_chat", project_id:"tamma-desktop", text:"Help me configure my desktop settings. How do I add a fallback?"}});
-    expect(await studio.findByText("Select a second provider in Settings.")).toBeInTheDocument();
+    expect(await ask.findByText("Select a second provider in Settings.")).toBeInTheDocument();
   });
 
   it("Limits tab keeps 3-tier meters, tiers and the failover trail with switch-back", async () => {

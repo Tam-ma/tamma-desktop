@@ -9473,7 +9473,7 @@ mod tests {
     /// a wait for limits, and never retried.
     #[test]
     fn a_turn_too_big_for_every_window_surfaces_the_hub_message() {
-        let words = "The prompt needs about 20000 tokens but the largest available model in chain `c` holds 8192: shorten the prompt or rank a larger-window model by name in Settings → Agents → Roles. `ollama` (needs about 20000 tokens; window 8192).";
+        let words = "The prompt needs about 20000 tokens but the largest available model in chain `c` holds 8192: shorten the prompt or rank a larger-window model by name in Settings → AI accounts → Roles. `ollama` (needs about 20000 tokens; window 8192).";
         let turn = json!({"status": "suspended",
         "error": {"kind": "context_too_small", "message": words},
         "suspension": {"reason": "context_too_small", "detail": words, "decisions": [

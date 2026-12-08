@@ -434,7 +434,7 @@ pub fn render(l: &Layers, role: &str, action: &str) -> Result<String, PromptErro
     })
 }
 
-/// One resolved entry for Settings → Agents → Prompts.
+/// One resolved entry for Settings → Automation → Prompts.
 pub fn entry(l: &Layers, role: &str, action: &str) -> Option<Value> {
     let p = resolve(l, role, action).ok()?;
     if p.system_fallback {

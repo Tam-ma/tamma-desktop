@@ -83,6 +83,14 @@ export function nextUnlock(catalog: readonly ActionClassThreshold[], value: numb
   return next ? { at: next.at, labels: next.labels } : null;
 }
 
+/**
+ * A short list for one line of text: the first `max` labels joined, plus how many more.
+ * The full list stays on Settings → Automation → Autonomy.
+ */
+export function shortList(labels: readonly string[], max = 3): { list: string; more: number } {
+  return { list: labels.slice(0, max).join(" · "), more: Math.max(0, labels.length - max) };
+}
+
 export function clampDial(v: number): number {
   if (!Number.isFinite(v)) return AUTONOMY_MIN;
   return Math.min(AUTONOMY_MAX, Math.max(AUTONOMY_MIN, Math.round(v)));

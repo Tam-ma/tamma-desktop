@@ -178,7 +178,7 @@ fn with_no_budget_every_design_still_asks() {
         let out = f.design(1);
         held(&out);
         assert_eq!(out["budget"]["state"], "none", "{out}");
-        assert_eq!(out["budget"]["settings"], "agents/design-budget");
+        assert_eq!(out["budget"]["settings"], "automation/design-budget");
     }
     assert_eq!(f.fake.count("create_generation"), 0);
     assert_eq!(f.fake.balance_micros(), 4_000_000, "no money was spent");
@@ -297,7 +297,7 @@ fn the_create_that_would_cross_the_budget_asks_and_says_the_budget_is_used_up() 
     held(&over);
     assert_eq!(over["budget"]["state"], "used_up", "{over}");
     assert_eq!(usd(&over["budget"]["remaining_usd"]), 0.04);
-    assert_eq!(over["budget"]["settings"], "agents/design-budget");
+    assert_eq!(over["budget"]["settings"], "automation/design-budget");
     assert!(
         over["message"]
             .as_str()
@@ -549,18 +549,13 @@ fn ui_project(repo: &std::path::Path) {
 }
 
 /// A run held at its design step; returns the workflow id and the step's approval task.
+///
+/// Only built-in levels exist: the design step asks below `agent.design`'s level (10), as does
+/// accepting the documents before it. So the run starts at dial 9, a person accepts each earlier
+/// card, and once the design approval is the card waiting the dial goes to 99, so everything
+/// after that approval runs by itself.
 fn run_at_design(f: &Fx, repo: &std::path::Path) -> (String, Value) {
-    dial(&f.wf, 99);
-    f.policy(|p| {
-        p.action_assignments
-            .retain(|a| a.action_key != "agent.design" && a.action_key != "agent-action:design-ux");
-        p.action_assignments
-            .push(tamma_workflows::governance::ActionAssignment {
-                action_key: "agent.design".into(),
-                min_autonomy: Some(100),
-                enabled: None,
-            });
-    });
+    dial(&f.wf, 9);
     let run =
         f.wf.workflow_start(
             json!({
@@ -576,8 +571,16 @@ fn run_at_design(f: &Fx, repo: &std::path::Path) -> (String, Value) {
         .unwrap();
     assert_eq!(run["status"], "waiting", "{run}");
     let id = run["workflow_id"].as_str().unwrap().to_owned();
-    let task = pending_task(&f.wf, &id);
-    (id, task)
+    for _ in 0..12 {
+        let task = pending_task(&f.wf, &id);
+        assert!(task.is_object(), "no card before the design step: {run}");
+        if task["action_key"] == "agent-action:design-ux" {
+            dial(&f.wf, 99);
+            return (id, task);
+        }
+        respond(&f.wf, &task, "accept", json!({}));
+    }
+    panic!("the run never asked before its design step");
 }
 
 const STEP_ARGS: &str = r#"{"prompt": "A settings screen with two panes", "count": 2}"#;
@@ -640,7 +643,7 @@ fn with_no_budget_the_design_step_asks_and_points_at_the_budget_setting() {
     assert_eq!(task["kind"], "escalation", "{task}");
     let budget = &task["subject"]["evidence"]["designBudget"];
     assert_eq!(budget["state"], "none", "{task}");
-    assert_eq!(budget["settings"], "agents/design-budget");
+    assert_eq!(budget["settings"], "automation/design-budget");
     // The card names the create it would allow: its ask, how many designs, and the prompt,
     // which stays out of Tamma's question (the designer wrote it).
     assert_eq!(budget["decision_id"], out["decision_id"], "{task}");
@@ -675,7 +678,7 @@ fn with_the_budget_used_up_the_design_step_asks_and_points_at_the_budget_setting
     let task = pending_task(&f.wf, workflow_id);
     let budget = &task["subject"]["evidence"]["designBudget"];
     assert_eq!(budget["state"], "used_up", "{task}");
-    assert_eq!(budget["settings"], "agents/design-budget");
+    assert_eq!(budget["settings"], "automation/design-budget");
     assert_eq!(usd(&budget["limit_usd"]), 0.08);
     assert_eq!(usd(&budget["remaining_usd"]), 0.0);
     assert!(task["summary"]
@@ -1906,12 +1909,9 @@ fn price_rows(f: &Fx) -> i64 {
         .unwrap()
 }
 
-/// R9-P2: a create the rules deny never reaches Juice and leaves nothing on record. Today the
-/// create reads the Juice account first (a call to Juice), and writes the price it names.
-#[test]
-fn r9_a_denied_create_makes_no_juice_call_and_writes_nothing() {
-    let f = fx();
-    f.set_budget(json!(5));
+/// Stores a per-action "off" for Juice creates the way an older Tamma saved it. Per-action levels
+/// were removed, so it is ignored: it neither refuses nor allows anything.
+fn save_legacy_create_off(f: &Fx) {
     f.policy(|p| {
         p.action_assignments
             .push(tamma_workflows::governance::ActionAssignment {
@@ -1920,8 +1920,31 @@ fn r9_a_denied_create_makes_no_juice_call_and_writes_nothing() {
                 enabled: Some(false),
             });
     });
+}
+
+/// A create from an agent whose role may not use Juice: refused before anything else.
+fn try_other_role(f: &Fx, count: u64) -> std::result::Result<Value, String> {
+    let (caller, mut access) = designer(None);
+    access.role_allowed = false;
+    f.wf.design_tool_call(
+        &caller,
+        &access,
+        CREATE,
+        json!({"prompt": "A pricing page", "count": count}),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// R9-P2: a create that is refused never reaches Juice and leaves nothing on record. Today the
+/// create reads the Juice account first (a call to Juice), and writes the price it names. (A
+/// saved per-action "off" is ignored, so the refusal here is the role's.)
+#[test]
+fn r9_a_denied_create_makes_no_juice_call_and_writes_nothing() {
+    let f = fx();
+    f.set_budget(json!(5));
+    save_legacy_create_off(&f);
     let before = (f.fake.count("get_account"), price_rows(&f));
-    let out = f.design(1);
+    let out = try_other_role(&f, 1).unwrap();
     assert_eq!(out["status"], "denied", "{out}");
     assert_eq!(f.fake.count("create_generation"), 0);
     assert_eq!(
@@ -1929,6 +1952,9 @@ fn r9_a_denied_create_makes_no_juice_call_and_writes_nothing() {
         before,
         "a denied create called Juice and wrote a price"
     );
+    // The saved "off" did not refuse the designer: its create is decided by the rules (a
+    // budget is set, so it is not refused) and never denied.
+    assert_ne!(f.design(1)["status"], "denied");
 }
 
 /// R9-P3: the clock is outside the calendar. A person-confirmed create reads no budget
@@ -2255,36 +2281,35 @@ fn allow_when_the_clock_is_outside_the_calendar_names_the_clock() {
 // R10 pins.
 // ---------------------------------------------------------------------------------------------
 
-/// R10-pin 1: the rules refuse first. With every budget table gone and the price table refusing
-/// writes, a create the rules deny still answers `denied` (it reads and writes none of them).
+/// R10-pin 1: refusal comes first. With every budget table gone and the price table refusing
+/// writes, a create from a role that may not use Juice still answers `denied` (it reads and
+/// writes none of them). A saved per-action "off" is ignored, and it makes no designer's or
+/// person's create denied either: with the tables gone, nothing is sent.
 #[test]
 fn r10_a_denied_create_does_not_touch_any_budget_table() {
     let f = fx();
-    f.policy(|p| {
-        p.action_assignments
-            .push(tamma_workflows::governance::ActionAssignment {
-                action_key: "design.generation.create".into(),
-                min_autonomy: None,
-                enabled: Some(false),
-            });
-    });
+    save_legacy_create_off(&f);
     f.db()
         .execute_batch(
             "DROP TABLE design_budgets; DROP TABLE design_spend; DROP TABLE design_price;",
         )
         .unwrap();
     let accounts = f.fake.count("get_account");
+    let out = try_other_role(&f, 1).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(out["status"], "denied", "{out}");
+    assert!(out.get("approved_by").is_none(), "{out}");
+    assert_eq!(f.fake.count("get_account"), accounts);
     for confirmed in [false, true] {
         let out = if confirmed {
             try_confirmed(&f, 1)
         } else {
             try_design(&f, 1)
+        };
+        if let Ok(out) = out {
+            assert_ne!(out["status"], "denied", "confirmed {confirmed}: {out}");
+            assert_ne!(out["status"], "completed", "confirmed {confirmed}: {out}");
         }
-        .unwrap_or_else(|e| panic!("confirmed {confirmed}: {e}"));
-        assert_eq!(out["status"], "denied", "confirmed {confirmed}: {out}");
-        assert!(out.get("approved_by").is_none(), "{out}");
     }
-    assert_eq!(f.fake.count("get_account"), accounts);
     assert_eq!(f.fake.count("create_generation"), 0);
 }
 

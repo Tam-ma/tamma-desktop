@@ -161,7 +161,7 @@ export class UiStore {
   quitCount = $state<number | null>(null);
   view = $state<GlobalView>("orc");
   /** The open Settings section and page (docs/design/DESKTOP-VISUAL-SYSTEM.md §5.5). */
-  settingsSection = $state<SettingsSectionId>("providers");
+  settingsSection = $state<SettingsSectionId>("ai-accounts");
   settingsPage = $state<string>("accounts");
   /** A provider whose add-account dialog Settings opens next (`addProviderAccount`), then clears. */
   pendingProviderAdd = $state<string | null>(null);
@@ -400,7 +400,7 @@ export class UiStore {
    * Open Settings at a section (and optionally one of its pages). Asking for the
    * page that is already showing closes Settings, so launchers work as toggles.
    */
-  openSettings(section: SettingsSection = "providers", page?: string): void {
+  openSettings(section: SettingsSection = "ai-accounts", page?: string): void {
     const target = resolveSettingsTarget(section, page, i18n.experimental);
     if (this.settingsOpen && this.settingsSection === target.section && (page === undefined || this.settingsPage === target.page)) {
       this.view = "orc";
@@ -410,16 +410,16 @@ export class UiStore {
   }
 
   /**
-   * Settings → Providers with the add-account dialog open for `driver`: where a tool Tamma
+   * Settings → AI accounts with the add-account dialog open for `driver`: where a tool Tamma
    * didn't find is chosen by its file (Welcome's "Choose the file…").
    */
   addProviderAccount(driver: string): void {
     this.pendingProviderAdd = driver;
-    this.showSettings("providers", "accounts");
+    this.showSettings("ai-accounts", "accounts");
   }
 
   /**
-   * Settings → Agents → Juice budget for `projectId`: where a card that asked before a design
+   * Settings → Automation → Juice budget for `projectId`: where a card that asked before a design
    * links, so the budget shown is the card's project's, whichever project is active.
    */
   openDesignBudget(projectId: string): void {

@@ -136,7 +136,21 @@ pub fn judge_key() -> String {
 /// show whole (`TooLarge`), or one holding a secret or hidden characters (`Withheld`)
 /// ([`tamma_decide::orchestrator::judge::prompt`]).
 pub fn prompt(ask: &Ask<'_>) -> Result<String, JudgeOutcome> {
-    ask.with_shared(tamma_decide::orchestrator::judge::prompt)
+    let prompt = ask.with_shared(tamma_decide::orchestrator::judge::prompt)?;
+    withhold_held_secrets(prompt)
+}
+
+/// `Withheld` when `prompt` holds a value Tamma's secret guard holds or saved, whatever its
+/// shape (a password the person typed, an account's API key): the model never sees one. A
+/// single-use handle (`secret-ref:<32 hex>`) is hidden, never shown to the model either.
+pub(crate) fn withhold_held_secrets(prompt: String) -> Result<String, JudgeOutcome> {
+    if tamma_secrets::guard::content_has_secret(prompt.as_bytes()) {
+        return Err(JudgeOutcome::Withheld);
+    }
+    Ok(match tamma_secrets::guard::hide_secret_refs(&prompt) {
+        std::borrow::Cow::Owned(hidden) => hidden,
+        std::borrow::Cow::Borrowed(_) => prompt,
+    })
 }
 
 /// Reads the model's reply to `ask` and classifies it
@@ -149,6 +163,13 @@ pub fn map_reply(ask: &Ask<'_>, text: &str) -> Mapped {
 /// ([`tamma_decide::orchestrator::judge::cannot_place`]).
 fn cannot_place(ask: &Ask<'_>) -> bool {
     ask.with_shared(tamma_decide::orchestrator::judge::cannot_place)
+}
+
+/// Whether `ask` is held only because a `cd` in it goes back to the shell session's previous
+/// folder, which the turn does not know
+/// ([`tamma_decide::orchestrator::route::unknown_folder_only`]).
+pub(crate) fn unknown_folder(ask: &Ask<'_>) -> bool {
+    ask.with_shared(tamma_decide::orchestrator::route::unknown_folder_only)
 }
 
 /// The call the engine classifies for `host` ([`tamma_decide::orchestrator::judge::host_call`]).
@@ -199,7 +220,19 @@ pub fn run(
             );
         }
     };
-    if cannot_place(ask) {
+    // Held only because its `cd` goes back to a folder the turn does not know: the rules read
+    // every other word of it, so the model maps it as a whole. Only the verified sandbox, which
+    // keeps every read and write in the run wherever that `cd` lands, lets its list clear it.
+    let folder_unknown = unknown_folder(ask);
+    if folder_unknown && !ask.policy.sandbox_verified {
+        return record(
+            JudgeOutcome::Escalated,
+            None,
+            "the folder the call's `cd` goes back to is not known, and no verified sandbox \
+             confines the call",
+        );
+    }
+    if !folder_unknown && cannot_place(ask) {
         return record(
             JudgeOutcome::UnseeableValue,
             None,

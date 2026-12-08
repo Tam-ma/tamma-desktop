@@ -270,6 +270,7 @@ fn open_hub_with_sandbox(
         ambient[0].1 = path;
     }
     let cfg = HubConfig {
+        secrets: None,
         providers_dir: f.state.join("providers"),
         factory: Arc::new(tamma_providers::drivers::OfficialDriverFactory),
         clock: Arc::new(tamma_providers::clock::SystemClock),
@@ -794,6 +795,7 @@ fn unsupported_providers_stay_unverified_even_with_live_daemon_sandbox() {
     let hub = Arc::new(
         ProviderHub::open(
             HubConfig {
+                secrets: None,
                 providers_dir: f.state.join("providers-unsupported"),
                 factory: factory.clone(),
                 clock: Arc::new(tamma_providers::clock::SystemClock),

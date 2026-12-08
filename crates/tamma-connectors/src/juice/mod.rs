@@ -273,11 +273,7 @@ impl Juice {
     }
 
     fn reference(vault: &dyn SecretVault) -> SecretRef {
-        SecretRef {
-            backend: vault.backend().to_owned(),
-            account_id: VAULT_ACCOUNT.to_owned(),
-            generation: VAULT_GENERATION,
-        }
+        SecretRef::local(vault.backend(), VAULT_ACCOUNT, VAULT_GENERATION)
     }
 
     /// The stored credential, `None` when there is none, or `Store` when the vault fails.
