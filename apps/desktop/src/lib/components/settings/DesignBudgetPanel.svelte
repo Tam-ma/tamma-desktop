@@ -1,5 +1,5 @@
 <!--
-  Settings → Agents → Juice budget: per project, how many US dollars the designer may spend on
+  Settings → Automation → Juice budget: per project, how many US dollars the designer may spend on
   Juice designs each calendar month (UTC) without asking, with what is used and left. Only the
   person sets it; tammad refuses agents and the CLI. A card that asked before a design opens
   this page on its own project (`ui.openDesignBudget`).

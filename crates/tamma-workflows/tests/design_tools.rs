@@ -311,7 +311,7 @@ fn a_designers_request_to_spend_credits_asks_a_person_at_the_default_dial() {
 }
 
 #[test]
-fn a_person_confirms_a_held_call_and_a_disabled_action_is_refused() {
+fn a_person_confirms_a_held_call_and_a_saved_off_is_ignored_for_the_built_in_level() {
     let f = fx();
     dial(&f.wf, 10);
     let created =
@@ -325,7 +325,8 @@ fn a_person_confirms_a_held_call_and_a_disabled_action_is_refused() {
     assert_eq!(created["outcome"], "ok", "{created}");
     assert_eq!(f.fake.credits(), 99);
 
-    // The person turns sharing off in the policy: refused for everyone, even confirmed.
+    // An older Tamma could save sharing as "off". Per-action levels were removed: the saved
+    // "off" is ignored and sharing's built-in level (95) decides for everyone.
     let conn =
         rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
     let body: String = conn
@@ -345,24 +346,40 @@ fn a_person_confirms_a_held_call_and_a_disabled_action_is_refused() {
         [serde_json::to_string(&policy).unwrap()],
     )
     .unwrap();
-    dial(&f.wf, 100);
+    dial(&f.wf, 94);
     let id = created["result"]["id"].as_str().unwrap();
-    for caller in [designer().0, person(true)] {
-        let out =
-            f.wf.design_tool_call(
-                &caller,
-                &designer().1,
-                "juice.share_generation",
-                json!({"id": id}),
-            )
-            .unwrap();
-        assert_eq!(
-            (&out["status"], &out["outcome"]),
-            (&json!("denied"), &json!("refused")),
-            "{out}"
-        );
-    }
+    // Below sharing's level the designer cannot share by itself: it is held for the person.
+    let held =
+        f.wf.design_tool_call(
+            &designer().0,
+            &designer().1,
+            "juice.share_generation",
+            json!({"id": id}),
+        )
+        .unwrap();
+    assert_eq!(
+        (&held["status"], &held["outcome"]),
+        (&json!("needs_you"), &json!("approval_needed")),
+        "{held}"
+    );
+    assert_eq!(held["action_id"], "design.generation.share");
     assert_eq!(f.fake.count("share_generation"), 0);
+    // The person confirms it, as for any held call: it passes the policy and reaches Juice
+    // (which answers that this design has no page yet), so the saved "off" did not refuse it.
+    let confirmed =
+        f.wf.design_tool_call(
+            &person(true),
+            &designer().1,
+            "juice.share_generation",
+            json!({"id": id}),
+        )
+        .unwrap();
+    assert_eq!(
+        (&confirmed["status"], &confirmed["outcome"]),
+        (&json!("failed"), &json!("not_completed")),
+        "{confirmed}"
+    );
+    assert_eq!(confirmed["action_id"], "design.generation.share");
 }
 
 #[test]
@@ -634,33 +651,14 @@ fn ui_project(repo: &std::path::Path) {
     );
 }
 
-/// Holds the run at the design step until the person approves it.
-fn pause_at_design(h: &Harness, wf: &Workflows) {
-    dial(wf, 99);
-    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
-    let body: String = conn
-        .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
-        .unwrap();
-    let mut policy: tamma_workflows::governance::AutonomyPolicy =
-        serde_json::from_str(&body).unwrap();
-    policy
-        .action_assignments
-        .retain(|a| a.action_key != "agent.design" && a.action_key != "agent-action:design-ux");
-    policy
-        .action_assignments
-        .push(tamma_workflows::governance::ActionAssignment {
-            action_key: "agent.design".into(),
-            min_autonomy: Some(100),
-            enabled: None,
-        });
-    conn.execute(
-        "UPDATE policy SET body = ?1 WHERE id = 1",
-        [serde_json::to_string(&policy).unwrap()],
-    )
-    .unwrap();
-}
-
+/// Starts a UI run held at the design step until the person approves it.
+///
+/// Only built-in levels exist: the design step asks below `agent.design`'s level (10), as does
+/// accepting the documents before it. So the run starts at dial 9, a person accepts each earlier
+/// card, and once the design approval is the card waiting the dial goes to 99, so everything
+/// after that approval runs by itself.
 fn start_ui_run(wf: &Workflows, repo: &std::path::Path) -> String {
+    dial(wf, 9);
     let run = wf
         .workflow_start(
             json!({
@@ -675,7 +673,17 @@ fn start_ui_run(wf: &Workflows, repo: &std::path::Path) -> String {
         )
         .unwrap();
     assert_eq!(run["status"], "waiting", "{run}");
-    run["workflow_id"].as_str().unwrap().to_owned()
+    let id = run["workflow_id"].as_str().unwrap().to_owned();
+    for _ in 0..12 {
+        let task = pending_task(wf, &id);
+        assert!(task.is_object(), "no card before the design step: {run}");
+        if task["action_key"] == "agent-action:design-ux" {
+            dial(wf, 99);
+            return id;
+        }
+        respond(wf, &task, "accept", json!({}));
+    }
+    panic!("the run never asked before its design step");
 }
 
 fn design_prompts(h: &Harness) -> Vec<String> {
@@ -697,7 +705,6 @@ fn a_design_step_that_cannot_use_juice_stops_and_asks_instead_of_designing_witho
         let (h, repo) = Harness::new().with_git();
         ui_project(&repo);
         let f = fx_on(h);
-        pause_at_design(&f.h, &f.wf);
         let workflow_id = start_ui_run(&f.wf, &repo);
         let approval = pending_task(&f.wf, &workflow_id);
 
@@ -765,7 +772,6 @@ fn the_design_step_is_told_about_juice_and_given_the_saved_pages_once_the_person
     let (h, repo) = Harness::new().with_git();
     ui_project(&repo);
     let f = fx_on(h);
-    pause_at_design(&f.h, &f.wf);
     let workflow_id = start_ui_run(&f.wf, &repo);
     let approval = pending_task(&f.wf, &workflow_id);
     let step = DesignAccess {
@@ -854,7 +860,6 @@ fn a_project_without_juice_designs_as_before_and_sees_only_its_own_pages() {
     let wf = h.open();
     let fake = Arc::new(FakeJuice::new());
     wf.set_design_service(Juice::new(fake, Some(Arc::new(MemoryVault::new()))));
-    pause_at_design(&h, &wf);
     let workflow_id = start_ui_run(&wf, &repo);
     h.agent.push_body(K::UxSpec, design_brief());
     let after = respond(&wf, &pending_task(&wf, &workflow_id), "accept", json!({}));
@@ -899,7 +904,6 @@ fn a_project_without_juice_designs_as_before_and_sees_only_its_own_pages() {
             .set_modified(when)
             .unwrap();
     }
-    pause_at_design(&f.h, &f.wf);
     let workflow_id = start_ui_run(&f.wf, &repo);
     f.h.agent.push_body(K::UxSpec, design_brief());
     respond(

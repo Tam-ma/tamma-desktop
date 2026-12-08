@@ -19,11 +19,7 @@ pub(crate) struct VaultRootKey(pub Arc<dyn SecretVault>);
 
 impl VaultRootKey {
     fn reference(&self) -> SecretRef {
-        SecretRef {
-            backend: self.0.backend().into(),
-            account_id: SLOT.into(),
-            generation: 1,
-        }
+        SecretRef::local(self.0.backend(), SLOT, 1)
     }
 }
 

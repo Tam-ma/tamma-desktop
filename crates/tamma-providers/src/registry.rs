@@ -171,10 +171,12 @@ impl ProviderInstance {
         }
     }
 
-    /// Keychain addresses of every secret variable this account has saved.
+    /// Keychain addresses of every secret variable this account has saved (a variable that
+    /// points at a reference the person keeps elsewhere has none).
     pub fn secret_keys(&self) -> Vec<crate::env_secrets::EnvSecretKey> {
         self.secret_env
             .iter()
+            .filter(|(_, r)| r.reference.is_none())
             .map(|(var, r)| self.secret_key(var, r.generation))
             .collect()
     }
@@ -759,6 +761,7 @@ mod tests {
             crate::env_secrets::SecretEnvRef {
                 backend: "os-keychain".into(),
                 generation: 2,
+                reference: None,
             },
         );
         let json = serde_json::to_value(&r).unwrap();

@@ -52,7 +52,7 @@ it("reports which settings reached the daemon before a later save failed", async
       default: throw new Error("Unexpected settings operation");
     }
   });
-  await expect(store.applyConfig(config, 5, "")).rejects.toThrow("Saved Fallback order. Could not finish applying settings. Write refused");
+  await expect(store.applyConfig(config, 5, "")).rejects.toThrow("Saved Switching settings. Could not finish applying settings. Write refused");
   expect(persistedThreshold).toBe(99);
   expect(store.state.config.switching.failoverAtPct).toBe(DEFAULT_CONFIG.switching.failoverAtPct);
 });

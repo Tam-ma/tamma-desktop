@@ -17,6 +17,7 @@
   import ApprovalCard from "../canvas/ApprovalCard.svelte";
   import StartProposalCard from "../canvas/StartProposalCard.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
+  import SecretRequestCard from "./SecretRequestCard.svelte";
   import LawhFrame from "../lawh/LawhFrame.svelte";
   import { paneDecisions } from "../../lawh/pane-decisions";
   import { lawhAccess } from "../../lawh/access.svelte";
@@ -50,6 +51,12 @@
       void daemon.refreshTasks().catch(() => {});
     }
   });
+  /** Secret cards for this project (or not tied to one). */
+  const projectSecrets = $derived(
+    [...daemon.secretRequests, ...daemon.failedSecretRequests].filter(
+      (r) => !r.projectId || r.projectId === daemon.state.activeProjectId,
+    ),
+  );
   const projectDecisions = $derived(paneDecisions(daemon.state.decisions, daemon.state.activeProjectId, ui.focusDecision));
   /** The Lawh page behind the top card (task gates have none). */
   const topPage = $derived.by(() => {
@@ -93,7 +100,7 @@
       .flatMap((thread) => thread.flatMap((item) => (item.kind === "activity" && item.proposalId ? [{ item, proposalId: item.proposalId }] : [])))
       .sort((a, b) => Number(b.item.projectId === daemon.state.activeProjectId) - Number(a.item.projectId === daemon.state.activeProjectId)),
   );
-  const pendingLawhCount = $derived(daemon.pendingDecisions.length + projectApprovals.length + pendingStarts.length);
+  const pendingLawhCount = $derived(daemon.pendingDecisions.length + projectSecrets.length + projectApprovals.length + pendingStarts.length);
   // The focused card sorts first, but the pane keeps its scroll position (the browser anchors
   // it to the cards in view), so bring the card into view each time a decision is asked for.
   // The refs are reactive so a request made before its card renders scrolls once it appears.
@@ -337,11 +344,14 @@
             <LawhFrame contentUrl={top.contentUrl} title={top.title} height="14rem" />
           {/if}
         {/if}
+        {#each projectSecrets as r (r.id)}
+          <SecretRequestCard request={r} />
+        {/each}
         {#if projectDecisions.length}
           {#each projectDecisions as d (d.id)}
             <div bind:this={decisionCards[d.id]}><DecisionCard decision={d} compact highlighted={ui.focusDecision === d.id} /></div>
           {/each}
-        {:else if !projectApprovals.length && !pendingStarts.length}
+        {:else if !projectSecrets.length && !projectApprovals.length && !pendingStarts.length}
           <div class="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted">
             <Icon name="vote" size={26} class="text-faint" />
             {i18n.t("right.lawhEmpty")}

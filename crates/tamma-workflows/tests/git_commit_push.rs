@@ -1614,7 +1614,7 @@ fn hooks_at_or_below_the_dial_run_without_asking() {
     assert_eq!(out["outcome"], "committed", "{out}");
 }
 
-/// Sets the hooks action's own level, keeping the rest of the policy.
+/// Saves a per-action level for the hooks action the way an older Tamma did (now ignored).
 fn set_hooks_level(h: &Harness, min: u8) {
     let conn = db(h);
     let body: String = conn
@@ -1636,9 +1636,10 @@ fn set_hooks_level(h: &Harness, min: u8) {
     .unwrap();
 }
 
-/// Hooks at 101 (shell Tamma can't read) ask a person even when the hooks action is set to
-/// run by itself at every dial (H2). Hooks below 101 follow that level. The hook runs text
-/// it builds as it runs (`eval "$(…)"`), which no reader can see before it runs.
+/// Hooks at 101 (shell Tamma can't read) ask a person at every dial, 100 included (H2), and a
+/// per-action level saved by an older Tamma cannot lower that: custom levels are ignored.
+/// Hooks below 101 follow the level of what they run. The hook runs text it builds as it runs
+/// (`eval "$(…)"`), which no reader can see before it runs.
 #[cfg(unix)]
 #[test]
 fn an_always_human_hook_asks_whatever_the_actions_level() {
@@ -1661,18 +1662,21 @@ fn an_always_human_hook_asks_whatever_the_actions_level() {
     assert_eq!(task["subject"]["hook_level"], 101);
     assert!(!ran.exists());
 
-    // The same setting lets an 85 hook run by itself.
-    let (h, repo) = Harness::new().with_git();
-    hook(
-        &repo,
-        "pre-commit",
-        "eslint --version >/dev/null 2>&1 || true",
-    );
-    let wf = h.open();
-    dial(&wf, 50);
-    set_hooks_level(&h, 1);
-    std::fs::write(repo.join("notes.txt"), "x").unwrap();
-    git(&repo, &["add", "notes.txt"]);
-    let out = start(&wf, &repo, "agent-commit", false);
-    assert_eq!(out["outcome"], "committed", "{out}");
+    // An 85 hook follows its own level, not the saved one: it asks below 85 and runs by
+    // itself from 85.
+    for (at, outcome) in [(84, "waiting-approval"), (85, "committed")] {
+        let (h, repo) = Harness::new().with_git();
+        hook(
+            &repo,
+            "pre-commit",
+            "eslint --version >/dev/null 2>&1 || true",
+        );
+        let wf = h.open();
+        dial(&wf, at);
+        set_hooks_level(&h, 1);
+        std::fs::write(repo.join("notes.txt"), "x").unwrap();
+        git(&repo, &["add", "notes.txt"]);
+        let out = start(&wf, &repo, "agent-commit", false);
+        assert_eq!(out["outcome"], outcome, "dial {at}: {out}");
+    }
 }

@@ -8,6 +8,7 @@
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::path::{Path, PathBuf};
 use tamma_decide::governance::is_governance_command;
 use tamma_decide::matrix::{Classification, LocalServiceClass, MatchContext, RunListenerTarget};
 
@@ -560,14 +561,236 @@ fn asks_34_59_a_comment_word_or_a_path_segment_is_no_governance_change() {
     }
 }
 
-/// What still asks, by design: ask 38 starts with `cd "$OLDPWD"`, a folder the agent's previous
-/// command left (the environment's, not this line's), then runs `node` on code it imports from
-/// there. Every relative path after it is unknown, so it is no read of the project.
+/// Ask 38 starts with `cd "$OLDPWD" 2>/dev/null`: back to the folder the agent's previous
+/// command left. When the shell session's previous folder is known
+/// ([`MatchContext::oldpwd`]) the `cd` goes there and is placed like any `cd`: back in the run's
+/// worktree, where the line starts, ask 38 is running the project's own code (`node --check`
+/// on its files, a script in the run's temp folder importing its modules), within the dial at
+/// Layer 1. A previous folder outside the run is still outside it. Unknown, every later folder
+/// is: the rules hold it, and the Orchestrator's model maps it (the providers' replay).
 #[test]
-fn ask_38_still_asks() {
+fn ask_38_cd_oldpwd_goes_where_the_session_left() {
     let l = layout();
-    let c = l.classify_in(&l.git_ctx(true), &l.line(more::ASK38));
+    let line = l.line(more::ASK38);
+    let back = l.git_ctx(true).with_oldpwd(Some(&l.wt));
+    let c = l.classify_in(&back, &line);
+    // Running the script the line wrote is within the dial only inside the verified sandbox.
+    if CONFINED {
+        assert!(c.level <= 75, "{} {} {:?}", c.action_id, c.level, parts(&c));
+    }
+    // Unknown: held by the rules.
+    let c = l.classify_in(&l.git_ctx(true), &line);
     assert!(c.level > 75, "{} {} {:?}", c.action_id, c.level, parts(&c));
+    // A previous folder outside the run is outside it, however the line reaches it.
+    let ssh = l.home.join(".ssh");
+    std::fs::create_dir_all(&ssh).unwrap();
+    std::fs::write(ssh.join("id_rsa"), "k").unwrap();
+    for (prev, line) in [
+        (ssh.clone(), "cd \"$OLDPWD\"; cat id_rsa"),
+        (ssh.clone(), "cd \"$OLDPWD\" 2>/dev/null; cat id_rsa"),
+        (ssh.clone(), "cd -; cat id_rsa"),
+        (ssh.clone(), "cd ~- && cat id_rsa"),
+        (ssh.clone(), "cd \"$OLDPWD\" && rm -rf src"),
+        (PathBuf::from("/etc"), "cd \"$OLDPWD\" && cat passwd"),
+        (PathBuf::from("/"), "cd \"$OLDPWD\" && rm -rf src"),
+        // Known, but the line sets `OLDPWD` itself.
+        (l.wt.clone(), "OLDPWD=/etc; cd \"$OLDPWD\" && rm -rf src"),
+        (l.wt.clone(), "export OLDPWD=/; cd - && rm -rf src"),
+        // Known only up to the line's first change of folder.
+        (l.wt.clone(), "cd /etc; cd - ; rm -rf src"),
+        (
+            l.wt.clone(),
+            "cd /etc 2>/dev/null; cd \"$OLDPWD\"; rm -rf src",
+        ),
+    ] {
+        asks(&l, &l.git_ctx(true).with_oldpwd(Some(&prev)), line);
+    }
+    // Unknown: `cd` back anywhere leaves every later folder unknown.
+    for line in [
+        "cd \"$OLDPWD\" && rm -rf src",
+        "cd - && rm -rf src",
+        "cd ~- ; rm -rf src",
+        "cd \"$OLDPWD\" 2>/dev/null; cat id_rsa",
+    ] {
+        asks(&l, &l.git_ctx(true), line);
+    }
+    // Known and back in the run: a plain project read or test, as from the run's own folder.
+    let back = l.git_ctx(true).with_oldpwd(Some(&l.wt));
+    for line in [
+        "cd \"$OLDPWD\" && node --check src/ops.js",
+        "cd \"$OLDPWD\" 2>/dev/null; node --check src/ops.js",
+        "cd - >/dev/null && cat package.json",
+        "cd - >/dev/null; cat package.json",
+        "cd ~- ; ls src",
+    ] {
+        let c = l.classify_in(&back, line);
+        assert!(
+            c.level <= 75,
+            "{line}: {} {} {:?}",
+            c.action_id,
+            c.level,
+            parts(&c)
+        );
+    }
+}
+
+/// The session's `(PWD, OLDPWD)` after each shell call, as the live turn tracks it: a line
+/// whose only change of folder is a sure first `cd` moves `PWD` there and `OLDPWD` to where it
+/// was (so `cd "$OLDPWD"` swaps them); no change of folder leaves both; anything else leaves both
+/// unknown. Read through the shell reader, so quoting does not hide a `cd`.
+#[test]
+fn the_session_folders_follow_a_sure_first_cd() {
+    use tamma_decide::matrix::session_folders_after;
+    let l = layout();
+    let wt = l.wt.as_path();
+    let scratch = l.scratch.as_path();
+    let claude = wt.join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::create_dir_all(wt.join("src")).unwrap();
+    let p = |x: &Path| Some(x.to_path_buf());
+    let after = |line: &str, pwd: Option<&Path>, old: Option<&Path>| {
+        session_folders_after(line, pwd, Some(scratch), old)
+    };
+    let unknown = (None, None);
+    // A sure first `cd`: PWD there, OLDPWD where it was.
+    assert_eq!(
+        after("cd \"$TMPDIR\" && ls", Some(wt), None),
+        (p(scratch), p(wt))
+    );
+    assert_eq!(
+        after("cd src && ls", Some(wt), None),
+        (p(&wt.join("src")), p(wt))
+    );
+    // `cd "$OLDPWD"` swaps them, as the shell does.
+    assert_eq!(
+        after("cd \"$OLDPWD\" && ls", Some(scratch), Some(wt)),
+        (p(wt), p(scratch))
+    );
+    assert_eq!(
+        after("cd - >/dev/null && ls", Some(scratch), Some(wt)),
+        (p(wt), p(scratch))
+    );
+    // No change of folder: both as they were.
+    assert_eq!(
+        after("npm test", Some(wt), Some(scratch)),
+        (p(wt), p(scratch))
+    );
+    assert_eq!(
+        after("echo \"$PWD\" \"$OLDPWD\"", Some(wt), None),
+        (p(wt), None)
+    );
+    // A heredoc's body is data: a `cd` or `OLDPWD=` in it changes nothing.
+    assert_eq!(
+        after(
+            "cat > \"$TMPDIR/n.txt\" <<'EOF'\ncd /etc\nOLDPWD=/etc\nEOF",
+            Some(wt),
+            Some(scratch)
+        ),
+        (p(wt), p(scratch))
+    );
+    // The PR #671 review chain: `.claude`, then the temp folder. OLDPWD is `.claude`, not the
+    // worktree the turn started in.
+    let (pwd, old) = after("cd .claude && ls", Some(wt), None);
+    assert_eq!((pwd.clone(), old.clone()), (p(&claude), p(wt)));
+    let (pwd, old) = after("cd \"$TMPDIR\" && ls", pwd.as_deref(), old.as_deref());
+    assert_eq!((pwd, old), (p(scratch), p(&claude)));
+    // Anything else: unknown.
+    for line in [
+        "cd \"$TMPDIR\" && cd -",
+        "cd src; cd ..",
+        "ls && cd src",
+        "if true; then cd src; fi",
+        "cd nope && ls",
+        "cd \"$TMPDIR\" 2>/dev/null; ls",
+        "pushd src",
+        "popd",
+        "OLDPWD=/etc",
+        "export OLDPWD=/etc",
+        "OLDPWD+=/foo",
+        "printf -v OLDPWD /etc",
+        "echo ${OLDPWD:=/etc}",
+        ": \"${OLDPWD:=/etc}\"",
+        "read OLDPWD < /dev/null",
+        "local OLDPWD=/etc",
+        "readonly OLDPWD",
+        "mapfile -t OLDPWD < /dev/null",
+        "readarray OLDPWD < /dev/null",
+        "declare OLDPWD=/etc",
+        "CDPATH=/etc ls",
+        "cd src && OLDPWD=/etc ls",
+        "f() { cd /; }; f",
+        "(cd /etc)",
+        "eval \"cd /\"",
+        "\\eval \"cd /\"",
+        ". ./env.sh",
+        "source ./env.sh",
+        "c\"\"d src; ls",
+        "builtin cd src && ls",
+        "command cd src && ls",
+    ] {
+        assert_eq!(after(line, Some(wt), Some(scratch)), unknown, "{line}");
+    }
+    // `\cd` and `c''d` are `cd` to the shell: a sure one moves the folders like any other.
+    assert_eq!(
+        after("\\cd .claude && ls", Some(wt), None),
+        (p(&claude), p(wt))
+    );
+    assert_eq!(
+        after("c''d .claude && ls", Some(wt), None),
+        (p(&claude), p(wt))
+    );
+    // From an unknown folder, nothing is known.
+    assert_eq!(after("cd src && ls", None, None), unknown);
+    // Ask 38 itself: its `cd` may fail, so both are unknown after it.
+    assert_eq!(after(&l.line(more::ASK38), Some(wt), Some(wt)), unknown);
+}
+
+/// With the session's previous folder unknown, the paths a line names after its `cd` must stay
+/// what they are wherever that folder is: a relative redirect, a bare name that is not in the
+/// worktree, a system or settings name, or a value the reader does not know is refused (PR #671
+/// review). Ask 38 names only project folders, the temp folder and absolute paths.
+#[test]
+fn an_unknown_folder_leaves_only_paths_that_stay_what_they_are() {
+    use tamma_decide::matrix::unknown_folder_words_ok;
+    let l = layout();
+    let wt = l.wt.as_path();
+    for d in ["src", "scripts", ".git", ".claude", ".github/workflows"] {
+        std::fs::create_dir_all(wt.join(d)).unwrap();
+    }
+    std::fs::write(wt.join("package.json"), "{}").unwrap();
+    let ok = |line: &str| unknown_folder_words_ok(line, wt, Some(l.scratch.as_path()));
+    assert!(ok(&l.line(more::ASK38)));
+    for line in [
+        "cd \"$OLDPWD\" 2>/dev/null; node --check src/ops.js",
+        "cd - >/dev/null; cat package.json",
+        "cd \"$OLDPWD\" && ls src scripts",
+        "cd \"$OLDPWD\" && echo FAIL passwd config",
+    ] {
+        assert!(ok(line), "{line}");
+    }
+    for line in [
+        "cd \"$OLDPWD\" 2>/dev/null; echo '{}' > settings.json",
+        "cd \"$OLDPWD\" 2>/dev/null; echo x >> notes.txt",
+        "cd \"$OLDPWD\" 2>/dev/null; cat < config",
+        "cd \"$OLDPWD\" 2>/dev/null; cat passwd",
+        "cd \"$OLDPWD\" 2>/dev/null; cat config",
+        "cd \"$OLDPWD\" 2>/dev/null; cat .git/config",
+        "cd \"$OLDPWD\" 2>/dev/null; cat .claude/settings.json",
+        "cd \"$OLDPWD\" 2>/dev/null; cat .github/workflows/ci.yml",
+        "cd \"$OLDPWD\" 2>/dev/null; cat ../x",
+        "cd \"$OLDPWD\" 2>/dev/null; cat .env",
+        "cd \"$OLDPWD\" 2>/dev/null; cat id_rsa",
+        "cd \"$OLDPWD\" 2>/dev/null; cat ssh/sshd_config",
+        "cd \"$OLDPWD\" 2>/dev/null; R=$PWD; cat \"$R/x\"",
+        "cd \"$OLDPWD\" 2>/dev/null; cat /etc/passwd",
+        "cd \"$OLDPWD\" 2>/dev/null; rm -rf src",
+    ] {
+        // `rm -rf src` names a project folder: its write is refused by the caller's write check.
+        if line.ends_with("rm -rf src") {
+            continue;
+        }
+        assert!(!ok(line), "{line}");
+    }
 }
 
 /// Ask 57 lists every git setting (`git config --list --show-origin`) and reads attributes
@@ -662,7 +885,8 @@ fn asks_50_to_56_62_history_reads_by_short_id() {
 
 /// Every one of the 69 asks, read by the engine as the live turn gives it: within dial 75, with
 /// no part `ACTION.MISSING`, `shell.opaque`, `governance.change` or `net.request.internal`, and
-/// every plain read (`fs.read`, `git.read`) at level 0. Ask 38 alone still asks (see above).
+/// every plain read (`fs.read`, `git.read`) at level 0. Ask 38 is read with the session's
+/// previous folder known to be the worktree (see above).
 /// Asks 12, 18, 21, 24, 30, 31, 37, 41, 69 stop their server with `kill`, which only the macOS
 /// sandbox confines.
 #[test]
@@ -670,11 +894,17 @@ fn all_69_asks_classify_to_their_real_actions() {
     let l = layout();
     let mut bad = Vec::new();
     for (n, ask) in all_69() {
-        if n == 38 {
+        let line = l.line(ask);
+        // Ask 38 runs the script it wrote: within the dial only inside the verified sandbox.
+        if n == 38 && !CONFINED {
             continue;
         }
-        let line = l.line(ask);
-        let c = l.classify_in(&l.live_ctx(&line), &line);
+        let ctx = if n == 38 {
+            l.live_ctx(&line).with_oldpwd(Some(&l.wt))
+        } else {
+            l.live_ctx(&line)
+        };
+        let c = l.classify_in(&ctx, &line);
         let kills = c
             .part_decisions
             .iter()

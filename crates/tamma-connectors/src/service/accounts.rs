@@ -41,11 +41,11 @@ pub(crate) struct Account {
     pub updated_at: String,
 }
 
-const SELECT: &str = "SELECT account_id, kind, host, api_base, identity, principal_id,
+pub(super) const SELECT: &str = "SELECT account_id, kind, host, api_base, identity, principal_id,
     principal_login, installation, username, label, credential_kind, scopes, vault_ref,
     generation, auth_status, status, created_at, updated_at FROM connector_accounts";
 
-fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
+pub(super) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     let kind: String = r.get(1)?;
     let scopes: String = r.get(11)?;
     let vault: Option<String> = r.get(12)?;
@@ -253,7 +253,8 @@ fn purpose_kinds(purpose: &str) -> &'static [ConnectorKind] {
 struct CredentialSpec {
     #[serde(default = "default_credential_kind")]
     kind: String,
-    secret: String,
+    /// The token itself, or `{provider, reference}` naming where the user keeps it.
+    secret: tamma_secrets::SecretInput,
     #[serde(default)]
     username: Option<String>,
 }
@@ -427,7 +428,12 @@ impl Connectors {
         for s in &p.scopes {
             validate_remote_id("scopes", s)?;
         }
-        let secret = Secret::new(p.credential.secret.clone())?;
+        let (secret, adopted) = match &p.credential.secret {
+            tamma_secrets::SecretInput::Plain(v) => (Secret::new(v.clone())?, None),
+            tamma_secrets::SecretInput::Reference(r) => {
+                (self.vault.read_reference(r)?, Some(r.clone()))
+            }
+        };
         let api_base = kind.api_base(&host);
         let auth = match kind {
             ConnectorKind::Github | ConnectorKind::Gitlab => Auth::Bearer,
@@ -522,7 +528,10 @@ impl Connectors {
         validate_account_id(&account_id)?;
         let generation = existing.as_ref().map_or(1, |e| e.generation + 1);
         // Stage the new credential before the registry points at it.
-        let vault_ref = self.vault.stage(&account_id, generation, &secret)?;
+        let vault_ref = match &adopted {
+            Some(r) => self.vault.adopt(&account_id, generation, r)?,
+            None => self.vault.stage(&account_id, generation, &secret)?,
+        };
         let now = tamma_core::now_rfc3339();
         let status = if existing.as_ref().is_some_and(|e| e.status == "active") {
             if existing.as_ref().is_some_and(|e| e.identity != identity) {

@@ -1,7 +1,7 @@
 <!--
   The first-run question: some kind of work has no accounts in order yet. Shows what Tamma
   suggests for each of those roles (from the signed-in accounts and the models they list) and
-  lets the person accept it, choose in Settings → Agents → Roles, or wait. Never routes
+  lets the person accept it, choose in Settings → AI accounts → Roles, or wait. Never routes
   anything silently.
 -->
 <script lang="ts">

@@ -14,6 +14,7 @@ tamma-decide.workspace = true
 tamma-sensitive-paths.workspace = true
 tamma-git.workspace = true
 tamma-core.workspace = true
+tamma-secrets.workspace = true
 tamma-sandbox.workspace = true
 tamma-agy-usage.workspace = true
 futures-util.workspace = true

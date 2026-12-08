@@ -125,6 +125,13 @@ impl Ev {
         let key = Uuid::now_v7();
         let mut payload = self.payload;
         strip_nulls(&mut payload);
+        // Same guard as the event store: a payload carrying a secret value Tamma holds (or saved)
+        // is refused before it is written anywhere, including this outbox.
+        if tamma_secrets::guard::json_has_secret(&payload) {
+            return Err(crate::error::WorkflowError::invalid(
+                "an event cannot contain a secret value",
+            ));
+        }
         conn.prepare_cached(
             "INSERT INTO outbox (event_key, event_type, payload, tags, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -211,4 +218,36 @@ pub fn mark_delivered(conn: &Connection, id: i64) -> Result<()> {
     conn.prepare_cached("UPDATE outbox SET delivered_at = ?2 WHERE id = ?1")?
         .execute(params![id, tamma_core::now_rfc3339()])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod secret_guard_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    // Built at compile time so the event-contract scan doesn't count a test-only literal.
+    const TEST_TYPE: &str = concat!("TEST.GUARD.", "CHECKED");
+
+    #[test]
+    fn an_event_with_a_held_secret_is_never_written_to_the_outbox() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE outbox (event_key TEXT, event_type TEXT, payload TEXT, tags TEXT, created_at TEXT);",
+        )
+        .unwrap();
+        let _held = tamma_secrets::SecretValue::new("outbox-held-value-0505").unwrap();
+        assert!(ev(
+            TEST_TYPE,
+            serde_json::json!({"note": "x outbox-held-value-0505"})
+        )
+        .emit(&conn)
+        .is_err());
+        ev(TEST_TYPE, serde_json::json!({"note": "fine"}))
+            .emit(&conn)
+            .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "only the clean event was written");
+    }
 }
