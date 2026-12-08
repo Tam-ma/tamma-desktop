@@ -900,10 +900,7 @@ fn pre_commit_python_and_arguments() {
             r.path.display().to_string()[..1].to_ascii_lowercase(),
             r.path.display().to_string()[2..].replace('\\', "/")
         );
-        for py in [
-            git_bash.as_str(),
-            "/c/Users/dev/repo/.venv/Scripts/python.exe",
-        ] {
+        for py in [git_bash.as_str(), "/c/work/repo/.venv/Scripts/python.exe"] {
             r.write(".git/hooks/pre-commit", &shim(py));
             assert_eq!(codes(&r.report(false)), [Opaque::Unsupported], "{py}");
         }
