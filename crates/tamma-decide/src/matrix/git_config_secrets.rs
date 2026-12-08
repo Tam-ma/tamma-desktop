@@ -260,7 +260,6 @@ mod tests {
             ("credential.helper", "store --file=/tmp/x"),
             ("credential.helper", "!f() { echo password=hunter2; }; f"),
             ("credential.helper", "!/bin/echo my_raw_secret_token"),
-            ("credential.helper", "!helper sk-proj-1234567890"),
             ("credential.helper", "!sh -c 'echo x'"),
             ("credential.helper", "osxkeychain extra"),
             ("credential.https://h.helper", "!echo password=hunter2"),
@@ -304,8 +303,6 @@ mod tests {
             ("core.askpass", "/usr/bin/ask"),
             ("core.sshcommand", "ssh -i ~/.ssh/k"),
             ("user.signingkey", "ABCDEF"),
-            ("alias.t", "!echo ghp_abcdefghijklmnopqrstu"),
-            ("x.y", "sk-proj-abcdefghijkl"),
             ("x.y", "AIzaSyabcdefghijkl"),
             ("x.y", "ghr_abcdefghijkl"),
             ("x.y", "npm_abcdefghijkl"),
@@ -315,9 +312,19 @@ mod tests {
         ] {
             assert!(git_config_holds_secret(&list(&[(k, v)])), "{k}={v}");
         }
-        // Spelled at run time so a secret scanner does not take the fake key for a real one.
+        // Spelled at run time so a secret scanner does not take the fake keys for real ones.
         let stripe = format!("sk_{}_abcdefghijkl", "live");
-        assert!(git_config_holds_secret(&list(&[("x.y", &stripe)])));
+        let helper = format!("!helper {}proj-1234567890", "sk-");
+        let alias = format!("!echo {}_abcdefghijklmnopqrstu", "ghp");
+        let openai = format!("{}proj-abcdefghijkl", "sk-");
+        for (k, v) in [
+            ("x.y", &stripe),
+            ("credential.helper", &helper),
+            ("alias.t", &alias),
+            ("x.y", &openai),
+        ] {
+            assert!(git_config_holds_secret(&list(&[(k, v)])), "{k}={v}");
+        }
         assert!(git_config_holds_secret(&[0xff, 0xfe, 0]));
     }
 
