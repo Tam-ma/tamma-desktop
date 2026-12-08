@@ -4061,6 +4061,9 @@ mod rev580r6 {
     fn a_request_the_system_refuses_a_thread_for_is_closed_and_the_server_goes_on() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("index.html"), "<p>built</p>").unwrap();
+        // The root as `start_static_server` hands it on: canonical (on macOS the temporary
+        // folder is reached through the `/var` → `/private/var` link).
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
         let access = PreviewAccess::new();
         let refusals = RefusalLog::new(REFUSAL_LOG_INTERVAL);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4079,7 +4082,7 @@ mod rev580r6 {
                 stream,
                 head: head.clone().into_bytes(),
             };
-            answer_static_request(request, tmp.path(), &access, &refusals, spawn);
+            answer_static_request(request, &root, &access, &refusals, spawn);
             let mut got = String::new();
             client.read_to_string(&mut got).unwrap();
             got

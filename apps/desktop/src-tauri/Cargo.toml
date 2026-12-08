@@ -67,6 +67,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# `spawn_retry::write_executable` for test scripts.
+tamma-core = { path = "../../../crates/tamma-core", features = ["test-fixtures"] }
 tamma-store = { path = "../../../crates/tamma-store" }
 tamma-brain-client = { path = "../../../crates/tamma-brain-client", features = ["mock"] }
 tamma-decide = { path = "../../../crates/tamma-decide", features = ["test-fixtures"] }

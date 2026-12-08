@@ -173,7 +173,9 @@ mod tests {
     }
 
     /// The kernel's real refusal: the script is held open for writing on the first attempt and
-    /// closed during the wait, so the second attempt runs it.
+    /// closed during the first wait, so a later attempt runs it. A child another test forks
+    /// meanwhile can hold its own copy of the write descriptor until its `exec`, so the attempt
+    /// right after the close may still be refused; the retry waits that out too.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_script_held_open_for_writing_runs_once_it_is_closed() {
@@ -198,8 +200,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(attempts, 2);
-        assert_eq!(slept, BACKOFF[..1]);
+        // Refused at least once (it was held open), then run within the retry budget.
+        assert!((2..=BACKOFF.len() + 1).contains(&attempts), "{attempts}");
+        assert_eq!(slept, BACKOFF[..attempts - 1]);
+        assert!(
+            writer.is_none(),
+            "the writer was closed during the first wait"
+        );
         assert!(out.status.success(), "{out:?}");
         assert_eq!(out.stdout, b"ran\n");
     }

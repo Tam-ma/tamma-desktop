@@ -315,8 +315,10 @@ pub(crate) fn model_turn(
     };
     let judge = attached.port.clone();
     // Set before the turn is cancelled, so a judge turn that starts after the cancel was sent
-    // is told to stop when it registers.
-    let stopped = Arc::new(AtomicBool::new(false));
+    // is told to stop when it registers. An asking turn that already ended is read here, before
+    // the judge's thread starts, so that turn is told at once rather than only once the wait
+    // below first looks.
+    let stopped = Arc::new(AtomicBool::new(cancelled()));
     let stop_seen = stopped.clone();
     let (tx, rx) = mpsc::channel();
     // A thread that could not start drops `tx` (and the place), and the wait below reads that

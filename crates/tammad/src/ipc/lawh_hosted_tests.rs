@@ -1065,9 +1065,16 @@ async fn opting_out_during_a_pass_stops_it_before_it_links_or_sends() {
     sync.set_consent(WHO, &json!({"enabled": false}))
         .await
         .unwrap();
-    // `set_consent` returned only after the pass stopped.
-    assert!(running.is_finished());
+    // `set_consent` returned only after the pass stopped: it released its run lock, so it
+    // makes no request from here on. (Its task may still be returning on another worker, so
+    // whether it has finished yet is no part of that promise.)
+    let log_at_opt_out = fx.mock.lock().unwrap().log.clone();
     assert_eq!(running.await.unwrap(), Err("LAWH.NOT_ENABLED".into()));
+    assert_eq!(
+        fx.mock.lock().unwrap().log,
+        log_at_opt_out,
+        "the pass made no request after the opt-out returned"
+    );
     assert!(
         fx.posts("").is_empty(),
         "nothing was sent after the opt-out"
