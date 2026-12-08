@@ -589,6 +589,8 @@ fn a_locked_keychain_keeps_remote_access_off() {
     cfg.root_key = Some(keys.clone());
     assert!(Saqr::open(cfg, tamma_saqr::null_sink()).is_err());
     assert!(!dir.path().join("saqr.key").exists(), "no file fallback");
+    // A fresh install stays unprovisioned: the database is created only once a key is held.
+    assert!(!dir.path().join("saqr.sqlite").exists());
 
     let no_keychain = SaqrConfig::new(dir.path());
     assert!(Saqr::open(no_keychain, tamma_saqr::null_sink()).is_err());

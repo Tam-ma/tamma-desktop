@@ -104,20 +104,24 @@ mod tests {
 /// computer name or hostname: those often carry the person's own name (#294).
 pub const DEFAULT_HOST_LABEL: &str = "This computer";
 
+/// A person's label for this computer as it is stored and shown: control characters dropped,
+/// surrounding whitespace trimmed, at most 64 characters. `None` when nothing is left.
+pub fn clean_host_label(raw: &str) -> Option<String> {
+    let label: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .skip_while(|c| c.is_whitespace())
+        .take(64)
+        .collect();
+    let label = label.trim_end();
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
 /// The name paired devices see for this computer: the person's own `configured` label, cleaned
-/// (control characters dropped, at most 64 characters), or [`DEFAULT_HOST_LABEL`]. The OS
-/// computer name is never read.
+/// by [`clean_host_label`], or [`DEFAULT_HOST_LABEL`]. The OS computer name is never read.
 pub fn host_label(configured: Option<&str>) -> String {
     configured
-        .map(|raw| {
-            raw.chars()
-                .filter(|c| !c.is_control())
-                .take(64)
-                .collect::<String>()
-                .trim()
-                .to_owned()
-        })
-        .filter(|label| !label.is_empty())
+        .and_then(clean_host_label)
         .unwrap_or_else(|| DEFAULT_HOST_LABEL.to_owned())
 }
 
@@ -131,5 +135,8 @@ mod host_label_tests {
         assert_eq!(host_label(Some("  \n ")), DEFAULT_HOST_LABEL);
         assert_eq!(host_label(Some(" Studio\u{7} ")), "Studio");
         assert_eq!(host_label(Some(&"x".repeat(200))).chars().count(), 64);
+        // Leading spaces don't count toward the 64 characters.
+        let padded = format!("{}{}", " ".repeat(10), "y".repeat(64));
+        assert_eq!(host_label(Some(&padded)), "y".repeat(64));
     }
 }

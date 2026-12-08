@@ -1961,6 +1961,8 @@ async fn serve(
     config: DaemonConfig,
     workflow_background: Option<tokio::task::JoinHandle<()>>,
 ) -> Option<InstanceLock> {
+    // Before the first request: paired devices see the person's label from the start.
+    crate::ipc::gateway::load_host_label(&state).await;
     let tracker = TaskTracker::new();
     tracker.spawn(crate::ipc::gateway::supervise(state.clone()));
     let slots = Arc::new(Semaphore::new(config.max_connections));

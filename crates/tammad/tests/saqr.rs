@@ -535,6 +535,74 @@ async fn an_old_root_key_file_moves_into_the_keychain_at_start() {
 }
 
 #[tokio::test]
+async fn the_computer_label_is_a_setting_kept_cleaned_and_sent_as_host_name() {
+    let home = Home::new();
+    let daemon = start(&home).await;
+    let mut c = client(&daemon).await;
+    let host_name = |v: Value| v["hostName"].clone();
+    // Unset: the generic default, never the OS computer name.
+    assert!(call(&mut c, "remote.config.get", json!({}))
+        .await
+        .get("host_label")
+        .is_none());
+    assert_eq!(
+        host_name(call(&mut c, "device.list", json!({})).await),
+        "This computer"
+    );
+
+    // Stored as paired devices see it: control characters dropped, trimmed.
+    let set = call(
+        &mut c,
+        "remote.config.set",
+        json!({"host_label": "  Studio\u{7}  "}),
+    )
+    .await;
+    assert_eq!(set["host_label"], "Studio");
+    assert_eq!(
+        host_name(call(&mut c, "device.list", json!({})).await),
+        "Studio"
+    );
+
+    // Settings that leave it out (the Desktop's network settings) keep it.
+    call(
+        &mut c,
+        "remote.config.set",
+        json!({"lan": {"enabled": false}, "relay": {"enabled": false}}),
+    )
+    .await;
+    assert_eq!(
+        call(&mut c, "remote.config.get", json!({})).await["host_label"],
+        "Studio"
+    );
+    drop(c);
+    daemon.shutdown().await;
+
+    // Read back at start, before the first request.
+    let daemon = start(&home).await;
+    let mut c = client(&daemon).await;
+    assert_eq!(
+        host_name(call(&mut c, "device.list", json!({})).await),
+        "Studio"
+    );
+
+    // Blank or null clears it.
+    for clear in [json!("   "), Value::Null] {
+        call(&mut c, "remote.config.set", json!({"host_label": "Studio"})).await;
+        call(&mut c, "remote.config.set", json!({"host_label": clear})).await;
+        assert!(call(&mut c, "remote.config.get", json!({}))
+            .await
+            .get("host_label")
+            .is_none());
+        assert_eq!(
+            host_name(call(&mut c, "device.list", json!({})).await),
+            "This computer"
+        );
+    }
+    drop(c);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_deleted_root_key_keeps_remote_access_off_and_mints_no_replacement() {
     use tamma_connectors::vault::SecretVault;
     let home = Home::new();

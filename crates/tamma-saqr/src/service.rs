@@ -649,8 +649,9 @@ impl Saqr {
             .root_key
             .clone()
             .ok_or_else(|| SaqrError::internal("no keychain for the Saqr root key"))?;
+        // The key first: an open refused for want of it writes nothing, not even the database.
+        let root = RootKey::load(&cfg.dir, keys.as_ref())?;
         let conn = store::open(&cfg.dir.join(store::DB_FILE))?;
-        let root = RootKey::load(&cfg.dir, keys.as_ref(), &conn)?;
         // Nothing runs yet in this process: every reservation is from one that stopped mid-run.
         settle_reservations(&conn, None)?;
         let now = (cfg.clock)();
