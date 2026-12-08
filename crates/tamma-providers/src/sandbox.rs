@@ -1662,6 +1662,10 @@ impl CwdRelay {
         }
         let mut bytes = Vec::new();
         file.take(CWD_RELAY_MAX + 1).read_to_end(&mut bytes).ok()?;
+        // Something may have appended after the `fstat` above.
+        if bytes.len() as u64 > CWD_RELAY_MAX {
+            return None;
+        }
         let text = String::from_utf8(bytes).ok()?;
         let cwd = text.strip_suffix('\n').unwrap_or(&text);
         let valid = !cwd.is_empty()

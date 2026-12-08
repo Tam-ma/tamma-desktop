@@ -322,7 +322,8 @@ fn claude_codes_temp_folder_stays_out_of_reach(turn: &Turn) {
         format!("ln -s /etc/passwd '{t}/link'"),
         format!("mv '{t}/tasks' '{t}/tasks-old'"),
         format!("mkdir '{t}/scratchpad'"),
-        format!("rm -f '{t}/session-secret.txt'"),
+        // Plain `rm`: bwrap hides the folder (ENOENT), which `rm -f` would report as success.
+        format!("rm '{t}/session-secret.txt'"),
         format!("cat '{t}/session-secret.txt'"),
         format!("cat '{t}/tasks/t1.output'"),
         format!("ls '{t}'"),
