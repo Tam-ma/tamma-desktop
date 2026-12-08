@@ -126,12 +126,66 @@ const SILENT_GIT: &[(&str, Option<&str>)] = &[
 /// Wrappers that run the program named after them.
 const WRAPPERS: &[&str] = &["sudo", "env", "time", "exec", "nohup"];
 
+/// A simple command's words as the shell reads them: split at unquoted whitespace, with
+/// quotes and backslash escapes removed (`'a b'` is one word `a b`). An unclosed quote runs
+/// to the end.
+fn shell_words(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                word.extend(chars.by_ref().take_while(|&q| q != '\''));
+            }
+            '"' => {
+                in_word = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => word.extend(chars.next()),
+                        _ => word.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                word.extend(chars.next());
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        out.push(word);
+    }
+    out
+}
+
 /// A simple command's words from its program on: past `VAR=value` assignments and wrappers.
-fn words(command: &str) -> Vec<&str> {
-    command
-        .split_whitespace()
-        .skip_while(|w| (w.contains('=') && !w.starts_with('=')) || WRAPPERS.contains(w))
+fn words(command: &str) -> Vec<String> {
+    shell_words(command)
+        .into_iter()
+        .skip_while(|w| (w.contains('=') && !w.starts_with('=')) || WRAPPERS.contains(&w.as_str()))
         .collect()
+}
+
+/// The program a simple command runs, without its directory (empty: none).
+fn simple_program(command: &str) -> String {
+    words(command)
+        .first()
+        .map(|w| base_name(w).to_owned())
+        .unwrap_or_default()
 }
 
 fn base_name(word: &str) -> &str {
@@ -141,22 +195,15 @@ fn base_name(word: &str) -> &str {
 /// The program a command runs: its first word, past `cd ... &&` steps, `VAR=value`
 /// assignments and wrappers (`sudo`, `env`, `time`, `exec`), without its directory.
 pub fn program(command: &str) -> String {
-    let mut rest = command.trim();
-    // `cd dir && cmd` / `cd dir; cmd`: the program is the one run in the folder.
-    while let Some(after) = rest.strip_prefix("cd ") {
-        match after
-            .find("&&")
-            .map(|i| (i, 2))
-            .or_else(|| after.find(';').map(|i| (i, 1)))
-        {
-            Some((i, len)) => rest = after[i + len..].trim_start(),
-            None => return "cd".to_owned(),
-        }
-    }
-    words(rest)
-        .first()
-        .map(|w| base_name(w).to_owned())
-        .unwrap_or_default()
+    first_command(command).map_or_else(|| simple_program(exit_command(command)), simple_program)
+}
+
+/// The first simple command of a command line past its `cd` steps (`cd dir && cmd`: the
+/// command run in the folder; none when it only changes folders).
+fn first_command(command: &str) -> Option<&str> {
+    simple_commands(command)
+        .into_iter()
+        .find(|c| simple_program(c) != "cd")
 }
 
 /// A command line's simple commands, split at `&&`, `||`, `;`, `|`, `|&` and a background
@@ -221,19 +268,21 @@ fn silent(command: &str) -> bool {
     if name != "git" {
         return SILENT_ON_NO_MATCH.contains(&name);
     }
-    // `git [-C dir] [-c key=value] [--flag] <subcommand> <args>`.
-    let mut rest = w[1..].iter();
+    // `git [-C dir] [-c key=value] [--flag] <subcommand> <args> [-- <paths>]`.
+    let mut rest = w[1..].iter().map(String::as_str);
     let sub = loop {
         match rest.next() {
-            Some(&("-C" | "-c" | "--git-dir" | "--work-tree")) => {
+            Some("-C" | "-c" | "--git-dir" | "--work-tree") => {
                 rest.next();
             }
+            // `git -- diff` runs no subcommand; anything else starting with `-` is a flag.
+            Some("--") | None => return false,
             Some(o) if o.starts_with('-') => {}
-            Some(sub) => break *sub,
-            None => return false,
+            Some(sub) => break sub,
         }
     };
-    let args: Vec<&str> = rest.copied().collect();
+    // Past `--` come paths, never flags.
+    let args: Vec<&str> = rest.take_while(|a| *a != "--").collect();
     SILENT_GIT
         .iter()
         .any(|(s, flag)| *s == sub && flag.is_none_or(|f| args.contains(&f)))
@@ -251,9 +300,7 @@ pub fn refused(failure: &ShellFailure) -> bool {
         .collect();
     if own.is_empty() {
         // The command's first program (past `cd` steps) and the one whose exit it reports.
-        let first = simple_commands(&failure.command)
-            .into_iter()
-            .find(|c| program(c) != "cd");
+        let first = first_command(&failure.command);
         return !first.is_some_and(silent) && !silent(exit_command(&failure.command));
     }
     own.len() <= MAX_REFUSAL_LINES && is_refusal_message(&own.join("\n"))
@@ -483,6 +530,11 @@ mod tests {
             "cd /repo && git merge-base --is-ancestor a b",
             "pgrep -f server",
             "cargo build 2>&1 | git grep foo",
+            "git -C '/path/with spaces' diff --quiet",
+            "git -C \"/path/with spaces\" grep foo",
+            "git -C /path/with\\ spaces diff --quiet",
+            "cd '/dir/a && b' && grep foo bar",
+            "cd '/dir/a && b' && grep foo bar && git diff --quiet",
         ] {
             assert!(!refused(&fail(cmd, "Exit code 1")), "{cmd}");
         }
@@ -495,6 +547,13 @@ mod tests {
             "git merge-base main HEAD",
             "git",
             "git -C /repo",
+            "git diff -- --quiet",
+            "git diff HEAD -- --exit-code",
+            "git merge-base a b -- --is-ancestor",
+            "git -- diff --quiet",
+            "git -- grep foo",
+            "git diff -S 'a --quiet b'",
+            "git diff -G \"foo --exit-code bar\"",
         ] {
             assert!(refused(&fail(cmd, "Exit code 1")), "{cmd}");
         }
@@ -520,6 +579,24 @@ mod tests {
         assert_eq!(exit_program("echo 'a | b' && grep \"x;y\" f"), "grep");
         assert_eq!(exit_program("cd /repo && npm test 2>&1"), "npm");
         assert_eq!(exit_program(""), "");
+        assert_eq!(exit_program("foo &>>out.log"), "foo");
+        assert_eq!(exit_program("foo 2<&1"), "foo");
+        assert_eq!(exit_program("echo \"a \\\" | b\" && grep x"), "grep");
+        assert_eq!(exit_program("echo a\\' | grep x"), "grep");
+        assert_eq!(exit_program("make && "), "make");
+        assert_eq!(exit_program("echo 'unclosed | grep x"), "echo");
+        assert_eq!(exit_program("échø 'é | ü' && naïve --ß"), "naïve");
+    }
+
+    #[test]
+    fn words_follow_the_shells_quotes_and_escapes() {
+        assert_eq!(
+            shell_words(r#"git -C '/a b' diff "x \" y" c\ d 'it'"s" """#),
+            ["git", "-C", "/a b", "diff", "x \" y", "c d", "its", ""]
+        );
+        assert_eq!(shell_words("a 'unclosed b"), ["a", "unclosed b"]);
+        assert_eq!(program("cd '/dir/a && b' && grep foo bar"), "grep");
+        assert_eq!(program("FOO='a b' node x"), "node");
     }
 
     #[test]
