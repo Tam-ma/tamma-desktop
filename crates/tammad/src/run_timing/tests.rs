@@ -888,7 +888,7 @@ fn asks_the_orchestrator_answers_are_its_decisions_not_waits_on_the_person() {
         .iter_mut()
         .filter(|e| asked.contains(&e["seq"].as_str().unwrap().to_owned()))
     {
-        // One answered within the accepted delay (100 ms), one over it.
+        // One answered within the accepted delay (10 ms), one over it.
         let delay = if e["seq"] == "767" { 3 } else { 250 };
         let p = e["payload"].as_object_mut().unwrap();
         p.insert("delayMs".into(), json!(delay));

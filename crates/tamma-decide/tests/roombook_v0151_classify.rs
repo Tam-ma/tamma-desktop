@@ -349,31 +349,28 @@ fn asks_8_and_10_the_confirmed_check_into_scratch_then_its_output_runs() {
 }
 
 /// Asks 6 and 9 run `node --test` (code the agent picks, not the confirmed check) and then
-/// read its output files: "other code before the read" stays floored inside the verified
-/// sandbox (docs/spec/SHELL-WRITE-THEN-READ.md), so they ask at `shell.run` (85). They are no
-/// longer unreadable (101): the glob and the `seq` loop read.
+/// read its output files. They are no longer unreadable (101): the glob and the `seq` loop read.
+/// Inside the verified sandbox the write-then-read floor no longer applies (owner's rule,
+/// gridcalc v0.1.54, docs/spec/SHELL-WRITE-THEN-READ.md), so they run within the dial; with no
+/// sandbox the floor stays and they ask at `shell.run` (85).
 #[test]
-fn asks_6_and_9_code_then_a_read_of_its_output_keep_the_write_then_read_floor() {
+fn asks_6_and_9_code_then_a_read_of_its_output_floor_only_without_a_sandbox() {
     let l = layout(RUN_DIRS);
     for line in [ASK6, ASK9] {
-        let c = classification(&l, line, true);
-        assert_eq!((c.action_id.as_str(), c.level), ("shell.run", 85), "{line}");
-        assert!(
-            c.part_decisions
-                .iter()
-                .any(|p| p.reason == "map.s1_write_then_read"),
-            "{line}: {:?}",
-            c.part_decisions
-        );
-        // Every other part reads within the dial.
-        assert!(
-            c.part_decisions
-                .iter()
-                .filter(|p| p.reason != "map.s1_write_then_read")
-                .all(|p| p.level <= 40),
-            "{line}: {:?}",
-            c.part_decisions
-        );
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let c = classification(&l, line, true);
+            assert!(c.level <= 40, "{line}: {} {}", c.action_id, c.level);
+            assert!(
+                c.part_decisions
+                    .iter()
+                    .all(|p| p.reason != "map.s1_write_then_read" && p.level <= 40),
+                "{line}: {:?}",
+                c.part_decisions
+            );
+        }
+        let c = classification(&l, line, false);
+        assert!(c.level >= 85, "{line}: {} {}", c.action_id, c.level);
     }
 }
 

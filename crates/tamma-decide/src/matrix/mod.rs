@@ -18,6 +18,25 @@ mod read_meter;
 pub mod risky_services;
 mod tracked;
 
+/// The ports a project server the shell line `command` surely starts in the background listens
+/// on before its first `curl`/`wget` (`PORT=3917 node src/server.js & … curl …`).
+pub fn ports_served_in_background(command: &str) -> Vec<u16> {
+    normalize::ports_served_in_background(command)
+}
+
+/// Whether every `git ls-files` in the shell line `command`, run in `cwd`, lists what the index
+/// holds before the line runs: nothing before it may change git, files or programs.
+pub fn listing_unchanged_before(command: &str, cwd: Option<&std::path::Path>) -> bool {
+    normalize::listing_unchanged_before(command, cwd)
+}
+
+/// The names `git ls-files` prints in `cwd`, read from the index without running git, when
+/// each is a plain tracked file that exists as one now (the reading #584 expands
+/// `$(git ls-files)` with). `None` when it cannot be read that way.
+pub fn tracked_listing(cwd: &std::path::Path) -> Option<Vec<String>> {
+    tracked::tracked_files(cwd)
+}
+
 pub use normalize::{DataHeredocs, PlainStage};
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use read_meter::{measure_reads, Reads};
@@ -51,10 +70,10 @@ pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_harmless_env_var,
     is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shape_key,
-    shell_flat_text, shell_git_writes, shell_net_parts, shell_part_argvs, shell_parts,
-    shell_plain_list, shell_without_data_heredocs, strip_shell_wrappers, Classification, FactSet,
-    MatchContext, OpaqueCause, PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers,
-    ToolCall, ACTION_MISSING, SHELL_OPAQUE,
+    shell_flat_text, shell_git_writes, shell_net_effects, shell_net_parts, shell_part_argvs,
+    shell_parts, shell_plain_list, shell_without_data_heredocs, strip_shell_wrappers,
+    Classification, FactSet, MatchContext, NetEffects, OpaqueCause, PartDecision, ShellCheckResult,
+    ShellPart, StrippedShellWrappers, ToolCall, ACTION_MISSING, REMOTE_NAME, SHELL_OPAQUE,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
 pub use risky_services::{

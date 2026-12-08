@@ -491,6 +491,7 @@ impl ReadPolicy {
         }
         .with_read_roots(readable_roots.clone())
         .with_test_commands(self.commands.clone())
+        .with_run_commits(self.revisions.clone())
         .with_sandbox_verified(eff_sandbox)
         .with_private_tmp_mounted(private_tmp_active)
         // The project's host lists are read (one short database read) only for shell
@@ -1468,6 +1469,148 @@ impl ReadPolicy {
         Ok(key)
     }
 
+    /// The shape under which the Orchestrator remembers its model's allow of an unclear shell
+    /// call (Layer 3), so the next call of the same shape is answered with no model call
+    /// ([`crate::orchestrator_judge::replay`]). `None` for a call that may not be remembered.
+    ///
+    /// Only one command, with no shell operator, redirect, substitution, variable, wildcard or
+    /// escape, whose one part is a program the command map does not know (`ACTION.MISSING`) and
+    /// nothing else holds: not always-ask, refused, forced to the person for another reason,
+    /// held by a hard guard (extra grants, a changed check, a change of user) or by any guard
+    /// besides its being unread, run in the run's own folder, and nothing
+    /// [`tamma_decide::approval_memory::shape_key`] refuses (a path out of the project, a host,
+    /// inline code, a wildcard or folder argument, an option it could not read, a prefix).
+    ///
+    /// The key is not the lossy shape the person's memory groups by: it pins every word in its
+    /// place, the program, each option as written (`--mode=check`, `-1`) and each other word
+    /// (`lint`, `deploy`), except a word that names a file or folder already in the run (it has
+    /// a `/` or a `.`), which stands as `<path>`. Those paths are classed again on every replay.
+    /// It also names the dial, whether the step may edit, and the read actions the model named
+    /// ([`JUDGE_MEMORY_ACTIONS`]): only a read is ever remembered. The stored key is a digest; the
+    /// shape shown in Settings is the value-free one.
+    pub(crate) fn judge_shape(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Option<JudgeShape> {
+        let canonical = crate::tool_actions::canonical(req);
+        if !matches!(canonical.tool_name.as_str(), "Bash" | "shell")
+            || crate::orchestrator_route::elevates(req)
+            || self.held_by_hard_guard(root, req)
+            || self.held_beyond_reading(root, req)
+        {
+            return None;
+        }
+        let root = tamma_core::paths::canonicalize(root?).ok()?;
+        // The run's own folder only: no other key names where it runs.
+        if let Some(cwd) = canonical.input.get("cwd").filter(|v| !v.is_null()) {
+            let here = cwd
+                .as_str()
+                .and_then(|c| tamma_core::paths::canonicalize(root.join(c)).ok());
+            if here.as_deref() != Some(root.as_path()) {
+                return None;
+            }
+        }
+        let command = canonical.input["command"].as_str()?;
+        if command.len() > 1024
+            || command.contains([
+                '|', ';', '&', '<', '>', '(', ')', '$', '`', '\\', '\n', '\r', '*', '?', '[', ']',
+                '{', '}', '~', '#', '!',
+            ])
+        {
+            return None;
+        }
+        let parts = tamma_decide::matrix::shell_parts(command, Some(&root))?;
+        let [part] = parts.as_slice() else {
+            return None;
+        };
+        let words = shlex::split(command)?;
+        if part.redirects || part.dynamic.iter().any(|d| *d) || part.argv != words {
+            return None;
+        }
+        let program = words.first()?;
+        if words.len() > 64 || program.contains(['/', '=']) || program.starts_with('-') {
+            return None;
+        }
+        let decision_req = self.classify_decision("", "", Some(&root), &canonical);
+        let action = &decision_req.action;
+        let [read] = action.parts.as_slice() else {
+            return None;
+        };
+        if read.reason != tamma_decide::matrix::ACTION_MISSING
+            || read.level >= tamma_decide::decision::ALWAYS_HUMAN
+            || matches!(read.action_id.as_str(), "unknown" | "shell.opaque")
+            || read.raised_by.is_some()
+            || read.command != *program
+        {
+            return None;
+        }
+        // The map's own `ACTION.MISSING` forces the person on the primary entry: that is the
+        // call being unread, which the model mapped. Any other forced person holds it.
+        let held = |e: &ActionEntry| {
+            let forced = e.force_human
+                && e.force_reason.as_ref().map(DecisionReason::code)
+                    != Some(tamma_decide::decision::ReasonCode::ActionMissing);
+            e.refused || e.is_unknown() || e.is_always_human() || forced
+        };
+        if held(&action.primary)
+            || action.additional.iter().any(held)
+            || action
+                .primary
+                .level
+                .is_none_or(|l| l >= tamma_decide::decision::ALWAYS_HUMAN)
+        {
+            return None;
+        }
+        let shown = tamma_decide::approval_memory::shape_key(
+            &decision_req,
+            tamma_decide::approval_memory::CwdClass::Run,
+            "",
+        )
+        .ok()?;
+        let mut paths = Vec::new();
+        let pinned = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let path_like = i > 0
+                    && !w.starts_with('-')
+                    && w.contains(['/', '.'])
+                    && !w.starts_with('/')
+                    && !w.split('/').any(|c| c == "..")
+                    && std::fs::symlink_metadata(root.join(w)).is_ok();
+                if path_like {
+                    if !paths.contains(w) {
+                        paths.push(w.clone());
+                    }
+                    "\u{0}path".to_owned()
+                } else {
+                    w.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        let keys = JUDGE_MEMORY_ACTIONS
+            .iter()
+            .map(|actions| {
+                let canonical = serde_json::json!({
+                    "v": 1,
+                    "dial": self.dial,
+                    "edits": self.worktree_edits,
+                    "actions": actions,
+                    "words": pinned,
+                });
+                let digest =
+                    <sha2::Sha256 as sha2::Digest>::digest(canonical.to_string().as_bytes());
+                tamma_decide::approval_memory::ShapeKey {
+                    key: format!("judge:v1:{}", hex::encode(digest)),
+                    shape: format!("{} (mapped by the Orchestrator)", shown.shape),
+                    action_id: shown.action_id.clone(),
+                }
+            })
+            .collect();
+        Some(JudgeShape { paths, keys })
+    }
+
     /// [`Self::memory_key`] of a request this policy classifies here, as if it asked: the rules
     /// read at dial 0 (tests of the key and its guards whatever the turn's dial).
     #[cfg(test)]
@@ -1784,6 +1927,94 @@ impl ReadPolicy {
         })
     }
 
+    /// Whether a shell call writes or deletes anywhere but the run's temp folder, by a part the
+    /// rules read themselves (a redirect into the checkout, a known program that writes), at
+    /// any level of the call. Parts the rules could not read are left out: the judge maps
+    /// those, and classes each path the model names in the step's scope. With no temp folder,
+    /// any file redirect counts. `true` for any other tool, and when the call's folder, the
+    /// run's or its parts cannot be placed.
+    pub(crate) fn writes_outside_scratch(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> bool {
+        let req = &*crate::tool_actions::canonical(req);
+        if !matches!(req.tool_name.as_str(), "Bash" | "shell") {
+            return true;
+        }
+        let Some(root) = root.and_then(|r| tamma_core::paths::canonicalize(r).ok()) else {
+            return true;
+        };
+        let cwd = match req.input.get("cwd").and_then(|v| v.as_str()) {
+            Some(s) => match scoped_path(&root, &root, s) {
+                Some(cwd) => cwd,
+                None => return true,
+            },
+            None => root.clone(),
+        };
+        let Some(command) = req.input["command"].as_str() else {
+            return true;
+        };
+        let Some(parts) = tamma_decide::matrix::shell_parts(command, Some(&cwd)) else {
+            return true;
+        };
+        let scratch = self.validated_scratch(&root);
+        if scratch.is_none() && parts.iter().any(|p| p.redirects) {
+            return true;
+        }
+        let editing = ReadPolicy {
+            worktree_edits: true,
+            ..self.clone()
+        };
+        // Classed as if the temp folder were the whole run: a write into the checkout lands
+        // outside it.
+        let run = scratch
+            .as_deref()
+            .map(|s| self.scratch_dir.as_deref().unwrap_or(s));
+        let mut ctx = MatchContext::for_run(run.unwrap_or(&cwd))
+            .with_cwd(&cwd)
+            .with_sandbox_verified(editing.effective_sandbox_verified(req))
+            .with_net(self.net.policy());
+        if let Some(raw) = run {
+            ctx = ctx.with_scratch_root(raw);
+        }
+        let cls = self.classify_shell(&ctx, command);
+        let writes = |id: &str| {
+            shipped_matrix().action_by_id(id).is_none_or(|a| {
+                a.verb.iter().zip(a.where_.iter()).any(|(v, w)| {
+                    matches!(v, ActionVerb::Write | ActionVerb::Delete)
+                        && (run.is_none() || *w != ActionWhere::In)
+                })
+            })
+        };
+        // Which parts the rules could not read is the turn's own classification's to say: classed
+        // against the temporary folder, an unread program's own words land outside it and read
+        // as writes there. The two classings flatten the line alike; when they do not, it counts
+        // as writing.
+        let turn = self.classify_decision("", "", Some(&root), req);
+        // The whole script's own summary (`<script>`: a file written then read) comes last and
+        // is unread by its nature; the other parts are the line's commands and redirects.
+        let unread = turn
+            .action
+            .parts
+            .iter()
+            .filter(|p| p.command != "<script>")
+            .collect::<Vec<_>>();
+        if cls.part_decisions.is_empty() {
+            // One command classed whole.
+            let whole_unread = unread.len() == 1 && tamma_decide::orchestrator::unread(unread[0]);
+            return !whole_unread && writes(&cls.action_id);
+        }
+        if unread.len() != cls.part_decisions.len() {
+            return true;
+        }
+        cls.part_decisions
+            .iter()
+            .zip(unread)
+            .filter(|(_, turn)| !tamma_decide::orchestrator::unread(turn))
+            .any(|(p, _)| writes(&p.action_id))
+    }
+
     /// Whether a shell line writes or deletes anywhere but the run's temp folder: the line is
     /// classified again as if the temp folder were the whole run, so a write into the checkout
     /// lands outside it. With no temp folder, any write counts.
@@ -1796,22 +2027,38 @@ impl ReadPolicy {
         req: &ApprovalRequest,
     ) -> bool {
         let run = scratch.map(|s| self.scratch_dir.as_deref().unwrap_or(s));
-        let mut ctx = MatchContext::for_run(run.unwrap_or(cwd))
+        // With no temp folder the run is a folder that holds nothing (never the checkout): every
+        // project file is then outside it, and a write to one is read as the write it is, not as
+        // inline code editing the run (`perl -0pi -e … src/app.js`, PR #625 review, blocking 1).
+        let empty_run = cwd.join(".tamma-no-temp-folder");
+        let mut ctx = MatchContext::for_run(run.unwrap_or(&empty_run))
             .with_cwd(cwd)
+            .with_run_commits(self.revisions.clone())
             .with_sandbox_verified(editing.effective_sandbox_verified(req))
             .with_net(self.net.policy());
         if let Some(raw) = run {
             ctx = ctx.with_scratch_root(raw);
         }
         let cls = self.classify_shell(&ctx, command);
+        // A network request's level, which the rules already held within the dial, is not a
+        // file write: classed here without the listener check, a request to the line's own
+        // server reads as a write to another service (gridcalc v0.1.54 asks 12, 18). What a
+        // request itself writes or changes is read from its options instead
+        // ([`net_writes_outside_scratch`]).
+        let has_net = shell_part_ids(&cls).into_iter().any(|id| {
+            shipped_matrix()
+                .action_by_id(id)
+                .is_some_and(|a| a.app == "net")
+        });
         shell_part_ids(&cls).into_iter().any(|id| {
             shipped_matrix().action_by_id(id).is_none_or(|a| {
-                a.verb.iter().zip(a.where_.iter()).any(|(v, w)| {
-                    matches!(v, ActionVerb::Write | ActionVerb::Delete)
-                        && (run.is_none() || *w != ActionWhere::In)
-                })
+                a.app != "net"
+                    && a.verb.iter().zip(a.where_.iter()).any(|(v, w)| {
+                        matches!(v, ActionVerb::Write | ActionVerb::Delete)
+                            && (run.is_none() || *w != ActionWhere::In)
+                    })
             })
-        })
+        }) || (has_net && net_writes_outside_scratch(command, &ctx, cwd, run))
     }
 
     /// The turn's canonical root and the request's folder in it, when both hold.
@@ -2246,6 +2493,7 @@ impl ReadPolicy {
             .with_cwd(cwd)
             .with_read_roots(roots.iter().cloned())
             .with_test_commands(self.confirmed_commands(root))
+            .with_run_commits(self.revisions.clone())
             .with_sandbox_verified(sandbox_verified)
             .with_private_tmp_mounted(
                 self.private_tmp_mounted && sandbox_verified && scratch.is_some(),
@@ -2278,6 +2526,7 @@ impl ReadPolicy {
             || command.contains("wget")
         {
             let snap = crate::run_ports::cached_os_snapshot();
+            let line_ports = crate::local_service::ports_the_line_serves(command);
             let svc_ctx = crate::local_service::ServiceCheckContext {
                 run_root: raw_root,
                 cwd: Some(cwd),
@@ -2290,6 +2539,7 @@ impl ReadPolicy {
                 run_started_at: self.run_started_at,
                 current_uid: crate::local_service::current_effective_uid(),
                 tamma_endpoints: &tamma_endpoints,
+                line_ports: &line_ports,
             };
             if let Some(insp) = crate::local_service::inspect_shell_command(
                 &crate::run_ports::OsListenerProbe,
@@ -3536,6 +3786,27 @@ fn context_lines(s: &str) -> bool {
 }
 /// Walk from the canonical root so missing leaves can be created safely. Reject
 /// symlinks, including dangling ones, before treating any component as new.
+/// Whether a `curl`/`wget` request of `command` writes a file anywhere but the run's temp folder
+/// `scratch` (`/dev/null` and standard output aside), or may change what it reaches (a method
+/// other than `GET`/`HEAD`/`OPTIONS`, a body, form or upload): a read-only step keeps either
+/// for a person (PR #625 review, blocking 3: `curl -o src/index.js …`, `curl -X POST …`). With
+/// no temp folder any file counts; a line that cannot be read counts.
+fn net_writes_outside_scratch(
+    command: &str,
+    ctx: &MatchContext,
+    cwd: &Path,
+    scratch: Option<&Path>,
+) -> bool {
+    let Some(effects) = tamma_decide::matrix::shell_net_effects(command, ctx) else {
+        return true;
+    };
+    effects.sends
+        || effects.writes.iter().any(|w| {
+            let w = w.trim();
+            !(w == "/dev/null" || w == "-" || scratch.is_some_and(|s| writable(s, cwd, w)))
+        })
+}
+
 fn writable(root: &Path, cwd: &Path, arg: &str) -> bool {
     let path = cwd.join(arg);
     let Ok(relative) = tamma_core::paths::simplified(&path).strip_prefix(root) else {
@@ -4313,37 +4584,19 @@ fn git_preflight_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32
 /// probes can NEVER execute a repository-configured clean/process/smudge filter.
 /// Returns `None` (fail closed) if Git config cannot be inspected.
 fn configured_filter_disable_args(cwd: &Path) -> Option<Vec<String>> {
-    let (code, stdout) = git_preflight_output(
-        cwd,
-        &[
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "config",
-            "--includes",
-            "--null",
-            "--get-regexp",
-            r"^filter\..*\.(clean|process|smudge)$",
-        ],
-        &[0, 1],
-    )?;
-    if code == 1 {
-        return Some(Vec::new());
-    }
+    // `^filter\..*\.(clean|process|smudge)$`, read as the preflight probes read git's config.
+    let entries = git_config::entries(cwd, true)?;
     let mut names: BTreeSet<String> = BTreeSet::new();
-    for entry in stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        let entry = std::str::from_utf8(entry).ok()?;
-        let (key, _) = entry.split_once('\n').unwrap_or((entry, ""));
-        if let Some(rest) = key.strip_prefix("filter.") {
-            if let Some(name) = rest
-                .strip_suffix(".clean")
-                .or_else(|| rest.strip_suffix(".process"))
-                .or_else(|| rest.strip_suffix(".smudge"))
-            {
-                if !name.is_empty() {
-                    names.insert(name.to_owned());
-                }
-            }
+    for e in entries.iter() {
+        let Some(rest) = e.key.strip_prefix(b"filter.") else {
+            continue;
+        };
+        let name = rest
+            .strip_suffix(b".clean")
+            .or_else(|| rest.strip_suffix(b".process"))
+            .or_else(|| rest.strip_suffix(b".smudge"));
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            names.insert(std::str::from_utf8(name).ok()?.to_owned());
         }
     }
     let mut disable = Vec::with_capacity(names.len() * 8);
@@ -4379,7 +4632,11 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         config_program: true,
         fsmonitor_enabled: true,
     };
-    let Some(config_program) = repo_config_programs(cwd) else {
+    // Every setting git reads here, read once for all three questions below.
+    let Some(entries) = git_config::entries(cwd, false) else {
+        return unknown;
+    };
+    let Some(config_program) = repo_config_programs(&entries) else {
         return unknown;
     };
     let mut found = GitPrograms {
@@ -4388,38 +4645,17 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         config_program,
         fsmonitor_enabled: false,
     };
-    let Some((code, stdout)) = git_output(
-        cwd,
-        &[
-            "config",
-            "--includes",
-            "--show-scope",
-            "--null",
-            "--get-regexp",
-            r"^(diff|filter)\.|^core\.fsmonitor$",
-        ],
-        &[0, 1],
-    ) else {
-        return unknown;
-    };
-    if code == 1 {
-        // None of these settings.
-        return found;
-    }
     let mut filters = Vec::new();
-    // Each entry is `scope\0key\nvalue\0` (or `scope\0key\0` with no value): a name can't
-    // hide behind a blank. Git gives the section and the name in lower case, a driver's name
-    // as written.
-    let mut fields = stdout.split(|b| *b == 0);
-    while let Some(scope) = fields.next() {
-        if scope.is_empty() {
-            continue;
-        }
-        let Some(Ok(entry)) = fields.next().map(std::str::from_utf8) else {
+    // `^(diff|filter)\.|^core\.fsmonitor$`, in git's order. Git gives the section and the
+    // name in lower case, a driver's name as written; a name can't hide behind a blank.
+    for e in entries.iter().filter(|e| {
+        e.key.starts_with(b"diff.") || e.key.starts_with(b"filter.") || e.key == b"core.fsmonitor"
+    }) {
+        let (Ok(key), Ok(value)) = (std::str::from_utf8(&e.key), std::str::from_utf8(&e.value))
+        else {
             return unknown;
         };
-        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-        if cfg!(windows) && git_for_windows_default(scope, key, value) {
+        if cfg!(windows) && git_for_windows_default(e.scope.as_bytes(), key, value) {
             continue;
         }
         if key.starts_with("diff.") {
@@ -4467,32 +4703,41 @@ fn git_for_windows_default(scope: &[u8], key: &str, value: &str) -> bool {
 /// names a program git may start for a command that changes the repository or talks to a
 /// remote ([`names_program`]). The person's global and system config, and Tamma's own
 /// environment, are theirs. `None` when git can't tell.
-fn repo_config_programs(cwd: &Path) -> Option<bool> {
-    let (code, stdout) = git_output(
-        cwd,
-        &[
-            "config",
-            "--includes",
-            "--show-scope",
-            "--null",
-            "--get-regexp",
-            r"^(merge|gpg|credential|remote|protocol|difftool|mergetool|trailer|sendemail|uploadpack|ssh|sequence)\.|^core\.(sshcommand|editor|askpass|gitproxy|alternaterefscommand|hookspath)$",
-        ],
-        &[0, 1],
-    )?;
-    if code == 1 {
-        return Some(false);
-    }
-    // Each entry is `scope\0key\nvalue\0`.
-    let mut fields = stdout.split(|b| *b == 0);
+fn repo_config_programs(entries: &[git_config::Entry]) -> Option<bool> {
+    const SECTIONS: &[&[u8]] = &[
+        b"merge",
+        b"gpg",
+        b"credential",
+        b"remote",
+        b"protocol",
+        b"difftool",
+        b"mergetool",
+        b"trailer",
+        b"sendemail",
+        b"uploadpack",
+        b"ssh",
+        b"sequence",
+    ];
+    const CORE: &[&[u8]] = &[
+        b"core.sshcommand",
+        b"core.editor",
+        b"core.askpass",
+        b"core.gitproxy",
+        b"core.alternaterefscommand",
+        b"core.hookspath",
+    ];
+    // `^(merge|gpg|...|sequence)\.|^core\.(sshcommand|...|hookspath)$`
+    let matches = |key: &[u8]| {
+        CORE.contains(&key)
+            || SECTIONS
+                .iter()
+                .any(|s| key.strip_prefix(*s).is_some_and(|r| r.starts_with(b".")))
+    };
     let mut named = false;
-    while let Some(scope) = fields.next() {
-        if scope.is_empty() {
-            continue;
-        }
-        let entry = std::str::from_utf8(fields.next()?).ok()?;
-        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-        if matches!(scope, b"local" | b"worktree") {
+    for e in entries.iter().filter(|e| matches(&e.key)) {
+        let key = std::str::from_utf8(&e.key).ok()?;
+        let value = std::str::from_utf8(&e.value).ok()?;
+        if matches!(&*e.scope, "local" | "worktree") {
             named |= names_program(key, value.trim());
         }
     }
@@ -4670,6 +4915,43 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
     Some(false)
 }
 
+/// The read actions a judge's allow may be remembered for (Layer 3), as sets the model's list
+/// names: nothing that writes, deletes, runs a program, reaches a host or costs money.
+pub(crate) const JUDGE_MEMORY_ACTIONS: &[&[&str]] =
+    &[&["fs.read"], &["git.read"], &["fs.read", "git.read"]];
+
+/// A call's Layer-3 shape ([`ReadPolicy::judge_shape`]): its keys, one for each set of read
+/// actions in [`JUDGE_MEMORY_ACTIONS`], and the run's files it names, in order.
+#[derive(Debug, Clone)]
+pub(crate) struct JudgeShape {
+    pub paths: Vec<String>,
+    keys: Vec<tamma_decide::approval_memory::ShapeKey>,
+}
+
+impl JudgeShape {
+    /// Each key with the read actions it stands for.
+    pub fn keys(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &'static [&'static str],
+            &tamma_decide::approval_memory::ShapeKey,
+        ),
+    > {
+        JUDGE_MEMORY_ACTIONS.iter().copied().zip(&self.keys)
+    }
+
+    /// The key for the actions a judge's allow named, when they are one of the read sets.
+    pub fn key_for(&self, actions: &[String]) -> Option<&tamma_decide::approval_memory::ShapeKey> {
+        let mut named = actions.iter().map(String::as_str).collect::<Vec<_>>();
+        named.sort_unstable();
+        named.dedup();
+        self.keys()
+            .find(|(set, _)| *set == named.as_slice())
+            .map(|(_, key)| key)
+    }
+}
+
 /// What a read-only command may name besides paths inside the turn's root.
 struct Readable<'a> {
     /// Canonical read roots.
@@ -4677,6 +4959,8 @@ struct Readable<'a> {
     revisions: &'a [String],
     /// The programs git may start, per folder, read once per check.
     git: std::cell::RefCell<BTreeMap<PathBuf, GitPrograms>>,
+    /// Whether a commit is in `HEAD`'s history, per folder and commit, read once per check.
+    ancestry: std::cell::RefCell<BTreeMap<(PathBuf, String), bool>>,
 }
 
 impl<'a> Readable<'a> {
@@ -4685,6 +4969,7 @@ impl<'a> Readable<'a> {
             roots,
             revisions,
             git: Default::default(),
+            ancestry: Default::default(),
         }
     }
 
@@ -4703,10 +4988,12 @@ impl<'a> Readable<'a> {
     }
 
     /// `HEAD`, an ancestor of it by `~`/`^` steps (`HEAD~1`, `HEAD^2`: history a plain
-    /// `git log` already reads), or one of the run's commits by its id: in full, or a short id
-    /// of at least 7 digits that git in `cwd` resolves to that same commit. A branch or tag
-    /// named like the short id wins over the id in git, so the short id is asked of git, not
-    /// matched against the run's ids by hand.
+    /// `git log` already reads), or a commit by its id: in full, or a short id of at least 7
+    /// digits that git in `cwd` resolves to that same commit. The id must name one of the run's
+    /// commits, or a commit in `HEAD`'s own history (the run's base and the checkpoints it made
+    /// since: history `git log` already reads, as `HEAD~n` is). A branch or tag named like the
+    /// short id wins over the id in git, so the short id is asked of git, not matched against
+    /// the run's ids by hand, and the commit git resolves is the one checked.
     fn commit(&self, arg: &str, cwd: &Path) -> bool {
         if head_relative(arg) {
             return true;
@@ -4732,14 +5019,26 @@ impl<'a> Readable<'a> {
         };
         let resolved = String::from_utf8_lossy(&out);
         let resolved = resolved.trim();
-        resolved.len() > arg.len()
+        let names_itself = resolved.len() >= arg.len()
+            && resolved.bytes().all(|b| b.is_ascii_hexdigit())
             && resolved
                 .get(..arg.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(arg))
-            && self
+                .is_some_and(|p| p.eq_ignore_ascii_case(arg));
+        names_itself
+            && (self
                 .revisions
                 .iter()
                 .any(|k| k.eq_ignore_ascii_case(resolved))
+                || self.in_head_history(cwd, resolved))
+    }
+
+    /// [`in_head_history`], asked of git once per folder and commit for this check.
+    fn in_head_history(&self, cwd: &Path, oid: &str) -> bool {
+        *self
+            .ancestry
+            .borrow_mut()
+            .entry((cwd.to_owned(), oid.to_ascii_lowercase()))
+            .or_insert_with(|| in_head_history(cwd, oid))
     }
 
     /// A range of the run's commits: `a..b` or `a...b`.
@@ -4772,8 +5071,15 @@ impl<'a> Readable<'a> {
                 "--no-textconv" => no_conv = true,
                 "--stat" | "--oneline" | "--name-only" | "--name-status" | "--short"
                 | "--numstat" | "--shortstat" | "--no-color" | "-p" | "--patch" => {}
+                // Read-only display: an exit status for "changed or not", no patch, a summary,
+                // whitespace, ids. None names a file git writes or a program it starts.
+                a if READ_ONLY_DISPLAY.contains(&a) => {}
                 a if a.strip_prefix('-').is_some_and(decimal)
-                    || a.strip_prefix("--max-count=").is_some_and(decimal) => {}
+                    || a.strip_prefix("--max-count=").is_some_and(decimal)
+                    || a.strip_prefix("--stat=").is_some_and(stat_widths)
+                    || a.strip_prefix("-U").is_some_and(decimal)
+                    || a.strip_prefix("--unified=").is_some_and(decimal)
+                    || display_format(a) => {}
                 "--cached" | "--staged" if sub == "diff" => {}
                 a if self.commit(a, cwd) => commits += 1,
                 a if self.range(a, cwd) => ranges += 1,
@@ -4789,7 +5095,8 @@ impl<'a> Readable<'a> {
             }
         }
         let commits_ok = match sub {
-            "log" => ranges == 1 && commits == 0,
+            // One range of commits, or the history of one commit (`git log -1 <id>`).
+            "log" => (ranges == 1 && commits == 0) || (ranges == 0 && commits == 1),
             "show" => ranges == 0 && commits <= 1 && (objects == 0 || paths.is_empty()),
             _ => (ranges == 1 && commits == 0) || (ranges == 0 && commits <= 2),
         };
@@ -4801,6 +5108,65 @@ impl<'a> Readable<'a> {
                 .all(|p| !p.starts_with('-') && !p.starts_with(':') && contained(root, cwd, p))
             && !programs.other
     }
+}
+
+/// Options of `git diff`, `show` and `log` that only change what is shown, beside the list in
+/// [`Readable::git_read`]: `--quiet` and `--exit-code` say whether anything changed, `-s` and
+/// `--no-patch` drop the patch. None writes a file (`--output` is not here), starts a program
+/// or reads another place.
+const READ_ONLY_DISPLAY: &[&str] = &[
+    "--quiet",
+    "--exit-code",
+    "-s",
+    "--no-patch",
+    "--summary",
+    "--raw",
+    "-w",
+    "-b",
+    "--ignore-all-space",
+    "--ignore-space-change",
+    "--ignore-blank-lines",
+    "--abbrev-commit",
+    "--no-abbrev-commit",
+    "--color=never",
+    "--no-renames",
+    "--first-parent",
+    "--reverse",
+];
+
+/// `--stat=<width>[,<name-width>[,<count>]]`.
+fn stat_widths(v: &str) -> bool {
+    v.split(',').all(decimal)
+}
+
+/// `--format=<format>`, `--pretty=<name or format>`: how each commit is printed. A format
+/// prints fields of the commit (`%h`, `%s`, `%ci`) and nothing else.
+fn display_format(a: &str) -> bool {
+    a.strip_prefix("--format=")
+        .or_else(|| a.strip_prefix("--pretty="))
+        .is_some()
+}
+
+/// Whether commit `oid` (a full id git resolved) is `HEAD` or one of its ancestors in `cwd`'s
+/// repository: history `git log` there already reads. Asked as every preflight is (the
+/// environment's `GIT_*` overrides scrubbed, no optional lock, no fsmonitor).
+fn in_head_history(cwd: &Path, oid: &str) -> bool {
+    !oid.is_empty()
+        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+        && git_preflight_output(
+            cwd,
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "merge-base",
+                "--is-ancestor",
+                oid,
+                "HEAD",
+            ],
+            &[0],
+        )
+        .is_some()
 }
 
 /// The `<path>` of a `git show <commit>:<path>`: one file of the commit, inside the checkout.
@@ -6553,21 +6919,14 @@ mod tests {
             worktree_edits: true,
             ..ReadPolicy::default()
         };
-        // The shell reader reads a process substitution as the pipe path `/dev/fd/63`, which
-        // the program opens: outside the project on macOS (`OutsideProject`), and on Linux,
-        // where `/dev/fd` links to `/proc/self/fd`, under `/proc`, which always asks
-        // (`AlwaysAsk`). Never remembered either way.
-        const PIPE: NotRememberable = if cfg!(target_os = "linux") {
-            NotRememberable::AlwaysAsk
-        } else {
-            NotRememberable::OutsideProject
-        };
+        // A process substitution's pipe (`diff <(ls) <(ls a)`, read as `/dev/fd/63`) is no file
+        // a read-only program opens outside the project since gridcalc v0.1.54 ask 8: the
+        // commands inside are read on their own, so the line is read whole.
         for (c, why) in [
             ("eval \"$x\"", NotRememberable::AlwaysAsk),
             ("sh -c \"$X\"", NotRememberable::AlwaysAsk),
             ("$CMD a", NotRememberable::AlwaysAsk),
             ("cat <(ls) > /tmp/x", NotRememberable::AlwaysAsk),
-            ("diff <(ls) <(ls a)", PIPE),
             ("ls `pwd`", NotRememberable::AlwaysAsk),
         ] {
             let r = ApprovalRequest {
@@ -7471,7 +7830,9 @@ mod tests {
             // A line break inside a word is not flattened (#320 review): it asks.
             ("npm test 2>&1 | grep -E \"^ok\nrm -rf src\"", none),
             (r#"npm test 2>&1 | grep -E "^ok" | sh"#, none),
-            ("npm test 2>&1 | grep -f patterns", none),
+            // `-f` reads its patterns from a project file: a filter like `-e` (gridcalc v0.1.54
+            // ask 48).
+            ("npm test 2>&1 | grep -f patterns", checks),
             ("npm test 2>&1 | grep -E", none),
             (r#"npm test && rm "README.md""#, edit),
             // A subshell of plain parts is read as those parts: the same as the line above.
@@ -7559,7 +7920,6 @@ mod tests {
             format!(r#"cd {outside} && ls && grep -n -i -A3 "a\|b" README.md | head -60"#),
             r#"node -e "console.log(1)"; sed -n 1,50p README.md"#.into(),
             r#"grep -A "x" README.md"#.into(),
-            r#"grep -A3 -f patterns README.md"#.into(),
             r#"grep -A1e3 "x" README.md"#.into(),
             // rg takes a replacement after -r and its own context syntax: not read here.
             r#"rg -r x "a" README.md"#.into(),
@@ -9715,6 +10075,8 @@ mod heredoc_data_353 {
         assert!(command_list("cat a", false).is_none());
     }
 }
+
+pub(crate) mod git_config;
 
 #[cfg(all(test, unix))]
 mod mounted_path_tests;
