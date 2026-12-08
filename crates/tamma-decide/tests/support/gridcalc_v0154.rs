@@ -123,7 +123,8 @@ impl Layout {
     }
 
     pub fn line(&self, ask: &str) -> String {
-        ask.replace("{WT}", &self.wt.to_string_lossy())
+        // Spelled with `/`: the asks hold it unquoted, where bash reads a `\` as an escape.
+        ask.replace("{WT}", &self.wt.to_string_lossy().replace('\\', "/"))
             .replace("{BASE}", &self.base)
             .replace("{SHORT}", &self.base[..7])
     }

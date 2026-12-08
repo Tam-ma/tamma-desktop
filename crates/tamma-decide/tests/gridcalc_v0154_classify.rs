@@ -26,12 +26,41 @@ fn parts(c: &Classification) -> Vec<String> {
 #[track_caller]
 fn within_dial(l: &Layout, n: u8, ask: &str) {
     let c = l.classify(ask, true);
+    within_dial_or_floored(&c, &format!("ask {n}"));
+}
+
+/// Whether each part above the dial is one the verified sandbox lifts only on macOS and Linux
+/// (the matcher's `s1_confined_by_sandbox`): the write-then-read floor, a `cd` after a part
+/// that ran code (read as a script), and `tar` extracting into scratch (an archive that may
+/// hold links).
+fn held_only_by_the_confined_floors(c: &Classification) -> bool {
+    c.part_decisions.iter().filter(|p| p.level > 75).all(|p| {
+        p.reason == "map.s1_write_then_read"
+            || (p.command == "<script>" && p.reason == "rule")
+            || (p.command == "tar" && p.reason == "map.raised")
+    })
+}
+
+/// Runs within the dial (75). Off macOS and Linux the verified sandbox does not lift the floors
+/// it lifts there, so a line may still ask, but only for those floors.
+#[track_caller]
+fn within_dial_or_floored(c: &Classification, what: &str) {
+    if !CONFINED && c.level > 75 {
+        assert!(
+            held_only_by_the_confined_floors(c),
+            "{what}: asks for more than the write-then-read floor: {} {} {:?}",
+            c.action_id,
+            c.level,
+            parts(c)
+        );
+        return;
+    }
     assert!(
         c.level <= 75,
-        "ask {n}: {} {} {:?}",
+        "{what}: {} {} {:?}",
         c.action_id,
         c.level,
-        parts(&c)
+        parts(c)
     );
 }
 
@@ -339,13 +368,7 @@ fn asks_17_19_a_method_named_keys_is_no_governance_change() {
 #[track_caller]
 fn runs(l: &Layout, line: &str) {
     let c = l.classify_in(&l.git_ctx(true), line);
-    assert!(
-        c.level <= 75,
-        "{line}: {} {} {:?}",
-        c.action_id,
-        c.level,
-        parts(&c)
-    );
+    within_dial_or_floored(&c, line);
 }
 
 /// Asks 22, 44, 45, 49, 58, 64-66: `printf '%s' "$d"` printed a substitution's output and was
@@ -364,13 +387,7 @@ fn asks_22_44_45_49_64_65_66_printf_after_a_literal_format_prints_data() {
         (66, more::ASK66),
     ] {
         let c = l.classify_in(&l.git_ctx(true), ask);
-        assert!(
-            c.level <= 75,
-            "ask {n}: {} {} {:?}",
-            c.action_id,
-            c.level,
-            parts(&c)
-        );
+        within_dial_or_floored(&c, &format!("ask {n}"));
     }
     runs(&l, "d=$(cat src/ops.js); printf '%s' \"$d\" | grep -c x");
     let ctx = l.git_ctx(true);
@@ -655,6 +672,10 @@ fn asks_50_to_56_62_history_reads_by_short_id() {
         "git rev-parse $(rm -rf ~)",
         "git diff $(git rev-parse HEAD; rm -rf ~) HEAD",
         "git diff $(git rev-parse --all) HEAD -- /etc/passwd",
+        // The path a pathspec leaves out is still judged as a path.
+        "git diff --stat HEAD -- ':!../../../../etc/passwd'",
+        "git diff --stat HEAD -- ':!'",
+        "git diff --stat HEAD -- ':^.git/config'",
     ] {
         asks(&l, &ctx, line);
     }
@@ -664,7 +685,8 @@ fn asks_50_to_56_62_history_reads_by_short_id() {
 /// no part `ACTION.MISSING`, `shell.opaque`, `governance.change` or `net.request.internal`, and
 /// every plain read (`fs.read`, `git.read`) at level 0. Ask 38 alone still asks (see above).
 /// Asks 12, 18, 21, 24, 30, 31, 37, 41, 69 stop their server with `kill`, which only the macOS
-/// sandbox confines.
+/// sandbox confines. Off macOS and Linux an ask may still be held by the floors only the
+/// sandbox there lifts.
 #[test]
 fn all_69_asks_classify_to_their_real_actions() {
     let l = layout();
@@ -695,7 +717,9 @@ fn all_69_asks_classify_to_their_real_actions() {
             })
             .map(|p| format!("{}:{}={}({})", p.command, p.action_id, p.level, p.reason))
             .collect();
-        if c.level > 75 || !wrong.is_empty() {
+        // Off macOS and Linux the floors the sandbox lifts there stay: a line may ask for them.
+        let floored = !CONFINED && held_only_by_the_confined_floors(&c);
+        if (c.level > 75 && !floored) || !wrong.is_empty() {
             bad.push(format!(
                 "ask {n}: {} {} {wrong:?} {:?}",
                 c.action_id,

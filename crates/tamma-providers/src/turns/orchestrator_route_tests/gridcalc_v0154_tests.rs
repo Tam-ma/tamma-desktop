@@ -156,7 +156,8 @@ impl Gridcalc {
 
     fn line(&self, ask: &str) -> String {
         let mut line = ask
-            .replace("{WT}", &self.worktree.to_string_lossy())
+            // Spelled with `/`: the asks hold it unquoted, where bash reads a `\` as an escape.
+            .replace("{WT}", &self.worktree.to_string_lossy().replace('\\', "/"))
             .replace("{BASE}", &self.base)
             .replace("{SHORT}", &self.base[..7]);
         for (recorded, here) in &self.checkpoints {
@@ -516,13 +517,20 @@ fn a_read_only_step_never_answers_a_project_write_by_perl_or_a_request() {
         }
     }
     // The gridcalc shapes, a read of the line's own server into scratch or nowhere, stay the
-    // Orchestrator's own answer.
+    // Orchestrator's own answer. Only the macOS and Linux sandboxes lift the write-then-read
+    // floor (the matcher's `s1_confined_by_sandbox`): elsewhere the floor holds the line, and it
+    // is not the Orchestrator's to answer by rule.
+    let lifted = cfg!(any(target_os = "macos", target_os = "linux"));
     for line in [
         "PORT=4791 node src/server.js > \"$TMPDIR/s.log\" 2>&1 & curl -s -o \"$TMPDIR/i.html\" http://127.0.0.1:4791/",
         "PORT=4791 node src/server.js > \"$TMPDIR/s.log\" 2>&1 & curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4791/",
     ] {
         let req = bash("ro", &g.line(line));
         let answer = with_scratch.read_only_step_answer(Some(&g.worktree), &req);
+        if !lifted {
+            assert_eq!(answer, None, "{line}");
+            continue;
+        }
         assert!(
             matches!(
                 answer,

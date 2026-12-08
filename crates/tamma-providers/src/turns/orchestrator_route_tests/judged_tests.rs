@@ -329,7 +329,10 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
         "{}",
         seen[0].prompt
     );
-    // Write then read, in the verified sandbox: the rules run it, the judge is not asked.
+    // Write then read, in the verified sandbox: the rules run it, the judge is not asked. Only
+    // the macOS and Linux sandboxes lift the write-then-read floor (the matcher's
+    // `s1_confined_by_sandbox`): elsewhere the floor holds it, an unclear ask the judge maps.
+    let floored = !cfg!(any(target_os = "macos", target_os = "linux"));
     drop(seen);
     let (turn, decision, _) = ask_in(
         &run,
@@ -342,7 +345,7 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
     assert!(!carded(&turn, "wtr"));
     assert_eq!(
         judge.calls(),
-        4,
+        4 + usize::from(floored),
         "the judge was asked about a sandboxed write then read"
     );
 }
@@ -482,18 +485,28 @@ fn an_unclear_ask_that_is_also_out_of_scope_goes_to_the_person() {
         .replace('\\', "/");
     let tests_into_scratch = format!("npm run test > {out} 2>&1; echo done; grep x {out}");
     // Only the verified macOS and Linux sandboxes lift the write-then-read floor (the matcher's
-    // `s1_confined_by_sandbox`). Elsewhere the tests' output read back stays floored above the
-    // dial, a guard the person answers.
+    // `s1_confined_by_sandbox`). Elsewhere a line that reads back what it wrote stays floored,
+    // and the person answers it: the write into the project above the dial, the tests' output
+    // read back from the temp folder once the judge's list leaves out what it reads.
     let lifted = cfg!(any(target_os = "macos", target_os = "linux"));
-    let mut rows = vec![(WRITE_THEN_READ.to_owned(), false)];
-    if lifted {
-        rows.push((tests_into_scratch.clone(), true));
-    } else {
-        let req = bash("floored", &tests_into_scratch);
-        let (_, decision, a) = ask_in(&run, "wf-floored", "verify", false, &req);
+    let mut rows = Vec::new();
+    for (i, (command, allowed, floored_rule)) in [
+        (WRITE_THEN_READ.to_owned(), false, "above_dial"),
+        (tests_into_scratch, true, "unclear"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if lifted {
+            rows.push((command, allowed));
+            continue;
+        }
+        let req = bash(&format!("floored-{i}"), &command);
+        let (_, decision, a) = ask_in(&run, &format!("wf-floored-{i}"), "verify", false, &req);
         assert!(!decision.is_allow(), "{a}");
         assert_eq!(a["guard"], "out_of_scope", "{a}");
         assert_eq!(a["routing"]["to"], "person", "{a}");
+        assert_eq!(a["routing"]["rule"], floored_rule, "{a}");
     }
     for (i, (command, allowed)) in rows.into_iter().enumerate() {
         let req = bash(&format!("rule-{i}"), &command);
@@ -514,7 +527,7 @@ fn an_unclear_ask_that_is_also_out_of_scope_goes_to_the_person() {
         assert_eq!(a["routing"]["rule"], "unclear", "{a}");
         assert_eq!(a["routing"]["kind"], "unseeable_value", "{a}");
     }
-    assert_eq!(judge.calls(), 0);
+    assert_eq!(judge.calls(), usize::from(!lifted));
 }
 
 /// The twelve v0.1.46 roombook asks the measurement classed as unclear, replayed through the

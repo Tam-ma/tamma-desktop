@@ -13978,6 +13978,22 @@ fn unknown_value_picks_action(
     }
 }
 
+/// The path a pathspec with git's short exclude magic names (`:!x`, `:^x`, `:!:x`): git leaves
+/// it out of the command, and it is judged as that path. Any other spelling, other magic
+/// (`:/x`, `:(top)x`) included, is judged as written. Read as a literal name, `:!test/x` is a
+/// folder named `:!test`, which Windows can't place (a `:` names a stream).
+fn pathspec_excluded_path(value: &str) -> &str {
+    let Some(rest) = value.strip_prefix(':') else {
+        return value;
+    };
+    let magic = rest.find(|c| !matches!(c, '!' | '^')).unwrap_or(rest.len());
+    if magic == 0 {
+        return value;
+    }
+    let path = &rest[magic..];
+    path.strip_prefix(':').unwrap_or(path)
+}
+
 struct MatcherFormHost<'a> {
     matrix: &'a ActionMatrix,
     eff_ctx: &'a MatchContext,
@@ -14108,7 +14124,9 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     .iter()
                     .all(|rp| !targets_repo_data(rp, self.eff_ctx))
             }
-            ArgKind::GitPathInRepo => self.validate_path_in_project(value, true, false, read_only),
+            ArgKind::GitPathInRepo => {
+                self.validate_path_in_project(pathspec_excluded_path(value), true, false, read_only)
+            }
             ArgKind::ExistingWorktreePath => {
                 self.validate_path_in_project(value, true, false, read_only)
                     && is_unambiguous_existing_worktree_path(value, self.eff_ctx)
@@ -21340,6 +21358,57 @@ mod tests {
             ])
             .with_preview_commands(vec![vec!["npm".into(), "run".into(), "dev".into()]])
             .with_log_fallbacks(false)
+    }
+
+    /// A name with a hidden direction mark (U+202E) is a plain name in the run, on every OS:
+    /// `ls '\u{202e}x'` is the read `ls x` is. The model is not shown such a call (the
+    /// Orchestrator withholds it), but the rules read it as written. On failure each step of
+    /// the path check is shown.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_name_with_a_direction_mark_is_a_plain_name_in_the_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let ctx = MatchContext::for_run(&root);
+        let map = CommandMap::builtin_ref();
+        for name in ["x", "\u{202e}x"] {
+            let cls = classify_call_with_map(
+                shipped_matrix(),
+                &ctx,
+                &ToolCall::Bash {
+                    command: format!("ls '{name}'"),
+                },
+                map,
+                &ShippedLevels,
+            );
+            let steps = || {
+                let ctx = MatchContext::for_run(&root);
+                let cwd = ctx.cwd.clone();
+                resolve_logical_paths_ctx(name, cwd.as_deref(), &ctx)
+                    .iter()
+                    .map(|rp| {
+                        format!(
+                            "path {:?} raw {:?} unplaceable {} scope {:?} canon {:?} state {} \
+                             read {}",
+                            rp.path,
+                            rp.raw_joined,
+                            rp.unplaceable,
+                            infer_path_scope(rp, &ctx),
+                            canonicalize_with_suffix(&rp.raw_joined, &ctx),
+                            path_is_inside_state_root(rp, None, &ctx),
+                            classify_read(shipped_matrix(), &ctx, name, &ShippedLevels).level,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                (cls.action_id.as_str(), cls.level),
+                ("fs.read", 0),
+                "{name:?} in {root:?} (cwd {:?}): {:?}",
+                ctx.cwd,
+                steps()
+            );
+        }
     }
 
     #[test]

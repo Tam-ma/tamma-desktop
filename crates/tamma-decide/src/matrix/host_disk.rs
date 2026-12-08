@@ -52,12 +52,18 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
     std::fs::metadata(path)
 }
 
-/// `std::fs::symlink_metadata`; offline, no path exists.
+/// `std::fs::symlink_metadata`; offline, no path exists. Looked at once per decision
+/// ([`tamma_core::paths::looked_once`]): one approval's checks ask the same few paths many
+/// times, and on Windows each look costs far more than the check around it.
 pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
     if offline() {
         return absent();
     }
-    std::fs::symlink_metadata(path)
+    let path = path.as_ref();
+    tamma_core::paths::looked_once("symlink_metadata", path, || {
+        std::fs::symlink_metadata(path).map_err(|e| (e.kind(), e.to_string()))
+    })
+    .map_err(|(kind, text)| io::Error::new(kind, text))
 }
 
 /// `std::fs::read_dir`; offline, no folder exists.

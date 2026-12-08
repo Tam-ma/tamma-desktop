@@ -345,8 +345,9 @@ fn git_reads_past_the_run_are_still_held() {
 fn a_read_only_steps_unread_ask_goes_to_the_judge_first() {
     let g = GitRun::new();
     {
+        // Unquoted below, so written with `/`: bash reads a `\` there as an escape.
         let out = g.run.scratch_path().join("n.txt");
-        let out = out.to_str().unwrap();
+        let out = &out.to_str().unwrap().replace('\\', "/");
         let req = bash(
             "seq-8298-node",
             &format!("node src/cli.js > {out}; cat {out} | head"),
@@ -359,12 +360,21 @@ fn a_read_only_steps_unread_ask_goes_to_the_judge_first() {
             &req,
         );
         let a = audits.last().unwrap();
-        assert_eq!(a["routing"]["rule"], "read_only_step", "{a:#}");
-        assert_eq!(decision, ApprovalDecision::AllowOnce, "{a:#}");
-        assert!(!carded, "{a:#}");
+        // Only the macOS and Linux sandboxes lift the write-then-read floor (the matcher's
+        // `s1_confined_by_sandbox`). Elsewhere the line is still unclear, and with no judge
+        // attached the person answers it.
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert_eq!(a["routing"]["rule"], "read_only_step", "{a:#}");
+            assert_eq!(decision, ApprovalDecision::AllowOnce, "{a:#}");
+            assert!(!carded, "{a:#}");
+        } else {
+            assert_eq!(a["routing"]["rule"], "unclear", "{a:#}");
+            assert_eq!(a["routing"]["to"], "person", "{a:#}");
+            assert_ne!(decision, ApprovalDecision::AllowOnce, "{a:#}");
+        }
     }
     let out = g.run.scratch_path().join("o.txt");
-    let out = out.to_str().unwrap();
+    let out = &out.to_str().unwrap().replace('\\', "/");
     let list = format!(
         r#"{{"parts":[{{"part":1,"actions":[{{"action":"fs.read","paths":["src/cli.js","{out}"]}}]}}]}}"#
     );
