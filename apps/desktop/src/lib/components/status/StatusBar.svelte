@@ -96,7 +96,9 @@
   // #590: answered approvals the store has not taken yet; it goes once Tamma has written them.
   const recordsDetail = $derived(approvalRecords.waiting === null
     ? i18n.t("status.approvalRecords.detail")
-    : i18n.t("status.approvalRecords.detailCount", { count: approvalRecords.waiting }));
+    : approvalRecords.waiting === 1
+      ? i18n.t("status.approvalRecords.detailOne")
+      : i18n.t("status.approvalRecords.detailCount", { count: approvalRecords.waiting }));
 
   function toggleLocale(): void {
     i18n.setLocale(i18n.locale === "en" ? "ar" : "en");
@@ -147,7 +149,7 @@
   <ProviderHealth />
 
   {#if approvalRecords.pending}
-    <span role="status" class="flex h-6 items-center gap-1 px-2 font-medium text-warn" data-testid="status-approval-records" title={recordsDetail}>
+    <span role="status" class="flex h-6 shrink-0 items-center gap-1 whitespace-nowrap px-2 font-medium text-warn" data-testid="status-approval-records" title={recordsDetail}>
       <Icon name="alert" size={13} />{i18n.t("status.approvalRecords.label")}<span class="sr-only">{recordsDetail}</span>
     </span>
   {/if}

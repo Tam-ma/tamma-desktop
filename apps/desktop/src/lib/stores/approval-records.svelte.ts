@@ -40,11 +40,14 @@ class ApprovalRecords {
   waiting = $state<number | null>(null);
 
   private reschedule: ((ms: number) => void) | null = null;
+  /** Bumped by each live `store_write_failed`: a check answered from before one is stale. */
+  private eventSeq = 0;
 
   /** Live turn events: a `store_write_failed` shows the warning now and checks again soon. */
   noteTurnEvents(events: readonly TurnStreamEvent[]): void {
     const failed = events.filter((e) => e.storeWriteFailed).at(-1)?.storeWriteFailed;
     if (!failed) return;
+    this.eventSeq += 1;
     this.pending = true;
     this.waiting = failed.waiting > 0 ? failed.waiting : null;
     this.reschedule?.(AFTER_EVENT_CHECK_MS);
@@ -75,14 +78,20 @@ class ApprovalRecords {
     const run = async () => {
       if (stopped || running) return;
       running = true;
+      const seq = this.eventSeq;
+      let stale = false;
       try {
         const answer = await check();
-        if (!stopped) this.applyHealth(answer);
+        // A live event came while this check was out: its answer may predate the failure,
+        // so it neither clears the warning nor delays the check the event asked for.
+        stale = this.eventSeq !== seq;
+        if (!stopped && !stale) this.applyHealth(answer);
       } catch {
         // An engine without the check, or a dropped link: try again on the next round.
+        stale = this.eventSeq !== seq;
       } finally {
         running = false;
-        schedule(this.pending ? TROUBLE_CHECK_MS : QUIET_CHECK_MS);
+        schedule(stale ? AFTER_EVENT_CHECK_MS : this.pending ? TROUBLE_CHECK_MS : QUIET_CHECK_MS);
       }
     };
     this.reschedule = schedule;

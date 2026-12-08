@@ -534,6 +534,7 @@ export const ar: Record<MessageKey, string> = {
   "status.recovered": "عاد إلى {to}",
   "status.approvalRecords.label": "موافقات لم تُحفظ بعد",
   "status.approvalRecords.detail": "بعض الموافقات التي أجبت عنها لم تُحفظ بعد. يحتفظ بها Tamma ويواصل المحاولة، ويختفي هذا التنبيه بعد حفظها.",
+  "status.approvalRecords.detailOne": "موافقة واحدة أجبت عنها لم تُحفظ بعد. يحتفظ بها Tamma ويواصل المحاولة، ويختفي هذا التنبيه بعد حفظها.",
   "status.approvalRecords.detailCount": "{count} من الموافقات التي أجبت عنها لم تُحفظ بعد. يحتفظ بها Tamma ويواصل المحاولة، ويختفي هذا التنبيه بعد حفظها.",
   "providerHealth.label.ok": "المزوّدون: كلها جاهزة",
   "providerHealth.label.issues": "المزوّدون: {count} تحتاج انتباهك",

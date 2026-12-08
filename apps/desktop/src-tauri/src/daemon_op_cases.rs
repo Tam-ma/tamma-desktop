@@ -146,7 +146,7 @@ cases! {
     OrcSteerMirror "orc_steer_mirror" => "orc.steer_mirror", r#"{"project_id":"p","sub_thread_id":"t","text":"hi"}"#
         => r#"{"project_id":"p","sub_thread_id":"t","text":"hi","command_id":"<uuid>"}"#;
     ProviderTurnList "provider_turn_list" => "provider.turn.list", "{}";
-    DaemonHealthCheck "daemon_health_check" => "daemon.health.check", "{}";
+    DaemonHealthCheck "daemon_health_check" => "daemon.health.check", "{}" => r#"{"quiet":true}"#;
     ActivityList "activity_list" => "activity.list", r#"{"project_id":"p"}"#;
     ActivityUpdates "activity_updates" => "activity.updates", r#"{"project_id":"p","after_seq":"0"}"#;
     ActivityReplay "activity_replay" => "activity.replay", r#"{"project_id":"p","run_id":"r"}"#;

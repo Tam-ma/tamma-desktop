@@ -138,6 +138,34 @@ describe("approval records not saved (#590)", () => {
     expect(approvalRecords.pending).toBe(false);
     stop();
   });
+
+  it("does not let a check answered before a live event clear it or delay the next check", async () => {
+    vi.useFakeTimers();
+    let release: (answer: unknown) => void = () => {};
+    let calls = 0;
+    const check = () => {
+      calls += 1;
+      return calls === 1 ? Promise.resolve(healthy) : new Promise<unknown>((r) => (release = r));
+    };
+    const stop = approvalRecords.watch(check);
+    await vi.advanceTimersByTimeAsync(0);
+    // The quiet round starts a check; the store fails while it is out.
+    await vi.advanceTimersByTimeAsync(QUIET_CHECK_MS);
+    expect(calls).toBe(2);
+    approvalRecords.noteTurnEvents(storeFailedPage(2).events);
+    // The old check answers "healthy": stale, so the warning stays...
+    release(healthy);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(approvalRecords.pending).toBe(true);
+    expect(approvalRecords.waiting).toBe(2);
+    // ...and the next check comes after the event's short delay, not the quiet interval.
+    await vi.advanceTimersByTimeAsync(AFTER_EVENT_CHECK_MS);
+    expect(calls).toBe(3);
+    release(failing(2));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(approvalRecords.pending).toBe(true);
+    stop();
+  });
 });
 
 describe("status bar warning (#590)", () => {
@@ -161,6 +189,13 @@ describe("status bar warning (#590)", () => {
     approvalRecords.applyHealth(healthy);
     flushSync();
     expect(screen.queryByTestId("status-approval-records")).toBeNull();
+  });
+
+  it("says one record in the singular", () => {
+    render(StatusBar);
+    approvalRecords.applyHealth(failing(1));
+    flushSync();
+    expect(screen.getByTestId("status-approval-records")).toHaveAttribute("title", "1 answered approval isn't saved yet. Tamma keeps it and keeps trying; this goes away once it's saved.");
   });
 
   it("says it in Arabic, without a count when Tamma gave none", () => {

@@ -493,6 +493,7 @@ export const en = {
   "status.recovered": "Back on {to}",
   "status.approvalRecords.label": "Approvals not saved yet",
   "status.approvalRecords.detail": "Some answered approvals aren't saved yet. Tamma keeps them and keeps trying; this goes away once they're saved.",
+  "status.approvalRecords.detailOne": "1 answered approval isn't saved yet. Tamma keeps it and keeps trying; this goes away once it's saved.",
   "status.approvalRecords.detailCount": "{count} answered approvals aren't saved yet. Tamma keeps them and keeps trying; this goes away once they're saved.",
   "providerHealth.label.ok": "Providers: all ready",
   "providerHealth.label.issues": "Providers: {count} need attention",
