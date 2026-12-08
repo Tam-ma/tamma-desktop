@@ -694,8 +694,19 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
     let Some(current) = runs.last() else {
         return Ok(None);
     };
+    // A wait held for the Orchestrator is not the person's yet (`crate::orc::asks`).
+    let mut held = std::collections::HashSet::new();
+    for r in &runs {
+        if let Some(w) = &r.wait {
+            if crate::orc::asks::held(c, crate::orc::asks::DEVRUN, &r.run_id, &w.wait_id)? {
+                held.insert(r.run_id.clone());
+            }
+        }
+    }
     let asks = |r: &crate::devruns::DevRunRow| {
-        r.phase == crate::devruns::store::phase::HUMAN && r.waiting_for == "human"
+        r.phase == crate::devruns::store::phase::HUMAN
+            && r.waiting_for == "human"
+            && !held.contains(&r.run_id)
     };
     let waiting_for_person = runs.iter().any(asks);
     // A failed call leaves the run active with its error: nothing drives it until a resume.
@@ -1603,9 +1614,42 @@ fn sub_thread_waiting_on(
 /// on its own (`waiting_on` = `coding`), or on a timed retry of a cloud call, works.
 fn sub_thread_wait_status(gate: &str, waiting_on: Option<&str>) -> &'static str {
     match (gate, waiting_on) {
-        ("devrun", Some("coding")) | ("cloud_backoff", _) => "running",
+        ("devrun", Some("coding")) | ("cloud_backoff", _) | (_, Some("orchestrator")) => "running",
         _ => "waiting",
     }
+}
+
+/// A stopped run's card held for the Orchestrator reached the person ([`crate::orc::asks`]):
+/// the run and its stage now wait on them.
+pub(crate) fn escalation_released(
+    conn: &Connection,
+    workflow_id: &str,
+    bookmark_id: &str,
+) -> Result<()> {
+    let wf = load_workflow(conn, workflow_id)?;
+    if wf.status != "waiting" {
+        return Ok(());
+    }
+    let Some(stage) = wf.graph.get(wf.stage_index) else {
+        return Ok(());
+    };
+    wf_event(
+        conn,
+        "WORKFLOW.RUN.WAITING",
+        &wf,
+        "waiting",
+        json!({"stage_id": stage.id(), "bookmark_id": bookmark_id, "gate": "escalation",
+               "waiting_on": "person", "asked_by": crate::orc::asks::BY}),
+    )?;
+    sub_thread_waiting_on(
+        conn,
+        &wf,
+        stage,
+        "SUBTHREAD.STATUS.CHANGED",
+        "waiting",
+        None,
+        Some("person"),
+    )
 }
 
 /// Says again on the work run's stage sub-thread whether the person is needed, as its coding
@@ -2689,6 +2733,10 @@ impl Workflows {
     /// ([`crate::done_gates::ask_person`]). Optional `retry_recommended: false` and
     /// `diagnosis` say that checking again cannot pass, and why: the card then does not
     /// recommend "Check again".
+    ///
+    /// The same call gives the person every question of the run held for the Orchestrator
+    /// ([`crate::orc::asks`]): a coding, debugging or requirements run's wait, or a stopped
+    /// run's card.
     pub fn workflow_ask_person(&self, args: &Value) -> Result<Value> {
         let id = args["workflow_id"]
             .as_str()
@@ -2696,7 +2744,24 @@ impl Workflows {
             .to_owned();
         let advice = crate::done_gates::RetryAdvice::from_args(args)?;
         let now = self.now();
-        self.tx(|tx| crate::done_gates::ask_person(tx, &id, &advice, &now))
+        self.tx(|tx| {
+            let wf = load_workflow(tx, &id)?;
+            let held_run = crate::done_gates::held_for_orchestrator(&wf);
+            let released = self.release_asks_of_workflow(tx, &id, &now)?;
+            if held_run {
+                let mut v = crate::done_gates::ask_person(tx, &id, &advice, &now)?;
+                if released > 0 {
+                    v["questions_given_to_person"] = json!(released);
+                }
+                return Ok(v);
+            }
+            if released == 0 {
+                return Err(WorkflowError::invalid(
+                    "This run is not waiting on the Orchestrator's decision.",
+                ));
+            }
+            Ok(json!({"workflow_id": id, "questions_given_to_person": released}))
+        })
     }
 
     /// `workflow.cancel`: closes every open gate, cancels its tasks and bumps the generation
@@ -4756,6 +4821,14 @@ impl Workflows {
                                 payload["waiting_on"] = json!(waiting_on(&waiting, false, Some(&coding)));
                                 payload["coding"] = json!({"kind": coding["kind"], "step": coding["step"]});
                             }
+                        }
+                        // A stopped run's card held for the Orchestrator is not the person's
+                        // yet: the stage works on (`crate::orc::asks`).
+                        if kind == "escalation"
+                            && crate::orc::asks::held(tx, crate::orc::asks::ESCALATION, &bookmark_id, &bookmark_id)?
+                        {
+                            payload["waiting_on"] = json!(crate::orc::asks::BY);
+                            payload["held_for"] = json!(crate::orc::asks::BY);
                         }
                         let on = payload["waiting_on"].as_str().map(str::to_owned);
                         let sub_status = sub_thread_wait_status(&kind, on.as_deref());
@@ -8180,33 +8253,75 @@ impl Workflows {
                 } else {
                     "coding"
                 };
-                create_task(
-                    tx,
-                    &bm.bookmark_id,
-                    &NewTask {
-                        kind: "escalation",
-                        workflow_id: wf.workflow_id.clone(),
-                        issue_id: wf.issue_id.clone(),
-                        project_id: wf.project_id.clone(),
-                        title: format!("Escalated: the {what} run stopped ({code})"),
-                        summary: summary.clone(),
-                        subject: subject.clone(),
-                        action_key: "agent-action:implement-task".into(),
-                        reason: code.clone(),
-                        always_escalate: false,
-                    },
-                    &now,
-                )?;
+                let title = format!("Escalated: the {what} run stopped ({code})");
+                let action_key = "agent-action:implement-task";
+                // The Orchestrator's run asks the Orchestrator first: the card reaches the
+                // person only if it gives it to them (see `crate::orc::asks`).
+                let mediator =
+                    crate::orc::asks::mediating_run(tx, self.has_waker(), Some(&wf.workflow_id))?;
+                if let Some(owner) = &mediator {
+                    let task = json!({
+                        "workflow_id": wf.workflow_id,
+                        "issue_id": wf.issue_id,
+                        "project_id": wf.project_id,
+                        "title": title,
+                        "summary": summary,
+                        "subject": subject,
+                        "action_key": action_key,
+                        "reason": code,
+                    });
+                    let note = format!("{title}. {summary}");
+                    let message_id = crate::orc::asks::hold(
+                        tx,
+                        owner,
+                        &crate::orc::asks::Ask {
+                            kind: crate::orc::asks::ESCALATION,
+                            id: &bm.bookmark_id,
+                            wait_id: &bm.bookmark_id,
+                            run_id: &run.run_id,
+                            flow: what,
+                            stage: stage_id,
+                            reason: Some(&code),
+                            question: &summary,
+                            questions: json!([]),
+                            options: vec!["request_revision".into(), "reject".into()],
+                            note: &note,
+                            task,
+                        },
+                        &now,
+                    )?;
+                    self.queue_ask_wake(&wf.project_id, &message_id);
+                } else {
+                    create_task(
+                        tx,
+                        &bm.bookmark_id,
+                        &NewTask {
+                            kind: "escalation",
+                            workflow_id: wf.workflow_id.clone(),
+                            issue_id: wf.issue_id.clone(),
+                            project_id: wf.project_id.clone(),
+                            title,
+                            summary: summary.clone(),
+                            subject: subject.clone(),
+                            action_key: action_key.into(),
+                            reason: code.clone(),
+                            always_escalate: false,
+                        },
+                        &now,
+                    )?;
+                }
                 wf_event(
                     tx,
                     "WORKFLOW.LIFECYCLE.ESCALATED",
                     wf,
                     "escalated",
-                    json!({"stage_id": stage_id, "outcome": code, "devrun_id": run.run_id}),
+                    json!({"stage_id": stage_id, "outcome": code, "devrun_id": run.run_id,
+                           "held_for": mediator.is_some().then_some(crate::orc::asks::BY)}),
                 )?;
             }
             Ok(Some(bm))
         })?;
+        self.flush_ask_wakes();
         let Some(bm) = bm else {
             return Ok(DevrunEscalation::Waiting(Step::Stale));
         };
