@@ -21469,11 +21469,42 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
+            // The form's own check, as the `ls` part runs it: with the folder as given, and
+            // spelled with `/` as the shell reader passes a folder on Windows.
+            let host_checks = || {
+                let facts = FactSet::default();
+                let slash = root.to_string_lossy().replace('\\', "/");
+                [ctx.clone(), ctx.clone().with_cwd(PathBuf::from(&slash))]
+                    .iter()
+                    .map(|c| {
+                        let host = MatcherFormHost {
+                            matrix: shipped_matrix(),
+                            eff_ctx: c,
+                            facts: &facts,
+                            cmd_env: &[],
+                            is_pipe_rhs: false,
+                            has_redirections: false,
+                            is_push: false,
+                        };
+                        (
+                            c.cwd.clone(),
+                            host.validate_path_in_project(name, false, false, true),
+                            host.validate_path_in_project(name, false, false, false),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let words: Vec<_> = cls
+                .part_decisions
+                .iter()
+                .map(|p| (p.command.clone(), p.reason.clone(), p.positionals.clone()))
+                .collect();
             assert_eq!(
                 (cls.action_id.as_str(), cls.level),
                 ("fs.read", 0),
-                "{name:?} in {root:?} (cwd {:?}): {:?}",
+                "{name:?} in {root:?} (cwd {:?}): parts {words:?}, form check {:?}, steps {:?}",
                 ctx.cwd,
+                host_checks(),
                 steps()
             );
         }
