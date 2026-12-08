@@ -212,6 +212,41 @@ fn a_turn_that_may_have_changed_the_workspace_fails_with_the_reconcile_code() {
 }
 
 #[test]
+fn a_full_disk_is_the_disk_full_code_and_names_itself() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let id = refused(
+        &fx,
+        &t,
+        ProviderError::new(ErrorKind::DiskFull, "No space left on device (os error 28)"),
+    );
+    assert_eq!(listed_code(&t, &id), "DISK.FULL");
+    let thread = get(&t, &id)["thread"].clone();
+    assert_eq!(thread["last_error"], "suspended: disk_full", "{thread}");
+}
+
+#[test]
+fn a_full_disk_after_tools_ran_is_still_the_disk_full_code() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    // The tool may have changed the workspace before the disk filled up: the reconcile flag is
+    // set, but the reason it stopped is the full disk.
+    let id = refused(
+        &fx,
+        &t,
+        ProviderError::new(ErrorKind::DiskFull, "No space left on device").uncertain(),
+    );
+    let thread = get(&t, &id)["thread"].clone();
+    assert_eq!(thread["work_state"], "failed");
+    assert_eq!(listed_code(&t, &id), "DISK.FULL");
+    let said = thread["last_error"].as_str().unwrap();
+    assert!(
+        said.contains("disk is full") && said.contains("inspect its state"),
+        "{said}"
+    );
+}
+
+#[test]
 fn an_unnamed_provider_failure_is_a_generic_suspension_with_no_text() {
     let fx = Fx::new();
     let t = fx.threads();
