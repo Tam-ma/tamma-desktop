@@ -410,9 +410,12 @@ async fn incomplete_pairing_reports_recoverable_errors_and_removes_only_expired_
             PendingPeerPair {
                 keys: tamma_saqr::keys::DeviceKeys::generate(),
                 remote_host_id: "test-host".into(),
-                remote_noise_public: tamma_saqr::keys::DeviceKeys::generate().noise_public(),
+                remote_host_keys: tamma_saqr::keys::VerifiedHostKeys {
+                    signing: [1; 32],
+                    noise: tamma_saqr::keys::DeviceKeys::generate().noise_public(),
+                },
                 route: String::new(),
-                relay_handle: String::new(),
+                offer: json!({}),
                 sas: "ABCD".into(),
                 expires_at: expiry,
             },

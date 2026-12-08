@@ -44,16 +44,27 @@ fn keychain_for(dir: &std::path::Path) -> Arc<tamma_saqr::MemoryRootKeyStore> {
 }
 
 fn open_host(dir: &std::path::Path, owner: Option<&str>) -> (Saqr, Arc<Capture>) {
-    let clock = Arc::new(AtomicU64::new(T0));
+    let (saqr, capture, _) = open_host_at(dir, owner, T0);
+    (saqr, capture)
+}
+
+/// Opens (or reopens) a host whose clock the test moves.
+fn open_host_at(
+    dir: &std::path::Path,
+    owner: Option<&str>,
+    now: u64,
+) -> (Saqr, Arc<Capture>, Arc<AtomicU64>) {
+    let clock = Arc::new(AtomicU64::new(now));
+    let tick = clock.clone();
     let mut cfg = SaqrConfig::new(dir);
     cfg.root_key = Some(keychain_for(dir));
-    cfg.clock = Arc::new(move || clock.load(Ordering::SeqCst));
+    cfg.clock = Arc::new(move || tick.load(Ordering::SeqCst));
     cfg.backup_params = KdfParams::MIN;
     let saqr = Saqr::open(cfg, null_sink()).unwrap();
     saqr.set_owner_subject(owner.map(account_subject));
     let capture = Arc::new(Capture::default());
     saqr.set_executor(capture.clone());
-    (saqr, capture)
+    (saqr, capture, clock)
 }
 
 fn pair_desktop(
@@ -166,19 +177,25 @@ fn desktop_peer_allows_same_user_and_refuses_other_user() {
         codes::SIGN_IN_REQUIRED
     );
 
-    // Seal a DesktopPeer envelope addressed to this host and ingest it as Alice.
-    let local_host_id = host.host_id().unwrap();
-    let alice_same_host = DeviceKeys::generate();
-    pair_desktop(
+    // A computer can't pair with itself (its own frames would pass the reflection check).
+    let own = DeviceKeys::generate();
+    let err = pair_desktop(
         &host,
-        &alice_same_host,
+        &own,
         "Alice Laptop",
-        &local_host_id,
+        &host.host_id().unwrap(),
         "alice@example.com",
     )
-    .unwrap();
+    .unwrap_err();
+    assert_eq!(err.code, codes::PAIRING_KEY_MISMATCH);
+
+    // Alice's laptop, paired both ways, seals a DesktopPeer envelope for this host, which
+    // ingests it as Alice; the laptop checks the receipt.
+    let laptop_dir = tempfile::tempdir().unwrap();
+    let (laptop, _) = open_host(laptop_dir.path(), Some("alice@example.com"));
+    let (alice_same_host, _) = two_way::pair(&laptop, &host);
     let cmd_id = uuid::Uuid::now_v7().to_string();
-    let (_peer, frame) = host
+    let (_peer, frame) = laptop
         .seal_peer_frame(
             &alice_same_host.device_id,
             Some(&alice_sub),
@@ -191,16 +208,17 @@ fn desktop_peer_allows_same_user_and_refuses_other_user() {
 
     // Non-peer methods cannot use DesktopPeer envelopes.
     assert_eq!(
-        host.seal_peer_frame(
-            &alice_same_host.device_id,
-            Some(&alice_sub),
-            &uuid::Uuid::now_v7().to_string(),
-            "orc.prompt",
-            json!({}),
-            T0 + 60_000,
-        )
-        .unwrap_err()
-        .code,
+        laptop
+            .seal_peer_frame(
+                &alice_same_host.device_id,
+                Some(&alice_sub),
+                &uuid::Uuid::now_v7().to_string(),
+                "orc.prompt",
+                json!({}),
+                T0 + 60_000,
+            )
+            .unwrap_err()
+            .code,
         codes::METHOD_FORBIDDEN
     );
 
@@ -221,7 +239,7 @@ fn desktop_peer_allows_same_user_and_refuses_other_user() {
     let receipt_bytes = b64url_decode(first["sealedReceipt"].as_str().unwrap()).unwrap();
 
     // Authentic DesktopPeer receipt verifies cleanly; wrong commandId or tampered bytes fail.
-    let verified_receipt = host
+    let verified_receipt = laptop
         .open_peer_receipt(
             &alice_same_host.device_id,
             Some(&alice_sub),
@@ -232,21 +250,22 @@ fn desktop_peer_allows_same_user_and_refuses_other_user() {
     assert_eq!(verified_receipt["commandId"], cmd_id);
     assert_eq!(verified_receipt["status"], "committed");
     assert_eq!(
-        host.open_peer_receipt(
-            &alice_same_host.device_id,
-            Some(&alice_sub),
-            "wrong-command-id",
-            &receipt_bytes
-        )
-        .unwrap_err()
-        .code,
+        laptop
+            .open_peer_receipt(
+                &alice_same_host.device_id,
+                Some(&alice_sub),
+                "wrong-command-id",
+                &receipt_bytes
+            )
+            .unwrap_err()
+            .code,
         codes::ENVELOPE_PURPOSE
     );
     let mut tampered = receipt_bytes.clone();
     if let Some(last) = tampered.last_mut() {
         *last ^= 0xff;
     }
-    assert!(host
+    assert!(laptop
         .open_peer_receipt(
             &alice_same_host.device_id,
             Some(&alice_sub),
@@ -515,88 +534,46 @@ fn paired_computer_cannot_pose_as_a_phone_live_or_held() {
     assert!(capture.commands.lock().unwrap().is_empty());
 }
 
-fn register_outbound(host: &Saqr, keys: &DeviceKeys, relay: Option<(&str, &[u8; 32])>) {
-    let secret = [7u8; 32];
-    host.register_outbound_desktop_peer(&tamma_saqr::OutboundDesktopPeer {
-        device_id: &keys.device_id,
-        label: "Studio",
-        platform: "macos",
-        jkt: &keys.jkt(),
-        signing_public: &b64url(&keys.signing_public()),
-        noise_public: &b64url(&keys.noise_public()),
-        remote_host_id: "host-studio-remote",
-        peer_route: "ws://127.0.0.1:9/saqr",
-        generation: 1,
-        envelope_epoch: 1,
-        envelope_secret: &secret,
-        relay_handle: relay.map(|(h, _)| h),
-        relay_signing_seed: relay.map(|(_, s)| s),
-    })
-    .unwrap();
-}
-
 /// Issue #143: the relay device key proves the paired device identity, is never printed, and is
 /// deleted when the peer is removed. Older pairings have no key and report so.
 #[test]
 fn relay_device_key_signs_as_the_paired_device_and_is_deleted_on_revoke() {
-    let dir = tempfile::tempdir().unwrap();
-    let (host, _capture) = open_host(dir.path(), Some("alice@example.com"));
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let (a, _) = open_host(dir_a.path(), Some("alice@example.com"));
+    let (b, _) = open_host(dir_b.path(), Some("alice@example.com"));
     let alice = account_subject("alice@example.com");
 
     // An older pairing: no relay key.
-    let old = DeviceKeys::generate();
-    register_outbound(&host, &old, None);
+    let (old, _) = two_way::pair(&a, &b);
+    two_way::forget_two_way(dir_a.path(), &old.device_id);
     assert_eq!(
-        host.peer_relay_target(&old.device_id, Some(&alice))
-            .unwrap(),
+        a.peer_relay_target(&old.device_id, Some(&alice)).unwrap(),
         None
     );
     assert_eq!(
-        host.peer_relay_auth(&old.device_id, "wss://relay.invalid/v1/hosts/h/connect")
+        a.peer_relay_auth(&old.device_id, "wss://relay.invalid/v1/hosts/h/connect")
             .unwrap_err()
             .code,
         codes::DEVICE_REPAIR_REQUIRED
     );
 
-    // A current pairing: the proof is signed by the paired device key.
-    let keys = DeviceKeys::generate();
-    let seed = keys.signing_seed();
-    let handle = "remote-relay-handle-0123456789";
-    register_outbound(&host, &keys, Some((handle, &seed)));
-    let debug = format!(
-        "{:?}",
-        tamma_saqr::OutboundDesktopPeer {
-            device_id: "d",
-            label: "l",
-            platform: "p",
-            jkt: "j",
-            signing_public: "s",
-            noise_public: "n",
-            remote_host_id: "r",
-            peer_route: "ws://x",
-            generation: 0,
-            envelope_epoch: 0,
-            envelope_secret: &[9u8; 32],
-            relay_handle: None,
-            relay_signing_seed: Some(&seed),
-        }
-    );
-    assert!(
-        debug.contains("<redacted>") && !debug.contains("9, 9"),
-        "{debug}"
-    );
-    let target = host
+    // A current pairing: the proof is signed by the paired device key, and the mailbox is the
+    // other computer's.
+    let (keys, _) = two_way::pair(&a, &b);
+    let handle = b.relay_handle().unwrap();
+    let target = a
         .peer_relay_target(&keys.device_id, Some(&alice))
         .unwrap()
         .unwrap();
     assert_eq!(target.handle, handle);
-    let htu = "wss://relay.invalid/v1/hosts/remote-relay-handle-0123456789/connect";
-    let proof = host.peer_relay_auth(&keys.device_id, htu).unwrap();
+    let htu = format!("wss://relay.invalid/v1/hosts/{handle}/connect");
+    let proof = a.peer_relay_auth(&keys.device_id, &htu).unwrap();
     let verified = tamma_saqr::dpop::verify_proof(
         &proof,
         &tamma_saqr::dpop::VerifyOptions {
             method: "GET",
-            url: htu,
+            url: &htu,
             now_ms: T0,
             max_age_ms: 60_000,
             max_future_skew_ms: 60_000,
@@ -608,24 +585,26 @@ fn relay_device_key_signs_as_the_paired_device_and_is_deleted_on_revoke() {
     .unwrap();
     assert_eq!(verified.jkt, keys.jkt());
 
-    // Removing the peer deletes the key and the mailbox handle.
-    host.call("device.revoke", json!({"deviceId": keys.device_id}))
+    // Removing the peer deletes the keys and the mailbox handle.
+    a.call("device.revoke", json!({"deviceId": keys.device_id}))
         .unwrap();
     assert_eq!(
-        host.peer_relay_auth(&keys.device_id, htu).unwrap_err().code,
+        a.peer_relay_auth(&keys.device_id, &htu).unwrap_err().code,
         codes::DEVICE_REPAIR_REQUIRED
     );
-    let row: (Option<String>, Option<Vec<u8>>) =
-        rusqlite::Connection::open(dir.path().join("saqr.sqlite"))
+    let row: (Option<String>, Option<Vec<u8>>, Option<Vec<u8>>) =
+        rusqlite::Connection::open(dir_a.path().join("saqr.sqlite"))
             .unwrap()
             .query_row(
-                "SELECT peer_relay_handle, peer_relay_key FROM devices WHERE device_id = ?1",
+                "SELECT peer_relay_handle, peer_relay_key, local_noise_key FROM devices WHERE device_id = ?1",
                 [&keys.device_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-    assert_eq!(row, (None, None));
+    assert_eq!(row, (None, None, None));
 }
 
 #[path = "peer_same_user/configuration.rs"]
 mod configuration;
+#[path = "peer_same_user/two_way.rs"]
+mod two_way;

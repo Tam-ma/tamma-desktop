@@ -189,6 +189,38 @@ pub fn open_session(
     now_ms: u64,
     resume: Option<(&str, u64)>,
 ) -> Result<(Vec<u8>, PendingSession)> {
+    open_session_with(device, host_id, host_noise_public, now_ms, resume, None)
+}
+
+/// The first session of a desktop-to-desktop pairing (issue #288): like [`open_session`], with
+/// this computer's half of the two-way completion exchange (`offer`, from
+/// [`crate::Saqr::peer_pairing_offer`]) inside Noise IK message 1. The other computer answers
+/// with its half in the grant ([`SessionClient::reciprocal`]).
+pub fn open_pairing_session(
+    device: &DeviceKeys,
+    host_id: &str,
+    host_noise_public: [u8; 32],
+    now_ms: u64,
+    offer: &Value,
+) -> Result<(Vec<u8>, PendingSession)> {
+    open_session_with(
+        device,
+        host_id,
+        host_noise_public,
+        now_ms,
+        None,
+        Some(offer),
+    )
+}
+
+fn open_session_with(
+    device: &DeviceKeys,
+    host_id: &str,
+    host_noise_public: [u8; 32],
+    now_ms: u64,
+    resume: Option<(&str, u64)>,
+    offer: Option<&Value>,
+) -> Result<(Vec<u8>, PendingSession)> {
     let jti = random_id::<16>();
     let session_htu = htu(host_id, "session");
     let proof = build_proof(
@@ -206,6 +238,9 @@ pub fn open_session(
     if let Some((store_id, after_seq)) = resume {
         payload["storeId"] = json!(store_id);
         payload["afterSeq"] = json!(after_seq);
+    }
+    if let Some(offer) = offer {
+        payload["reciprocal"] = offer.clone();
     }
     let mut init = Initiator::new(device.noise_secret(), host_noise_public, &prologue(host_id));
     let m1 = init.write_message1(&serde_json::to_vec(&payload).unwrap_or_default())?;
@@ -283,6 +318,13 @@ impl SessionClient {
     /// The resume plan the host sent in the grant, if any.
     pub fn resume_plan(&self) -> Option<&Value> {
         self.grant.get("resume")
+    }
+
+    /// The other computer's half of a two-way desktop pairing (issue #288), when the session
+    /// was opened with [`open_pairing_session`]: public data only, authenticated by the host's
+    /// pinned Noise key.
+    pub fn reciprocal(&self) -> Option<&Value> {
+        self.grant.get("reciprocal").filter(|v| v.is_object())
     }
 
     /// The per-epoch envelope secret granted by the host over Noise IK.
