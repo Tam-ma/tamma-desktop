@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, render, screen, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { normalizeSimulation } from "../../config/layers";
@@ -7,6 +7,8 @@ import { daemon } from "../../stores/daemon.svelte";
 import { applyStoredEvents, parseQuotaOffer } from "../../stores/projection";
 import { initialDaemonState, type Effect } from "../../stores/reducer";
 import OrcRow from "../canvas/OrcRow.svelte";
+import QuotaPill from "../canvas/QuotaPill.svelte";
+import StatusBar from "../status/StatusBar.svelte";
 
 const SENTENCE = "Claude is out of weekly usage until Dec 5 04:59.";
 const QUOTA = {
@@ -16,89 +18,112 @@ const QUOTA = {
   window: "weekly",
   resets_at_ms: 1_890_000_000_000,
   message: SENTENCE,
-  switch_to: { instance_id: "claude-msd", model: "opus", position: 1, offer_id: "offer-1" },
+  switch_to: null,
 };
 
-function appended(payload: Record<string, unknown>): StoredEvent {
+let seq = 0;
+function stored(type: string, payload: Record<string, unknown>): StoredEvent {
+  seq += 1;
   return {
-    seq: "1",
-    event_id: "e-1",
-    type: "ORC.MESSAGE.APPENDED",
+    seq: String(seq),
+    event_id: `e-${seq}`,
+    type,
     schema_version: 1,
     recorded_at: "2026-12-02T10:00:00Z",
-    correlation_id: "c-1",
+    correlation_id: `c-${seq}`,
     payload,
     tags: [],
   };
 }
 
-afterEach(() => vi.restoreAllMocks());
+function reply(item: Partial<MessageItem>): MessageItem {
+  return { kind: "message", id: "m-1", role: "orc", author: "orc", text: "", at: 0, streaming: false, ...item };
+}
 
-describe("an out-of-usage chat reply", () => {
-  it("projects the real reason and the offered account", () => {
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  Object.assign(daemon.state, initialDaemonState());
+});
+
+describe("the chat's account runs out and another ranked account has usage", () => {
+  const NOTE = "Claude (main) is out until Dec 5 04:59; continuing on Claude (msd).";
+
+  it("continues on the fallback, says so in the chat, and moves the provider indicators to it", async () => {
+    Object.assign(daemon.state, initialDaemonState());
+    const fx: Effect[] = [];
+    applyStoredEvents(
+      daemon.state,
+      [
+        stored("PROVIDER.QUOTA.UPDATED", { accountId: "claude-main", provider: "claude", account: "main", status: "active" }),
+        stored("PROVIDER.QUOTA.UPDATED", { accountId: "claude-msd", provider: "claude", account: "msd", status: "standby" }),
+      ],
+      true,
+      fx,
+    );
+    expect(daemon.state.quota.account).toBe("main");
+    // The hub moved the chat on its own (mode automatic) and the reply opens with why.
+    applyStoredEvents(
+      daemon.state,
+      [
+        stored("PROVIDER_FAILOVER.QUOTA.FELL_BACK", {
+          workflowId: "orc-shop", role: "orchestrator", mode: "automatic", fromAccountId: "claude-main", fromModel: "opus",
+          fromReason: "out_of_usage", toAccountId: "claude-msd", toModel: "opus", toPosition: 1, window: "weekly", resetsAt: 1_890_000_000_000,
+        }),
+        stored("ORC.MESSAGE.APPENDED", { projectId: "shop", text: `${NOTE}\n\nHere is the plan.`, author: "orc", failure: null, messageId: "m-9", quota: null }),
+      ],
+      false,
+      fx,
+    );
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+    // The title-bar indicator shows the fallback account; the status bar lists the switch.
+    expect(daemon.state.quota.account).toBe("msd");
+    expect(daemon.state.accounts.find((a) => a.id === "claude-main")?.status).toBe("exhausted");
+    expect(daemon.state.failover.at(-1)).toMatchObject({ from: "claude-main", to: "claude-msd", reason: "exhausted", workflowId: "orc-shop" });
+    render(QuotaPill);
+    expect(screen.getByTestId("quota-pill").getAttribute("aria-label")).toContain("msd");
+    render(StatusBar);
+    await userEvent.click(screen.getByTestId("provider-health"));
+    const pop = await screen.findByTestId("provider-health-popover");
+    expect(within(pop).getByTestId("provider-health-switch")).toHaveTextContent("claude main → claude msd ran out");
+
+    const row = daemon.state.threads["shop"]?.find((r) => r.kind === "message" && r.role === "orc") as MessageItem | undefined;
+    expect(row?.text.startsWith(NOTE)).toBe(true);
+    expect(row?.failure ?? null).toBeNull();
+    render(OrcRow, { props: { item: row! } });
+    expect(screen.getByText(/continuing on Claude \(msd\)/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Switch to/ })).toBeNull();
+    expect(screen.queryByTestId("quota-switch-offer")).toBeNull();
+  });
+});
+
+describe("the chat's account runs out and no other account has usage", () => {
+  it("projects the real reason with no account to switch to", () => {
     const s = initialDaemonState();
     const fx: Effect[] = [];
-    applyStoredEvents(s, [appended({ projectId: "shop", text: SENTENCE, author: "orc", failure: "quota_exhausted", quota: QUOTA })], true, fx);
+    applyStoredEvents(s, [stored("ORC.MESSAGE.APPENDED", { projectId: "shop", text: SENTENCE, author: "orc", failure: "quota_exhausted", quota: QUOTA })], true, fx);
     const row = s.threads["shop"]?.find((r) => r.kind === "message") as MessageItem | undefined;
     expect(row?.failure).toBe("quota_exhausted");
     expect(row?.text).toBe(SENTENCE);
-    expect(row?.quota).toEqual({
-      workflowId: "orc-shop",
-      accountId: "claude-main",
-      window: "weekly",
-      resetsAt: 1_890_000_000_000,
-      switchTo: { offerId: "offer-1", instanceId: "claude-msd", model: "opus" },
-    });
-    // An offer without its id cannot be accepted, so none is shown.
-    expect(parseQuotaOffer({ ...QUOTA, switch_to: { instance_id: "claude-msd", model: "opus" } })?.switchTo).toBeNull();
+    expect(row?.quota).toEqual({ workflowId: "orc-shop", accountId: "claude-main", window: "weekly", resetsAt: 1_890_000_000_000, switchTo: null });
     expect(parseQuotaOffer({ account_id: "a" })).toBeNull();
-    expect(parseQuotaOffer({ ...QUOTA, switch_to: null })?.switchTo).toBeNull();
   });
 
-  it("shows the reason and switches only when the person clicks", async () => {
-    const call = vi.spyOn(daemon, "call").mockResolvedValue({ status: "selected" } as never);
-    const item: MessageItem = {
-      kind: "message",
-      id: "m-1",
-      role: "orc",
-      author: "orc",
-      text: SENTENCE,
-      at: 0,
-      streaming: false,
-      failure: "quota_exhausted",
-      quota: parseQuotaOffer(QUOTA),
-    };
-    render(OrcRow, { props: { item } });
+  it("stops with the reason and shows no switch button", () => {
+    const call = vi.spyOn(daemon, "call");
+    render(OrcRow, { props: { item: reply({ text: SENTENCE, failure: "quota_exhausted", quota: parseQuotaOffer(QUOTA) }) } });
     expect(screen.getByTestId("quota-reason")).toHaveTextContent(SENTENCE);
     expect(screen.queryByText(/Check your provider connection/)).toBeNull();
+    expect(screen.queryAllByRole("button", { name: /Switch to/ })).toHaveLength(0);
     expect(call).not.toHaveBeenCalled();
-
-    await userEvent.click(screen.getByRole("button", { name: "Switch to claude-msd?" }));
-    expect(call).toHaveBeenCalledWith({
-      op: "routing_switch_accept",
-      workflow_id: "orc-shop",
-      offer_id: "offer-1",
-      instance_id: "claude-msd",
-      model: "opus",
-    });
-    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Switched to claude-msd."));
-    expect(screen.queryByRole("button", { name: /Switch to/ })).toBeNull();
   });
 
-  it("offers no switch when no other account has usage left", () => {
-    const item: MessageItem = {
-      kind: "message",
-      id: "m-2",
-      role: "orc",
-      author: "orc",
-      text: "Claude is out of weekly usage; it did not say when it resets.",
-      at: 0,
-      streaming: false,
-      failure: "quota_exhausted",
-      quota: parseQuotaOffer({ ...QUOTA, switch_to: null }),
-    };
-    render(OrcRow, { props: { item } });
-    expect(screen.getByTestId("quota-reason")).toHaveTextContent("did not say when it resets");
+  it("never shows a switch button, even for an older message that carried an offer", () => {
+    const legacy = parseQuotaOffer({ ...QUOTA, switch_to: { instance_id: "claude-msd", model: "opus", position: 1, offer_id: "offer-1" } });
+    expect(legacy?.switchTo).not.toBeNull();
+    render(OrcRow, { props: { item: reply({ text: SENTENCE, failure: "quota_exhausted", quota: legacy }) } });
+    expect(screen.getByTestId("quota-reason")).toHaveTextContent(SENTENCE);
+    expect(screen.queryAllByRole("button", { name: /Switch to/ })).toHaveLength(0);
     expect(screen.queryByTestId("quota-switch-offer")).toBeNull();
   });
 });

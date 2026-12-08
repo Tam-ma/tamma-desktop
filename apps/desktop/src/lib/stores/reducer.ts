@@ -238,6 +238,26 @@ function threadFor(state: DaemonState, projectId: string): OrcItem[] {
   return state.threads[projectId];
 }
 
+/** A start card still waiting on the person ("Approve and start"). */
+function pendingStart(item: OrcItem | undefined): boolean {
+  return item?.kind === "activity" && item.proposalId != null;
+}
+
+/**
+ * Adds a new row to a chat timeline. A start card still waiting on the person stays below the
+ * latest message: the daemon records the card (`ORC.TOOL.APPROVAL_REQUIRED`) inside the turn,
+ * before the reply that asks about it (`ORC.MESSAGE.APPENDED`), so a newer message goes above
+ * any waiting start cards at the end. Any other new row (another card, a note) is newer than
+ * the card and goes last. Live and replayed events place rows the same way.
+ */
+export function placeNewRow(thread: OrcItem[], item: OrcItem): void {
+  let at = thread.length;
+  if (item.kind === "message") {
+    while (at > 0 && pendingStart(thread[at - 1])) at -= 1;
+  }
+  thread.splice(at, 0, item);
+}
+
 /** Insert or replace by id so reconnect/snapshot replays never duplicate rows. */
 function upsertById<T extends { id: string }>(arr: T[], item: T): void {
   for (let i = arr.length - 1; i >= 0; i--) {
@@ -247,6 +267,13 @@ function upsertById<T extends { id: string }>(arr: T[], item: T): void {
     }
   }
   arr.push(item);
+}
+
+/** [`upsertById`] for a chat timeline: a new row is placed by [`placeNewRow`]. */
+function upsertThreadRow(thread: OrcItem[], item: OrcItem): void {
+  const i = thread.findIndex((x) => x.id === item.id);
+  if (i >= 0) thread[i] = item;
+  else placeNewRow(thread, item);
 }
 
 /** Append one audited dial change (idempotent by id) and apply the committed value. */
@@ -654,7 +681,7 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
     }
     case "orc.item": {
       const thread = threadFor(state, event.projectId);
-      upsertById(thread, event.item);
+      upsertThreadRow(thread, event.item);
       capTail(thread, MAX_THREAD_ITEMS);
       return;
     }

@@ -5,9 +5,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, expect, it, vi } from "vitest";
 import type { BrainWait } from "../../brain/tamma-ai";
 import { daemon } from "../../stores/daemon.svelte";
-import { usage } from "../../stores/usage.svelte";
 import BrainWaitCard from "./BrainWaitCard.svelte";
-import QuotaSwitchOffer from "./QuotaSwitchOffer.svelte";
 import MergeCommand from "./MergeCommand.svelte";
 
 afterEach(() => {
@@ -43,29 +41,6 @@ it.each(["action_approval", "question", "plan_decision", "escalation"] satisfies
     expect(screen.queryByRole("alert")).toBeNull();
   },
 );
-it("retries a declined quota switch for the same offer and uses the account's default model", async () => {
-  const offer = {
-    workflowId: "wf",
-    accountId: "first",
-    window: null,
-    resetsAt: null,
-    switchTo: { instanceId: "next-account", offerId: "offer", model: "" },
-  };
-  usage.snapshot = [];
-  const call = vi.spyOn(daemon, "call").mockRejectedValueOnce(new Error("refused")).mockResolvedValue({});
-  render(QuotaSwitchOffer, { offer });
-  const accept = screen.getByRole("button", { name: /next-account/ });
-  await fireEvent.click(accept);
-  expect(screen.getByRole("alert")).toBeVisible();
-  await fireEvent.click(accept);
-  expect(call).toHaveBeenLastCalledWith({
-    op: "routing_switch_accept",
-    workflow_id: "wf",
-    instance_id: "next-account",
-    offer_id: "offer",
-  });
-  expect(screen.getByRole("status")).toHaveTextContent("Switched to next-account");
-});
 it("shows the merge copy confirmation only after writing the command and clears it on time", async () => {
   vi.useFakeTimers();
   const writeText = vi.fn().mockRejectedValueOnce(new Error("unavailable")).mockResolvedValue(undefined);

@@ -1,6 +1,6 @@
 //! The chat's account is out of usage: the reply is the real reason with the reset time (not
-//! "the provider did not complete the reply"), and the message carries the offered account
-//! for Desktop's switch button (account ids only).
+//! "the provider did not complete the reply"), and the message carries the quota notice
+//! (account ids only). No account is left to move to, so nothing is offered.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -26,14 +26,14 @@ impl ChatModel for OutOfUsage {
                 "workflow_id": "orc-proj", "account_id": "claude-main", "provider": "Claude",
                 "window": "weekly", "resets_at_ms": 1_890_000_000_000_i64,
                 "message": "Claude is out of weekly usage until Dec 5 04:59.",
-                "switch_to": {"instance_id": "claude-msd", "model": "opus", "position": 1},
+                "switch_to": null,
             })),
         })
     }
 }
 
 #[test]
-fn an_out_of_usage_reply_shows_the_reason_and_carries_the_offer() {
+fn an_out_of_usage_reply_shows_the_reason_and_offers_no_switch() {
     let h = Harness::new();
     let mut cfg = h.config();
     cfg.ports.chat = Arc::new(OutOfUsage);
@@ -67,6 +67,7 @@ fn an_out_of_usage_reply_shows_the_reason_and_carries_the_offer() {
         last["text"],
         "Claude is out of weekly usage until Dec 5 04:59."
     );
-    assert_eq!(last["quota"]["switch_to"]["instance_id"], "claude-msd");
+    assert!(last["quota"]["switch_to"].is_null(), "{last}");
+    assert_eq!(last["quota"]["account_id"], "claude-main");
     assert_eq!(last["quota"]["workflow_id"], "orc-proj");
 }
