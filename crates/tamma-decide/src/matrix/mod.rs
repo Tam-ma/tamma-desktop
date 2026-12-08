@@ -7,6 +7,7 @@ pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
 pub mod env_facts;
+pub mod git_config_secrets;
 pub mod git_write;
 pub mod host_disk;
 pub mod local_hosts;
@@ -18,6 +19,26 @@ mod read_meter;
 pub mod risky_services;
 mod tracked;
 
+/// The ports a project server the shell line `command` surely starts in the background listens
+/// on before its first `curl`/`wget` (`PORT=3917 node src/server.js & … curl …`).
+pub fn ports_served_in_background(command: &str) -> Vec<u16> {
+    normalize::ports_served_in_background(command)
+}
+
+/// Whether every `git ls-files` in the shell line `command`, run in `cwd`, lists what the index
+/// holds before the line runs: nothing before it may change git, files or programs.
+pub fn listing_unchanged_before(command: &str, cwd: Option<&std::path::Path>) -> bool {
+    normalize::listing_unchanged_before(command, cwd)
+}
+
+/// The names `git ls-files` prints in `cwd`, read from the index without running git, when
+/// each is a plain tracked file that exists as one now (the reading #584 expands
+/// `$(git ls-files)` with). `None` when it cannot be read that way.
+pub fn tracked_listing(cwd: &std::path::Path) -> Option<Vec<String>> {
+    tracked::tracked_files(cwd)
+}
+
+pub use git_config_secrets::{git_config_entry_holds_secret, git_config_holds_secret};
 pub use normalize::{DataHeredocs, PlainStage};
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use read_meter::{measure_reads, Reads};
@@ -51,10 +72,10 @@ pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_harmless_env_var,
     is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shape_key,
-    shell_flat_text, shell_git_writes, shell_net_parts, shell_part_argvs, shell_parts,
-    shell_plain_list, shell_without_data_heredocs, strip_shell_wrappers, Classification, FactSet,
-    MatchContext, OpaqueCause, PartDecision, ShellCheckResult, ShellPart, StrippedShellWrappers,
-    ToolCall, ACTION_MISSING, SHELL_OPAQUE,
+    shell_flat_text, shell_git_writes, shell_net_effects, shell_net_parts, shell_part_argvs,
+    shell_parts, shell_plain_list, shell_without_data_heredocs, strip_shell_wrappers,
+    Classification, FactSet, MatchContext, NetEffects, OpaqueCause, PartDecision, ShellCheckResult,
+    ShellPart, StrippedShellWrappers, ToolCall, ACTION_MISSING, REMOTE_NAME, SHELL_OPAQUE,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
 pub use risky_services::{
@@ -474,7 +495,7 @@ pub enum MatrixError {
     },
     #[error("duplicate matrix entry id `{id}`")]
     DuplicateId { id: String },
-    #[error("action `{id}` has out-of-range level {level} (expected 1..={ALWAYS_HUMAN})")]
+    #[error("action `{id}` has out-of-range level {level} (expected 0..={ALWAYS_HUMAN})")]
     InvalidLevel { id: String, level: u8 },
     #[error("action `{action}` references unknown `when` fact `{fact}` not defined in [facts]")]
     UnknownFact { action: String, fact: String },
@@ -691,7 +712,7 @@ impl ActionMatrix {
             if !seen_ids.insert(a.id.clone()) {
                 return Err(MatrixError::DuplicateId { id: a.id.clone() });
             }
-            if !(1..=ALWAYS_HUMAN).contains(&a.level) {
+            if !(0..=ALWAYS_HUMAN).contains(&a.level) {
                 return Err(MatrixError::InvalidLevel {
                     id: a.id.clone(),
                     level: a.level,
@@ -872,7 +893,14 @@ impl ActionMatrix {
             return Some((ALWAYS_HUMAN, LevelSource::Shipped));
         }
         let (lvl, source) = resolver.effective_level(self, &entry.id)?;
-        Some((lvl.clamp(1, ALWAYS_HUMAN), source))
+        // Level 0 is the shipped level of plain reads (`fs.read`, `git.read`): asked at no
+        // dial. An account override stays at 1 or above.
+        let floor = if source == LevelSource::Shipped && lvl == entry.level {
+            0
+        } else {
+            1
+        };
+        Some((lvl.clamp(floor, ALWAYS_HUMAN), source))
     }
 
     /// Returns the fallback action for a `[fallback]` key (e.g. `"Bash"`, `"Bash.elevated"`, `"Read"`).
@@ -1043,6 +1071,51 @@ mod tests {
             m.effective_level("governance.change"),
             Some((101, LevelSource::Shipped))
         );
+
+        // Level 0 is only the shipped level of a plain read: an account override of 0 is held
+        // at 1, and an override of a read to 0 too, while the shipped 0 stays 0.
+        #[derive(Debug)]
+        struct ZeroResolver;
+        impl LevelResolver for ZeroResolver {
+            fn effective_level(&self, _m: &ActionMatrix, _id: &str) -> Option<(u8, LevelSource)> {
+                Some((0, LevelSource::Override))
+            }
+        }
+        assert_eq!(
+            m.effective_level_with("git.push", &ZeroResolver),
+            Some((1, LevelSource::Override))
+        );
+        assert_eq!(
+            m.effective_level_with("fs.read", &ZeroResolver),
+            Some((1, LevelSource::Override))
+        );
+        assert_eq!(
+            m.effective_level("fs.read"),
+            Some((0, LevelSource::Shipped))
+        );
+        assert_eq!(
+            m.effective_level("git.read"),
+            Some((0, LevelSource::Shipped))
+        );
+        // At dial 0, level 0 proceeds and level 1 escalates.
+        let at_dial_0 = |level: u8| {
+            use crate::decision::{
+                AbstractContext, ActionCategory, ActionRef, ChoiceSet, DecisionKind,
+                DecisionModule, DecisionRequest, LocalContext,
+            };
+            let kind = DecisionKind::ToolApproval;
+            DecisionModule::with_rules(0).decide(&DecisionRequest {
+                project_id: "p".into(),
+                run_id: "r".into(),
+                kind,
+                action: ActionRef::single("fs.read", "Read a file", level),
+                concrete: LocalContext::default(),
+                abstract_view: AbstractContext::new("fs.read", ActionCategory::CodeRead, level),
+                choices: ChoiceSet::for_kind(kind),
+            })
+        };
+        assert!(at_dial_0(0).is_proceed());
+        assert!(at_dial_0(1).escalate);
 
         // Even a custom resolver attempting to lower a locked action cannot lower it below 101.
         #[derive(Debug)]

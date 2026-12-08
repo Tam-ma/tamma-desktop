@@ -112,6 +112,8 @@ struct Script {
     probe_runs_model: bool,
     auth: Option<AuthStatus>,
     mcp_seen: Vec<Vec<String>>,
+    /// The working folder each turn ran in, in order.
+    cwd_seen: Vec<Option<std::path::PathBuf>>,
     /// Events the next streaming turns stream before they answer, one list per turn.
     streamed: VecDeque<Vec<TurnEvent>>,
 }
@@ -207,6 +209,7 @@ impl ScriptedAccount {
                 probe_runs_model: false,
                 auth: None,
                 mcp_seen: Vec::new(),
+                cwd_seen: Vec::new(),
                 streamed: VecDeque::new(),
             }),
         }
@@ -375,6 +378,11 @@ impl ScriptedAccount {
     /// MCP server names injected into each turn's context, in order.
     pub fn mcp_seen(&self) -> Vec<Vec<String>> {
         self.lock().mcp_seen.clone()
+    }
+
+    /// The working folder each turn ran in, in order.
+    pub fn cwd_seen(&self) -> Vec<Option<std::path::PathBuf>> {
+        self.lock().cwd_seen.clone()
     }
 }
 
@@ -565,6 +573,7 @@ impl ProviderDriver for ScriptedDriver {
         self.account.during_turn.run();
         let mut s = self.account.lock();
         s.requests.push(req.clone());
+        s.cwd_seen.push(ctx.cwd.clone());
         check_restrictions(&s.capabilities, req)?;
         s.counters.turns += 1;
         s.env_seen.push(ctx.env.vars().clone());

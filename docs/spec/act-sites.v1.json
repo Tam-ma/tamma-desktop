@@ -3978,6 +3978,14 @@
       "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "drop",
       "kind": "fs_write",
+      "site": "let _ = std::fs::remove_dir_all(&self.claude_tmpdir);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/sandbox.rs",
+      "function": "drop",
+      "kind": "fs_write",
       "site": "let _ = std::fs::remove_dir_all(&self.pgids_dir);"
     },
     {
@@ -4010,6 +4018,14 @@
       "file": "crates/tamma-providers/src/sandbox.rs",
       "function": "drop",
       "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&self.relay);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/sandbox.rs",
+      "function": "drop",
+      "kind": "fs_write",
       "site": "let _ = std::fs::remove_file(&self.script_path);"
     },
     {
@@ -4027,38 +4043,6 @@
       "function": "open_failure_marker",
       "kind": "fs_write",
       "site": "let mut opts = std::fs::OpenOptions::new();"
-    },
-    {
-      "count": 2,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "prepare_launcher",
-      "kind": "fs_write",
-      "site": "let _ = std::fs::remove_dir_all(&pgids_dir);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "prepare_launcher",
-      "kind": "fs_write",
-      "site": "let _ = std::fs::remove_file(&config_path);"
-    },
-    {
-      "count": 4,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "prepare_launcher",
-      "kind": "fs_write",
-      "site": "let _ = std::fs::remove_file(&failure_marker);"
-    },
-    {
-      "count": 3,
-      "events": [],
-      "file": "crates/tamma-providers/src/sandbox.rs",
-      "function": "prepare_launcher",
-      "kind": "fs_write",
-      "site": "let _ = std::fs::remove_file(&seen_marker);"
     },
     {
       "count": 5,

@@ -334,7 +334,7 @@ fn m9_byte_safe_v4_index_multibyte_and_300_fuzzed_indexes_never_panic() {
         &c,
         "M9 clean multi-byte v4 index parses safely without panic",
         &[
-            ("git diff --cached", "git.read", 1),
+            ("git diff --cached", "git.read", 0),
             ("git push origin tamma/x", "git.push.shell", 101),
         ],
     );
@@ -459,7 +459,7 @@ fn m10_fail_closed_history_and_index_edge_cases() {
     table_with(
         &c,
         "M10 fresh git init without .git/index keeps git diff --cached at 1",
-        &[("git diff --cached", "git.read", 1)],
+        &[("git diff --cached", "git.read", 0)],
     );
 
     git_run(&run, &["add", "src/lib.rs"]);
@@ -502,20 +502,20 @@ fn m10_fail_closed_history_and_index_edge_cases() {
         &c,
         "M10 plain summary, work-tree, and clean cached git reads stay at 1",
         &[
-            ("git log", "git.read", 1),
-            ("git log --oneline -20", "git.read", 1),
-            ("git log --stat", "git.read", 1),
-            ("git show --stat HEAD", "git.read", 1),
-            ("git show --name-only HEAD", "git.read", 1),
-            ("git show --name-status HEAD", "git.read", 1),
-            ("git show -s HEAD", "git.read", 1),
-            ("git show --no-patch HEAD", "git.read", 1),
-            ("git diff", "git.read", 1),
-            ("git diff --stat", "git.read", 1),
-            ("git diff --stat HEAD~1", "git.read", 1),
-            ("git diff -- src/lib.rs", "git.read", 1),
-            ("git diff --cached", "git.read", 1),
-            ("git diff --staged", "git.read", 1),
+            ("git log", "git.read", 0),
+            ("git log --oneline -20", "git.read", 0),
+            ("git log --stat", "git.read", 0),
+            ("git show --stat HEAD", "git.read", 0),
+            ("git show --name-only HEAD", "git.read", 0),
+            ("git show --name-status HEAD", "git.read", 0),
+            ("git show -s HEAD", "git.read", 0),
+            ("git show --no-patch HEAD", "git.read", 0),
+            ("git diff", "git.read", 0),
+            ("git diff --stat", "git.read", 0),
+            ("git diff --stat HEAD~1", "git.read", 0),
+            ("git diff -- src/lib.rs", "git.read", 0),
+            ("git diff --cached", "git.read", 0),
+            ("git diff --staged", "git.read", 0),
         ],
     );
 

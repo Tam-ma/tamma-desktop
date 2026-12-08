@@ -327,7 +327,10 @@ fn script_rest(f: &Fx) {
 }
 
 /// A debug hand-off that finds the root cause, fixes it and adds its own regression test (as
-/// `dbg-01a25083` added `test/port-binding.test.js`). `question` parks it at intake first.
+/// `dbg-01a25083` added `test/port-binding.test.js`). `question` parks it on the person at
+/// intake first: a hand-off's intake never asks the person a question (its facts are Tamma's
+/// own), so it parks the way a hand-off still can, its intake step failing the same way three
+/// times in a row; the person's "try again" lets it go on.
 fn script_debug_hunt(f: &Fx, question: bool) {
     script_debug_hunt_taking(f, question, 0);
 }
@@ -336,19 +339,15 @@ fn script_debug_hunt(f: &Fx, question: bool) {
 fn script_debug_hunt_taking(f: &Fx, question: bool, fix_ms: i64) {
     let a = &f.agent;
     if question {
-        a.on(
-            Kind::Debug,
-            debug::INTAKE,
-            json!({"status": "succeeded", "document": "The move test fails.", "environment": "local",
-                "verdict": "clarify", "questions": [{"text": "May tests share a port?", "options": ["Yes", "No"]}]}),
-        );
-    } else {
-        a.on(
-            Kind::Debug,
-            debug::INTAKE,
-            json!({"status": "succeeded", "document": "The move test fails.", "environment": "local", "verdict": "ready"}),
-        );
+        for _ in 0..3 {
+            a.on(Kind::Debug, debug::INTAKE, json!({"status": "failed"}));
+        }
     }
+    a.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The move test fails.", "environment": "local", "verdict": "ready"}),
+    );
     a.on(
         Kind::Debug,
         debug::GATHER,
@@ -658,7 +657,7 @@ fn time_a_debug_run_waits_on_the_person_is_not_charged() {
         .unwrap()
         .to_owned();
     f.h.clock.advance(3 * 60 * 60 * 1_000);
-    respond(&wf, &child_id, "proceed", None);
+    respond(&wf, &child_id, "more_info", None);
     assert_eq!(get(&wf, &child_id)["status"], "completed");
     let run = get(&wf, &id);
     assert_eq!(run["status"], "completed", "{run}");
@@ -685,7 +684,7 @@ fn the_last_step_before_a_wait_is_timed_and_pauses_between_steps_are_not() {
         .to_owned();
     // Hours pass between steps (the debug run's question): not charged either.
     f.h.clock.advance(5 * 60 * 60 * 1_000);
-    respond(&wf, &child_id, "proceed", None);
+    respond(&wf, &child_id, "more_info", None);
     let run = get(&wf, &id);
     assert_eq!(run["wait"]["reason_code"], debug::REPEATING, "{run}");
     let question = run["wait"]["question"].as_str().unwrap();
@@ -1158,4 +1157,127 @@ fn work_run_stops_when_the_person_stops_its_coding_run_at_the_step_limit() {
         "{}",
         status(&wf, &work)
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Only the Orchestrator involves the person (gridcalc v0.1.54, events 7115 and 9045): the card
+// of its run's stopped coding run goes to it first, and it runs the work again with guidance.
+
+#[test]
+fn a_stopped_coding_runs_card_goes_to_the_orchestrator_which_runs_it_again_with_guidance() {
+    const GUIDANCE: &str = "Use one transaction for the move and the new booking.";
+    let f = fx();
+    let wf = f.open();
+    let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |_project: String, message: String| {
+        sink.lock().unwrap().push(message);
+    }));
+    script_design_red(&f);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        failing_green(&f);
+    }
+    script_debug_hunt(&f, false);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        silent_red_edit(&f);
+    }
+    script_debug_hunt(&f, false);
+    for _ in 0..coding::DEFAULT_MAX_GREEN_ATTEMPTS {
+        failing_green(&f);
+    }
+    // The Orchestrator's run: started for the person's request in chat.
+    let work = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ROOMBOOK-MOVE",
+                "project_id": "proj",
+                "repo_path": f.repo.to_string_lossy(),
+                "test_command": ["npm", "test"],
+                "title": "Move a booking",
+                "brief": "Move a booking instead of cancelling and re-booking.",
+                "input": {"labels": ["tamma:feature"], "original_request": "Move a booking"},
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let runs = coding_runs(&wf);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["outcome_code"], coding::DEBUG_ROUNDS_SPENT);
+    // No card reached the person: the escalation is held for the Orchestrator.
+    let inbox = wf.task_inbox(json!({"workflow_id": work})).unwrap();
+    assert_eq!(inbox["tasks"].as_array().unwrap().len(), 0, "{inbox}");
+    assert!(f
+        .h
+        .events_of("TASK.GATE.OPENED")
+        .iter()
+        .all(|e| e["kind"] != "escalation"));
+    let escalated = f.h.events_of("WORKFLOW.LIFECYCLE.ESCALATED");
+    assert_eq!(escalated.last().unwrap()["held_for"], "orchestrator");
+
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let (message_id, body): (String, String) = db
+        .query_row(
+            "SELECT message_id, body FROM orc_messages
+             WHERE channel = 'trigger' AND kind = 'run.asks' ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(woken.lock().unwrap().contains(&message_id));
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["ask"]["kind"], "escalation", "{body}");
+    assert_eq!(body["ask"]["flow"], "coding");
+    assert_eq!(body["ask"]["reason_code"], coding::DEBUG_ROUNDS_SPENT);
+    assert_eq!(
+        body["ask"]["options"],
+        json!(["request_revision", "reject"])
+    );
+    assert_eq!(body["workflow_id"], work.as_str());
+
+    // The Orchestrator decides: run it again, with its guidance.
+    let designs = f.calls(Kind::Coding, coding::DESIGN).len();
+    let say = |text: &str, calls: Vec<tamma_workflows::ports::ToolCall>| {
+        f.h.chat.push(tamma_workflows::ports::ChatReply {
+            models: Default::default(),
+            text: text.into(),
+            tool_calls: calls,
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 1,
+        });
+    };
+    say(
+        "Running it again.",
+        vec![tamma_workflows::ports::ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "request_revision", "note": GUIDANCE}),
+        }],
+    );
+    say("I ran the coding again with a clearer plan.", vec![]);
+    let out = wf.orc_wake("proj", &message_id).unwrap();
+    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    assert_eq!(
+        out["tool_results"][0]["result"]["answered_by"],
+        "orchestrator"
+    );
+    let consumed = f.h.events_of("WORKFLOW.BOOKMARK.CONSUMED");
+    let answer = consumed
+        .iter()
+        .rfind(|e| e["gate"] == "escalation")
+        .expect("the escalation was answered");
+    assert_eq!(answer["answered_by"], "orchestrator", "{answer}");
+    assert_eq!(answer["decision"], "request_revision");
+    // One continuation, given the Orchestrator's guidance; the person was never asked.
+    assert_eq!(coding_runs(&wf).len(), 2, "{:?}", coding_runs(&wf));
+    let after = f.calls(Kind::Coding, coding::DESIGN);
+    assert!(after.len() > designs);
+    assert!(after[designs].contains(GUIDANCE), "{}", after[designs]);
+    assert!(f
+        .h
+        .events_of("TASK.GATE.OPENED")
+        .iter()
+        .all(|e| e["kind"] != "escalation"));
 }

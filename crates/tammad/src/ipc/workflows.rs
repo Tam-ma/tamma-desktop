@@ -593,6 +593,15 @@ pub(crate) async fn dispatch(
             .await
             .map_err(|_| RpcError::new(ErrorCode::Internal, "workflow task failed"))?;
     }
+    // Who may speak as the person in the project chat: Tamma Desktop's session, or in a folder
+    // started unattended, the plain local client that stands in for them (the benchmark kit,
+    // never an agent), the same client `unattended_answer_allowed` lets answer cards and press
+    // Start. Only then does a chat message count as the person's own words (`person: true`).
+    let chat_person = desktop
+        || (method == "orc.chat"
+            && state.unattended_origin
+            && peer.principal.as_str().starts_with("local-uid:")
+            && !super::governance::peer_is_agent(state, peer).await);
     let threads = state.threads.clone();
     let turns = state.turns.clone();
     match tokio::task::spawn_blocking(move || {
@@ -645,7 +654,7 @@ pub(crate) async fn dispatch(
                     .ensure_project_root(project, &principal)
                     .map_err(|e| RpcError::new(e.code, e.message))?;
                 return wf
-                    .orc_project_chat_from(raw, &principal, root, desktop)
+                    .orc_project_chat_from(raw, &principal, root, chat_person)
                     .map_err(rpc_error);
             } else if matches!(
                 method.as_str(),

@@ -1293,3 +1293,8 @@ mod tests {
         assert!(!is_prose("src/app.js") && !is_prose("public/index.html"));
     }
 }
+
+/// The gridcalc-sort v0.1.54 benchmark run's asked strings, replayed on its change.
+#[cfg(test)]
+#[path = "exact_strings_gridcalc_v0154_tests.rs"]
+mod gridcalc_v0154_tests;
