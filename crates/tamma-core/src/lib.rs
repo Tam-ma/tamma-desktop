@@ -19,6 +19,7 @@ pub mod agent_pids;
 pub mod check_definitions;
 pub mod command;
 pub mod descriptors;
+pub mod disk_full;
 pub mod error;
 pub mod event;
 pub mod first_start;

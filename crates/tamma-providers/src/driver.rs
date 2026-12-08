@@ -52,6 +52,11 @@ pub enum ErrorKind {
     /// not found", HTTP 404): another model or account takes the work, and this account's
     /// model is set aside for a while ([`crate::usage::UsageState::model_unavailable`]).
     ModelUnavailable,
+    /// The disk ran out of space ("No space left on device", ENOSPC): the typed
+    /// [`tamma_core::disk_full::OUTCOME`]. Another account would hit the same disk, so the work
+    /// never moves on by itself; the turn stops and offers the cleanup
+    /// ([`tamma_core::disk_full::CLEANUP_ACTION`]).
+    DiskFull,
     Unknown,
 }
 
