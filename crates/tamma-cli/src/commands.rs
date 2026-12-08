@@ -521,28 +521,72 @@ pub async fn accounts(ctx: &Ctx, args: &AccountsArgs) -> Result<Outcome, CliErro
 pub async fn threads(ctx: &Ctx) -> Result<Outcome, CliError> {
     let mut s = ctx.session().await?;
     let m = model::load(&mut s.client).await?;
-    let threads = m.threads();
-    let rows: Vec<Vec<String>> = threads
-        .iter()
-        .map(|r| {
-            vec![
-                r.id.clone(),
-                r.status.clone(),
-                r.last_seq.to_string(),
-                model::text(&r.state, &["title", "issue", "name"]).unwrap_or_default(),
-            ]
-        })
-        .collect();
+    let workflows = m.threads();
+    let mut seen = std::collections::HashSet::with_capacity(workflows.len());
+    let mut entries: Vec<Value> = Vec::with_capacity(workflows.len());
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(workflows.len());
+    for r in &workflows {
+        seen.insert(r.id.clone());
+        let title = model::text(
+            &r.state,
+            &["title", "issue", "name", "definition_id", "issue_id"],
+        )
+        .unwrap_or_default();
+        rows.push(vec![
+            r.id.clone(),
+            "workflow".into(),
+            r.status.clone(),
+            title,
+        ]);
+        let mut entry = row_json(r);
+        entry["kind"] = json!("workflow");
+        entry["workflow_id"] = json!(r.id);
+        entries.push(entry);
+    }
+    if crate::ops::features(&s).iter().any(|f| f == "threads") {
+        if let Ok(list) = s.client.call("thread.list", json!({})).await {
+            let list = format::redacted(&list);
+            if let Some(arr) = list["threads"].as_array() {
+                for t in arr {
+                    let Some(id) = t["thread_id"].as_str().filter(|id| !id.is_empty()) else {
+                        continue;
+                    };
+                    if !seen.insert(id.to_owned()) {
+                        continue;
+                    }
+                    let status = t["work_state"]
+                        .as_str()
+                        .or_else(|| t["status"].as_str())
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let title = t["title"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| t["role_id"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    rows.push(vec![id.to_owned(), "thread".into(), status.clone(), title]);
+                    let mut entry = t.clone();
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("id".into(), json!(id));
+                        obj.insert("kind".into(), json!("thread"));
+                        obj.entry("status").or_insert_with(|| json!(status));
+                    }
+                    entries.push(entry);
+                }
+            }
+        }
+    }
     let human = if rows.is_empty() {
-        "no workflows".to_owned()
+        "no threads or workflows".to_owned()
     } else {
-        format::table(&["WORKFLOW", "STATUS", "LAST SEQ", "TITLE"], &rows)
+        format::table(&["ID", "KIND", "STATUS", "TITLE"], &rows)
     };
     Ok(Outcome::ok(
         "threads",
         json!({
-            "count": threads.len(),
-            "threads": threads.iter().map(|r| row_json(r)).collect::<Vec<_>>(),
+            "count": entries.len(),
+            "threads": entries,
         }),
         human,
     ))

@@ -88,13 +88,68 @@ pub fn parse_value(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
 }
 
-// ── run / stop ──────────────────────────────────────────────────────────────────────────────
+// ── definitions / run / stop ────────────────────────────────────────────────────────────────
+
+pub async fn definitions(ctx: &Ctx) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    require(&s, "workflows", "`tamma definitions`")?;
+    let v = format::redacted(&s.client.call("workflow.list", json!({})).await?);
+    let defs = array(&v, "definitions");
+    let rows: Vec<Vec<String>> = defs
+        .iter()
+        .map(|d| {
+            let stages = d["stages"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(format::clean)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".into());
+            vec![
+                cell(d, &["id"]),
+                cell(d, &["title"]),
+                stages,
+                cell(d, &["description", "summary"]),
+            ]
+        })
+        .collect();
+    let human = if rows.is_empty() {
+        "no workflow definitions available".to_owned()
+    } else {
+        format::table(&["ID", "TITLE", "STAGES", "DESCRIPTION"], &rows)
+    };
+    Ok(Outcome::ok(
+        "definitions",
+        json!({
+            "count": defs.len(),
+            "definitions": defs,
+        }),
+        human,
+    ))
+}
 
 pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
+    if args.list_definitions {
+        return definitions(ctx).await;
+    }
+    let definition = args
+        .definition
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::usage(
+                "`--definition <ID>` is required (run `tamma definitions` to list available workflow definitions)",
+            )
+        })?;
     let mut s = ctx.session().await?;
     require(&s, "workflows", "`tamma run`")?;
     let mut params = json!({
-        "definition_id": args.definition,
+        "definition_id": definition,
         "command_id": CommandId::generate().to_string(),
     });
     if let Some(t) = &args.title {
@@ -125,7 +180,7 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
     }
     // The test command is never confirmed here: the run asks the person with the project's
     // card (`--test-command` only suggests one). The lint command is still confirmed here.
-    if args.definition == "adl.issue-to-pr"
+    if definition == "adl.issue-to-pr"
         && args.repo.is_some()
         && !args.dry_run
         && args.lint_command.is_empty()
@@ -162,6 +217,9 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
     if args.dry_run {
         params["dry_run"] = json!(true);
     }
+    if args.no_wait {
+        params["wait"] = json!(false);
+    }
     if args.no_person {
         params["person"] = json!(false);
     }
@@ -179,26 +237,29 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
         );
     }
     let pending = array(&status, "pending_tasks");
+    let waiting_for_decision = state == "waiting" && !pending.is_empty();
     if !pending.is_empty() {
         let _ = write!(
             human,
-            "\n{} decision(s) waiting: `tamma inbox --state pending`",
+            "\n{} decision(s) waiting: `tamma inbox --state pending` (or `tamma unattended approvals list` in an unattended folder)",
             pending.len()
         );
     }
-    // A workflow legitimately waiting on a human exits 9 so CI can tell it from success.
-    let exit = if state == "waiting" && !pending.is_empty() {
-        Exit::Governance
-    } else if state == "failed" || state == "rejected" {
+    // A run that started cleanly and is legitimately waiting on a person is NOT a governance
+    // refusal (exit 9 is reserved strictly for actual governance denials). It succeeds (exit 0,
+    // `ok: true`) and reports `state: "waiting_for_decision"` plus `pending_tasks`.
+    let exit = if state == "failed" || state == "rejected" {
         // Not done: a failed run, or one that ended not done (such as a project with no
         // confirmed test command and nobody to confirm one).
         Exit::ExecutionFailed
     } else {
         Exit::Ok
     };
-    let mut body = json!({"workflowId": wf, "workflow": format::redacted(&status)});
-    if exit == Exit::Governance {
+    let redacted_status = format::redacted(&status);
+    let mut body = json!({"workflowId": wf, "workflow": redacted_status});
+    if waiting_for_decision {
         body["state"] = json!("waiting_for_decision");
+        body["pending_tasks"] = format::redacted(&json!(pending));
     }
     Ok(Outcome::with_exit("run", body, human, exit))
 }
@@ -446,7 +507,22 @@ pub async fn threads_action(ctx: &Ctx, action: &ThreadsAction) -> Result<Outcome
                     )
                     .await?,
             );
-            Ok(Outcome::ok("thread.wait", v.clone(), v.to_string()))
+            let human = if v.get("workflow_id").is_some() {
+                let wf = cell(&v, &["workflow_id"]);
+                let status = cell(&v, &["status", "work_state"]);
+                let mut line = format!("workflow {wf} · {status}");
+                let stage = cell(&v, &["stage"]);
+                if stage != "-" {
+                    let _ = write!(line, " · stage {stage}");
+                }
+                if v["timed_out"] == true {
+                    line.push_str(" (timed out)");
+                }
+                line
+            } else {
+                v.to_string()
+            };
+            Ok(Outcome::ok("thread.wait", v, human))
         }
         ThreadsAction::List => unreachable!("`threads list` is served by commands::threads"),
         ThreadsAction::Tree { thread_id } => {

@@ -21,10 +21,25 @@ fn version_and_help() {
     assert_eq!(code(&out), 0);
     let help = String::from_utf8_lossy(&out.stdout);
     for cmd in [
-        "status", "daemon", "inbox", "dial", "accounts", "threads", "replay", "start", "desktop",
+        "status",
+        "daemon",
+        "inbox",
+        "dial",
+        "accounts",
+        "threads",
+        "replay",
+        "definitions",
+        "run",
+        "start",
+        "desktop",
     ] {
         assert!(help.contains(cmd), "help is missing `{cmd}`:\n{help}");
     }
+    let out = tamma(home.path(), &["run", "--help"]);
+    let run_help = String::from_utf8_lossy(&out.stdout);
+    assert!(run_help.contains("--list-definitions"), "{run_help}");
+    assert!(run_help.contains("--no-wait"), "{run_help}");
+    assert!(run_help.contains("tamma definitions"), "{run_help}");
     let out = tamma(home.path(), &["replay", "--help"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("--after-seq"));
 }

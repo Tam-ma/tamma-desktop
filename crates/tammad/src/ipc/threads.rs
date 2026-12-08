@@ -92,6 +92,189 @@ fn rpc_error(e: ThreadsError) -> RpcError {
     }
 }
 
+fn workflow_rpc_error(e: tamma_workflows::WorkflowError) -> RpcError {
+    let err = RpcError::new(e.code, e.message);
+    match e.data {
+        Some(d) => err.with_data(d),
+        None => err,
+    }
+}
+
+fn projected_workflow_row(
+    store: &tamma_store::Store,
+    workflow_id: &str,
+) -> Option<tamma_store::projection::ProjectionRow> {
+    let snap = store.snapshot().ok()?;
+    snap.tables
+        .into_iter()
+        .find(|t| t.name == "workflows")?
+        .rows
+        .into_iter()
+        .find(|r| r.id == workflow_id)
+}
+
+fn projected_work_state(status: &str) -> &str {
+    match status {
+        "completed" | "dry_run_completed" => "completed",
+        "failed" | "rejected" => "failed",
+        "cancelled" | "canceled" => "cancelled",
+        "running" => "working",
+        "waiting" | "escalated" => "waiting",
+        other => other,
+    }
+}
+
+/// Resolves a workflow run id passed to `thread.tree` or `thread.wait` when no durable thread
+/// has that id (so IDs shown by `tamma threads list` work seamlessly with `tree` and `wait`).
+fn resolve_workflow_thread_call(
+    svc: &Threads,
+    workflows: Option<&tamma_workflows::Workflows>,
+    store: &tamma_store::Store,
+    method: &str,
+    raw: &Value,
+    original: ThreadsError,
+) -> Result<Value, RpcError> {
+    let Some(id) = raw
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(rpc_error(original));
+    };
+    if method == "thread.wait" && raw.get("after_message_id").is_some_and(|v| !v.is_null()) {
+        return Err(rpc_error(original));
+    }
+    let caller_project = if let Some(token) = raw
+        .get("agent_token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    {
+        match svc.agent_identity(token) {
+            Ok((_, project_id)) => Some(project_id),
+            Err(_) => return Err(rpc_error(original)),
+        }
+    } else {
+        None
+    };
+
+    if let Some(wf) = workflows {
+        match wf.workflow_project_id(id) {
+            Ok(project_id) => {
+                if let Some(ref caller) = caller_project {
+                    if *caller != project_id {
+                        return Err(rpc_error(ThreadsError::denied(
+                            "agents can only read threads in their own project",
+                        )));
+                    }
+                }
+                return match method {
+                    "thread.tree" => {
+                        let mut tree = wf.workflow_tree(id).map_err(workflow_rpc_error)?;
+                        if let Ok((linked, linked_count)) = svc.workflow_linked_trees(id) {
+                            if !linked.is_empty() {
+                                if let Some(children) = tree["root"]["children"].as_array_mut() {
+                                    children.extend(linked);
+                                }
+                                let existing = tree["threads"].as_i64().unwrap_or(1);
+                                tree["threads"] = json!(existing + linked_count);
+                            }
+                        }
+                        if let Some(obj) = tree.as_object_mut() {
+                            obj.remove("project_id");
+                        }
+                        Ok(tree)
+                    }
+                    "thread.wait" => {
+                        let timeout_ms = raw
+                            .get("timeout_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(120_000);
+                        wf.workflow_wait(id, timeout_ms).map_err(workflow_rpc_error)
+                    }
+                    _ => Err(rpc_error(original)),
+                };
+            }
+            Err(e) if e.code == ErrorCode::NotFound => {}
+            Err(e) => return Err(workflow_rpc_error(e)),
+        }
+    }
+
+    // Fallback for projected-only workflow rows present in the event store (e.g. legacy or
+    // imported history without an active workflows.sqlite row); never exposed to scoped agents.
+    if caller_project.is_none() {
+        if let Some(row) = projected_workflow_row(store, id) {
+            return match method {
+                "thread.tree" => {
+                    let (linked, linked_count) = svc
+                        .workflow_linked_trees(id)
+                        .unwrap_or_else(|_| (Vec::new(), 0));
+                    let title = ["title", "issue", "name", "definition_id", "issue_id"]
+                        .iter()
+                        .find_map(|k| row.state.get(*k).and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&row.id);
+                    let role = row
+                        .state
+                        .get("definition_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("workflow");
+                    Ok(json!({
+                        "root": {
+                            "thread_id": row.id,
+                            "workflow_id": row.id,
+                            "kind": "workflow",
+                            "role_id": role,
+                            "title": title,
+                            "work_state": projected_work_state(&row.status),
+                            "status": row.status,
+                            "depth": 0,
+                            "children": linked,
+                        },
+                        "threads": 1 + linked_count,
+                        "kind": "workflow",
+                        "workflow_id": row.id,
+                    }))
+                }
+                "thread.wait" => {
+                    let timeout_ms = raw
+                        .get("timeout_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(120_000);
+                    if !(1000..=600_000).contains(&timeout_ms) {
+                        return Err(rpc_error(ThreadsError::invalid(
+                            "timeout_ms must be 1000–600000",
+                        )));
+                    }
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                    loop {
+                        let current =
+                            projected_workflow_row(store, id).unwrap_or_else(|| row.clone());
+                        let done = current.status != "running";
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if done || remaining.is_zero() {
+                            return Ok(json!({
+                                "timed_out": !done,
+                                "kind": "workflow",
+                                "workflow_id": current.id,
+                                "status": current.status,
+                                "work_state": projected_work_state(&current.status),
+                                "waiting_on": Value::Null,
+                                "pending_tasks": [],
+                            }));
+                        }
+                        std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+                    }
+                }
+                _ => Err(rpc_error(original)),
+            };
+        }
+    }
+
+    Err(rpc_error(original))
+}
+
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
     peer: &Peer,
@@ -142,8 +325,21 @@ pub(crate) async fn dispatch(
         .flatten();
     let principal_for_check = principal.clone();
     let principal_for_forget = principal.clone();
+    let workflows = state.workflows.clone();
+    let store = state.store.clone();
     let raw = raw.unwrap_or(Value::Null);
-    match tokio::task::spawn_blocking(move || svc.call(&method, &principal, raw)).await {
+    match tokio::task::spawn_blocking(move || match svc.call(&method, &principal, raw.clone()) {
+        Ok(v) => Ok(v),
+        Err(e)
+            if e.code == ErrorCode::NotFound
+                && matches!(method.as_str(), "thread.tree" | "thread.wait") =>
+        {
+            resolve_workflow_thread_call(&svc, workflows.as_deref(), &store, &method, &raw, e)
+        }
+        Err(e) => Err(rpc_error(e)),
+    })
+    .await
+    {
         Ok(r) => {
             if r.is_ok() && changes_config {
                 if let Some(host) = &state.saqr {
@@ -188,7 +384,7 @@ pub(crate) async fn dispatch(
                     github.projects_changed();
                 }
             }
-            r.map_err(rpc_error)
+            r
         }
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "thread task failed")),
     }

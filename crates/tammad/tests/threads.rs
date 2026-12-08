@@ -920,3 +920,128 @@ async fn removing_a_project_keeps_every_event_of_it() {
         "{tagged_after} < {tagged_before}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_tree_and_wait_resolve_workflow_run_ids_with_linked_threads_and_scope_checks() {
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({
+            "definition_id": "adl.plan",
+            "project_id": "proj-alpha",
+            "title": "Alpha Plan",
+            "brief": "Plan alpha",
+            "dry_run": true,
+        }),
+    )
+    .await;
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+
+    // Create a durable thread linked to `wf_id` via `root_workflow_id`.
+    let linked = call(
+        &mut c,
+        "thread.create",
+        json!({"title": "Linked alpha worker", "project_id": "proj-alpha", "role": "researcher"}),
+    )
+    .await;
+    let linked_id = linked["thread_id"]
+        .as_str()
+        .or_else(|| linked["thread"]["thread_id"].as_str())
+        .unwrap_or_else(|| panic!("unexpected thread.create response: {linked}"))
+        .to_owned();
+    let threads_db = fx.home.root.path().join("threads/threads.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&threads_db).unwrap();
+        conn.execute(
+            "UPDATE threads SET root_workflow_id = ?1 WHERE thread_id = ?2",
+            rusqlite::params![wf_id, linked_id],
+        )
+        .unwrap();
+    }
+
+    // `thread.tree` on the workflow id returns stages + linked durable thread.
+    let tree = call(&mut c, "thread.tree", json!({"thread_id": wf_id})).await;
+    assert_eq!(tree["kind"], "workflow");
+    assert_eq!(tree["workflow_id"], wf_id);
+    assert_eq!(tree["root"]["thread_id"], wf_id);
+    assert_eq!(tree["root"]["title"], "Alpha Plan");
+    let children = tree["root"]["children"].as_array().unwrap();
+    assert!(
+        children.iter().any(|ch| ch["stage_id"] == "plan"),
+        "missing stage child: {tree}"
+    );
+    assert!(
+        children.iter().any(|ch| ch["thread_id"] == linked_id),
+        "missing linked durable thread: {tree}"
+    );
+    assert_eq!(
+        tree["threads"].as_u64().unwrap() as usize,
+        1 + children.len()
+    );
+
+    // `thread.wait` on the workflow id settles immediately for the completed dry-run.
+    let wait = call(
+        &mut c,
+        "thread.wait",
+        json!({"thread_id": wf_id, "timeout_ms": 1000}),
+    )
+    .await;
+    assert_eq!(wait["timed_out"], false);
+    assert_eq!(wait["kind"], "workflow");
+    assert_eq!(wait["workflow_id"], wf_id);
+    assert_eq!(wait["work_state"], "completed");
+
+    // Cross-project agent token cannot read or wait on `proj-alpha`'s workflow.
+    let other_thread = call(
+        &mut c,
+        "thread.create",
+        json!({"title": "Beta thread", "project_id": "proj-beta", "role": "developer"}),
+    )
+    .await;
+    let other_id = other_thread["thread_id"]
+        .as_str()
+        .or_else(|| other_thread["thread"]["thread_id"].as_str())
+        .unwrap_or_else(|| panic!("unexpected thread.create response: {other_thread}"))
+        .to_owned();
+    let token = "beta-agent-token-for-scope-check";
+    let token_hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(token.as_bytes()))
+    };
+    {
+        let conn = rusqlite::Connection::open(&threads_db).unwrap();
+        conn.execute(
+            "INSERT INTO agent_tokens (token_hash, thread_id, attempt_id, project_id, hop, expires_at)
+             VALUES (?1, ?2, 'att-beta', 'proj-beta', 0, unixepoch() + 3600)",
+            rusqlite::params![token_hash, other_id],
+        )
+        .unwrap();
+    }
+    for (method, params) in [
+        (
+            "thread.tree",
+            json!({"thread_id": wf_id, "agent_token": token}),
+        ),
+        (
+            "thread.wait",
+            json!({"thread_id": wf_id, "timeout_ms": 1000, "agent_token": token}),
+        ),
+    ] {
+        let err = c.call(method, params).await.unwrap_err();
+        let rpc = err.rpc().unwrap();
+        assert_eq!(
+            rpc.data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str),
+            Some("THREAD.SCOPE_MISMATCH"),
+            "{method}: {rpc:?}"
+        );
+    }
+
+    daemon.shutdown().await;
+}

@@ -89,6 +89,8 @@ pub enum Command {
     },
     /// Start or attach to the daemon-backed engine (interactive TUI by default).
     Start(StartArgs),
+    /// List available workflow definitions (ids for `tamma run -d <ID>`).
+    Definitions,
     /// Start a workflow headlessly (scripting parity with the TUI workflow selector).
     Run(RunArgs),
     /// Cancel a running workflow (asks for confirmation unless `--yes`).
@@ -626,17 +628,18 @@ pub enum ThreadsAction {
         #[arg(long,default_value="auto",value_parser=["auto","queue","steer","restart"])]
         mode: String,
     },
-    /// Wait for a thread, with a deadline in milliseconds.
+    /// Wait for a thread or workflow to settle, with a deadline in milliseconds.
     Wait {
+        /// Thread or workflow id.
         thread_id: String,
         #[arg(long,default_value_t=120000,value_parser=clap::value_parser!(u64).range(1000..=600000))]
         timeout: u64,
     },
-    /// Workflows and sub-threads (the default).
+    /// Workflows and durable threads (the default).
     List,
-    /// The delegation tree under one thread.
+    /// The delegation or stage tree under one thread or workflow.
     Tree {
-        /// Root thread id.
+        /// Root thread or workflow id.
         thread_id: String,
     },
     /// Delegate a task to a child thread.
@@ -714,9 +717,12 @@ pub struct StartArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Workflow definition id (e.g. `adl.issue-to-pr`).
+    /// Workflow definition id (e.g. `adl.issue-to-pr`; list with `tamma definitions` or `--list-definitions`).
     #[arg(long, short = 'd', value_name = "ID")]
-    pub definition: String,
+    pub definition: Option<String>,
+    /// List available workflow definitions and exit (same as `tamma definitions`).
+    #[arg(long)]
+    pub list_definitions: bool,
     /// Human title.
     #[arg(long)]
     pub title: Option<String>,
@@ -739,6 +745,9 @@ pub struct RunArgs {
     /// Validate and plan without executing.
     #[arg(long)]
     pub dry_run: bool,
+    /// Return right after starting instead of waiting for the workflow to pause or finish.
+    #[arg(long, visible_alias = "detach")]
+    pub no_wait: bool,
     /// Nobody can answer a card for this run (unattended): without a confirmed test command
     /// it ends not done (exit 8) instead of waiting on the person's card.
     #[arg(long)]
@@ -1266,7 +1275,11 @@ mod tests {
         let ok = [
             vec!["daemon", "restart"],
             vec!["daemon", "logs", "-n", "5"],
+            vec!["definitions"],
+            vec!["run", "--list-definitions"],
             vec!["run", "-d", "issue-to-pr", "--title", "x", "--dry-run"],
+            vec!["run", "-d", "issue-to-pr", "--no-wait"],
+            vec!["run", "-d", "issue-to-pr", "--detach"],
             vec!["stop", "wf-1", "--yes"],
             vec!["logs", "--workflow", "wf-1", "--follow"],
             vec!["config", "resolve", "--section", "autonomy"],
