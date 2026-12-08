@@ -101,11 +101,13 @@ pub(super) fn asked_permission_for(before: &str, lines: &[String]) -> bool {
                 && !doubtful(question)
                 && {
                     let named_in = |s: &str| {
-                        let spans: Vec<(usize, usize)> = lines
+                        let mut spans: Vec<(usize, usize)> = lines
                             .iter()
                             .filter_map(|line| spans(s, line))
                             .flatten()
                             .collect();
+                        // `without` walks spans in order: commands named in either order.
+                        spans.sort_unstable();
                         without(s, &spans)
                     };
                     let rest = named_in(question);
@@ -571,6 +573,17 @@ mod tests {
             "Can the work use `npm run test` and `npm run lint` to verify the changes?",
             &both
         ));
+        // Named in the other order than the start runs them.
+        assert!(asked_permission_for(
+            "Can we use npm run lint and npm run test?",
+            &both
+        ));
+        let mut spans = vec![(21, 33), (4, 16)];
+        spans.sort_unstable();
+        assert_eq!(
+            without("use npm run lint and npm run test", &spans),
+            "use   and  "
+        );
         for yes in [
             "Yes, go ahead and do it now.",
             "Yes, do it now.",

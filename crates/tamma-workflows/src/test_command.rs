@@ -203,7 +203,17 @@ pub(crate) fn safe_to_confirm_in_chat(repo: &Path, argv: &[String]) -> bool {
     let Ok(folder) = tamma_core::paths::canonicalize(repo) else {
         return false;
     };
-    let Some(command) = shlex::try_join(argv.iter().map(String::as_str)).ok() else {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    // A bare Windows program name (`npm.cmd`) reads as the program; a path stays as written.
+    let program = if first.contains(['/', '\\']) {
+        first.as_str()
+    } else {
+        program_name(first)
+    };
+    let words = std::iter::once(program).chain(argv[1..].iter().map(String::as_str));
+    let Some(command) = shlex::try_join(words).ok() else {
         return false;
     };
     let ctx = MatchContext::for_run(&folder)
@@ -221,6 +231,7 @@ pub(crate) fn safe_to_confirm_in_chat(repo: &Path, argv: &[String]) -> bool {
         && !cls.part_decisions.is_empty()
         && cls.part_decisions.iter().all(|p| {
             matches!(p.raised_by.as_deref(), None | Some("no_sandbox"))
+                && !p.inline_code
                 && p.level < 90
                 && ![SHELL_OPAQUE, ACTION_MISSING, "unknown"].contains(&p.action_id.as_str())
                 && !p.action_id.starts_with("shell.run.elevated")
@@ -230,25 +241,49 @@ pub(crate) fn safe_to_confirm_in_chat(repo: &Path, argv: &[String]) -> bool {
 /// The action a project's own local check runs as.
 const LOCAL_RUN: &str = "shell.run.local";
 
+/// The largest package-manager config file read (larger asks).
+const CONFIG_MAX_BYTES: u64 = 64 * 1024;
+
 /// Package managers whose `run` reads the script from package.json.
 const PACKAGE_MANAGERS: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
 
 /// Programs whose argument is another command Tamma would have to read too (a nested runner,
-/// a shell, an environment or privilege wrapper): a check that runs one asks.
-const NESTED_RUNNERS: [&str; 22] = [
+/// a shell, an environment or privilege wrapper, a task runner whose task is defined in a file
+/// Tamma does not read): a check that runs one asks.
+const NESTED_RUNNERS: [&str; 40] = [
     "npm", "pnpm", "yarn", "bun", "npx", "pnpx", "bunx", "corepack", "make", "gmake", "sh", "bash",
-    "zsh", "dash", "fish", "env", "xargs", "eval", "exec", "sudo", "doas", "nohup",
+    "zsh", "dash", "fish", "env", "xargs", "eval", "exec", "sudo", "doas", "nohup", "uv", "uvx",
+    "poetry", "pipenv", "pdm", "hatch", "bundle", "rake", "gradle", "gradlew", "mvn", "mvnw",
+    "sbt", "deno", "tox", "nox", "just", "task",
 ];
+
+/// Whether a command part runs another command Tamma did not read: a [`NESTED_RUNNERS`]
+/// program (a package manager only when `package_manager_ok`, for the command whose script
+/// bodies were read), or `cargo run` / `go run` (code the check builds and runs).
+fn runs_another(program: &str, subcommand: Option<&str>, package_manager_ok: bool) -> bool {
+    let program = program_name(program).to_ascii_lowercase();
+    let program = program.as_str();
+    if package_manager_ok && PACKAGE_MANAGERS.contains(&program) {
+        return false;
+    }
+    NESTED_RUNNERS.contains(&program)
+        || (matches!(program, "cargo" | "go")
+            && subcommand.is_some_and(|sub| sub.eq_ignore_ascii_case("run")))
+}
 
 /// The program name a declared command runs, without a Windows `.cmd`/`.exe`/`.bat` suffix
 /// (`npm.cmd` is `npm`), lowercased only for that suffix.
 fn program_name(word: &str) -> &str {
     let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
     for suffix in [".cmd", ".exe", ".bat"] {
+        // Compare bytes first: an ASCII suffix that matches ends on a character boundary, so
+        // the slice below never splits a multi-byte character.
+        let cut = base.len().saturating_sub(suffix.len());
         if base.len() > suffix.len()
-            && base[base.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+            && base.as_bytes()[cut..].eq_ignore_ascii_case(suffix.as_bytes())
+            && base.is_char_boundary(cut)
         {
-            return &base[..base.len() - suffix.len()];
+            return &base[..cut];
         }
     }
     base
@@ -262,7 +297,9 @@ fn what_check_runs(folder: &Path, argv: &[String]) -> Option<Vec<String>> {
     let program = program_name(&argv[0]);
     let mut words: Vec<&str> = vec![program];
     words.extend(argv[1..].iter().map(String::as_str));
-    if matches!(program, "make" | "gmake") {
+    if matches!(program, "make" | "gmake")
+        || runs_another(program, argv.get(1).map(String::as_str), true)
+    {
         return None;
     }
     let mut out = vec![words.join(" ")];
@@ -287,19 +324,35 @@ fn what_check_runs(folder: &Path, argv: &[String]) -> Option<Vec<String>> {
         "pnpmfile.mjs",
     ] {
         let path = folder.join(file);
-        if path.symlink_metadata().is_err() {
+        let Ok(meta) = path.symlink_metadata() else {
             continue;
-        }
-        if file.contains("pnpmfile") {
+        };
+        // A pnpmfile is code the package manager loads; a link or anything but a small
+        // regular file is not read.
+        if file.contains("pnpmfile") || !meta.is_file() || meta.len() > CONFIG_MAX_BYTES {
             return None;
         }
         let text = std::fs::read_to_string(&path).ok()?.to_ascii_lowercase();
-        if text.contains("shell") || text.contains("node-options") || text.contains("yarnpath") {
+        if [
+            "shell",
+            "node-options",
+            "node_options",
+            "nodeoptions",
+            "yarnpath",
+            "preload",
+            "plugins",
+            "onload-script",
+            "onload_script",
+        ]
+        .iter()
+        .any(|key| text.contains(key))
+        {
             return None;
         }
     }
     let manifest = folder.join("package.json");
-    if manifest.symlink_metadata().ok()?.len() > 256 * 1024 {
+    let meta = manifest.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 {
         return None;
     }
     let package: Value = serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
@@ -316,8 +369,9 @@ fn what_check_runs(folder: &Path, argv: &[String]) -> Option<Vec<String>> {
 
 /// Whether the shell classifier reads `command`, at `folder`, as plain local runs there: every
 /// part `shell.run.local`, raised by nothing but the missing OS sandbox (checks run on the
-/// host, and the classifier is told so), and, for a script `body`, no word runs another runner
-/// or shell.
+/// host, and the classifier is told so), no part runs code given inline, and no part runs
+/// another runner or shell (the command itself may be the package manager whose script bodies
+/// were read; a script `body` may not, by part or by word).
 fn local_run(folder: &Path, command: &str, body: bool) -> bool {
     use tamma_decide::matrix::{
         classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
@@ -332,7 +386,7 @@ fn local_run(folder: &Path, command: &str, body: bool) -> bool {
     if body
         && words
             .iter()
-            .any(|w| NESTED_RUNNERS.contains(&program_name(w)))
+            .any(|w| NESTED_RUNNERS.contains(&program_name(w).to_ascii_lowercase().as_str()))
     {
         return false;
     }
@@ -353,7 +407,13 @@ fn local_run(folder: &Path, command: &str, body: bool) -> bool {
         && !cls.opaque_wrapper
         && !cls.part_decisions.is_empty()
         && cls.part_decisions.iter().all(|p| {
-            p.action_id == LOCAL_RUN && matches!(p.raised_by.as_deref(), None | Some("no_sandbox"))
+            p.action_id == LOCAL_RUN
+                && matches!(p.raised_by.as_deref(), None | Some("no_sandbox"))
+                // Code given inline (`node -e`, `python3 -c`) is not the project's file.
+                && !p.inline_code
+                // Each part as the classifier parsed it (`a;npm run x`, `(npm run x)` split
+                // where spaces do not): none runs another runner Tamma did not read.
+                && !runs_another(&p.command, p.subcommand.as_deref(), !body)
         })
 }
 
@@ -1424,6 +1484,16 @@ pub(crate) enum Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_name_never_splits_a_character() {
+        assert_eq!(program_name("aébcd"), "aébcd");
+        assert_eq!(program_name("é.cmd"), "é");
+        assert_eq!(program_name("npm.CMD"), "npm");
+        assert_eq!(program_name("C:\\tools\\npm.exe"), "npm");
+        assert_eq!(program_name("/usr/bin/node"), "node");
+        assert_eq!(program_name("ééé"), "ééé");
+    }
 
     #[test]
     fn a_typed_command_is_split_into_arguments_without_expansion() {
