@@ -5459,6 +5459,7 @@ dependencies = [
  "hex",
  "nix 0.28.0",
  "proc-macro2",
+ "quick-xml",
  "quote",
  "regex",
  "rusqlite",

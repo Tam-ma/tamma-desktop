@@ -858,3 +858,40 @@ fn real_go_test_run_reports_through_json() {
     );
     assert_eq!(tree(root.path()), before);
 }
+
+/// JUnit XML an earlier maven run left behind is not this run's report.
+#[test]
+fn a_stale_maven_report_is_never_read_as_this_runs() {
+    let stale = r#"<testsuite name="OldTest"><testcase name="old" classname="OldTest"><failure message="x"/></testcase></testsuite>"#;
+    let root = project(&[
+        ("pom.xml", "<project/>"),
+        ("target/surefire-reports/TEST-OldTest.xml", stale),
+    ]);
+    // This run wrote nothing new: no report, read by heuristics.
+    let runner = Fixture::new(|_, _| (1, "[ERROR] COMPILATION ERROR\n".into()));
+    let out = runner_report::run_with_report(
+        &runner,
+        root.path(),
+        &argv(&["mvn", "test"]),
+        Duration::from_secs(5),
+    );
+    assert_eq!(runner_report::source_of(&out), ("heuristic", None));
+    assert!(trusted::failing_tests(&out).is_empty());
+    // This run wrote its own file: only that one is read.
+    let runner = Fixture::new(|cwd, _| {
+        std::fs::write(
+            cwd.join("target/surefire-reports/TEST-NewTest.xml"),
+            r#"<testsuite name="NewTest"><testcase name="fresh" classname="NewTest"><failure message="x"/></testcase></testsuite>"#,
+        )
+        .unwrap();
+        (1, String::new())
+    });
+    let out = runner_report::run_with_report(
+        &runner,
+        root.path(),
+        &argv(&["mvn", "test"]),
+        Duration::from_secs(5),
+    );
+    assert_eq!(runner_report::source_of(&out), ("report", Some("junit")));
+    assert_eq!(trusted::failing_tests(&out), names(&["NewTest.fresh"]));
+}
