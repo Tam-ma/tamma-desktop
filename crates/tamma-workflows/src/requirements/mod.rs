@@ -22,6 +22,8 @@ pub mod policy;
 pub mod stages;
 
 pub(crate) mod driver;
+#[cfg(feature = "test-fixtures")]
+pub use driver::test_hooks;
 mod routing;
 pub(crate) mod store;
 
