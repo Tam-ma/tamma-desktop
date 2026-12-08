@@ -3440,6 +3440,9 @@ impl State {
             }
             Some("pwd") if toks.len() == 1 => self.cwd.clone(),
             Some("seq") if toks.len() == words.len() => seq_output(&words[1..]),
+            Some("git") if words.get(1) == Some(&"rev-parse") && toks.len() == words.len() => {
+                self.rev_parse_stand_in(&words[2..])
+            }
             Some("ls" | "git") if self.listings_off => None,
             Some("ls") => {
                 let listed = self.listed_files(&toks);
@@ -3460,6 +3463,38 @@ impl State {
             },
             _ => None,
         }
+    }
+
+    /// What `git rev-parse [--verify] [-q] REV[^{tree}]` stands for in a later git command
+    /// (gridcalc v0.1.54 asks 53-56, `git diff $(git rev-parse bff6bff) $(git rev-parse
+    /// 12c068e)`): the object id of REV, which names the same commit as REV itself. So REV
+    /// stands in for it, and the later command is judged as if it named REV. A peel
+    /// (`^{tree}`, `^{commit}`) is dropped: the commit's tree shows no more than the commit.
+    /// REV must be a plain revision: no option, no `:` (`HEAD:.env` is a blob, whose id `git
+    /// show` would print as file content), no `..` range, no `@{` reflog or `$`.
+    fn rev_parse_stand_in(&mut self, args: &[&str]) -> Option<String> {
+        let mut rev = None;
+        for w in args {
+            let w = literal(&self.expand(w))?;
+            match w.as_str() {
+                "--verify" | "-q" | "--quiet" | "--end-of-options" => {}
+                _ if rev.is_none() => rev = Some(w),
+                _ => return None,
+            }
+        }
+        let rev = rev?;
+        let base = ["^{}", "^{tree}", "^{commit}"]
+            .iter()
+            .find_map(|p| rev.strip_suffix(p))
+            .unwrap_or(&rev);
+        let plain = !base.is_empty()
+            && !base.starts_with(['-', '.', '/'])
+            && !base.contains("..")
+            && !base.contains("@{")
+            && base.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'~' | b'^')
+            });
+        plain.then(|| base.to_owned())
     }
 
     /// What `ls NAME… [| sort]` prints when every NAME is a plain word naming a regular file

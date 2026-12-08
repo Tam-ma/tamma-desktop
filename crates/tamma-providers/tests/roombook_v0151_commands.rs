@@ -11,10 +11,10 @@
 //! | 1 | 1565 | red-2 write-tests            | shell.run 85           | `perl -pi -e`: `map.unlisted_option`        | shell.run.local 40, runs |
 //! | 2 | 1579 | red-2 write-tests            | shell.run 85           | three `perl -pi -e`                         | shell.run.local 40, runs |
 //! | 3 | 1590 | red-2 write-tests            | shell.run 85           | `perl -pi -e … && npm run lint …`           | shell.run.local 40, runs |
-//! | 4 | 1605 | red-2 write-tests            | shell.run 85           | `awk '!seen[$0]++'`: `positional_kind_failed` | fs.read 1, runs |
+//! | 4 | 1605 | red-2 write-tests            | shell.run 85           | `awk '!seen[$0]++'`: `positional_kind_failed` | fs.read 0, runs |
 //! | 5 | 1940 | green-4 implement-feature    | shell.run 85           | `printf '%s\n' '' …`: `positional_kind_failed` | fs.write 25, runs |
 //! | 6 | 2129 | green-5 implement-feature    | unknown 101            | `$TMPDIR/sa*.txt` over ~9,450 folders       | shell.run 85, asks (code then read, S1) |
-//! | 7 | 2140 | green-5 implement-feature    | unknown 101            | same glob                                   | fs.read 1, runs |
+//! | 7 | 2140 | green-5 implement-feature    | unknown 101            | same glob                                   | fs.read 0, runs |
 //! | 8 | 2177 | green-5 implement-feature    | unknown 101            | `$TMPDIR/full*.txt`; checks in a loop       | test.run 30, runs |
 //! | 9 | 2192 | green-5 implement-feature    | unknown 101            | glob, `$(seq 1 3)`                          | shell.run 85, asks (code then read, S1) |
 //! |10 | 2203 | green-5 implement-feature    | unknown 101            | glob, `$(seq 1 3)`                          | test.run 30, runs |
@@ -212,9 +212,9 @@ fn the_routine_asks_run_at_75() {
         (1, ASK1, ("shell.run.local", 40)),
         (2, ASK2, ("shell.run.local", 40)),
         (3, ASK3, ("shell.run.local", 40)),
-        (4, ASK4, ("fs.read", 1)),
+        (4, ASK4, ("fs.read", 0)),
         (5, ASK5, ("fs.write", 25)),
-        (7, ASK7, ("fs.read", 1)),
+        (7, ASK7, ("fs.read", 0)),
     ] {
         let got = run.decide(WRITES, line);
         assert_eq!(

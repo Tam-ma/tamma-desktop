@@ -281,7 +281,7 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
         assert_eq!(
             a["reason"],
             "the rules allowed it once the Orchestrator's model named its actions (orc-model): \
-             fs.read 1, fs.write 25, each within the dial 75",
+             fs.read 0, fs.write 25, each within the dial 75",
             "{a}"
         );
         assert_eq!(a["routing"]["to"], "orchestrator", "{a}");
@@ -294,7 +294,7 @@ fn an_unclear_ask_is_mapped_on_its_own_key_and_runs_when_every_action_is_within_
             a["routing"]["judge"]["actions"][0]["action"], "fs.read",
             "{a}"
         );
-        assert_eq!(a["routing"]["judge"]["actions"][0]["level"], 1, "{a}");
+        assert_eq!(a["routing"]["judge"]["actions"][0]["level"], 0, "{a}");
         assert_eq!(
             a["routing"]["judge"]["actions"][0]["targets"][0]["allowed"], true,
             "{a}"

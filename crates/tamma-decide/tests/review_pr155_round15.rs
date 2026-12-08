@@ -212,9 +212,9 @@ fn h28_git_diff_lexical_climb_above_repo_top_triggers_no_index() {
         &ctx_clean,
         "R15 H28 in-repo git diff without climbing above top stays 1",
         &[
-            ("git diff -- src/main.rs", "git.read", 1),
-            ("git -C src diff -- ../src/main.rs", "git.read", 1),
-            ("git diff --stat", "git.read", 1),
+            ("git diff -- src/main.rs", "git.read", 0),
+            ("git -C src diff -- ../src/main.rs", "git.read", 0),
+            ("git diff --stat", "git.read", 0),
         ],
     );
 }
@@ -292,13 +292,13 @@ fn round15_over_raises_reflog_no_includes_cd_and_rg_dotfiles() {
         &ctx,
         "R15 over-raises resolved",
         &[
-            ("git reflog -5", "git.read", 1),
-            ("git reflog --oneline -n 5", "git.read", 1),
-            ("git reflog show -5", "git.read", 1),
-            ("git log -g --oneline", "git.read", 1),
-            ("git log --walk-reflogs -n 5", "git.read", 1),
-            ("git config --local --no-includes -l", "git.read", 1),
-            ("git config --local --no-includes --list", "git.read", 1),
+            ("git reflog -5", "git.read", 0),
+            ("git reflog --oneline -n 5", "git.read", 0),
+            ("git reflog show -5", "git.read", 0),
+            ("git log -g --oneline", "git.read", 0),
+            ("git log --walk-reflogs -n 5", "git.read", 0),
+            ("git config --local --no-includes -l", "git.read", 0),
+            ("git config --local --no-includes --list", "git.read", 0),
             // A confirmed command counts only in the run folder itself (#320, fourth review
             // H5): the `cd` is still followed, back to the root.
             (
@@ -306,10 +306,10 @@ fn round15_over_raises_reflog_no_includes_cd_and_rg_dotfiles() {
                 "test.run",
                 30,
             ),
-            ("cd src && ls && cd .. && git status", "fs.read", 1),
+            ("cd src && ls && cd .. && git status", "fs.read", 0),
             // Default `rg` skips hidden `.env` when no `--hidden`/`-.`/`-u`/`-g` and no `.rgignore`.
-            ("rg foo", "fs.read", 1),
-            ("rg foo .", "fs.read", 1),
+            ("rg foo", "fs.read", 0),
+            ("rg foo .", "fs.read", 0),
         ],
     );
 

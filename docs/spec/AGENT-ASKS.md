@@ -330,6 +330,30 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   escalated for being above the dial (or a read-only step's out-of-scope command), never an
   unread call the judge maps.
 
+## Reads are level 0
+
+Owner's rule (gridcalc v0.1.54): reading a file in the project, or the project's own git
+history, is level 0 and never asked, at any dial. `fs.read` and `git.read` ship at level 0 (an
+account override stays at 1 or above); everything that guards a read keeps its own action and
+level: secrets (`fs.read.secrets`), a file outside the run (`fs.read.outside`), a recursive walk
+over a secret, a dirty index, a patch that would show a secret file.
+
+- Any commit of the run's repository is history it may read, by full or short id, by a ref, or
+  as `$(git rev-parse <rev>)`; a name git resolves to no object at all reads nothing. A tree,
+  blob or tag id is not a commit, and `git show <rev>:<path>` stays bound to a path that is no
+  secret.
+- `git ls-tree`, `git check-attr`, and `git grep` at a revision with counts or names only
+  (`-c`, `-l`, `-L`, `-q`) are reads; `git grep` printing lines of a revision is not.
+- `git config --list` (and `--get <key>`) is a read only where none of the settings git sees
+  (system, global, local, worktree, their includes) looks like a credential: no
+  `credential.*` key other than a helper named by plain words, no `*.extraheader`, no password
+  or token key, no URL with a user or password in it. The caller reads them first.
+- A loopback request to a port nothing listens on, checked live, reaches nothing: it runs.
+
+One recorded ask still reaches the person by design: a line that starts with `cd "$OLDPWD"`
+(the folder the agent's previous command left, which this line cannot know) and then runs code
+it imports from there.
+
 ## What is recorded
 
 Every ask the rules escalate gets one `DECISION.AUDIT.MADE` with:

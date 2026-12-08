@@ -1470,7 +1470,8 @@ impl ReadPolicy {
     }
 
     /// [`Self::memory_key`] of a request this policy classifies here, as if it asked: the rules
-    /// read at dial 0 (tests of the key and its guards whatever the turn's dial).
+    /// read at dial 0 (tests of the key and its guards whatever the turn's dial), with a plain
+    /// read (level 0, which runs at every dial) taken as level 1 so that it asks there too.
     #[cfg(test)]
     pub(crate) fn memory_key_of(
         &self,
@@ -1485,11 +1486,12 @@ impl ReadPolicy {
             dial: 0,
             ..self.clone()
         };
-        asking.memory_key(
-            root,
-            req,
-            &asking.classify_decision("", "", root, &canonical),
-        )
+        let mut decision = asking.classify_decision("", "", root, &canonical);
+        if decision.action.primary.level == Some(0) {
+            decision.action.primary.level = Some(1);
+            decision.abstract_view.level = decision.abstract_view.level.max(1);
+        }
+        asking.memory_key(root, req, &decision)
     }
 
     /// Where a request runs: the run's folder (the default), its scratch folder, or outside;
@@ -2274,6 +2276,11 @@ impl ReadPolicy {
         if command.contains("git") {
             let programs = git_programs(cwd);
             ctx = ctx.with_git_programs_off(!programs.diff, !programs.other);
+            // `git config --list` prints every setting: read them first, and the map's list
+            // form holds only when none is a credential. Read only where a line may list them.
+            if command.contains("config") {
+                ctx = ctx.with_git_config_clean(git_config_clean(cwd));
+            }
         }
         if let Some(s) = raw_scratch {
             ctx = ctx.with_scratch_root(s);
@@ -2540,7 +2547,10 @@ impl ReadPolicy {
                         .iter()
                         .any(|d| tamma_decide::matrix::git_index_may_hold_secrets(d, &ctx))
                 });
-            placed && (outside_read || git_read)
+            // `git show --no-ext-diff --no-textconv` with no revision misses the count of the
+            // `REV:path` form that lists those flags; `git_read` checks the whole line itself.
+            let git_count = p.reason == "map.positional_count_mismatch" && git_read;
+            (placed && (outside_read || git_read)) || git_count
         };
         if cls.part_decisions.is_empty() || !cls.part_decisions.iter().all(&mut lowerable) {
             return (cls, None);
@@ -2668,9 +2678,22 @@ impl ReadPolicy {
             if diffs && programs.diff && !diff_programs_off(&args) {
                 return true;
             }
+            // `git grep` at a revision: each word after its pattern is a path here or a commit
+            // (never a `REV:path`, tree or blob, which would search one file's content).
+            if sub == "grep" {
+                let Some((operands, _, _)) = grep_operands(&args) else {
+                    return true;
+                };
+                return operands.iter().any(|w| {
+                    w.contains(':')
+                        || w.starts_with('-')
+                        || (!eff_cwd.join(w).exists() && rev_kind(&eff_cwd, w) != RevKind::Commit)
+                });
+            }
             matches!(sub, "diff" | "log" | "show")
                 && names_revision(&args, &eff_cwd)
                 && !extra.git_read(sub, &args, eff_root, &eff_cwd)
+                && !extra.repo_revisions(sub, &args, eff_root, &eff_cwd)
         })
     }
 
@@ -4394,6 +4417,51 @@ fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)
     codes.contains(&code).then_some((code, out.stdout))
 }
 
+/// Whether every setting git in `cwd` sees (system, global, local, worktree, the files they
+/// include, and `GIT_CONFIG_*` from this environment, which the agent's shell inherits) is
+/// free of credentials ([`tamma_decide::matrix::git_config_holds_secret`]). `false` when git
+/// can't list them.
+fn git_config_clean(cwd: &Path) -> bool {
+    git_output(cwd, &["config", "--list", "--includes", "-z"], &[0])
+        .is_some_and(|(_, out)| !tamma_decide::matrix::git_config_holds_secret(&out))
+}
+
+/// What a revision names in the repository at `cwd`, as git resolves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevKind {
+    /// A commit (`<rev>^{commit}` resolves).
+    Commit,
+    /// No object at all: `rev-parse --verify` exits 1 (unknown name), in a repository git
+    /// opened. Git refuses such a revision and reads nothing.
+    NoObject,
+    /// A tree, blob or tag that is no commit, or anything git could not answer (it did not
+    /// start, the folder is no repository, `safe.directory` refused it): never admitted.
+    Other,
+}
+
+fn rev_kind(cwd: &Path, rev: &str) -> RevKind {
+    let verify = |spec: &str| {
+        git_output(
+            cwd,
+            &["rev-parse", "--verify", "--quiet", "--end-of-options", spec],
+            &[0, 1],
+        )
+        .map(|(code, _)| code)
+    };
+    // The folder must be a repository git opens; otherwise every answer below is an error.
+    if git_output(cwd, &["rev-parse", "--git-dir"], &[0]).is_none() {
+        return RevKind::Other;
+    }
+    match verify(&format!("{rev}^{{commit}}")) {
+        Some(0) => RevKind::Commit,
+        Some(1) => match verify(rev) {
+            Some(1) => RevKind::NoObject,
+            _ => RevKind::Other,
+        },
+        _ => RevKind::Other,
+    }
+}
+
 /// The programs git would start in `cwd`. When git can't tell, both kinds count.
 fn git_programs(cwd: &Path) -> GitPrograms {
     let unknown = GitPrograms {
@@ -4757,6 +4825,63 @@ impl<'a> Readable<'a> {
                 .any(|k| k.eq_ignore_ascii_case(resolved))
     }
 
+    /// Whether every revision `git diff`, `log` or `show` names here is a commit of this
+    /// repository (or names no object at all, which git refuses): reading the project's own history is a read like any other (owner's rule:
+    /// reads are level 0), whichever step made the commit (gridcalc v0.1.54 asks 50-56, a
+    /// checkpoint commit named by its short id). Each one is a plain name (no option, `@{`,
+    /// `$`) that git resolves to a commit, alone or as `a..b`/`a...b`; for `show`, `<rev>:<path>`
+    /// with a path [`git_object_path`] admits (never a secret file). Paths after `--` stay
+    /// inside the root. The options themselves are the map's to judge, and what a patch shows
+    /// is the secret check's ([`git_command_patch_secret_status`]).
+    fn repo_revisions(&self, sub: &str, args: &[&str], root: &Path, cwd: &Path) -> bool {
+        let (before, paths) = match args.iter().position(|a| *a == "--") {
+            Some(at) => (&args[..at], &args[at + 1..]),
+            None => (args, &[][..]),
+        };
+        let plain = |r: &str| {
+            !r.is_empty()
+                && !r.starts_with(['-', '.', '/'])
+                && !r.contains("@{")
+                && r.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'-' | b'.' | b'/' | b'~' | b'^')
+                })
+        };
+        // A commit, or a name git resolves to no object at all (git then fails and reads
+        // nothing). A tree, blob or tag id is neither: `git show <blob>` prints the file.
+        let resolves =
+            |r: &str| plain(r) && matches!(rev_kind(cwd, r), RevKind::Commit | RevKind::NoObject);
+        let mut words = before.iter();
+        while let Some(&w) = words.next() {
+            if w.starts_with('-') {
+                if GIT_VALUE_OPTIONS.contains(&w) {
+                    words.next();
+                }
+                continue;
+            }
+            if w == "HEAD" || cwd.join(w).exists() {
+                continue;
+            }
+            let ok = if let Some((rev, path)) = w.split_once(':').filter(|_| sub == "show") {
+                paths.is_empty() && resolves(rev) && git_object_path(root, cwd, path)
+            } else if let Some((a, b)) = w.split_once("...").or_else(|| w.split_once("..")) {
+                resolves(a) && resolves(b)
+            } else {
+                resolves(w)
+            };
+            if !ok {
+                return false;
+            }
+        }
+        paths.iter().all(|p| {
+            let p = p
+                .strip_prefix(":!")
+                .or_else(|| p.strip_prefix(":^"))
+                .unwrap_or(p);
+            !p.starts_with('-') && !p.starts_with(':') && contained(root, cwd, p)
+        })
+    }
+
     /// A range of the run's commits: `a..b` or `a...b`.
     fn range(&self, arg: &str, cwd: &Path) -> bool {
         arg.split_once("...")
@@ -5052,6 +5177,15 @@ fn git_command_patch_secret_status(
                 None => break "",
             }
         };
+        if sub == "grep" {
+            let args: Vec<&str> = rest.collect();
+            match check_git_grep_secrets(&eff_cwd, &args) {
+                GitPatchSecretCheck::Sensitive => return GitPatchSecretCheck::Sensitive,
+                GitPatchSecretCheck::Unverifiable => worst = GitPatchSecretCheck::Unverifiable,
+                GitPatchSecretCheck::Clean => {}
+            }
+            continue;
+        }
         if !matches!(sub, "diff" | "show" | "log") {
             continue;
         }
@@ -5125,6 +5259,121 @@ fn git_command_patch_secret_status(
             _ => GitPatchSecretCheck::Clean,
         };
         match status {
+            GitPatchSecretCheck::Sensitive => return GitPatchSecretCheck::Sensitive,
+            GitPatchSecretCheck::Unverifiable => worst = GitPatchSecretCheck::Unverifiable,
+            GitPatchSecretCheck::Clean => {}
+        }
+    }
+    worst
+}
+
+/// The operands of `git grep ARGS`: the words after its pattern that name revisions or
+/// paths (before a `--`), the paths after a `--`, and whether it searches the index. `None`
+/// when the pattern is read from a file (`-f`), which no map form lists.
+fn grep_operands<'a>(args: &[&'a str]) -> Option<(Vec<&'a str>, Vec<&'a str>, bool)> {
+    let mut has_expr = false;
+    let mut pattern_seen = false;
+    let mut cached = false;
+    let mut operands = Vec::new();
+    let mut it = args.iter().copied();
+    while let Some(w) = it.next() {
+        if w == "--" {
+            if !has_expr && !pattern_seen {
+                // `git grep -c -- PATTERN REV… [-- PATH…]`: the first `--` ends the options.
+                it.next()?;
+                let rest: Vec<&str> = it.collect();
+                let (revs, paths) = match rest.iter().position(|a| *a == "--") {
+                    Some(at) => (rest[..at].to_vec(), rest[at + 1..].to_vec()),
+                    None => (rest, Vec::new()),
+                };
+                operands.extend(revs);
+                return Some((operands, paths, cached));
+            }
+            return Some((operands, it.collect(), cached));
+        }
+        if let Some(long) = w.strip_prefix("--") {
+            match long {
+                "cached" => cached = true,
+                "regexp" => {
+                    it.next()?;
+                    has_expr = true;
+                }
+                "file" => return None,
+                _ if long.starts_with("regexp=") => has_expr = true,
+                _ if long.starts_with("file=") => return None,
+                _ => {}
+            }
+            continue;
+        }
+        if let Some(cluster) = w.strip_prefix('-').filter(|c| !c.is_empty()) {
+            if cluster.contains('f') {
+                return None;
+            }
+            if let Some(at) = cluster.find('e') {
+                has_expr = true;
+                if at + 1 == cluster.len() {
+                    it.next()?;
+                }
+            }
+            continue;
+        }
+        if !has_expr && !pattern_seen {
+            pattern_seen = true;
+        } else {
+            operands.push(w);
+        }
+    }
+    Some((operands, Vec::new(), cached))
+}
+
+/// Whether `git grep` could tell anything of a secret file: even a count (`-c`) or a name
+/// (`-l`) answers, pattern by pattern, what a file holds. So every file it would search, at
+/// each revision it names (`git ls-tree`) or in the index and worktree (`git ls-files`), must
+/// be no secret, and so must every path it is given. A revision must be a commit; a `REV:path`
+/// or a tree or blob id is not checked here and counts as unverifiable.
+fn check_git_grep_secrets(cwd: &Path, args: &[&str]) -> GitPatchSecretCheck {
+    let Some((operands, after, _cached)) = grep_operands(args) else {
+        return GitPatchSecretCheck::Unverifiable;
+    };
+    let mut revs = Vec::new();
+    let mut paths: Vec<&str> = after;
+    for w in operands {
+        if w.contains(':') || w.starts_with('-') {
+            return GitPatchSecretCheck::Unverifiable;
+        }
+        if cwd.join(w).exists() || is_sensitive_path(Path::new(w)) {
+            paths.push(w);
+        } else {
+            match rev_kind(cwd, w) {
+                RevKind::Commit => revs.push(w),
+                // Neither a path nor a commit: git refuses it, or it is a blob or tree.
+                _ => return GitPatchSecretCheck::Unverifiable,
+            }
+        }
+    }
+    for p in &paths {
+        let bare = p
+            .strip_prefix(":!")
+            .or_else(|| p.strip_prefix(":^"))
+            .unwrap_or(p);
+        if is_sensitive_path(Path::new(bare)) {
+            return GitPatchSecretCheck::Sensitive;
+        }
+    }
+    let listings: Vec<Vec<&str>> = if revs.is_empty() {
+        vec![vec!["ls-files", "-z", "--"]]
+    } else {
+        revs.iter()
+            .map(|r| vec!["ls-tree", "-r", "--name-only", "-z", r, "--"])
+            .collect()
+    };
+    let mut worst = GitPatchSecretCheck::Clean;
+    for mut cmd in listings {
+        cmd.extend(paths.iter().copied());
+        let Some((_, stdout)) = git_output(cwd, &cmd, &[0]) else {
+            return GitPatchSecretCheck::Unverifiable;
+        };
+        match nul_paths_secret_check(&stdout) {
             GitPatchSecretCheck::Sensitive => return GitPatchSecretCheck::Sensitive,
             GitPatchSecretCheck::Unverifiable => worst = GitPatchSecretCheck::Unverifiable,
             GitPatchSecretCheck::Clean => {}
@@ -5808,6 +6057,70 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// `rev_kind` fails closed: a folder git cannot open is no repository with unknown names in
+    /// it (review r1 of #665), and a blob or tree id is no commit.
+    #[test]
+    fn rev_kind_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        // Not a repository: every name is `Other`, never "no such object".
+        assert_eq!(rev_kind(&root, "deadbeef"), RevKind::Other);
+        assert_eq!(rev_kind(&root, "HEAD"), RevKind::Other);
+        let missing = root.join("gone");
+        assert_eq!(rev_kind(&missing, "deadbeef"), RevKind::Other);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        let base = git_commit_clean(&root);
+        assert_eq!(rev_kind(&root, &base), RevKind::Commit);
+        assert_eq!(rev_kind(&root, "HEAD"), RevKind::Commit);
+        assert_eq!(rev_kind(&root, "deadbeef1234"), RevKind::NoObject);
+        let id = |spec: &str| {
+            let out = std::process::Command::new("git")
+                .args(["rev-parse", spec])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        assert_eq!(rev_kind(&root, &id("HEAD:a.txt")), RevKind::Other);
+        assert_eq!(rev_kind(&root, &id("HEAD^{tree}")), RevKind::Other);
+        // A broken repository (its object store gone) fails closed too.
+        std::fs::remove_dir_all(root.join(".git/objects")).unwrap();
+        assert_ne!(rev_kind(&root, "deadbeef1234"), RevKind::NoObject);
+    }
+
+    #[test]
+    fn grep_operands_skip_the_pattern() {
+        let ops = |a: &[&'static str]| grep_operands(a);
+        assert_eq!(
+            ops(&["-c", "x", "HEAD"]),
+            Some((vec!["HEAD"], vec![], false))
+        );
+        assert_eq!(
+            ops(&["-c", "-e", "x", "HEAD:.env"]),
+            Some((vec!["HEAD:.env"], vec![], false))
+        );
+        assert_eq!(
+            ops(&["-ce", "x", "HEAD"]),
+            Some((vec!["HEAD"], vec![], false))
+        );
+        assert_eq!(ops(&["-cex", "HEAD"]), Some((vec!["HEAD"], vec![], false)));
+        assert_eq!(
+            ops(&["-c", "--cached", "x", "--", ".env"]),
+            Some((vec![], vec![".env"], true))
+        );
+        assert_eq!(
+            ops(&["-cF", "--", "x", "HEAD", "--", "src"]),
+            Some((vec!["HEAD"], vec!["src"], false))
+        );
+        assert_eq!(ops(&["-c", "-f", "pats", "HEAD"]), None);
+        assert_eq!(ops(&["-c", "--file=pats", "HEAD"]), None);
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            check_git_grep_secrets(tmp.path(), &["-c", "x", "HEAD"]),
+            GitPatchSecretCheck::Unverifiable
+        );
+    }
+
     /// `git_read` itself needs both flags wherever git would start a diff program: it is the
     /// check that admits a diff of the run's commits, so it does not lean on an earlier one.
     #[test]
@@ -5956,7 +6269,7 @@ mod tests {
             dial: 75,
             ..Default::default()
         };
-        // Reads are fs.read (1): only dial 0 asks for them.
+        // Reads are fs.read and git.read (0): they run even at dial 0.
         let manual = ReadPolicy {
             dial: 0,
             ..policy.clone()
@@ -5977,7 +6290,7 @@ mod tests {
                 tool_set: None,
             };
             assert!(policy.allows(Some(root.path()), &req), "{cmd}");
-            assert!(!manual.allows(Some(root.path()), &req), "{cmd}");
+            assert!(manual.allows(Some(root.path()), &req), "{cmd}");
         }
     }
 
@@ -6782,9 +7095,9 @@ mod tests {
         req.tool_name = "Read".into();
         req.input = json!({"file_path":root.join("sample file")});
         assert!(policy.allows(Some(&root), &req));
-        // v2 Decision 16: fs.read is level 1 (runs at dial >= 1, asks at dial 0).
+        // Reads are level 0: fs.read runs at every dial, dial 0 included.
         policy.dial = 0;
-        assert!(!policy.allows(Some(&root), &req));
+        assert!(policy.allows(Some(&root), &req));
         policy.dial = 1;
         assert!(policy.allows(Some(&root), &req));
         // v2 Decision 13: fs.read.outside is level 90 (asks at dial 75/89, runs at dial 90).
@@ -7197,12 +7510,18 @@ mod tests {
             assert!(!policy.refused(Some(&worktree), &req), "{command}");
             let (decision, _) = policy.decide_with_audit("p", "r", Some(&worktree), &req);
             assert!(decision.is_proceed(), "{command}");
-            // Below each part's own level it asks: reads are 1, the confirmed checks 30.
+            // Below each part's own level it asks: the confirmed checks are 30, while reads
+            // are 0 and run at any dial.
             let below = ReadPolicy {
                 dial: 0,
                 ..policy.clone()
             };
-            assert!(!below.allows(Some(&worktree), &req), "0: {command}");
+            let only_reads = !command.contains("npm");
+            assert_eq!(
+                below.allows(Some(&worktree), &req),
+                only_reads,
+                "0: {command}"
+            );
         }
         // The same commands aimed outside the worktree still ask.
         for command in automatic {
@@ -7421,12 +7740,18 @@ mod tests {
                 let req = bash(command, None);
                 assert!(policy.allows(Some(&worktree), &req), "{command}");
                 assert!(!policy.refused(Some(&worktree), &req), "{command}");
-                // Below each part's own level it asks: reads are 1, the confirmed checks 30.
+                // Below each part's own level it asks: the confirmed checks are 30, while
+                // reads are 0 and run at any dial.
                 let below = ReadPolicy {
                     dial: 0,
                     ..policy.clone()
                 };
-                assert!(!below.allows(Some(&worktree), &req), "0: {command}");
+                let only_reads = !command.contains("npm");
+                assert_eq!(
+                    below.allows(Some(&worktree), &req),
+                    only_reads,
+                    "0: {command}"
+                );
                 // The same command run in another folder asks.
                 assert!(
                     !policy.allows(Some(&worktree), &bash(command, Some(&elsewhere))),
@@ -7830,7 +8155,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
     assert!(!d_read.escalate);
     assert_eq!(d_read.choice, Some(ChoiceId::allow_once()));
     assert_eq!(d_read.action_id, "fs.read");
-    assert_eq!(d_read.level, 1);
+    assert_eq!(d_read.level, 0);
     assert_eq!(d_read.dial, 75);
     assert_eq!(d_read.decider, DeciderKind::Rules);
 
@@ -7979,7 +8304,7 @@ fn v2_shell_decides_live_part_by_part() {
     let d = decide(50, "ls -la");
     assert_eq!(
         (d.outcome, d.action_id.as_str(), d.level),
-        (DecisionOutcome::Proceed, "fs.read", 1)
+        (DecisionOutcome::Proceed, "fs.read", 0)
     );
     let d = decide(75, "mkdir sub");
     assert_eq!(
@@ -9779,7 +10104,13 @@ mod ask_reasons {
         };
         #[allow(unused_mut)]
         let mut rows: Vec<(&str, ReadPolicy, Option<&Path>, ApprovalRequest, AskReason)> = vec![
-            ("dial", policy(0, true), r, bash("ls"), AskReason::AboveDial),
+            (
+                "dial",
+                policy(0, true),
+                r,
+                bash("mkdir -p build"),
+                AskReason::AboveDial,
+            ),
             (
                 "read-only step, write",
                 policy(75, false),

@@ -228,7 +228,7 @@ fn perl_in_place_outside_the_checkout_on_a_secret_or_with_a_suffix_still_asks() 
 #[test]
 fn ask_4_awk_dedupe_on_a_user_array_is_a_read() {
     let l = layout(0);
-    assert_eq!(classify(&l, ASK4), ("fs.read".to_owned(), 1));
+    assert_eq!(classify(&l, ASK4), ("fs.read".to_owned(), 0));
     for prog in [
         "'!seen[$0]++'",
         "'{n[$1]++} END {print n[\"a\"]}' SPEC.md",
@@ -236,7 +236,7 @@ fn ask_4_awk_dedupe_on_a_user_array_is_a_read() {
         "'{k[$1, $2] = 1; print k[$1, $2]}' SPEC.md",
     ] {
         let line = format!("awk {prog}");
-        assert_eq!(classify(&l, &line), ("fs.read".to_owned(), 1), "{line}");
+        assert_eq!(classify(&l, &line), ("fs.read".to_owned(), 0), "{line}");
     }
 }
 
@@ -290,7 +290,7 @@ fn ask_5_printf_of_empty_lines_appended_to_the_spec_is_a_write() {
     );
     assert_eq!(
         classify(&l, "printf '%s\\n' '' x"),
-        ("fs.read".to_owned(), 1)
+        ("fs.read".to_owned(), 0)
     );
 }
 
@@ -321,14 +321,14 @@ fn printf_options_outside_writes_and_piped_text_still_ask() {
 #[test]
 fn ask_7_a_glob_that_matches_three_files_beside_3000_folders_is_a_read() {
     let l = layout(RUN_DIRS);
-    assert_eq!(classify(&l, ASK7), ("fs.read".to_owned(), 1));
+    assert_eq!(classify(&l, ASK7), ("fs.read".to_owned(), 0));
     // The same with the run's ~9,450 folders' worth of listing, twice over.
     assert_eq!(
         classify(
             &l,
             "grep -c ok $TMPDIR/sa*.txt $TMPDIR/run*.txt $TMPDIR/s*.txt"
         ),
-        ("fs.read".to_owned(), 1)
+        ("fs.read".to_owned(), 0)
     );
 }
 

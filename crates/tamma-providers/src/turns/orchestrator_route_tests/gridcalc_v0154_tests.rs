@@ -53,9 +53,17 @@ struct Gridcalc {
     _home: tempfile::TempDir,
     project: PathBuf,
     worktree: PathBuf,
+    /// Each checkpoint's short id in the recorded run, and its short id here.
+    checkpoints: Vec<(String, String)>,
     scratch: PathBuf,
     base: String,
 }
+
+/// The short ids of Tamma's checkpoint commits the recorded run printed (asks 50-56).
+const CHECKPOINTS: [&str; 9] = [
+    "3ec37c4", "12c068e", "1da10cf", "8db705e", "57d3279", "1b7b6ad", "c28b5cd", "bff6bff",
+    "42a6362",
+];
 
 impl Gridcalc {
     fn new() -> Self {
@@ -109,19 +117,51 @@ impl Gridcalc {
             )
             .unwrap();
         }
+        // The test file the run's debug step added, untracked (asks 55, 56).
+        std::fs::write(worktree.join("test/debug-exact-strings.test.js"), "x\n").unwrap();
+        // Tamma's checkpoint commits, which asks 50-56 name by the short ids the run printed:
+        // commits of the same repository on refs no branch checks out.
+        let mut parent = base.clone();
+        let checkpoints = CHECKPOINTS
+            .iter()
+            .map(|recorded| {
+                let id = git(
+                    &project,
+                    &["commit-tree", "HEAD^{tree}", "-p", &parent, "-m", recorded],
+                )
+                .trim()
+                .to_owned();
+                git(
+                    &project,
+                    &[
+                        "update-ref",
+                        &format!("refs/tamma/checkpoints/{recorded}"),
+                        &id,
+                    ],
+                );
+                parent = id.clone();
+                ((*recorded).to_owned(), id[..7].to_owned())
+            })
+            .collect();
         Self {
             _home: home,
             project,
             worktree,
             scratch,
             base,
+            checkpoints,
         }
     }
 
     fn line(&self, ask: &str) -> String {
-        ask.replace("{WT}", &self.worktree.to_string_lossy())
+        let mut line = ask
+            .replace("{WT}", &self.worktree.to_string_lossy())
             .replace("{BASE}", &self.base)
-            .replace("{SHORT}", &self.base[..7])
+            .replace("{SHORT}", &self.base[..7]);
+        for (recorded, here) in &self.checkpoints {
+            line = line.replace(recorded.as_str(), here);
+        }
+        line
     }
 
     /// The step's policy, as a coding step's turn gets it.
@@ -550,18 +590,28 @@ fn recorded_more() -> Vec<(u8, &'static str, bool, &'static str)> {
 
 /// Where each of asks 20-69 goes now. Every other ask runs with no card and no model call.
 ///
-/// - The person, by design: ask 25 requests `localhost:3187` with no server started in that
-///   command; ask 38 starts with `cd "$OLDPWD"`, a folder the previous command left and this
-///   one cannot know; ask 57 reads `git config --list --show-origin`, every git setting on the
-///   computer (credentials and tokens included).
-/// - The person, not yet mapped: asks 50-56 and 62 read Tamma's checkpoint commits by short
-///   id (`git ls-tree -r 12c068e`, `git show $(git rev-parse 12c068e):…`) or `git grep` at a
-///   revision. #315 admits only the run's own commits, as full ids; checkpoint commits are not
-///   among them yet.
-/// - The Orchestrator, whose answer it is: ask 58 reads the base's blobs without
-///   `--no-textconv`; #315's check leaves that to it.
-const PERSON: [u8; 11] = [25, 38, 50, 51, 52, 53, 54, 55, 56, 57, 62];
-const ORCHESTRATOR: [u8; 1] = [58];
+/// - The person, by design: ask 38 starts with `cd "$OLDPWD"`, a folder the agent's previous
+///   command left and this one cannot know, then runs `node` on code it imports from there.
+///
+/// Fixed here (owner's rules: reads are level 0 and never asked; running and testing the app
+/// never asks): ask 25 requests `localhost:3187` where nothing listens (refused, it reaches
+/// nothing); asks 50-56 and 62 read checkpoint commits of the project's own repository by
+/// short id (`git ls-tree`, `git show <c>:<path>`, `$(git rev-parse <c>)`, `git grep -c` at a
+/// revision); ask 57 lists git settings, which runs where they hold no credential. This
+/// machine's own settings (`~/.gitconfig`, the system file) are in what it lists: where one
+/// holds a credential, ask 57 still reaches the person, as it must.
+const PERSON: [u8; 1] = [38];
+
+/// Whether `git config --list` in `dir` shows a credential, as the live turn reads it.
+fn settings_hold_a_credential(dir: &Path) -> bool {
+    let out = std::process::Command::new("git")
+        .args(["config", "--list", "--includes", "-z"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    !out.status.success() || tamma_decide::matrix::git_config_holds_secret(&out.stdout)
+}
+const ORCHESTRATOR: [u8; 0] = [];
 
 #[test]
 fn asks_20_to_69_reach_the_person_only_where_they_must() {
@@ -587,7 +637,7 @@ fn asks_20_to_69_reach_the_person_only_where_they_must() {
             (false, false, ApprovalDecision::AllowOnce) => "runs",
             _ => "denied",
         };
-        let want = if PERSON.contains(&n) {
+        let want = if PERSON.contains(&n) || (n == 57 && settings_hold_a_credential(&g.worktree)) {
             "person"
         } else if ORCHESTRATOR.contains(&n) {
             "orchestrator"

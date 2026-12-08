@@ -1009,7 +1009,7 @@ fn r3_11_line_breaks_outside_words() {
     let ctx = run.ctx();
     // A lone assignment runs nothing: it is read as the no-op `:`.
     let set = run.bash_in(&ctx, "x='a\nb'");
-    assert_eq!((set.action_id.as_str(), set.level), ("fs.read", 1));
+    assert_eq!((set.action_id.as_str(), set.level), ("fs.read", 0));
     asks(
         &run,
         &ctx,
@@ -1559,7 +1559,7 @@ fn node_check_takes_options_before_the_file_only() {
         assert!(cls.level > 75, "{cmd}: {} {}", cls.action_id, cls.level);
     }
     let cls = run.bash("node --check src/a.js");
-    assert_eq!((cls.action_id.as_str(), cls.level), ("fs.read", 1));
+    assert_eq!((cls.action_id.as_str(), cls.level), ("fs.read", 0));
 }
 
 /// Owner's rule (gridcalc v0.1.54): the write-then-read floor stands only where there is no OS
