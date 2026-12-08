@@ -46,6 +46,7 @@
 "Needs attention" = "Needs attention";
 "Complete" = "Complete";
 "Idle" = "Idle";
+"Paused" = "Paused";
 "Nothing awaiting review" = "Nothing awaiting review";
 "Pair a workstation to see its activity." = "Pair a workstation to see its activity.";
 "New decisions and threads appear here." = "New decisions and threads appear here.";

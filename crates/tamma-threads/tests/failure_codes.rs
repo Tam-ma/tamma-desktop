@@ -135,9 +135,67 @@ fn a_signed_out_account_is_the_signed_out_code() {
     let id = refused(
         &fx,
         &t,
-        ProviderError::new(ErrorKind::AuthExpired, "sign in again: /Users/me/.claude"),
+        ProviderError::new(
+            ErrorKind::AuthExpired,
+            "sign in again: /example/home/.claude",
+        ),
     );
     assert_eq!(listed_code(&t, &id), "PROVIDER.ACCOUNT.SIGNED_OUT");
+}
+
+#[test]
+fn switching_a_stalled_thread_clears_its_code_before_the_next_turn() {
+    use tamma_providers::clock::Clock;
+    let clock = manual_clock();
+    let fx = Fx::with_clock(clock.clone());
+    let t = fx.threads();
+    let parent = root(&t);
+    let id = child(
+        &t,
+        &parent,
+        json!({"role": "implementer", "task": "Build the API"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": id}));
+    // Every account the implementer ranks is out; codex-work only briefly.
+    let soon = clock.now_ms() + 300;
+    for (account, resets) in [
+        ("claude-work", 4_102_444_800_000),
+        ("claude-personal", 4_102_444_800_000),
+        ("codex-work", soon),
+    ] {
+        fx.factory
+            .account(account)
+            .fail_next_turn(ProviderError::quota(
+                "session",
+                WindowKind::Session,
+                Some(resets),
+            ));
+    }
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": id, "text": "Add the error cases"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": id}));
+    let thread = get(&t, &id)["thread"].clone();
+    assert_eq!(thread["work_state"], "idle", "{thread}");
+    assert_eq!(listed_code(&t, &id), "PROVIDER.QUOTA.EXHAUSTED");
+
+    // codex-work is back; the person switches the thread to it by hand. The wait, and its
+    // code, are over before any turn runs.
+    clock.set(soon);
+    fx.hub.recheck_stale();
+    let switched = t
+        .call(
+            "thread.switch_provider",
+            "test",
+            json!({"thread_id": id, "instance_id": "codex-work"}),
+        )
+        .map(|v| v["provider_instance_id"].clone());
+    assert_eq!(switched.ok(), Some(json!("codex-work")));
+    let thread = get(&t, &id)["thread"].clone();
+    assert!(thread["last_error"].is_null(), "{thread}");
+    assert!(thread["last_error_code"].is_null(), "{thread}");
 }
 
 #[test]
@@ -160,7 +218,7 @@ fn an_unnamed_provider_failure_is_a_generic_suspension_with_no_text() {
     let id = refused(
         &fx,
         &t,
-        ProviderError::new(ErrorKind::Unknown, "boom in /Users/me/repo/src/lib.rs"),
+        ProviderError::new(ErrorKind::Unknown, "boom in /example/home/repo/src/lib.rs"),
     );
     let code = listed_code(&t, &id);
     assert_eq!(code, "THREAD.SUSPENDED");
@@ -275,6 +333,22 @@ fn a_rule_tightened_while_waiting_is_the_resume_blocked_code() {
         .unwrap();
     assert!(resumed.is_empty());
     assert_eq!(listed_code(&t, &id), "THREAD.RESUME_BLOCKED");
+
+    // A note written before the code existed (a v4 database) gets its code on the next
+    // check, without saying the same thing twice.
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET last_error_code = NULL WHERE thread_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    drop(db);
+    assert!(t
+        .resume_waiting(&|accounts| fx.hub.ready_to_resume(accounts))
+        .unwrap()
+        .is_empty());
+    assert_eq!(code(&t, &id), "THREAD.RESUME_BLOCKED");
+    assert_eq!(fx.count("THREAD.RESUME.BLOCKED"), 1);
 }
 
 #[test]
@@ -329,7 +403,7 @@ fn a_database_from_before_the_code_migrates_and_reads_no_code() {
     // A stray value outside the closed set (a hand edit, a newer build) is never read back.
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute(
-        "UPDATE threads SET last_error_code = 'auth failed for /Users/me' WHERE thread_id = ?1",
+        "UPDATE threads SET last_error_code = 'auth failed for /example/home' WHERE thread_id = ?1",
         [&id],
     )
     .unwrap();

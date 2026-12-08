@@ -105,6 +105,7 @@ impl FailureCode {
                 FailureCode::ProviderNotConfigured
             }
             (Some("ROLES.NEEDS_RANKING"), _) => FailureCode::RolesNeedRanking,
+            (Some(codes::WORKSPACE), _) => FailureCode::WorkspaceUnavailable,
             _ if e.message.starts_with("no provider chain matches") => {
                 FailureCode::ProviderNotConfigured
             }
@@ -230,7 +231,7 @@ mod tests {
         for v in [
             "",
             "THREAD.failed",
-            "worktree checkout failed: /Users/me/repo",
+            "worktree checkout failed: /example/home/repo",
             "suspended: switch_offered",
             "THREAD.FAILED ",
         ] {
@@ -263,7 +264,12 @@ mod tests {
             FailureCode::of_turn_error(&chain),
             FailureCode::ProviderNotConfigured
         );
-        let other = ThreadsError::internal("disk full at /Users/me/.tamma");
+        let workspace = ThreadsError::conflict(codes::WORKSPACE, "checkout at /example/home/repo");
+        assert_eq!(
+            FailureCode::of_turn_error(&workspace),
+            FailureCode::WorkspaceUnavailable
+        );
+        let other = ThreadsError::internal("disk full at /example/home/.tamma");
         assert_eq!(FailureCode::of_turn_error(&other), FailureCode::Failed);
     }
 

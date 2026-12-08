@@ -46,6 +46,7 @@
 "Needs attention" = "بحاجة إلى انتباه";
 "Complete" = "مكتمل";
 "Idle" = "خامل";
+"Paused" = "متوقف مؤقتًا";
 "Nothing awaiting review" = "لا شيء بانتظار المراجعة";
 "Pair a workstation to see its activity." = "اقرن محطة عمل لعرض نشاطها.";
 "New decisions and threads appear here." = "تظهر القرارات والمحادثات الجديدة هنا.";
@@ -115,7 +116,7 @@
 "This work needs your OK to move to another AI account. Open Tamma on your computer to approve the switch." = "يحتاج هذا العمل إلى موافقتك للانتقال إلى حساب ذكاء اصطناعي آخر. افتح تامّا على جهاز الكمبيوتر لتوافق على التبديل.";
 "Your AI provider can't take this work right now. It continues when the provider is back, or you can choose another provider on your computer." = "لا يستطيع مزوّد الذكاء الاصطناعي تولّي هذا العمل الآن. سيتابع العمل عند عودة المزوّد، أو يمكنك اختيار مزوّد آخر على جهاز الكمبيوتر.";
 "This work is paused. Open Tamma on your computer to see why and continue it." = "هذا العمل متوقف مؤقتًا. افتح تامّا على جهاز الكمبيوتر لمعرفة السبب ومتابعته.";
-"This agent used all the turns its role allows. Raise the limit on your computer or start a new thread." = "استنفد هذا الوكيل كل الأدوار التي يسمح بها دوره. ارفع الحد على جهاز الكمبيوتر أو ابدأ سلسلة جديدة.";
+"This agent used all the turns its role allows. Raise the limit on your computer or start a new thread." = "استنفد هذا الوكيل كل الدورات التي يسمح بها دوره. ارفع الحد على جهاز الكمبيوتر أو ابدأ محادثة جديدة.";
 "This work was rejected in review. Send new instructions to try again." = "رُفض هذا العمل في المراجعة. أرسل تعليمات جديدة لتحاول مجددًا.";
 "The last step may have changed files on your computer. Check the work on your computer before continuing." = "ربما غيّرت الخطوة الأخيرة ملفات على جهاز الكمبيوتر. راجع العمل على جهاز الكمبيوتر قبل المتابعة.";
 "Tamma could not prepare this work's folder. Open Tamma on your computer to check the project." = "تعذّر على تامّا تجهيز مجلد هذا العمل. افتح تامّا على جهاز الكمبيوتر لمراجعة المشروع.";

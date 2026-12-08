@@ -282,9 +282,9 @@ struct CompanionDisplayTests {
             try String(contentsOf: resources.appendingPathComponent("\($0).lproj/Localizable.strings"), encoding: .utf8)
         }
         for code in Self.threadFailureCodes {
-            let issue = CompanionIssue.threadFailure(code: code, reason: "auth failed in /Users/me/repo/src/lib.rs")
+            let issue = CompanionIssue.threadFailure(code: code, reason: "auth failed in /example/home/repo/src/lib.rs")
             #expect(issue.code == code)
-            #expect(!issue.messageKey.contains("/Users"), "\(code)")
+            #expect(!issue.messageKey.contains("/example"), "\(code)")
             if code != "THREAD.FAILED" {
                 #expect(issue.messageKey != fallback, "\(code) falls back to the generic text")
             }
@@ -301,9 +301,31 @@ struct CompanionDisplayTests {
         #expect(rejected.messageKey.contains("rejected in review"))
         // A code that is not a diagnostic code is ignored: the prose fallback decides, and
         // never shows the text itself.
-        let bad = CompanionIssue.threadFailure(code: "auth failed for /Users/me", reason: "private detail")
+        let bad = CompanionIssue.threadFailure(code: "auth failed for /example/home", reason: "private detail")
         #expect(bad.code == "THREAD.FAILED")
         #expect(!bad.messageKey.contains("private"))
+    }
+
+    @Test func anIdleThreadPausedWithACodeShowsItsGuidance() {
+        let suspensions = [
+            "PROVIDER_FAILOVER.CHAIN.EXHAUSTED", "PROVIDER.ACCOUNT.SIGNED_OUT", "PROVIDER.QUOTA.EXHAUSTED",
+            "PROVIDER.CONTEXT_TOO_SMALL", "PROVIDER.WEAKER_MODEL_ONLY", "PROVIDER.SWITCH_APPROVAL_REQUIRED",
+            "PROVIDER.UNAVAILABLE", "THREAD.SUSPENDED", "THREAD.RESUME_BLOCKED", "THREAD.TUTORIAL_PENDING",
+        ]
+        for code in suspensions {
+            let issue = CompanionIssue.threadIssue(workState: "idle", code: code, reason: "suspended: all_candidates_unavailable")
+            #expect(issue?.code == code)
+            #expect(issue?.messageKey == CompanionIssue(code: code).messageKey)
+        }
+        let quota = CompanionIssue.threadIssue(workState: "idle", code: "PROVIDER.QUOTA.EXHAUSTED", reason: nil)
+        #expect(quota?.messageKey.contains("usage limit") == true)
+        // An idle thread with no code (or a bad one) is just idle; a working thread's code is
+        // stale; a failed thread always says something.
+        #expect(CompanionIssue.threadIssue(workState: "idle", code: nil, reason: "waiting: private") == nil)
+        #expect(CompanionIssue.threadIssue(workState: "idle", code: "", reason: nil) == nil)
+        #expect(CompanionIssue.threadIssue(workState: "idle", code: "free text /example/home", reason: nil) == nil)
+        #expect(CompanionIssue.threadIssue(workState: "working", code: "PROVIDER.QUOTA.EXHAUSTED", reason: nil) == nil)
+        #expect(CompanionIssue.threadIssue(workState: "failed", code: nil, reason: "private detail")?.code == "THREAD.FAILED")
     }
 
     @MainActor @Test func machineNameAcceptsOnlyNames() {

@@ -531,15 +531,20 @@ fn named(
         .collect()
 }
 
-/// `[A-Z][A-Z0-9_]*(\.[A-Z0-9_]+)*`, at most 80 bytes: the iOS `CompanionIssue` diagnostic
-/// code form.
+/// `[A-Z][A-Z0-9_]*(\.[A-Z0-9_]+)+`, at most 80 bytes: the iOS `CompanionIssue` diagnostic
+/// code form, with at least one dot (a bare uppercase run could be a key id such as `AKIA…`),
+/// and nothing redaction would change.
 fn is_diagnostic_code(s: &str) -> bool {
     let part = |p: &str| {
         !p.is_empty()
             && p.bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
     };
-    s.len() <= 80 && s.starts_with(|c: char| c.is_ascii_uppercase()) && s.split('.').all(part)
+    s.len() <= 80
+        && s.contains('.')
+        && s.starts_with(|c: char| c.is_ascii_uppercase())
+        && s.split('.').all(part)
+        && redact(s) == s
 }
 
 /// Copies `value` by `shape`, or `None` when its JSON kind does not match the shape. Fields
@@ -1698,6 +1703,9 @@ mod tests {
             json!("THREAD..FAILED"),
             json!(".THREAD"),
             json!("1THREAD"),
+            json!("THREAD"),
+            json!("AKIAIOSFODNN7EXAMPLE"),
+            json!("AWS.AKIAIOSFODNN7EXAMPLE"),
             json!(""),
             json!(long),
             json!(-32004),

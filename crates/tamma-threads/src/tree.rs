@@ -478,7 +478,11 @@ pub(crate) fn fail(
     error: &str,
     code: crate::failure::FailureCode,
 ) -> Result<()> {
-    set_last_error(tx, row, clip(error, 500), code)?;
+    mark_last_error(row, clip(error, 500), code);
+    tx.execute(
+        SET_LAST_ERROR,
+        params![row.thread_id, row.last_error, code.as_str()],
+    )?;
     tx.execute(
         "UPDATE thread_messages SET state = 'failed' WHERE thread_id = ?1 AND state IN ('queued', 'active')",
         [&row.thread_id],
@@ -491,20 +495,15 @@ pub(crate) fn fail(
     Ok(())
 }
 
-/// Records why the thread stopped: the prose for this computer and the closed code for a phone.
-pub(crate) fn set_last_error(
-    tx: &Transaction<'_>,
-    row: &mut ThreadRow,
-    error: String,
-    code: crate::failure::FailureCode,
-) -> Result<()> {
+/// Saves why the thread stopped (`?1` thread, `?2` prose for this computer, `?3` the closed
+/// code for a phone). Written by each caller next to the event it records.
+pub(crate) const SET_LAST_ERROR: &str =
+    "UPDATE threads SET last_error = ?2, last_error_code = ?3 WHERE thread_id = ?1";
+
+/// Why the thread stopped, on the row: then save it with [`SET_LAST_ERROR`].
+fn mark_last_error(row: &mut ThreadRow, error: String, code: crate::failure::FailureCode) {
     row.last_error = Some(error);
     row.last_error_code = Some(code);
-    tx.execute(
-        "UPDATE threads SET last_error = ?2, last_error_code = ?3 WHERE thread_id = ?1",
-        params![row.thread_id, row.last_error, code.as_str()],
-    )?;
-    Ok(())
 }
 
 // ------------------------------------------------------------------ params
@@ -1611,13 +1610,17 @@ impl Threads {
         self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
             let note = clip(&format!("waiting: {why}"), 300);
-            if row.last_error.as_deref() != Some(note.as_str()) {
-                set_last_error(
-                    tx,
-                    &mut row,
-                    note,
-                    crate::failure::FailureCode::of_resume_block(why),
+            let code = crate::failure::FailureCode::of_resume_block(why);
+            // Said once; a note from before the code (a v4 database) still gets its code.
+            let said = row.last_error.as_deref() == Some(note.as_str());
+            if !said || row.last_error_code.is_none() {
+                mark_last_error(&mut row, note, code);
+                tx.execute(
+                    SET_LAST_ERROR,
+                    params![row.thread_id, row.last_error, code.as_str()],
                 )?;
+            }
+            if !said {
                 ev(
                     "THREAD.RESUME.BLOCKED",
                     json!({"threadId": row.thread_id, "reason": why}),
@@ -1885,6 +1888,16 @@ impl Threads {
                     params![sid, attempt_id],
                 )?;
             }
+            // A new attempt is running: why the last one stopped no longer applies, even if
+            // this one is cancelled before it settles.
+            if row.last_error.is_some() || row.last_error_code.is_some() {
+                row.last_error = None;
+                row.last_error_code = None;
+                tx.execute(
+                    "UPDATE threads SET last_error = NULL, last_error_code = NULL WHERE thread_id = ?1",
+                    [&row.thread_id],
+                )?;
+            }
             set_state(tx, &mut row, "working")?;
             ev(
                 "THREAD.ATTEMPT.STARTED",
@@ -2040,11 +2053,15 @@ impl Threads {
                         [&intent.attempt_id],
                     )?;
                     let reason = r.reason.clone().unwrap_or_else(|| json!({"status": r.status}));
-                    set_last_error(
-                        tx,
+                    let code = crate::failure::FailureCode::of_suspension(&reason);
+                    mark_last_error(
                         &mut row,
                         clip(&format!("suspended: {}", reason["reason"].as_str().unwrap_or("unavailable")), 300),
-                        crate::failure::FailureCode::of_suspension(&reason),
+                        code,
+                    );
+                    tx.execute(
+                        SET_LAST_ERROR,
+                        params![row.thread_id, row.last_error, code.as_str()],
                     )?;
                     set_state(tx, &mut row, "idle")?;
                     ev(

@@ -358,30 +358,30 @@ pub fn open(path: &Path) -> Result<Connection> {
             "unsupported thread schema version",
         ));
     }
+    // Additive columns, each checked by name: a database opened by a build that already had
+    // one must not fail on a second ALTER.
+    let mut columns: Vec<(&str, &str)> = Vec::new();
     if version < 4 {
         // Who answered an approval, and on which computer or phone.
-        let columns: Vec<String> = tx
-            .prepare("SELECT name FROM pragma_table_info('thread_approvals')")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for column in ["answered_by", "answered_on_device_id"] {
-            if !columns.iter().any(|c| c == column) {
-                tx.execute_batch(&format!(
-                    "ALTER TABLE thread_approvals ADD COLUMN {column} TEXT"
-                ))?;
-            }
-        }
+        columns.extend([
+            ("thread_approvals", "answered_by"),
+            ("thread_approvals", "answered_on_device_id"),
+        ]);
     }
     if version < 5 {
-        // The closed failure code a paired phone reads (#549). Checked by column, as a
-        // database opened by a build that already had it must not fail on a second ALTER.
-        let has_code: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name = 'last_error_code')",
-            [],
+        // The closed failure code a paired phone reads (#549).
+        columns.push(("threads", "last_error_code"));
+    }
+    for (table, column) in columns {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
             |r| r.get(0),
         )?;
-        if !has_code {
-            tx.execute_batch("ALTER TABLE threads ADD COLUMN last_error_code TEXT")?;
+        if !present {
+            tx.execute_batch(&format!(
+                "ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" TEXT DEFAULT NULL"
+            ))?;
         }
     }
     tx.execute(

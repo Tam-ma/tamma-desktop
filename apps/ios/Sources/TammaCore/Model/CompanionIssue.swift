@@ -39,6 +39,21 @@ public struct CompanionIssue: Sendable, Codable, Equatable {
         return .init(code: diagnosticCode(String(prefix)) ?? "THREAD.FAILED")
     }
 
+    /// What a thread row says needs the person: a failed thread always (older desktops send
+    /// only `last_error`), and an idle thread when the desktop gave a code for its pause. A
+    /// working thread shows nothing: the code belongs to an earlier attempt.
+    public static func threadIssue(workState: String?, code: String?, reason: String?) -> Self? {
+        switch workState {
+        case "failed":
+            return threadFailure(code: code, reason: reason ?? "")
+        case "idle":
+            guard let code, let valid = diagnosticCode(code) else { return nil }
+            return .init(code: valid)
+        default:
+            return nil
+        }
+    }
+
     public var messageKey: String {
         switch code {
         case "PROVIDER.NOT_CONFIGURED", "PROVIDER_FAILOVER.CHAIN.EXHAUSTED":
