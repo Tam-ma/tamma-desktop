@@ -110,37 +110,41 @@ fn write_all(fd: BorrowedFd<'_>, mut bytes: &[u8]) -> bool {
 }
 
 /// The descriptors this process has open now. Read before a fork: the forked child may not
-/// allocate.
-fn open_fds() -> Vec<RawFd> {
+/// allocate. `None` when they cannot be listed.
+fn open_fds() -> Option<Vec<RawFd>> {
     let dir = if cfg!(target_os = "linux") {
         "/proc/self/fd"
     } else {
         "/dev/fd"
     };
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter_map(|e| e.file_name().to_str()?.parse::<RawFd>().ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    let fds: Vec<RawFd> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str()?.parse::<RawFd>().ok())
+        .collect();
+    // fd 2 is always open here: a listing without it listed nothing real.
+    fds.contains(&2).then_some(fds)
 }
 
 /// Forks a relay that copies `held` to fd 2 until its last writer closes it, then exits. The
 /// relay keeps only `held` and fd 2 open: not the launcher's stdout, so whoever reads the
 /// command's output sees it end with the command, nor any lock or file the launcher holds. It
 /// stays in the launcher's process group, so the turn's teardown ends it with the child that
-/// holds the pipe. Should the fork fail, the pipe is closed: the child's later stderr is lost,
-/// never waited for.
+/// holds the pipe. Should the descriptors not be listed (the relay could then keep the
+/// launcher's stdout open) or the fork fail, the pipe is closed: the child's later stderr is
+/// lost, never waited for.
 fn hand_off(held: OwnedFd) {
     let keep = held.as_raw_fd();
-    let open = open_fds();
+    let Some(open) = open_fds() else {
+        drop(held);
+        return;
+    };
     // SAFETY: the forked child calls only `close`, blocking `read`, `write` and `_exit`, on
-    // memory allocated before the fork: all async-signal-safe.
+    // memory allocated before the fork, and frees none of it (`open` is only borrowed, never
+    // dropped before `_exit`): all async-signal-safe.
     match unsafe { nix::unistd::fork() } {
         Ok(nix::unistd::ForkResult::Child) => {
-            for fd in open {
+            for &fd in &open {
                 if fd != keep && fd != 2 {
                     let _ = nix::unistd::close(fd);
                 }
@@ -194,7 +198,13 @@ fn stdin_path() -> Option<std::path::PathBuf> {
 /// command's stdin. The copying thread is detached: it ends when stdin ends or the command
 /// stops reading, or with the launcher.
 pub(super) fn relay_stdin() -> std::io::Result<OwnedFd> {
+    use nix::fcntl::{fcntl, FcntlArg, FdFlag};
     let (read, write) = nix::unistd::pipe()?;
+    // Close-on-exec on both ends: the command gets the read end as its stdin (a copy, `dup2`),
+    // and must never hold the write end, or it would wait for its own stdin's end forever.
+    for fd in [&read, &write] {
+        fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    }
     std::thread::spawn(move || {
         let mut to = std::fs::File::from(write);
         let mut from = std::io::stdin().lock();

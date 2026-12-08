@@ -4286,7 +4286,9 @@ fn strip_wrappers_argv(
 
         // `npm exec --offline -- CMD …` runs `CMD` as written (from the project's
         // `node_modules/.bin` first): the command is `CMD`, floored where it is classified.
-        if base == "npm" {
+        // Only a trusted `npm` (by name, or in a system bin folder): `./npm` or a copy in the
+        // scratch folder is a program of its own, which `untrusted_command_path` judges.
+        if base == "npm" && is_trusted_command_path(word) {
             if let Some(at) = npm_exec_offline_args(&argv, i) {
                 npm_exec = true;
                 stripped_wrapper = true;
@@ -9898,8 +9900,8 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
                 continue;
             }
             // A name only the run's own code reads changes nothing a later program runs.
-            if let Some((k, v)) = split_env_assignment(arg)
-                .filter(|(k, _)| !super::command_map::env_name_is_inert(k))
+            if let Some((k, v)) =
+                split_env_assignment(arg).filter(|(k, _)| !super::command_map::env_name_is_inert(k))
             {
                 exported.push((k.to_owned(), v.to_owned()));
             }
@@ -14268,8 +14270,10 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     .all(|rp| !targets_repo_data(rp, self.eff_ctx))
             }
             ArgKind::GitPathInRepo => self.validate_path_in_project(value, true, false, read_only),
+            // A word starting with `+` is an option to a shell (`sh +e x.sh`), never its file.
             ArgKind::ExistingWorktreePath => {
-                self.validate_path_in_project(value, true, false, read_only)
+                !value.starts_with('+')
+                    && self.validate_path_in_project(value, true, false, read_only)
                     && is_unambiguous_existing_worktree_path(value, self.eff_ctx)
             }
             ArgKind::Int => super::command_map::is_non_neg_int(value),
@@ -14423,6 +14427,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
             ArgKind::InertEnvAssignment => super::command_map::inert_env_assignment(value),
+            ArgKind::TestOperand => !value.starts_with('-'),
         }
     }
 

@@ -447,7 +447,9 @@ fn a_fifo_in_a_hidden_folder_as_stderr_or_stdin_is_relayed(turn: &Turn) {
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
     };
-    let fstat = |fd: u8| format!("zmodload zsh/stat && zstat +mode -f {fd} >/dev/null && echo fstat-{fd}-ok");
+    let fstat = |fd: u8| {
+        format!("zmodload zsh/stat && zstat +mode -f {fd} >/dev/null && echo fstat-{fd}-ok")
+    };
 
     // stderr: a FIFO in a folder the command may not read.
     let (_, mut reader, writer) = fifo(&hidden, "stderr.fifo");
@@ -470,12 +472,30 @@ fn a_fifo_in_a_hidden_folder_as_stderr_or_stdin_is_relayed(turn: &Turn) {
     let (_, reader, mut writer) = fifo(&hidden, "stdin.fifo");
     writer.write_all(b"hello\n").unwrap();
     drop(writer);
-    let (code, out) = run(&format!("{}; cat", fstat(0)), Stdio::from(reader), Stdio::null());
+    let (code, out) = run(
+        &format!("{}; cat", fstat(0)),
+        Stdio::from(reader),
+        Stdio::null(),
+    );
     assert_eq!((code, out.as_str()), (0, "fstat-0-ok\nhello\n"));
     let (_, reader, held_open) = fifo(&hidden, "stdin-held.fifo");
     let (code, out) = run("echo ran", Stdio::from(reader), Stdio::null());
     assert_eq!((code, out.as_str()), (0, "ran\n"));
     drop(held_open);
+    // A writer that writes and closes only after the command started: the command reads it
+    // and sees its end (neither it nor anything it starts holds the relay's write end).
+    let (_, reader, mut late) = fifo(&hidden, "stdin-late.fifo");
+    let writes_late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        late.write_all(b"late\n").unwrap();
+    });
+    let (code, out) = run(
+        "sleep 30 </dev/null >/dev/null 2>&1 & cat; kill $! 2>/dev/null; true",
+        Stdio::from(reader),
+        Stdio::null(),
+    );
+    writes_late.join().unwrap();
+    assert_eq!((code, out.as_str()), (0, "late\n"));
 
     // node starts with that stderr, where it aborted before.
     let node = "node --version >/dev/null && echo node-ok";

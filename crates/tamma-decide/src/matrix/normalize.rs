@@ -4997,8 +4997,7 @@ impl State {
                         let word = if e.contains(['$', '`'])
                             && e.contains([
                                 '(', ')', '|', '&', ';', '<', '>', ' ', '\t', '[', ']', '*', '?',
-                            ])
-                        {
+                            ]) {
                             format!("\"{UNREAD_VALUE}\"")
                         } else if e.contains(['$', '`']) {
                             self.one_line(&e)
@@ -5061,7 +5060,7 @@ impl State {
                 if assignment_is_local(name) {
                     let holds_number = matches!(
                         self.vars.get(name.as_str()),
-                        Some(Value::Literal(o)) if plain_integer(o)
+                        Some(Value::Literal(o)) if !o.is_empty() && plain_integer(o)
                     );
                     match (literal(&v), self.cond) {
                         (Some(l), 0) => {
@@ -7937,13 +7936,28 @@ mod tests {
         assert!(got.contains("test /tamma-number -ne 0"), "{got}");
         assert!(!got.contains("$c"), "{got}");
         for (cmd, still_unknown) in [
-            ("for i in $(seq 1 2); do [ $c -ne 0 ]; c=$?; done", "test $c"),
+            (
+                "for i in $(seq 1 2); do [ $c -ne 0 ]; c=$?; done",
+                "test $c",
+            ),
             ("for i in 1 2; do echo $c; c=$?; done", "echo $c"),
             ("for i in $(seq 1 2); do c=$?; done; rm -rf ~/$c", "~/$c"),
-            ("for i in $(seq 1 2); do if true; then c=$?; fi; [ $c -ne 0 ]; done", "test $c"),
-            ("for i in $(seq 1 2); do true && c=$?; [ $c -ne 0 ]; done", "test $c"),
-            ("for i in $(seq 1 2); do ( c=$? ); [ $c -ne 0 ]; done", "test $c"),
-            ("for i in $(seq 1 2); do c=$(cat x); [ $c -ne 0 ]; done", "test $c"),
+            (
+                "for i in $(seq 1 2); do if true; then c=$?; fi; [ $c -ne 0 ]; done",
+                "test $c",
+            ),
+            (
+                "for i in $(seq 1 2); do true && c=$?; [ $c -ne 0 ]; done",
+                "test $c",
+            ),
+            (
+                "for i in $(seq 1 2); do ( c=$? ); [ $c -ne 0 ]; done",
+                "test $c",
+            ),
+            (
+                "for i in $(seq 1 2); do c=$(cat x); [ $c -ne 0 ]; done",
+                "test $c",
+            ),
         ] {
             let got = joined(cmd);
             assert!(got.contains(still_unknown), "{cmd}: {got}");

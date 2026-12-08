@@ -163,8 +163,17 @@ async fn scenario(command: &str, ask: bool) {
     })
     .await
     .expect("the step's turn ends with its ask refused");
-    assert_eq!(prediction.calls.load(Ordering::SeqCst), 0, "a model was asked");
-    let replay = call(&mut c, "events.replay", json!({"after_seq": "0", "limit": 1000})).await;
+    assert_eq!(
+        prediction.calls.load(Ordering::SeqCst),
+        0,
+        "a model was asked"
+    );
+    let replay = call(
+        &mut c,
+        "events.replay",
+        json!({"after_seq": "0", "limit": 1000}),
+    )
+    .await;
     assert!(
         !replay["events"]
             .as_array()

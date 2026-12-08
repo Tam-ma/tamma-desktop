@@ -12,7 +12,8 @@ use super::*;
 use tamma_decide::decision::STEP_HELD_REFUSAL;
 
 const UNKNOWN_PROGRAM: &str = "frobnicate --all";
-const ALLOW: &str = r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["src/cli.js"]}]}]}"#;
+const ALLOW: &str =
+    r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["src/cli.js"]}]}]}"#;
 const ESCALATING: &str =
     r#"{"parts":[{"part":1,"actions":[{"action":"fs.read","paths":["/etc/hosts"]}]}]}"#;
 const OTHER_COMMIT: &str = "git show 0123456789abcdef0123456789abcdef01234567:SPEC.md";
@@ -198,7 +199,12 @@ fn to_the_person() -> Vec<AskPath> {
 }
 
 /// Asks `p` on a fresh turn; a card that reaches the person is denied at once.
-fn ask(run: &Run, i: usize, p: &AskPath, workflow_step: bool) -> (Arc<LiveTurn>, ApprovalDecision, bool, Value) {
+fn ask(
+    run: &Run,
+    i: usize,
+    p: &AskPath,
+    workflow_step: bool,
+) -> (Arc<LiveTurn>, ApprovalDecision, bool, Value) {
     if let Some(reply) = p.judge {
         run.judged_by(FakeJudge::new(reply), Duration::from_secs(60));
     }

@@ -41,7 +41,8 @@ printf '%s' '{"cells":{"C1":"=B1*2","B1":"=SUM(B2:B5)","B5":"4","B2":"1","B4":"1
 node src/cli.js "$D/bottomup.json"; echo "exit=$?"
 node src/cli.js "$D/above.json"; echo "exit=$?""#;
 /// Card 73, `@planner`.
-pub(super) const CARD73: &str = r#"node --version; echo "exit=$?"; node -e "1" 2>&1 | head -3; echo "exit=${PIPESTATUS[0]}""#;
+pub(super) const CARD73: &str =
+    r#"node --version; echo "exit=$?"; node -e "1" 2>&1 | head -3; echo "exit=${PIPESTATUS[0]}""#;
 /// Card 76, `@debugger`: `{WT}` is the run's worktree.
 pub(super) const CARD76: &str = r#"cd '{WT}'; for i in 1 2 3 4 5 6 7 8; do node --version >/dev/null 2>$TMPDIR/n$i.err; echo "run $i exit=$?"; done; for i in 1 2 3 4 5 6 7 8; do head -c 300 $TMPDIR/n$i.err; done"#;
 /// Card 79, `@debugger`.

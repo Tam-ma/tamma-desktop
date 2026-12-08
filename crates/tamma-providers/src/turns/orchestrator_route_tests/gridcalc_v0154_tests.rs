@@ -1198,7 +1198,9 @@ fn no_classifier_result_reaches_the_person_without_the_orchestrator() {
             let held = to == "person";
             let to = if held { json!("orchestrator") } else { to };
             if held && a["routing"]["answer"] != "step_held" {
-                bad.push(format!("{line} (edits {edits}): not held for the Orchestrator {a}"));
+                bad.push(format!(
+                    "{line} (edits {edits}): not held for the Orchestrator {a}"
+                ));
             }
             if a["routing"]["to"] != to || a["routing"]["rule"] != rule || judge.calls() != calls {
                 bad.push(format!(

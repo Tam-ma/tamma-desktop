@@ -82,6 +82,8 @@ pub enum OptionArity {
     OptionalAttached,
     /// Takes a value in the next token or attached (`-n 5`, `-n5`, `--author foo`, `--author=foo`).
     SeparateOrAttached,
+    /// Takes a value in the next token only (`test -n x`): `-nt` is never `-n` with `t`.
+    SeparateOnly,
 }
 
 /// Policy for `--` end-of-options marker in a form.
@@ -203,6 +205,9 @@ pub enum ArgKind {
     /// `NAME=VALUE` with a name only the run's own code reads (see `env_name_is_inert`): what
     /// `export` may set without changing what a later program runs or reaches.
     InertEnvAssignment,
+    /// A `test` operand that is never one of its operators: anything not starting with `-`
+    /// (`test -n -ot f` would compare files).
+    TestOperand,
 }
 
 /// Structural precondition guard evaluated when a form matches.
@@ -792,6 +797,8 @@ pub(crate) fn env_name_is_inert(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         && !name.starts_with(|c: char| c.is_ascii_digit())
+        // A leading `_` is a loader's or runtime's own (`_RLD_LIST`, `_JAVA_OPTIONS`).
+        && !name.starts_with('_')
         && !super::normalize::names_a_setting(name)
         && !is_runtime_steering_env(name)
 }
@@ -808,25 +815,148 @@ pub(crate) fn inert_env_assignment(word: &str) -> bool {
 /// ([`super::normalize::names_a_setting`]): never inert.
 fn is_runtime_steering_env(name: &str) -> bool {
     const PREFIXES: &[&str] = &[
-        "LD_", "DYLD_", "NODE_", "NPM_", "PNPM_", "YARN_", "PYTHON", "PIP_", "PERL", "RUBY",
-        "GEM_", "JAVA", "JDK_", "GIT_", "SSH_", "GPG", "GNUPG", "BASH_", "ZSH", "SHELL", "AWS_",
-        "GOOGLE_", "AZURE_", "KUBE", "DOCKER_", "XDG_", "CARGO_", "RUSTC", "RUSTUP", "GO", "DENO_",
-        "BUN_", "UV_", "COREPACK_", "LANG", "LC_", "TERM", "HOME", "TMP", "TEMP", "PATH",
+        "LD_",
+        "DYLD_",
+        "NODE_",
+        "NPM_",
+        "PNPM_",
+        "YARN_",
+        "PYTHON",
+        "PIP_",
+        "PERL",
+        "RUBY",
+        "GEM_",
+        "JAVA",
+        "JDK_",
+        "GIT_",
+        "SSH_",
+        "GPG",
+        "GNUPG",
+        "BASH_",
+        "ZSH",
+        "SHELL",
+        "AWS_",
+        "GOOGLE_",
+        "AZURE_",
+        "KUBE",
+        "DOCKER_",
+        "XDG_",
+        "CARGO_",
+        "RUSTC",
+        "RUSTUP",
+        "GO",
+        "DENO_",
+        "BUN_",
+        "UV_",
+        "COREPACK_",
+        "LANG",
+        "LC_",
+        "TERM",
+        "HOME",
+        "TMP",
+        "TEMP",
+        "PATH",
+        "GLIBC_",
+        "MALLOC",
+        "ELECTRON_",
+        "BZIP",
     ];
     const PARTS: &[&str] = &[
-        "PATH", "HOME", "DIR", "FILE", "ROOT", "PREFIX", "CONFIG", "CONF", "OPTION", "OPTS",
-        "FLAGS", "ARGS", "PROXY", "CERT", "CA_", "_CA", "TLS", "SSL", "KEY", "TOKEN", "SECRET",
-        "PASS", "AUTH", "CRED", "HOST", "URL", "URI", "REGISTRY", "ENDPOINT", "SOCKET", "PORT",
-        "CACHE", "DEST", "OUT", "LOG", "PRELOAD", "LIBRARY", "LOADER", "INSERT", "STARTUP",
-        "PROFILE", "HISTORY", "EDITOR", "PAGER", "BROWSER", "COMMAND", "CMD", "EXEC", "SCRIPT",
-        "INCLUDE", "MODULE", "PLUGIN", "HOOK", "REQUIRE", "COVERAGE", "REPORT", "INSPECT",
-        "DEBUG_PORT", "USER", "ACCOUNT", "PROJECT", "REGION", "SHELL", "DATA", "REDIRECT",
-        "SYMLINK", "_FD", "CHANNEL", "UNIQUE_ID",
+        "PATH",
+        "HOME",
+        "DIR",
+        "FILE",
+        "ROOT",
+        "PREFIX",
+        "CONFIG",
+        "CONF",
+        "OPT",
+        "FLAGS",
+        "ARGS",
+        "PROXY",
+        "CERT",
+        "CA_",
+        "_CA",
+        "TLS",
+        "SSL",
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASS",
+        "AUTH",
+        "CRED",
+        "HOST",
+        "URL",
+        "URI",
+        "REGISTRY",
+        "ENDPOINT",
+        "SOCKET",
+        "PORT",
+        "CACHE",
+        "DEST",
+        "OUT",
+        "LOG",
+        "PRELOAD",
+        "LIBRARY",
+        "LOADER",
+        "INSERT",
+        "STARTUP",
+        "PROFILE",
+        "HISTORY",
+        "EDITOR",
+        "PAGER",
+        "BROWSER",
+        "COMMAND",
+        "CMD",
+        "EXEC",
+        "SCRIPT",
+        "INCLUDE",
+        "MODULE",
+        "PLUGIN",
+        "HOOK",
+        "REQUIRE",
+        "COVERAGE",
+        "REPORT",
+        "INSPECT",
+        "DEBUG_PORT",
+        "USER",
+        "ACCOUNT",
+        "PROJECT",
+        "REGION",
+        "SHELL",
+        "DATA",
+        "REDIRECT",
+        "SYMLINK",
+        "_FD",
+        "CHANNEL",
+        "UNIQUE_ID",
     ];
     matches!(
         name,
-        "ENV" | "IFS" | "PS4" | "CDPATH" | "PROMPT_COMMAND" | "CC" | "CXX" | "CPP" | "LD" | "AS"
-            | "AR" | "NM" | "FC" | "MAKE" | "MAKEFLAGS" | "MFLAGS" | "VISUAL" | "TZDIR"
+        "ENV"
+            | "IFS"
+            | "PS4"
+            | "CDPATH"
+            | "PROMPT_COMMAND"
+            | "CC"
+            | "CXX"
+            | "CPP"
+            | "LD"
+            | "AS"
+            | "AR"
+            | "NM"
+            | "FC"
+            | "MAKE"
+            | "MAKEFLAGS"
+            | "MFLAGS"
+            | "VISUAL"
+            | "TZDIR"
+            | "LOCALDOMAIN"
+            | "EXINIT"
+            | "VIMINIT"
+            | "GZIP"
+            | "NETRC"
+            | "R_ENVIRON"
     ) || PREFIXES.iter().any(|p| name.starts_with(p))
         || PARTS.iter().any(|p| name.contains(p))
 }
@@ -849,8 +979,8 @@ impl FormValidationHost for LexicalHost {
             ArgKind::PathInProject
             | ArgKind::GitConfigFileInProject
             | ArgKind::PathInProjectNotRepoRoot
-            | ArgKind::GitPathInRepo
-            | ArgKind::ExistingWorktreePath => lexical_path_ok(value),
+            | ArgKind::GitPathInRepo => lexical_path_ok(value),
+            ArgKind::ExistingWorktreePath => !value.starts_with('+') && lexical_path_ok(value),
             ArgKind::PathOrStdio => value == "-" || value == "/dev/null" || lexical_path_ok(value),
             ArgKind::AwkFileOperand => {
                 !is_awk_operand_assignment(value)
@@ -884,6 +1014,7 @@ impl FormValidationHost for LexicalHost {
             ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
             ArgKind::InertEnvAssignment => inert_env_assignment(value),
+            ArgKind::TestOperand => !value.starts_with('-'),
             ArgKind::RunCommit => {
                 value == "HEAD"
                     || (matches!(value.len(), 40 | 64)
@@ -1954,7 +2085,8 @@ fn validate_and_compile_form(
             }
             OptionArity::AttachedOnly
             | OptionArity::OptionalAttached
-            | OptionArity::SeparateOrAttached => {
+            | OptionArity::SeparateOrAttached
+            | OptionArity::SeparateOnly => {
                 let Some(ref vk) = opt.value_kind else {
                     return Err(format!(
                         "{:?} option `{}` must declare value_kind",
@@ -2400,7 +2532,9 @@ fn match_compiled_form(
                     return Err(MapRejectionReason::UnlistedOption);
                 };
                 match opt.arity {
-                    OptionArity::Flag => return Err(MapRejectionReason::ArityMismatch),
+                    OptionArity::Flag | OptionArity::SeparateOnly => {
+                        return Err(MapRejectionReason::ArityMismatch)
+                    }
                     OptionArity::AttachedOnly
                     | OptionArity::OptionalAttached
                     | OptionArity::SeparateOrAttached => {
@@ -2427,7 +2561,7 @@ fn match_compiled_form(
                     i += 1;
                 }
                 OptionArity::AttachedOnly => return Err(MapRejectionReason::ArityMismatch),
-                OptionArity::SeparateOrAttached => {
+                OptionArity::SeparateOrAttached | OptionArity::SeparateOnly => {
                     let Some(val) = argv.get(i + 1).map(String::as_str) else {
                         return Err(MapRejectionReason::ArityMismatch);
                     };
@@ -2455,7 +2589,7 @@ fn match_compiled_form(
                         i += 1;
                     }
                     OptionArity::AttachedOnly => return Err(MapRejectionReason::ArityMismatch),
-                    OptionArity::SeparateOrAttached => {
+                    OptionArity::SeparateOrAttached | OptionArity::SeparateOnly => {
                         let Some(val) = argv.get(i + 1).map(String::as_str) else {
                             return Err(MapRejectionReason::ArityMismatch);
                         };
@@ -2499,7 +2633,7 @@ fn match_compiled_form(
                     i += 1;
                 }
                 OptionArity::AttachedOnly => return Err(MapRejectionReason::ArityMismatch),
-                OptionArity::SeparateOrAttached => {
+                OptionArity::SeparateOrAttached | OptionArity::SeparateOnly => {
                     let Some(val) = argv.get(i + 1).map(String::as_str) else {
                         return Err(MapRejectionReason::ArityMismatch);
                     };
@@ -2811,5 +2945,47 @@ fn match_positional_slots(
         Err(MapRejectionReason::PositionalKindFailed)
     } else {
         Err(MapRejectionReason::PositionalCountMismatch)
+    }
+}
+
+#[cfg(test)]
+mod inert_env_tests {
+    use super::{env_name_is_inert, inert_env_assignment};
+
+    /// Only a name no runtime, loader, shell or tool reads is inert (`export` of it is a read).
+    #[test]
+    fn a_name_a_loader_runtime_or_tool_reads_is_never_inert() {
+        for name in ["RUN_ID", "DEBUG_NODE_RETRIES", "GRIDCALC_MODE", "A1"] {
+            assert!(env_name_is_inert(name), "{name}");
+        }
+        for name in [
+            "GLIBC_TUNABLES",
+            "MALLOC_CONF",
+            "MALLOC_ARENA_MAX",
+            "ELECTRON_RUN_AS_NODE",
+            "BZIP2",
+            "BZIP",
+            "LOCALDOMAIN",
+            "EXINIT",
+            "VIMINIT",
+            "GZIP",
+            "NETRC",
+            "R_ENVIRON",
+            "XZ_OPT",
+            "ZIPOPT",
+            "UNZIPOPT",
+            "_RLD_LIST",
+            "_JAVA_OPTIONS",
+            "_",
+            "NODE_OPTIONS",
+            "LD_PRELOAD",
+            "PATH",
+            "HTTPS_PROXY",
+            "lower",
+            "1ABC",
+        ] {
+            assert!(!env_name_is_inert(name), "{name}");
+            assert!(!inert_env_assignment(&format!("{name}=x")), "{name}");
+        }
     }
 }
