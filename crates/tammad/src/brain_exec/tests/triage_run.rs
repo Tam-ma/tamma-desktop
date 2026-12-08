@@ -257,7 +257,7 @@ impl World {
     /// Nothing the issue holds, nor a local path, ever reached the Brain.
     fn assert_nothing_leaked(&self) {
         let wire = serde_json::to_string(&self.mock.request_bodies()).unwrap();
-        for secret in [
+        for canary in [
             TITLE_CANARY,
             BODY_CANARY,
             "ledger.rs",
@@ -266,7 +266,7 @@ impl World {
             &self.checkout.display().to_string(),
             &self.worktree.display().to_string(),
         ] {
-            assert!(!wire.contains(secret), "{secret} leaked: {wire}");
+            assert!(!wire.contains(canary), "canary leaked to the Brain wire");
         }
         for r in self.mock.receipts() {
             for key in r.as_object().unwrap().keys() {
@@ -310,11 +310,12 @@ async fn a_desktop_triage_run_marks_decides_labels_and_unmarks_in_its_worktree()
     // Every turn ran in the run's worktree, never the person's checkout, and read the issue
     // locally (fenced as untrusted data).
     let cwds = w.account.cwd_seen();
-    assert_eq!(cwds.len(), 4, "{cwds:?}");
     assert!(
-        cwds.iter()
-            .all(|c| c.as_deref() == Some(w.worktree.as_path())),
-        "{cwds:?}"
+        cwds.len() == 4
+            && cwds
+                .iter()
+                .all(|c| c.as_deref() == Some(w.worktree.as_path())),
+        "expected all 4 triage turns to run in the worktree"
     );
     for req in w.account.requests() {
         assert!(req.input.contains(TITLE_CANARY));
