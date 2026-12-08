@@ -4062,6 +4062,14 @@ fn a_revision_without_new_tests_keeps_the_existing_tests_unchanged() {
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
     assert_eq!(r["status"], "completed", "{r}");
+    // A revision that writes no new tests is not refused for it (gridcalc-sort v0.1.54: the
+    // card counted "no new tests" as a refusal the policy never made), and the card is told
+    // it is a revision, so it does not read 0 tests written as a test-first result.
+    assert_eq!(r["summary"]["revision"], true, "{r}");
+    assert_eq!(r["summary"]["tests_written"], 0, "{r}");
+    assert!(r["summary"]["red_refused"].is_null(), "{r}");
+    assert_eq!(r["summary"]["red_refusals"], json!([]), "{r}");
+    assert!(r["summary"]["handoff_failure"].is_null(), "{r}");
     let greens: Vec<String> = f
         .agent
         .calls()
@@ -6036,6 +6044,12 @@ fn a_skipped_program_stays_skipped_across_the_debug_hand_off() {
     assert_eq!(coding_run["status"], "escalated", "{coding_run}");
     assert_eq!(coding_run["outcome_code"], coding::DEBUG_ESCALATED);
     assert_eq!(coding_run["answered_by"], "debug_handoff");
+    // The card says why the change was handed to debugging: here, the tests kept failing.
+    assert_eq!(
+        coding_run["summary"]["handoff_failure"], "tests_not_passing",
+        "{coding_run}"
+    );
+    assert_eq!(coding_run["summary"]["revision"], false, "{coding_run}");
     let calls = f.agent.calls();
     assert!(calls.iter().any(|c| c.kind == Kind::Debug));
     // Green never ran again after the debug run escalated.

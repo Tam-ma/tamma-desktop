@@ -364,8 +364,8 @@ it was asked (`routing.kind: agent_question` for the agent's question, as #578 w
 
 ## Where it shows
 
-- **Main chat** (`OrcThread`, the strip marked `data-chat-approvals`): the one card with Allow and
-  Deny. It says which agent and step asked ("@tester asked in the verify step") and why: the kind
+- **Main chat** (`OrcThread`, marked `data-chat-thread`): the one card with Allow and Deny, a row
+  of the thread placed when the agent asked, among the messages. It says which agent and step asked ("@tester asked in the verify step") and why: the kind
   when the ask has one, else the rule. Only `unclear` says that what the model said it does needs
   the person; an ask the model was never asked does not. A change of user or privileges (the
   card's `elevated` mark) says so ("this runs a program as another user or with raised
@@ -446,7 +446,7 @@ and a wake-up there follows the dial (`schedule.create` is 40).
 
 ## For a simulated person (benchmarks)
 
-Watch the main chat strip (`[data-chat-approvals]`), or `provider.turn.events` →
+Watch the main chat's thread (`[data-chat-thread] [data-approval-anchor]`), or `provider.turn.events` →
 `pending_approvals[]` with `routing.to == "person"`, and answer with
 `provider.turn.approval.respond`. The agent's dock has nothing to click. Below-dial asks from
 read-only steps (verify, self-review) no longer reach the person at all.

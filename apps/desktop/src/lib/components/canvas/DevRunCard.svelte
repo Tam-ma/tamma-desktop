@@ -35,6 +35,11 @@
   const docs = $derived(detail ? keyDocuments(detail) : NO_DOCUMENTS);
   const approval = $derived(run.outcomeCode === "action_needs_approval" || run.outcomeCode === "action_denied" ? run.outcomeCode : null);
   const handoffs = $derived(detail?.children ?? []);
+  /** Debugging is under way (the run waits on it, or a hand-off still works), or it is done. */
+  const debugging = $derived(run.waitingFor === "debug" || handoffs.some((c) => c.status === "active"));
+  /** A revision whose red was accepted with no new tests: the existing tests check it. Not
+   * when the count is unknown (`null`) or red's result was refused. */
+  const keptTests = $derived(run.coding?.revision === true && run.coding.testsWritten === 0 && !run.coding.redRefused);
   /** Only a much weaker model was left for the step: Tamma holds it rather than hand it over. */
   const weaker = $derived(active && run.lastErrorCode === "weaker_model_only");
   /** The step's prompt fits no available model's context window: no wait makes it fit. */
@@ -233,9 +238,13 @@
   {#if run.kind === "coding" && run.coding}
     <dl class="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-2xs" data-testid="devrun-coding-summary">
       <dt class="text-muted">{i18n.t("devruns.coding.testsWritten")}</dt>
-      <dd class="tabular-nums" data-testid="devrun-tests-written">{run.coding.testsWritten ?? "—"}</dd>
-      <dt class="text-muted">{i18n.t("devruns.coding.testsFailed")}</dt>
-      <dd class="tabular-nums" data-testid="devrun-tests-failed">{run.coding.testsFailed ?? "—"}</dd>
+      {#if keptTests}
+        <dd data-testid="devrun-tests-written" data-kept="true">{i18n.t("devruns.coding.keptExistingTests")}</dd>
+      {:else}
+        <dd class="tabular-nums" data-testid="devrun-tests-written">{run.coding.testsWritten ?? "—"}</dd>
+        <dt class="text-muted">{i18n.t("devruns.coding.testsFailed")}</dt>
+        <dd class="tabular-nums" data-testid="devrun-tests-failed">{run.coding.testsFailed ?? "—"}</dd>
+      {/if}
       <dt class="text-muted">{i18n.t("devruns.coding.testsPassed")}</dt>
       <dd data-testid="devrun-tests-passed">{testsStatus(run.coding.testsPassed, run.coding.testsRan)}</dd>
       <dt class="text-muted">{i18n.t("devruns.coding.lintPassed")}</dt>
@@ -243,6 +252,9 @@
         {lintStatus(run.coding)}{#if run.coding.lintCommand}<span class="text-muted"> · <code dir="ltr" data-testid="devrun-lint-command">{run.coding.lintCommand}</code></span>{/if}
       </dd>
     </dl>
+    {#if run.coding.revision && !keptTests && run.coding.testsWritten !== null && run.coding.testsFailed !== null && run.coding.testsFailed < run.coding.testsWritten}
+      <p class="mt-1 text-2xs text-faint" data-testid="devrun-revision-hint">{i18n.t("devruns.coding.revisionTestsPass")}</p>
+    {/if}
     {#if run.stage === "red" && run.coding.redRefused}
       <p class="mt-1 text-2xs text-warn" role="status" data-testid="devrun-red-refused" data-code={run.coding.redRefused}>
         {i18n.t("devruns.coding.redRefusedTitle")}: {i18n.t(`devruns.coding.redRefused.${run.coding.redRefused}`)}
@@ -265,7 +277,9 @@
   {#if run.kind === "coding" && (handoffs.length || run.waitingFor === "debug")}
     <div class="mt-2" data-testid="devrun-handoff">
       <h3 class="font-medium">{i18n.t("devruns.handoff.title")}</h3>
-      <p class="text-2xs text-faint">{i18n.t("devruns.handoff.hint")}</p>
+      <p class="text-2xs text-faint" data-testid="devrun-handoff-hint" data-reason={run.coding?.handoffFailure ?? "other"}>
+        {i18n.t(debugging ? "devruns.handoff.hint" : "devruns.handoff.hintDone", { reason: i18n.t(`devruns.handoff.reason.${run.coding?.handoffFailure ?? "other"}` as MessageKey) })}
+      </p>
       <ul class="mt-1 space-y-px text-2xs">
         {#each handoffs as child (child.runId)}
           <li data-testid="devrun-handoff-run" data-run={child.runId}>

@@ -3,7 +3,9 @@
 #
 # Template only: no account id, routes, zones, bucket names or secrets are committed.
 #   - account: set CLOUDFLARE_ACCOUNT_ID in your shell/CI (never in this file)
-#   - secrets: `wrangler secret put LAWH_SEED_HEX` (64 hex chars, per environment)
+#   - secrets: `wrangler secret put LAWH_SEED_HEX` (64 hex chars, per environment);
+#     optional `wrangler secret put LAWH_ERASURE_TOKEN` (≥ 32 chars) turns on the
+#     account-erasure hook POST /internal/erase
 #   - origins: the app and content origins MUST be different registrable hosts
 #     (e.g. app.lawh.example.invalid vs content.lawh.example.invalid); set them in vars.
 
@@ -12,6 +14,8 @@ main = "src/app-worker.ts"
 compatibility_date = "2026-11-01"
 workers_dev = true
 
+# Both Durable Object classes are only ever addressed through `namespace.jurisdiction("eu")`
+# (src/runtime.ts euStub), so every object is created and stored in the EU.
 [[durable_objects.bindings]]
 name = "TENANT_DO"
 class_name = "TenantDO"
@@ -24,13 +28,18 @@ class_name = "LiveDO"
 tag = "v1"
 new_sqlite_classes = ["TenantDO", "LiveDO"]
 
+# EU data location: the bucket is created with `--jurisdiction eu` (deploy-workers.yml) and
+# bound in the EU jurisdiction. Objects are encrypted at rest by R2.
 [[r2_buckets]]
 binding = "BLOBS"
 bucket_name = "tamma-lawh-blobs"
+jurisdiction = "eu"
 
 [vars]
 APP_ORIGIN = "https://app.lawh.example.invalid"
 CONTENT_ORIGIN = "https://content.lawh.example.invalid"
+# Tamma seat key set (tamma-desktop-web /.well-known/tamma-seat-keys.json). Empty = Tamma sign-in off.
+TAMMA_SEAT_KEYS_URL = ""
 CONTENT_AUDIENCE = "lawh-content"
 
 [observability]

@@ -7,6 +7,8 @@
   Appearance follows the app theme and locale (`data-lawh-mode` /
   `data-lawh-lang`). Trusted controls — outline, link confirmation, media
   lightbox, open externally — always render OUTSIDE the frame.
+  `origin` pins the hosted content origin tammad reported with the signed URL
+  (`lawh.hosted_view`); without it the build's `VITE_LAWH_CONTENT_ORIGIN` is used.
 -->
 <script lang="ts">
   import { openExternal } from "../../shell/open-external";
@@ -18,9 +20,15 @@
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
 
-  let { contentUrl, title, height = "18rem" }: { contentUrl: string | null | undefined; title: string; height?: string } = $props();
+  let {
+    contentUrl,
+    title,
+    height = "18rem",
+    origin: hostedOrigin = null,
+  }: { contentUrl: string | null | undefined; title: string; height?: string; origin?: string | null } = $props();
 
-  const origin = $derived(contentOrigin());
+  // Hosted Lawh reports its content origin with each signed URL; otherwise the build's origin.
+  const origin = $derived(hostedOrigin ? contentOrigin(hostedOrigin) : contentOrigin());
   const plan = $derived(planFrame(contentUrl, origin, title));
   const uid = $props.id();
 
@@ -127,8 +135,8 @@
 <section class="flex flex-col gap-2" aria-label={i18n.t("lawh.frameRegion", { title })} data-testid="lawh-frame-host">
   {#if plan.ok}
     <iframe bind:this={frame} id="lawh-frame-{uid}" class="w-full rounded-lg border border-line bg-bg" style:height title={title} data-testid="lawh-frame"></iframe>
-    <div class="flex flex-wrap items-center gap-2 text-2xs text-muted">
-      <Icon name="shield" size={12} /><span>{i18n.t("lawh.sandboxNote")}</span>
+    <div class="flex items-start gap-1.5 text-2xs text-muted">
+      <Icon name="shield" size={12} class="mt-0.5 shrink-0" /><span class="min-w-0 flex-1">{i18n.t("lawh.sandboxNote")}</span>
       {#if dropped > 0}<span class="text-warn" data-testid="lawh-dropped">{i18n.t("lawh.dropped", { count: dropped })}</span>{/if}
     </div>
     {#if outline.length}

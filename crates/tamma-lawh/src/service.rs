@@ -84,6 +84,9 @@ pub struct LawhConfig {
     pub faults: Arc<Faults>,
     /// Audience for signed content URLs.
     pub content_audience: String,
+    /// What is stripped from hosted uploads (home folders, environment values, context-store
+    /// content, long logs). The daemon adds the context folder.
+    pub hosted_minimizer: crate::minimize::Minimizer,
 }
 
 impl std::fmt::Debug for LawhConfig {
@@ -102,6 +105,7 @@ impl LawhConfig {
             clock: system_clock(),
             faults: Faults::new(),
             content_audience: "tamma-local-reader".to_owned(),
+            hosted_minimizer: crate::minimize::Minimizer::local(None),
         }
     }
 }

@@ -1591,6 +1591,53 @@ fn provider_switch_uses_the_admitted_accounts_governance_level_and_resumes_its_s
     assert_eq!(supplied.documents[0].id.as_deref(), Some(doc_id));
     assert!(!supplied.findings.is_empty());
 
+    // The next stage reads the research findings in its own inputs: the switch names them
+    // and does not repeat a clipped copy (#525).
+    hub.set_chain(serde_json::from_value(json!({"chain": {
+        "id": "analyst", "scope": {"role": "analyst"}, "entries": [{"instance_id": "ranked", "model": "m"}],
+    }})).unwrap()).unwrap();
+    conn.execute(
+        "UPDATE workflows SET accepted = ?2, stage_index = 1, status = 'waiting', escalation = ?3
+         WHERE workflow_id = ?1",
+        rusqlite::params![
+            id,
+            json!({"research": doc_id}).to_string(),
+            json!({"limits":{"generation":2,"stage_id":"ambiguity","accounts":[{"id":"ranked"}]}})
+                .to_string()
+        ],
+    )
+    .unwrap();
+    let switched = call(json!({
+        "target_kind":"workflow", "workflow_id":id, "stage_id":"ambiguity",
+        "account_id":"outside", "allow_outside_fallback":true, "include_workflow_documents":true,
+    }))
+    .unwrap();
+    assert_eq!(switched["status"], "completed", "{switched}");
+    let mut turn: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+        "workflow_id":id, "project_id":"proj-a", "role":"analyst", "input":"Assess the ambiguity",
+    }))
+    .unwrap();
+    turn.stage_id = Some("ambiguity".into());
+    assert_eq!(
+        hub.run_turn(turn).unwrap()["selected"]["instance_id"],
+        "outside"
+    );
+    let lineage = hub.lineage(id).unwrap();
+    let supplied = lineage
+        .handoffs
+        .last()
+        .unwrap()
+        .supplied_context
+        .as_ref()
+        .unwrap();
+    assert_eq!(supplied.documents.len(), 1, "{supplied:?}");
+    assert_eq!(supplied.documents[0].id.as_deref(), Some(doc_id));
+    assert!(
+        supplied.documents[0].content.contains("not repeated here"),
+        "{supplied:?}"
+    );
+    assert!(supplied.findings.is_empty(), "{supplied:?}");
+
     let mut policy = tamma_workflows::governance::AutonomyPolicy::default();
     policy
         .action_assignments

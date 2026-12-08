@@ -142,9 +142,25 @@ pub(crate) fn store_append(store: Store) -> tamma_providers::turns::store_writer
     )
 }
 
-/// Appends hub events to the store (failures are logged; the hub state is authoritative).
-pub(crate) fn event_sink(store: Store) -> EventSink {
+/// Appends hub events to the store (failures are logged; the hub state is authoritative), and
+/// hands the accounts they concern to the provider health notices
+/// ([`crate::provider_health`]), which only queue here: the hub holds its lock while it
+/// calls this.
+pub(crate) fn event_sink(
+    store: Store,
+    health: Option<std::sync::mpsc::Sender<crate::provider_health::Signal>>,
+) -> EventSink {
+    let health = health.map(std::sync::Mutex::new);
     Arc::new(move |e: ProviderEvent| {
+        if let Some(tx) = &health {
+            let signals = crate::provider_health::signals(&e);
+            if !signals.is_empty() {
+                let tx = tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for s in signals {
+                    let _ = tx.send(s);
+                }
+            }
+        }
         let tags: Vec<(&str, &str)> = e.tags.iter().map(|(k, v)| (*k, v.as_str())).collect();
         super::record_event(&store, e.event_type, e.payload, &tags);
     })

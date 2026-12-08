@@ -2,13 +2,27 @@
 //! `exact_strings` reads only this, never the test code.
 //!
 //! Each string the person asked the program to show or produce ([`crate::asked::exact_to_show`])
-//! is looked for, byte for byte, in the lines the change added to files outside test paths. In
+//! is looked for, byte for byte, in the lines the change added to files outside test paths,
+//! prose documents left out (a README or SPEC example is not what the program shows). In
 //! the completion check's own checkout of the checked commit (never the run's worktree), the
 //! confirmed test command then runs once per point of that literal, each run with one point
 //! changed: its first character, its last character, and one inner space or symbol. The
 //! string is shown exact only when every one of those runs fails where the unchanged commit
 //! passed: some test notices each change. A literal written more than once is tried at the
 //! next place only when the first did not prove it, up to [`MAX_OCCURRENCES`] places.
+//!
+//! A string the program builds at run time has no literal in its code (a comment that names
+//! it is not one): formula text a delete rewrites ("=SUM(A1:A4)"), a total it formats. Then
+//! the literal in the lines the change added to its tests is changed instead, the same way:
+//! every change failing a test that passed shows a test compares what the program produced
+//! with the string, character for character. Only an expected value counts
+//! ([`crate::expected_literal::expected_places`]): a string literal in the expected position
+//! of an assertion, with neither its actual side nor anything else in the same test or
+//! outside every test writing it (an input the test feeds in, an `expected` constant, a stub
+//! that returns it), in a test file outside fixture, mock, data and helper directories. A
+//! comment never holds it, in the code or the tests. Code that holds the literal is always
+//! what is changed: a string
+//! written in the code is never proven through its tests.
 //!
 //! The runs are made once. A later check (the landed commit) reuses a string's verdict only
 //! when the whole change has the same diff and the test command is the same: a repair that
@@ -58,8 +72,8 @@ pub(crate) enum Verdict {
     Proven,
     /// Some change left every test passing, at each place tried.
     NotProven,
-    /// The added code outside test paths does not hold the literal as written: built at run
-    /// time, or written with escapes.
+    /// Neither the added code outside test paths nor the change's added test lines hold the
+    /// literal as written.
     NotFound,
     /// The tests did not pass on the unchanged commit, so no change can show anything.
     BaselineFailed,
@@ -99,6 +113,10 @@ pub(crate) struct Proof {
     /// Taken from an earlier check of the same change: no run was made for it.
     #[serde(default)]
     pub reused: bool,
+    /// The places tried are in the change's added test lines: the code builds the string at
+    /// run time, so no literal of it is in the code.
+    #[serde(default)]
+    pub in_tests: bool,
 }
 
 /// What the unchanged commit's run of the test command showed.
@@ -152,10 +170,17 @@ pub(crate) fn prove(
         baseline,
     } = *checked;
     let added = added_lines(diff);
+    let (code, tests): (Vec<_>, Vec<_>) = added.into_iter().partition(|a| !a.test);
     let change = change_key(test, diff);
     let mut out = Vec::new();
     for (exact, origin) in given {
-        let places = places(dir, &added, exact);
+        let in_code = places(dir, &code, exact);
+        let in_tests = in_code.is_empty();
+        let places = if in_tests {
+            places(dir, &tests, exact)
+        } else {
+            in_code
+        };
         let mut proof = Proof {
             exact: exact.clone(),
             origin: origin.clone(),
@@ -165,6 +190,7 @@ pub(crate) fn prove(
             runs: Vec::new(),
             change: change.clone(),
             reused: false,
+            in_tests: in_tests && !places.is_empty(),
         };
         if places.is_empty() {
             out.push(proof);
@@ -183,6 +209,7 @@ pub(crate) fn prove(
                 && matches!(p.verdict, Verdict::Proven | Verdict::NotProven)
                 && p.occurrences == proof.occurrences
                 && p.change == proof.change
+                && p.in_tests == proof.in_tests
         }) {
             out.push(Proof {
                 reused: true,
@@ -327,35 +354,110 @@ fn mutate(text: &str, start: usize, c: char) -> String {
     format!("{}{other}{}", &text[..start], &text[start + c.len_utf8()..])
 }
 
-/// Each place (path, byte offset in the file) where an added line of a file outside test
-/// paths holds `exact` as written. Only regular files inside the checkout are read
-/// ([`checkout_file`]).
-fn places(dir: &Path, added: &[(String, Vec<usize>)], exact: &str) -> Vec<(String, usize)> {
+/// Each place (path, byte offset in the file) where an added line of one of the `added`
+/// files holds `exact` as written. Only regular files inside the checkout are read
+/// ([`checkout_file`]). A test line that holds it more than once is skipped: changing one of
+/// two copies an assertion compares with each other fails it whatever the program shows.
+fn places(dir: &Path, added: &[Added], exact: &str) -> Vec<(String, usize)> {
+    use crate::expected_literal::{code_places, expected_places, Lang};
     let mut out = Vec::new();
-    for (path, lines) in added {
+    for Added { path, lines, test } in added {
+        if *test && is_test_data_or_helper(path) {
+            continue;
+        }
         let Some(text) = checkout_file(dir, path).and_then(|f| std::fs::read_to_string(f).ok())
         else {
             continue;
         };
-        let mut offset = 0;
-        for (i, line) in text.split_inclusive('\n').enumerate() {
-            if lines.contains(&i) {
-                out.extend(
-                    line.match_indices(exact)
-                        .map(|(at, _)| (path.clone(), offset + at)),
-                );
-            }
-            offset += line.len();
-        }
+        let lang = Lang::of(path);
+        let offsets = if *test {
+            expected_places(&text, lang, exact)
+        } else {
+            code_places(&text, lang, exact)
+        };
+        let line_starts: Vec<usize> = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        out.extend(
+            offsets
+                .into_iter()
+                .filter(|&at| lines.contains(&(line_starts.partition_point(|&s| s <= at) - 1)))
+                .map(|at| (path.clone(), at)),
+        );
     }
     out
 }
 
-/// The files outside test paths that `diff` adds lines to: each path with the indexes (from
-/// 0) of its added lines in the checked file, read from the hunk headers (`@@ -3,0 +4,2 @@`).
-/// A symlink (mode `120000`) is not a file the runs change.
-fn added_lines(diff: &str) -> Vec<(String, Vec<usize>)> {
-    let mut files: Vec<(String, Vec<usize>)> = Vec::new();
+/// Whether a test path is a fixture, mock, test data or a helper rather than a test: a
+/// literal there is something a test feeds in or builds with, not what it expects.
+fn is_test_data_or_helper(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let parts: Vec<&str> = p.split('/').collect();
+    let dirs = &parts[..parts.len().saturating_sub(1)];
+    let file = parts.last().copied().unwrap_or_default();
+    let data_dir = dirs.iter().any(|d| {
+        let bare = d.trim_matches('_').replace(['_', '-'], "");
+        matches!(
+            bare.as_str(),
+            "fixtures"
+                | "fixture"
+                | "testdata"
+                | "mocks"
+                | "mock"
+                | "snapshots"
+                | "helpers"
+                | "helper"
+                | "utils"
+                | "util"
+                | "support"
+                | "data"
+                | "stubs"
+                | "fakes"
+                | "testutils"
+                | "testhelpers"
+                | "testsupport"
+        ) || (bare.starts_with("test")
+            && [
+                "util", "helper", "support", "data", "fixture", "mock", "stub", "fake",
+            ]
+            .iter()
+            .any(|w| bare.contains(w)))
+    });
+    const DATA: &[&str] = &[
+        ".json", ".jsonc", ".json5", ".csv", ".tsv", ".txt", ".yaml", ".yml", ".toml", ".xml",
+        ".html", ".htm", ".snap", ".ini", ".env", ".log", ".dat", ".sql", ".svg",
+    ];
+    let helper_file = ["helper", "util", "fixture", "mock", "stub", "fake", "setup"]
+        .iter()
+        .any(|w| file.contains(w));
+    data_dir || helper_file || DATA.iter().any(|ext| p.ends_with(ext))
+}
+
+/// A file the change adds lines to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Added {
+    path: String,
+    /// The indexes (from 0) of its added lines in the checked file.
+    lines: Vec<usize>,
+    /// It is a test path ([`trusted::is_test_path`]).
+    test: bool,
+}
+
+/// Whether `path` is a prose document: what it says is not what the program shows, and a
+/// test that reads it proves nothing about the program.
+fn is_prose(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    [".md", ".markdown", ".rst", ".adoc", ".asciidoc"]
+        .iter()
+        .any(|ext| p.ends_with(ext))
+}
+
+/// The files `diff` adds lines to, prose documents left out ([`is_prose`]): each path with
+/// the indexes (from 0) of its added lines in the checked file, read from the hunk headers
+/// (`@@ -3,0 +4,2 @@`), and whether it is a test path. A symlink (mode `120000`) is not a file
+/// the runs change.
+fn added_lines(diff: &str) -> Vec<Added> {
+    let mut files: Vec<Added> = Vec::new();
     let mut header = true;
     let mut link = false;
     let mut next = 0usize;
@@ -363,7 +465,11 @@ fn added_lines(diff: &str) -> Vec<(String, Vec<usize>)> {
         if l.starts_with("diff --git") {
             header = true;
             link = false;
-            files.push((String::new(), Vec::new()));
+            files.push(Added {
+                path: String::new(),
+                lines: Vec::new(),
+                test: false,
+            });
         } else if let Some(hunk) = l.strip_prefix("@@ ") {
             header = false;
             next = hunk
@@ -379,20 +485,21 @@ fn added_lines(diff: &str) -> Vec<(String, Vec<usize>)> {
             if let (Some(path), Some(file)) = (l.strip_prefix("+++ "), files.last_mut()) {
                 let path = path.trim();
                 let path = path.strip_prefix("b/").unwrap_or(path);
-                if !link && path != "/dev/null" && !trusted::is_test_path(path) {
-                    file.0 = path.to_owned();
+                if !link && path != "/dev/null" && !is_prose(path) {
+                    file.path = path.to_owned();
+                    file.test = trusted::is_test_path(path);
                 }
             }
         } else if l.starts_with('+') {
             if let Some(file) = files.last_mut() {
-                file.1.push(next);
+                file.lines.push(next);
             }
             next += 1;
         } else if l.starts_with(' ') {
             next += 1;
         }
     }
-    files.retain(|(path, added)| !path.is_empty() && !added.is_empty());
+    files.retain(|f| !f.path.is_empty() && !f.lines.is_empty());
     files
 }
 
@@ -649,8 +756,8 @@ mod tests {
         );
     }
 
-    /// A string built at run time, or written with escapes, is not in the added code: no run
-    /// can prove it.
+    /// A string built at run time, or written with escapes, with no test line holding it
+    /// either: no run can prove it.
     #[test]
     fn a_literal_not_in_the_added_code_is_not_found() {
         for code in [
@@ -661,14 +768,94 @@ mod tests {
             assert_eq!(p.verdict, Verdict::NotFound, "{code}");
             assert!(p.runs.is_empty());
         }
-        // The literal only in a test file, or in a line the change did not add.
+        // The literal in lines the change did not add, of the code and of a test file.
         let (dir, _) = checkout(CODE);
         std::fs::create_dir_all(dir.path().join("tests")).unwrap();
-        std::fs::write(dir.path().join("tests/row.test.js"), CODE).unwrap();
+        std::fs::write(dir.path().join("tests/row.test.js"), format!("x\n{CODE}")).unwrap();
         let diff = "diff --git a/tests/row.test.js b/tests/row.test.js\n--- /dev/null\n+++ b/tests/row.test.js\n@@ -0,0 +1 @@\n+x\ndiff --git a/src/row.js b/src/row.js\n--- a/src/row.js\n+++ b/src/row.js\n@@ -3 +3 @@\n+y\n";
         let mut run = || outcome(false, "t");
         let proofs = prove_in(&given(), diff, dir.path(), PASSED, &[], &mut run).unwrap();
         assert_eq!(proofs[0].verdict, Verdict::NotFound);
+    }
+
+    /// gridcalc-sort, v0.1.54: the formula text a delete rewrites ("=SUM(A1:A4)") is built at
+    /// run time, so no correct change writes it in its code. The check asked for it there
+    /// anyway, and the run looped on `exact_strings` for over two hours while its tests
+    /// compared the produced text with the string exactly. Now the literal in the change's
+    /// added test lines is changed instead: proven when every change fails a test, not when
+    /// a loose test lets one through. A literal in a prose document (SPEC.md) is never a
+    /// place, and code that holds the literal is always the place tried.
+    #[test]
+    fn a_string_built_at_run_time_is_proven_through_its_test_literal() {
+        const ENGINE: &str = "export const shrink = (f) => f.replace(/A5\\)/, 'A4)');\n";
+        const TEST: &str = "assert.equal(shrink(sheet.A7), \"=SUM(A1:A4)\");\n";
+        let formula = [("=SUM(A1:A4)".to_owned(), "AC-28".to_owned())];
+        // The checkout: the engine and its test, and a SPEC line that holds the literal.
+        let setup = |test: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            for (path, body) in [
+                ("src/ops.js", ENGINE),
+                ("test/ops.test.js", test),
+                ("SPEC.md", "Delete row 5 and A6 reads `=SUM(A1:A4)`.\n"),
+            ] {
+                let file = dir.path().join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, body).unwrap();
+            }
+            let diff = ["SPEC.md", "src/ops.js", "test/ops.test.js"]
+                .iter()
+                .map(|p| {
+                    format!("diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -0,0 +1 @@\n+x\n")
+                })
+                .collect::<String>();
+            (dir, diff)
+        };
+        // The test passes while what it compares with is what the engine produces.
+        let prove_with_test = |test: &str, passes: &dyn Fn(&str) -> bool| {
+            let (dir, diff) = setup(test);
+            let path = dir.path().join("test/ops.test.js");
+            let mut run = || outcome(passes(&std::fs::read_to_string(&path).unwrap()), "t");
+            let p = prove_in(&formula, &diff, dir.path(), PASSED, &[], &mut run).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), test, "restored");
+            p.into_iter().next().unwrap()
+        };
+        let exact = |t: &str| t.contains("\"=SUM(A1:A4)\"");
+        let p = prove_with_test(TEST, &exact);
+        assert_eq!(p.verdict, Verdict::Proven, "{p:?}");
+        assert!(p.in_tests);
+        assert!(p
+            .runs
+            .iter()
+            .all(|r| r.path == "test/ops.test.js" && r.caught));
+        // A loose test lets a change through: not proven.
+        let p = prove_with_test(TEST, &|t| t.contains("SUM(A1:A4"));
+        assert_eq!(p.verdict, Verdict::NotProven, "{p:?}");
+        // A line that compares the literal with itself is not a place.
+        let p = prove_with_test("assert.equal(\"=SUM(A1:A4)\", \"=SUM(A1:A4)\");\n", &|_| {
+            false
+        });
+        assert_eq!((p.verdict, p.runs.len()), (Verdict::NotFound, 0), "{p:?}");
+        // Code that holds the literal is the place, even when a test line holds it too.
+        let (dir, _) = setup(TEST);
+        std::fs::write(
+            dir.path().join("src/ops.js"),
+            "export const total = () => '=SUM(A1:A4)';\n",
+        )
+        .unwrap();
+        let (_, diff) = setup(TEST);
+        let code = dir.path().join("src/ops.js");
+        let mut run = || {
+            outcome(
+                std::fs::read_to_string(&code)
+                    .unwrap()
+                    .contains("'=SUM(A1:A4)'"),
+                "t",
+            )
+        };
+        let p = prove_in(&formula, &diff, dir.path(), PASSED, &[], &mut run).unwrap();
+        assert_eq!(p[0].verdict, Verdict::Proven, "{p:?}");
+        assert!(!p[0].in_tests);
+        assert!(p[0].runs.iter().all(|r| r.path == "src/ops.js"));
     }
 
     /// When the tests fail on the unchanged commit, no change can show anything: the string
@@ -894,23 +1081,212 @@ mod tests {
         assert_eq!(mutate(CODE, arrow, '→'), CODE.replace("0 → ", "0 Z "));
     }
 
-    /// The added lines are placed by the hunk headers, past context lines and removed lines,
-    /// for files outside test paths only.
+    /// A checkout holding `files`, every line of each added by the change.
+    fn checkout_files(files: &[(&str, &str)]) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut diff = String::new();
+        for (path, body) in files {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, body).unwrap();
+            let n = body.lines().count();
+            let added: String = body.lines().map(|l| format!("+{l}\n")).collect();
+            diff.push_str(&format!(
+                "diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{n} @@\n{added}"
+            ));
+        }
+        (dir, diff)
+    }
+
+    /// Proves `exact` on a checkout of `files` with a suite that fails as soon as any
+    /// literal of it changes anywhere (the most a mutation can show), and says how.
+    fn prove_files(files: &[(&str, &str)], exact: &str) -> Proof {
+        let (dir, diff) = checkout_files(files);
+        let root = dir.path().to_owned();
+        let paths: Vec<std::path::PathBuf> = files.iter().map(|(p, _)| root.join(p)).collect();
+        let bodies: Vec<String> = files.iter().map(|(_, b)| (*b).to_owned()).collect();
+        let mut run = || {
+            let same = paths
+                .iter()
+                .zip(&bodies)
+                .all(|(p, b)| std::fs::read_to_string(p).unwrap() == *b);
+            outcome(same, "t")
+        };
+        let given = [(exact.to_owned(), "AC-1".to_owned())];
+        prove_in(&given, &diff, &root, PASSED, &[], &mut run)
+            .unwrap()
+            .remove(0)
+    }
+
+    const ENGINE_JS: &str = "export const sort = (sheet) => sheet;\n";
+
+    /// Review of PR #627, finding 1: only an expected value proves a run-time string. An input
+    /// the test feeds in, a fixture or a helper is not one, whatever the tests do with it.
+    #[test]
+    fn an_input_or_a_fixture_literal_never_proves_a_string() {
+        let input = "test('sort keeps the formula', () => {\n  sheet.set(\"D2\", \"=B2*C2\");\n  sortRows(sheet);\n  assert.equal(sheet.value(\"D3\"), 20);\n});\n";
+        let p = prove_files(
+            &[("src/ops.js", ENGINE_JS), ("test/sort.test.js", input)],
+            "=B2*C2",
+        );
+        assert_eq!((p.verdict, p.runs.len()), (Verdict::NotFound, 0), "{p:?}");
+        // A fixture, a mock, test data or a helper file: never a place.
+        for path in [
+            "test/fixtures/sheet.json",
+            "test/fixtures/sheet.js",
+            "__mocks__/ops.js",
+            "test/testdata/expected.txt",
+            "test/test_helpers/expect.js",
+            "test/helpers.test.js",
+            // Review round 3: a helper or data directory, whatever its name starts with.
+            "tests/helpers/sheet.js",
+            "test/utils/sheet.js",
+            "tests/support/sheet.test.js",
+            "test/data/sheet.test.js",
+            "test/testutils/sheet.js",
+            "src/__fixtures__/sheet.test.js",
+            "test/test_fixtures/sheet.test.js",
+            "test/test_mocks/sheet.test.js",
+        ] {
+            let body = "it('d', () => {\n  assert.equal(out, \"=B2*C2\");\n});\n";
+            let p = prove_files(&[("src/ops.js", ENGINE_JS), (path, body)], "=B2*C2");
+            assert_eq!(p.verdict, Verdict::NotFound, "{path}: {p:?}");
+        }
+        // The expected value of an assertion, over several lines too, does.
+        for body in [
+            "test('d', () => {\n  assert.equal(sorted.D3, \"=B2*C2\");\n});\n",
+            "it('d', () => {\n  assert.equal(\n    sorted.D3,\n    \"=B2*C2\",\n  );\n});\n",
+            "it('d', () => {\n  expect(sorted.D3)\n    .toBe('=B2*C2');\n});\n",
+            "def test_d():\n    assert sorted_sheet['D3'] == '=B2*C2'\n",
+        ] {
+            let path = if body.starts_with("def") {
+                "tests/test_sort.py"
+            } else {
+                "test/sort.test.js"
+            };
+            let p = prove_files(&[("src/ops.js", ENGINE_JS), (path, body)], "=B2*C2");
+            assert_eq!(p.verdict, Verdict::Proven, "{body}: {p:?}");
+            assert!(p.in_tests);
+        }
+    }
+
+    /// Review of PR #627, finding 2: an assertion that compares the literal with itself, over
+    /// several lines, with an `expected` constant, or with a stub that returns it, passes
+    /// whatever the program shows: not a place.
+    #[test]
+    fn a_tautology_over_lines_constants_or_stubs_never_proves_a_string() {
+        for body in [
+            "it('t', () => {\n  assert.equal(\n    \"=SUM(A1:A4)\",\n    \"=SUM(A1:A4)\",\n  );\n});\n",
+            "it('t', () => {\n  const expected = \"=SUM(A1:A4)\";\n  assert.equal(expected, \"=SUM(A1:A4)\");\n});\n",
+            "it('t', () => {\n  const stub = () => \"=SUM(A1:A4)\";\n  assert.equal(stub(), \"=SUM(A1:A4)\");\n});\n",
+            // The constant or stub at the top of the file, around the test's block.
+            "const stub = () => \"=SUM(A1:A4)\";\nit('t', () => {\n  assert.equal(stub(), \"=SUM(A1:A4)\");\n});\n",
+        ] {
+            let p = prove_files(&[("src/ops.js", ENGINE_JS), ("test/ops.test.js", body)], "=SUM(A1:A4)");
+            assert_eq!((p.verdict, p.runs.len()), (Verdict::NotFound, 0), "{body}: {p:?}");
+        }
+        // A sibling test that feeds the literal in does not taint this one's expected value.
+        let sibling = "it('a', () => {\n  sheet.set('A6', \"=SUM(A1:A4)\");\n});\nit('b', () => {\n  assert.equal(after.A6, \"=SUM(A1:A4)\");\n});\n";
+        let p = prove_files(
+            &[("src/ops.js", ENGINE_JS), ("test/ops.test.js", sibling)],
+            "=SUM(A1:A4)",
+        );
+        assert_eq!(p.verdict, Verdict::Proven, "{p:?}");
+    }
+
+    /// Review of PR #627, finding 5: a comment in the code that names a run-time string is not
+    /// the string in the program, so it does not keep the proof from the test's expected
+    /// value; a real literal in the code still does.
+    #[test]
+    fn a_comment_naming_the_string_is_not_its_literal_in_the_code() {
+        let test = "it('t', () => {\n  assert.equal(after.A6, \"=SUM(A1:A4)\");\n});\n";
+        for code in [
+            "// rewrites \"=SUM(A1:A5)\" to \"=SUM(A1:A4)\"\nexport const shrink = (f) => f;\n",
+            "/*\n * \"=SUM(A1:A4)\" after a delete\n */\nexport const shrink = (f) => f;\n",
+        ] {
+            let p = prove_files(
+                &[("src/ops.js", code), ("test/ops.test.js", test)],
+                "=SUM(A1:A4)",
+            );
+            assert_eq!(p.verdict, Verdict::Proven, "{code}: {p:?}");
+            assert!(p.in_tests && p.runs.iter().all(|r| r.path == "test/ops.test.js"));
+        }
+        let p = prove_files(
+            &[
+                ("src/ops.py", "# \"=SUM(A1:A4)\"\nx = 1\n"),
+                (
+                    "tests/test_ops.py",
+                    "def test_t():\n    assert got == \"=SUM(A1:A4)\"\n",
+                ),
+            ],
+            "=SUM(A1:A4)",
+        );
+        assert!(p.in_tests, "{p:?}");
+        // Review round 3: a trailing comment and the inside of a block comment in the code
+        // never hold it.
+        for code in [
+            "export const shrink = (f) => f; // \"=SUM(A1:A4)\"\n",
+            "export const shrink = (f) => f; /* \"=SUM(A1:A4)\" */\n",
+            "/* the total\n   now \"=SUM(A1:A4)\" */\nexport const shrink = (f) => f;\n",
+        ] {
+            let p = prove_files(
+                &[("src/ops.js", code), ("test/ops.test.js", test)],
+                "=SUM(A1:A4)",
+            );
+            assert!(p.in_tests, "{code}: {p:?}");
+        }
+        // A line of code that starts with `*` is code, not a block comment's line.
+        let p = prove_files(
+            &[(
+                "src/ops.c",
+                "void total(const char **out) {\n  *out = \"=SUM(A1:A4)\";\n}\n",
+            )],
+            "=SUM(A1:A4)",
+        );
+        assert!(
+            !p.in_tests && p.runs.iter().all(|r| r.path == "src/ops.c"),
+            "{p:?}"
+        );
+        // A literal in the code is the place, never the test's.
+        let code = "export const total = () => \"=SUM(A1:A4)\"; // \"=SUM(A1:A4)\"\n";
+        let p = prove_files(
+            &[("src/ops.js", code), ("test/ops.test.js", test)],
+            "=SUM(A1:A4)",
+        );
+        assert!(
+            !p.in_tests && p.runs.iter().all(|r| r.path == "src/ops.js"),
+            "{p:?}"
+        );
+    }
+
+    fn added(path: &str, lines: &[usize], test: bool) -> Added {
+        Added {
+            path: path.to_owned(),
+            lines: lines.to_vec(),
+            test,
+        }
+    }
+
+    /// The added lines are placed by the hunk headers, past context lines and removed lines;
+    /// test paths are marked, and prose documents left out.
     #[test]
     fn added_lines_are_placed_by_their_hunk_headers() {
-        let d = "diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1,3 +1,3 @@\n keep\n-old\n+new\n keep\n@@ -9 +9,2 @@\n+x\n+y\ndiff --git a/t/a.test.js b/t/a.test.js\n--- a/t/a.test.js\n+++ b/t/a.test.js\n@@ -1 +1 @@\n+z\ndiff --git a/src/b.js b/src/b.js\n--- /dev/null\n+++ b/src/b.js\n@@ -0,0 +1 @@\n+w\ndiff --git a/src/gone.js b/src/gone.js\n--- a/src/gone.js\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
+        let d = "diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1,3 +1,3 @@\n keep\n-old\n+new\n keep\n@@ -9 +9,2 @@\n+x\n+y\ndiff --git a/t/a.test.js b/t/a.test.js\n--- a/t/a.test.js\n+++ b/t/a.test.js\n@@ -1 +1 @@\n+z\ndiff --git a/src/b.js b/src/b.js\n--- /dev/null\n+++ b/src/b.js\n@@ -0,0 +1 @@\n+w\ndiff --git a/src/gone.js b/src/gone.js\n--- a/src/gone.js\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\ndiff --git a/SPEC.md b/SPEC.md\n--- a/SPEC.md\n+++ b/SPEC.md\n@@ -1 +1 @@\n+=SUM(A1:A4)\n";
         assert_eq!(
             added_lines(d),
             [
-                ("src/a.js".to_owned(), vec![1, 8, 9]),
-                ("src/b.js".to_owned(), vec![0])
+                added("src/a.js", &[1, 8, 9], false),
+                added("t/a.test.js", &[0], true),
+                added("src/b.js", &[0], false)
             ]
         );
         // Only the one `b/` prefix is dropped: a folder named `b` is kept.
         let d = "diff --git a/b/x.js b/b/x.js\n--- /dev/null\n+++ b/b/x.js\n@@ -0,0 +1 @@\n+w\n";
-        assert_eq!(added_lines(d), [("b/x.js".to_owned(), vec![0])]);
+        assert_eq!(added_lines(d), [added("b/x.js", &[0], false)]);
         // A removed line that reads like a file header is not one.
         let d = "diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n--- x\n+++ y\n";
-        assert_eq!(added_lines(d), [("src/a.js".to_owned(), vec![0])]);
+        assert_eq!(added_lines(d), [added("src/a.js", &[0], false)]);
+        assert!(is_prose("docs/Guide.MD") && is_prose("README.rst"));
+        assert!(!is_prose("src/app.js") && !is_prose("public/index.html"));
     }
 }

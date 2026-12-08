@@ -903,6 +903,8 @@ impl SaqrPeerTransport {
                         | tamma_saqr::codes::METHOD_FORBIDDEN
                         // The same message id with another body never succeeds on a retry.
                         | tamma_saqr::codes::COMMAND_ID_REUSED
+                        // Cut off while it ran: it never runs again under this id.
+                        | tamma_saqr::codes::COMMAND_INTERRUPTED
                 ) {
                     RemoteDelivery::Refused {
                         code,

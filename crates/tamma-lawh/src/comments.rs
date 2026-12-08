@@ -179,6 +179,7 @@ impl Lawh {
                     body, kind, author, i64::from(from_decider), p.client_id, now
                 ],
             )?;
+            crate::hosted::enqueue_comment(tx, ctx.tid(), &page.page_id, &id, &p.client_id, now)?;
             ev("READING_ROOM.THREAD.CHANGED", ctx.tid(), json!({"commentId": id, "threadId": id, "pageId": page.page_id, "change": "posted", "fromDecider": from_decider, "authorKind": kind}))
                 .project(&project.project_id)
                 .tag("pageId", &page.page_id)

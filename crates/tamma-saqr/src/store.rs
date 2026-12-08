@@ -89,6 +89,18 @@ CREATE TABLE IF NOT EXISTS receipts (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (device_id, command_id)
 );
+-- A command that has started and has no receipt yet. Written before the command runs and
+-- removed with its receipt, so one left behind means the process died (or the executor
+-- panicked) mid-run: it becomes an interrupted receipt and is never run again.
+CREATE TABLE IF NOT EXISTS reservations (
+    device_id      TEXT    NOT NULL,
+    command_id     TEXT    NOT NULL,
+    generation     INTEGER NOT NULL,
+    request_digest TEXT    NOT NULL,
+    receipt        TEXT    NOT NULL,
+    created_at     INTEGER NOT NULL,
+    PRIMARY KEY (device_id, command_id)
+);
 CREATE TABLE IF NOT EXISTS outbox (
     seq        INTEGER PRIMARY KEY AUTOINCREMENT,
     event_key  TEXT    NOT NULL UNIQUE,

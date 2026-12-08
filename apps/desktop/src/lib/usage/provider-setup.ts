@@ -255,6 +255,8 @@ export interface PendingApproval {
   /** The complete, untruncated command or tool arguments so the operator can inspect everything before approving. */
   detail: string;
   expiresAt: number | null;
+  /** When the agent asked (`requested_at_ms`): where its card sits in the main chat. */
+  requestedAt?: number;
 }
 
 export interface TurnStreamEvent {
@@ -276,6 +278,8 @@ export interface CallerInfoNotice {
   list: "warn" | "block";
   reason: string;
   sites: number;
+  /** When Desktop saw the event: where the card sits in the main chat. */
+  at?: number;
 }
 
 export interface TurnPage {
@@ -409,7 +413,8 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const shape = s(obj(p["remember"])["shape"]).trim();
       const routing = approvalRouting(p["routing"]);
       const reasonCode = approvalReason(p["reason_code"]);
-      return [{ ...(routing ? { routing } : {}), ...(reasonCode ? { reasonCode } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(shape ? { remember: { shape } } : {}), ...(p["elevated"] === true ? { elevated: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      const requestedAt = nOrNull(p["requested_at_ms"]);
+      return [{ ...(routing ? { routing } : {}), ...(reasonCode ? { reasonCode } : {}), ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(shape ? { remember: { shape } } : {}), ...(p["elevated"] === true ? { elevated: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]), ...(requestedAt !== null ? { requestedAt } : {}) }];
     }),
   };
 }
