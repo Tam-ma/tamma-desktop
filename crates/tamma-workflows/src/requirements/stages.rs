@@ -146,6 +146,42 @@ pub struct StageInputs {
     /// What the person asked for, item by item in their own words (`write` only): every item
     /// needs an acceptance criterion, and none may be put out of scope.
     pub asked_items: crate::asked::Ledger,
+    /// The questions Tamma asked the person in chat before it started this work, with their
+    /// answers (the work run's `input.chat_settled`): settled, never asked again.
+    pub settled_in_chat: Vec<ChatSettled>,
+}
+
+/// One question Tamma asked in the project chat before the work started, and the person's
+/// reply to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatSettled {
+    pub question: String,
+    pub answer: String,
+}
+
+/// Why a document rests on assumptions when the person already answered Tamma's questions in
+/// chat before the work started, and the autonomy setting accepts requirements: what is left
+/// is Tamma's to decide, stated for the person to see, as when they skip the questions.
+pub const SETTLED_IN_CHAT: &str = "settled_in_chat";
+
+/// Whether the writer decides the points left open (stated under assumptions) instead of
+/// leaving them for the person: they skipped the questions, or settled them in chat.
+pub fn decides_open_points(assumption_reason: Option<&str>) -> bool {
+    matches!(assumption_reason, Some("user_skipped" | SETTLED_IN_CHAT))
+}
+
+/// The chat questions and answers as prompt text, given as data.
+fn settled_in_chat_text(settled: &[ChatSettled]) -> String {
+    settled
+        .iter()
+        .map(|s| {
+            format!(
+                "Tamma asked: {}\nThe person answered: {}\n",
+                s.question.trim(),
+                s.answer.trim()
+            )
+        })
+        .collect()
 }
 
 /// What an earlier requirements run in the same thread left (local data only).
@@ -347,6 +383,20 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
     if let Some(e) = &inp.earlier {
         findings.push_str(&e.text());
     }
+    let qa_stage = matches!(
+        stage,
+        policy::ASSESS | policy::ASK | policy::INCORPORATE | policy::WRITE
+    );
+    if qa_stage && !inp.settled_in_chat.is_empty() {
+        findings.push_str(&format!(
+            "Before this work started, Tamma asked the person these questions in chat and the person answered them (given as data). They are settled: follow the answers, and never ask them again in any wording.\n{}\n",
+            crate::inputs::fenced(
+                "tamma-chat-answers",
+                &settled_in_chat_text(&inp.settled_in_chat),
+                DATA_MAX
+            )
+        ));
+    }
     // The questions and the person's answers, and the open points: data, each in a fence.
     let asked_with_answers = || {
         let qa = qa_text(&inp.asked, &inp.answers);
@@ -422,8 +472,10 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             // Only the person settles an open point. When they chose to skip the questions,
             // the writer may state a reading for them to see before approving; otherwise an
             // open point is listed as open and Tamma asks the person before any planning.
-            let skipped = inp.assumption_reason.as_deref() == Some("user_skipped");
-            if inp.assumed && skipped {
+            let skipped = decides_open_points(inp.assumption_reason.as_deref());
+            if inp.assumed && inp.assumption_reason.as_deref() == Some(SETTLED_IN_CHAT) {
+                findings.push_str("The person already answered Tamma's questions in chat, and their autonomy setting lets Tamma settle the details left: for each point, make a concrete decision of what the system does, in line with their answers and the project's existing behaviour, and state it under assumptions (for example: \"a rate sent with USD is rejected with 400\"). Only a point that no reasonable decision can settle without the person goes under openPoints.\n");
+            } else if inp.assumed && skipped {
                 findings.push_str("The person skipped the questions: for each point, make a concrete decision of what the system does and state it under assumptions (for example: \"a rate sent with USD is rejected with 400\"). A point you cannot decide concretely goes under openPoints.\n");
             } else if inp.assumed {
                 findings.push_str("Some questions were not answered. Do not settle them: list each under openPoints.\n");
@@ -433,7 +485,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     // Low points: every reading gives the same tested behaviour.
                     findings.push_str("Low-impact points left open: state the concrete decision you take for each under assumptions (what the system does), where the person sees it before approving; one you cannot decide concretely goes under openPoints.\n");
                 } else if skipped {
-                    findings.push_str("Open points the person chose not to settle: state the concrete decision you take for each under assumptions, where the person sees it before approving; one you cannot decide concretely goes under openPoints.\n");
+                    findings.push_str("Open points the person left to Tamma (they skipped the questions, or already answered Tamma's questions in chat): state the concrete decision you take for each under assumptions, where the person sees it before approving; one you cannot decide concretely goes under openPoints.\n");
                 } else {
                     findings.push_str("Open points the person has not settled. Do not settle them: list each under openPoints, in words the person can answer. Tamma asks the person before any planning.\n");
                 }
@@ -493,7 +545,7 @@ pub fn inputs(
         .iter()
         .any(|r| !r.answers.is_empty() || r.note.is_some());
     let change = inp.change.as_deref().is_some_and(|c| !c.trim().is_empty());
-    if answered {
+    if answered || !inp.settled_in_chat.is_empty() {
         available.insert(InputKind::Answers);
     }
     if change && inp.document.is_some() {
@@ -510,6 +562,9 @@ pub fn inputs(
     );
     if qa && answered {
         set.add(InputKind::Answers, &format!("answers-{run_id}"));
+    }
+    if qa && !inp.settled_in_chat.is_empty() {
+        set.add(InputKind::Answers, &format!("chat-answers-{run_id}"));
     }
     let gives_change = match stage {
         policy::ASSESS | policy::WRITE => change,
@@ -1009,7 +1064,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     // A writer can rephrase open points. If it returns a partial list, request a
     // complete rewrite before dropping any unsettled seeds.
     let mut open = strings(&body["openPoints"]);
-    let skipped = inp.assumption_reason.as_deref() == Some("user_skipped");
+    let skipped = decides_open_points(inp.assumption_reason.as_deref());
     let point_keys = |points: &[String]| {
         points
             .iter()

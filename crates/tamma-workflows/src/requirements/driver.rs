@@ -166,6 +166,9 @@ struct AnswerInput<'a> {
     command_id: Option<&'a str>,
     held: Option<&'a str>,
     receipt: Option<(&'static str, &'a Value)>,
+    /// An approval only automation may give is checked against the person's policy in the
+    /// answer's own transaction (the Orchestrator's, see `crate::orc::asks`).
+    automated_only: bool,
 }
 
 /// `requirements.respond`.
@@ -361,12 +364,55 @@ fn held_gone() -> WorkflowError {
         .with_data(json!({"code": "WORKFLOW.HELD_MESSAGE_GONE"}))
 }
 
+/// A wait held for the Orchestrator reaches the person: its card shows and the thread says
+/// so. Returns `false` when the run no longer waits there.
+pub(crate) fn release_held(
+    tx: &Connection,
+    run_id: &str,
+    wait_id: &str,
+    note: &str,
+    now: &str,
+) -> Result<bool> {
+    let Some(row) = store::find(tx, run_id)? else {
+        return Ok(false);
+    };
+    let Some(wait) = row.wait.as_ref().filter(|w| {
+        w.wait_id == wait_id && row.status == status::ACTIVE && row.phase == phase::HUMAN
+    }) else {
+        return Ok(false);
+    };
+    crate::orc::asks::settled(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
+    event(
+        tx,
+        "REQUIREMENTS.RUN.WAITING",
+        &row,
+        json!({"waitId": wait.wait_id, "kind": wait.kind, "questions": wait.questions.len(),
+               "automated": false, "askedBy": crate::orc::asks::BY}),
+    )?;
+    thread_note(tx, &row, note, now)?;
+    Ok(true)
+}
+
+/// Whether the run's current wait is held for the Orchestrator ([`crate::orc::asks`]).
+fn held_wait(conn: &Connection, row: &RequirementsRunRow) -> Result<bool> {
+    match row.wait.as_ref() {
+        Some(w) => crate::orc::asks::held(
+            conn,
+            crate::orc::asks::REQUIREMENTS,
+            &row.run_id,
+            &w.wait_id,
+        ),
+        None => Ok(false),
+    }
+}
+
 /// The view of a run the Desktop list and thread show.
 fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
     let mut v = serde_json::to_value(row)?;
     let human = row.phase == phase::HUMAN && row.waiting_for == "human";
+    let held = human && held_wait(conn, row)?;
     v["stage_label"] = json!(if row.status == status::ACTIVE {
-        policy::stage_label(&row.stage, human)
+        policy::stage_label(&row.stage, human && !held)
     } else {
         match row.status.as_str() {
             status::COMPLETED => "Requirements approved",
@@ -375,7 +421,11 @@ fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
             _ => "Stopped",
         }
     });
-    v["waiting_for_you"] = json!(row.status == status::ACTIVE && human);
+    // A wait held for the Orchestrator is not the person's yet (see `crate::orc::asks`).
+    v["waiting_for_you"] = json!(row.status == status::ACTIVE && human && !held);
+    if held {
+        v["held_for"] = json!(crate::orc::asks::BY);
+    }
     v["held_count"] = json!(store::data(conn, &row.run_id)
         .ok()
         .and_then(|d| d.held_message)
@@ -591,6 +641,23 @@ fn earlier_run(conn: &Connection, row: &RequirementsRunRow) -> Result<Option<sta
         open_points,
         document: d.document,
     }))
+}
+
+/// The questions Tamma asked the person in chat before the work started, with their answers
+/// (the daemon's own `input.chat_settled` on the work run; see [`crate::orc`]).
+fn settled_in_chat(work: Option<&WorkflowRow>) -> Vec<stages::ChatSettled> {
+    work.and_then(|w| w.params["input"]["chat_settled"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|qa| {
+            let question = qa["question"].as_str()?.trim();
+            let answer = qa["answer"].as_str()?.trim();
+            (!question.is_empty() && !answer.is_empty()).then(|| stages::ChatSettled {
+                question: question.to_owned(),
+                answer: answer.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// See [`approved_document`].
@@ -839,6 +906,8 @@ impl Workflows {
         }
         loop {
             let result = self.requirements_pass(run_id);
+            // A wait held for the Orchestrator wakes it now that the pass has committed.
+            self.flush_ask_wakes();
             let mut driving = lock(&self.driving);
             if result.is_ok() && driving.get_mut(run_id).is_some_and(std::mem::take) {
                 continue;
@@ -993,6 +1062,7 @@ impl Workflows {
                 .and_then(|v| v["note"].as_str().map(str::to_owned))
                 .filter(|_| row.stage == WRITE),
             earlier: self.read(|c| earlier_run(c, row))?,
+            settled_in_chat: settled_in_chat(work.as_ref()),
             asked_items: if row.stage == WRITE {
                 let changes = self.read(|c| changes(c, &row.run_id))?;
                 crate::asked::build(&asked_sources(row, &data, work.as_ref(), &changes))
@@ -1156,6 +1226,30 @@ impl Workflows {
             if let Some(seeds) = &out.seeds {
                 d.seeds.clone_from(seeds);
             }
+            // The person already answered Tamma's questions in chat before this work started,
+            // and their setting accepts requirements: what the assessment still finds unclear
+            // is Tamma's to decide, stated under assumptions, never a second round of
+            // questions (the v0.1.54 benchmark asked five more, then waited for approval).
+            // A request that conflicts with itself still escalates; an open point the writer
+            // cannot decide still goes to the person.
+            let mut receipt = out.receipt.clone();
+            if row.stage == ASSESS
+                && receipt.verdict == Some(Verdict::Clarify)
+                && !inp.settled_in_chat.is_empty()
+                && r.engine == "local"
+                && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?
+                    .automated
+            {
+                receipt.verdict = Some(Verdict::Proceed);
+                r.assumed = true;
+                d.assumption_reason = Some(stages::SETTLED_IN_CHAT.into());
+                thread_note(
+                    tx,
+                    &r,
+                    "You already answered Tamma's questions in chat, so Tamma does not ask more: it states its decisions on the details left as assumptions in the requirements.",
+                    &self.now(),
+                )?;
+            }
             if let Some(c) = &out.clarified {
                 d.clarified = Some(c.clone());
             }
@@ -1203,7 +1297,6 @@ impl Workflows {
             // same question gives the same fingerprint, so a repeat is still dropped) and its
             // options only by number; the wording stays here.
             let salt = salt(tx)?;
-            let mut receipt = out.receipt.clone();
             for q in &mut receipt.questions {
                 let local = out.local_questions.iter().find(|l| l.id == q.id);
                 let key = policy::question_key(local.map_or(q.text.as_str(), |l| l.text.as_str()));
@@ -1318,7 +1411,7 @@ impl Workflows {
                     // A document that leaves points open is never approved by automation either:
                     // the person sees it, and answers the points before any planning.
                     let on_assumptions = (assumes
-                        && data.assumption_reason.as_deref() != Some("user_skipped"))
+                        && !stages::decides_open_points(data.assumption_reason.as_deref()))
                         || data
                             .document
                             .as_deref()
@@ -1344,8 +1437,7 @@ impl Workflows {
                         && !on_assumptions
                         && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?.automated;
                     if fresh {
-                        event(tx, "REQUIREMENTS.RUN.WAITING", &row, json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated || late}))?;
-                        let note = if late {
+                        let note: String = if late {
                             "Your message arrived after Tamma wrote the requirements; Tamma writes them again with it.".into()
                         } else if unwritten {
                             "Tamma wrote the requirements, but a message you sent while it wrote them may be missing. Check them, then approve the requirements or ask for a change.".into()
@@ -1362,7 +1454,17 @@ impl Workflows {
                         } else {
                             "Tamma wrote the requirements. Approve them or ask for a change.".into()
                         };
-                        thread_note(tx, &row, &note, &now)?;
+                        // The Orchestrator's run asks the Orchestrator first: no card and no
+                        // note reach the person unless it gives them the question.
+                        let held = !automated && !late && self.hold_requirements_wait(tx, &row, &note, &now)?;
+                        let mut payload = json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated || late});
+                        if held {
+                            payload["heldFor"] = json!(crate::orc::asks::BY);
+                        }
+                        event(tx, "REQUIREMENTS.RUN.WAITING", &row, payload)?;
+                        if !held {
+                            thread_note(tx, &row, &note, &now)?;
+                        }
                     }
                     if unwritten {
                         // The late messages, as the change the writer applies.
@@ -1653,6 +1755,7 @@ impl Workflows {
                 command_id: p.command_id.as_deref(),
                 held: None,
                 receipt: Some(("requirements.respond", &normalized)),
+                automated_only: false,
             },
         )?;
         if replayed {
@@ -1675,6 +1778,99 @@ impl Workflows {
         Ok(latest)
     }
 
+    /// `workflow.answer` at a requirements wait: the Orchestrator's answers, approval or
+    /// change, recorded as given `by` it ([`crate::orc::asks`]). The run then goes on.
+    pub(crate) fn requirements_answer_by(
+        &self,
+        run_id: &str,
+        wait_id: &str,
+        choice: &str,
+        args: &Value,
+        note: Option<String>,
+        by: &str,
+    ) -> Result<Value> {
+        let answers: Vec<Answer> = args["answers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| {
+                let answer = a["answer"].as_str().filter(|t| !t.trim().is_empty())?;
+                Some(Answer {
+                    question_id: a["question_id"].as_str()?.to_owned(),
+                    answer: clip(answer, MAX_ANSWER_CHARS),
+                })
+            })
+            .collect();
+        let note = note.map(|n| clip(&n, MAX_ANSWER_CHARS));
+        let change = (choice == policy::CHOICE_CHANGE)
+            .then(|| note.clone())
+            .flatten();
+        let (response, _) = self.requirements_answer(
+            run_id,
+            wait_id,
+            AnswerInput {
+                choice,
+                answers,
+                note: (choice != policy::CHOICE_CHANGE).then_some(note).flatten(),
+                change,
+                by,
+                on_device: None,
+                command_id: None,
+                held: None,
+                receipt: None,
+                automated_only: true,
+            },
+        )?;
+        self.kick_requirements(run_id);
+        Ok(response)
+    }
+
+    /// Holds a fresh wait of the Orchestrator's run for the Orchestrator
+    /// ([`crate::orc::asks`]). Returns whether it is held.
+    fn hold_requirements_wait(
+        &self,
+        tx: &Connection,
+        row: &RequirementsRunRow,
+        note: &str,
+        now: &str,
+    ) -> Result<bool> {
+        // A Tamma AI run's wait is answered by the person only.
+        let Some(wait) = row.wait.as_ref().filter(|_| row.engine == "local") else {
+            return Ok(false);
+        };
+        let Some(wf) =
+            crate::orc::asks::mediating_run(tx, self.has_waker(), row.work_workflow_id.as_deref())?
+        else {
+            return Ok(false);
+        };
+        let questions: Vec<Value> = wait
+            .questions
+            .iter()
+            .map(|q| json!({"id": q.id, "text": q.text, "options": q.options}))
+            .collect();
+        let message_id = crate::orc::asks::hold(
+            tx,
+            &wf,
+            &crate::orc::asks::Ask {
+                kind: crate::orc::asks::REQUIREMENTS,
+                id: &row.run_id,
+                wait_id: &wait.wait_id,
+                run_id: &row.run_id,
+                flow: "requirements",
+                stage: &row.stage,
+                reason: Some(wait.kind.as_str()),
+                question: &wait.question,
+                questions: Value::Array(questions),
+                options: wait.options.iter().map(|o| o.id.clone()).collect(),
+                note,
+                task: Value::Null,
+            },
+            now,
+        )?;
+        self.queue_ask_wake(&wf.project_id, &message_id);
+        Ok(true)
+    }
+
     /// Records an answer and moves the run to `respond` (the caller then drives it).
     /// `answer.command_id` names the command or chat message that answers: a retry of the
     /// same one is a replay, any other answer to a wait already answered is refused.
@@ -1695,6 +1891,7 @@ impl Workflows {
             command_id,
             held,
             receipt,
+            automated_only,
         } = answer;
         let choice = choice.trim().to_ascii_lowercase();
         let now_ms = self.now_ms();
@@ -1742,6 +1939,12 @@ impl Workflows {
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
+            if automated_only && choice == policy::CHOICE_APPROVE {
+                crate::orc::asks::person_only(
+                    tx,
+                    &DocumentTypeKey::AcceptanceCriteria.action_key(),
+                )?;
+            }
             if choice == policy::CHOICE_ANSWER && answers.is_empty() && note.is_none() {
                 return Err(WorkflowError::invalid("Answer at least one question."));
             }
@@ -1786,6 +1989,7 @@ impl Workflows {
             row.answered_by = Some(by.into());
             row.answered_on_device_id.clone_from(&on_device);
             row.updated_at_ms = now_ms;
+            crate::orc::asks::settled(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
             store::save(tx, &row)?;
             store::save_data(tx, run_id, &data)?;
             event(
@@ -2125,6 +2329,11 @@ impl Workflows {
             let Some(row) = open_thread_run(tx, project, &thread)? else {
                 return Ok(None);
             };
+            // A wait held for the Orchestrator is not the person's yet: their message goes to
+            // the Orchestrator, which answers the run (`crate::orc::asks`).
+            if held_wait(tx, &row)? {
+                return Ok(None);
+            }
             let waiting = row.phase == phase::HUMAN;
             // Only the person replies to Tamma's question: anyone else's message is routed as
             // if Tamma asked nothing, and so held and refused below.
@@ -2171,6 +2380,7 @@ impl Workflows {
                 command_id: Some(message_id),
                 held: None,
                 receipt: None,
+                automated_only: false,
             };
             let outcome = match plan {
                 Plan::Run(ChatRoute::Answer) => self
@@ -2338,7 +2548,9 @@ impl Workflows {
         // The run can reach a wait between a look and the transaction: the message then
         // answers that wait (looked at again), never joins answers the waiting document lacks.
         for _ in 0..MAX_ROUTE_ATTEMPTS {
-            let at_wait = row.status == status::ACTIVE && row.phase == phase::HUMAN;
+            let at_wait = row.status == status::ACTIVE
+                && row.phase == phase::HUMAN
+                && !self.read(|c| held_wait(c, &row))?;
             if let (true, Some(wait)) = (at_wait, row.wait.as_ref()) {
                 let approve = row.stage == APPROVE;
                 let answered = self.requirements_answer(
@@ -2358,6 +2570,7 @@ impl Workflows {
                         command_id: Some(message_id),
                         held: Some(message_id),
                         receipt: None,
+                        automated_only: false,
                     },
                 );
                 match answered {
@@ -2380,7 +2593,7 @@ impl Workflows {
                         "Tamma is no longer waiting for this answer.",
                     ));
                 }
-                if row.phase == phase::HUMAN && row.wait.is_some() {
+                if row.phase == phase::HUMAN && row.wait.is_some() && !held_wait(tx, &row)? {
                     return Ok(Some(row));
                 }
                 // The approval is on its way: the run ends with the approved document, so the
@@ -2531,6 +2744,31 @@ pub(crate) fn open_thread_run(
     Ok(store::list(conn, Some(project), Some(thread), true, 1)?
         .into_iter()
         .next())
+}
+
+/// The stable code of a start refused because the thread has an open requirements run (#529).
+pub(crate) const REQUIREMENTS_OPEN_CODE: &str = "WORKFLOW.START.REQUIREMENTS_OPEN";
+
+/// What Tamma reads when it tries to start work while the thread's requirements run is open.
+pub(crate) const REQUIREMENTS_OPEN_REASON: &str = "Work is already being set up on this thread: its requirements run is still open, so no second flow starts beside it. Tell the person the open run goes on and takes their reply; if they want separate work, they can say it is a new request.";
+
+/// Refuses a start (with [`requirements_open_error`]) while `thread` has an open requirements
+/// run. Called in the transaction that would create the run or its card (#529).
+pub(crate) fn refuse_if_requirements_open(
+    conn: &Connection,
+    project: &str,
+    thread: &str,
+) -> Result<()> {
+    match open_thread_run(conn, project, thread)? {
+        Some(open) => Err(requirements_open_error(&open.run_id)),
+        None => Ok(()),
+    }
+}
+
+/// The refusal of a start while `run_id` is open on the thread.
+pub(crate) fn requirements_open_error(run_id: &str) -> WorkflowError {
+    WorkflowError::conflict(REQUIREMENTS_OPEN_REASON)
+        .with_data(json!({"code": REQUIREMENTS_OPEN_CODE, "requirements_run_id": run_id}))
 }
 
 /// Shows the questions in this computer's wording (the server holds a scrubbed copy).

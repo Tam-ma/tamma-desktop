@@ -27,6 +27,7 @@ pub mod debug;
 pub(crate) mod driver;
 pub mod missing_tool;
 pub mod receipt;
+pub mod runner_report;
 pub mod shell;
 pub mod stages;
 pub(crate) mod store;
@@ -219,6 +220,10 @@ pub struct StartSpec {
     /// its coding run's). Local only: the server's policy keeps its own.
     #[serde(default, skip_serializing)]
     pub answered_tools: missing_tool::Answered,
+    /// A debug run a coding run handed its failure to (Tamma's own, not a person's bug
+    /// report): its intake never asks the person. Local only.
+    #[serde(default, skip_serializing)]
+    pub handoff: bool,
 }
 
 /// Where a flow's policy runs: here ([`LocalBackend`]) or on the server (the daemon's Brain
@@ -334,6 +339,7 @@ impl DevBackend for LocalBackend {
             Kind::Debug => {
                 let mut s = debug::State::initial(self.wait_secs);
                 s.tools = spec.answered_tools.clone();
+                s.handoff = spec.handoff;
                 Self::advance_debug(&s)
             }
             Kind::Coding => {

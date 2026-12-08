@@ -67,22 +67,37 @@ fn zero_is_not_a_valid_experiment_hypothesis() {
 }
 
 #[test]
-fn unreadable_session_and_device_records_have_local_errors_without_replacing_the_files() {
+fn unreadable_session_and_device_records_never_load_and_device_json_is_kept() {
     use tamma_brain_client::device::{DeviceIdentity, SessionStore};
+    use tamma_brain_client::seat_vault::SESSION_ITEM;
+    use tamma_brain_client::{MemorySeatVault, SeatVault};
     let dir = tempfile::tempdir().unwrap();
-    let store = SessionStore::new(dir.path());
+    let vault = std::sync::Arc::new(MemorySeatVault::new());
+    let store = SessionStore::new(dir.path(), vault.clone());
+    // An unreadable `session.dat` of an earlier build is signed out, and deleted.
     let session = dir.path().join("session.dat");
-    for content in [b"{".as_slice(), b"missing newline", b"origin\n   "] {
+    for content in [
+        b"{".as_slice(),
+        b"missing newline",
+        b"origin\n   ",
+        [0xff].as_slice(),
+    ] {
         std::fs::write(&session, content).unwrap();
         assert!(matches!(store.load_any(), Ok(None)));
+        assert!(!session.exists());
+        assert!(!vault.contains(SESSION_ITEM));
     }
-    std::fs::write(&session, [0xff]).unwrap();
-    let err = store.load_any().err().unwrap();
-    assert_eq!(err.stable_code(), "BRAIN.LOCAL_STATE");
-    DeviceIdentity::load_or_create(dir.path()).unwrap();
+    // An unreadable keychain item is signed out too.
+    vault.set(SESSION_ITEM, "{").unwrap();
+    let fresh = SessionStore::new(dir.path(), vault.clone());
+    assert!(matches!(fresh.load_any(), Ok(None)));
+    let device_vault = MemorySeatVault::for_dir(dir.path());
+    DeviceIdentity::load_or_create(dir.path(), &*device_vault).unwrap();
     let identity = dir.path().join("device.json");
     std::fs::write(&identity, b"{").unwrap();
-    let err = DeviceIdentity::load_or_create(dir.path()).err().unwrap();
+    let err = DeviceIdentity::load_or_create(dir.path(), &*device_vault)
+        .err()
+        .unwrap();
     assert_eq!(err.stable_code(), "BRAIN.LOCAL_STATE");
     assert!(std::fs::read(&identity).unwrap() == b"{");
 }

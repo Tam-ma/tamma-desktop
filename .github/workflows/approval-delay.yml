@@ -2,7 +2,9 @@ name: Approval delay
 
 # Nightly, a release build answers 100 approvals of g46-2 (the recorded project checks on a
 # read-only step, which the rules run at once) and checks that 95 of them take 100 ms or
-# less. A failure files a defect. The per-approval counts and the loose debug bound run on
+# less; and answers gridcalc v0.1.54's automatic approvals (rules and the Orchestrator's own
+# answers), checking that 95 of every 100 take 10 ms or less, cold and warm. A failure files a
+# defect. The per-approval counts and the loose debug bound run on
 # every pull request with the rest of the tests.
 on:
   schedule:
@@ -43,9 +45,19 @@ jobs:
             echo "::error::the p95 check did not run (no test matched the filter)"
             exit 1
           }
+      - name: gridcalc's automatic approvals, release build
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p tamma-providers --lib \
+            release_gridcalc_approvals_within_10ms_p95_cold_and_warm \
+            -- --ignored --nocapture 2>&1 | tee -a p95.log | tee gridcalc.log
+          grep -q 'test result: ok\. 1 passed' gridcalc.log || {
+            echo "::error::the gridcalc p95 check did not run (no test matched the filter)"
+            exit 1
+          }
       - name: Keep the measurement
         if: always()
-        run: grep -E 'g46-2|p95|panicked' p95.log | tail -20 > p95-summary.txt || true
+        run: grep -E 'g46-2|gridcalc|p95|panicked' p95.log | tail -20 > p95-summary.txt || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -72,7 +84,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           {
-            echo "The nightly release check of the approval delay failed: 95 of 100 approvals of g46-2 must be answered within 100 ms."
+            echo "The nightly release check of the approval delay failed: 95 of 100 approvals of g46-2 must be answered within 100 ms, and 95 of 100 of gridcalc's automatic approvals within 10 ms, cold and warm."
             echo
             echo "Run: $RUN_URL"
             echo

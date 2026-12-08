@@ -31,6 +31,7 @@ impl Implementer for Escaping {
             models: Default::default(),
             changed_files: vec!["/etc/passwd".into()],
             summary: String::new(),
+            needs_person: None,
         })
     }
 }
@@ -975,6 +976,9 @@ fn every_emitted_event_appends_to_a_real_store() {
                         // ORC.TOOL.FAILED (see orc_governance).
                         "ORC.START.BAD_ARGUMENTS",
                         "ORC.START.NO_FOLDER",
+                        // A start refused while the thread's requirements run is open, carried
+                        // in ORC.TOOL.DENIED (#529).
+                        "WORKFLOW.START.REQUIREMENTS_OPEN",
                     ]
                     .contains(&ty.as_str())
                 {

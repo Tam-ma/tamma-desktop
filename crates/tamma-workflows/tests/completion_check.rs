@@ -3036,7 +3036,7 @@ impl ChatModel for RecordingChat {
 }
 
 /// Every completion check turn runs the recorded gridcalc reads (the `grep … | sort -u … |
-/// head` pipe, fs.read 1, and `mcp__tamma__tamma_workflow_status`, data.read 1) without the
+/// head` pipe, fs.read 0, and `mcp__tamma__tamma_workflow_status`, data.read 1) without the
 /// person, under the global dial of 75, and never edits the project folder.
 fn assert_completion_reads_under_the_dial_never_ask(calls: &[ChatRequest]) {
     let checks: Vec<&ChatRequest> = calls

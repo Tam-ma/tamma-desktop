@@ -8,33 +8,44 @@
 //!    read in layers: as written, then after each round of percent-decoding, backslash
 //!    unescaping (`\\` halved once per round; `\u` and `\x` after an odd number of backslashes,
 //!    `\/`, and a shell's `\ `, `\'`, `\$`) and quote unescaping (POSIX `'\''` and `'"'"'`, PowerShell
-//!    backticks), up to six rounds, so an escape inside an escape (`%2520`, JSON holding a
-//!    shell-escaped space) is read too. A second chain reads only JSON's backslash escapes, so a
-//!    Windows path needing a later round keeps its backslashes. Every reading is normalised the
+//!    backticks, `cmd.exe` carets) and HTML entity decoding (`&#39;`, `&amp;`), up to eight rounds,
+//!    so an escape inside an escape (`%2520`, JSON holding a shell-escaped space) is read too.
+//!    Two more chains read only quotes and whitespace after a backslash, and only JSON's
+//!    backslash escapes, so a Windows path needing a later round keeps its backslashes. Every reading is normalised the
 //!    same way (any run of `\` or `/` one separator, `+` a space, typographic and doubled
 //!    apostrophes one `'`, Unicode decomposed and case-folded), and the home's forms (as given
 //!    and percent-decoded, its real path with links resolved, without `\\?\` or `/private`
-//!    prefixes, and a drive's Git Bash and admin-share spellings) are found in each by plain
+//!    prefixes, and a drive's Git Bash, admin-share and `C|` spellings) are found in each by plain
 //!    substring search, then mapped back to the original bytes. Only a match followed by a letter
 //!    or digit is skipped: that is another user's longer name, caught by the next rule when it is
 //!    in a usual location;
-//! 2. the usual home locations of any other user: macOS `/Users/<name>`, Linux `/home/<name>`,
-//!    and Windows homes in any case and with `\`, `\\` or `/` separators: `C:\Users\<name>` (also
-//!    `C%3A`), Git Bash `/c/Users/<name>`, WSL `/mnt/c/Users/<name>` and UNC shares
-//!    (`\\server\c$\Users\<name>`, `\\?\UNC\...`), also inside `file:` addresses and after
-//!    `\\?\` or `\\.\` prefixes. These are only rewritten where a path can start: at the start
-//!    of the text and after anything but a letter, a digit, `.`, `/`, `\` or a web address's
-//!    `://` (after `-` or `+` only at the start of a line, as in a diff; after `_` or `~` only at
-//!    the start of a line or after a space, as in Markdown). Web addresses
-//!    (`https://host/users/me`), API routes (`GET /users/me`) and source files such as
-//!    `/home/hero.tsx` are left alone, unless the path follows `file:` or `host:`.
+//! 2. the usual home locations of any other user: macOS `/Users/<name>` (also under
+//!    `/System/Volumes/Data`, `/private` or `/Volumes/<disk>`), Linux `/home/<name>` (also
+//!    `/var/home`, `/export/home` and a WSL share `\\wsl$\<distro>\home`), and Windows homes in
+//!    any case and with `\`, `\\` or `/` separators: `C:\Users\<name>` (also `C%3A` and `C|`),
+//!    `Documents and Settings`, Git Bash `/c/Users/<name>`, Cygwin `/cygdrive/c/...`, WSL
+//!    `/mnt/c/Users/<name>` and UNC shares (`\\server\c$\Users\<name>`, `\\?\UNC\...`), also
+//!    inside `file:` addresses, editor links (`vscode://file/...`), `ssh://` and `sftp://`
+//!    addresses and after `\\?\` or `\\.\` prefixes or a relative `../`. These are only rewritten
+//!    where a path can start: at the start of the text and after anything but a letter, a digit,
+//!    `.`, `/`, `\` or a web address's `://` (after a run of `-` or `+` only at the start of a
+//!    line, as in a diff; after `_` or `~` only at the start of a line or after a space, bracket,
+//!    quote or `*`, as in Markdown). Web addresses (`https://host/users/me`), API routes
+//!    (`GET /users/me`) and source files such as `/home/hero.tsx` are left alone, unless the path
+//!    follows `file:` or `host:`. They are found as written and in every decoded reading of rule
+//!    1 too (`C%3A%5CUsers%5C<name>`, `\/Users\/<name>`, `/Users/John\ Doe`, `O\'Brien`,
+//!    `O&#39;Brien`), where an escaped space is part of the name. A reading that dropped a
+//!    shell's backslash before punctuation is not read for roots written with `\`, since `\.`
+//!    there is a Windows separator before a dotted folder.
 //!
 //! A Windows name may hold almost any character, so it runs to the next separator, a character
 //! Windows forbids in names, `;`, a line break, the start of a second path or the end of the
 //! text (at most 255 characters). After a quote it ends at the closing quote, unless a separator
 //! and an unmatched closing quote follow on the line, which shows the quote was inside the name;
-//! after a bracket it ends at the matching closer. A bare name that ends the path may take
-//! ordinary words after it with it: privacy wins over exact wording.
+//! after a bracket it ends at the matching closer, unless a separator and an unmatched closer
+//! follow. A bare name that ends the path may take ordinary words after it with it: privacy wins
+//! over exact wording. A Unix name is one word, but after a quote it runs through spaces to the
+//! next `/` when the quote is still open there (`"/Users/John Doe/proj"`).
 //!
 //! In [`Rules::Logs`] a bare `/home/<x>` with nothing after it (`GET /home/about`) is left
 //! alone, unless it is this computer's own home: logs are scrubbed of the known home first, so
@@ -74,12 +85,15 @@ fn compile(pattern: &str) -> Regex {
 
 /// The root of a home folder, up to where the user name starts:
 /// * `win`: Windows homes in any case and with `\`, `\\` (escaped) or `/` separators: the drive
-///   form `C:\Users\` (also `C%3A` as in `file:///c%3A/...`), Git Bash `/c/Users/`, WSL
-///   `/mnt/c/Users/`, and UNC shares `\\server\c$\Users\`, `\\server\Users\`, `//server/...`,
-///   `\\?\UNC\server\...` and `\\.\UNC\server\...`; `sep` is the separator after `Users`;
+///   form `C:\Users\` (also `C%3A` as in `file:///c%3A/...` and the legacy `C|`), Git Bash
+///   `/c/Users/`, Cygwin `/cygdrive/c/Users/`, WSL `/mnt/c/Users/` and `/mnt/wsl/c/Users/`, and
+///   UNC shares `\\server\c$\Users\`, `\\server\Users\`, `//server/...` (up to four folders
+///   deep before `Users`), `\\?\UNC\server\...` and `\\.\UNC\server\...`; Windows XP's
+///   `Documents and Settings` too; `sep` is the separator after `Users`;
 /// * `mac`: macOS `/Users/`, keeping its capital so `/users/me` routes are left alone, also
-///   under `/System/Volumes/Data` and `/private`;
-/// * `linux`: Linux `/home/`, also Fedora Atomic's `/var/home/`.
+///   under `/System/Volumes/Data`, `/private` and another volume (`/Volumes/<disk>`);
+/// * `linux`: Linux `/home/`, also Fedora Atomic's `/var/home/`, Solaris' `/export/home/` and a
+///   WSL distribution's `\\wsl$\<distro>\home\` (or `\\wsl.localhost\...`).
 ///
 /// A separator may be escaped up to twice (`\\`, a `Debug`-printed path inside JSON).
 fn home_root() -> &'static Regex {
@@ -88,8 +102,11 @@ fn home_root() -> &'static Regex {
         let sep = r"(?:\\{1,4}|/)";
         let segment = r#"[^\\/\s"'<>|:*?]+"#;
         let unc = r"(?:\\\\\\\\[?.]\\\\UNC\\\\|\\\\[?.]\\UNC\\|//[?.]/UNC/|\\\\\\\\|\\\\|//)";
+        // A disk name neither starts nor ends with a space, so `cp /Volumes/Backup /Users/...`
+        // stays two paths.
+        let volume = r#"/Volumes/[^\\/\n\r"'<>|:*?\s](?:[^\\/\n\r"'<>|:*?]{0,62}[^\\/\n\r"'<>|:*?\s])?"#;
         compile(&format!(
-            r"(?P<win>(?i:(?:(?-u:[a-z])(?::|%3a){sep}|(?:/mnt)?/(?-u:[a-z]){sep}|{unc}{segment}{sep}(?:{segment}{sep})?)users(?P<sep>{sep})))|(?P<mac>(?:/System/Volumes/Data|/private)?/Users/)|(?P<linux>(?:/var)?/home/)"
+            r"(?P<win>(?i:(?:(?-u:[a-z])(?::|%3a|\|){sep}|(?:/cygdrive|/mnt(?:/wsl)?)?/(?-u:[a-z]){sep}|{unc}{segment}{sep}(?:{segment}{sep}){{0,3}})(?:users|documents[ \x{{E000}}]and[ \x{{E000}}]settings)(?P<sep>{sep})))|(?P<mac>(?:/System/Volumes/Data|/private|{volume})?/Users/)|(?P<linux>(?:/var|/export)?/home/|(?i:{unc}wsl(?:\$|\.localhost){sep}{segment}{sep}home{sep}))"
         ))
     })
 }
@@ -167,12 +184,61 @@ fn breaks_line(c: Option<char>) -> bool {
     c.is_none_or(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
 }
 
+/// Schemes whose address names a path on a host: `file://myhost/home/...`,
+/// `ssh://deploy@host/home/...`.
+const HOST_SCHEMES: &[&str] = &["file", "ssh", "sftp", "scp", "rsync", "vscode-remote"];
+
+/// Most bytes looked back through for the scheme of an address before a path.
+const MAX_ADDRESS_BYTES: usize = 256;
+
+/// Where the address ending `before` starts, when it is one whose path is a local or remote file
+/// path: a [`HOST_SCHEMES`] address with a host (`ssh://deploy@host`), or an editor link
+/// (`vscode://file`, `cursor://file`, any scheme), also before a drive (`vscode://file/c:/`). Only the last [`MAX_ADDRESS_BYTES`] bytes are
+/// read, so the check stays linear.
+fn address_start(before: &str) -> Option<usize> {
+    let mut from = before.len().saturating_sub(MAX_ADDRESS_BYTES);
+    while !before.is_char_boundary(from) {
+        from += 1;
+    }
+    let tail = &before[from..];
+    let mark = tail.rfind("://")?;
+    // A drive path follows the host after one `/`: `vscode://file/c:/...`.
+    let host = &tail[mark + 3..];
+    let host = host.strip_suffix('/').unwrap_or(host);
+    if host.is_empty()
+        || host.contains(|c: char| {
+            c.is_whitespace() || c.is_control() || r#"/\"'`<>|()[]{}"#.contains(c)
+        })
+    {
+        return None;
+    }
+    let scheme_len = tail[..mark]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        .count();
+    // A scheme starts with a letter: a diff's `+` before it is not part of it.
+    let scheme =
+        tail[mark - scheme_len..mark].trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+    // `git+ssh` and `svn+ssh` are `ssh` too.
+    let last = scheme.rsplit('+').next().unwrap_or(scheme);
+    let known = HOST_SCHEMES.iter().any(|s| last.eq_ignore_ascii_case(s));
+    // An editor link's host is `file`; a web address with a host called `file` is not one.
+    let web = ["http", "https"]
+        .iter()
+        .any(|w| scheme.eq_ignore_ascii_case(w));
+    let editor = host.eq_ignore_ascii_case("file") && !web;
+    (!scheme.is_empty() && (known || editor)).then(|| from + mark - scheme.len())
+}
+
 /// Where a path may start at byte `at`: `None` inside a word, a longer path or a web address
 /// (`https://...`); otherwise what opened it. A path starts at the start of the text and after
-/// any character but a letter, a digit, `.`, `/`, `\` or `://`; after `-` or `+` only at the
-/// start of a line (a diff), and after a run of `_` or `~` only at the start of a line or after a
-/// space (Markdown). [`PATH_PREFIXES`] are looked through, and so is `file:` before `//server/...`.
-/// The loop is bounded, never recursive.
+/// any character but a letter, a digit, `.`, `/`, `\` or `://`; after a run of `-` or `+` only at
+/// the start of a line (a diff), and after a run of `_` or `~` only at the start of a line or
+/// after a space, a bracket, a quote or `*` (Markdown). [`PATH_PREFIXES`] are looked through, and
+/// so are `file:` before `//server/...`, a file or remote address with a host
+/// ([`address_start`]) and the `../` (or `~/../`) a relative path climbs with. The loop is
+/// bounded, never recursive.
 fn path_context(text: &str, mut at: usize) -> Option<Opening> {
     let mut strict = false;
     for _ in 0..MAX_PREFIX_CHAIN {
@@ -185,6 +251,24 @@ fn path_context(text: &str, mut at: usize) -> Option<Opening> {
             at -= prefix.len();
             continue;
         }
+        if let Some(start) = address_start(before) {
+            strict = true;
+            at = start;
+            continue;
+        }
+        if let Some(mut rest) = before.strip_suffix("..") {
+            // A relative path climbing to a home folder: `../Users/bob`, `~/../../home/bob`.
+            while let Some(r) = rest.strip_suffix("../").or_else(|| rest.strip_suffix("./")) {
+                rest = r;
+            }
+            rest = rest.strip_suffix("~/").unwrap_or(rest);
+            let prev = rest.chars().next_back();
+            if prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, '.' | '/' | '\\')) {
+                return None;
+            }
+            at = rest.len();
+            continue;
+        }
         let prev = before[..before.len() - c.len_utf8()].chars().next_back();
         return match c {
             ':' if !text[at..].starts_with("//") => Some(Opening::after(c, true)),
@@ -193,17 +277,26 @@ fn path_context(text: &str, mut at: usize) -> Option<Opening> {
                 at -= "file:".len();
                 continue;
             }
-            '-' | '+' if breaks_line(prev) => Some(Opening::after(c, strict)),
+            // A diff line, also with no space after its marks (`+++/Users/...`).
+            '-' | '+' => breaks_line(before.trim_end_matches(c).chars().next_back())
+                .then(|| Opening::after(c, strict)),
             // The letter of an escape (`\n`, `\\t` in nested JSON) ends what came before.
             'n' | 't' | 'r' | 'b' | 'f' if prev == Some('\\') => Some(Opening::after(' ', strict)),
             '_' | '~' => {
-                // Markdown emphasis or strike-through: a run (`_`, `__`, `~~`) after a space or
-                // at the start of a line.
+                // Markdown emphasis or strike-through: a run (`_`, `__`, `~~`) at the start of a
+                // line, after a space, or inside brackets, quotes or bold (`(~~`, `**_`).
                 let prev = before.trim_end_matches(c).chars().next_back();
-                (breaks_line(prev) || prev.is_some_and(char::is_whitespace))
-                    .then(|| Opening::after(c, strict))
+                (breaks_line(prev)
+                    || prev.is_some_and(|p| {
+                        p.is_whitespace()
+                            || matches!(
+                                p,
+                                '(' | '[' | '{' | '*' | '"' | '\'' | '`' | '<' | '>' | '|'
+                            )
+                    }))
+                .then(|| Opening::after(c, strict))
             }
-            c if c.is_alphanumeric() || matches!(c, ':' | '.' | '/' | '\\' | '-' | '+') => None,
+            c if c.is_alphanumeric() || matches!(c, ':' | '.' | '/' | '\\') => None,
             c => Some(Opening::after(c, strict)),
         };
     }
@@ -246,6 +339,35 @@ fn unix_name_len(s: &str) -> usize {
     s[..end].trim_end_matches('.').len()
 }
 
+/// A Unix name of `len` bytes at the start of `s`, run on through spaces to the next `/` when a
+/// quote opened the path and does not close before it: `"/Users/John Doe/proj"`.
+fn quoted_unix_name_len(s: &str, len: usize, open: Opening) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let Some(q) = open.close.filter(|_| open.nest.is_none()) else {
+        return len;
+    };
+    if !matches!(q, '"' | '\'' | '`' | '\u{201D}' | '\u{2019}') || !s[len..].starts_with(' ') {
+        return len;
+    }
+    let mut chars = s[len..].char_indices().take(MAX_NAME_CHARS).peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '/' {
+            return s[..len + i].trim_end().len();
+        }
+        let apostrophe = c == '\'' && chars.peek().is_some_and(|&(_, n)| n.is_alphanumeric());
+        if (c == q && !apostrophe)
+            || c.is_control()
+            || breaks_line(Some(c))
+            || r#"\"`<>|*?:;"#.contains(c)
+        {
+            return len;
+        }
+    }
+    len
+}
+
 /// `s[..end]` without the trailing dots and spaces Windows names never end with.
 fn trim_windows_name(s: &str, end: usize) -> usize {
     s[..end]
@@ -253,31 +375,39 @@ fn trim_windows_name(s: &str, end: usize) -> usize {
         .len()
 }
 
-/// Byte length of a Windows user name at the start of `s`, for a path opened by `open`. A Windows
-/// name may hold almost any character (spaces, dots, commas, apostrophes, brackets, any script),
-/// so it runs to the first `\` or `/`, a character Windows forbids in names (`<>:"|?*`), `;`
-/// (which joins paths in `PATH`), a line break or the end of the text, at most
-/// [`MAX_NAME_CHARS`]. Then:
+/// Byte length of a Windows user name at the start of `s`, for a path opened by `open`, in a path
+/// whose separator after `Users` is `sep`. A Windows name may hold almost any character (spaces,
+/// dots, commas, apostrophes, brackets, any script), so it runs to the first `\` or `/`, a
+/// character Windows forbids in names (`<>:"|?*`), `;` (which joins paths in `PATH`), a line
+/// break or the end of the text, at most [`MAX_NAME_CHARS`]. Then:
 /// * after a quote, the name ends at the first closing quote not followed by a letter or digit,
 ///   unless a separator comes later, which shows that quote was part of the name
-///   (`'C:\Users\James' Office\proj'`); PowerShell's doubled `''` is always part of it;
+///   (`'C:\Users\James' Office\proj'`), or, for a name ending the path, an unmatched closing
+///   quote comes later on the line (`'C:\Users\James' Office' and more`); PowerShell's doubled
+///   `''` is always part of it;
 /// * after a bracket, it ends at the matching closer, counting inner pairs
-///   (`(C:\Users\Bob (Work)\x)`);
+///   (`(C:\Users\Bob (Work)\x)`), unless a separator and an unmatched closer follow, which shows
+///   the closer was part of the name (`(C:\Users\1) Bob\proj)`);
 /// * otherwise ordinary words after a name that ends the path go too: privacy wins over exact
 ///   wording.
-fn windows_name_len(s: &str, open: Opening) -> usize {
+fn windows_name_len(s: &str, open: Opening, sep: char) -> usize {
     let quote = open.close.filter(|_| open.nest.is_none());
     let mut depth = 0usize;
-    let mut quote_close: Option<usize> = None;
+    // Closing-quote candidates, in order; only the first few matter.
+    let mut closes: Vec<usize> = Vec::new();
     let mut end = 0;
     let mut count = 0;
     let mut chars = s.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if matches!(c, '\\' | '/') {
-            let end = match (quote, quote_close) {
-                (Some(q), Some(at)) if !quote_inside_name(s, at, i, q) => at,
-                _ => i,
-            };
+            let end = quote
+                .and_then(|q| {
+                    closes
+                        .iter()
+                        .copied()
+                        .find(|&at| !quote_inside_name(s, at, i, q, c == sep))
+                })
+                .unwrap_or(i);
             return trim_windows_name(s, end);
         }
         if count >= MAX_NAME_CHARS
@@ -295,15 +425,16 @@ fn windows_name_len(s: &str, open: Opening) -> usize {
                 end = i + 2;
                 continue;
             }
-            if quote_close.is_none() && !next.is_some_and(char::is_alphanumeric) {
-                quote_close = Some(i);
+            if !next.is_some_and(char::is_alphanumeric) && closes.len() < 8 {
+                closes.push(i);
             }
         }
         if let (Some(opener), Some(closer)) = (open.nest, open.close) {
             if c == closer && depth == 0 {
-                return trim_windows_name(s, i);
-            }
-            if c == closer {
+                if !closer_inside_name(&s[i + c.len_utf8()..], opener, closer, sep) {
+                    return trim_windows_name(s, i);
+                }
+            } else if c == closer {
                 depth -= 1;
             } else if c == opener {
                 depth += 1;
@@ -312,19 +443,71 @@ fn windows_name_len(s: &str, open: Opening) -> usize {
         count += 1;
         end = i + c.len_utf8();
     }
-    trim_windows_name(s, quote_close.unwrap_or(end))
+    // A name ending the path ends at its first closing quote; with more than one, at the first
+    // with no unmatched closing quote after it.
+    let close = match (quote, closes.as_slice()) {
+        (Some(q), [_, _, ..]) => closes.iter().copied().find(|&at| {
+            let (closers, opens, paired) = later_quotes(s, at, q, SHORT_LINE_CHARS);
+            closers + opens == 0
+                || if paired {
+                    closers <= opens
+                } else {
+                    closers % 2 == 0
+                }
+        }),
+        _ => closes.first().copied(),
+    };
+    trim_windows_name(s, close.unwrap_or(end))
 }
 
-/// Whether the closing-quote candidate at byte `at` of `s`, before a separator at byte `sep`, is
-/// part of the name, as in `'C:\Users\James' Office\proj'`. Later quotes on the same line (within
-/// 1024 characters) decide when there are any: the candidate is inside the name when an unmatched
-/// closing quote is left. Runs of the quote (`~~`, `__`) count once, and quotes between two
-/// letters or digits (`don't`, `O''Brien`) are apostrophes, not quotes. With no later quote (a
-/// path whose quote never closes), an apostrophe-like quote (`'`, U+2019, which names also hold)
-/// is inside the name when at most one word stands between it and the separator
-/// (`'C:\Users\James' Office\proj`), so a name is never cut short; otherwise it closes the path,
-/// keeping the prose in `` `C:\Users\alice` and the bug is in src/main.rs ``.
-fn quote_inside_name(s: &str, at: usize, sep: usize, close: char) -> bool {
+/// Whether a bracket closer that would end a Windows name is part of it instead, from `rest`,
+/// the text after it: the name goes on to a separator `sep` and an unmatched closer follows later
+/// on the line, as in `(C:\Users\1) Bob\proj)`.
+fn closer_inside_name(rest: &str, opener: char, closer: char, sep: char) -> bool {
+    let mut to_sep = None;
+    for (i, c) in rest.char_indices().take(MAX_NAME_CHARS) {
+        if c == sep {
+            to_sep = Some(i);
+            break;
+        }
+        if matches!(c, '\\' | '/' | ';')
+            || c == opener
+            || c == closer
+            || c.is_control()
+            || breaks_line(Some(c))
+            || r#"<>:"|?*"#.contains(c)
+        {
+            return false;
+        }
+    }
+    let Some(at) = to_sep else { return false };
+    let mut depth = 0usize;
+    for c in rest[at..]
+        .chars()
+        .take(SHORT_LINE_CHARS)
+        .take_while(|&c| !breaks_line(Some(c)))
+    {
+        if c == opener {
+            depth += 1;
+        } else if c == closer {
+            if depth == 0 {
+                return true;
+            }
+            depth -= 1;
+        }
+    }
+    false
+}
+
+/// Characters of the rest of a line read to settle where a name that ends its path closes: short,
+/// since it is read for each candidate closer.
+const SHORT_LINE_CHARS: usize = 256;
+
+/// The closing quotes (`close`) and their openers counted after the closing-quote candidate at
+/// byte `at` of `s` on the same line (within `limit` characters), and whether the quote has
+/// distinct openers. Runs of the quote (`~~`, `__`) count once, and quotes between two letters or
+/// digits (`don't`, `O''Brien`) are apostrophes, not quotes.
+fn later_quotes(s: &str, at: usize, close: char, limit: usize) -> (usize, usize, bool) {
     let openers: &[char] = match close {
         '\u{201D}' => &['\u{201C}', '\u{201E}'],
         '\u{2019}' => &['\u{2018}', '\u{201A}'],
@@ -333,7 +516,7 @@ fn quote_inside_name(s: &str, at: usize, sep: usize, close: char) -> bool {
     };
     let line: Vec<char> = s[at..]
         .chars()
-        .take(1024)
+        .take(limit)
         .take_while(|&c| !breaks_line(Some(c)))
         .collect();
     let (mut closers, mut opens) = (0usize, 0usize);
@@ -357,14 +540,31 @@ fn quote_inside_name(s: &str, at: usize, sep: usize, close: char) -> bool {
         }
         i += run;
     }
+    (closers, opens, !openers.is_empty())
+}
+
+/// Whether the closing-quote candidate at byte `at` of `s`, before a separator at byte `sep`, is
+/// part of the name, as in `'C:\Users\James' Office\proj'`. Later quotes on the same line
+/// ([`later_quotes`]) decide when there are any: the candidate is inside the name when an
+/// unmatched closing quote is left. With no later quote (a path whose quote never closes), an
+/// apostrophe-like quote (`'`, U+2019, which names also hold) is inside the name when at most one
+/// word stands between it and the separator (`'C:\Users\James' Office\proj`), or at most three
+/// before the path's own separator (`same_sep`, `'C:\Users\James' Big Office\proj`), so a name
+/// is never cut short; otherwise it closes the path, keeping the prose in
+/// `` `C:\Users\alice` and the bug is in src/main.rs ``.
+fn quote_inside_name(s: &str, at: usize, sep: usize, close: char, same_sep: bool) -> bool {
+    let (closers, opens, paired) = later_quotes(s, at, close, 1024);
     if closers + opens == 0 && matches!(close, '\'' | '\u{2019}') {
-        let gap = s[at..sep].trim_start_matches(close);
-        return gap.split_whitespace().count() <= 1;
+        let words = s[at..sep]
+            .trim_start_matches(close)
+            .split_whitespace()
+            .count();
+        return words <= 1 || (same_sep && words <= 3);
     }
-    if openers.is_empty() {
-        closers % 2 == 1
-    } else {
+    if paired {
         closers > opens
+    } else {
+        closers % 2 == 1
     }
 }
 
@@ -398,28 +598,36 @@ fn is_file_name(name: &str) -> bool {
 }
 
 /// Byte ranges of each user's home folder in its usual location (root and user name).
-fn standard_spans(text: &str, rules: Rules) -> Vec<Range<usize>> {
+///
+/// Without `backslash_roots` (a reading where a shell's `\.` or `\(` was already decoded, which
+/// would join two Windows folders into one), a root written with a backslash is skipped.
+fn standard_spans(text: &str, rules: Rules, backslash_roots: bool) -> Vec<Range<usize>> {
     let re = home_root();
     let mut spans = Vec::new();
     let mut from = 0;
     while let Some(caps) = re.captures_at(text, from) {
         let Some(root) = caps.get(0) else { break };
         let rest = &text[root.end()..];
-        let name = match path_context(text, root.start()) {
+        let skip = !backslash_roots && root.as_str().contains('\\');
+        let name = match path_context(text, root.start()).filter(|_| !skip) {
             None => 0,
             Some(open) if caps.name("win").is_some() => {
-                cut_at_next_drive(text, root.end(), windows_name_len(rest, open))
+                let sep = caps.name("sep").and_then(|m| m.as_str().chars().next());
+                let len = windows_name_len(rest, open, sep.unwrap_or('\\'));
+                cut_at_next_drive(text, root.end(), len)
             }
             Some(open) => {
-                let len = unix_name_len(rest);
+                let len = quoted_unix_name_len(rest, unix_name_len(rest), open);
                 let name = &rest[..len];
                 let keep = if caps.name("mac").is_some() {
                     // `/Users/Shared` is not anyone's home folder.
                     name == "Shared"
                 } else {
                     // A bare `/home/<x>.<ext>` with a known file extension is a file; in logs
-                    // any bare `/home/<x>` may be a route (`GET /home/about`).
-                    let bare = !open.strict && !rest[len..].starts_with(['/', '\\']);
+                    // any bare `/home/<x>` may be a route (`GET /home/about`). A WSL share
+                    // (`\\wsl$\<distro>\home\<x>`) is neither.
+                    let share = root.as_str().starts_with('\\') || root.as_str().starts_with("//");
+                    let bare = !share && !open.strict && !rest[len..].starts_with(['/', '\\']);
                     bare && (rules == Rules::Logs || is_file_name(name))
                 };
                 if keep {
@@ -458,11 +666,11 @@ pub fn local_homes() -> Vec<String> {
     out
 }
 
-/// Most rounds of decoding (percent, backslashes, quotes) applied to pasted text, so an escape
-/// inside an escape (`%2520`, JSON holding `\\ ` or `\\'`) is read too. Each round halves
+/// Most rounds of decoding (percent, backslashes, quotes, HTML) applied to pasted text, so an
+/// escape inside an escape (`%2520`, JSON holding `\\ ` or `\\'`) is read too. Each round halves
 /// backslashes once, so this is also how many layers of backslash escaping are read. Each round
 /// is linear, and the rounds stop as soon as one changes nothing.
-const MAX_DECODE_ROUNDS: usize = 6;
+const MAX_DECODE_ROUNDS: usize = 8;
 
 /// One reading of pasted text: each character with the bytes of the original text it came from.
 type Reading = Vec<(char, Range<usize>)>;
@@ -550,15 +758,59 @@ fn json_escape(r: &[(char, Range<usize>)], i: usize) -> Option<(char, usize)> {
     Some((char::from_u32(unit).unwrap_or('\u{FFFD}'), i + 5))
 }
 
-/// The character of a C-style byte escape whose `x` is at `i` (`\x2f`, as Python, C or a
-/// JavaScript string writes it), and the end of the escape.
-fn byte_escape(r: &[(char, Range<usize>)], i: usize) -> Option<(char, usize)> {
-    if r.get(i)?.0 != 'x' {
-        return None;
+/// The byte of a C-style escape whose letter or first digit is at `i`: `xHH` (C, Python, a
+/// JavaScript string, bash's `$'...'`) or three octal digits (C, git's `core.quotePath`), with
+/// the end of the escape and whether it was octal.
+fn escaped_byte(r: &[(char, Range<usize>)], i: usize) -> Option<(u8, usize, bool)> {
+    let (c, _) = r.get(i)?;
+    if *c == 'x' {
+        // Two hex digits make at most 0xFF.
+        return Some((
+            (hex_at(r, i + 1)? << 4 | hex_at(r, i + 2)?) as u8,
+            i + 3,
+            false,
+        ));
     }
-    // Two hex digits make at most 0xFF, a byte read as Latin-1.
-    let byte = (hex_at(r, i + 1)? << 4 | hex_at(r, i + 2)?) as u8;
-    Some((char::from(byte), i + 3))
+    let octal = |k: usize| r.get(k).and_then(|(c, _)| c.to_digit(8));
+    let value = octal(i)? << 6 | octal(i + 1)? << 3 | octal(i + 2)?;
+    Some((u8::try_from(value).ok()?, i + 3, true))
+}
+
+/// The character of a C-style byte escape at `i` (see [`escaped_byte`]), and the end of the
+/// escape. Escapes that together spell one UTF-8 character (`\xc3\xa9`, `\303\251`) are that
+/// character; a lone hex escape is its byte read as Latin-1. An octal escape counts only as part
+/// of a whole UTF-8 character, so a Windows folder named with digits (`C:\Work\123`) stays.
+fn byte_escape(r: &[(char, Range<usize>)], i: usize) -> Option<(char, usize)> {
+    let (lead, first_end, octal) = escaped_byte(r, i)?;
+    let len = match lead {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => 0,
+    };
+    let whole = || {
+        let mut bytes = [lead, 0, 0, 0];
+        let mut end = first_end;
+        for slot in bytes.iter_mut().take(len).skip(1) {
+            // Each next escape takes exactly one backslash in this layer.
+            if r.get(end)?.0 != '\\' {
+                return None;
+            }
+            let (b, e, o) = escaped_byte(r, end + 1)?;
+            if o != octal {
+                return None;
+            }
+            *slot = b;
+            end = e;
+        }
+        let c = std::str::from_utf8(&bytes[..len]).ok()?.chars().next()?;
+        Some((c, end))
+    };
+    match (len > 0).then(whole).flatten() {
+        Some(found) => Some(found),
+        None if octal => None,
+        None => Some((char::from(lead), first_end)),
+    }
 }
 
 /// The length of the run of backslashes at `i`.
@@ -573,18 +825,42 @@ fn push_pairs(r: &[(char, Range<usize>)], i: usize, run: usize, out: &mut Readin
     }
 }
 
+/// Which punctuation a backslash escapes in one decoding chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Punctuation {
+    /// Any character but a letter, a digit or a line break (`\ `, `\$`, `\_`, `\(`): a shell
+    /// command, Markdown or a JavaScript string.
+    Shell,
+    /// Only whitespace, quotes and `$` (`\ `, `\'`, `\"`, an admin share's `c\$`): keeps
+    /// `\_work` and `\.cargo` Windows folders while a quote escaped beside them is read.
+    Quotes,
+    /// None: only JSON's escapes, so a Windows path needing a later round keeps its backslashes.
+    Json,
+}
+
+impl Punctuation {
+    /// Whether an odd backslash before `c` stands for `c` itself.
+    fn unescapes(self, c: char) -> bool {
+        match self {
+            Punctuation::Shell => !c.is_alphanumeric() && !matches!(c, '\n' | '\r'),
+            Punctuation::Quotes => matches!(c, ' ' | '\t' | '\'' | '`' | '$'),
+            Punctuation::Json => false,
+        }
+    }
+}
+
 /// One backslash-unescaping layer, halving each run of backslashes exactly once: `\\` is one
 /// backslash, and after an odd number of backslashes `\uXXXX` (any hex case, surrogate pairs) is
-/// its character, `\xHH` is its byte (C, Python), and `\/` and `\"` are themselves (JSON). With
-/// `shell_punc`, an odd backslash
-/// before any other character but a letter, a digit or a line break is that character too
-/// (`\ `, `\'`, `\$`, `\+`, as a shell, Python `repr()` or a JavaScript string writes it), and
-/// `shell_used` is set. An even run before `u` is escaped backslashes and a plain `u`
+/// its character, `\xHH` and octal byte escapes are their bytes ([`byte_escape`]), and `\/` and
+/// `\"` are themselves (JSON). An odd backslash before other punctuation is that character when
+/// `punc` says so ([`Punctuation`]: `\ `, `\'`, `\$`, `\_`, as a shell, Markdown, Python `repr()`
+/// or a JavaScript string writes it), and `shell_used` is set when [`Punctuation::Shell`] did
+/// that. An even run before `u` is escaped backslashes and a plain `u`
 /// (`C:\\Users\\ubbe1234`); a backslash before a letter or digit stays, as a Windows separator.
 /// `None` when nothing changes.
 fn decode_backslashes(
     r: &[(char, Range<usize>)],
-    shell_punc: bool,
+    punc: Punctuation,
     shell_used: &mut bool,
 ) -> Option<Reading> {
     if !r.iter().any(|(c, _)| *c == '\\') {
@@ -618,12 +894,10 @@ fn decode_backslashes(
                     i = j + 1;
                     continue;
                 }
-                Some((c, range))
-                    if shell_punc && !c.is_alphanumeric() && !matches!(c, '\n' | '\r') =>
-                {
+                Some((c, range)) if punc.unescapes(*c) => {
                     out.push((*c, joined(last, range)));
                     changed = true;
-                    *shell_used = true;
+                    *shell_used |= punc == Punctuation::Shell;
                     i = j + 1;
                     continue;
                 }
@@ -640,6 +914,9 @@ const POWERSHELL_ESCAPED: &[char] = &[
     ' ', '\'', '"', '`', '$', '(', ')', '[', ']', '{', '}', '&', ',', ';', '|', '@', '#',
 ];
 
+/// Characters `cmd.exe` writes after a caret to take them literally.
+const CMD_ESCAPED: &[char] = &['&', '|', '<', '>', '^'];
+
 /// The original bytes of `pattern` written at `i`, if it is there.
 fn pattern_at(r: &[(char, Range<usize>)], i: usize, pattern: &str) -> Option<Range<usize>> {
     let n = pattern.chars().count();
@@ -648,11 +925,12 @@ fn pattern_at(r: &[(char, Range<usize>)], i: usize, pattern: &str) -> Option<Ran
 }
 
 /// One quote-unescaping layer: POSIX `'\''` and `'"'"'` (as Python's `shlex.quote` writes it)
-/// inside single quotes are an apostrophe, and a PowerShell backtick before a space, quote,
-/// bracket or other special character is that character. It never touches a lone backslash, so
+/// inside single quotes are an apostrophe, a PowerShell backtick before a space, quote, bracket
+/// or other special character is that character, and so is a `cmd.exe` caret before one of
+/// [`CMD_ESCAPED`] (`Bob ^& Alice`). It never touches a lone backslash, so
 /// it is safe for Windows paths. `None` when nothing changes.
 fn decode_quotes(r: &[(char, Range<usize>)]) -> Option<Reading> {
-    if !r.iter().any(|(c, _)| matches!(c, '\'' | '`')) {
+    if !r.iter().any(|(c, _)| matches!(c, '\'' | '`' | '^')) {
         return None;
     }
     let mut out = Vec::with_capacity(r.len());
@@ -673,6 +951,14 @@ fn decode_quotes(r: &[(char, Range<usize>)]) -> Option<Reading> {
             i += len;
             continue;
         }
+        if c == '^' {
+            if let Some((n, range)) = r.get(i + 1).filter(|(n, _)| CMD_ESCAPED.contains(n)) {
+                out.push((*n, joined(&r[i].1, range)));
+                changed = true;
+                i += 2;
+                continue;
+            }
+        }
         if c == '`' {
             if let Some((n, range)) = r.get(i + 1).filter(|(n, _)| POWERSHELL_ESCAPED.contains(n)) {
                 out.push((*n, joined(&r[i].1, range)));
@@ -687,62 +973,132 @@ fn decode_quotes(r: &[(char, Range<usize>)]) -> Option<Reading> {
     changed.then_some(out)
 }
 
+/// Named HTML entities read in pasted text: the ones a path or a name is escaped with.
+const HTML_ENTITIES: &[(&str, char)] = &[
+    ("amp;", '&'),
+    ("apos;", '\''),
+    ("quot;", '"'),
+    ("lt;", '<'),
+    ("gt;", '>'),
+    ("nbsp;", ' '),
+    ("rsquo;", '\u{2019}'),
+];
+
+/// The character of the HTML entity whose `&` is at `i` (`&#39;`, `&#x27;`, `&amp;`), and the
+/// end of the entity. A numeric entity has at most seven digits, so the scan stays short.
+fn html_entity(r: &[(char, Range<usize>)], i: usize) -> Option<(char, usize)> {
+    if r.get(i + 1)?.0 == '#' {
+        let hex = r.get(i + 2).is_some_and(|(c, _)| matches!(c, 'x' | 'X'));
+        let (radix, from) = if hex { (16, i + 3) } else { (10, i + 2) };
+        let mut value: u32 = 0;
+        let mut k = from;
+        while let Some(d) = r.get(k).and_then(|(c, _)| c.to_digit(radix)) {
+            if k - from >= 7 {
+                return None;
+            }
+            value = value * radix + d;
+            k += 1;
+        }
+        if k == from || r.get(k)?.0 != ';' {
+            return None;
+        }
+        return Some((char::from_u32(value).unwrap_or('\u{FFFD}'), k + 1));
+    }
+    HTML_ENTITIES.iter().find_map(|(name, c)| {
+        pattern_at(r, i + 1, name).map(|_| (*c, i + 1 + name.chars().count()))
+    })
+}
+
+/// One HTML-unescaping layer (`&#39;`, `&amp;`), or `None` when there is nothing to decode.
+fn decode_html(r: &[(char, Range<usize>)]) -> Option<Reading> {
+    if !r.iter().any(|(c, _)| *c == '&') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(r.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < r.len() {
+        if r[i].0 == '&' {
+            if let Some((c, end)) = html_entity(r, i) {
+                out.push((c, joined(&r[i].1, &r[end - 1].1)));
+                changed = true;
+                i = end;
+                continue;
+            }
+        }
+        out.push(r[i].clone());
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
 /// Calls `visit` with every reading of `text`: as written, then after each decoding layer
-/// (percent, backslashes, quotes), repeated for up to [`MAX_DECODE_ROUNDS`] rounds or until
-/// nothing changes, in two chains. The first reads every backslash escape a shell writes; the
-/// second only JSON's (`\uXXXX`, `\/`, `\"`). Dropping a backslash before punctuation is right
-/// for a shell command but breaks a Windows path that needs another round (`\\\u00dc` in double
-/// JSON, `\_work\John%2520Doe`), so the second chain runs whenever the first did that. Each round
-/// halves backslashes once, and each layer keeps the original bytes of every character, so the
-/// byte maps compose; only the latest reading of a chain is kept.
-fn for_each_reading(text: &str, mut visit: impl FnMut(&[(char, Range<usize>)])) {
+/// (percent, backslashes, quotes, HTML), repeated for up to [`MAX_DECODE_ROUNDS`] rounds or until
+/// nothing changes, in up to three chains. The first reads every backslash escape a shell writes;
+/// the others only quotes and whitespace after a backslash, and only JSON's escapes (`\uXXXX`,
+/// `\/`, `\"`) ([`Punctuation`]). Dropping a backslash before punctuation is right for a shell
+/// command but breaks a Windows path that needs another round (`\\\u00dc` in double JSON,
+/// `\_work\John%2520Doe`), so the other chains run whenever the first did that. Each round halves
+/// backslashes once, and each layer keeps the original bytes of every character, so the byte
+/// maps compose; only the latest reading of a chain is kept.
+///
+/// `visit` is also told whether the reading lost a backslash before punctuation a shell escapes
+/// ([`Punctuation::Shell`]), which may join two Windows folders into one.
+fn for_each_reading(text: &str, mut visit: impl FnMut(&[(char, Range<usize>)], bool)) {
     let base: Reading = text
         .char_indices()
         .map(|(i, c)| (c, i..i + c.len_utf8()))
         .collect();
-    visit(&base);
-    if decode_chain(&base, true, &mut visit) {
-        decode_chain(&base, false, &mut visit);
+    visit(&base, false);
+    if !text.contains(DECODE_STARTS) {
+        return;
+    }
+    if decode_chain(&base, Punctuation::Shell, &mut visit) {
+        decode_chain(&base, Punctuation::Quotes, &mut visit);
+        decode_chain(&base, Punctuation::Json, &mut visit);
     }
 }
+
+/// The characters every decoding layer starts at: text without them has no decoded reading.
+const DECODE_STARTS: [char; 6] = ['%', '\\', '\'', '`', '^', '&'];
 
 /// Calls `visit` with the text of every decoded reading of `text` (each one [`for_each_reading`]
 /// visits after the text as written), so a caller reads escapes with the same decoder.
 pub fn for_each_decoded(text: &str, mut visit: impl FnMut(&str)) {
-    // Every decoding layer starts at one of these characters, so text without them has no
-    // decoded reading; callers ask this of every word, so it returns before building one.
-    if !text.contains(['%', '\\', '\'', '`']) {
+    // Callers ask this of every word, so it returns before building a reading.
+    if !text.contains(DECODE_STARTS) {
         return;
     }
     let mut first = true;
-    for_each_reading(text, |reading| {
+    for_each_reading(text, |reading, _| {
         if !std::mem::take(&mut first) {
             visit(&reading.iter().map(|(c, _)| *c).collect::<String>());
         }
     });
 }
 
-/// Applies percent, backslash (with or without `shell_punc`) and quote decoding to `base`, round
+/// Applies percent, backslash (unescaping `punc`), quote and HTML decoding to `base`, round
 /// after round, visiting each new reading. Returns whether a shell-only backslash escape was
 /// decoded.
 fn decode_chain(
     base: &[(char, Range<usize>)],
-    shell_punc: bool,
-    visit: &mut impl FnMut(&[(char, Range<usize>)]),
+    punc: Punctuation,
+    visit: &mut impl FnMut(&[(char, Range<usize>)], bool),
 ) -> bool {
     let mut current: Option<Reading> = None;
     let mut shell_used = false;
     for _ in 0..MAX_DECODE_ROUNDS {
         let mut changed = false;
-        for step in 0..3 {
+        for step in 0..4 {
             let reading = current.as_deref().unwrap_or(base);
             let next = match step {
                 0 => decode_percent(reading),
-                1 => decode_backslashes(reading, shell_punc, &mut shell_used),
-                _ => decode_quotes(reading),
+                1 => decode_backslashes(reading, punc, &mut shell_used),
+                2 => decode_quotes(reading),
+                _ => decode_html(reading),
             };
             if let Some(next) = next {
-                visit(&next);
+                visit(&next, shell_used);
                 current = Some(next);
                 changed = true;
             }
@@ -909,7 +1265,8 @@ fn normalised(path: &str) -> String {
 ///   percent-decoded (a home that itself holds `%20`);
 /// * without a `\\?\`, `\\.\` or `\\?\UNC\` prefix, `/private` (before `var`, `tmp` or `etc`) or
 ///   `/System/Volumes/Data`;
-/// * for a drive home `C:\...`: its Git Bash spelling `/c/...` and its admin share `c$/...`.
+/// * for a drive home `C:\...`: its Git Bash spelling `/c/...`, its admin share `c$/...` and the
+///   legacy `file:///C|/...` spelling.
 ///
 /// A UNC home (`\\server\...`, `\\?\UNC\server\...`) is marked with a leading `//`, which a
 /// normalised text never holds, so its match takes the whole run of separators before the server.
@@ -968,6 +1325,7 @@ fn home_forms(home: &str) -> Vec<String> {
                 let rest = &form[3..];
                 forms.push(format!("/{d}/{rest}"));
                 forms.push(format!("{d}$/{rest}"));
+                forms.push(format!("{d}|/{rest}"));
             }
         }
         if unc && form.starts_with('/') {
@@ -981,20 +1339,149 @@ fn home_forms(home: &str) -> Vec<String> {
     forms
 }
 
-/// Byte ranges of every occurrence of this computer's home folders, in any of their
-/// [`home_forms`], wherever they start (inside a web address, after any prefix, inside a longer
-/// word), found in every reading of `text` ([`for_each_reading`]), each normalised the same
-/// way. Only an occurrence followed by a letter, digit or combining mark is skipped: that is
-/// another user's longer name, still caught by [`standard_spans`] when it is in a usual location.
-fn local_spans(text: &str, forms: &[String]) -> Vec<Range<usize>> {
+/// A private-use character standing for whitespace that came out of an escape (`\ `, `%20`,
+/// `\u0020`), so a name holding it runs on as one word: an escaped space is part of a name, never
+/// the end of a path.
+const ESCAPED_SPACE: char = '\u{E000}';
+
+/// Whether each byte of `text` follows an odd number of backticks on its line, so is inside a
+/// Markdown code span (one forward pass).
+///
+/// A code span opens with a run of backticks after no letter or digit and before text, and closes
+/// at the next run of the same length (`` ``a ` b`` ``); the closing run's own bytes count as
+/// inside, so a backtick there is read as a closer, not an escape. Each backtick is read once.
+fn inside_code_spans(text: &str) -> Vec<bool> {
+    let mut inside = vec![false; text.len() + 1];
+    let mut open: Option<usize> = None;
+    let mut chars = text.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if breaks_line(Some(c)) {
+            open = None;
+        }
+        inside[i] = open.is_some();
+        if c != '`' {
+            continue;
+        }
+        let run = 1 + text[i + 1..].bytes().take_while(|&b| b == b'`').count();
+        for k in 1..run {
+            chars.next();
+            inside[i + k] = open.is_some();
+        }
+        // An opener follows no letter or digit and comes before text: a PowerShell escape
+        // (``John` Doe``, ``O`'Brien``) follows a name character.
+        let opens = !text[..i]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+            && text[i + run..]
+                .chars()
+                .next()
+                .is_some_and(|n| !n.is_whitespace());
+        open = match open {
+            Some(n) if n == run => None,
+            Some(n) => Some(n),
+            None if opens => Some(run),
+            None => None,
+        };
+    }
+    inside[text.len()] = open.is_some();
+    inside
+}
+
+/// The text of `reading` as read for usual home locations. A whitespace character is itself when
+/// typed and [`ESCAPED_SPACE`] when it came out of an escape. A character that came out of a
+/// PowerShell backtick escape (``` `) ```, ``` `, ```, ``` ` ```) is often a Markdown code span
+/// closing instead (`` (`C:\Users\alice`) and more ``): where the backtick closes a code span
+/// (`code` from [`inside_code_spans`]) it ends the path (a line break). Otherwise a ticked space is
+/// part of the name only when the next word goes on to a separator (``/Users/John` Doe/proj``),
+/// and ends the path otherwise. Linear: whether a separator lies ahead in the word is found in
+/// one backward pass.
+fn reading_text(text: &str, reading: &[(char, Range<usize>)], code: &[bool]) -> String {
+    let ticked = |(c, range): &(char, Range<usize>)| {
+        range.len() != c.len_utf8() && text[range.clone()].starts_with('`')
+    };
+    let mut separator_ahead = Vec::new();
+    if reading
+        .iter()
+        .any(|item| item.0.is_whitespace() && ticked(item))
+    {
+        separator_ahead = vec![false; reading.len() + 1];
+        for (i, (c, _)) in reading.iter().enumerate().rev() {
+            separator_ahead[i] =
+                !c.is_whitespace() && (matches!(c, '/' | '\\') || separator_ahead[i + 1]);
+        }
+    }
+    let mut out = String::with_capacity(reading.len());
+    for (i, item) in reading.iter().enumerate() {
+        let (c, range) = item;
+        let ticked = ticked(item);
+        out.push(if ticked && code[range.start] {
+            '\n'
+        } else if !c.is_whitespace() || range.len() == c.len_utf8() || breaks_line(Some(*c)) {
+            *c
+        } else if !ticked || separator_ahead[i + 1] {
+            ESCAPED_SPACE
+        } else {
+            '\n'
+        });
+    }
+    out
+}
+
+/// Byte ranges of the original `text` of every usual home location ([`standard_spans`]) found in
+/// its decoded `reading`: `C%3A%5CUsers%5Cbob`, `\/Users\/bob`, `/Users/John\ Doe`, `O\'Brien`.
+/// In a reading that lost a shell-escaped backslash (`shell_used`), roots written with a
+/// backslash are skipped.
+fn reading_spans(
+    text: &str,
+    reading: &[(char, Range<usize>)],
+    code: &[bool],
+    shell_used: bool,
+    rules: Rules,
+    spans: &mut Vec<Range<usize>>,
+) {
+    let decoded = reading_text(text, reading, code);
+    let found = standard_spans(&decoded, rules, !shell_used);
+    if found.is_empty() {
+        return;
+    }
+    let starts: Vec<usize> = decoded.char_indices().map(|(i, _)| i).collect();
+    for span in found {
+        let first = starts.partition_point(|&s| s < span.start);
+        let last = starts.partition_point(|&s| s < span.end);
+        if first < last {
+            spans.push(joined(&reading[first].1, &reading[last - 1].1));
+        }
+    }
+}
+
+/// Byte ranges of every home folder found in a decoded reading of `text` ([`for_each_reading`]):
+/// this computer's home folders, in any of their [`home_forms`], wherever they start (inside a
+/// web address, after any prefix, inside a longer word), each reading normalised the same way;
+/// and every other user's home in a usual location ([`reading_spans`]). Only an occurrence of
+/// this computer's home followed by a letter, digit or combining mark is skipped: that is another
+/// user's longer name, still caught by [`standard_spans`] when it is in a usual location.
+fn decoded_spans(text: &str, forms: &[String], rules: Rules) -> Vec<Range<usize>> {
     let mut spans = Vec::new();
-    if forms.is_empty() {
+    if forms.is_empty() && !text.contains(DECODE_STARTS) {
         return spans;
     }
-    for_each_reading(text, |reading| {
-        let view = CanonicalView::new(reading);
-        for form in forms {
-            view.spans_of(form, &mut spans);
+    // Only read for a character that came out of a backtick escape, so empty without one.
+    let code = if text.contains('`') {
+        inside_code_spans(text)
+    } else {
+        Vec::new()
+    };
+    let mut first = true;
+    for_each_reading(text, |reading, shell_used| {
+        if !forms.is_empty() {
+            let view = CanonicalView::new(reading);
+            for form in forms {
+                view.spans_of(form, &mut spans);
+            }
+        }
+        if !std::mem::take(&mut first) {
+            reading_spans(text, reading, &code, shell_used, rules, &mut spans);
         }
     });
     spans
@@ -1042,6 +1529,8 @@ pub enum Rules {
 #[derive(Debug, Clone, Default)]
 pub struct Homes {
     forms: Vec<String>,
+    /// Only other users' homes as written are found ([`Homes::as_written`]).
+    as_written: bool,
 }
 
 impl Homes {
@@ -1053,7 +1542,20 @@ impl Homes {
             .collect();
         forms.sort();
         forms.dedup();
-        Homes { forms }
+        Homes {
+            forms,
+            as_written: false,
+        }
+    }
+
+    /// Finds no home of this computer's, and other users' homes only as written, never in a
+    /// decoded reading: for a caller that decodes the text itself afterwards and needs each
+    /// encoded path left whole until then.
+    pub fn as_written() -> Self {
+        Homes {
+            forms: Vec::new(),
+            as_written: true,
+        }
     }
 
     /// This computer's homes ([`local_homes`]), read once.
@@ -1067,8 +1569,10 @@ impl Homes {
 
     /// `text` with every home folder replaced by [`HOME`]; borrowed when there is none.
     pub fn scrub<'a>(&self, text: &'a str, rules: Rules) -> std::borrow::Cow<'a, str> {
-        let mut spans = standard_spans(text, rules);
-        spans.extend(local_spans(text, &self.forms));
+        let mut spans = standard_spans(text, rules, true);
+        if !self.as_written {
+            spans.extend(decoded_spans(text, &self.forms, rules));
+        }
         if spans.is_empty() {
             std::borrow::Cow::Borrowed(text)
         } else {
@@ -1478,11 +1982,12 @@ mod tests {
             "\u{17F}:\\Users\\x y",
             "\u{212A}:\\Users\\x y",
             "/\u{17F}/Users/x",
-            "\u{212A}%3A/Users/x",
         ] {
             assert_eq!(scrub(text), text);
         }
         assert_eq!(scrub("x \u{212A}:/Users/qz"), "x \u{212A}:~");
+        // Percent-decoded, `%3A` is that same `host:` colon before a macOS home.
+        assert_eq!(scrub("\u{212A}%3A/Users/x"), "\u{212A}%3A~");
     }
 
     #[test]
@@ -2697,7 +3202,8 @@ mod tests {
     #[test]
     fn long_escape_runs_scrub_in_linear_time() {
         let units = [
-            "\\", "%5c", "'", "/", "\\u00", "%c3", "%2525", "\\\\ ", "'\\''", "\\u0025",
+            "\\", "%5c", "'", "/", "\\u00", "%c3", "%2525", "\\\\ ", "'\\''", "\\u0025", "` ",
+            "&#39;", "\\303", "^&", "../", "(~~",
         ];
         for unit in units {
             let text = [unit.repeat(256 * 1024 / unit.len()), "/home/al1".into()].concat();
@@ -2770,5 +3276,455 @@ mod tests {
             scrub(&format!("use key {key} please")),
             "use key [REDACTED] please"
         );
+    }
+
+    /// `text` with `{U}` spelled `Users`, so no literal home path sits in the source (CI rejects
+    /// one).
+    fn u(text: &str) -> String {
+        text.replace("{U}", "Users")
+    }
+
+    /// Every form of another user's home listed in #149 (by item number), with no local home set:
+    /// each loses the user name, and the rest of the path keeps its shape.
+    #[test]
+    fn other_users_homes_in_every_form_from_issue_149_lose_the_name() {
+        let cases: &[(u32, &str, &str)] = &[
+            (1, r#"~~/{U}/bob/proj~~"#, r#"~~~/proj~~"#),
+            (1, r#"__/{U}/bob/proj__"#, r#"__~/proj__"#),
+            (1, r#"~~C:\{U}\bob\proj~~"#, r#"~~~\proj~~"#),
+            (1, r#"__C:\{U}\bob\proj__"#, r#"__~\proj__"#),
+            (2, r#"/cygdrive/c/{U}/bob/proj"#, r#"~/proj"#),
+            (3, r#"/System/Volumes/Data/{U}/bob/proj"#, r#"~/proj"#),
+            (4, r#"/var/home/bob/proj"#, r#"~/proj"#),
+            (4, r#"/export/home/bob/proj"#, r#"~/proj"#),
+            (5, r#"/mnt/wsl/c/{U}/bob/proj"#, r#"~/proj"#),
+            (6, r#"vscode://file/{U}/bob/proj"#, r#"vscode://file~/proj"#),
+            (
+                6,
+                r#"cursor://file/home/bob/proj"#,
+                r#"cursor://file~/proj"#,
+            ),
+            (
+                6,
+                r#"vscode://file/c:/{U}/bob/proj"#,
+                r#"vscode://file/~/proj"#,
+            ),
+            (
+                7,
+                r#"file://myhost/home/bob/proj"#,
+                r#"file://myhost~/proj"#,
+            ),
+            (
+                8,
+                r#"ssh://deploy@host/home/bob/proj"#,
+                r#"ssh://deploy@host~/proj"#,
+            ),
+            (
+                8,
+                r#"sftp://deploy@host/home/bob/proj"#,
+                r#"sftp://deploy@host~/proj"#,
+            ),
+            (9, r#"C%3A%5C{U}%5Cbob%5Cproj"#, r#"~%5Cproj"#),
+            (10, r#"C:\\\\{U}\\\\bob\\\\proj"#, r#"~\\\\proj"#),
+            (11, r#"\/{U}\/bob\/proj"#, r#"~\/proj"#),
+            (12, r#"cd "/{U}/John Doe/proj""#, r#"cd "~/proj""#),
+            (12, r#"cd /{U}/John\ Doe/proj"#, r#"cd ~/proj"#),
+            (13, r#"cd /home/o\'brien/proj"#, r#"cd ~/proj"#),
+            (13, r#"cd '/{U}/O'\''Brien/proj'"#, r#"cd '~/proj'"#),
+            (14, r#"'C:\{U}\James' Office' and more"#, r#"'~' and more"#),
+            (15, r#"(C:\{U}\1) Bob\proj)"#, r#"(~\proj)"#),
+            (17, r#"C:\Documents and Settings\bob\proj"#, r#"~\proj"#),
+            (18, r#"\\server\share\sub\{U}\bob\proj"#, r#"~\proj"#),
+            (19, r#"+++/{U}/bob/proj"#, r#"+++~/proj"#),
+            (19, "ok\n---/home/bob/proj", "ok\n---~/proj"),
+            (20, r#"(~~/{U}/alice/proj~~)"#, r#"(~~~/proj~~)"#),
+            (20, r#"(__/{U}/alice/proj__)"#, r#"(__~/proj__)"#),
+            (20, r#"[~~/{U}/alice/proj~~]"#, r#"[~~~/proj~~]"#),
+            (20, r#"**_/{U}/alice/proj_**"#, r#"**_~/proj_**"#),
+            (21, r#"C%3a%2f{U}%2fbob%2fproj"#, r#"~%2fproj"#),
+            (22, r#"'C:\{U}\O'\''Brien\proj'"#, r#"'~\proj'"#),
+            (23, r#"/mnt/c/{U}/John\ Doe/proj"#, r#"~/proj"#),
+            (24, r#"'C:\{U}\James' Big Office\proj"#, r#"'~\proj"#),
+            (25, r#"C:\\{U}\\John\u0020Doe\\proj"#, r#"~\\proj"#),
+            (26, r#"/private/{U}/bob/proj"#, r#"~/proj"#),
+            (26, r#"/Volumes/Macintosh HD/{U}/bob/proj"#, r#"~/proj"#),
+            (27, r#"../{U}/bob/proj"#, r#"..~/proj"#),
+            (27, r#"~/../../{U}/bob/proj"#, r#"~/../..~/proj"#),
+            (28, r#"zed://file/{U}/bob/proj"#, r#"zed://file~/proj"#),
+            (
+                28,
+                r#"windsurf://file/{U}/bob/proj"#,
+                r#"windsurf://file~/proj"#,
+            ),
+            (29, r#"//HOST/c\$/{U}/bob/proj"#, r#"~/proj"#),
+            (
+                30,
+                r#"{"cmd":"cd /{U}/John\\ Doe/proj"}"#,
+                r#"{"cmd":"cd ~/proj"}"#,
+            ),
+            (
+                30,
+                r#"{"cmd":"cd /{U}/O\\'Brien/proj"}"#,
+                r#"{"cmd":"cd ~/proj"}"#,
+            ),
+            (
+                30,
+                r#"{"cmd":"cd '/{U}/O'\\''Brien/proj'"}"#,
+                r#"{"cmd":"cd '~/proj'"}"#,
+            ),
+            (33, r#"\\wsl$\Ubuntu\home\bob\proj"#, r#"~\proj"#),
+            (33, r#"\\wsl.localhost\Ubuntu\home\bob\proj"#, r#"~\proj"#),
+            (34, r#"cd '/{U}/O'"'"'Brien/proj'"#, r#"cd '~/proj'"#),
+            (34, r#"cd 'C:\{U}\O'"'"'Brien\proj'"#, r#"cd '~\proj'"#),
+            (
+                34,
+                r#"{"cmd":"cd '/{U}/O'\"'\"'Brien/proj'"}"#,
+                r#"{"cmd":"cd '~/proj'"}"#,
+            ),
+            (35, r#"C%253A%255C{U}%255Cbob%255Cproj"#, r#"~%255Cproj"#),
+            (36, r#"cd /{U}/John` Doe/proj"#, r#"cd ~/proj"#),
+            (36, r#"cd /home/o`'brien/proj"#, r#"cd ~/proj"#),
+            (37, r#"%2F{U}%2Fbob%2Fproj"#, r#"~%2Fproj"#),
+            (37, r#"%2Fhome%2Fbob%2Fproj"#, r#"~%2Fproj"#),
+            (38, r#"'C:\\{U}\\O\'Brien\\proj'"#, r#"'~\\proj'"#),
+            (39, r#"cd C:\\{U}\\John\ Doe\\proj"#, r#"cd ~\\proj"#),
+            (
+                39,
+                r#"cd \\\\HOST\\c\$\\{U}\\John\ Doe\\proj"#,
+                r#"cd ~\\proj"#,
+            ),
+            (40, r#"C:\{U}\O&#39;Brien\proj"#, r#"~\proj"#),
+            (41, r#"C:\\\\{U}\\\\alice\\\\proj"#, r#"~\\\\proj"#),
+            (42, r#"/{U}/Jos\u00e9/proj"#, r#"~/proj"#),
+            (42, r#"/home/Jos\u00e9/proj"#, r#"~/proj"#),
+            (43, r#"/{U}/john\_doe/proj"#, r#"~/proj"#),
+            (44, r#""/{U}/Jos\303\251/proj""#, r#""~/proj""#),
+            (44, r#"$'/{U}/Jos\xc3\xa9/proj'"#, r#"$'~/proj'"#),
+            (45, r#"/{U}/O&#39;Brien/proj"#, r#"~/proj"#),
+        ];
+        for &(item, text, want) in cases {
+            let text = u(text);
+            assert_eq!(scrub(&text), u(want), "#149 item {item}: {text}");
+        }
+    }
+
+    /// #149 item 16, kept on purpose: a bare `/home/<x>.<ext>` with a known source extension is a
+    /// file such as `/home/hero.tsx` far more often than a user called `jo.md`, so it stays. It
+    /// goes as soon as anything shows it is a folder (a path below it) or a home (`file:`).
+    #[test]
+    fn a_bare_home_named_like_a_source_file_stays_on_purpose() {
+        for text in ["see /home/jo.md", "see /home/JO.MD", "see /home/hero.tsx"] {
+            assert_eq!(scrub(text), text);
+        }
+        assert_eq!(scrub("see /home/jo.md/proj"), "see ~/proj");
+        assert_eq!(scrub("see file:///home/jo.md"), "see file://~");
+    }
+
+    /// The forms #149 fixes never touch text that names no home: routes, addresses, diffs,
+    /// Markdown, escapes and entities on their own, other roots.
+    #[test]
+    fn new_forms_leave_text_without_a_home_alone() {
+        for text in [
+            "GET /users/me and /api/home/feed",
+            "see https://example.test/a/../{U}/guide and https://example.test/file/{U}/x",
+            "src/../{U}/x and a/../home/x",
+            "ssh://deploy@host/srv/app and vscode://settings/editor",
+            "100% done, a & b, x^2, don't, $'abc', `code` here",
+            "+++ b/src/main.rs\n--- a/src/main.rs",
+            "__init__.py and ~~struck~~ and **bold** and (_x_)",
+            "/Volumes/Backup/projects/x and /export/data/x and /var/log/syslog",
+            r#""src/caf\303\251.rs" and $'caf\xc3\xa9'"#,
+            r"C:\Work\123\x and C:\Work\201\y and C:\Work\.cargo",
+            "see %2Fetc%2Fhosts and &amp; and &#39; and ^& and `` and \\_x",
+            r"\\server\share\docs\x and \\wsl$\Ubuntu\srv\x",
+        ] {
+            let text = u(text);
+            assert_eq!(scrub(&text), text);
+        }
+        // A Markdown code span still closes the path, though a backtick before a space is also a
+        // PowerShell escape.
+        assert_eq!(scrub("`/home/alice` src/main.rs"), "`~` src/main.rs");
+        assert_eq!(scrub("`/home/alice` and more"), "`~` and more");
+        // A quoted Unix name runs through spaces only while its quote is open.
+        assert_eq!(
+            scrub(r#""/home/alice" and "/tmp/x y/z""#),
+            r#""~" and "/tmp/x y/z""#
+        );
+        assert_eq!(scrub("cd /home/alice and/or more"), "cd ~ and/or more");
+        // A Windows folder after a shell-style `\.` is a separate folder, not part of the name.
+        let cargo = ["C:", "Users", "John Doe", ".cargo", "bin"].join("\\");
+        assert_eq!(scrub(&format!("bin {cargo}")), r"bin ~\.cargo\bin");
+    }
+
+    /// Valid JSON holding other users' homes in the #149 forms stays valid JSON, without names.
+    #[test]
+    fn json_holding_new_forms_stays_valid() {
+        let value = serde_json::json!({
+            "cmd": u("cd /{U}/John\\ Doe/proj && cd '/{U}/O'\\''Brien/x'"),
+            "win": u("C:\\{U}\\O'Brien\\proj"),
+            "unc": u("\\\\wsl$\\Ubuntu\\home\\bob\\x"),
+            "url": u("vscode://file/{U}/Zoe Smith/x?line=3"),
+            "md": u("(~~/{U}/alice/x~~)"),
+        });
+        for text in [
+            value.to_string(),
+            serde_json::to_string(&value.to_string()).unwrap(),
+        ] {
+            let out = scrub(&text);
+            serde_json::from_str::<serde_json::Value>(&out).expect("still valid JSON");
+            for name in ["John", "Brien", "bob", "Zoe", "alice"] {
+                assert!(!out.contains(name), "{name} in {out}");
+            }
+        }
+    }
+
+    /// This computer's own home in the rare spellings #149 tracks (items 31, 32, 46 to 48).
+    #[test]
+    fn local_homes_in_every_form_from_issue_149_are_removed() {
+        let cases: &[(u32, &str, &str, &str)] = &[
+            (
+                31,
+                "/srv/people/a%20b",
+                "file:///srv/people/a%2520b/proj",
+                "file://~/proj",
+            ),
+            (
+                31,
+                "/srv/people/a%20b",
+                r"cd /srv/people/a\%20b/proj",
+                "cd ~/proj",
+            ),
+            (
+                31,
+                "/srv/people/a%20b",
+                r#""/srv/people/a\u002520b/proj""#,
+                r#""~/proj""#,
+            ),
+            (
+                32,
+                r"C:\{U}\ubbe1234 O'Brien",
+                r"C:\\{U}\\ubbe1234 O\u0027Brien\\proj",
+                r"~\\proj",
+            ),
+            (
+                32,
+                r"C:\{U}\u1234 Doe",
+                r"C:\\{U}\\u1234\u0020Doe\\proj",
+                r"~\\proj",
+            ),
+            (
+                32,
+                r"D:\Work\ubbe1234 José",
+                r"D:\\Work\\ubbe1234 Jos\u00e9\\proj",
+                r"~\\proj",
+            ),
+            (
+                47,
+                r"D:\_work\O'Brien Doe",
+                r"'D:\\_work\\O\'Brien%252520Doe\\proj'",
+                r"'~\\proj'",
+            ),
+            (
+                48,
+                r"D:\Work\Bob & Alice",
+                r"D:\Work\Bob &amp; Alice\proj",
+                r"~\proj",
+            ),
+            (
+                48,
+                r"D:\Work\Bob & Alice",
+                r"D:\Work\Bob ^& Alice\proj",
+                r"~\proj",
+            ),
+            (48, r"D:\Work\José", r"D:\Work\Jos\xc3\xa9\proj", r"~\proj"),
+            (
+                48,
+                r"D:\Work\José",
+                r#""D:\\Work\\Jos\303\251\\proj""#,
+                r#""~\\proj""#,
+            ),
+            (
+                48,
+                r"D:\Work\John Doe",
+                "file:///D|/Work/John%20Doe/proj",
+                "file:///~/proj",
+            ),
+        ];
+        for &(item, home, text, want) in cases {
+            let (home, text) = (u(home), u(text));
+            assert_eq!(
+                scrub_with_homes(&text, &[&home]),
+                u(want),
+                "#149 item {item}: {text} for {home}"
+            );
+        }
+        // Item 46: seven layers of JSON string escaping (one past the old six-round limit).
+        let home = ["D:", "Work", "Zed Quill"].join("\\");
+        let mut text = format!("\"{home}\\proj\"");
+        for _ in 0..7 {
+            text = json_string(&text);
+        }
+        let out = scrub_with_homes(&format!("{{\"v\":\"{text}\"}}"), &[&home]);
+        assert!(!out.contains("Zed") && !out.contains("Quill"), "{out}");
+        serde_json::from_str::<serde_json::Value>(&out).expect("still valid JSON");
+    }
+
+    /// The new roots and path starts of #149 with generated names: no name token survives.
+    #[test]
+    fn generated_names_never_survive_under_the_new_roots() {
+        let mut generator = Gen(0x0149_0149_5eed_0001);
+        let windows: Vec<(String, &str)> = [
+            ("/cygdrive/c/{U}/", "/"),
+            ("/mnt/wsl/c/{U}/", "/"),
+            (r"C:\Documents and Settings\", "\\"),
+            (r"\\s1\share\sub\{U}\", "\\"),
+            ("vscode://file/c:/{U}/", "/"),
+            ("file:///C|/{U}/", "/"),
+        ]
+        .into_iter()
+        .map(|(root, sep)| (u(root), sep))
+        .collect();
+        let unix: Vec<(String, &str)> = [
+            ("/var/home/", "/"),
+            ("/export/home/", "/"),
+            ("/System/Volumes/Data/{U}/", "/"),
+            ("/private/{U}/", "/"),
+            ("/Volumes/Macintosh HD/{U}/", "/"),
+            (r"\\wsl$\Ubuntu\home\", "\\"),
+            ("vscode://file/{U}/", "/"),
+            ("cursor://file/home/", "/"),
+            ("ssh://deploy@host/home/", "/"),
+            ("file://myhost/{U}/", "/"),
+            ("../{U}/", "/"),
+        ]
+        .into_iter()
+        .map(|(root, sep)| (u(root), sep))
+        .collect();
+        for _ in 0..40 {
+            let name = generator.windows_name();
+            for (root, sep) in &windows {
+                let text = lines(root, &name, sep);
+                assert_no_tokens(&name, &text, &scrub(&text));
+            }
+            let name = generator.unix_name();
+            for (root, sep) in &unix {
+                let text = lines(root, &name, sep);
+                assert_no_tokens(&name, &text, &scrub(&text));
+            }
+        }
+    }
+
+    /// A Unix name with spaces, written in every escape #149 lists, loses every word.
+    #[test]
+    fn unix_names_with_spaces_in_every_escape_lose_every_word() {
+        let root = u("/{U}/");
+        for name in ["Zoe Quill", "Zoe O'Quill"] {
+            let spellings = [
+                format!("cd \"{root}{name}/proj\""),
+                format!("cd '{root}{}/proj'", name.replace('\'', r"'\''")),
+                format!("cd '{root}{}/proj'", name.replace('\'', r#"'"'"'"#)),
+                format!(
+                    "cd {root}{}/proj",
+                    name.replace(' ', r"\ ").replace('\'', r"\'")
+                ),
+                format!(
+                    "cd {root}{}/proj",
+                    name.replace(' ', "` ").replace('\'', "`'")
+                ),
+                format!(
+                    "{root}{}/proj",
+                    name.replace(' ', "%20").replace('\'', "%27")
+                ),
+                format!(
+                    "{root}{}/proj",
+                    name.replace(' ', r"\u0020").replace('\'', "&#39;")
+                ),
+            ];
+            for text in spellings {
+                let out = scrub(&text);
+                assert!(
+                    !out.contains("Zoe") && !out.contains("Quill"),
+                    "{text} -> {out}"
+                );
+                assert!(
+                    out.ends_with("~/proj")
+                        || out.ends_with("~/proj\"")
+                        || out.ends_with("~/proj'"),
+                    "{text} -> {out}"
+                );
+            }
+        }
+    }
+
+    /// Review of #149: a Markdown code span closing before punctuation, or with a run of
+    /// backticks, ends the path; a PowerShell backtick escape never swallows the prose after it.
+    #[test]
+    fn code_spans_closing_before_punctuation_end_the_path() {
+        for (text, want) in [
+            (r"see (`C:\{U}\alice`) and more", r"see (`~`) and more"),
+            (r"see `C:\{U}\alice`, and more", r"see `~`, and more"),
+            (
+                r#"{"msg": "(`C:\\{U}\\alice`) and more"}"#,
+                r#"{"msg": "(`~`) and more"}"#,
+            ),
+            ("``/home/alice`` src/main.rs", "``~`` src/main.rs"),
+            ("``/home/alice``, src/main.rs", "``~``, src/main.rs"),
+            ("see (`/home/alice`) and more", "see (`~`) and more"),
+        ] {
+            assert_eq!(scrub(&u(text)), u(want), "{text}");
+        }
+        let json = u(r#"{"msg": "(`C:\\{U}\\alice`) and more"}"#);
+        serde_json::from_str::<serde_json::Value>(&scrub(&json)).expect("still valid JSON");
+        // A PowerShell escape outside any code span is still read.
+        assert_eq!(scrub(&u("cd /{U}/John` Doe/proj")), "cd ~/proj");
+    }
+
+    /// Review of #149: a disk name never starts or ends with a space, so a `/Volumes/<disk>`
+    /// argument and a separate home path stay two paths.
+    #[test]
+    fn a_volume_argument_and_a_separate_home_stay_two_paths() {
+        assert_eq!(
+            scrub(&u("cp /Volumes/Backup /{U}/bob/proj")),
+            "cp /Volumes/Backup ~/proj"
+        );
+        assert_eq!(
+            scrub(&u("ls /Volumes/Disk && cd /{U}/bob/proj")),
+            "ls /Volumes/Disk && cd ~/proj"
+        );
+        assert_eq!(scrub(&u("/Volumes/Macintosh HD/{U}/bob/proj")), "~/proj");
+        assert_eq!(scrub(&u("/Volumes/Macintosh%20HD/{U}/bob/proj")), "~/proj");
+    }
+
+    /// Review of #149: `Documents and Settings` with its spaces escaped (item 17).
+    #[test]
+    fn escaped_documents_and_settings_lose_the_name() {
+        for (text, want) in [
+            (
+                "file:///C:/Documents%20and%20Settings/bob/proj",
+                "file:///~/proj",
+            ),
+            ("C%3A%5CDocuments%20and%20Settings%5Cbob%5Cproj", "~%5Cproj"),
+            (
+                r"C:\\Documents\u0020and\u0020Settings\\bob\\proj",
+                r"~\\proj",
+            ),
+            (r"cd C:\\Documents\ and\ Settings\\bob\\proj", r"cd ~\\proj"),
+        ] {
+            assert_eq!(scrub(text), want, "{text}");
+        }
+    }
+
+    /// Review of #149 cleanups: an empty quoted name, a web host called `file`, and a WSL share
+    /// in logs.
+    #[test]
+    fn review_cleanups_of_issue_149() {
+        let text = u(r#""/{U}/ foo/bar""#);
+        assert_eq!(scrub(&text), text);
+        for text in ["https://file/home/hero.tsx", "see http://file/home/alice"] {
+            assert_eq!(scrub(text), text);
+        }
+        let share = r"\\wsl$\Ubuntu\home\bob";
+        assert_eq!(Homes::new(&[]).scrub(share, Rules::Logs), "~");
+        assert_eq!(scrub(r"\\wsl$\Ubuntu\home\jo.md"), "~");
     }
 }

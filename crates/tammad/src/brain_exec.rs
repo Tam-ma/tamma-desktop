@@ -30,6 +30,8 @@ use tamma_providers::hub::{TurnSpec, RESTRICTIONS_UNENFORCED};
 use tamma_providers::ProviderHub;
 use zeroize::Zeroizing;
 
+mod triage;
+
 /// Upper bound for one verification command.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -52,6 +54,9 @@ pub(crate) struct DaemonExecutor {
     workflow: Option<WorkflowRow>,
     worktree: OnceLock<PathBuf>,
     delivery: Mutex<Delivery>,
+    /// The issue a `desktop-triage` run triages, and what its earlier steps decided.
+    triage: Option<triage::TriageTarget>,
+    triage_state: Mutex<triage::TriageLocal>,
 }
 
 impl std::fmt::Debug for DaemonExecutor {
@@ -71,6 +76,7 @@ impl DaemonExecutor {
         workflow: Option<WorkflowRow>,
         agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     ) -> Self {
+        let triage = triage::TriageTarget::from_workflow(workflow.as_ref());
         DaemonExecutor {
             hub,
             workspace_root,
@@ -80,7 +86,24 @@ impl DaemonExecutor {
             workflow,
             worktree: OnceLock::new(),
             delivery: Mutex::default(),
+            triage,
+            triage_state: Mutex::default(),
         }
+    }
+
+    /// Names the issue a `desktop-triage` run triages (its `triage.mark`, `labels.write`,
+    /// `split.create` and turns act on it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_triage_issue(
+        mut self,
+        project_id: impl Into<String>,
+        issue: tamma_workflows::issues::IssueRef,
+    ) -> Self {
+        self.triage = Some(triage::TriageTarget {
+            project_id: project_id.into(),
+            issue,
+        });
+        self
     }
 
     fn allowed(&self, ctx: &StepContext<'_>, action: &str, title: &str) -> bool {
@@ -159,6 +182,7 @@ impl DaemonExecutor {
         allowed_tools: &[String],
         max_turns: u16,
         delivery: &mut Delivery,
+        extra_input: Option<&str>,
     ) -> CallOutcome {
         let Some(permissions) = TurnPermissions::for_call(role, allowed_tools) else {
             return CallOutcome::blocked("provider_turn.invalid_tool_allowlist");
@@ -185,10 +209,14 @@ impl DaemonExecutor {
             return CallOutcome::blocked("provider_turn.no_provider_hub");
         };
         let d = ctx.directive;
+        // A triage turn decides labels, not work: it never records a plan for the run.
+        let plans = role == Role::Planner
+            && d.stage_id != "clarify"
+            && !tamma_brain_client::is_desktop_triage_stage(&d.stage_id);
         // A planning step: the run's tasks are verified against the plan it saves. Recorded
         // before it runs, so a plan that is then missing is never taken for a playbook
         // without one.
-        if role == Role::Planner && d.stage_id != "clarify" {
+        if plans {
             if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
                 if let Err(e) = w.expect_cloud_plan(wf, &d.stage_id) {
                     tracing::warn!(error = %e, "could not record the cloud run's planning step");
@@ -198,6 +226,10 @@ impl DaemonExecutor {
         }
         let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
         input.push_str(&d.compiled_brief);
+        if let Some(extra) = extra_input {
+            input.push_str("\n\n");
+            input.push_str(extra);
+        }
         // The change under work, read before an implementing step starts a new one: the
         // reviewer reviews it and the repairer repairs it.
         let diff = match role {
@@ -476,7 +508,7 @@ Return a JSON object with:
                         );
                         if role == Role::Reviewer {
                             let _ = w.record_cloud_review(wf, delivery.approved, open_comments);
-                        } else if role == Role::Planner && d.stage_id != "clarify" {
+                        } else if plans {
                             let tasks = serde_json::from_slice::<Value>(&output)
                                 .ok()
                                 .and_then(|v| v["tasks"].as_array().cloned())
@@ -969,6 +1001,9 @@ impl ExactCallExecutor for DaemonExecutor {
         }
         let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = match call {
+            _ if tamma_brain_client::is_desktop_triage_stage(&ctx.directive.stage_id) => {
+                self.triage_call(ctx, call, &mut delivery)
+            }
             ExactCall::ProviderTurn { .. } if ctx.directive.stage_id == "sync" => {
                 self.sync_branch(ctx, &mut delivery)
             }
@@ -979,7 +1014,9 @@ impl ExactCallExecutor for DaemonExecutor {
                 ..
             } => match turn_restriction_gap(allowed_tools, *max_turns) {
                 Some(reason) => CallOutcome::blocked(reason),
-                None => self.provider_turn(ctx, *role, allowed_tools, *max_turns, &mut delivery),
+                None => {
+                    self.provider_turn(ctx, *role, allowed_tools, *max_turns, &mut delivery, None)
+                }
             },
             ExactCall::VerifyGate {
                 required_checks, ..
@@ -2581,4 +2618,5 @@ mod tests {
         assert!(!note.contains(&spoofed_checkout.display().to_string()));
     }
     mod check_results;
+    mod triage_run;
 }

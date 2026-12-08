@@ -39,12 +39,53 @@ public struct CompanionIssue: Sendable, Codable, Equatable {
         return .init(code: diagnosticCode(String(prefix)) ?? "THREAD.FAILED")
     }
 
+    /// What a thread row says needs the person: a failed thread always (older desktops send
+    /// only `last_error`), and an idle thread when the desktop gave a code for its pause. A
+    /// working thread shows nothing: the code belongs to an earlier attempt.
+    public static func threadIssue(workState: String?, code: String?, reason: String?) -> Self? {
+        switch workState {
+        case "failed":
+            return threadFailure(code: code, reason: reason ?? "")
+        case "idle":
+            guard let code, let valid = diagnosticCode(code) else { return nil }
+            return .init(code: valid)
+        default:
+            return nil
+        }
+    }
+
     public var messageKey: String {
         switch code {
-        case "PROVIDER.NOT_CONFIGURED", "PROVIDER_FAILOVER.CHAIN.EXHAUSTED", "PROVIDER.ACCOUNT.SIGNED_OUT":
+        case "PROVIDER.NOT_CONFIGURED", "PROVIDER_FAILOVER.CHAIN.EXHAUSTED":
             "No AI provider is ready on your computer yet. Open Tamma on your computer and sign in under Settings → Providers."
         case "PROVIDER.QUOTA.EXHAUSTED":
             "Your AI provider has reached its usage limit. Check Quotas or choose another provider on your computer."
+        case "PROVIDER.ACCOUNT.SIGNED_OUT":
+            "Your AI provider account needs you to sign in again. Open Tamma on your computer and sign in under Settings → Providers."
+        case "ROLES.NEEDS_RANKING":
+            "Choose which AI accounts do this kind of work. Open Tamma on your computer and go to Settings → Agents → Roles."
+        case "PROVIDER.CONTEXT_TOO_SMALL":
+            "This work is too large for the AI models it can use. Shorten the request, or rank a model with a larger context on your computer."
+        case "PROVIDER.WEAKER_MODEL_ONLY":
+            "Only a less capable AI model is free for this work. Open Tamma on your computer to choose how to continue."
+        case "PROVIDER.SWITCH_APPROVAL_REQUIRED":
+            "This work needs your OK to move to another AI account. Open Tamma on your computer to approve the switch."
+        case "PROVIDER.UNAVAILABLE":
+            "Your AI provider can't take this work right now. It continues when the provider is back, or you can choose another provider on your computer."
+        case "THREAD.SUSPENDED":
+            "This work is paused. Open Tamma on your computer to see why and continue it."
+        case "THREAD.TURN_BUDGET_EXHAUSTED":
+            "This agent used all the turns its role allows. Raise the limit on your computer or start a new thread."
+        case "THREAD.REVIEW_REJECTED":
+            "This work was rejected in review. Send new instructions to try again."
+        case "THREAD.RECONCILE_REQUIRED":
+            "The last step may have changed files on your computer. Check the work on your computer before continuing."
+        case "THREAD.WORKSPACE_UNAVAILABLE":
+            "Tamma could not prepare this work's folder. Open Tamma on your computer to check the project."
+        case "THREAD.RESUME_BLOCKED":
+            "Your project's rules changed, so this work waits for you. Open Tamma on your computer to review it."
+        case "THREAD.TUTORIAL_PENDING":
+            "Automation is off until you finish the automation tutorial on your computer. Send a message to continue."
         case "REMOTE.LIVE_REQUIRED", "REMOTE.ROUTE_UNAVAILABLE", "REMOTE.ROUTE_UNKNOWN", "FRAME.REASSEMBLY_TIMEOUT",
              "NETWORK.1001", "NETWORK.1003", "NETWORK.1004", "NETWORK.1005", "NETWORK.1009":
             "Your computer is out of reach. Check your connection and open Tamma on your computer."

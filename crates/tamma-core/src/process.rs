@@ -735,7 +735,7 @@ const PROGRAM_OPTION_SUBS: &[&str] = &[
 /// The ids `git_action` gives that sit below `shell.run.local` (40), with their levels in the
 /// shipped matrix (a test checks them). Only these are lifted when an option is unknown.
 const LOW_GIT_IDS: &[(&str, u8)] = &[
-    ("git.read", 1),
+    ("git.read", 0),
     ("git.fetch", 3),
     ("git.branch.create", 20),
     ("git.switch.ref", 20),

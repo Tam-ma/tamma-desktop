@@ -65,7 +65,7 @@ fn chat(wf: &tamma_workflows::Workflows, repo: &std::path::Path, text: &str) -> 
 }
 
 #[test]
-fn the_benchmark_sequence_leaves_a_card_and_tells_tamma_a_chat_reply_cannot_approve_it() {
+fn the_benchmark_sequence_leaves_a_card_and_tells_tamma_how_the_person_can_confirm_its_checks() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
     h.chat
@@ -84,12 +84,14 @@ fn the_benchmark_sequence_leaves_a_card_and_tells_tamma_a_chat_reply_cannot_appr
     let results = first["tool_results"].as_array().unwrap();
     assert_eq!(results[0]["status"], "failed", "{first}");
     assert_eq!(results[1]["status"], "approval_required", "{first}");
-    // The model reads where the card is, and that a chat reply cannot approve it.
+    // The model reads where the card is, and that the start waits only on the person's OK
+    // for its check commands, which they may also give in chat (gridcalc v0.1.54, item 6).
     let next = results[1]["next"].as_str().unwrap();
     assert!(
         next.contains("Nothing has started")
             && next.contains("Approve and start")
-            && next.contains("A reply in chat cannot approve it"),
+            && next.contains("confirm in chat")
+            && next.contains("written exactly as the start runs it"),
         "{next}"
     );
     let calls = h.chat.calls();

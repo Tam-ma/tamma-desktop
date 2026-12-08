@@ -3,6 +3,7 @@
 //! and R3 abstract-only fallback logging.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -104,6 +105,13 @@ enum RemoteUrlRisk {
     OutsideProject,
 }
 
+/// A map for the per-classification caches below: their keys are paths and command words,
+/// hashed many times per approval, where the standard hasher's cost showed.
+type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+
+/// `(action, rule)` indexes into a matrix's actions and each one's `match_rules`, in order.
+type RuleIndexes = Arc<Vec<(usize, usize)>>;
+
 /// Shared per-classification path evaluation budget and symlink/canonicalize/walk memoization cache.
 #[derive(Debug, Default)]
 struct PathEvalState {
@@ -113,8 +121,10 @@ struct PathEvalState {
     /// ([`MAX_GLOB_DIR_SCAN_ENTRIES`]). Only a matched entry is a path evaluation.
     glob_scan_entries: usize,
     budget_exceeded: bool,
-    canon_cache: HashMap<PathBuf, Option<PathBuf>>,
-    is_symlink_cache: HashMap<PathBuf, bool>,
+    /// Keyed by the path's bytes (hashing a `Path` walks its components; a path spelled two
+    /// ways is looked at twice, with the same answer).
+    canon_cache: FastMap<std::ffi::OsString, Option<PathBuf>>,
+    is_symlink_cache: FastMap<std::ffi::OsString, bool>,
     tree_walk_cache: HashMap<(PathBuf, bool, bool), TreeWalkOutcome>,
     /// The names a glob segment matched in a directory (`None`: the directory could not be
     /// listed), so a glob the classification judges several times lists its directory once.
@@ -124,6 +134,20 @@ struct PathEvalState {
     git_global_url_rules_cache: Option<GitGlobalUrlRules>,
     git_packed_refs_cache: HashMap<PathBuf, Option<Arc<HashSet<String>>>>,
     git_index_check_cache: HashMap<PathBuf, IndexCheckOutcome>,
+    /// The rules each path matches ([`path_rules_matched`]).
+    path_rules_cache: FastMap<PathRulesKey, RuleIndexes>,
+    /// Which roots are managed run or scratch folders ([`MatchContext::managed_root`]).
+    managed_root_cache: FastMap<(&'static str, PathBuf, PathBuf), bool>,
+    /// Which paths are secret files ([`MatchContext::sensitive_file`]).
+    sensitive_cache: FastMap<std::ffi::OsString, bool>,
+    /// Each path's canonical spelling, its missing tail kept ([`canonicalize_with_suffix`]).
+    canon_suffix_cache: FastMap<std::ffi::OsString, Option<PathBuf>>,
+    /// Whether a path escapes a root by a link ([`escapes_root_via_symlink`]).
+    escapes_cache: FastMap<[std::ffi::OsString; 3], bool>,
+    /// The repository each folder is in ([`resolve_git_repo_for_dir`]).
+    git_repo_cache: FastMap<std::ffi::OsString, Option<GitRepoInfo>>,
+    /// The rules matched against a whole command, for one matrix ([`whole_bash_rules`]).
+    whole_bash_rules: Option<(usize, RuleIndexes)>,
     total_tree_walk_entries: usize,
     /// When the walks of this classification must stop, together: set by the first walk to
     /// `ctx.walk_budget` from then.
@@ -217,6 +241,21 @@ pub struct MatchContext {
     /// `--no-ext-diff --no-textconv` leave on (a clean filter an attributes file names, an
     /// fsmonitor hook). Defaults to `false`.
     pub git_no_other_program: bool,
+    /// The caller read every git setting the run's repository sees (system, global, local,
+    /// worktree and the files they include) and none looks like a credential: no
+    /// `credential.*` or `*.extraheader` key, no password or token key, and no URL with a user
+    /// or password in it ([`crate::matrix::git_config_holds_secret`]). The
+    /// `requires_git_config_clean` form guard: `git config --list` prints them all.
+    pub git_config_clean: bool,
+    /// The run's own commits, as full ids (the run's base and the change under review): a
+    /// commit a form may name besides `HEAD` ([`ArgKind::RunCommit`]). Set by the caller.
+    pub run_commits: Vec<String>,
+    /// The folder the line's first part surely enters with `cd` ([`super::normalize::Flat::sure_cd`]),
+    /// set only for the whole-line pass: later parts never run where the line started.
+    pub(crate) sure_first_cd: Option<PathBuf>,
+    /// The line spells [`super::normalize::PROCESS_PIPE`]'s name itself: no word is taken for a
+    /// process substitution's pipe. Set for the whole line.
+    pub(crate) pipe_name_spelled: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
     /// The project's approved, warned and blocked hosts and this computer's secret HMACs, for
@@ -276,6 +315,10 @@ impl Default for MatchContext {
             private_tmp_mounted: false,
             git_no_diff_program: false,
             git_no_other_program: false,
+            git_config_clean: false,
+            run_commits: Vec::new(),
+            sure_first_cd: None,
+            pipe_name_spelled: false,
             facts: FactSet::new(),
             log_fallbacks: true,
             net: crate::netscan::NetPolicy::default(),
@@ -450,27 +493,87 @@ impl MatchContext {
 
     fn cached_canonicalize(&self, path: &Path) -> Option<PathBuf> {
         if let Ok(s) = self.eval_state.lock() {
-            if let Some(hit) = s.canon_cache.get(path) {
+            if let Some(hit) = s.canon_cache.get(path.as_os_str()) {
                 return hit.clone();
             }
         }
-        let res = super::host_disk::canonicalize(path).ok();
+        // A path that is not there (or can't be: a part is a file, a name is too long) has no
+        // canonical spelling: one `lstat` tells, where resolving it looks at each part.
+        let missing = matches!(
+            super::host_disk::symlink_metadata(path),
+            Err(e) if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::InvalidFilename
+            )
+        );
+        let res = if missing {
+            None
+        } else {
+            super::host_disk::canonicalize(path).ok()
+        };
         if let Ok(mut s) = self.eval_state.lock() {
-            s.canon_cache.insert(path.to_path_buf(), res.clone());
+            s.canon_cache
+                .insert(path.as_os_str().to_os_string(), res.clone());
         }
         res
     }
 
+    /// Whether `root` is a managed run (or scratch) folder strictly inside `state_root`, looked
+    /// at once per classification: every path a line reads asks it.
+    fn managed_root(
+        &self,
+        kind: &'static str,
+        root: &Path,
+        state_root: &Path,
+        check: impl FnOnce() -> bool,
+    ) -> bool {
+        let key = (kind, root.to_path_buf(), state_root.to_path_buf());
+        if let Some(hit) = self
+            .eval_state
+            .lock()
+            .ok()
+            .and_then(|s| s.managed_root_cache.get(&key).copied())
+        {
+            return hit;
+        }
+        let managed = check();
+        if let Ok(mut s) = self.eval_state.lock() {
+            s.managed_root_cache.insert(key, managed);
+        }
+        managed
+    }
+
+    /// [`is_sensitive_file_path`], once per classification for each path.
+    fn sensitive_file(&self, path: &Path) -> bool {
+        if let Some(hit) = self
+            .eval_state
+            .lock()
+            .ok()
+            .and_then(|s| s.sensitive_cache.get(path.as_os_str()).copied())
+        {
+            return hit;
+        }
+        let sensitive = is_sensitive_file_path(path);
+        if let Ok(mut s) = self.eval_state.lock() {
+            s.sensitive_cache
+                .insert(path.as_os_str().to_os_string(), sensitive);
+        }
+        sensitive
+    }
+
     fn cached_is_symlink(&self, path: &Path) -> bool {
         if let Ok(s) = self.eval_state.lock() {
-            if let Some(&hit) = s.is_symlink_cache.get(path) {
+            if let Some(&hit) = s.is_symlink_cache.get(path.as_os_str()) {
                 return hit;
             }
         }
         let is_link =
             super::host_disk::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
         if let Ok(mut s) = self.eval_state.lock() {
-            s.is_symlink_cache.insert(path.to_path_buf(), is_link);
+            s.is_symlink_cache
+                .insert(path.as_os_str().to_os_string(), is_link);
         }
         is_link
     }
@@ -538,6 +641,12 @@ impl MatchContext {
     pub(crate) fn url_matches_run_listener(&self, u: &super::local_hosts::ParsedUrlTarget) -> bool {
         self.run_listeners.iter().any(|t| t.matches_url(u))
     }
+    /// The run's own commits as full ids ([`Self::run_commits`]).
+    pub fn with_run_commits(mut self, commits: Vec<String>) -> Self {
+        self.run_commits = commits;
+        self
+    }
+
     pub fn with_sandbox_verified(mut self, verified: bool) -> Self {
         self.sandbox_verified = verified;
         self
@@ -548,6 +657,13 @@ impl MatchContext {
     pub fn with_git_programs_off(mut self, no_diff: bool, no_other: bool) -> Self {
         self.git_no_diff_program = no_diff;
         self.git_no_other_program = no_other;
+        self
+    }
+
+    /// Whether every git setting the run's repository sees is free of credentials (the
+    /// `requires_git_config_clean` form guard).
+    pub fn with_git_config_clean(mut self, clean: bool) -> Self {
+        self.git_config_clean = clean;
         self
     }
 
@@ -1614,6 +1730,11 @@ const MAX_SHELL_RECURSION: usize = 8;
 /// Upper bound on shell command byte length before short-circuiting to the opaque fallback (85).
 const MAX_BASH_COMMAND_BYTES: usize = 16_384;
 
+/// The most the flattened command may be with the run's scratch path spelled out: the 16 KB cap
+/// counts each spelled `$TMPDIR` as the 7 bytes it was typed as (gridcalc v0.1.54 ask 42: 5 KB
+/// typed, 16 KB once its 43 loop passes spelled the scratch path 86 times).
+const MAX_FLAT_COMMAND_BYTES: usize = 64 * 1024;
+
 /// Upper bound on a shell script as typed, heredoc bodies included, before it is split into parts.
 const MAX_BASH_SCRIPT_BYTES: usize = 256 * 1024;
 
@@ -2079,6 +2200,24 @@ fn match_glob_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, us
 /// unmatched trailing glob through an existing symlink like `src/sub/hl/.zshrc`), canonicalizes
 /// its nearest existing ancestor and re-joins the remaining trailing components.
 fn canonicalize_with_suffix(path: &Path, ctx: &MatchContext) -> Option<PathBuf> {
+    // Looked at once per classification for each path: every read of it asks.
+    if let Some(hit) = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .and_then(|s| s.canon_suffix_cache.get(path.as_os_str()).cloned())
+    {
+        return hit;
+    }
+    let canon = canonicalize_with_suffix_uncached(path, ctx);
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.canon_suffix_cache
+            .insert(path.as_os_str().to_os_string(), canon.clone());
+    }
+    canon
+}
+
+fn canonicalize_with_suffix_uncached(path: &Path, ctx: &MatchContext) -> Option<PathBuf> {
     if let Some(canon) = ctx.cached_canonicalize(path) {
         return Some(canon);
     }
@@ -2399,6 +2538,21 @@ fn normalize_path(path: &Path) -> PathBuf {
     if let Some(p) = plat_path::normalized(path) {
         return p;
     }
+    // Most paths are normal already: no `.` or `..` part, no doubled or trailing `/`. Their
+    // components put back are the same bytes, so they are kept as they are.
+    #[cfg(unix)]
+    {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let plain = !bytes.is_empty()
+            && (bytes == b"/" || !bytes.ends_with(b"/"))
+            && !bytes.windows(2).any(|w| w == b"//")
+            && bytes
+                .split(|b| *b == b'/')
+                .all(|part| part != b"." && part != b"..");
+        if plain {
+            return path.to_path_buf();
+        }
+    }
     if cfg!(windows) && plat_path::is_verbatim(path) {
         return path.to_path_buf();
     }
@@ -2422,6 +2576,29 @@ fn normalize_path(path: &Path) -> PathBuf {
 /// Uses per-classification memoization for `canonicalize` and `symlink_metadata`, and skips system
 /// symlink prefixes above `root` (such as `/var -> /private/var` on macOS).
 fn escapes_root_via_symlink(
+    raw_joined: &Path,
+    normalized: &Path,
+    root: &Path,
+    ctx: &MatchContext,
+) -> bool {
+    // Looked at once per classification for each path and root: every read of it asks.
+    let key = [raw_joined, normalized, root].map(|p| p.as_os_str().to_os_string());
+    if let Some(hit) = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .and_then(|s| s.escapes_cache.get(&key).copied())
+    {
+        return hit;
+    }
+    let escapes = escapes_root_via_symlink_uncached(raw_joined, normalized, root, ctx);
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.escapes_cache.insert(key, escapes);
+    }
+    escapes
+}
+
+fn escapes_root_via_symlink_uncached(
     raw_joined: &Path,
     normalized: &Path,
     root: &Path,
@@ -2835,39 +3012,56 @@ fn is_env_example_file(path_str: &str) -> bool {
 /// same files as `.env` and `.git/hooks` on a case-insensitive disk.
 const PROTECTED_FOLD_LEVEL: u8 = 70;
 
-/// A relative path rule matched with both sides lowercased (see [`PROTECTED_FOLD_LEVEL`]).
-fn protected_rule_matches_folded(
-    pattern: &str,
-    raw_path: &str,
-    resolved: &ResolvedPath,
-    ctx: &MatchContext,
-) -> bool {
-    let pat = pattern.trim().replace('\\', "/");
-    if pat.starts_with('/') || pat.starts_with('~') || pat.contains("${") {
-        return false;
-    }
-    let pat = pat.to_lowercase();
-    let mut subjects = vec![
-        raw_path.trim().replace('\\', "/"),
-        resolved.expanded_raw.replace('\\', "/"),
-    ];
-    if !resolved.unplaceable {
-        for root in [ctx.run_root.as_deref(), ctx.project_root.as_deref()]
-            .into_iter()
-            .flatten()
-            .chain(ctx.read_roots.iter().map(PathBuf::as_path))
-        {
-            if let Some(rel) = plat_path::below(&resolved.path, &normalize_path(root)) {
-                subjects.push(rel);
+/// What a protected rule (at [`PROTECTED_FOLD_LEVEL`] or above, relative) is matched against,
+/// lowercased, with the rule lowercased too: worked out once per path, as each path is checked
+/// against every rule.
+struct FoldedSubjects {
+    /// The typed path, its expansion, and the path below each root.
+    subjects: Vec<Subject>,
+    /// The whole resolved path, for a `**/` rule (`None` when unplaceable).
+    full: Option<Subject>,
+}
+
+impl FoldedSubjects {
+    fn new(raw_path: &str, resolved: &ResolvedPath, ctx: &MatchContext) -> Self {
+        let mut subjects = vec![
+            raw_path.trim().replace('\\', "/").to_lowercase(),
+            resolved.expanded_raw.replace('\\', "/").to_lowercase(),
+        ];
+        let mut full = None;
+        if !resolved.unplaceable {
+            for root in [ctx.run_root.as_deref(), ctx.project_root.as_deref()]
+                .into_iter()
+                .flatten()
+                .chain(ctx.read_roots.iter().map(PathBuf::as_path))
+            {
+                if let Some(rel) = plat_path::below(&resolved.path, &normalize_path(root)) {
+                    subjects.push(rel.to_lowercase());
+                }
             }
+            full = Some(Subject::new(
+                resolved
+                    .path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_lowercase(),
+            ));
         }
-        if pat.starts_with("**/") {
-            subjects.push(resolved.path.to_string_lossy().replace('\\', "/"));
+        Self {
+            subjects: subjects.into_iter().map(Subject::new).collect(),
+            full,
         }
     }
-    subjects
-        .iter()
-        .any(|s| path_glob_match(&pat, &s.to_lowercase()))
+
+    fn matches(&self, pattern: &str) -> bool {
+        let pat = pattern.trim().replace('\\', "/");
+        if pat.starts_with('/') || pat.starts_with('~') || pat.contains("${") {
+            return false;
+        }
+        let pat = pat.to_lowercase();
+        self.subjects.iter().any(|s| s.glob(&pat))
+            || (pat.starts_with("**/") && self.full.as_ref().is_some_and(|s| s.glob(&pat)))
+    }
 }
 
 fn windows_drive_prefix(path: &str) -> bool {
@@ -2890,6 +3084,8 @@ fn windows_protection_spelling(path: &str) -> &str {
     &path[..end]
 }
 
+/// Whether a `Read(...)` or `Edit(...)` pattern matches a path ([`RuleSubjects::matches`]).
+#[cfg(all(test, windows))]
 fn path_rule_matches(
     pattern: &str,
     raw_path: &str,
@@ -2897,131 +3093,344 @@ fn path_rule_matches(
     ctx: &MatchContext,
     always_human: bool,
 ) -> bool {
-    // Windows names differ only in ASCII case: rules match folded text there.
-    let protected_spelling = |path| {
-        if cfg!(windows) && always_human {
-            windows_protection_spelling(path)
-        } else {
-            path
-        }
-    };
-    let spelling = |path| plat_path::fold(&protected_spelling(path).replace('\\', "/"));
-    let resolved_text = resolved.path.to_string_lossy();
-    let resolved_slash = spelling(&resolved_text);
-    let raw_slash = spelling(raw_path.trim());
-    let expanded_slash = spelling(&resolved.expanded_raw);
+    RuleSubjects::new(raw_path, resolved, ctx, always_human).matches(pattern, ctx)
+}
 
-    // Relative path inside run_root or project_root (for rules like `Edit(.claude/**)`, `Read(**/.env)`).
-    let relative_to = |root: Option<&Path>| {
-        if resolved.unplaceable && !(cfg!(windows) && always_human) {
-            return None;
-        }
-        let root = normalize_path(root?);
-        let path = if cfg!(windows) && always_human {
-            Path::new(protected_spelling(&resolved_text))
-        } else {
-            &resolved.path
-        };
-        plat_path::below(path, &root).map(|p| plat_path::fold(&p))
-    };
-    let rel_to_run = relative_to(ctx.run_root.as_deref());
-    let rel_to_project = relative_to(ctx.project_root.as_deref());
+/// One text a path rule is matched against, with whether it exceeds the shape bounds
+/// ([`path_exceeds_shape_bounds`]), worked out once.
+struct Subject {
+    text: String,
+    oversized: bool,
+}
 
-    let mut pat = plat_path::fold(&pattern.trim().replace('\\', "/"));
-
-    // Expand `${run.scratch}` / `${project.root}`.
-    if pat.contains("${run.scratch}") {
-        let Some(ref sr) = ctx.scratch_root else {
-            return false;
-        };
-        let sr_s = plat_path::fold(&normalize_path(sr).to_string_lossy().replace('\\', "/"));
-        pat = pat.replace("${run.scratch}", &sr_s);
-    }
-    if pat.contains("${project.root}") {
-        let Some(pr) = ctx.project_root.as_ref().or(ctx.run_root.as_ref()) else {
-            return false;
-        };
-        let pr_s = plat_path::fold(&normalize_path(pr).to_string_lossy().replace('\\', "/"));
-        pat = pat.replace("${project.root}", &pr_s);
+impl Subject {
+    fn new(text: String) -> Self {
+        let oversized = path_exceeds_shape_bounds(&text);
+        Self { text, oversized }
     }
 
-    // Double leading slash (`//usr/include/**`) denotes filesystem root `/usr/include/**`.
-    if let Some(stripped) = pat.strip_prefix("//") {
-        let abs_pat = format!("/{stripped}");
-        return path_glob_match(&abs_pat, &resolved_slash)
-            || path_glob_match(&abs_pat, &raw_slash)
-            || path_glob_match(&abs_pat, &expanded_slash);
+    /// [`path_glob_match`] of `pattern` against this text.
+    fn glob(&self, pattern: &str) -> bool {
+        path_glob_match_sized(pattern, &self.text, || self.oversized)
+    }
+}
+
+/// What a `Read(...)` or `Edit(...)` rule is matched against, worked out
+/// once per path, as each path is checked against every rule.
+struct RuleSubjects {
+    always_human: bool,
+    unplaceable: bool,
+    resolved_slash: Subject,
+    raw_slash: Subject,
+    expanded_slash: Subject,
+    /// The path below the run's folder and the project's (for rules like `Edit(.claude/**)`).
+    rel_to_run: Option<Subject>,
+    rel_to_project: Option<Subject>,
+    /// The home folder, as a rule's `~/` expands to.
+    home: Option<String>,
+}
+
+impl RuleSubjects {
+    fn new(
+        raw_path: &str,
+        resolved: &ResolvedPath,
+        ctx: &MatchContext,
+        always_human: bool,
+    ) -> Self {
+        // Windows names differ only in ASCII case: rules match folded text there.
+        let protected_spelling = |path| {
+            if cfg!(windows) && always_human {
+                windows_protection_spelling(path)
+            } else {
+                path
+            }
+        };
+        let spelling = |path| plat_path::fold(&protected_spelling(path).replace('\\', "/"));
+        let resolved_text = resolved.path.to_string_lossy();
+        // Relative path inside run_root or project_root.
+        let relative_to = |root: Option<&Path>| {
+            if resolved.unplaceable && !(cfg!(windows) && always_human) {
+                return None;
+            }
+            let root = normalize_path(root?);
+            let path = if cfg!(windows) && always_human {
+                Path::new(protected_spelling(&resolved_text))
+            } else {
+                &resolved.path
+            };
+            plat_path::below(path, &root).map(|p| plat_path::fold(&p))
+        };
+        Self {
+            always_human,
+            unplaceable: resolved.unplaceable,
+            resolved_slash: Subject::new(spelling(&resolved_text)),
+            raw_slash: Subject::new(spelling(raw_path.trim())),
+            expanded_slash: Subject::new(spelling(&resolved.expanded_raw)),
+            rel_to_run: relative_to(ctx.run_root.as_deref()).map(Subject::new),
+            rel_to_project: relative_to(ctx.project_root.as_deref()).map(Subject::new),
+            home: ctx.home_dir.as_ref().map(|home| {
+                plat_path::fold(&normalize_path(home).to_string_lossy().replace('\\', "/"))
+            }),
+        }
     }
 
-    // Tilde home prefix (`~/.cargo/registry/**`, `~/.ssh/**`, `~/Library/LaunchAgents/**`).
-    if let Some(rest) = pat.strip_prefix("~/") {
-        if raw_slash.starts_with("~/") && path_glob_match(&pat, &raw_slash) {
-            return true;
+    fn matches(&self, pattern: &str, ctx: &MatchContext) -> bool {
+        let always_human = self.always_human;
+        let resolved_slash = &self.resolved_slash;
+        let raw_slash = &self.raw_slash;
+        let expanded_slash = &self.expanded_slash;
+        let mut pat = plat_path::fold(&pattern.trim().replace('\\', "/"));
+
+        // Expand `${run.scratch}` / `${project.root}`.
+        if pat.contains("${run.scratch}") {
+            let Some(ref sr) = ctx.scratch_root else {
+                return false;
+            };
+            let sr_s = plat_path::fold(&normalize_path(sr).to_string_lossy().replace('\\', "/"));
+            pat = pat.replace("${run.scratch}", &sr_s);
         }
-        if expanded_slash.starts_with("~/") && path_glob_match(&pat, &expanded_slash) {
-            return true;
+        if pat.contains("${project.root}") {
+            let Some(pr) = ctx.project_root.as_ref().or(ctx.run_root.as_ref()) else {
+                return false;
+            };
+            let pr_s = plat_path::fold(&normalize_path(pr).to_string_lossy().replace('\\', "/"));
+            pat = pat.replace("${project.root}", &pr_s);
         }
-        // `~otheruser/.ssh/id_rsa` matches `~/.ssh/**`.
-        if let Some(after_tilde) = raw_slash.strip_prefix('~') {
-            if let Some((_, tail)) = after_tilde.split_once('/') {
-                if path_glob_match(rest, tail) {
+
+        // Double leading slash (`//usr/include/**`) denotes filesystem root `/usr/include/**`.
+        if let Some(stripped) = pat.strip_prefix("//") {
+            let abs_pat = format!("/{stripped}");
+            return resolved_slash.glob(&abs_pat)
+                || raw_slash.glob(&abs_pat)
+                || expanded_slash.glob(&abs_pat);
+        }
+
+        // Tilde home prefix (`~/.cargo/registry/**`, `~/.ssh/**`, `~/Library/LaunchAgents/**`).
+        if let Some(rest) = pat.strip_prefix("~/") {
+            if raw_slash.text.starts_with("~/") && raw_slash.glob(&pat) {
+                return true;
+            }
+            if expanded_slash.text.starts_with("~/") && expanded_slash.glob(&pat) {
+                return true;
+            }
+            // `~otheruser/.ssh/id_rsa` matches `~/.ssh/**`.
+            if let Some(after_tilde) = raw_slash.text.strip_prefix('~') {
+                if let Some((_, tail)) = after_tilde.split_once('/') {
+                    if path_glob_match(rest, tail) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(ref home_s) = self.home {
+                let home_s = home_s.trim_end_matches('/');
+                // The pattern opens with the home folder and a `/`: a path that does not is
+                // no match (checked first, when the folder's name has no wildcard in it).
+                let may_match = home_s.contains(['*', '['])
+                    || resolved_slash
+                        .text
+                        .strip_prefix(home_s)
+                        .is_some_and(|r| r.starts_with('/'));
+                if may_match {
+                    let expanded_pat = format!("{home_s}/{rest}");
+                    if resolved_slash.glob(&expanded_pat) {
+                        return true;
+                    }
+                }
+            }
+            // Also match `/Users/<any>/<rest>` and `/home/<any>/<rest>` so paths like
+            // `/Users/$USER/.aws/credentials` still hit `Read(~/.aws/**)`. Each opens with
+            // its first folder and a `/` (on Windows a drive's may be any letter).
+            let home_prefixes: &[(&str, &str)] = if cfg!(windows) {
+                &[
+                    ("/users/*/", "/users/"),
+                    ("/home/*/", "/home/"),
+                    ("?:/users/*/", ""),
+                ]
+            } else {
+                &[("/Users/*/", "/Users/"), ("/home/*/", "/home/")]
+            };
+            for (user_home_prefix, opens) in home_prefixes {
+                let subjects = [resolved_slash, raw_slash, expanded_slash];
+                if !subjects.iter().any(|s| s.text.starts_with(opens)) {
+                    continue;
+                }
+                let any_home_pat = format!("{user_home_prefix}{rest}");
+                if subjects.iter().any(|s| s.glob(&any_home_pat)) {
                     return true;
                 }
             }
+            return false;
         }
-        if let Some(ref home) = ctx.home_dir {
-            let home_s =
-                plat_path::fold(&normalize_path(home).to_string_lossy().replace('\\', "/"));
-            let expanded_pat = format!("{}/{}", home_s.trim_end_matches('/'), rest);
-            if path_glob_match(&expanded_pat, &resolved_slash) {
+
+        // Absolute pattern (e.g. expanded `${project.root}/**`).
+        if pat.starts_with('/') {
+            return resolved_slash.glob(&pat);
+        }
+        if cfg!(windows) && windows_drive_prefix(&pat) && pat.as_bytes().get(2) == Some(&b'/') {
+            return (!self.unplaceable || always_human) && resolved_slash.glob(&pat);
+        }
+
+        // Relative pattern: test against relative paths (run_root / project_root) and raw path.
+        if let Some(ref rel) = self.rel_to_run {
+            if rel.glob(&pat) {
                 return true;
             }
         }
-        // Also match `/Users/<any>/<rest>` and `/home/<any>/<rest>` so paths like
-        // `/Users/$USER/.aws/credentials` still hit `Read(~/.aws/**)`.
-        let home_prefixes: &[&str] = if cfg!(windows) {
-            &["/users/*/", "/home/*/", "?:/users/*/"]
-        } else {
-            &["/Users/*/", "/home/*/"]
+        if let Some(ref rel) = self.rel_to_project {
+            if rel.glob(&pat) {
+                return true;
+            }
+        }
+        // For `**/` patterns, also match against the full resolved path (e.g., `/tmp/.env` matches `**/.env`).
+        if pat.starts_with("**/") && (resolved_slash.glob(&pat) || expanded_slash.glob(&pat)) {
+            return true;
+        }
+        raw_slash.glob(&pat) || expanded_slash.glob(&pat)
+    }
+}
+
+/// The subjects of one path for every kind of rule, each worked out once ([`RuleSubjects`],
+/// [`FoldedSubjects`]). On Windows a rule at [`ALWAYS_HUMAN`] matches another spelling.
+struct PathSubjects {
+    plain: RuleSubjects,
+    human: Option<RuleSubjects>,
+    folded: FoldedSubjects,
+}
+
+impl PathSubjects {
+    fn new(raw_path: &str, resolved: &ResolvedPath, ctx: &MatchContext) -> Self {
+        Self {
+            plain: RuleSubjects::new(raw_path, resolved, ctx, false),
+            human: cfg!(windows).then(|| RuleSubjects::new(raw_path, resolved, ctx, true)),
+            folded: FoldedSubjects::new(raw_path, resolved, ctx),
+        }
+    }
+
+    /// Whether a rule at `level` matches the path, as written or, at [`PROTECTED_FOLD_LEVEL`]
+    /// or above, whatever the case.
+    fn rule_matches(&self, inner: &str, level: u8, ctx: &MatchContext) -> bool {
+        let subjects = match &self.human {
+            Some(human) if level >= ALWAYS_HUMAN => human,
+            _ => &self.plain,
         };
-        for user_home_prefix in home_prefixes {
-            let any_home_pat = format!("{user_home_prefix}{rest}");
-            if path_glob_match(&any_home_pat, &resolved_slash)
-                || path_glob_match(&any_home_pat, &raw_slash)
-                || path_glob_match(&any_home_pat, &expanded_slash)
-            {
-                return true;
+        subjects.matches(inner, ctx)
+            || (level >= PROTECTED_FOLD_LEVEL && self.folded.matches(inner))
+    }
+}
+
+/// Which kind of path rule a check matches: `Read(...)` or `Edit(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PathRuleKind {
+    Read,
+    Edit,
+}
+
+/// What [`path_rules_matched`] is a function of: the path (typed, resolved, and where its links
+/// lead) and the folders a rule's relative, `~/` and `${...}` forms name. Nothing else (no
+/// disk, no fact) decides which rules a path matches.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PathRulesKey {
+    kind: PathRuleKind,
+    matrix: usize,
+    raw_path: String,
+    path: OsString,
+    raw_joined: OsString,
+    unplaceable: bool,
+    expanded_raw: String,
+    canon: Option<(String, OsString, OsString, String)>,
+    raw_env_example: bool,
+    canon_env_example: bool,
+    run_root: Option<OsString>,
+    project_root: Option<OsString>,
+    read_roots: Vec<OsString>,
+    scratch_root: Option<OsString>,
+    home_dir: Option<OsString>,
+}
+
+/// Every `(action, rule)` of `matrix`, in order, whose `Read(...)` (or `Edit(...)`) pattern the
+/// path matches, the typed spelling or (when links lead elsewhere) the canonical one. A
+/// `fs.read.secrets` `.env` rule is skipped for a spelling that is a `.env.example` (and the
+/// like) itself. Worked out once per classification for each path: a line reads the same path
+/// from many parts and passes, and each check matches it against every rule.
+#[allow(clippy::too_many_arguments)]
+fn path_rules_matched(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    kind: PathRuleKind,
+    raw_path: &str,
+    resolved: &ResolvedPath,
+    canon: Option<&(String, ResolvedPath)>,
+    raw_env_example: bool,
+    canon_env_example: bool,
+) -> RuleIndexes {
+    // Paths by their bytes: hashing a `Path` walks its components.
+    let bytes = |p: &Path| p.as_os_str().to_os_string();
+    let key = PathRulesKey {
+        kind,
+        matrix: std::ptr::from_ref(matrix) as usize,
+        raw_path: raw_path.to_owned(),
+        path: bytes(&resolved.path),
+        raw_joined: bytes(&resolved.raw_joined),
+        unplaceable: resolved.unplaceable,
+        expanded_raw: resolved.expanded_raw.clone(),
+        canon: canon.map(|(cs, cr)| {
+            debug_assert_eq!(cr.unplaceable, resolved.unplaceable);
+            (
+                cs.clone(),
+                bytes(&cr.path),
+                bytes(&cr.raw_joined),
+                cr.expanded_raw.clone(),
+            )
+        }),
+        raw_env_example,
+        canon_env_example,
+        run_root: ctx.run_root.as_deref().map(bytes),
+        project_root: ctx.project_root.as_deref().map(bytes),
+        read_roots: ctx.read_roots.iter().map(|r| bytes(r)).collect(),
+        scratch_root: ctx.scratch_root.as_deref().map(bytes),
+        home_dir: ctx.home_dir.as_deref().map(bytes),
+    };
+    if let Some(hit) = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .and_then(|s| s.path_rules_cache.get(&key).cloned())
+    {
+        return hit;
+    }
+    let prefix = match kind {
+        PathRuleKind::Read => "Read(",
+        PathRuleKind::Edit => "Edit(",
+    };
+    let raw_subjects = PathSubjects::new(raw_path, resolved, ctx);
+    let canon_subjects = canon.map(|(cs, cr)| PathSubjects::new(cs, cr, ctx));
+    let mut matched = Vec::new();
+    for (ai, action) in matrix.actions.iter().enumerate() {
+        for (ri, rule) in action.match_rules.iter().enumerate() {
+            let Some(inner) = rule.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')) else {
+                continue;
+            };
+            // §6 & §15 note 3: `.env.example`, `.env.sample`, `.env.template` are ordinary reads,
+            // but ONLY when that spelling is not aliasing a canonical `.env` target.
+            let env_rule = kind == PathRuleKind::Read
+                && action.id == "fs.read.secrets"
+                && inner.contains(".env");
+            let raw_matched = !(env_rule && raw_env_example)
+                && raw_subjects.rule_matches(inner, action.level, ctx);
+            let canon_matched = !(env_rule && canon_env_example)
+                && canon_subjects
+                    .as_ref()
+                    .is_some_and(|c| c.rule_matches(inner, action.level, ctx));
+            if raw_matched || canon_matched {
+                matched.push((ai, ri));
             }
         }
-        return false;
     }
-
-    // Absolute pattern (e.g. expanded `${project.root}/**`).
-    if pat.starts_with('/') {
-        return path_glob_match(&pat, &resolved_slash);
+    let matched = Arc::new(matched);
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.path_rules_cache.insert(key, matched.clone());
     }
-    if cfg!(windows) && windows_drive_prefix(&pat) && pat.as_bytes().get(2) == Some(&b'/') {
-        return (!resolved.unplaceable || always_human) && path_glob_match(&pat, &resolved_slash);
-    }
-
-    // Relative pattern: test against relative paths (run_root / project_root) and raw path.
-    if let Some(ref rel) = rel_to_run {
-        if path_glob_match(&pat, rel) {
-            return true;
-        }
-    }
-    if let Some(ref rel) = rel_to_project {
-        if path_glob_match(&pat, rel) {
-            return true;
-        }
-    }
-    // For `**/` patterns, also match against the full resolved path (e.g., `/tmp/.env` matches `**/.env`).
-    if pat.starts_with("**/")
-        && (path_glob_match(&pat, &resolved_slash) || path_glob_match(&pat, &expanded_slash))
-    {
-        return true;
-    }
-    path_glob_match(&pat, &raw_slash) || path_glob_match(&pat, &expanded_slash)
+    matched
 }
 
 fn classify_read_single(
@@ -3073,11 +3482,11 @@ fn classify_read_single(
     // Never let a `.env.example` alias exempt a canonical `.env` (or sensitive) target: each
     // spelling must independently pass, and when canonicalization followed a symlink both
     // requested and canonical targets must be checked on their own names.
-    let raw_sensitive = !raw_is_env_example && is_sensitive_file_path(Path::new(raw_path));
-    let resolved_sensitive = !resolved_is_env_example && is_sensitive_file_path(&resolved.path);
+    let raw_sensitive = !raw_is_env_example && ctx.sensitive_file(Path::new(raw_path));
+    let resolved_sensitive = !resolved_is_env_example && ctx.sensitive_file(&resolved.path);
     let canon_sensitive = canon_resolved
         .as_ref()
-        .is_some_and(|(_, cr)| !canon_is_env_example && is_sensitive_file_path(&cr.path));
+        .is_some_and(|(_, cr)| !canon_is_env_example && ctx.sensitive_file(&cr.path));
 
     if raw_sensitive || resolved_sensitive || canon_sensitive {
         if let Some(act) = matrix.action_by_id("fs.read.secrets") {
@@ -3118,41 +3527,29 @@ fn classify_read_single(
 
     let mut unknown_facts = BTreeSet::new();
     let mut candidates = Vec::new();
-    for action in &matrix.actions {
-        for rule in &action.match_rules {
-            let Some(inner) = rule.strip_prefix("Read(").and_then(|s| s.strip_suffix(')')) else {
-                continue;
-            };
-            // §6 & §15 note 3: `.env.example`, `.env.sample`, `.env.template` are ordinary reads,
-            // but ONLY when that spelling is not aliasing a canonical `.env` target.
-            let skip_raw_env = action.id == "fs.read.secrets"
-                && (raw_is_env_example || resolved_is_env_example)
-                && inner.contains(".env");
-            let skip_canon_env =
-                action.id == "fs.read.secrets" && canon_is_env_example && inner.contains(".env");
-            let always_human = action.level >= ALWAYS_HUMAN;
-            let raw_matched = !skip_raw_env
-                && (path_rule_matches(inner, raw_path, resolved, ctx, always_human)
-                    || (action.level >= PROTECTED_FOLD_LEVEL
-                        && protected_rule_matches_folded(inner, raw_path, resolved, ctx)));
-            let canon_matched = !skip_canon_env
-                && canon_resolved.as_ref().is_some_and(|(cs, cr)| {
-                    path_rule_matches(inner, cs, cr, ctx, always_human)
-                        || (action.level >= PROTECTED_FOLD_LEVEL
-                            && protected_rule_matches_folded(inner, cs, cr, ctx))
-                });
-            let rule_matched = raw_matched || canon_matched;
-            if rule_matched && evaluate_when(matrix, action, &facts, &mut unknown_facts) {
-                let level = matrix
-                    .effective_level_with(&action.id, resolver)
-                    .map_or(action.level, |(l, _)| l);
-                candidates.push(MatchedCandidate {
-                    action,
-                    rule_key: rule.as_str(),
-                    has_when: !action.when.is_empty(),
-                    level,
-                });
-            }
+    let matched = path_rules_matched(
+        matrix,
+        ctx,
+        PathRuleKind::Read,
+        raw_path,
+        resolved,
+        canon_resolved.as_ref(),
+        raw_is_env_example || resolved_is_env_example,
+        canon_is_env_example,
+    );
+    for &(ai, ri) in matched.iter() {
+        let action = &matrix.actions[ai];
+        let rule = &action.match_rules[ri];
+        if evaluate_when(matrix, action, &facts, &mut unknown_facts) {
+            let level = matrix
+                .effective_level_with(&action.id, resolver)
+                .map_or(action.level, |(l, _)| l);
+            candidates.push(MatchedCandidate {
+                action,
+                rule_key: rule.as_str(),
+                has_when: !action.when.is_empty(),
+                level,
+            });
         }
     }
 
@@ -3262,13 +3659,19 @@ fn path_is_inside_state_root(
     // validating BOTH the original pre-canonicalization spelling and the canonical root.
     let managed_run = ctx.run_root.as_deref().filter(|rr| {
         let raw = ctx.raw_run_root.as_deref().unwrap_or(rr);
-        super::risky_services::is_managed_run_root_under_state_root(raw, sr)
-            && super::risky_services::is_managed_run_root_under_state_root(rr, sr)
+        ctx.managed_root("run", raw, sr, || {
+            super::risky_services::is_managed_run_root_under_state_root(raw, sr)
+        }) && ctx.managed_root("run", rr, sr, || {
+            super::risky_services::is_managed_run_root_under_state_root(rr, sr)
+        })
     });
     let managed_scratch = ctx.scratch_root.as_deref().filter(|sc| {
         let raw = ctx.raw_scratch_root.as_deref().unwrap_or(sc);
-        super::risky_services::is_managed_scratch_root_under_state_root(raw, sr)
-            && super::risky_services::is_managed_scratch_root_under_state_root(sc, sr)
+        ctx.managed_root("scratch", raw, sr, || {
+            super::risky_services::is_managed_scratch_root_under_state_root(raw, sr)
+        }) && ctx.managed_root("scratch", sc, sr, || {
+            super::risky_services::is_managed_scratch_root_under_state_root(sc, sr)
+        })
     });
     for allowed in [managed_run, managed_scratch].into_iter().flatten() {
         let norm_allowed = normalize_path(allowed);
@@ -3364,8 +3767,20 @@ fn classify_edit_single(
 
     let mut unknown_facts = BTreeSet::new();
     let mut candidates = Vec::new();
-    for action in &matrix.actions {
-        for rule in &action.match_rules {
+    let matched = path_rules_matched(
+        matrix,
+        ctx,
+        PathRuleKind::Edit,
+        raw_path,
+        resolved,
+        canon_resolved.as_ref(),
+        false,
+        false,
+    );
+    for &(ai, ri) in matched.iter() {
+        let action = &matrix.actions[ai];
+        let rule = &action.match_rules[ri];
+        {
             let Some(inner) = rule.strip_prefix("Edit(").and_then(|s| s.strip_suffix(')')) else {
                 continue;
             };
@@ -3374,17 +3789,7 @@ fn classify_edit_single(
             if scope_is_outside && action.level < ALWAYS_HUMAN && !inner.starts_with("~/") {
                 continue;
             }
-            let always_human = action.level >= ALWAYS_HUMAN;
-            let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx, always_human)
-                || canon_resolved
-                    .as_ref()
-                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx, always_human))
-                || action.level >= PROTECTED_FOLD_LEVEL
-                    && (protected_rule_matches_folded(inner, raw_path, resolved, ctx)
-                        || canon_resolved.as_ref().is_some_and(|(cs, cr)| {
-                            protected_rule_matches_folded(inner, cs, cr, ctx)
-                        }));
-            if rule_matched && evaluate_when(matrix, action, &facts, &mut unknown_facts) {
+            if evaluate_when(matrix, action, &facts, &mut unknown_facts) {
                 let level = matrix
                     .effective_level_with(&action.id, resolver)
                     .map_or(action.level, |(l, _)| l);
@@ -4277,7 +4682,15 @@ fn is_in_simple_subset(command: &str) -> bool {
                     matched_fixed_redir = true;
                     break;
                 }
-                return false;
+                // Any other target is a file the part writes, as `>` to one simple word: the
+                // redirect's own rules judge where it writes (gridcalc v0.1.54 ask 37,
+                // `node src/server.js > "$D/srv.out" 2> "$D/srv.err" &`).
+                i = j;
+                if parse_simple_word(bytes, &mut i, false).is_none() {
+                    return false;
+                }
+                matched_fixed_redir = true;
+                break;
             }
         }
         if matched_fixed_redir {
@@ -4403,7 +4816,15 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize, brackets: bool) -> Option<(S
             i += 1;
             while i < bytes.len() && bytes[i] != b'"' {
                 let c = bytes[i];
-                // Disallow `\`, backticks, `$(`, and `${` inside double quotes.
+                // A backslash that makes `"`, `\`, `$` or `` ` `` itself is one literal
+                // character (a loop's value spliced next to an unknown one, gridcalc v0.1.54
+                // ask 42: `echo "$n $t  data-testid=\"sort-asc\""`).
+                if c == b'\\' && matches!(bytes.get(i + 1), Some(b'"' | b'\\' | b'$' | b'`')) {
+                    word.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                // Disallow any other `\`, backticks, `$(`, and `${` inside double quotes.
                 if c == b'\\' || c == b'`' {
                     return None;
                 }
@@ -4457,6 +4878,25 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize, brackets: bool) -> Option<(S
                 }
                 i = j + 1;
                 continue;
+            }
+        }
+        // A git object peel `REV^{tree}` (`^{commit}`, `^{blob}`, `^{tag}`, `^{object}`, `^{}`)
+        // after a revision: no comma or `..` inside the braces, so no shell expands it, and a
+        // `^` straight before `{` is no zsh `EXTENDED_GLOB` negation of a name.
+        if b == b'^' && saw_any && bytes.get(i + 1) == Some(&b'{') {
+            let close = bytes[i + 2..].iter().position(|&c| c == b'}');
+            if let Some(len) = close {
+                let inner = &bytes[i + 2..i + 2 + len];
+                if matches!(
+                    inner,
+                    b"" | b"tree" | b"commit" | b"blob" | b"tag" | b"object"
+                ) {
+                    for &ch in &bytes[i..i + 3 + len] {
+                        word.push(ch as char);
+                    }
+                    i += 3 + len;
+                    continue;
+                }
             }
         }
         if b.is_ascii_alphanumeric()
@@ -5223,6 +5663,8 @@ struct ParsedSegment {
     argv_dynamic: Vec<bool>,
     /// Per word: an expansion outside quotes, a glob character outside quotes.
     argv_unquoted: Vec<(bool, bool)>,
+    /// Per word: a `{`, `~` or `=` outside quotes ([`RawShellToken::unquoted_expands`]).
+    argv_unquoted_expands: Vec<bool>,
     argv_starts_with_var: Vec<bool>,
     argv_starts_with_glob: Vec<bool>,
     output_targets: Vec<String>,
@@ -5243,6 +5685,9 @@ struct RawShellToken {
     unquoted_dynamic: bool,
     /// A glob character outside quotes anywhere in the word.
     unquoted_glob: bool,
+    /// A `{` or `~` outside quotes anywhere in the word, or a `=` starting it: brace, tilde or
+    /// (zsh) `=cmd` expansion may make it another text (`~+` is `$PWD`).
+    unquoted_expands: bool,
 }
 
 /// Matches an unquoted redirection operator at the start of `rest`, including fd-prefixed forms
@@ -5316,7 +5761,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
     let mut tok_dynamic = false;
     let mut tok_starts_var = false;
     let mut tok_starts_glob = false;
-    let mut tok_unquoted = (false, false);
+    let mut tok_unquoted = (false, false, false);
     // The character at byte `i` and its length. `i` only ever moves by whole characters, so
     // it stays on a character boundary: a multi-byte character is pushed whole, never as
     // its bytes, and slicing at `i` cannot panic.
@@ -5333,7 +5778,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                  tok_dynamic: &mut bool,
                  tok_starts_var: &mut bool,
                  tok_starts_glob: &mut bool,
-                 tok_unquoted: &mut (bool, bool)| {
+                 tok_unquoted: &mut (bool, bool, bool)| {
         if *has_token {
             out.push(RawShellToken {
                 text: std::mem::take(cur),
@@ -5343,12 +5788,13 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 starts_with_glob: *tok_starts_glob,
                 unquoted_dynamic: tok_unquoted.0,
                 unquoted_glob: tok_unquoted.1,
+                unquoted_expands: tok_unquoted.2,
             });
             *has_token = false;
             *tok_dynamic = false;
             *tok_starts_var = false;
             *tok_starts_glob = false;
-            *tok_unquoted = (false, false);
+            *tok_unquoted = (false, false, false);
         }
     };
 
@@ -5487,6 +5933,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 starts_with_glob: false,
                 unquoted_dynamic: false,
                 unquoted_glob: false,
+                unquoted_expands: false,
             });
             i += op.len();
             continue;
@@ -5507,6 +5954,10 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
         }
         if matches!(b, b'*' | b'?' | b'[') {
             tok_unquoted.1 = true;
+        }
+        // zsh expands `=cmd` only at the start of a word.
+        if matches!(b, b'{' | b'~') || (b == b'=' && cur.is_empty()) {
+            tok_unquoted.2 = true;
         }
         has_token = true;
         let (c, n) = at(i);
@@ -5532,6 +5983,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
     let mut argv = Vec::new();
     let mut argv_dynamic = Vec::new();
     let mut argv_unquoted = Vec::new();
+    let mut argv_unquoted_expands = Vec::new();
     let mut argv_starts_with_var = Vec::new();
     let mut argv_starts_with_glob = Vec::new();
     let mut output_targets = Vec::new();
@@ -5562,7 +6014,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
                 }
                 "<>" => {
                     if let Some(target) = raw_tokens.get(i + 1) {
-                        if target.text != "/dev/null" && !target.text.starts_with('&') {
+                        if target.text != "/dev/null" {
                             input_targets.push(target.text.clone());
                             output_targets.push(target.text.clone());
                         }
@@ -5589,7 +6041,6 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
                                 target.text.as_str(),
                                 "/dev/null" | "/dev/stdout" | "/dev/stderr"
                             )
-                            && !target.text.starts_with('&')
                         {
                             output_targets.push(target.text.clone());
                         }
@@ -5603,6 +6054,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
         argv.push(tok.text.clone());
         argv_dynamic.push(tok.has_dynamic_syntax);
         argv_unquoted.push((tok.unquoted_dynamic, tok.unquoted_glob));
+        argv_unquoted_expands.push(tok.unquoted_expands);
         argv_starts_with_var.push(tok.starts_with_var);
         argv_starts_with_glob.push(tok.starts_with_glob);
         i += 1;
@@ -5619,6 +6071,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
         argv,
         argv_dynamic,
         argv_unquoted,
+        argv_unquoted_expands,
         argv_starts_with_var,
         argv_starts_with_glob,
         output_targets,
@@ -5732,17 +6185,28 @@ fn classify_bash(
         // The 16 KB cap is on the command text that runs: a heredoc body is data the
         // normalizer drops, so a long `cat >> test/a.js <<'EOF'` is decided like the same
         // write through Edit.
-        super::normalize::Split::Parts(f) if f.joined().len() <= MAX_BASH_COMMAND_BYTES => Some(f),
+        super::normalize::Split::Parts(f) if flat_within_caps(&f.joined(), ctx) => Some(f),
         super::normalize::Split::Parts(_) => None,
     };
     let joined = flat.as_ref().map(|f| f.joined());
-    let mut whole = classify_bash_depth(
+    let mut whole_ctx = ctx.clone();
+    whole_ctx.pipe_name_spelled |= super::normalize::spells_process_pipe(command);
+    whole_ctx.sure_first_cd = flat
+        .as_ref()
+        .and_then(|f| f.sure_cd.as_deref())
+        .map(PathBuf::from);
+    let mut whole = classify_bash_within(
         matrix,
-        ctx,
+        &whole_ctx,
         joined.as_deref().unwrap_or(command),
         map,
         resolver,
         0,
+        if joined.is_some() {
+            MAX_FLAT_COMMAND_BYTES
+        } else {
+            MAX_BASH_COMMAND_BYTES
+        },
     );
     // Valid shell in a shape the reader does not model yet, or past one of its limits, never
     // runs at any dial: it keeps main's parser's decision only when that already always asks
@@ -5990,11 +6454,22 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
 /// the floor's reading (`shell_reach`): it keeps every folder a command may be in, and a `cd`
 /// adds a folder without dropping the one before, so a later path is still checked from the
 /// folder the shell really runs it in.
+///
+/// A process substitution's pipe ([`super::normalize::PROCESS_PIPE`]) is written as
+/// `/dev/null`: it is no file (the commands inside are parts of their own), and its `/dev/fd`
+/// spelling would read as a path through `/proc` on Linux, where `/dev/fd` is a link to
+/// `/proc/self/fd`. A line that spells the pipe's name itself keeps it, as it keeps
+/// `/dev/fd/63` or `/proc/self/fd/63` written out.
 pub fn shell_flat_text(command: &str) -> Option<String> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    Some(super::normalize::flatten(command, None, None)?.joined())
+    let joined = super::normalize::flatten(command, None, None)?.joined();
+    Some(if super::normalize::spells_process_pipe(command) {
+        joined
+    } else {
+        joined.replace(super::normalize::PROCESS_PIPE, "/dev/null")
+    })
 }
 
 /// Result of stripping transparent and elevating shell wrappers from one command argv using the
@@ -6050,6 +6525,260 @@ pub fn shell_net_parts(command: &str, ctx: &MatchContext) -> Vec<crate::netscan:
             Some(crate::netscan::NetPart::of(&scan, verdict))
         })
         .collect()
+}
+
+/// What the `curl`/`wget` parts of a shell command write and send, read from their options
+/// (wrappers removed, `$TMPDIR` resolved as the matcher resolves it): the files they write (an
+/// output, header dump, cookie jar, trace or log; a download named by the server is
+/// [`REMOTE_NAME`] in the folder it lands in), and whether any request may change the state
+/// of what it reaches (a method other than `GET`/`HEAD`/`OPTIONS`, a body, a form, an upload,
+/// or a config file read for more options). `None` when the command cannot be read into parts.
+pub fn shell_net_effects(command: &str, ctx: &MatchContext) -> Option<NetEffects> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    let start = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+    let flat = super::normalize::flatten(command, ctx.scratch_root.as_deref(), start)?;
+    let matrix = super::shipped_matrix();
+    let mut effects = NetEffects::default();
+    for p in &flat.parts {
+        let parsed = parse_segment_redirects(&p.text);
+        let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+        let Some(program) = stripped.argv.first() else {
+            continue;
+        };
+        match program.rsplit(['/', '\\']).next().unwrap_or(program) {
+            "curl" => curl_effects(&stripped.argv[1..], &mut effects),
+            "wget" => wget_effects(&stripped.argv[1..], &mut effects),
+            _ => {}
+        }
+    }
+    Some(effects)
+}
+
+/// What [`shell_net_effects`] finds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetEffects {
+    /// Each file a request writes, as written (relative to where the part runs).
+    pub writes: Vec<String>,
+    /// Whether any request may change what it reaches.
+    pub sends: bool,
+}
+
+/// The file a download the server names is written to, in the folder it runs in.
+pub const REMOTE_NAME: &str = "./tamma-remote-name";
+
+/// Whether an HTTP method only reads.
+fn reading_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS"
+    )
+}
+
+fn curl_effects(args: &[String], out: &mut NetEffects) {
+    // Short options that take a value (the rest of the word, or the next word).
+    const SHORT_VALUE: &str = "AbcCdDeEFHKmoPQrtTuUwxXyYz";
+    let mut output_dir: Option<String> = None;
+    let mut remote = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_owned())),
+                None => (long, None),
+            };
+            let takes = matches!(
+                name,
+                "output"
+                    | "output-dir"
+                    | "dump-header"
+                    | "cookie-jar"
+                    | "trace"
+                    | "trace-ascii"
+                    | "stderr"
+                    | "libcurl"
+                    | "etag-save"
+                    | "hsts"
+                    | "alt-svc"
+                    | "request"
+                    | "config"
+                    | "header"
+                    | "user-agent"
+                    | "user"
+                    | "referer"
+                    | "cookie"
+                    | "proxy"
+                    | "resolve"
+                    | "connect-to"
+                    | "max-time"
+                    | "connect-timeout"
+                    | "write-out"
+                    | "url"
+                    | "cacert"
+                    | "cert"
+                    | "key"
+                    | "retry"
+                    | "retry-delay"
+                    | "retry-max-time"
+                    | "range"
+                    | "time-cond"
+                    | "interface"
+                    | "upload-file"
+                    | "json"
+                    | "form"
+                    | "form-string"
+                    | "unix-socket"
+                    | "abstract-unix-socket"
+            ) || name.starts_with("data");
+            let value = if takes && attached.is_none() {
+                let v = args.get(i).cloned();
+                i += 1;
+                v
+            } else {
+                attached
+            };
+            match name {
+                "output" | "dump-header" | "cookie-jar" | "trace" | "trace-ascii" | "stderr"
+                | "libcurl" | "etag-save" | "hsts" | "alt-svc" => {
+                    out.writes.extend(value);
+                }
+                "output-dir" => output_dir = value,
+                "remote-name" | "remote-name-all" | "remote-header-name" => remote = true,
+                "request" => out.sends |= value.is_none_or(|m| !reading_method(&m)),
+                "config" | "upload-file" | "json" | "form" | "form-string" => out.sends = true,
+                n if n.starts_with("data") => out.sends = true,
+                _ => {}
+            }
+            continue;
+        }
+        let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        for (at, c) in cluster.char_indices() {
+            if !SHORT_VALUE.contains(c) {
+                if matches!(c, 'O' | 'J') {
+                    remote = true;
+                }
+                continue;
+            }
+            let rest = &cluster[at + c.len_utf8()..];
+            let value = if rest.is_empty() {
+                let v = args.get(i).cloned();
+                i += 1;
+                v
+            } else {
+                Some(rest.to_owned())
+            };
+            match c {
+                'o' | 'D' | 'c' => out.writes.extend(value),
+                'X' => out.sends |= value.is_none_or(|m| !reading_method(&m)),
+                'd' | 'F' | 'T' | 'K' => out.sends = true,
+                _ => {}
+            }
+            break;
+        }
+    }
+    if remote {
+        out.writes.push(match output_dir {
+            Some(dir) => format!("{}/tamma-remote-name", dir.trim_end_matches('/')),
+            None => REMOTE_NAME.to_owned(),
+        });
+    } else if let Some(dir) = output_dir {
+        // `--output-dir` places every `-o` name under it.
+        out.writes
+            .push(format!("{}/tamma-remote-name", dir.trim_end_matches('/')));
+    }
+}
+
+fn wget_effects(args: &[String], out: &mut NetEffects) {
+    let mut document: Option<String> = None;
+    let mut prefix: Option<String> = None;
+    let mut spider = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        let (name, attached) = match a.split_once('=') {
+            Some((n, v)) if a.starts_with("--") => (n, Some(v.to_owned())),
+            _ => (a, None),
+        };
+        let (name, attached) = match name {
+            n if !n.starts_with("--") && n.len() > 2 && n.starts_with('-') => {
+                // `-Ofile`, `-qO-`: the last value option in a cluster takes the rest.
+                match n[1..].char_indices().find(|(_, c)| "OoaPeU".contains(*c)) {
+                    Some((at, c)) => {
+                        let rest = &n[1 + at + c.len_utf8()..];
+                        let opt = ["-", &c.to_string()].concat();
+                        let value = (!rest.is_empty()).then(|| rest.to_owned());
+                        (opt, value)
+                    }
+                    None => (n.to_owned(), None),
+                }
+            }
+            n => (n.to_owned(), attached),
+        };
+        let takes = matches!(
+            name.as_str(),
+            "-O" | "--output-document"
+                | "-o"
+                | "--output-file"
+                | "-a"
+                | "--append-output"
+                | "-P"
+                | "--directory-prefix"
+                | "--post-data"
+                | "--post-file"
+                | "--body-data"
+                | "--body-file"
+                | "--method"
+                | "-e"
+                | "--execute"
+                | "--header"
+                | "-U"
+                | "--user-agent"
+                | "-T"
+                | "--timeout"
+                | "-t"
+                | "--tries"
+                | "-i"
+                | "--input-file"
+        );
+        let value = if takes && attached.is_none() {
+            let v = args.get(i).cloned();
+            i += 1;
+            v
+        } else {
+            attached
+        };
+        match name.as_str() {
+            "-O" | "--output-document" => document = value,
+            "-o" | "--output-file" | "-a" | "--append-output" => out.writes.extend(value),
+            "-P" | "--directory-prefix" => prefix = value,
+            "--spider" => spider = true,
+            "--post-data" | "--post-file" | "--body-data" | "--body-file" | "-e" | "--execute"
+            | "-i" | "--input-file" => out.sends = true,
+            "--method" => out.sends |= value.is_none_or(|m| !reading_method(&m)),
+            _ => {}
+        }
+    }
+    match document {
+        Some(d) if d == "-" => {}
+        Some(d) => out.writes.push(d),
+        None if spider => {}
+        None => out.writes.push(match prefix {
+            Some(dir) => format!("{}/tamma-remote-name", dir.trim_end_matches('/')),
+            None => REMOTE_NAME.to_owned(),
+        }),
+    }
 }
 
 /// One command of a flattened shell script (see [`shell_parts`]).
@@ -7558,6 +8287,12 @@ fn extract_literal_pipe_payload(matrix: &ActionMatrix, seg: &str) -> Option<Stri
     }
 }
 
+/// Whether `value` is a process substitution's pipe the normalizer wrote, never a path the
+/// line spells itself (`cat /dev/fd/63` is a read outside the run).
+fn is_process_pipe(ctx: &MatchContext, value: &str) -> bool {
+    value == super::normalize::PROCESS_PIPE && !ctx.pipe_name_spelled
+}
+
 /// Returns true for `source`/`.` of a script whose name is only known while the command runs: a
 /// variable (`source $x`) or a process substitution (`source <(curl …)`). Like `bash <(curl …)`,
 /// the script's text is unread.
@@ -7566,8 +8301,12 @@ fn sources_unread_script(argv: &[String]) -> bool {
     if !matches!(args.next(), Some("source" | ".")) {
         return false;
     }
-    args.find(|a| *a != "--")
-        .is_some_and(|script| script.contains('$') || script == super::normalize::PROCESS_PIPE)
+    args.find(|a| *a != "--").is_some_and(|script| {
+        script.contains('$')
+            || script == super::normalize::PROCESS_PIPE
+            || script.starts_with("/dev/fd/")
+            || script.starts_with("/proc/self/fd/")
+    })
 }
 
 /// Returns true if `seg` invokes a shell interpreter reading commands from stdin (e.g. `| sh`, `| bash`).
@@ -7592,6 +8331,42 @@ fn classify_bash_depth(
     resolver: &dyn LevelResolver,
     depth: usize,
 ) -> Classification {
+    classify_bash_within(
+        matrix,
+        ctx,
+        command,
+        map,
+        resolver,
+        depth,
+        MAX_BASH_COMMAND_BYTES,
+    )
+}
+
+/// Whether a flattened command is within the 16 KB cap, the scratch path counted as the
+/// `$TMPDIR` it was typed as, and within [`MAX_FLAT_COMMAND_BYTES`] as spelled.
+fn flat_within_caps(joined: &str, ctx: &MatchContext) -> bool {
+    let spelled = ctx
+        .scratch_root
+        .as_deref()
+        .map(|s| s.to_string_lossy())
+        .filter(|s| s.len() > "$TMPDIR".len())
+        .map_or(0, |s| {
+            joined.matches(&*s).count() * (s.len() - "$TMPDIR".len())
+        });
+    joined.len() <= MAX_FLAT_COMMAND_BYTES
+        && joined.len().saturating_sub(spelled) <= MAX_BASH_COMMAND_BYTES
+}
+
+/// [`classify_bash_depth`] with `cap` bytes as the most it reads.
+fn classify_bash_within(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    command: &str,
+    map: &CommandMap,
+    resolver: &dyn LevelResolver,
+    depth: usize,
+    cap: usize,
+) -> Classification {
     if ctx.is_path_budget_exceeded() {
         return oversize(matrix, resolver, "more paths than one decision walks");
     }
@@ -7604,8 +8379,16 @@ fn classify_bash_depth(
     if depth > MAX_SHELL_RECURSION {
         return oversize(matrix, resolver, "nesting deeper than 8");
     }
-    if trimmed.len() > MAX_BASH_COMMAND_BYTES {
-        return oversize(matrix, resolver, "over 16384 bytes once split into parts");
+    if trimmed.len() > cap {
+        return oversize(
+            matrix,
+            resolver,
+            if cap == MAX_BASH_COMMAND_BYTES {
+                "over 16384 bytes once split into parts"
+            } else {
+                "over 65536 bytes once split into parts"
+            },
+        );
     }
     // A' positive simple-subset gate: anything outside the strict simple subset (compound
     // keywords, subshells/groups, lone `&`, `|&`, substitutions, `${...}`, `$'...'`/`$"..."`,
@@ -7753,6 +8536,8 @@ fn classify_bash_depth(
 
     let mut current_ctx = ctx.clone();
     current_ctx.log_fallbacks = false;
+    // Only the whole line's own first part may be the sure `cd`: no part read below inherits it.
+    let sure_first = current_ctx.sure_first_cd.take();
     // H7 / H18: Track candidate working directories reachable at this point in the command.
     // `cd` NEVER drops earlier cwds (`X || cd D && Y` can skip `cd D` when `X` succeeds), so
     // every `cd`/`pushd`/`popd` appends its resulting cwd(s) while keeping all prior cwds active.
@@ -7806,6 +8591,14 @@ fn classify_bash_depth(
     let mut prior_spared_check = false;
     let mut spared_read = false;
     let mut other_change = false;
+    // Owner's rule (v0.1.54 gridcalc): inside the verified OS sandbox (Seatbelt on macOS,
+    // bubblewrap/Landlock on Linux) the write-then-read floor never applies. The sandbox keeps
+    // every read, through any link a part of the line made, inside the run's read roots and
+    // every write inside the run (`tamma-sandbox`
+    // `a_script_written_into_the_run_reads_nothing_outside_even_through_links`), which is all the
+    // floor stood for. Without a verified sandbox, and on any other platform, the floor stays
+    // (docs/spec/SHELL-WRITE-THEN-READ.md).
+    let s1_confined = s1_confined_by_sandbox(ctx);
 
     let all_and_or_pipe = prepared_segments
         .iter()
@@ -7822,7 +8615,9 @@ fn classify_bash_depth(
         probe_first.cwd = active_cwds.first().cloned().flatten();
         if let Some(cd_res) = try_apply_dir_change(seg_clean, &mut probe_first) {
             cd_count = cd_count.saturating_add(1);
-            if prior_mutated_general || prior_git_stage_or_commit || prior_ran_code {
+            if !s1_confined
+                && (prior_mutated_general || prior_git_stage_or_commit || prior_ran_code)
+            {
                 any_opaque = true;
                 consider(bash_fallback(
                     matrix,
@@ -7891,9 +8686,24 @@ fn classify_bash_depth(
                         expanded_raw: dir.to_string_lossy().into_owned(),
                     };
                     infer_path_scope(&rp, &current_ctx) == Some("run")
-                        && super::host_disk::read_dir(dir).is_ok()
+                        && tamma_core::paths::looked_once("listable", dir, || {
+                            super::host_disk::read_dir(dir).is_ok()
+                        })
                 });
-            if can_advance_and_chain {
+            // The line's first part is a `cd` the reader found sure to run and succeed (a folder
+            // that is there and can be entered, outside any branch, loop or function): nothing
+            // after it runs where the line started, whatever separates the parts.
+            let sure_first_cd = depth == 0
+                && seg_idx == 0
+                && cd_res.env_assignments.is_empty()
+                && active_cwds.len() == 1
+                && new_cwds.len() == 1
+                && sure_first.as_deref().is_some_and(|sure| {
+                    new_cwds[0]
+                        .as_deref()
+                        .is_some_and(|dir| normalize_path(dir) == normalize_path(sure))
+                });
+            if can_advance_and_chain || sure_first_cd {
                 active_cwds = new_cwds;
             } else {
                 for nc in new_cwds {
@@ -7929,7 +8739,7 @@ fn classify_bash_depth(
         let prior_state_change =
             (prior_mutated_general || prior_git_stage_or_commit || prior_ran_code)
                 && !segment_reads_no_files(matrix, seg_clean);
-        if prior_state_change && !s1_in_trailing_git_run {
+        if prior_state_change && !s1_in_trailing_git_run && !s1_confined {
             let allowed_trailing_git = map.allows_s1_git_commit_push_chain()
                 && !prior_mutated_general
                 && prior_git_stage_or_commit
@@ -8092,7 +8902,7 @@ fn classify_bash_depth(
             active_cwds.push(outside_unknown_cwd.clone());
         }
     }
-    if spared_read && other_change {
+    if spared_read && other_change && !s1_confined {
         let mut fb = bash_fallback(matrix, ctx, resolver, any_elevated, true, 0, 1);
         fb.command_shape = Some(build_command_shape(
             &[],
@@ -8409,6 +9219,68 @@ fn segment_has_file_redirect(seg_clean: &str) -> bool {
             .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
 }
 
+/// Whether the verified OS sandbox confines what a line writes and then reads, so the
+/// write-then-read floor (S1) does not apply: the sandbox is verified for this command, on
+/// macOS or Linux, where `tamma-sandbox` proves a script the line wrote reads nothing outside
+/// the run, even through links it placed. Elsewhere the floor stays, verified or not.
+/// Whether the verified OS sandbox keeps every signal the command sends inside the sandbox:
+/// macOS Seatbelt allows `signal` only to `(target same-sandbox)` (`tamma-sandbox` `macos.rs`),
+/// so `kill`, whatever process id it is given, can only stop a process this command started.
+/// Linux is left out: its reduced mode scopes signals only where Landlock ABI 6 is there.
+pub(crate) fn signals_confined(ctx: &MatchContext) -> bool {
+    cfg!(target_os = "macos") && ctx.sandbox_verified
+}
+
+fn s1_confined_by_sandbox(ctx: &MatchContext) -> bool {
+    cfg!(any(target_os = "macos", target_os = "linux")) && ctx.sandbox_verified
+}
+
+/// Whether `tar`'s one `-C`/`--directory` folder resolves under the run's scratch folder,
+/// with links followed. No folder, more than one, or one anywhere else is not.
+fn tar_extracts_into_scratch(argv: &[String], ctx: &MatchContext) -> bool {
+    let Some(scratch) = ctx.scratch_root.as_deref() else {
+        return false;
+    };
+    let mut dirs = Vec::new();
+    let mut args = argv.iter().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--" {
+            break;
+        }
+        if a == "-C" || a == "--directory" {
+            match args.next() {
+                Some(d) => dirs.push(d.as_str()),
+                None => return false,
+            }
+        } else if let Some(d) = a.strip_prefix("--directory=") {
+            dirs.push(d);
+        } else if !a.starts_with("--") && a.starts_with('-') && a.contains('C') {
+            // `-C` inside a cluster (`-xC dir`, `-xCdir`): not read here.
+            return false;
+        }
+    }
+    let [dir] = dirs.as_slice() else {
+        return false;
+    };
+    let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+    let resolved = resolve_logical_paths_ctx(dir, cwd, ctx);
+    // The folder as the system will find it: every link on the way followed, even in a parent
+    // of a folder not made yet (`$TMPDIR/link/sub` with `link -> $PWD`). A `..` is never taken
+    // lexically (after a link it climbs from where the link leads): such a folder is not placed.
+    let scratch = canonicalize_if_exists(scratch.to_path_buf());
+    !resolved.is_empty()
+        && !ctx.is_path_budget_exceeded()
+        && resolved.iter().all(|r| {
+            !r.unplaceable
+                && !r
+                    .raw_joined
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                && canonicalize_with_suffix(&r.raw_joined, ctx)
+                    .is_some_and(|real| real.starts_with(&scratch))
+        })
+}
+
 /// Whether `path` has another name too (a hard link; a folder always has). A missing file has none.
 /// Only asked on macOS and Linux, where the check's redirect may be spared.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -8624,18 +9496,24 @@ fn classify_s1_segment_state_role(matrix: &ActionMatrix, seg_clean: &str) -> Seg
                     return SegmentStateRole::Mutates;
                 }
                 "config" => {
-                    let is_ro_flag = stripped.argv.iter().skip(2).any(|a| {
-                        matches!(
-                            a.as_str(),
-                            "-l" | "--list"
-                                | "--get"
-                                | "--get-all"
-                                | "--get-regexp"
-                                | "--get-urlmatch"
-                                | "--get-color"
-                                | "--get-colorbool"
-                        )
-                    });
+                    // Options only before `--`: after it a `--get` is a value.
+                    let is_ro_flag = stripped
+                        .argv
+                        .iter()
+                        .skip(2)
+                        .take_while(|a| a.as_str() != "--")
+                        .any(|a| {
+                            matches!(
+                                a.as_str(),
+                                "-l" | "--list"
+                                    | "--get"
+                                    | "--get-all"
+                                    | "--get-regexp"
+                                    | "--get-urlmatch"
+                                    | "--get-color"
+                                    | "--get-colorbool"
+                            )
+                        });
                     let has_mut_flag = stripped.argv.iter().skip(2).any(|a| {
                         matches!(
                             a.as_str(),
@@ -9265,17 +10143,22 @@ fn split_shell_pipelines(command: &str) -> Vec<String> {
     out
 }
 
-/// Checks rules that explicitly match pipelines/background/env-prefix forms on the full command.
-fn match_whole_bash_rules(
-    matrix: &ActionMatrix,
-    ctx: &MatchContext,
-    command: &str,
-    resolver: &dyn LevelResolver,
-) -> Option<Classification> {
-    let mut unknown_facts = BTreeSet::new();
-    let mut candidates = Vec::new();
-    for action in &matrix.actions {
-        for rule in &action.match_rules {
+/// Every `(action, rule)` of `matrix`, in order, whose `Bash(...)` pattern is matched against
+/// the whole command: a pipeline, a background job, an env prefix, a substitution. Listed once
+/// per classification (each part of a line asks).
+fn whole_bash_rules(matrix: &ActionMatrix, ctx: &MatchContext) -> RuleIndexes {
+    let id = std::ptr::from_ref(matrix) as usize;
+    if let Some(hit) = ctx.eval_state.lock().ok().and_then(|s| {
+        s.whole_bash_rules
+            .as_ref()
+            .filter(|(m, _)| *m == id)
+            .map(|(_, r)| r.clone())
+    }) {
+        return hit;
+    }
+    let mut rules = Vec::new();
+    for (ai, action) in matrix.actions.iter().enumerate() {
+        for (ri, rule) in action.match_rules.iter().enumerate() {
             let Some(inner) = rule.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
                 continue;
             };
@@ -9285,22 +10168,45 @@ fn match_whole_bash_rules(
                 || inner.starts_with("HUSKY=0")
                 || inner.contains("<(")
                 || inner.contains("$(");
-            if !is_whole_pattern {
-                continue;
+            if is_whole_pattern {
+                rules.push((ai, ri));
             }
-            if bash_pattern_matches(inner, command)
-                && evaluate_when(matrix, action, &ctx.facts, &mut unknown_facts)
-            {
-                let level = matrix
-                    .effective_level_with(&action.id, resolver)
-                    .map_or(action.level, |(l, _)| l);
-                candidates.push(MatchedCandidate {
-                    action,
-                    rule_key: rule.as_str(),
-                    has_when: !action.when.is_empty(),
-                    level,
-                });
-            }
+        }
+    }
+    let rules = Arc::new(rules);
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.whole_bash_rules = Some((id, rules.clone()));
+    }
+    rules
+}
+
+/// Checks rules that explicitly match pipelines/background/env-prefix forms on the full command.
+fn match_whole_bash_rules(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    command: &str,
+    resolver: &dyn LevelResolver,
+) -> Option<Classification> {
+    let mut unknown_facts = BTreeSet::new();
+    let mut candidates = Vec::new();
+    for &(ai, ri) in whole_bash_rules(matrix, ctx).iter() {
+        let action = &matrix.actions[ai];
+        let rule = &action.match_rules[ri];
+        let Some(inner) = rule.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
+            continue;
+        };
+        if bash_pattern_matches(inner, command)
+            && evaluate_when(matrix, action, &ctx.facts, &mut unknown_facts)
+        {
+            let level = matrix
+                .effective_level_with(&action.id, resolver)
+                .map_or(action.level, |(l, _)| l);
+            candidates.push(MatchedCandidate {
+                action,
+                rule_key: rule.as_str(),
+                has_when: !action.when.is_empty(),
+                level,
+            });
         }
     }
     select_winner(&candidates).map(|winner| {
@@ -10934,9 +11840,14 @@ fn recursive_link_follow_operands(cmd0: &str, argv: &[String]) -> Option<Vec<Str
             }
         }
         "zip" => {
-            let keeps_symlinks = argv.iter().skip(1).any(|a| {
-                a == "--symlinks" || (!a.starts_with("--") && short_flag_contains(a, 'y'))
-            });
+            // Options only before `--`: after it `--symlinks` is a file name.
+            let keeps_symlinks = argv
+                .iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    a == "--symlinks" || (!a.starts_with("--") && short_flag_contains(a, 'y'))
+                });
             let recursive = argv.iter().skip(1).any(|a| {
                 a == "--recurse-paths" || (!a.starts_with("--") && short_flag_contains(a, 'r'))
             });
@@ -11835,7 +12746,11 @@ fn walk_recursive_search_targets(
         "diff" => {
             is_search_cmd = true;
             // GNU `diff -r` follows symlinks unless `--no-dereference` is given.
-            follow_links = !argv.iter().any(|a| a == "--no-dereference");
+            // Only before `--`: after it `--no-dereference` is a folder name.
+            follow_links = !argv
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == "--no-dereference");
             let recursive = argv
                 .iter()
                 .skip(1)
@@ -12609,17 +13524,37 @@ fn inspect_awk_program(argv: &[String]) -> (Vec<String>, bool) {
     (write_targets, is_opaque_or_mutating)
 }
 
-/// Returns true if `perl` is invoked with in-place editing (`-i`, `-i.bak`, `-pi`, `-pie`, etc.).
+/// Returns true if `perl` is invoked with in-place editing (`-i`, `-i.bak`, `-pi`, `-pie`,
+/// `-0pi`, `-0777pi`, `-pi123`, …). Each option word is walked as perl reads it
+/// ([`perl_option_split`]): the plain flags before the first option that takes a value (digits
+/// such as `-0`'s octal value included) are skipped, so an `i` anywhere among them, or as that
+/// option, is the in-place switch. The value words of `-e`/`-E`/`-I` are code or a folder, not
+/// switches. Every word is looked at (not only those before the first operand), so a misplaced
+/// `-i` still counts: this only ever widens what asks.
 fn perl_is_in_place(argv: &[String]) -> bool {
-    for arg in argv.iter().skip(1) {
+    let mut args = argv.iter().skip(1);
+    while let Some(arg) = args.next() {
         if arg == "--" {
             break;
         }
-        if !arg.starts_with('-') || arg.starts_with("--") {
+        if !arg.starts_with('-') || arg.starts_with("--") || arg == "-" {
             continue;
         }
-        if arg == "-i" || arg.starts_with("-i") || short_flag_contains(arg, 'i') {
-            return true;
+        let body = &arg[1..];
+        match perl_option_split(body) {
+            Some((flags, opt, value)) => {
+                if opt == 'i' || flags.contains('i') {
+                    return true;
+                }
+                if value.is_empty() && perl_option_takes_next_word(opt) {
+                    args.next();
+                }
+            }
+            None => {
+                if body.contains('i') {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -12679,6 +13614,57 @@ fn perl_option_takes_next_word(opt: char) -> bool {
     matches!(opt, 'e' | 'E' | 'I')
 }
 
+/// Whether a `git diff` line turns both the external diff and the text conversion programs off
+/// itself (`--no-ext-diff --no-textconv`). Only words before `--` are options: after it the
+/// same words are paths, and the repository's programs still run (#591). As in git, the last of
+/// `--ext-diff` / `--no-ext-diff` (and of `--textconv` / `--no-textconv`) wins.
+fn diff_programs_off_by_flags(argv: &[String]) -> bool {
+    let (no_ext_diff, no_textconv) = argv.iter().take_while(|a| a.as_str() != "--").fold(
+        (false, false),
+        |(ext, conv), a| match a.as_str() {
+            "--no-ext-diff" => (true, conv),
+            "--ext-diff" => (false, conv),
+            "--no-textconv" => (ext, true),
+            "--textconv" => (ext, false),
+            _ => (ext, conv),
+        },
+    );
+    no_ext_diff && no_textconv
+}
+
+#[cfg(test)]
+mod diff_programs_off_tests {
+    use super::diff_programs_off_by_flags;
+
+    fn v(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn only_words_before_dd_are_options() {
+        assert!(diff_programs_off_by_flags(&v(
+            "git diff --no-ext-diff --no-textconv HEAD~1 -- a"
+        )));
+        assert!(diff_programs_off_by_flags(&v(
+            "git diff --no-ext-diff --no-textconv HEAD~1"
+        )));
+        for line in [
+            "git diff HEAD~1 -- --no-ext-diff --no-textconv",
+            "git diff --no-ext-diff HEAD~1 -- --no-textconv",
+            "git diff --no-textconv HEAD~1 -- --no-ext-diff",
+            "git diff HEAD~1 -- -- --no-ext-diff --no-textconv",
+            "git diff --no-ext-diff HEAD~1",
+            "git diff --no-ext-diff --no-textconv --ext-diff HEAD~1",
+            "git diff --no-ext-diff --no-textconv --textconv HEAD~1",
+        ] {
+            assert!(!diff_programs_off_by_flags(&v(line)), "{line}");
+        }
+        assert!(diff_programs_off_by_flags(&v(
+            "git diff --ext-diff --textconv --no-ext-diff --no-textconv HEAD~1"
+        )));
+    }
+}
+
 /// Returns `true` when `cmd0` explicitly supports `--` with path-checked operands after `--`.
 fn command_allows_double_dash_paths(cmd0: &str, argv: &[String]) -> bool {
     match cmd0 {
@@ -12731,11 +13717,17 @@ fn command_allows_double_dash_paths(cmd0: &str, argv: &[String]) -> bool {
 fn args_may_inject_option(
     cmd0: &str,
     argv: &[String],
-    starts_with_var: &[bool],
+    words: &WordFlags<'_>,
     starts_with_glob: &[bool],
     ctx: &MatchContext,
 ) -> bool {
+    let starts_with_var = words.starts_with_var;
     if matches!(cmd0, "" | "echo" | "true" | "false" | ":") {
+        return false;
+    }
+    // `printf` takes options only before its format: after a typed format that only prints
+    // text, every word is data it prints (`printf '%s' "$d"`).
+    if cmd0 == "printf" && printf_format_is_typed_text(argv, words) {
         return false;
     }
     let allow_dd = command_allows_double_dash_paths(cmd0, argv);
@@ -12766,6 +13758,64 @@ fn args_may_inject_option(
     false
 }
 
+/// `printf`'s format (`argv[1]`) is typed whole, is not an option, and each of its `%`
+/// directives prints its operand as text: `%%`, or `%s`/`%b`/`%q`/`%c` with plain flags and a
+/// typed width and precision. A number directive (`%d`, `%x`, `%f`, …), a `*` width, a
+/// positional `%1$s`, zsh's `%(…)T` or `%n` is refused: zsh reads those operands as
+/// arithmetic or names it assigns, which runs `$(…)` inside a subscript (`printf '%d'
+/// 'psvar[$(id)]'`) or sets a variable (`printf '%n' PATH`), even when the operand is typed.
+/// So is a format with a glob, brace, `~` or `=` outside quotes, which the shell may expand
+/// into a format (`printf a* x` to `a%d`, `printf ~+ x` to a `$PWD` holding `%d`,
+/// `printf {-v,PATH} …` to `-v PATH`).
+fn printf_format_is_typed_text(argv: &[String], words: &WordFlags<'_>) -> bool {
+    let Some(format) = argv.get(1) else {
+        return false;
+    };
+    if words.dynamic.get(1).copied().unwrap_or(true)
+        || words.unquoted.get(1).is_none_or(|u| u.0 || u.1)
+        || words.unquoted_expands.get(1).copied().unwrap_or(true)
+        || format.starts_with(['-', '~'])
+    {
+        return false;
+    }
+    printf_format_prints_text(format)
+}
+
+/// Whether each `%` directive of a `printf` format, as the shell hands it over, prints its
+/// operand as text: `%%`, or `%s`/`%b`/`%q`/`%c` with plain flags and a typed width and
+/// precision ([`printf_format_is_typed_text`]).
+pub(crate) fn printf_format_prints_text(format: &str) -> bool {
+    let mut bytes = format.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            continue;
+        }
+        if bytes.peek() == Some(&b'%') {
+            bytes.next();
+            continue;
+        }
+        while bytes
+            .peek()
+            .is_some_and(|c| matches!(c, b'-' | b'+' | b' ' | b'#' | b'0'))
+        {
+            bytes.next();
+        }
+        while bytes.peek().is_some_and(u8::is_ascii_digit) {
+            bytes.next();
+        }
+        if bytes.peek() == Some(&b'.') {
+            bytes.next();
+            while bytes.peek().is_some_and(u8::is_ascii_digit) {
+                bytes.next();
+            }
+        }
+        if !matches!(bytes.next(), Some(b's' | b'b' | b'q' | b'c')) {
+            return false;
+        }
+    }
+    true
+}
+
 /// What the tokenizer saw in each word of a simple command, from the program word on.
 struct WordFlags<'a> {
     /// Any expansion (`$x`, a substitution, `$'…'`).
@@ -12774,6 +13824,8 @@ struct WordFlags<'a> {
     starts_with_var: &'a [bool],
     /// An expansion outside quotes, a glob character outside quotes.
     unquoted: &'a [(bool, bool)],
+    /// A `{`, `~` or `=` outside quotes: brace, tilde or `=cmd` expansion.
+    unquoted_expands: &'a [bool],
 }
 
 /// Programs whose operands are code they run or evaluate (a sed script, an awk program, a find
@@ -12876,9 +13928,10 @@ fn unknown_value_picks_action(
         return Unknown::Nothing;
     }
     // `printf` takes no option after its format: past a typed format every word is data.
-    let data_from = match argv.get(1) {
-        Some(format) if cmd0 == "printf" && !format.starts_with('-') => 2,
-        _ => argv.len(),
+    let data_from = if cmd0 == "printf" && printf_format_is_typed_text(argv, words) {
+        2
+    } else {
+        argv.len()
     };
     let code = CODE_OPERANDS.contains(&cmd0);
     let options_pick = !OPTIONS_ONLY_READ.contains(&cmd0);
@@ -13059,6 +14112,16 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::Literal { value: expected } => value == expected,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::RevHeadRelative => is_head_relative_rev(value),
+            ArgKind::RunCommit => {
+                value == "HEAD"
+                    || (matches!(value.len(), 40 | 64)
+                        && value.bytes().all(|b| b.is_ascii_hexdigit())
+                        && self
+                            .eff_ctx
+                            .run_commits
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(value)))
+            }
             ArgKind::RevNoColon => {
                 if value.is_empty() || value.starts_with('-') || value.contains(':') {
                     return false;
@@ -13156,6 +14219,9 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::PathOrStdio => {
                 value == "-"
                     || value == "/dev/null"
+                    // A process substitution's pipe (`diff <(sort a) <(sort b)`), read by a
+                    // program that only reads: the commands inside are classified on their own.
+                    || (read_only && is_process_pipe(self.eff_ctx, value))
                     || self.validate_path_in_project(value, false, false, read_only)
             }
             ArgKind::AwkFileOperand => {
@@ -13312,8 +14378,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     (Some(r), Some(e)) => r.git_dir == e.git_dir,
                     _ => false,
                 };
-                let flags_off = argv.iter().any(|a| a == "--no-ext-diff")
-                    && argv.iter().any(|a| a == "--no-textconv");
+                let flags_off = diff_programs_off_by_flags(argv);
                 same && self.eff_ctx.git_no_other_program
                     && (self.eff_ctx.git_no_diff_program || flags_off)
             }
@@ -13334,6 +14399,23 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     .and_then(|p| resolve_git_repo_for_dir(p, self.eff_ctx))
                     .is_some_and(|project| project.git_dir == run.git_dir);
                 !own && run.git_dir != run.common_dir
+            }
+            FormGuard::RequiresSignalConfined => signals_confined(self.eff_ctx),
+            FormGuard::RequiresGitConfigClean => {
+                // The settings were read for the run's own repository: another one (a `-C`
+                // into another checkout) has settings nobody read.
+                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
+                    return false;
+                };
+                let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
+                let same = match (
+                    resolve_git_repo_for_dir(run_root, self.eff_ctx),
+                    resolve_git_repo_for_dir(eff_dir, self.eff_ctx),
+                ) {
+                    (Some(r), Some(e)) => r.git_dir == e.git_dir,
+                    _ => false,
+                };
+                same && self.eff_ctx.git_config_clean
             }
         }
     }
@@ -13424,6 +14506,7 @@ fn classify_bash_segment_inner(
     let parsed_starts_with_var = parsed.argv_starts_with_var;
     let parsed_dynamic = parsed.argv_dynamic.clone();
     let parsed_unquoted = parsed.argv_unquoted.clone();
+    let parsed_unquoted_expands = parsed.argv_unquoted_expands.clone();
     let parsed_starts_with_glob = parsed.argv_starts_with_glob;
     let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
     let arg_offset = parsed_argv_len.saturating_sub(stripped.argv.len());
@@ -13500,6 +14583,7 @@ fn classify_bash_segment_inner(
         .forms_for(raw_cmd0)
         .is_none_or(|forms| forms.iter().any(|f| !f.subcommand.is_empty()));
     let stripped_unquoted = parsed_unquoted.get(arg_offset..).unwrap_or(&[]);
+    let stripped_unquoted_expands = parsed_unquoted_expands.get(arg_offset..).unwrap_or(&[]);
     *unknown = unknown_value_picks_action(
         raw_cmd0,
         &stripped.argv,
@@ -13507,9 +14591,24 @@ fn classify_bash_segment_inner(
             dynamic: stripped_dynamic,
             starts_with_var: stripped_starts_var,
             unquoted: stripped_unquoted,
+            unquoted_expands: stripped_unquoted_expands,
         },
         has_subcommands,
     );
+    // `kill` only sends a signal: whichever process or option a value not known here names,
+    // inside a sandbox that confines signals it reaches only what this command started. So does
+    // `pkill` (its options only pick processes or read a pid file); without `-P` its form does
+    // not match and it stays `process.kill.other`.
+    // `pkill` reads a pid file (`-F`) or lists names (`-l`) too: only a value the shell does not
+    // split into words (quoted, or a number) stays one `-P` operand.
+    let pkill_values_whole = raw_cmd0 != "pkill" || stripped_unquoted.iter().all(|u| !u.0);
+    if matches!(raw_cmd0, "kill" | "pkill")
+        && pkill_values_whole
+        && *unknown == Unknown::Action
+        && signals_confined(ctx)
+    {
+        *unknown = Unknown::Nothing;
+    }
 
     // Apply `env -C DIR` / `env --chdir DIR` override before git global option peeling and all
     // path resolution so `env -C ~ rm -rf Documents` / `env -C ~ sed -i 1d .zshrc` resolve in DIR.
@@ -13723,6 +14822,14 @@ fn classify_bash_segment_inner(
         }
     }
     infer_bash_facts(cmd0, argv, eff_ctx, &mut facts);
+    // A signal sent inside a sandbox that confines signals reaches only this command's own
+    // processes ([`signals_confined`]).
+    if matches!(cmd0, "kill" | "pkill")
+        && signals_confined(eff_ctx)
+        && !facts.contains_key("process.owner")
+    {
+        facts.set("process.owner", "run");
+    }
     // `git init` (`git.init`) is in the run's own folder only when it runs exactly there: no
     // git global option before `init` (`-C`, `--git-dir`, `--work-tree`, `-c`, …), no
     // `env -C`, the folder is the run root itself (not a subfolder, not `.git`), and it has no
@@ -13837,15 +14944,32 @@ fn classify_bash_segment_inner(
                 && (!is_git_readonly_subcommand(argv)
                     || (!pg.no_optional_locks && git_subcommand_may_refresh_index(argv))))
     });
+    // Any option a value could make `kill` take still only sends a signal, which a sandbox that
+    // confines signals keeps to this command's own processes.
+    let stripped_words = WordFlags {
+        dynamic: stripped_dynamic,
+        starts_with_var: stripped_starts_var,
+        unquoted: stripped_unquoted,
+        unquoted_expands: stripped_unquoted_expands,
+    };
     let opt_inject = !is_confirmed_project_command
+        && !(matches!(raw_cmd0, "kill" | "pkill")
+            && pkill_values_whole
+            && signals_confined(eff_ctx))
         && args_may_inject_option(
             raw_cmd0,
             &stripped.argv,
-            stripped_starts_var,
+            &stripped_words,
             stripped_starts_glob,
             eff_ctx,
         );
+    // zsh's `printf` evaluates the operand of a number directive as arithmetic and assigns
+    // through `%n`, typed operands included (`printf '%d' 'psvar[$(id)]'`): only a format that
+    // prints text is a read ([`printf_format_is_typed_text`]).
+    let printf_not_text =
+        raw_cmd0 == "printf" && !printf_format_is_typed_text(&stripped.argv, &stripped_words);
     let structural_disqualified = shadowed_by_def
+        || printf_not_text
         || has_non_harmless_env
         || stripped.elevated
         || stripped.opaque
@@ -14812,11 +15936,24 @@ fn classify_bash_segment_inner(
     // `perl -pi -e CODE FILE…` the map read as `perl.inplace.eval` (every file a path in the project,
     // `-i` with no backup suffix) is the inline code it is, in the run; any other in-place edit
     // asks as a script.
+    // The suffix check holds whenever the map read the line as `perl.inplace.eval`, whatever
+    // [`perl_is_in_place`] says.
+    let perl_inplace_form = phase_a_form.as_deref() == Some("perl.inplace.eval");
     let perl_in_place = cmd0 == "perl"
-        && perl_is_in_place(argv)
-        && !(phase_a_form.as_deref() == Some("perl.inplace.eval")
-            && perl_in_place_has_no_suffix(argv));
-    let is_archive_extract = is_archive_extraction_command(cmd0, argv);
+        && (perl_is_in_place(argv) || perl_inplace_form)
+        && !(perl_inplace_form && perl_in_place_has_no_suffix(argv));
+    // `tar -x` the map read as `tar.extract` (no `-P`, no program run) into a folder under the
+    // run's scratch folder, inside the verified OS sandbox: whatever the archive holds, its
+    // members land under that folder (tar strips a leading `/` and refuses `..` without `-P`),
+    // and the sandbox keeps every write in the run and every read in its read roots, through
+    // any link a member makes. So it is the write into scratch it names, not a script
+    // (gridcalc v0.1.54 ask 15: `git archive <base> | tar -x -C "$TMPDIR/base"`). Into the
+    // checkout, or unsandboxed, it stays a script.
+    let is_archive_extract = is_archive_extraction_command(cmd0, argv)
+        && !(cmd0 == "tar"
+            && phase_a_form.as_deref() == Some("tar.extract")
+            && s1_confined_by_sandbox(eff_ctx)
+            && tar_extracts_into_scratch(argv, eff_ctx));
 
     // `rg --pre <cmd>` / `--pre=<cmd>`: execute preprocessor command (floor >= 85, never `fs.read` 1).
     let rg_pre_cmds = if cmd0 == "rg" {
@@ -15116,7 +16253,9 @@ fn classify_bash_segment_inner(
         let path_args = extract_read_command_paths(cmd0, argv);
         let mut worst_scope: Option<&str> = None;
         let cwd = eff_ctx.cwd.as_deref().or(eff_ctx.run_root.as_deref());
-        for p in &path_args {
+        // A process substitution's pipe (`diff <(sort a) <(sort b)`) is no file: the commands
+        // inside are classified on their own.
+        for p in path_args.iter().filter(|p| !is_process_pipe(eff_ctx, p)) {
             let read_cls = classify_read(matrix, eff_ctx, p, resolver);
             if read_cls.level > 1 {
                 let mut elevated_read = read_cls;
@@ -15664,14 +16803,14 @@ fn bash_fallback(
     }
 }
 
-fn expand_bash_template(pattern: &str, ctx: &MatchContext) -> String {
+fn expand_bash_template<'a>(pattern: &'a str, ctx: &MatchContext) -> std::borrow::Cow<'a, str> {
     if pattern.contains("${project.root}") {
         if let Some(pr) = ctx.project_root.as_ref().or(ctx.run_root.as_ref()) {
             let pr_s = normalize_path(pr).to_string_lossy().replace('\\', "/");
-            return pattern.replace("${project.root}", &pr_s);
+            return pattern.replace("${project.root}", &pr_s).into();
         }
     }
-    pattern.to_owned()
+    pattern.into()
 }
 
 fn worse_path_scope(a: Option<&'static str>, b: &'static str) -> &'static str {
@@ -15829,6 +16968,24 @@ struct GitRepoInfo {
 /// worktree/submodule `.git` pointer files with `commondir`, and bare repos with `HEAD`+`objects/`+`refs/`)
 /// by walking ancestors from `start`. Never spawns `git`.
 fn resolve_git_repo_for_dir(start: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
+    // Looked at once per classification for each folder: each git part of a line asks.
+    if let Some(hit) = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .and_then(|s| s.git_repo_cache.get(start.as_os_str()).cloned())
+    {
+        return hit;
+    }
+    let repo = resolve_git_repo_for_dir_uncached(start, ctx);
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.git_repo_cache
+            .insert(start.as_os_str().to_os_string(), repo.clone());
+    }
+    repo
+}
+
+fn resolve_git_repo_for_dir_uncached(start: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
     let mut cur = ctx
         .cached_canonicalize(start)
         .unwrap_or_else(|| normalize_path(start));
@@ -17735,7 +18892,12 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
                         .iter()
                         .skip(2)
                         .any(|a| matches!(a.as_str(), "-f" | "--file") || a.starts_with("--file="));
-                    let is_local = argv.iter().skip(2).any(|a| a == "--local");
+                    // Options only before `--`: after it `--local` is a value.
+                    let is_local = argv
+                        .iter()
+                        .skip(2)
+                        .take_while(|a| a.as_str() != "--")
+                        .any(|a| a == "--local");
                     if is_global {
                         facts.set("git.config.scope", "global");
                     } else if !has_file_flag
@@ -17918,7 +19080,12 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
             && argv.get(2).map(String::as_str) == Some("create")
             && !facts.contains_key("repo.visibility")
         {
-            if argv.iter().any(|a| a == "--private") {
+            // `--private` only before `--`: after it the word is not an option.
+            if argv
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == "--private")
+            {
                 facts.set("repo.visibility", "private");
             } else if argv.iter().any(|a| a == "--public") {
                 facts.set("repo.visibility", "public");
@@ -18266,14 +19433,24 @@ fn extract_read_command_paths(cmd0: &str, argv: &[String]) -> Vec<String> {
                 }
                 // Clustered short flags ending in `e` (`grep -re KEY path`) or with attached
                 // pattern (`grep -reKEY path`) supply the pattern without consuming a positional.
+                // Whichever of `e` and `f` comes first takes the rest of the word (or the next
+                // word) as its value: after `f` that is a file of patterns it reads
+                // (`grep -f.env`, `grep -vf .env`), after `e` a pattern (`grep -efoo`).
                 if matches!(cmd0, "grep" | "egrep" | "fgrep")
                     && arg.starts_with('-')
                     && !arg.starts_with("--")
                     && arg.len() > 2
                 {
-                    if let Some(pos_e) = arg[1..].find('e') {
+                    if let Some(pos) = arg[1..].find(['e', 'f']) {
                         needs_script_or_pattern = false;
-                        if 1 + pos_e + 1 == arg.len() {
+                        let value = &arg[1 + pos + 1..];
+                        if arg.as_bytes()[1 + pos] == b'f' {
+                            if value.is_empty() {
+                                next_is_read_file = true;
+                            } else if value != "-" && value != "/dev/null" {
+                                paths.push(value.to_owned());
+                            }
+                        } else if value.is_empty() {
                             skip_next = true;
                         }
                         continue;
@@ -19817,6 +20994,12 @@ fn bash_pattern_matches(pattern: &str, command: &str) -> bool {
 }
 
 fn bash_glob_with_optional_gaps(pattern: &str, command: &str) -> bool {
+    // Every form tried below (the pattern, and each with a ` * ` gap closed) begins with the
+    // pattern's text before its first wildcard: a command that does not is matched by none.
+    let literal = &pattern[..pattern.find(['*', '[']).unwrap_or(pattern.len())];
+    if !command.starts_with(literal) {
+        return false;
+    }
     if glob_match(pattern, command) {
         return true;
     }
@@ -19835,25 +21018,32 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     if lit_prefix_end > 0 && !text.starts_with(&pattern[..lit_prefix_end]) {
         return false;
     }
+    // ASCII text is the same sequence as bytes and as chars: match it with no copy (each
+    // approval matches every path against every rule, segment by segment).
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_slice(pattern.as_bytes(), text.as_bytes(), *b"*[-]");
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    glob_match_slice(&p, &t)
+    glob_match_slice(&p, &t, ['*', '[', '-', ']'])
 }
 
-fn glob_match_slice(p: &[char], t: &[char]) -> bool {
+/// [`glob_match`] over bytes or chars; `marks` is `*`, `[`, `-`, `]` in that unit.
+fn glob_match_slice<T: Copy + PartialOrd>(p: &[T], t: &[T], marks: [T; 4]) -> bool {
+    let [star, open, dash, close] = marks;
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_p: Option<usize> = None;
     let mut star_t: usize = 0;
 
     while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
+        if pi < p.len() && p[pi] == star {
             star_p = Some(pi);
             star_t = ti;
             pi += 1;
         } else if pi + 4 < p.len()
-            && p[pi] == '['
-            && p[pi + 2] == '-'
-            && p[pi + 4] == ']'
+            && p[pi] == open
+            && p[pi + 2] == dash
+            && p[pi + 4] == close
             && t[ti] >= p[pi + 1]
             && t[ti] <= p[pi + 3]
         {
@@ -19871,7 +21061,7 @@ fn glob_match_slice(p: &[char], t: &[char]) -> bool {
         }
     }
 
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
     pi == p.len()
@@ -19879,12 +21069,57 @@ fn glob_match_slice(p: &[char], t: &[char]) -> bool {
 
 /// Path-aware glob matcher supporting `**` (zero or more path segments) and `*` (within segment).
 fn path_glob_match(pattern: &str, path: &str) -> bool {
-    if path_exceeds_shape_bounds(path) {
+    path_glob_match_sized(pattern, path, || path_exceeds_shape_bounds(path))
+}
+
+/// [`path_glob_match`], told whether `path` exceeds the shape bounds (worked out once for a
+/// path matched against many rules).
+fn path_glob_match_sized(pattern: &str, path: &str, oversized: impl FnOnce() -> bool) -> bool {
+    // The pattern's whole segments before its first wildcard (`*`, `[`; `**` among them) are
+    // matched exactly, from the start: a path that does not begin with them cannot match. Most
+    // rules are rejected here, without splitting either side (each approval checks every path
+    // against every rule, on every pass).
+    let literal = match pattern.find(['*', '[']) {
+        None => return pattern == path && !oversized(),
+        Some(at) => pattern[..at]
+            .rfind('/')
+            .map_or("", |slash| &pattern[..slash]),
+    };
+    if !path.starts_with(literal) {
         return false;
     }
-    let p_segs: Vec<&str> = pattern.split('/').collect();
-    let t_segs: Vec<&str> = path.split('/').collect();
-    path_segs_match(&p_segs, &t_segs)
+    if oversized() {
+        return false;
+    }
+    // `**/a/b` with no other `**`: the leading `**` takes every segment but the last ones, which
+    // the rest matches one by one (`**` matches zero segments or more, and the rest exactly as
+    // many as it has). The same answer, without trying each start or splitting the whole path.
+    if let Some(rest) = pattern.strip_prefix("**/") {
+        if !rest.split('/').any(|seg| seg == "**") {
+            let mut tail = path.rsplitn(rest.split('/').count() + 1, '/');
+            return rest
+                .rsplit('/')
+                .all(|seg| tail.next().is_some_and(|t| glob_match(seg, t)));
+        }
+    }
+    with_segments(pattern, |p_segs| {
+        with_segments(path, |t_segs| path_segs_match(p_segs, t_segs))
+    })
+}
+
+/// `f` of the `/`-separated segments of `text`, gathered on the stack when there are few.
+fn with_segments<R>(text: &str, f: impl FnOnce(&[&str]) -> R) -> R {
+    let mut buf = [""; 48];
+    let mut n = 0;
+    for seg in text.split('/') {
+        let Some(slot) = buf.get_mut(n) else {
+            let all: Vec<&str> = text.split('/').collect();
+            return f(&all);
+        };
+        *slot = seg;
+        n += 1;
+    }
+    f(&buf[..n])
 }
 
 fn path_segs_match(p: &[&str], t: &[&str]) -> bool {
@@ -19902,6 +21137,88 @@ fn path_segs_match(p: &[&str], t: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The early rejection changes no answer: every pair agrees with the plain segment match.
+    #[test]
+    fn path_glob_match_agrees_with_the_segment_match() {
+        let plain = |pattern: &str, path: &str| {
+            !super::path_exceeds_shape_bounds(path)
+                && super::path_segs_match(
+                    &pattern.split('/').collect::<Vec<_>>(),
+                    &path.split('/').collect::<Vec<_>>(),
+                )
+        };
+        let patterns = [
+            "",
+            "/",
+            "/a",
+            "/a/",
+            "/a/b",
+            "/a/**",
+            "/a/**/b",
+            "**",
+            "**/x",
+            "a/**/b",
+            "/a/*",
+            "/a/b*",
+            "/a/*/c",
+            "/a/[0-9]x/*",
+            "/a/[abc]",
+            "[abc]",
+            "/a/b/**/c/*.js",
+            "~/.ssh/**",
+            "/etc/*",
+            "a/b",
+            "/a/**/**",
+            "/ab/**",
+        ];
+        let paths = [
+            "",
+            "/",
+            "/a",
+            "/a/",
+            "/a/b",
+            "/a/b/c",
+            "/a/x/b",
+            "/ab",
+            "/ab/c",
+            "a/b",
+            "a/x/y/b",
+            "/a/5x/z",
+            "/a/[abc]",
+            "[abc]",
+            "/a/b/q/c/x.js",
+            "~/.ssh/id",
+            "/etc/passwd",
+            "x",
+            "/a/bb",
+            "/a//b",
+        ];
+        for pattern in patterns {
+            for path in paths {
+                assert_eq!(
+                    super::path_glob_match(pattern, path),
+                    plain(pattern, path),
+                    "{pattern:?} {path:?}"
+                );
+            }
+        }
+    }
+
+    /// A process substitution's pipe is no path in the flat text; one the line spells is kept.
+    #[test]
+    fn shell_flat_text_writes_a_process_pipe_as_no_file() {
+        let flat = super::shell_flat_text("diff <(cat a) <(cat b)").unwrap();
+        assert!(!flat.contains("/dev/fd"), "{flat}");
+        assert!(flat.contains("cat a") && flat.contains("cat b"), "{flat}");
+        for line in [
+            "diff <(cat a) /dev/fd/tamma-process-pipe",
+            "cat /dev/fd/63; diff <(cat a) <(cat b)",
+        ] {
+            let flat = super::shell_flat_text(line).unwrap();
+            assert!(flat.contains("/dev/fd/"), "{line}: {flat}");
+        }
+    }
+
     #[test]
     fn shell_flat_text_refuses_text_over_the_size_limit() {
         // A data heredoc's body is dropped from the flat text, so only the size check keeps
@@ -20358,7 +21675,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "git.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -20369,7 +21686,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "git.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -20380,7 +21697,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "git.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -20816,7 +22133,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "fs.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -20827,7 +22144,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "fs.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },

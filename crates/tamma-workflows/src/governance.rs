@@ -300,11 +300,12 @@ pub fn validate_catalog(cat: &ActionCatalog) -> Vec<Violation> {
                 "unknown group",
             ));
         }
-        if !(1..=ALWAYS_HUMAN).contains(&desc.shipped_min_autonomy) {
+        // 0 is a plain read, which runs at every dial (owner's rule: reads are level 0).
+        if desc.shipped_min_autonomy > ALWAYS_HUMAN {
             out.push(violation(
                 "SHAPE.TOO_BIG",
                 format!("/descriptors/{i}/shippedMinAutonomy"),
-                format!("threshold outside [1, {ALWAYS_HUMAN}]"),
+                format!("threshold outside [0, {ALWAYS_HUMAN}]"),
             ));
         }
         if !seen.insert(desc.key.as_str()) {
@@ -875,7 +876,8 @@ mod tests {
                 .shipped_min_autonomy,
             95
         );
-        assert_eq!(cat.get("fs.read").unwrap().shipped_min_autonomy, 1);
+        assert_eq!(cat.get("fs.read").unwrap().shipped_min_autonomy, 0);
+        assert_eq!(cat.get("git.read").unwrap().shipped_min_autonomy, 0);
         assert_eq!(cat.get("model.turn").unwrap().shipped_min_autonomy, 1);
         assert_eq!(cat.get("agent.design").unwrap().shipped_min_autonomy, 10);
         assert_eq!(
@@ -1049,11 +1051,21 @@ mod tests {
             ..AutonomyPolicy::default()
         };
         assert_eq!(validate_policy(&policy), Vec::<Violation>::new());
+        // Every action asks at dial 0 but the plain reads, which are level 0 (owner's rule:
+        // reads are level 0 and never ask).
+        let mut reads = Vec::new();
         for desc in &cat.descriptors {
             let r = resolve_threshold(cat, &policy, &desc.key, 0);
+            if desc.shipped_min_autonomy == 0 {
+                assert!(r.automated, "{}", desc.key);
+                reads.push(desc.key.as_str());
+                continue;
+            }
             assert!(!r.automated, "dial 0 must never automate {}", desc.key);
             assert_eq!(r.decision, Decision::Human, "{}", desc.key);
         }
+        reads.sort_unstable();
+        assert_eq!(reads, ["fs.read", "git.read"]);
         // Off-the-dial plumbing runs even at dial 0.
         for pl in [
             "automation:trigger.ingest",
@@ -1135,10 +1147,16 @@ mod tests {
         let with_unused_override = environment_facts(&policy, false, true, true);
         assert_eq!(with_unused_override, unsandboxed);
 
-        // Tutorial gate forces dial 0 so every category asks.
+        // Tutorial gate forces dial 0: every category asks but reading files in the run
+        // folder, which is level 0 and never asks (owner's rule: reads are level 0).
         let gated = crate::policy::tutorial_gated(policy);
         let gated_facts = environment_facts(&gated, true, true, true);
-        assert!(gated_facts.automated_labels().is_empty());
-        assert!(gated_facts.render().contains("Runs automatically: none."));
+        assert_eq!(
+            gated_facts.automated_labels(),
+            ["reading files in the run folder"]
+        );
+        assert!(gated_facts
+            .render()
+            .contains("Runs automatically: reading files in the run folder."));
     }
 }

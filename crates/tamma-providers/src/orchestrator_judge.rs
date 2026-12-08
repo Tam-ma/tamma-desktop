@@ -16,7 +16,16 @@
 //! every action, path and host within the dial runs; anything above the dial, always-ask or
 //! out of the step's scope goes to the person. So does a list the model could not give, one
 //! that leaves out a part, path or host of the call, a reply that is not the list, a failed
-//! turn, or no reply by the deadline. A judged decision is never remembered.
+//! turn, or no reply by the deadline.
+//!
+//! Layer 3: the model's allow of one command whose one part is a program the command map does
+//! not know, and which only reads (`fs.read`, `git.read`), is remembered for the project as the
+//! Orchestrator's, by the call's exact words with only the run's files left as `<path>`
+//! ([`crate::approvals::ReadPolicy::judge_shape`]). The next call of that shape is answered with
+//! no model call ([`replay`]): the engine classes the same read actions on that call's own
+//! paths. A write, delete, run or paid action, a refusal, an escalation, an always-ask, secret,
+//! elevated, out-of-scope or unseeable call, a redirect or a shell operator is never remembered,
+//! and a remembered entry is never overwritten.
 //!
 //! The prompt and the reading of the reply live in [`tamma_decide::orchestrator::judge`],
 //! shared with `tamma-shell-reader`; this module runs the model turn.
@@ -222,6 +231,40 @@ pub fn run(
         }
         Err((outcome, why)) => record(outcome, None, why),
     }
+}
+
+/// Answers an unclear ask from the Orchestrator's remembered mapping of its shape, with no
+/// model call (Layer 3: an earlier judge allowed a call of this shape, and it was remembered
+/// for the project). The engine stands in for the model's list
+/// ([`tamma_decide::orchestrator::judge::remembered_list`]) and classes this call's own paths
+/// as it classes any list, so only the shape is remembered, never a value.
+///
+/// `None`, and the model is asked as before, when the call holds a secret or hidden characters
+/// or is too large to show the model ([`prompt`]), names a value the engine cannot class
+/// without the model, or its paths do not all run at the turn's dial and step.
+pub fn replay(
+    ask: &Ask<'_>,
+    entry_id: &str,
+    actions: &[&str],
+    paths: &[String],
+) -> Option<JudgeRecord> {
+    let started = Instant::now();
+    prompt(ask).ok()?;
+    let list = ask.with_shared(|shared| {
+        tamma_decide::orchestrator::judge::remembered_list(shared, actions, paths)
+    })?;
+    let mapped = map_reply(ask, &list);
+    (mapped.outcome == JudgeOutcome::Allowed).then(|| JudgeRecord {
+        outcome: JudgeOutcome::Allowed,
+        model: None,
+        reason: Some(format!(
+            "the Orchestrator's model mapped a call of this shape before ({entry_id}), and the \
+             engine classed this call's paths within the dial"
+        )),
+        actions: mapped.actions,
+        delay_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        guidance: None,
+    })
 }
 
 /// Runs one turn of `attached`'s model on `prompt` on a background thread, on a key of its own

@@ -139,7 +139,7 @@ fn parse_lint_command(text: &str) -> Result<Vec<String>> {
 
 /// Only the local person answers: a local client (`local-uid:`), never Tamma, an agent, a
 /// schedule, a paired computer (`device:`) or a page answer relayed by Lawh.
-fn is_local_person(principal: &str) -> bool {
+pub(crate) fn is_local_person(principal: &str) -> bool {
     principal.starts_with("local-uid:")
         && !crate::requirements::driver::is_agent_principal(principal)
 }
@@ -449,6 +449,18 @@ pub(crate) struct StartChecks {
     lint_kind: Option<&'static str>,
 }
 
+impl StartChecks {
+    /// The commands a start runs that the person confirmed as they are (in chat: see
+    /// [`crate::orc`]'s chat confirmation).
+    pub(crate) fn confirmed(test: Option<Vec<String>>, lint: Option<Vec<String>>) -> Self {
+        StartChecks {
+            test: test.map(|argv| (argv, "confirmed")),
+            lint_kind: lint.is_some().then_some("lint_confirmed"),
+            lint: lint.map_or(Lint::Unasked, Lint::Confirmed),
+        }
+    }
+}
+
 /// The command a start shows in `slot`, with what the person typed for it on the card (the
 /// text, trimmed), or `None` when the start shows none. Typing a command the card does not
 /// show is refused: there is nothing there to edit.
@@ -625,6 +637,47 @@ impl Workflows {
         checks: &StartChecks,
         principal: &str,
     ) -> Result<()> {
+        self.record_start_checks(
+            project_id,
+            json!({"proposal_id": proposal_id, "source": "start_card"}),
+            repo,
+            checks,
+            principal,
+        )
+        .map(|_| ())
+    }
+
+    /// Records the commands the local person confirmed in their own chat message
+    /// (`message_id`), as approving a start card that showed them would: the start then runs
+    /// without a card, and its checks stage asks nothing more. The event says it came from
+    /// the chat. False when nothing was recorded (no folder or store, nothing asked, not the
+    /// local person): then the chat did not confirm them, and the start keeps its card.
+    pub(crate) fn confirm_chat_checks(
+        &self,
+        project_id: &str,
+        message_id: &str,
+        repo: Option<&Path>,
+        checks: &StartChecks,
+        principal: &str,
+    ) -> Result<bool> {
+        self.record_start_checks(
+            project_id,
+            json!({"message_id": message_id, "source": "chat"}),
+            repo,
+            checks,
+            principal,
+        )
+    }
+
+    /// Whether the commands were recorded as the project's confirmed ones.
+    fn record_start_checks(
+        &self,
+        project_id: &str,
+        from: Value,
+        repo: Option<&Path>,
+        checks: &StartChecks,
+        principal: &str,
+    ) -> Result<bool> {
         let test = checks
             .test
             .as_ref()
@@ -635,26 +688,26 @@ impl Workflows {
         if (test == CommandAnswer::Unasked && lint == LintAnswer::Unasked)
             || !is_local_person(principal)
         {
-            return Ok(());
+            return Ok(false);
         }
         let (Some(repo), Some(store)) = (repo, lock(&self.test_command_store).clone()) else {
-            return Ok(());
+            return Ok(false);
         };
         store(repo, test, lint)?;
+        let mut payload = json!({
+            "project_id": project_id,
+            "test": checks.test.as_ref().map(|(_, kind)| *kind),
+            "lint": checks.lint_kind,
+        });
+        if let (Some(p), Some(from)) = (payload.as_object_mut(), from.as_object()) {
+            p.extend(from.clone());
+        }
         self.tx(|tx| {
-            ev(
-                "TEST_COMMAND.START.CONFIRMED",
-                json!({
-                    "project_id": project_id,
-                    "proposal_id": proposal_id,
-                    "source": "start_card",
-                    "test": checks.test.as_ref().map(|(_, kind)| *kind),
-                    "lint": checks.lint_kind,
-                }),
-            )
-            .tag("projectId", project_id)
-            .emit(tx)
-        })
+            ev("TEST_COMMAND.START.CONFIRMED", payload.clone())
+                .tag("projectId", project_id)
+                .emit(tx)
+        })?;
+        Ok(true)
     }
 
     /// Whether a host installed both the project config and the answer's store (the stage

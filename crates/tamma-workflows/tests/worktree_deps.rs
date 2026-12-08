@@ -612,6 +612,7 @@ fn devrun_propagates_deps_pending_instead_of_swallowing_into_failed_test() {
                 timed_out: false,
                 output_tail: "test result: ok. 1 passed; 0 failed; 0 ignored".into(),
                 full_output: None,
+                report: None,
             }
         }
     }

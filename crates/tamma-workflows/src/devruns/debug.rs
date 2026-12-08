@@ -361,6 +361,11 @@ pub struct State {
     /// the run moves to another stage.
     #[serde(default)]
     pub guidance: Option<String>,
+    /// A run a coding run handed its failure to: the bug report is Tamma's own record (its
+    /// checks' output, where they ran, why attempts were refused), so intake never asks the
+    /// person; what it would ask is answered from the records and the worktree.
+    #[serde(default)]
+    pub handoff: bool,
 }
 
 impl State {
@@ -411,6 +416,7 @@ impl State {
             answered_result: None,
             tools: missing_tool::Answered::default(),
             guidance: None,
+            handoff: false,
         }
     }
 
@@ -467,7 +473,8 @@ impl State {
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
         let mut next = self.advance_inner(receipt, now_ms);
         // The backstop: a run that keeps going without finishing asks the person, whatever
-        // mix of results kept it going.
+        // mix of results kept it going. A run that finishes on its last allowed step is done:
+        // the limit only stops a run that would need another step.
         if !next.is_terminal()
             && next.pending.is_none()
             && next.steps.saturating_sub(next.steps_base) >= MAX_STEPS
@@ -530,6 +537,9 @@ impl State {
                 }
                 match d.verdict.as_deref() {
                     Some("ready") => next.go(GATHER),
+                    // Tamma's own failure: nothing in it is the person's to answer. Gathering
+                    // answers what intake found unclear, from the records and the worktree.
+                    Some("clarify") if next.handoff => next.go(GATHER),
                     Some("clarify") => next.after_clarify(d.questions.as_deref(), now_ms),
                     _ => next.retry(Vec::new(), WHY_INCOMPLETE),
                 }
@@ -1292,7 +1302,13 @@ fn fix_goal(s: &State) -> String {
     g
 }
 
+/// The intake goal of a run a coding run handed its failure to.
+const HANDOFF_INTAKE: &str = "This bug report is Tamma's own record of its failed coding attempts, not a person's: the request below gives Tamma's own test, lint and check output, which commit or files each check ran on, and why Tamma refused earlier attempts. Never ask the person for any of it, or for anything else Tamma ran or recorded itself: read it here, or find it in the worktree by running the project's commands yourself. Write the bug report from it: the symptom, where it happens and the evidence. Report debug.environment (local | target_runtime | staging | prod) and debug.verdict `ready`; anything still unclear is for the next step to find out from the worktree, so list it in the report, never in debug.questions. Keep the report on this computer and report it as one document.";
+
 fn goal(s: &State) -> String {
+    if s.stage == INTAKE && s.handoff {
+        return HANDOFF_INTAKE.into();
+    }
     match s.stage.as_str() {
         INTAKE => format!("Write the bug report from the user's request: the symptom, where it happens (local, a named target runtime such as \"Cloudflare Workers via wrangler dev\", staging or prod), what changed, and the evidence the user gave (logs and screenshots, as document references). Report debug.environment (local | target_runtime | staging | prod) and debug.verdict: `ready`, or `clarify` with 1 to {MAX_QUESTIONS} plain questions in debug.questions when the report is too thin to reproduce. Keep the report on this computer and report it as one document."),
         GATHER => "Gather the evidence before any hypothesis, in the environment where the bug shows, using the project's own tools and the runtime's (for Cloudflare Workers, the `wrangler dev` / workerd output). Change no application code. Check, and report each as debug.checks ({\"check\", \"status\": done | failed | unavailable | not_applicable, \"commands\"}):\n- `logs`: the app logs and the runtime logs: errors, warnings and timing around the symptom;\n- `data`: the actual stored state, requests and responses: malformed or unexpected records;\n- `config`: config, env vars and bindings in that environment;\n- `changes`: the version and deploy differences between where it works and where it breaks;\n- `traces`: the existing traces and metrics, where the project has them.\nCopy no user data or secret: describe values by their shape and keep redaction markers. Write the commands you ran and a summary of their output to one evidence document. Report debug.evidence = `enough`, or `thin` when the logs and traces do not show the failing path.".into(),
@@ -1330,6 +1346,9 @@ fn brief_for(s: &State) -> String {
     }
     if s.no_repro {
         b.push_str("\nThere is no reproduction: the user chose to go on without one.");
+    }
+    if s.handoff && s.stage != INTAKE {
+        b.push_str("\nThis run debugs Tamma's own failed attempts: the person is never asked for Tamma's own check output, where a check ran, or why an attempt was refused. Read them in the request, or find them in the worktree.");
     }
     if s.rounds > 0 {
         b.push_str(&format!(
@@ -1700,15 +1719,33 @@ mod tests {
         assert_eq!(back.stage, FIX);
         assert_eq!(back.rejection, ["masking:catch_all"]);
         assert!(back.brief().contains("masking:catch_all"));
+        // The step backstop: a step that brings the run to its limit with work still to do
+        // pauses it, even when that step succeeded.
+        let mut at_limit = s.clone();
+        at_limit.steps = MAX_STEPS - 1;
+        let paused = at_limit.advance(Some(&verify(Vec::new())), 0);
+        assert_eq!(paused.stage, REVIEW);
+        let wait = paused
+            .pending
+            .as_ref()
+            .expect("the backstop asks the person");
+        assert!(wait
+            .question
+            .contains(&format!("{MAX_STEPS} steps without finishing")));
         let s = s.advance(Some(&verify(Vec::new())), 0);
         assert_eq!(s.stage, REVIEW);
-        let done = s.advance(
-            Some(&StepReceipt {
-                review_approved: Some(true),
-                ..StepReceipt::succeeded()
-            }),
-            0,
-        );
+        let approve = StepReceipt {
+            review_approved: Some(true),
+            ..StepReceipt::succeeded()
+        };
+        // A step that finishes the run at the limit completes it: there is no next step.
+        let mut at_limit = s.clone();
+        at_limit.steps = MAX_STEPS - 1;
+        let finished = at_limit.advance(Some(&approve), 0);
+        assert_eq!(finished.steps, MAX_STEPS);
+        assert!(finished.pending.is_none(), "{:?}", finished.pending);
+        assert!(matches!(finished.decision(), DevDecision::Complete { .. }));
+        let done = s.advance(Some(&approve), 0);
         let DevDecision::Complete { body } = done.decision() else {
             panic!("not complete");
         };

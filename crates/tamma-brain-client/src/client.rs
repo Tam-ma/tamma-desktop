@@ -840,7 +840,11 @@ mod tests {
     #[test]
     fn every_signed_proof_is_a_valid_sensitive_header() {
         let dir = tempfile::tempdir().unwrap();
-        let id = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        let id = DeviceIdentity::load_or_create(
+            dir.path(),
+            &*crate::seat_vault::MemorySeatVault::for_dir(dir.path()),
+        )
+        .unwrap();
         for i in 0..64u64 {
             let bearer = format!("seat-{i}");
             let proof = id.sign_dpop("post", "/v1/runs", &bearer, i, None).unwrap();

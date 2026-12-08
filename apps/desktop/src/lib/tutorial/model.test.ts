@@ -72,7 +72,8 @@ describe("automation tutorial model", () => {
     const { runs, asks } = partition(matrix(), 100);
     expect(runs.some((r) => r.id === "deploy.production")).toBe(false);
     expect(asks.map((r) => r.id)).toEqual(["deploy.production", "fs.write.outside"]);
-    expect(partition(matrix(), 0).runs).toEqual([]);
+    // Plain reads are level 0: only they run at dial 0.
+    expect(partition(matrix(), 0).runs.map((r) => r.id)).toEqual(["fs.read"]);
   });
 
   it("says how many actions are locked, and names none the matrix no longer locks (#601)", () => {
@@ -112,7 +113,7 @@ describe("automation tutorial model", () => {
   it("offers presets with 75 among them, each with what it adds", () => {
     const m = matrix();
     expect(presets(m)).toEqual([0, 25, 50, 75, 100]);
-    expect(presetAdds(m, 0)).toEqual([]);
+    expect(presetAdds(m, 0).map((r) => r.id)).toEqual(["fs.read"]);
     expect(presetAdds(m, 75).map((r) => r.id)).toContain("git.push");
     expect(presetAdds(m, 75).map((r) => r.id)).not.toContain("git.commit");
     expect(presetAdds(m, 100).map((r) => r.id)).toContain("forge.pr.merge.default");

@@ -214,6 +214,8 @@ jobs:
         run: bash scripts/ci/coverage-rust.sh
         env:
           TMPDIR: /tmp
+          # The keychain_acl tests fail instead of reporting NOT RUN without a temporary keychain.
+          TAMMA_REQUIRE_TEMP_KEYCHAIN: "1"
       - name: Write coverage tables
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/coverage-summary.py >> "$GITHUB_STEP_SUMMARY"

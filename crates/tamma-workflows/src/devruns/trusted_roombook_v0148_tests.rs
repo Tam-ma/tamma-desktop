@@ -176,6 +176,7 @@ fn an_incomplete_baseline_rerun_is_skipped() {
         timed_out: false,
         output_tail: "test result: FAILED. 3 passed; 2 failed; 0 ignored\n".into(),
         full_output: None,
+        report: None,
     };
     assert!(matches!(
         BaselineRerun::from_outcome(&out),
@@ -441,6 +442,7 @@ fn a_timed_out_baseline_rerun_is_skipped() {
         timed_out: true,
         output_tail: "test result: ok. 3 passed; 0 failed; 0 ignored\n".into(),
         full_output: None,
+        report: None,
     };
     assert_eq!(
         BaselineRerun::from_outcome(&out),

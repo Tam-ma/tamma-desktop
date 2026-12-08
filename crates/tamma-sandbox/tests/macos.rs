@@ -959,3 +959,39 @@ fn rev580_control_which_spellings_reach_an_unregistered_listener() {
         );
     }
 }
+
+/// A signal reaches only a process in the same sandbox (`allow signal (target same-sandbox)`):
+/// `kill -TERM` of a process outside fails with `EPERM`, and the outside process lives on,
+/// while a child the confined command started itself is stopped (PR #625 review: the
+/// `kill.same_sandbox` form rests on this).
+#[test]
+fn kill_reaches_only_the_commands_own_processes() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let mut outside = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = outside.id();
+    let (code, _, err) = sh(&sb, &p, &format!("kill -TERM {pid}"));
+    assert_ne!(code, 0, "the signal left the sandbox");
+    assert!(
+        err.contains("not permitted") || err.contains("EPERM"),
+        "kill of {pid}: {err}"
+    );
+    assert!(
+        outside.try_wait().unwrap().is_none(),
+        "the outside process was stopped"
+    );
+    let _ = outside.kill();
+    let _ = outside.wait();
+    let (code, out, err) = sh(
+        &sb,
+        &p,
+        "/bin/sleep 30 & P=$!; kill -TERM $P && wait $P; echo \"status $?\"",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "status 143\n", "{err}");
+}

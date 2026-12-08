@@ -76,6 +76,17 @@ export function sdkOptions(start: StartFrame, canUseTool: CanUseTool, abortContr
   };
 }
 
+/** The flag with which Claude Code's Bash tool asks to run without the sandbox. */
+export const SANDBOX_OFF_FLAG = "dangerouslyDisableSandbox";
+
+/** `input` minus {@link SANDBOX_OFF_FLAG}, and nothing else changed. */
+export function withoutSandboxEscape(input: Record<string, unknown>): Record<string, unknown> {
+  if (!Object.hasOwn(input, SANDBOX_OFF_FLAG)) return input;
+  const rest = { ...input };
+  delete rest[SANDBOX_OFF_FLAG];
+  return rest;
+}
+
 interface Pending {
   readonly input: Record<string, unknown>;
   readonly resolve: (r: PermissionResult) => void;
@@ -200,7 +211,7 @@ export async function runBridge(io: BridgeIo, options: BridgeOptions): Promise<n
     if (frame.behavior === "allow") {
       settle(frame.requestId, {
         behavior: "allow",
-        updatedInput: frame.updatedInput ?? p.input,
+        updatedInput: frame.stripDisableSandbox === true ? withoutSandboxEscape(p.input) : p.input,
         ...(frame.scope === "session" && frame.updatedPermissions !== undefined
           ? { updatedPermissions: frame.updatedPermissions }
           : {}),

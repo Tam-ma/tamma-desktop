@@ -273,7 +273,13 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   `CI=1 $(ls)`, `if $(ls)`), not given to a runner (`eval`, `sh -c`, `xargs`, `source`) or an
   interpreter (`python3`, `node`, `perl`, `ruby`, `php`, `lua`, `awk`, `osascript`), and the
   model maps the outer action to a project glob
-  the engine checks (`fs.read src/**` for `cat $(ls src)`). A file's content (`$(cat list)`) is
+  the engine checks (`fs.read src/**` for `cat $(ls src)`). A path the model gives as the
+  call's own `$(git ls-files)`, as written, stands for the files that listing names, read from
+  the index as the shell reader expands it (#584), and bounds it without a glob; every other
+  listing still needs one (gridcalc v0.1.54 ask 1, which the judge escalated for want of a
+  glob). The listing stands for the index only when nothing earlier in the line may change the
+  index, the files or the programs (`git add -A && wc -l $(git ls-files)` does not), and the
+  files it names do not count toward the 64-target limit. A file's content (`$(cat list)`) is
   any text and is never bounded. A redirection anywhere in the command (`<f $(ls)`, which may
   stand before the program), `coproc`, `time` (`time -p`) and a versioned interpreter
   (`python3.12`, `lua5.4`, `node22`) count as running the output too. A program's name is
@@ -323,6 +329,30 @@ as `"env": {"LD_PRELOAD": …}`), or a change of folder (`cd`, `pushd`, `popd`, 
   passes an ask on, so a judged allow never reaches them, and they keep only asks the rules
   escalated for being above the dial (or a read-only step's out-of-scope command), never an
   unread call the judge maps.
+
+## Reads are level 0
+
+Owner's rule (gridcalc v0.1.54): reading a file in the project, or the project's own git
+history, is level 0 and never asked, at any dial. `fs.read` and `git.read` ship at level 0 (an
+account override stays at 1 or above); everything that guards a read keeps its own action and
+level: secrets (`fs.read.secrets`), a file outside the run (`fs.read.outside`), a recursive walk
+over a secret, a dirty index, a patch that would show a secret file.
+
+- Any commit of the run's repository is history it may read, by full or short id, by a ref, or
+  as `$(git rev-parse <rev>)`; a name git resolves to no object at all reads nothing. A tree,
+  blob or tag id is not a commit, and `git show <rev>:<path>` stays bound to a path that is no
+  secret.
+- `git ls-tree`, `git check-attr`, and `git grep` at a revision with counts or names only
+  (`-c`, `-l`, `-L`, `-q`) are reads; `git grep` printing lines of a revision is not.
+- `git config --list` (and `--get <key>`) is a read only where none of the settings git sees
+  (system, global, local, worktree, their includes) looks like a credential: no
+  `credential.*` key other than a helper named by plain words, no `*.extraheader`, no password
+  or token key, no URL with a user or password in it. The caller reads them first.
+- A loopback request to a port nothing listens on, checked live, reaches nothing: it runs.
+
+One recorded ask still reaches the person by design: a line that starts with `cd "$OLDPWD"`
+(the folder the agent's previous command left, which this line cannot know) and then runs code
+it imports from there.
 
 ## What is recorded
 

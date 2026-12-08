@@ -21,6 +21,15 @@
 //! command question (`test_command`): the kit's simulated person answers it like any other
 //! card, and no kit can set a test command itself. So does `approve-start` (Tamma's proposal
 //! to start a run, `orc.approve_start`).
+//!
+//! Each listed card names its `kind` and the answers it takes (`answers`): `allow` sends
+//! `accept`, `deny` sends `reject` and `revise -m <feedback>` sends `request_revision` with the
+//! feedback. They are the options the card offers in Desktop
+//! (`tamma_workflows::tasks::offered_responses`), less what this client cannot send: no
+//! `revise` on an approval gate (it would take it as a denial), and no `allow` where the card
+//! needs answers or a chosen option (a clarification, an agent's question) or the person's
+//! feedback (a review escalation card, once the review rounds ran out: `revise` grants one more
+//! fix round, `deny` stops the work).
 
 use std::io::Read as _;
 use std::path::Path;
@@ -28,7 +37,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::cli::{AllowDeny, OnOff, UnattendedAction, UnattendedApprovalsAction};
+use crate::cli::{ApprovalAnswer, OnOff, UnattendedAction, UnattendedApprovalsAction};
 use crate::commands::{Ctx, Outcome};
 use crate::exit::{CliError, Exit};
 
@@ -432,6 +441,89 @@ async fn tutorial(ctx: &Ctx, level: Option<u32>) -> Result<Outcome, CliError> {
     ))
 }
 
+/// The escalation card a diff review opens once its fix rounds are spent (#235): Request
+/// revision grants one more round with the person's feedback, Reject stops the work.
+fn review_escalation(task: &Value) -> bool {
+    task["kind"] == "escalation"
+        && task["reason"] == tamma_workflows::documents::LifecycleOutcome::RoundsExhausted.as_str()
+        && task["subject"]["kind"] == "stage"
+}
+
+/// `card` on a listed row for a [`review_escalation`] card.
+const REVIEW_ESCALATION_CARD: &str = "review_escalation";
+
+/// The answers a waiting task's card takes: the options the card offers
+/// (`tasks::offered_responses`, as Desktop shows them), less what this client cannot send.
+fn task_answers(t: &Value) -> Vec<ApprovalAnswer> {
+    use ApprovalAnswer::{Allow, Deny, Revise};
+    let offered = tamma_workflows::tasks::offered_responses(t);
+    let kind = t["kind"].as_str().unwrap_or_default();
+    [
+        ("accept", Allow),
+        ("request_revision", Revise),
+        ("reject", Deny),
+    ]
+    .into_iter()
+    .filter(|(id, _)| offered.iter().any(|o| o == id))
+    .map(|(_, a)| a)
+    // An approval gate takes anything but accept as a denial: a revision would stop it.
+    .filter(|a| !(*a == Revise && kind == "action"))
+    // A clarification needs its answers and an agent's question one of its options, and
+    // this client sends neither: only a reply in your own words. A review escalation
+    // (#238) grants another round only with the person's feedback.
+    .filter(|a| {
+        !(*a == Allow
+            && (kind == "clarification"
+                || kind == tamma_workflows::orc::agent::HELP_GATE
+                || review_escalation(t)))
+    })
+    .collect()
+}
+
+fn answer_names(answers: &[ApprovalAnswer]) -> Value {
+    json!(answers.iter().map(|a| a.as_str()).collect::<Vec<_>>())
+}
+
+/// The answers a listed row takes (its `answers`).
+fn listed_answers(item: &Value) -> Vec<&str> {
+    item["answers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+/// Why `answer` refuses `decision` on `item` (a row as `list` shows it), with the commands
+/// that apply; `None` when the card takes it.
+fn wrong_answer(item: &Value, decision: ApprovalAnswer) -> Option<String> {
+    let takes = listed_answers(item);
+    if takes.contains(&decision.as_str()) {
+        return None;
+    }
+    let id = crate::ops::cell(item, &["id"]);
+    let what = if item["type"] == "tool" {
+        "a tool approval".to_owned()
+    } else if item["card"] == REVIEW_ESCALATION_CARD {
+        "this review escalation card (the review rounds ran out)".to_owned()
+    } else {
+        format!("this {} card", crate::ops::cell(item, &["kind"]))
+    };
+    let commands: Vec<String> = takes
+        .iter()
+        .map(|a| match *a {
+            "revise" => format!("`tamma unattended approvals answer {id} revise -m <feedback>`"),
+            other => format!("`tamma unattended approvals answer {id} {other}`"),
+        })
+        .collect();
+    let how = if commands.is_empty() {
+        "answer it in Tamma Desktop".to_owned()
+    } else {
+        format!("answer it with {}", commands.join(" or "))
+    };
+    Some(format!("{what} takes no `{}`: {how}", decision.as_str()))
+}
+
 /// One thing waiting for a person: a workflow gate (`task`) or a tool approval (`tool`).
 async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError> {
     let mut out = Vec::new();
@@ -453,6 +545,10 @@ async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError
             "title": t["title"],
             "revision": t["revision"],
         });
+        if review_escalation(&t) {
+            row["card"] = json!(REVIEW_ESCALATION_CARD);
+        }
+        row["answers"] = answer_names(&task_answers(&t));
         // A test command card: the commands found in the project, as text to answer with
         // (`answer <id> allow -m "<command>"`). Shown on this computer only.
         if kind == tamma_workflows::test_command::KIND {
@@ -495,14 +591,17 @@ async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError
                     continue;
                 };
                 // The tool's input is untrusted and may hold anything: never shown.
-                out.push(json!({
+                let mut row = json!({
                     "id": format!("{turn_id}:{request_id}"),
                     "type": "tool",
+                    "kind": "tool",
                     "turn_id": turn_id,
                     "request_id": request_id,
                     "tool": p["request"]["tool_name"],
                     "expires_at_ms": p["expires_at_ms"],
-                }));
+                });
+                row["answers"] = answer_names(&[ApprovalAnswer::Allow, ApprovalAnswer::Deny]);
+                out.push(row);
             }
         }
     }
@@ -514,12 +613,23 @@ async fn approvals(ctx: &Ctx, action: &UnattendedApprovalsAction) -> Result<Outc
     let waiting = pending(&mut s).await?;
     match action {
         UnattendedApprovalsAction::List => {
+            // The answers as one cell (`revise|deny`): the JSON keeps them as a list.
+            let rows: Vec<Value> = waiting
+                .iter()
+                .map(|w| {
+                    let mut r = w.clone();
+                    r["answers"] = json!(listed_answers(w).join("|"));
+                    r
+                })
+                .collect();
             let human = crate::ops::table_of(
-                &waiting,
+                &rows,
                 &[
                     ("ID", &["id"]),
                     ("TYPE", &["type"]),
+                    ("KIND", &["card", "kind"]),
                     ("WHAT", &["tool", "action", "kind"]),
+                    ("ANSWERS", &["answers"]),
                     ("TITLE", &["title"]),
                     ("SUGGESTED", &["suggestion"]),
                 ],
@@ -536,14 +646,25 @@ async fn approvals(ctx: &Ctx, action: &UnattendedApprovalsAction) -> Result<Outc
             decision,
             reason,
         } => {
+            let decision = *decision;
+            let reason = reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
             let Some(item) = waiting.iter().find(|w| w["id"] == id.as_str()) else {
                 return Err(CliError::new(
                     Exit::NotFound,
                     "nothing waiting has that id (it may have been answered or timed out); see                      `tamma unattended approvals list`",
                 ));
             };
-            let allow = *decision == AllowDeny::Allow;
-            let reason = reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+            if let Some(why) = wrong_answer(item, decision) {
+                return Err(CliError::usage(why));
+            }
+            // After the card's answers, so a card that takes no `revise` says so first.
+            if decision == ApprovalAnswer::Revise && reason.is_none() {
+                return Err(CliError::usage(
+                    "`revise` sends feedback for the revision: give it with `-m <feedback>` \
+                     (`--message`), not empty",
+                ));
+            }
+            let allow = decision == ApprovalAnswer::Allow;
             if item["type"] == "tool" {
                 let mut params = json!({
                     "turn_id": item["turn_id"],
@@ -562,7 +683,11 @@ async fn approvals(ctx: &Ctx, action: &UnattendedApprovalsAction) -> Result<Outc
                     "task_id": item["id"],
                     "expected_revision": item["revision"],
                     "command_id": tamma_core::CommandId::generate().to_string(),
-                    "response": if allow { "accept" } else { "reject" },
+                    "response": match decision {
+                        ApprovalAnswer::Allow => "accept",
+                        ApprovalAnswer::Deny => "reject",
+                        ApprovalAnswer::Revise => "request_revision",
+                    },
                     "wait": false,
                 });
                 if let Some(r) = reason {
@@ -573,7 +698,11 @@ async fn approvals(ctx: &Ctx, action: &UnattendedApprovalsAction) -> Result<Outc
                     .await
                     .map_err(|e| answer_refused(e.into()))?;
             }
-            let word = if allow { "allowed" } else { "denied" };
+            let word = match decision {
+                ApprovalAnswer::Allow => "allowed",
+                ApprovalAnswer::Deny => "denied",
+                ApprovalAnswer::Revise => "revised",
+            };
             Ok(Outcome::ok(
                 "unattended.approvals.answer",
                 json!({"id": item["id"], "type": item["type"], "decision": word}),
@@ -737,7 +866,9 @@ fn classify(mut e: CliError) -> CliError {
         tammad::CODE_AGENT_FORBIDDEN => Exit::Governance,
         // `jev-reasoning on` for a project whose Tamma settings have errors.
         c if c.starts_with("CONFIG.") => Exit::Config,
-        tammad::CODE_KEYCHAIN_UNAVAILABLE => Exit::Keychain,
+        tammad::CODE_KEYCHAIN_UNAVAILABLE | crate::exit::BRAIN_KEYCHAIN_UNAVAILABLE => {
+            Exit::Keychain
+        }
         "BRAIN.INVALID_INPUT"
         | "BRAIN.UNAUTHORIZED"
         | "BRAIN.FORBIDDEN"
@@ -896,6 +1027,10 @@ mod tests {
         };
         assert_eq!(with(tammad::CODE_USER_SESSION_REQUIRED), Exit::Governance);
         assert_eq!(with(tammad::CODE_KEYCHAIN_UNAVAILABLE), Exit::Keychain);
+        assert_eq!(with("DECISION.KEYCHAIN_UNAVAILABLE"), Exit::Keychain);
+        // A device registration that failed on the keychain after sign-in
+        // (`auto_register_error`).
+        assert_eq!(with("BRAIN.KEYCHAIN_UNAVAILABLE"), Exit::Keychain);
         assert_eq!(with("BRAIN.INVALID_INPUT"), Exit::Auth);
         assert_eq!(with("BRAIN.UNREACHABLE"), Exit::Network);
         assert_eq!(with("BRAIN.UNAVAILABLE"), Exit::Network);
@@ -905,5 +1040,120 @@ mod tests {
         assert_eq!(with(tammad::CODE_AGENT_FORBIDDEN), Exit::Governance);
         assert_eq!(with("CONFIG.VALIDATION_FAILED"), Exit::Config);
         assert_eq!(with("OTHER.CODE"), Exit::Internal);
+    }
+
+    /// A listed row for inbox task `t`, as `pending` builds it.
+    fn row(t: &Value) -> Value {
+        let mut r = json!({"id": "task-1", "type": "task", "kind": t["kind"]});
+        if review_escalation(t) {
+            r["card"] = json!(REVIEW_ESCALATION_CARD);
+        }
+        r["answers"] = answer_names(&task_answers(t));
+        r
+    }
+
+    fn answers(t: &Value) -> Value {
+        row(t)["answers"].clone()
+    }
+
+    #[test]
+    fn review_escalation_cards_take_revise_or_deny() {
+        let task = json!({"kind": "escalation", "reason": "RoundsExhausted",
+                          "summary": "Review: overflow. Request another fix round, or reject to stop this work.",
+                          "subject": {"kind": "stage", "id": "implement", "review_rounds": 2}});
+        assert!(review_escalation(&task));
+        // A document whose review rounds ran out, or another escalation, is not one.
+        for other in [
+            json!({"kind": "escalation", "reason": "RoundsExhausted", "subject": {"kind": "lifecycle", "id": "run-1"}}),
+            json!({"kind": "escalation", "reason": "NeedsPerson", "subject": {"kind": "stage"}}),
+            json!({"kind": "action", "reason": "RoundsExhausted", "subject": {"kind": "stage"}}),
+        ] {
+            assert!(!review_escalation(&other), "{other}");
+        }
+        let r = row(&task);
+        assert_eq!(r["answers"], json!(["revise", "deny"]));
+        assert_eq!(wrong_answer(&r, ApprovalAnswer::Revise), None);
+        assert_eq!(wrong_answer(&r, ApprovalAnswer::Deny), None);
+        let why = wrong_answer(&r, ApprovalAnswer::Allow).unwrap();
+        assert!(why.starts_with("this review escalation card"), "{why}");
+        assert!(
+            why.contains("approvals answer task-1 revise -m <feedback>")
+                && why.contains("approvals answer task-1 deny"),
+            "{why}"
+        );
+    }
+
+    /// Escalations that cannot be approved as they are (the card offers no accept) take only
+    /// a revision or a stop; those that can take all three.
+    #[test]
+    fn escalations_take_allow_only_when_their_card_offers_it() {
+        let cannot = [
+            // A devrun stage that stopped (`engine::devrun_escalation`).
+            json!({"kind": "escalation", "reason": "budget_exhausted",
+                   "subject": {"kind": "stage", "id": "implement", "evidence": {"can_accept": false}}}),
+            // A document that ran out of repairs without a well-formed draft.
+            json!({"kind": "escalation", "reason": "ValidationExhausted",
+                   "subject": {"kind": "lifecycle", "id": "run-1", "evidence": {"can_accept": false}}}),
+            // A run that is not done, with nothing to confirm.
+            json!({"kind": "escalation", "reason": "not done",
+                   "subject": {"kind": "not_done", "needs_confirmation": false, "confirm_completion": false}}),
+        ];
+        for t in cannot {
+            assert_eq!(answers(&t), json!(["revise", "deny"]), "{t}");
+            let why = wrong_answer(&row(&t), ApprovalAnswer::Allow).unwrap();
+            assert!(
+                why.contains("revise -m <feedback>") && why.contains("deny`"),
+                "{why}"
+            );
+        }
+        let can = [
+            json!({"kind": "escalation", "reason": "ValidationExhausted",
+                   "subject": {"kind": "lifecycle", "id": "run-1", "evidence": {"can_accept": true}}}),
+            json!({"kind": "escalation", "reason": "NeedsPerson", "subject": {"kind": "lifecycle", "id": "run-1"}}),
+            json!({"kind": "escalation", "reason": "RoundsExhausted", "subject": {"kind": "lifecycle", "id": "run-1"}}),
+            json!({"kind": "escalation", "reason": "not done",
+                   "subject": {"kind": "not_done", "needs_confirmation": true}}),
+            json!({"kind": "escalation", "reason": "not done",
+                   "subject": {"kind": "not_done", "confirm_completion": true}}),
+        ];
+        for t in can {
+            assert_eq!(answers(&t), json!(["allow", "revise", "deny"]), "{t}");
+        }
+    }
+
+    #[test]
+    fn other_cards_list_the_answers_they_take() {
+        // An approval gate takes a revision as a denial: allow or deny only.
+        let gate = json!({"kind": "action", "reason": "Your approval is required.", "subject": {}});
+        assert_eq!(answers(&gate), json!(["allow", "deny"]));
+        assert_eq!(
+            wrong_answer(&row(&gate), ApprovalAnswer::Revise).unwrap(),
+            "this action card takes no `revise`: answer it with \
+             `tamma unattended approvals answer task-1 allow` or \
+             `tamma unattended approvals answer task-1 deny`"
+        );
+        // A clarification needs its answers, an agent's question one of its options.
+        let clarification = json!({"kind": "clarification", "subject": {}});
+        let help =
+            json!({"kind": "help", "subject": {"options": [{"id": "accept", "label": "Go"}]}});
+        for t in [clarification, help] {
+            assert_eq!(answers(&t), json!(["revise", "deny"]), "{t}");
+            assert!(wrong_answer(&row(&t), ApprovalAnswer::Allow).is_some());
+        }
+        let acceptance = json!({"kind": "acceptance", "subject": {}});
+        assert_eq!(answers(&acceptance), json!(["allow", "revise", "deny"]));
+        let test_command = json!({"kind": "test_command", "subject": {}});
+        assert_eq!(answers(&test_command), json!(["allow", "revise", "deny"]));
+        let reviewer = json!({"kind": "reviewer", "subject": {}});
+        assert_eq!(answers(&reviewer), json!(["allow", "deny"]));
+        let tool =
+            json!({"id": "turn:req", "type": "tool", "kind": "tool", "answers": ["allow", "deny"]});
+        assert_eq!(
+            wrong_answer(&tool, ApprovalAnswer::Revise).unwrap(),
+            "a tool approval takes no `revise`: answer it with \
+             `tamma unattended approvals answer turn:req allow` or \
+             `tamma unattended approvals answer turn:req deny`"
+        );
+        assert_eq!(wrong_answer(&tool, ApprovalAnswer::Allow), None);
     }
 }
