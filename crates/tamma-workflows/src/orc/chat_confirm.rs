@@ -53,14 +53,19 @@ pub(super) enum Said {
 /// since their previous message).
 pub(super) fn judge(said: &str, before: &str, line: &str) -> Said {
     let said = squeeze(said);
+    let before = squeeze(before);
     if doubtful(&said) {
-        return if said.contains(line) || CHECK_WORDS.re().is_match(&said) {
+        // A bare "No." to Tamma's question about the command doubts it too.
+        return if said.contains(line)
+            || CHECK_WORDS.re().is_match(&said)
+            || asked_permission(&before, line).is_some()
+        {
             Said::Doubts
         } else {
             Said::Nothing
         };
     }
-    if names_with_ok(&said, line) || yes_to_question(&said, &squeeze(before), line) {
+    if names_with_ok(&said, line) || yes_to_question(&said, &before, line) {
         Said::Confirms
     } else {
         Said::Nothing
@@ -82,17 +87,10 @@ fn names_with_ok(said: &str, line: &str) -> bool {
 /// The person's whole message is a plain yes to Tamma's question asking permission to run or
 /// use `line` (with several questions, a yes to all of them or to that one by number).
 fn yes_to_question(said: &str, before: &str, line: &str) -> bool {
-    let questions: Vec<&str> = sentences(before).into_iter().filter(|s| asks(s)).collect();
-    let Some(asked) = questions.iter().find(|s| {
-        !doubtful(s)
-            && spans(s, line).is_some_and(|spans| {
-                let rest = without(s, &spans);
-                PERMISSION.re().is_match(&rest) && ACTION.re().is_match(&rest)
-            })
-    }) else {
+    let Some((asked, questions)) = asked_permission(before, line) else {
         return false;
     };
-    if questions.len() == 1 {
+    if questions == 1 {
         return pure_yes(said);
     }
     if pure_yes(said) && ALL.re().is_match(said) {
@@ -119,6 +117,20 @@ fn yes_to_question(said: &str, before: &str, line: &str) -> bool {
             pure_yes(&said[from..to])
         }
     })
+}
+
+/// The question in `before` asking permission to run or use `line`, and how many questions
+/// `before` asks in all.
+fn asked_permission<'a>(before: &'a str, line: &str) -> Option<(&'a str, usize)> {
+    let questions: Vec<&str> = sentences(before).into_iter().filter(|s| asks(s)).collect();
+    let asked = questions.iter().find(|s| {
+        !doubtful(s)
+            && spans(s, line).is_some_and(|spans| {
+                let rest = without(s, &spans);
+                PERMISSION.re().is_match(&rest) && ACTION.re().is_match(&rest)
+            })
+    })?;
+    Some((asked, questions.len()))
 }
 
 /// Text with every run of whitespace as one space.
@@ -178,20 +190,25 @@ fn spans(sentence: &str, line: &str) -> Option<Vec<(usize, usize)>> {
         let end = start + line.len();
         let prev = sentence[..start].chars().next_back();
         let next = sentence[end..].chars().next();
-        if let Some(open) = prev.filter(|c| quote(*c)) {
+        let span = if let Some(open) = prev.filter(|c| quote(*c)) {
             let close = match open {
                 '\u{201C}' => '\u{201D}',
                 '\u{2018}' => '\u{2019}',
                 c => c,
             };
-            if next == Some(close) {
-                out.push((start - open.len_utf8(), end + close.len_utf8()));
-            }
-        } else if line.contains(' ')
-            && prev.is_none_or(|c| c == ' ' || c == '(')
-            && alone_after(&sentence[end..])
-        {
-            out.push((start, end));
+            (next == Some(close)).then(|| (start - open.len_utf8(), end + close.len_utf8()))
+        } else {
+            (line.contains(' ')
+                && prev.is_none_or(|c| c == ' ' || c == '(')
+                && alone_after(&sentence[end..]))
+            .then_some((start, end))
+        };
+        // Spans never overlap: a quote closing one command cannot open the next.
+        let after_last = |(s, _): (usize, usize)| out.last().is_none_or(|&(_, e)| s >= e);
+        if let Some(span) = span.filter(|&span| after_last(span)) {
+            out.push(span);
+            from = span.1;
+            continue;
         }
         from = start + 1;
         while !sentence.is_char_boundary(from) {
@@ -207,7 +224,9 @@ fn alone_after(rest: &str) -> bool {
     let mut chars = rest.chars();
     match chars.next() {
         None => true,
-        Some('.' | ',' | ':' | ';' | '!' | ')') => chars.next().is_none_or(|c| c == ' '),
+        Some('.' | ',' | ':' | ';' | '!' | '?' | '\u{061F}' | ')') => {
+            chars.next().is_none_or(|c| c == ' ')
+        }
         Some(' ') => {
             let word: String = rest[1..]
                 .chars()
@@ -227,9 +246,11 @@ fn without(sentence: &str, spans: &[(usize, usize)]) -> String {
     let mut out = String::new();
     let mut at = 0;
     for &(start, end) in spans {
-        out.push_str(&sentence[at..start]);
+        if start > at {
+            out.push_str(&sentence[at..start]);
+        }
         out.push(' ');
-        at = end;
+        at = at.max(end);
     }
     out.push_str(&sentence[at..]);
     out
@@ -406,6 +427,31 @@ mod tests {
             "",
             &argv(&["pytest", "tests/a.py"])
         ));
+    }
+
+    #[test]
+    fn commands_sharing_a_quote_or_overlapping_never_panic() {
+        let test = line(&["test"]);
+        assert!(confirms("use `test`test`", "", &test));
+        let _ = judge("Yes.", "Can we run `test`test`?", &test);
+        assert_eq!(
+            spans("use `npm run test`npm run test`", "npm run test"),
+            Some(vec![(4, 18)])
+        );
+        let to = line(&["to", "to"]);
+        let _ = judge("use to to to", "", &to);
+        assert_eq!(spans("use to to to", "to to"), Some(vec![(4, 9)]));
+        assert_eq!(without("abcdef", &[(1, 4), (2, 3)]), "a  ef");
+    }
+
+    #[test]
+    fn an_unquoted_command_may_end_a_question_and_a_bare_no_takes_it_back() {
+        let test = line(&["npm", "run", "test"]);
+        assert!(confirms("Yes.", "Can we run npm run test?", &test));
+        assert_eq!(
+            judge("No.", "Can we run npm run test?", &test),
+            Said::Doubts
+        );
     }
 
     #[test]

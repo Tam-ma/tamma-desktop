@@ -600,6 +600,7 @@ pub(crate) async fn dispatch(
     let chat_person = desktop
         || (method == "orc.chat"
             && state.unattended_origin
+            && peer.principal.as_str().starts_with("local-uid:")
             && !super::governance::peer_is_agent(state, peer).await);
     let threads = state.threads.clone();
     let turns = state.turns.clone();
