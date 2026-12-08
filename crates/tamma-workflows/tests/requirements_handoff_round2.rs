@@ -26,7 +26,7 @@ fn a_question_alias_and_object_options_reach_the_person_and_the_incorporation_tu
             question_id: q.id.clone(),
             answer: "EUR".into(),
         }],
-        note: None,
+        ..AnswerRound::default()
     });
     inputs.asked = asked.local_questions;
     let next = prompt(policy::INCORPORATE, None, &inputs);
