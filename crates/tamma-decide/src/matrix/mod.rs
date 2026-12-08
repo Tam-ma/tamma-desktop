@@ -992,7 +992,9 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 332);
+        // 335: the added-MCP-server tools (`mcp.servers.read`, `mcp.servers.call`) and Tamma's own
+        // start of a server (`mcp.server.start`).
+        assert_eq!(m.actions.len(), 335);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 

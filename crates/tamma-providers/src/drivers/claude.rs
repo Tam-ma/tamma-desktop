@@ -1588,6 +1588,10 @@ pub(crate) fn model_options(config: &Value, model: &str) -> Vec<ModelOption> {
 }
 
 impl ProviderDriver for ClaudeDriver {
+    fn mcp_access(&self) -> crate::driver::McpAccess {
+        crate::driver::McpAccess::HarnessConfig
+    }
+
     fn catalog_is_builtin(&self) -> bool {
         true
     }
@@ -1744,13 +1748,26 @@ impl ProviderDriver for ClaudeDriver {
         if transport == ClaudeTransport::StreamJson {
             if let Some(prepared) = exec.sandbox_controller().take_prepared() {
                 let mut mcp_bypass = None;
-                let req_overrides_tamma = req.mcp_servers.iter().any(|s| s.name == "tamma");
-                if !req_overrides_tamma {
-                    if let Some(spec) = ctx.mcp_servers.iter().find(|s| {
-                        s.name == "tamma"
-                            && s.args.len() >= 2
-                            && s.args[s.args.len() - 2..] == ["--no-bootstrap", "mcp"]
-                    }) {
+                // The hub's own `tamma` server, or the copy the turn carries with its own
+                // credential (and, for a turn that may ask the Orchestrator, `--tools agent`).
+                // Any other `tamma` the turn names gets no bypass.
+                let base = ctx.mcp_servers.iter().find(|s| {
+                    s.name == "tamma"
+                        && s.args.len() >= 2
+                        && s.args[s.args.len() - 2..] == ["--no-bootstrap", "mcp"]
+                });
+                let effective = match req.mcp_servers.iter().find(|s| s.name == "tamma") {
+                    None => base,
+                    Some(own) => base.and_then(|b| {
+                        let extra = own.args.get(b.args.len()..).unwrap_or_default();
+                        let same = own.command == b.command
+                            && own.args.starts_with(&b.args)
+                            && (extra.is_empty() || extra == ["--tools", "agent"]);
+                        same.then_some(own)
+                    }),
+                };
+                {
+                    if let Some(spec) = effective {
                         match crate::sandbox::McpBypass::new(
                             spec.command.clone(),
                             spec.args.clone(),

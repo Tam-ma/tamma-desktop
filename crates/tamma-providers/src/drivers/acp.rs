@@ -1529,6 +1529,10 @@ fn account_models(ctx: &DriverContext) -> Vec<String> {
 }
 
 impl ProviderDriver for AcpDriver {
+    fn mcp_access(&self) -> crate::driver::McpAccess {
+        crate::driver::McpAccess::HarnessConfig
+    }
+
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut c = Capabilities::none(Protocol::Acp);
         if !matches!(

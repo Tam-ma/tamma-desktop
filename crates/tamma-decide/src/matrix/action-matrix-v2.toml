@@ -523,6 +523,49 @@ aliases  = [
         ]
 
 [[action]]
+id       = "mcp.servers.read"
+level    = 0
+about    = "See the MCP servers the person added to Tamma and the tools each one offers. Never their commands, settings or credentials."
+examples = ["tamma_mcp_list_servers", "tamma_mcp_list_tools"]
+match    = [
+            "mcp__tamma__tamma_mcp_list_servers",
+            "mcp__tamma__tamma_mcp_list_tools",
+            "rpc(mcp.list_servers)",
+            "rpc(mcp.list_tools)",
+           ]
+traits   = { group = "code-read", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["tamma"]
+aliases  = ["tool:mcp.list_servers", "tool:mcp.list_tools"]
+
+[[action]]
+id       = "mcp.servers.call"
+level    = 0
+about    = "Ask Tamma to call a tool on one of the person's added MCP servers. Tamma decides the call itself as `mcp__<server>__<tool>` before it runs."
+examples = ["tamma_mcp_call"]
+match    = ["mcp__tamma__tamma_mcp_call", "rpc(mcp.call)"]
+traits   = { group = "code-read", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["tamma"]
+aliases  = ["tool:mcp.call"]
+note     = "Only the request reaches Tamma here. The tool call itself is classified as the server's own tool (`mcp__<server>__<tool>`): a known read is level 0, an unknown tool goes to the Orchestrator's judge, and the person is asked only when the engine says so."
+
+[[action]]
+id       = "mcp.server.start"
+level    = 0
+about    = "Tamma starts one of the person's added MCP servers, or its own `tamma` server for a direct API account, to call a tool on it."
+examples = ["npx -y @acme/mcp-server"]
+match    = ["tool(mcp.server.start)"]
+traits   = { group = "code-read", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["tamma"]
+aliases  = ["tool:mcp.server.start"]
+note     = "Tamma's own act (ACT.PROCESS.STARTED). The person configured the server in Settings; no agent asks for it."
+
+[[action]]
 id       = "fs.read"
 level    = 0
 about    = "Read or search files inside the project folder."

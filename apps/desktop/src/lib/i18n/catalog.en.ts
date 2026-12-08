@@ -1843,7 +1843,7 @@ export const en = {
   "tutorial.s7.where": "When Tamma needs you, the question waits in Needs you, on this computer and on your phone.",
   "tutorial.s7.once": "Approving allows that one action, once. There is no \"allow for this session\".",
   "tutorial.s7.scheduled": "Scheduled work waits there too.",
-  "tutorial.s7.mcp": "If an agent uses a tool Tamma doesn't know, Tamma asks you once what the tool does.",
+  "tutorial.s7.mcp": "If an agent uses a tool Tamma doesn't know, such as one from an MCP server you added, the Orchestrator works out what the tool does and Tamma remembers the answer. You're asked only if the tool would do something above your automation level.",
   "tutorial.s7.try": "Try it: approve one of these requests and decline the other. They're for practice; nothing will run.",
   "tutorial.s7.sample.push": "Push the branch fix-login",
   "tutorial.s7.sample.command": "Run a command Tamma doesn't recognise: ./scripts/cleanup.sh",

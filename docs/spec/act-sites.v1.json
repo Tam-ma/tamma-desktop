@@ -1211,6 +1211,46 @@
       "site": "reqwest::Url::parse(raw).is_ok_and(|url| {"
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "<module>",
+      "kind": "network",
+      "site": "use reqwest::blocking::{Client, Response};"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "<module>",
+      "kind": "network",
+      "site": "use reqwest::{redirect, Url};"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "map_send_error",
+      "kind": "network",
+      "site": "fn map_send_error(error: reqwest::Error) -> RemoteError {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "with_headers",
+      "kind": "network",
+      "site": ") -> reqwest::blocking::RequestBuilder {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "with_headers",
+      "kind": "network",
+      "site": "mut request: reqwest::blocking::RequestBuilder,"
+    },
+    {
       "count": 3,
       "events": [
         "CONNECTOR.ACCOUNT.CHANGED"
@@ -3631,6 +3671,38 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-providers/src/drivers/extra_harnesses.rs",
+      "function": "builtin_pi_bridge",
+      "kind": "fs_write",
+      "site": "if let Err(e) = std::fs::rename(&tmp, &path) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/drivers/extra_harnesses.rs",
+      "function": "builtin_pi_bridge",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&tmp);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/drivers/extra_harnesses.rs",
+      "function": "builtin_pi_bridge",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(&dir).map_err(io)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/drivers/extra_harnesses.rs",
+      "function": "builtin_pi_bridge",
+      "kind": "fs_write",
+      "site": "std::fs::write(&tmp, PI_MCP_BRIDGE).map_err(io)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-providers/src/drivers/http_api.rs",
       "function": "<module>",
       "kind": "network",
@@ -5504,7 +5576,7 @@
       "site": "tx.execute("
     },
     {
-      "count": 3,
+      "count": 4,
       "events": [
         "THREAD.ATTEMPT.STARTED",
         "THREAD.MESSAGE.DELIVERED"
@@ -6157,7 +6229,7 @@
         "DEVRUN.RUN.ANSWERED"
       ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
-      "function": "devruns_respond",
+      "function": "devruns_answer",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -6357,7 +6429,9 @@
     },
     {
       "count": 2,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/done_gates.rs",
       "function": "ask_person",
       "kind": "durable_state",
@@ -6369,7 +6443,7 @@
         "WORKFLOW.RUN.NOT_DONE"
       ],
       "file": "crates/tamma-workflows/src/done_gates.rs",
-      "function": "hold",
+      "function": "hold_advised",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -7489,6 +7563,17 @@
     {
       "count": 1,
       "events": [
+        "LAWH.DECISION.LOCKED",
+        "TASK.GATE.RESOLVED"
+      ],
+      "file": "crates/tamma-workflows/src/orc/asks.rs",
+      "function": "answer_escalation",
+      "kind": "durable_state",
+      "site": "let changed = tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
         "(event via helper)"
       ],
       "file": "crates/tamma-workflows/src/orc/peer.rs",
@@ -8420,6 +8505,30 @@
       "function": "open_log",
       "kind": "fs_write",
       "site": "let mut opts = OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/mcp_servers.rs",
+      "function": "save",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&tmp);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/mcp_servers.rs",
+      "function": "save",
+      "kind": "fs_write",
+      "site": "let mut options = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/mcp_servers.rs",
+      "function": "save",
+      "kind": "fs_write",
+      "site": "std::fs::rename(&tmp, &self.path)"
     },
     {
       "count": 1,

@@ -1162,7 +1162,9 @@ pub fn remembered_list(ask: &Ask<'_>, actions: &[&str], paths: &[String]) -> Opt
     let reads = actions.iter().all(|id| {
         shipped_matrix().action_by_id(id).is_some_and(|a| {
             a.verb.iter().all(|v| *v == ActionVerb::Read)
-                && a.where_.iter().all(|w| *w == ActionWhere::In)
+                // A read on an MCP server reads where that server is: the person's own server,
+                // which only Tamma runs.
+                && (a.where_.iter().all(|w| *w == ActionWhere::In) || a.id == MCP_READ)
                 && matches!(a.traits.cost, ActionCost::None)
         })
     });
@@ -1185,6 +1187,9 @@ pub fn remembered_list(ask: &Ask<'_>, actions: &[&str], paths: &[String]) -> Opt
         .collect::<Vec<_>>();
     Some(serde_json::json!({ "parts": parts }).to_string())
 }
+
+/// The read on an MCP server the action map does not list, as the judge names it.
+pub const MCP_READ: &str = "mcp.read.unverified";
 
 /// The keys a tool input names its working folder by (the desktop's tool action table).
 const FOLDER_KEYS: &[&str] = &["cwd", "directory", "workingDirectory", "workdir"];

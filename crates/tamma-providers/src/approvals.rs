@@ -1502,6 +1502,9 @@ impl ReadPolicy {
         req: &ApprovalRequest,
     ) -> Option<JudgeShape> {
         let canonical = crate::tool_actions::canonical(req);
+        if canonical.tool_name.starts_with("mcp__") {
+            return self.mcp_judge_shape(root, req, &canonical);
+        }
         if !matches!(canonical.tool_name.as_str(), "Bash" | "shell")
             || crate::orchestrator_route::elevates(req)
             || self.held_by_hard_guard(root, req)
@@ -1616,7 +1619,64 @@ impl ReadPolicy {
                 }
             })
             .collect();
-        Some(JudgeShape { paths, keys })
+        Some(JudgeShape {
+            paths,
+            keys,
+            sets: JUDGE_MEMORY_ACTIONS,
+        })
+    }
+
+    /// [`Self::judge_shape`] of a call to a tool on an MCP server the action map does not know
+    /// (`mcp.unclassified`), such as one of the person's added servers called through
+    /// `tamma_mcp_call` (`mcp__<server>__<tool>`): the tool itself is the shape, at this dial
+    /// and step, and only the judge's mapping of it as a read (`mcp.read.unverified`) is kept.
+    /// Its arguments are not part of the key: a replay classes the remembered read on this
+    /// call's own arguments, and one that names a path, a host or a secret goes to the model
+    /// again. Nothing held by a guard besides its being unread is remembered.
+    fn mcp_judge_shape(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+        canonical: &ApprovalRequest,
+    ) -> Option<JudgeShape> {
+        if self.held_by_hard_guard(root, req) || self.held_beyond_reading(root, req) {
+            return None;
+        }
+        let tool = canonical.tool_name.as_str();
+        if tool.len() > 256 || !tool.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        let decision_req = self.classify_decision("", "", root, canonical);
+        if decision_req.action.primary.action_id
+            != tamma_decide::orchestrator::route::MCP_UNCLASSIFIED
+        {
+            return None;
+        }
+        let keys = JUDGE_MEMORY_MCP_ACTIONS
+            .iter()
+            .map(|actions| {
+                let canonical = serde_json::json!({
+                    "v": 1,
+                    "kind": "mcp",
+                    "dial": self.dial,
+                    "edits": self.worktree_edits,
+                    "actions": actions,
+                    "tool": tool,
+                });
+                let digest =
+                    <sha2::Sha256 as sha2::Digest>::digest(canonical.to_string().as_bytes());
+                tamma_decide::approval_memory::ShapeKey {
+                    key: format!("judge:v1:{}", hex::encode(digest)),
+                    shape: format!("{tool} (mapped by the Orchestrator)"),
+                    action_id: tamma_decide::orchestrator::route::MCP_UNCLASSIFIED.to_owned(),
+                }
+            })
+            .collect();
+        Some(JudgeShape {
+            paths: Vec::new(),
+            keys,
+            sets: JUDGE_MEMORY_MCP_ACTIONS,
+        })
     }
 
     /// [`Self::memory_key`] of a request this policy classifies here, as if it asked: the rules
@@ -5007,12 +5067,18 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
 pub(crate) const JUDGE_MEMORY_ACTIONS: &[&[&str]] =
     &[&["fs.read"], &["git.read"], &["fs.read", "git.read"]];
 
+/// The read a judge's allow of a tool on an unknown MCP server may be remembered for: the
+/// call only reads ([`ReadPolicy::mcp_judge_shape`]).
+pub(crate) const JUDGE_MEMORY_MCP_ACTIONS: &[&[&str]] = &[&["mcp.read.unverified"]];
+
 /// A call's Layer-3 shape ([`ReadPolicy::judge_shape`]): its keys, one for each set of read
 /// actions in [`JUDGE_MEMORY_ACTIONS`], and the run's files it names, in order.
 #[derive(Debug, Clone)]
 pub(crate) struct JudgeShape {
     pub paths: Vec<String>,
     keys: Vec<tamma_decide::approval_memory::ShapeKey>,
+    /// The read sets `keys` stand for, in order.
+    sets: &'static [&'static [&'static str]],
 }
 
 impl JudgeShape {
@@ -5025,7 +5091,7 @@ impl JudgeShape {
             &tamma_decide::approval_memory::ShapeKey,
         ),
     > {
-        JUDGE_MEMORY_ACTIONS.iter().copied().zip(&self.keys)
+        self.sets.iter().copied().zip(&self.keys)
     }
 
     /// The key for the actions a judge's allow named, when they are one of the read sets.

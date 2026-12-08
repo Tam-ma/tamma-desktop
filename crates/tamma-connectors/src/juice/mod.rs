@@ -9,7 +9,7 @@
 //! Every call ends in a value or one typed [`JuiceFailure`]. There is no fallback path.
 
 mod mcp;
-mod oauth;
+pub(crate) mod oauth;
 mod outcome;
 
 use std::sync::atomic::{AtomicBool, Ordering};

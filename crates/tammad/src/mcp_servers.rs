@@ -1,0 +1,1427 @@
+//! The MCP servers the person adds to Tamma, and the connections Tamma keeps to them.
+//!
+//! Added servers are never given to a harness. An agent reaches them only through Tamma's own
+//! `tamma` server (`tamma_mcp_list_servers`, `tamma_mcp_list_tools`, `tamma_mcp_call`), and each
+//! call is decided by the calling turn's approvals as `mcp__<server>__<tool>` before Tamma runs
+//! it on the connection it owns here. The harness never sees a server's command, arguments,
+//! environment, address, headers or tokens.
+//!
+//! * **Where it is kept.** The list is Tamma's own (`<state root>/mcp/servers.json`, owner-only),
+//!   never a harness's configuration (`~/.claude.json`, `~/.codex`, Cursor's, ...). A value
+//!   marked secret (an environment variable or header holding a key) is kept by a
+//!   [`SecretStore`] (the OS credential store), never in the list, a log, an event or a
+//!   command line; the list records only that it is set.
+//! * **Kinds.** `stdio` (a command Tamma starts, with its own environment only) and `http` /
+//!   `sse` (a remote server over HTTPS, or HTTP on this computer, with headers and an optional
+//!   browser sign-in).
+//! * **Bounds.** At most [`MAX_USER_SERVERS`] servers; every request has a timeout; tool lists
+//!   and replies are capped and scrubbed of credential-shaped text.
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tamma_connectors::mcp_remote::{
+    self, oauth as remote_oauth, BearerSource, RemoteKind, RemoteLimits, RemoteMcpClient,
+    RemoteServer,
+};
+use tamma_providers::mcp_client::{
+    self, McpClientError, McpTool, McpToolResult, StdioLaunch, StdioLimits, StdioMcpClient,
+};
+use zeroize::Zeroizing;
+
+/// The most servers a person may add (the same cap as servers given to one session).
+pub(crate) const MAX_USER_SERVERS: usize = tamma_providers::mcp_config::MAX_MCP_SERVERS;
+/// The most tools Tamma lists from one server.
+pub(crate) const MAX_TOOLS_PER_SERVER: usize = 256;
+/// The most bytes of a tool's reply given back to the agent.
+pub(crate) const MAX_REPLY_BYTES: usize = 256 * 1024;
+const MAX_ARGS: usize = 128;
+const MAX_ARG_BYTES: usize = 8192;
+const MAX_ENV: usize = 64;
+const MAX_HEADERS: usize = 32;
+const MAX_COMMAND_BYTES: usize = 4096;
+/// The OS credential store service of the added servers' secrets.
+pub(crate) const SECRET_SERVICE: &str = "app.tamma.desktop.mcp";
+/// The secret slot of a server's browser sign-in.
+const OAUTH_SLOT: &str = "oauth";
+/// How long a browser sign-in waits for the person.
+const SIGN_IN_WINDOW: Duration = Duration::from_secs(300);
+/// The server name Tamma's own server has; an added server can't take it.
+const TAMMA: &str = "tamma";
+
+/// Header names whose value is always kept as a secret.
+const SECRET_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "cookie",
+];
+
+/// Why a request about the added servers was refused. The message never holds a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum McpError {
+    Invalid(String),
+    NotFound(String),
+    Limit,
+    Store,
+    Connect(String),
+    Denied(String),
+}
+
+impl McpError {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            McpError::Invalid(m) => m.clone(),
+            McpError::NotFound(name) => format!("there is no MCP server named “{name}”"),
+            McpError::Limit => format!("at most {MAX_USER_SERVERS} MCP servers can be added"),
+            McpError::Store => "Tamma couldn't save the MCP server settings".to_owned(),
+            McpError::Connect(m) => m.clone(),
+            McpError::Denied(m) => m.clone(),
+        }
+    }
+}
+
+fn invalid(m: impl Into<String>) -> McpError {
+    McpError::Invalid(m.into())
+}
+
+/// Where secret values are kept: one value per server and slot (`env:NAME`, `header:Name`,
+/// `oauth`). Phase 2 replaces the OS store with Tamma's secret references (#125) behind this
+/// same trait.
+pub(crate) trait SecretStore: Send + Sync + std::fmt::Debug {
+    fn get(&self, server: &str, slot: &str) -> Result<Option<Zeroizing<String>>, McpError>;
+    fn set(&self, server: &str, slot: &str, value: &str) -> Result<(), McpError>;
+    fn delete(&self, server: &str, slot: &str) -> Result<(), McpError>;
+}
+
+/// The OS credential store, scoped to this daemon's state root.
+#[derive(Debug)]
+pub(crate) struct OsSecrets {
+    scope: String,
+}
+
+impl OsSecrets {
+    pub(crate) fn for_state_root(root: &Path) -> Self {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
+        OsSecrets {
+            scope: digest[..16].to_owned(),
+        }
+    }
+
+    fn account(&self, server: &str, slot: &str) -> String {
+        format!("{}:{server}:{slot}", self.scope)
+    }
+}
+
+impl SecretStore for OsSecrets {
+    fn get(&self, server: &str, slot: &str) -> Result<Option<Zeroizing<String>>, McpError> {
+        crate::os_store::get(SECRET_SERVICE, &self.account(server, slot))
+            .map_err(|_| McpError::Store)
+    }
+    fn set(&self, server: &str, slot: &str, value: &str) -> Result<(), McpError> {
+        crate::os_store::set(SECRET_SERVICE, &self.account(server, slot), value)
+            .map_err(|_| McpError::Store)
+    }
+    fn delete(&self, server: &str, slot: &str) -> Result<(), McpError> {
+        crate::os_store::delete(SECRET_SERVICE, &self.account(server, slot))
+            .map_err(|_| McpError::Store)
+    }
+}
+
+/// Secrets in memory, for tests.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct MemorySecrets(Mutex<HashMap<(String, String), String>>);
+
+#[cfg(test)]
+impl SecretStore for MemorySecrets {
+    fn get(&self, server: &str, slot: &str) -> Result<Option<Zeroizing<String>>, McpError> {
+        Ok(lock(&self.0)
+            .get(&(server.to_owned(), slot.to_owned()))
+            .map(|v| Zeroizing::new(v.clone())))
+    }
+    fn set(&self, server: &str, slot: &str, value: &str) -> Result<(), McpError> {
+        lock(&self.0).insert((server.to_owned(), slot.to_owned()), value.to_owned());
+        Ok(())
+    }
+    fn delete(&self, server: &str, slot: &str) -> Result<(), McpError> {
+        lock(&self.0).remove(&(server.to_owned(), slot.to_owned()));
+        Ok(())
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// One environment variable or header: a plain value, or a secret kept by the [`SecretStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Slot {
+    Plain { value: String },
+    Secret,
+}
+
+/// How a server is reached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Transport {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, Slot>,
+    },
+    Http {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, Slot>,
+        #[serde(default)]
+        oauth: bool,
+    },
+    Sse {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, Slot>,
+        #[serde(default)]
+        oauth: bool,
+    },
+}
+
+impl Transport {
+    fn kind(&self) -> &'static str {
+        match self {
+            Transport::Stdio { .. } => "stdio",
+            Transport::Http { .. } => "http",
+            Transport::Sse { .. } => "sse",
+        }
+    }
+
+    fn slots(&self) -> Vec<String> {
+        match self {
+            Transport::Stdio { env, .. } => env
+                .iter()
+                .filter(|(_, s)| **s == Slot::Secret)
+                .map(|(k, _)| format!("env:{k}"))
+                .collect(),
+            Transport::Http { headers, .. } | Transport::Sse { headers, .. } => headers
+                .iter()
+                .filter(|(_, s)| **s == Slot::Secret)
+                .map(|(k, _)| format!("header:{}", k.to_ascii_lowercase()))
+                .collect(),
+        }
+    }
+
+    fn oauth(&self) -> bool {
+        matches!(
+            self,
+            Transport::Http { oauth: true, .. } | Transport::Sse { oauth: true, .. }
+        )
+    }
+}
+
+/// One added server as kept in the list. Holds no secret value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ServerRecord {
+    pub name: String,
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub transport: Transport,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ListFile {
+    version: u32,
+    servers: Vec<ServerRecord>,
+}
+
+/// A server name: 1-64 of `[A-Za-z0-9_-]`, and not `tamma`. Tool identities are
+/// `mcp__<server>__<tool>`, so a name never holds `__`.
+pub(crate) fn valid_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !name.contains("__")
+        && !name.starts_with('_')
+        && !name.ends_with('_')
+        && !name.eq_ignore_ascii_case(TAMMA)
+}
+
+/// Whether an environment variable name holds a credential.
+fn secret_env_name(name: &str) -> bool {
+    tamma_providers::launch_env::looks_like_credential(name)
+        || tamma_core::redact::is_sensitive_key(name)
+}
+
+/// Whether a header holds a credential.
+fn secret_header_name(name: &str) -> bool {
+    SECRET_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+        || tamma_core::redact::is_sensitive_key(name)
+        || tamma_providers::launch_env::looks_like_credential(&name.replace('-', "_"))
+}
+
+/// Secret values in hand, by slot (`env:NAME`, `header:name`).
+type SecretValues = Vec<(String, Zeroizing<String>)>;
+
+/// Each server of an imported file: its name, and its description or why it can't be used.
+type ImportEntries = Vec<(String, Result<Value, McpError>)>;
+
+/// A value given for a variable or header: the text, and whether the caller marked it secret.
+#[derive(Debug, Clone)]
+struct GivenValue {
+    value: Option<Zeroizing<String>>,
+    secret: Option<bool>,
+}
+
+fn given_value(v: &Value, what: &str) -> Result<GivenValue, McpError> {
+    match v {
+        Value::String(s) => Ok(GivenValue {
+            value: Some(Zeroizing::new(s.clone())),
+            secret: None,
+        }),
+        Value::Object(o) => Ok(GivenValue {
+            value: o
+                .get("value")
+                .and_then(Value::as_str)
+                .map(|s| Zeroizing::new(s.to_owned())),
+            secret: o.get("secret").and_then(Value::as_bool),
+        }),
+        _ => Err(invalid(format!("{what} must be text"))),
+    }
+}
+
+/// A server as the person (or an imported file) describes it, with the secret values still in
+/// hand. They go to the [`SecretStore`]; only [`ServerRecord`] is kept in the list.
+#[derive(Debug)]
+pub(crate) struct ServerInput {
+    record: ServerRecord,
+    /// Slot → value, for the secret values given.
+    secrets: Vec<(String, Zeroizing<String>)>,
+}
+
+fn take_slots(
+    raw: &Value,
+    max: usize,
+    what: &str,
+    is_secret: fn(&str) -> bool,
+    check: &dyn Fn(&str, &str, bool) -> Result<(), McpError>,
+    slot_of: fn(&str) -> String,
+    previous: Option<&BTreeMap<String, Slot>>,
+) -> Result<(BTreeMap<String, Slot>, SecretValues), McpError> {
+    let mut slots = BTreeMap::new();
+    let mut secrets = Vec::new();
+    let Some(map) = raw.as_object() else {
+        if raw.is_null() {
+            return Ok((slots, secrets));
+        }
+        return Err(invalid(format!(
+            "{what} must be an object of names and values"
+        )));
+    };
+    if map.len() > max {
+        return Err(invalid(format!("at most {max} {what}")));
+    }
+    for (name, v) in map {
+        let given = given_value(v, &format!("{what} {name}"))?;
+        let secret = given.secret.unwrap_or_else(|| is_secret(name));
+        match (secret, given.value) {
+            (true, Some(value)) if !value.is_empty() => {
+                check(name, &value, true)?;
+                secrets.push((slot_of(name), value));
+                slots.insert(name.clone(), Slot::Secret);
+            }
+            // A secret with no new value keeps the one already kept.
+            (true, _) => {
+                check(name, "x", true)?;
+                let kept = previous.and_then(|p| p.get(name)) == Some(&Slot::Secret);
+                if !kept {
+                    return Err(invalid(format!("enter a value for {name}")));
+                }
+                slots.insert(name.clone(), Slot::Secret);
+            }
+            (false, value) => {
+                let value = value.map(|v| v.to_string()).unwrap_or_default();
+                check(name, &value, false)?;
+                slots.insert(name.clone(), Slot::Plain { value });
+            }
+        }
+    }
+    Ok((slots, secrets))
+}
+
+fn check_env(name: &str, value: &str, secret: bool) -> Result<(), McpError> {
+    tamma_providers::env_secrets::check_name(name, secret).map_err(|e| invalid(e.message))?;
+    tamma_providers::env_secrets::check_value(name, value, secret).map_err(|e| invalid(e.message))
+}
+
+fn check_header(name: &str, value: &str, secret: bool) -> Result<(), McpError> {
+    mcp_remote::validate_header(name, value).map_err(|e| invalid(e.to_string()))?;
+    if !secret && secret_header_name(name) {
+        return Err(invalid(format!(
+            "{name} holds a credential, so it is kept as a secret"
+        )));
+    }
+    Ok(())
+}
+
+fn check_command(command: &str, args: &[String]) -> Result<(), McpError> {
+    if command.trim().is_empty() || command.len() > MAX_COMMAND_BYTES || command.contains('\0') {
+        return Err(invalid("enter the command that starts the server"));
+    }
+    if command.chars().any(|c| c.is_control()) {
+        return Err(invalid("the command has a character that can't be used"));
+    }
+    if args.len() > MAX_ARGS {
+        return Err(invalid(format!("at most {MAX_ARGS} arguments")));
+    }
+    if args
+        .iter()
+        .any(|a| a.len() > MAX_ARG_BYTES || a.contains('\0'))
+    {
+        return Err(invalid(
+            "an argument is too long or has a character that can't be used",
+        ));
+    }
+    // A key belongs in a secret variable: an argument is seen by every process on the computer.
+    if args.iter().any(|a| {
+        tamma_core::redact::redact(a) != *a || tamma_core::redact::redact_known_tokens(a) != *a
+    }) {
+        return Err(invalid(
+            "an argument looks like a key or password; put it in a secret variable instead",
+        ));
+    }
+    Ok(())
+}
+
+/// Reads one server's description from `raw` (`name`, `kind`, `command`/`args`/`env` or
+/// `url`/`headers`/`oauth`, `enabled`). `previous` is the server being changed, if any.
+pub(crate) fn parse_input(
+    raw: &Value,
+    previous: Option<&ServerRecord>,
+) -> Result<ServerInput, McpError> {
+    let name = raw["name"]
+        .as_str()
+        .map(str::trim)
+        .ok_or_else(|| invalid("enter a name for the server"))?
+        .to_owned();
+    if !valid_server_name(&name) {
+        return Err(invalid(
+            "a server name has 1-64 letters, digits, hyphens or single underscores, and can't be “tamma”",
+        ));
+    }
+    let kind = raw["kind"]
+        .as_str()
+        .or_else(|| raw["type"].as_str())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            if raw.get("command").is_some() {
+                Some("stdio".into())
+            } else if raw.get("url").is_some() {
+                Some("http".into())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            invalid("say whether the server is started by a command or reached at a URL")
+        })?;
+    let enabled = raw["enabled"]
+        .as_bool()
+        .unwrap_or_else(|| previous.is_none_or(|p| p.enabled));
+    let (transport, secrets) = match kind.as_str() {
+        "stdio" => {
+            let command = raw["command"].as_str().unwrap_or_default().to_owned();
+            let args: Vec<String> = match &raw["args"] {
+                Value::Null => Vec::new(),
+                Value::Array(a) => a
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| invalid("arguments must be text"))
+                    })
+                    .collect::<Result<_, _>>()?,
+                _ => return Err(invalid("arguments must be a list")),
+            };
+            check_command(&command, &args)?;
+            let prev_env = match previous.map(|p| &p.transport) {
+                Some(Transport::Stdio { env, .. }) => Some(env),
+                _ => None,
+            };
+            let (env, secrets) = take_slots(
+                &raw["env"],
+                MAX_ENV,
+                "environment variables",
+                secret_env_name,
+                &check_env,
+                |n| format!("env:{n}"),
+                prev_env,
+            )?;
+            (Transport::Stdio { command, args, env }, secrets)
+        }
+        "http" | "streamable-http" | "streamable_http" | "sse" => {
+            let url = raw["url"].as_str().unwrap_or_default().trim().to_owned();
+            mcp_remote::validate_url(&url).map_err(|e| invalid(e.to_string()))?;
+            let prev_headers = match previous.map(|p| &p.transport) {
+                Some(Transport::Http { headers, .. } | Transport::Sse { headers, .. }) => {
+                    Some(headers)
+                }
+                _ => None,
+            };
+            let (headers, secrets) = take_slots(
+                &raw["headers"],
+                MAX_HEADERS,
+                "headers",
+                secret_header_name,
+                &check_header,
+                |n| format!("header:{}", n.to_ascii_lowercase()),
+                prev_headers,
+            )?;
+            let oauth = raw["oauth"]
+                .as_bool()
+                .unwrap_or_else(|| previous.is_some_and(|p| p.transport.oauth()));
+            if oauth && !url.starts_with("https://") {
+                return Err(invalid("a browser sign-in needs an https:// address"));
+            }
+            let transport = if kind == "sse" {
+                Transport::Sse {
+                    url,
+                    headers,
+                    oauth,
+                }
+            } else {
+                Transport::Http {
+                    url,
+                    headers,
+                    oauth,
+                }
+            };
+            (transport, secrets)
+        }
+        other => {
+            return Err(invalid(format!(
+                "“{}” is not a server kind Tamma knows (stdio, http or sse)",
+                other.chars().take(32).collect::<String>()
+            )))
+        }
+    };
+    Ok(ServerInput {
+        record: ServerRecord {
+            name,
+            enabled,
+            transport,
+        },
+        secrets,
+    })
+}
+
+/// Reads `{"mcpServers": {...}}` (or the bare map) into server descriptions: a `command` is a
+/// stdio server; a `url` is remote (`sse` when `type` says so or the path ends in `/sse`).
+pub(crate) fn parse_import(doc: &Value) -> Result<ImportEntries, McpError> {
+    let map = doc
+        .get("mcpServers")
+        .or_else(|| doc.get("servers"))
+        .unwrap_or(doc)
+        .as_object()
+        .ok_or_else(|| invalid("the JSON has no “mcpServers” object"))?;
+    if map.is_empty() {
+        return Err(invalid("the JSON lists no servers"));
+    }
+    let mut out = Vec::new();
+    for (name, spec) in map {
+        let entry = (|| {
+            let o = spec
+                .as_object()
+                .ok_or_else(|| invalid("each server must be an object"))?;
+            let mut raw = json!({"name": name});
+            if let Some(command) = o.get("command") {
+                raw["kind"] = json!("stdio");
+                raw["command"] = command.clone();
+                raw["args"] = o.get("args").cloned().unwrap_or(Value::Null);
+                raw["env"] = o.get("env").cloned().unwrap_or(Value::Null);
+            } else if let Some(url) = o.get("url").or_else(|| o.get("serverUrl")) {
+                let ty = o
+                    .get("type")
+                    .or_else(|| o.get("transport"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let sse = ty == "sse"
+                    || (ty.is_empty()
+                        && url
+                            .as_str()
+                            .is_some_and(|u| u.trim_end_matches('/').ends_with("/sse")));
+                raw["kind"] = json!(if sse { "sse" } else { "http" });
+                raw["url"] = url.clone();
+                raw["headers"] = o.get("headers").cloned().unwrap_or(Value::Null);
+            } else {
+                return Err(invalid("a server needs a “command” or a “url”"));
+            }
+            if o.get("disabled").and_then(Value::as_bool) == Some(true) {
+                raw["enabled"] = json!(false);
+            }
+            Ok(raw)
+        })();
+        out.push((name.clone(), entry));
+    }
+    Ok(out)
+}
+
+/// What is known about a server's connection.
+#[derive(Debug, Clone, Default)]
+struct Health {
+    connected: bool,
+    tool_count: Option<usize>,
+    last_error: Option<String>,
+}
+
+enum Session {
+    Stdio(StdioMcpClient),
+    Remote(Box<RemoteMcpClient>),
+}
+
+/// A live connection and its tools.
+struct Connection {
+    session: Session,
+    tools: Option<Vec<McpTool>>,
+}
+
+/// An event about the added servers. Metadata only: names, kinds and outcomes.
+pub(crate) type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+/// Tamma's list of added servers and its connections to them.
+pub(crate) struct McpServers {
+    path: PathBuf,
+    root: PathBuf,
+    secrets: Arc<dyn SecretStore>,
+    http: Arc<dyn tamma_connectors::http::HttpTransport>,
+    list: Mutex<Vec<ServerRecord>>,
+    connections: Mutex<HashMap<String, Arc<Mutex<Option<Connection>>>>>,
+    health: Mutex<HashMap<String, Health>>,
+    sign_ins: Mutex<HashMap<String, remote_oauth::PendingSignIn>>,
+    events: Mutex<Option<EventSink>>,
+    stdio_limits: StdioLimits,
+    remote_limits: RemoteLimits,
+}
+
+impl std::fmt::Debug for McpServers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServers")
+            .field("servers", &lock(&self.list).len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The secret store's [`remote_oauth::TokenStore`] for one server.
+#[derive(Debug)]
+struct SlotTokens {
+    secrets: Arc<dyn SecretStore>,
+    server: String,
+}
+
+impl remote_oauth::TokenStore for SlotTokens {
+    fn load(&self) -> Result<Option<remote_oauth::StoredSignIn>, remote_oauth::SignInError> {
+        match self.secrets.get(&self.server, OAUTH_SLOT) {
+            Ok(Some(v)) => Ok(serde_json::from_str(&v).ok()),
+            Ok(None) => Ok(None),
+            Err(_) => Err(remote_oauth::SignInError::Store),
+        }
+    }
+    fn save(&self, sign_in: &remote_oauth::StoredSignIn) -> Result<(), remote_oauth::SignInError> {
+        let text = Zeroizing::new(
+            serde_json::to_string(sign_in).map_err(|_| remote_oauth::SignInError::Store)?,
+        );
+        self.secrets
+            .set(&self.server, OAUTH_SLOT, &text)
+            .map_err(|_| remote_oauth::SignInError::Store)
+    }
+    fn clear(&self) -> Result<(), remote_oauth::SignInError> {
+        self.secrets
+            .delete(&self.server, OAUTH_SLOT)
+            .map_err(|_| remote_oauth::SignInError::Store)
+    }
+}
+
+/// Text from a server, with credential-shaped substrings and the server's own secret values
+/// taken out.
+fn scrub_text(text: &str, known: &[Zeroizing<String>]) -> String {
+    let mut out = tamma_core::redact::redact(text);
+    for secret in known {
+        if secret.len() >= 4 && out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), "[REDACTED]");
+        }
+    }
+    out
+}
+
+/// A JSON value from a server, scrubbed string by string.
+fn scrub_value(v: &Value, known: &[Zeroizing<String>]) -> Value {
+    match v {
+        Value::String(s) => Value::String(scrub_text(s, known)),
+        Value::Array(a) => Value::Array(a.iter().map(|x| scrub_value(x, known)).collect()),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, x)| {
+                    if tamma_core::redact::is_sensitive_key(k) && x.is_string() {
+                        (k.clone(), json!("[REDACTED]"))
+                    } else {
+                        (k.clone(), scrub_value(x, known))
+                    }
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The reply given back to the agent: text items scrubbed and capped, others noted.
+fn reply_for_agent(result: &McpToolResult, known: &[Zeroizing<String>]) -> Value {
+    let mut content = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    for item in result.content.as_array().into_iter().flatten() {
+        match item.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                let text = scrub_text(item["text"].as_str().unwrap_or_default(), known);
+                let room = MAX_REPLY_BYTES.saturating_sub(used);
+                if text.len() > room {
+                    let mut cut = room;
+                    while cut > 0 && !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    content.push(json!({"type": "text", "text": &text[..cut]}));
+                    truncated = true;
+                    break;
+                }
+                used += text.len();
+                content.push(json!({"type": "text", "text": text}));
+            }
+            Some(kind) => content.push(json!({
+                "type": "text",
+                "text": format!("[{} content omitted]", kind.chars().take(32).collect::<String>()),
+            })),
+            None => {}
+        }
+    }
+    let mut out = json!({"content": content, "isError": result.is_error});
+    if let Some(structured) = &result.structured {
+        let scrubbed = scrub_value(structured, known);
+        if serde_json::to_vec(&scrubbed).map_or(0, |b| b.len()) + used <= MAX_REPLY_BYTES {
+            out["structuredContent"] = scrubbed;
+        } else {
+            truncated = true;
+        }
+    }
+    if truncated {
+        out["truncated"] = json!(true);
+    }
+    out
+}
+
+fn connect_error(e: McpClientError) -> McpError {
+    McpError::Connect(e.to_string())
+}
+
+fn remote_error(e: mcp_remote::RemoteError) -> McpError {
+    McpError::Connect(match e {
+        mcp_remote::RemoteError::Unauthorized => {
+            "the server needs a sign-in: connect it in Tamma's Settings".to_owned()
+        }
+        other => other.to_string(),
+    })
+}
+
+impl McpServers {
+    /// Opens the list kept under `root` (`<root>/mcp/servers.json`). A missing or unreadable
+    /// list is empty; it is never read from a harness's configuration.
+    pub(crate) fn open(
+        root: &Path,
+        secrets: Arc<dyn SecretStore>,
+        http: Arc<dyn tamma_connectors::http::HttpTransport>,
+    ) -> Self {
+        let path = root.join("mcp").join("servers.json");
+        let list = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ListFile>(&b).ok())
+            .map(|f| {
+                f.servers
+                    .into_iter()
+                    .filter(|s| valid_server_name(&s.name))
+                    .take(MAX_USER_SERVERS)
+                    .collect()
+            })
+            .unwrap_or_default();
+        McpServers {
+            path,
+            root: root.to_owned(),
+            secrets,
+            http,
+            list: Mutex::new(list),
+            connections: Mutex::default(),
+            health: Mutex::default(),
+            sign_ins: Mutex::default(),
+            events: Mutex::new(None),
+            stdio_limits: StdioLimits::default(),
+            remote_limits: RemoteLimits::default(),
+        }
+    }
+
+    /// The daemon's list under `root`, its secrets in the OS credential store, its events in
+    /// `store`.
+    pub(crate) fn for_state(store: &tamma_store::Store, root: &Path) -> Arc<Self> {
+        let servers = Self::open(
+            root,
+            Arc::new(OsSecrets::for_state_root(root)),
+            Arc::new(tamma_connectors::http::HttpsTransport::default()),
+        );
+        let store = store.clone();
+        servers.set_events(Arc::new(move |ty: &str, payload: Value| {
+            let server = payload["server"].as_str().unwrap_or_default().to_owned();
+            crate::ipc::record_event(&store, ty, payload, &[("mcpServer", server.as_str())]);
+        }));
+        Arc::new(servers)
+    }
+
+    /// Where events about the servers go.
+    pub(crate) fn set_events(&self, sink: EventSink) {
+        *lock(&self.events) = Some(sink);
+    }
+
+    fn event(&self, ty: &str, payload: Value) {
+        let sink = lock(&self.events).clone();
+        if let Some(sink) = sink {
+            sink(ty, payload);
+        }
+    }
+
+    fn save(&self, list: &[ServerRecord]) -> Result<(), McpError> {
+        let dir = tamma_core::private_dir::ensure_private_dir(&self.root, &["mcp"])
+            .map_err(|_| McpError::Store)?;
+        let body = serde_json::to_vec_pretty(&ListFile {
+            version: 1,
+            servers: list.to_vec(),
+        })
+        .map_err(|_| McpError::Store)?;
+        let tmp = dir.join(format!(
+            "servers.json.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
+            file.write_all(&body)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, &self.path)
+        };
+        write().map_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+            McpError::Store
+        })
+    }
+
+    fn record(&self, name: &str) -> Result<ServerRecord, McpError> {
+        lock(&self.list)
+            .iter()
+            .find(|s| s.name == name)
+            .cloned()
+            .ok_or_else(|| McpError::NotFound(name.chars().take(64).collect()))
+    }
+
+    /// Closes a server's connection (it is opened again on next use).
+    fn disconnect(&self, name: &str) {
+        lock(&self.connections).remove(name);
+        lock(&self.health).remove(name);
+    }
+
+    fn store_secrets(
+        &self,
+        name: &str,
+        secrets: &[(String, Zeroizing<String>)],
+    ) -> Result<(), McpError> {
+        for (slot, value) in secrets {
+            self.secrets.set(name, slot, value)?;
+        }
+        Ok(())
+    }
+
+    /// Removes the secrets of `slots` (and the sign-in when `oauth`).
+    fn forget_secrets(&self, name: &str, slots: &[String], oauth: bool) {
+        for slot in slots {
+            let _ = self.secrets.delete(name, slot);
+        }
+        if oauth {
+            let _ = self.secrets.delete(name, OAUTH_SLOT);
+        }
+    }
+
+    /// `mcp.servers.add`.
+    pub(crate) fn add(&self, raw: &Value) -> Result<Value, McpError> {
+        let input = parse_input(raw, None)?;
+        let name = input.record.name.clone();
+        {
+            let list = lock(&self.list);
+            if list.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+                return Err(invalid(format!("there is already a server named “{name}”")));
+            }
+            if list.len() >= MAX_USER_SERVERS {
+                return Err(McpError::Limit);
+            }
+        }
+        self.store_secrets(&name, &input.secrets)?;
+        let mut list = lock(&self.list);
+        list.push(input.record.clone());
+        if let Err(e) = self.save(&list) {
+            list.pop();
+            drop(list);
+            self.forget_secrets(&name, &input.record.transport.slots(), false);
+            return Err(e);
+        }
+        drop(list);
+        self.event(
+            "MCP.SERVER.ADDED",
+            json!({"server": name, "kind": input.record.transport.kind()}),
+        );
+        Ok(self.masked(&input.record))
+    }
+
+    /// `mcp.servers.update`: replaces a server's description; a secret given with no value
+    /// keeps the one kept.
+    pub(crate) fn update(&self, raw: &Value) -> Result<Value, McpError> {
+        let name = raw["name"].as_str().unwrap_or_default().trim().to_owned();
+        let previous = self.record(&name)?;
+        let input = parse_input(raw, Some(&previous))?;
+        self.store_secrets(&name, &input.secrets)?;
+        let kept: Vec<String> = input.record.transport.slots();
+        let dropped: Vec<String> = previous
+            .transport
+            .slots()
+            .into_iter()
+            .filter(|s| !kept.contains(s))
+            .collect();
+        {
+            let mut list = lock(&self.list);
+            let mut next = list.clone();
+            if let Some(slot) = next.iter_mut().find(|s| s.name == name) {
+                *slot = input.record.clone();
+            }
+            self.save(&next)?;
+            *list = next;
+        }
+        let oauth_dropped = previous.transport.oauth() && !input.record.transport.oauth();
+        self.forget_secrets(&name, &dropped, oauth_dropped);
+        self.disconnect(&name);
+        self.event(
+            "MCP.SERVER.UPDATED",
+            json!({"server": name, "kind": input.record.transport.kind()}),
+        );
+        Ok(self.masked(&input.record))
+    }
+
+    /// `mcp.servers.remove`: the server, its connection and its secrets.
+    pub(crate) fn remove(&self, name: &str) -> Result<Value, McpError> {
+        let previous = self.record(name)?;
+        {
+            let mut list = lock(&self.list);
+            let next: Vec<ServerRecord> = list.iter().filter(|s| s.name != name).cloned().collect();
+            self.save(&next)?;
+            *list = next;
+        }
+        self.disconnect(name);
+        if let Some(pending) = lock(&self.sign_ins).remove(name) {
+            pending.cancel();
+        }
+        self.forget_secrets(name, &previous.transport.slots(), true);
+        self.event("MCP.SERVER.REMOVED", json!({"server": name}));
+        Ok(json!({"removed": name}))
+    }
+
+    /// `mcp.servers.set_enabled`.
+    pub(crate) fn set_enabled(&self, name: &str, enabled: bool) -> Result<Value, McpError> {
+        let record = {
+            let mut list = lock(&self.list);
+            let mut next = list.clone();
+            let record = next
+                .iter_mut()
+                .find(|s| s.name == name)
+                .ok_or_else(|| McpError::NotFound(name.chars().take(64).collect()))?;
+            record.enabled = enabled;
+            let record = record.clone();
+            self.save(&next)?;
+            *list = next;
+            record
+        };
+        if !enabled {
+            self.disconnect(name);
+        }
+        self.event(
+            if enabled {
+                "MCP.SERVER.ENABLED"
+            } else {
+                "MCP.SERVER.DISABLED"
+            },
+            json!({"server": name}),
+        );
+        Ok(self.masked(&record))
+    }
+
+    /// `mcp.servers.import`: adds each server of a `{"mcpServers": {...}}` document. A server
+    /// that is invalid or already added is skipped, with the reason.
+    pub(crate) fn import(&self, raw: &Value) -> Result<Value, McpError> {
+        let doc = match &raw["json"] {
+            Value::String(text) => {
+                if text.len() > 1024 * 1024 {
+                    return Err(invalid("the JSON is too large"));
+                }
+                serde_json::from_str::<Value>(text)
+                    .map_err(|_| invalid("that is not valid JSON"))?
+            }
+            Value::Object(_) => raw["json"].clone(),
+            _ => raw.clone(),
+        };
+        let mut added = Vec::new();
+        let mut skipped = Vec::new();
+        for (name, entry) in parse_import(&doc)? {
+            let shown: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+            match entry.and_then(|raw| self.add(&raw)) {
+                Ok(server) => added.push(server),
+                Err(e) => skipped.push(json!({"name": shown, "reason": e.message()})),
+            }
+        }
+        Ok(json!({"added": added, "skipped": skipped}))
+    }
+
+    /// What Settings shows about a server: no secret value, ever.
+    fn masked(&self, record: &ServerRecord) -> Value {
+        let slots = |m: &BTreeMap<String, Slot>, prefix: &str| -> Vec<Value> {
+            m.iter()
+                .map(|(k, s)| match s {
+                    Slot::Plain { value } => json!({"name": k, "secret": false, "value": tamma_core::redact::redact(value)}),
+                    Slot::Secret => {
+                        let slot = if prefix == "header" {
+                            format!("header:{}", k.to_ascii_lowercase())
+                        } else {
+                            format!("{prefix}:{k}")
+                        };
+                        let set = self.secrets.get(&record.name, &slot).ok().flatten().is_some();
+                        json!({"name": k, "secret": true, "set": set})
+                    }
+                })
+                .collect()
+        };
+        let health = lock(&self.health)
+            .get(&record.name)
+            .cloned()
+            .unwrap_or_default();
+        let mut out = json!({
+            "name": record.name,
+            "kind": record.transport.kind(),
+            "enabled": record.enabled,
+            "connected": health.connected,
+            "tool_count": health.tool_count,
+            "last_error": health.last_error,
+        });
+        match &record.transport {
+            Transport::Stdio { command, args, env } => {
+                out["command"] = json!(command);
+                out["args"] = json!(args
+                    .iter()
+                    .map(|a| tamma_core::redact::redact(a))
+                    .collect::<Vec<_>>());
+                out["env"] = json!(slots(env, "env"));
+            }
+            Transport::Http {
+                url,
+                headers,
+                oauth,
+            }
+            | Transport::Sse {
+                url,
+                headers,
+                oauth,
+            } => {
+                out["url"] = json!(tamma_core::redact::redact(url));
+                out["headers"] = json!(slots(headers, "header"));
+                out["oauth"] = json!(oauth);
+                if *oauth {
+                    let signed_in = self
+                        .secrets
+                        .get(&record.name, OAUTH_SLOT)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    out["signed_in"] = json!(signed_in);
+                    if let Some(p) = lock(&self.sign_ins).get(&record.name) {
+                        out["sign_in"] = serde_json::to_value(p.phase()).unwrap_or(Value::Null);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `mcp.servers.list`: every server, masked (Tamma Desktop only).
+    pub(crate) fn list_masked(&self) -> Value {
+        let list = lock(&self.list).clone();
+        json!({
+            "servers": list.iter().map(|r| self.masked(r)).collect::<Vec<_>>(),
+            "max_servers": MAX_USER_SERVERS,
+        })
+    }
+
+    /// `mcp.list_servers`: the enabled servers as an agent may see them: name, kind, whether
+    /// connected and how many tools. Never a command, argument, variable, address or header.
+    pub(crate) fn list_for_agent(&self) -> Value {
+        let list = lock(&self.list).clone();
+        let health = lock(&self.health).clone();
+        let servers: Vec<Value> = list
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| {
+                let h = health.get(&r.name).cloned().unwrap_or_default();
+                json!({
+                    "name": r.name,
+                    "kind": r.transport.kind(),
+                    "enabled": true,
+                    "connected": h.connected,
+                    "tool_count": h.tool_count,
+                })
+            })
+            .collect();
+        json!({"servers": servers})
+    }
+
+    fn known_secrets(&self, record: &ServerRecord) -> Vec<Zeroizing<String>> {
+        let mut out: Vec<Zeroizing<String>> = record
+            .transport
+            .slots()
+            .iter()
+            .filter_map(|slot| self.secrets.get(&record.name, slot).ok().flatten())
+            .collect();
+        if record.transport.oauth() {
+            if let Ok(Some(raw)) = self.secrets.get(&record.name, OAUTH_SLOT) {
+                if let Ok(s) = serde_json::from_str::<remote_oauth::StoredSignIn>(&raw) {
+                    out.push(Zeroizing::new(s.access_token.clone()));
+                    if let Some(r) = &s.refresh_token {
+                        out.push(Zeroizing::new(r.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve_slots(
+        &self,
+        name: &str,
+        slots: &BTreeMap<String, Slot>,
+        slot_of: fn(&str) -> String,
+    ) -> Result<Vec<(String, Zeroizing<String>)>, McpError> {
+        let mut out = Vec::new();
+        for (k, s) in slots {
+            match s {
+                Slot::Plain { value } => out.push((k.clone(), Zeroizing::new(value.clone()))),
+                Slot::Secret => {
+                    let value = self.secrets.get(name, &slot_of(k))?.ok_or_else(|| {
+                        McpError::Connect(format!(
+                            "the secret {k} of this server is not set: enter it in Tamma's Settings"
+                        ))
+                    })?;
+                    out.push((k.clone(), value));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn open_session(&self, record: &ServerRecord) -> Result<Session, McpError> {
+        match &record.transport {
+            Transport::Stdio { command, args, env } => {
+                let env = self.resolve_slots(&record.name, env, |n| format!("env:{n}"))?;
+                let launch = StdioLaunch {
+                    command: command.clone(),
+                    args: args.clone(),
+                    env: env.into_iter().map(|(k, v)| (k, v.to_string())).collect(),
+                    cwd: None,
+                };
+                StdioMcpClient::start(&launch, self.stdio_limits)
+                    .map(Session::Stdio)
+                    .map_err(connect_error)
+            }
+            Transport::Http {
+                url,
+                headers,
+                oauth,
+            }
+            | Transport::Sse {
+                url,
+                headers,
+                oauth,
+            } => {
+                let headers = self
+                    .resolve_slots(&record.name, headers, |n| {
+                        format!("header:{}", n.to_ascii_lowercase())
+                    })?
+                    .into_iter()
+                    .map(|(k, v)| (k, v.to_string()))
+                    .collect();
+                let bearer: Option<Arc<dyn BearerSource>> = oauth.then(|| {
+                    Arc::new(remote_oauth::OAuthBearer::new(
+                        self.http.clone(),
+                        Arc::new(SlotTokens {
+                            secrets: self.secrets.clone(),
+                            server: record.name.clone(),
+                        }),
+                    )) as Arc<dyn BearerSource>
+                });
+                let kind = if matches!(record.transport, Transport::Sse { .. }) {
+                    RemoteKind::Sse
+                } else {
+                    RemoteKind::Http
+                };
+                RemoteMcpClient::connect(
+                    RemoteServer {
+                        url: url.clone(),
+                        kind,
+                        headers,
+                        bearer,
+                    },
+                    self.remote_limits,
+                )
+                .map(|c| Session::Remote(Box::new(c)))
+                .map_err(remote_error)
+            }
+        }
+    }
+
+    /// Runs `f` on the server's connection, opening it first. A connection that broke is
+    /// dropped, so the next use opens a new one.
+    fn with_connection<T>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&mut Connection) -> Result<T, (McpError, bool)>,
+    ) -> Result<T, McpError> {
+        let record = self.record(name)?;
+        if !record.enabled {
+            return Err(McpError::Denied(format!(
+                "the MCP server “{name}” is turned off in Tamma's Settings"
+            )));
+        }
+        let slot = lock(&self.connections)
+            .entry(name.to_owned())
+            .or_default()
+            .clone();
+        let mut guard = lock(&slot);
+        let broken = match guard.as_mut().map(|c| &mut c.session) {
+            Some(Session::Stdio(c)) => c.is_broken(),
+            Some(Session::Remote(c)) => c.is_broken(),
+            None => true,
+        };
+        if broken {
+            *guard = None;
+            match self.open_session(&record) {
+                Ok(session) => {
+                    *guard = Some(Connection {
+                        session,
+                        tools: None,
+                    })
+                }
+                Err(e) => {
+                    self.note(name, false, None, Some(e.message()));
+                    return Err(e);
+                }
+            }
+        }
+        let Some(conn) = guard.as_mut() else {
+            return Err(McpError::Connect("the server could not be reached".into()));
+        };
+        match f(conn) {
+            Ok(v) => {
+                let count = conn.tools.as_ref().map(Vec::len);
+                self.note(name, true, count, None);
+                Ok(v)
+            }
+            Err((e, drop_session)) => {
+                if drop_session {
+                    *guard = None;
+                }
+                self.note(name, !drop_session, None, Some(e.message()));
+                Err(e)
+            }
+        }
+    }
+
+    fn note(&self, name: &str, connected: bool, tools: Option<usize>, error: Option<String>) {
+        let mut health = lock(&self.health);
+        let h = health.entry(name.to_owned()).or_default();
+        h.connected = connected;
+        if tools.is_some() {
+            h.tool_count = tools;
+        }
+        h.last_error = error.map(|e| e.chars().take(300).collect());
+    }
+
+    fn tools_of(conn: &mut Connection) -> Result<Vec<McpTool>, (McpError, bool)> {
+        if let Some(t) = &conn.tools {
+            return Ok(t.clone());
+        }
+        let tools = match &mut conn.session {
+            Session::Stdio(c) => c.list_tools().map_err(|e| {
+                let usable = e.session_usable();
+                (connect_error(e), !usable)
+            })?,
+            Session::Remote(c) => c
+                .list_tools(MAX_TOOLS_PER_SERVER)
+                .map_err(|e| (remote_error(e), true))?
+                .iter()
+                .filter_map(mcp_client::parse_tool)
+                .collect(),
+        };
+        let tools: Vec<McpTool> = tools.into_iter().take(MAX_TOOLS_PER_SERVER).collect();
+        conn.tools = Some(tools.clone());
+        Ok(tools)
+    }
+
+    /// `mcp.list_tools`: one enabled server's tools, scrubbed.
+    pub(crate) fn list_tools(&self, name: &str) -> Result<Value, McpError> {
+        let record = self.record(name)?;
+        let known = self.known_secrets(&record);
+        let tools = self.with_connection(name, Self::tools_of)?;
+        let tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": scrub_text(&t.description, &known),
+                    "input_schema": scrub_value(&t.input_schema, &known),
+                    "annotations": scrub_value(&t.annotations, &known),
+                })
+            })
+            .collect();
+        Ok(json!({"server": name, "tools": tools}))
+    }
+
+    /// Whether `tool` is one the server lists (looked up before the call is decided, so a
+    /// call names a real tool).
+    pub(crate) fn has_tool(&self, name: &str, tool: &str) -> Result<bool, McpError> {
+        let tools = self.with_connection(name, Self::tools_of)?;
+        Ok(tools.iter().any(|t| t.name == tool))
+    }
+
+    /// Runs an already-approved call and returns the scrubbed reply. Records a metadata-only
+    /// event (server, tool, outcome, time).
+    pub(crate) fn call(
+        &self,
+        name: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> Result<Value, McpError> {
+        let record = self.record(name)?;
+        let known = self.known_secrets(&record);
+        let started = Instant::now();
+        let result = self.with_connection(name, |conn| match &mut conn.session {
+            Session::Stdio(c) => c.call_tool(tool, arguments, None).map_err(|e| {
+                let usable = e.session_usable();
+                (connect_error(e), !usable)
+            }),
+            Session::Remote(c) => c
+                .call_tool(tool, arguments.clone())
+                .map(|r| mcp_client::parse_tool_result(&r))
+                .map_err(|e| {
+                    let drop = !matches!(e, mcp_remote::RemoteError::Rpc { .. });
+                    (remote_error(e), drop)
+                }),
+        });
+        let outcome = match &result {
+            Ok(r) if r.is_error => "tool_error",
+            Ok(_) => "ok",
+            Err(_) => "failed",
+        };
+        self.event(
+            "MCP.TOOL.CALLED",
+            json!({
+                "server": name,
+                "tool": tool,
+                "outcome": outcome,
+                "duration_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            }),
+        );
+        result.map(|r| reply_for_agent(&r, &known))
+    }
+
+    /// Records a call the turn's approvals refused (metadata only).
+    pub(crate) fn note_denied(&self, name: &str, tool: &str) {
+        self.event(
+            "MCP.TOOL.CALLED",
+            json!({"server": name, "tool": tool, "outcome": "denied"}),
+        );
+    }
+
+    /// `mcp.servers.oauth.start`: opens a browser sign-in for a remote server and returns the
+    /// address to open.
+    pub(crate) fn oauth_start(&self, name: &str) -> Result<Value, McpError> {
+        let record = self.record(name)?;
+        let url = match &record.transport {
+            Transport::Http {
+                url, oauth: true, ..
+            }
+            | Transport::Sse {
+                url, oauth: true, ..
+            } => url.clone(),
+            _ => return Err(invalid("this server does not use a browser sign-in")),
+        };
+        if let Some(previous) = lock(&self.sign_ins).remove(name) {
+            previous.cancel();
+        }
+        let store = Arc::new(SlotTokens {
+            secrets: self.secrets.clone(),
+            server: name.to_owned(),
+        });
+        let pending = remote_oauth::start(self.http.clone(), &url, store, SIGN_IN_WINDOW)
+            .map_err(|e| McpError::Connect(e.message().replace("Juice", "The server")))?;
+        let open = pending.url.clone();
+        lock(&self.sign_ins).insert(name.to_owned(), pending);
+        self.disconnect(name);
+        self.event("MCP.OAUTH.STARTED", json!({"server": name}));
+        Ok(json!({"server": name, "url": open}))
+    }
+
+    /// `mcp.servers.oauth.cancel`.
+    pub(crate) fn oauth_cancel(&self, name: &str) -> Result<Value, McpError> {
+        self.record(name)?;
+        if let Some(pending) = lock(&self.sign_ins).remove(name) {
+            pending.cancel();
+        }
+        Ok(json!({"server": name, "cancelled": true}))
+    }
+
+    /// `mcp.servers.oauth.disconnect`: forgets the sign-in.
+    pub(crate) fn oauth_disconnect(&self, name: &str) -> Result<Value, McpError> {
+        self.record(name)?;
+        if let Some(pending) = lock(&self.sign_ins).remove(name) {
+            pending.cancel();
+        }
+        self.secrets.delete(name, OAUTH_SLOT)?;
+        self.disconnect(name);
+        self.event("MCP.OAUTH.DISCONNECTED", json!({"server": name}));
+        Ok(json!({"server": name, "signed_in": false}))
+    }
+}
+
+#[cfg(test)]
+#[path = "mcp_servers/tests.rs"]
+mod tests;

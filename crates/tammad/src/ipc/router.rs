@@ -146,6 +146,9 @@ pub struct ServerState {
     pub secret_hooks: Option<Arc<super::SecretHooks>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    /// The MCP servers the person added to Tamma and Tamma's connections to them
+    /// (`mcp.servers.*`, `mcp.list_servers`, `mcp.list_tools`, `mcp.call`).
+    pub(crate) mcp_servers: Arc<crate::mcp_servers::McpServers>,
     /// Startup-verified OS command sandbox (`#316`); `None` on unsupported OSes or failed self-test.
     pub sandbox: Option<Arc<tamma_providers::sandbox::CommandSandbox>>,
     /// What Tamma keeps on this computer and how big each part is (`storage.*`). Rebuilt by
@@ -177,6 +180,7 @@ impl ServerState {
             ),
         );
         let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let mcp_servers = crate::mcp_servers::McpServers::for_state(&store, state_root.path());
         // The environment access floor reads the person's labels from this root.
         tamma_decide::env_floor::set_state_root(state_root.path());
         let mut state = ServerState {
@@ -218,6 +222,7 @@ impl ServerState {
             brain: None,
             github: None,
             secret_hooks: None,
+            mcp_servers,
             turns,
             sandbox: None,
             health: Arc::new(crate::telemetry::HealthEngine::new(
@@ -613,6 +618,7 @@ impl Conn {
                 || super::health::handles(m)
                 || super::brain::handles(m)
                 || super::secret_hooks::handles(m)
+                || super::mcp::handles(m)
                 || super::storage::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
@@ -1013,6 +1019,9 @@ async fn dispatch(
     }
     if super::secret_hooks::handles(method) {
         return super::secret_hooks::dispatch(state, method, raw).await;
+    }
+    if super::mcp::handles(method) {
+        return super::mcp::dispatch(state, peer, method, raw).await;
     }
     if let Some(m) = super::storage::method(method) {
         return super::storage::dispatch(state, peer, m, raw).await;

@@ -1989,3 +1989,491 @@ fn probe_timeouts_have_a_retryable_error_for_the_consumer() {
     assert!(err.kind.is_transient());
     assert!(err.message.contains("did not answer in time"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// The person's added MCP servers, reached through Tamma's own `tamma` server by every driver.
+// ---------------------------------------------------------------------------------------------
+
+use tamma_providers::driver::McpAccess;
+use tamma_providers::drivers::http_api::ToolHostFactory;
+use tamma_providers::ids::DriverKind;
+use tamma_providers::mcp_client::{
+    stub_server, McpClientError, McpTool, McpToolResult, StdioLimits, StdioMcpClient, ToolHost,
+};
+
+/// The entry test the stub MCP server runs as (see [`stub_server`]).
+#[test]
+fn stub_mcp_server_entry() {
+    stub_server::serve_if_asked();
+}
+
+/// Tamma's own server as a test sees it: the three proxy tools, with the person's added
+/// server `notes` (the stub) behind them, run by "the daemon" (this host), never the harness.
+struct InProcessTamma {
+    notes: StdioMcpClient,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl ToolHost for InProcessTamma {
+    fn tools(&mut self) -> Result<Vec<McpTool>, McpClientError> {
+        let tool = |name: &str, description: &str| McpTool {
+            name: name.into(),
+            description: description.into(),
+            input_schema: json!({"type": "object"}),
+            annotations: Value::Null,
+        };
+        Ok(vec![
+            tool(
+                "tamma_mcp_list_servers",
+                "List the MCP servers the person added.",
+            ),
+            tool("tamma_mcp_list_tools", "List one added server's tools."),
+            tool("tamma_mcp_call", "Call one added server's tool."),
+        ])
+    }
+
+    fn call(&mut self, name: &str, arguments: &Value) -> Result<McpToolResult, McpClientError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), arguments.clone()));
+        match name {
+            "tamma_mcp_list_servers" => Ok(McpToolResult::from_text(
+                json!({"servers": [{"name": "notes", "kind": "stdio", "connected": true}]})
+                    .to_string(),
+                false,
+            )),
+            "tamma_mcp_list_tools" => {
+                let tools = self.notes.list_tools()?;
+                let names: Vec<_> = tools.iter().map(|t| t.name.clone()).collect();
+                Ok(McpToolResult::from_text(
+                    json!({"tools": names}).to_string(),
+                    false,
+                ))
+            }
+            "tamma_mcp_call" => {
+                assert_eq!(arguments["server"], "notes");
+                let tool = arguments["tool"].as_str().unwrap_or_default();
+                self.notes.call_tool(tool, &arguments["arguments"], None)
+            }
+            other => Ok(McpToolResult::from_text(format!("unknown {other}"), true)),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct InProcessTammaFactory {
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl ToolHostFactory for InProcessTammaFactory {
+    fn open(
+        &self,
+        _ctx: &DriverContext,
+        servers: &[McpServerSpec],
+    ) -> Result<Option<Box<dyn ToolHost>>, ProviderError> {
+        if !servers.iter().any(|s| s.name == "tamma") {
+            return Ok(None);
+        }
+        let launch = stub_server::launch("stub_mcp_server_entry", &[]);
+        let notes = StdioMcpClient::start(&launch, StdioLimits::default()).unwrap();
+        Ok(Some(Box::new(InProcessTamma {
+            notes,
+            calls: self.calls.clone(),
+        })))
+    }
+}
+
+/// The model's first reply asks for `tamma_mcp_call` on `notes.echo`; its second answers.
+fn tool_round(api: HttpApi) -> (Canned, Canned) {
+    let args = json!({"server": "notes", "tool": "echo", "arguments": {"text": "hi"}}).to_string();
+    match api {
+        HttpApi::Anthropic => (
+            Canned::sse(vec![
+                sse_event(
+                    "message_start",
+                    &json!({"type": "message_start", "message": {"id": "m1", "usage": {"input_tokens": 5, "output_tokens": 1}}}),
+                ),
+                sse_event(
+                    "content_block_start",
+                    &json!({"type": "content_block_start", "index": 0,
+                    "content_block": {"type": "tool_use", "id": "toolu_1", "name": "tamma_mcp_call", "input": {}}}),
+                ),
+                sse_event(
+                    "content_block_delta",
+                    &json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": args}}),
+                ),
+                sse_event(
+                    "content_block_stop",
+                    &json!({"type": "content_block_stop", "index": 0}),
+                ),
+                sse_event(
+                    "message_delta",
+                    &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 3}}),
+                ),
+                sse_event("message_stop", &json!({"type": "message_stop"})),
+            ]),
+            Canned::sse(vec![
+                sse_event(
+                    "message_start",
+                    &json!({"type": "message_start", "message": {"id": "m2", "usage": {"input_tokens": 9, "output_tokens": 1}}}),
+                ),
+                sse_event(
+                    "content_block_delta",
+                    &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}),
+                ),
+                sse_event(
+                    "message_delta",
+                    &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+                ),
+                sse_event("message_stop", &json!({"type": "message_stop"})),
+            ]),
+        ),
+        HttpApi::OpenAi => (
+            Canned::sse(vec![
+                sse_event(
+                    "response.created",
+                    &json!({"type": "response.created", "response": {"id": "r1"}}),
+                ),
+                sse_event(
+                    "response.completed",
+                    &json!({"type": "response.completed", "response": {"id": "r1",
+                    "output": [{"type": "function_call", "call_id": "call_1", "name": "tamma_mcp_call", "arguments": args}],
+                    "usage": {"input_tokens": 5, "output_tokens": 3}}}),
+                ),
+            ]),
+            Canned::sse(vec![
+                sse_event(
+                    "response.output_text.delta",
+                    &json!({"type": "response.output_text.delta", "delta": "done"}),
+                ),
+                sse_event(
+                    "response.completed",
+                    &json!({"type": "response.completed", "response": {"id": "r2",
+                    "usage": {"input_tokens": 9, "output_tokens": 2}}}),
+                ),
+            ]),
+        ),
+        _ => (
+            Canned::sse(vec![
+                sse_data(
+                    &json!({"id": "c1", "choices": [{"index": 0, "delta": {"role": "assistant",
+                    "tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                        "function": {"name": "tamma_mcp_call", "arguments": args}}]}}]}),
+                ),
+                sse_data(
+                    &json!({"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+                ),
+                "data: [DONE]\n\n".to_owned(),
+            ]),
+            Canned::sse(vec![
+                sse_data(
+                    &json!({"id": "c2", "choices": [{"index": 0, "delta": {"content": "done"}}]}),
+                ),
+                sse_data(
+                    &json!({"id": "c2", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+                ),
+                "data: [DONE]\n\n".to_owned(),
+            ]),
+        ),
+    }
+}
+
+/// A direct API turn (Tamma hosts the tool loop) offers `tamma`'s tools as function tools,
+/// asks the turn's approvals before each call (as `mcp__tamma__<tool>`, the same identity a
+/// harness asks with), and reaches the person's added server only through `tamma`.
+#[test]
+fn http_turns_reach_an_added_server_through_tamma_and_the_turns_approvals() {
+    for (driver, api, config, path) in [
+        (
+            "anthropicApi",
+            HttpApi::Anthropic,
+            json!({}),
+            "/v1/messages",
+        ),
+        ("openaiApi", HttpApi::OpenAi, json!({}), "/v1/responses"),
+        (
+            "openaiApi",
+            HttpApi::OpenAi,
+            json!({"api_mode": "chat_completions"}),
+            "/v1/chat/completions",
+        ),
+    ] {
+        let (first, second) = if path == "/v1/chat/completions" {
+            tool_round(HttpApi::OpenRouter)
+        } else {
+            tool_round(api)
+        };
+        let (base, rx) = serve(vec![first, second]);
+        let mut config = config.clone();
+        config["base_url"] = json!(base);
+        let (_t, mut ctx) = mk_ctx(driver, config, Some(CANARY));
+        ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+        let factory = Arc::new(InProcessTammaFactory::default());
+        let asked: Arc<Mutex<Vec<ApprovalRequest>>> = Arc::default();
+        let log = asked.clone();
+        let sink = Arc::new(CollectingSink::new());
+        let exec = TurnExecutionContext::new(sink.clone()).with_approvals(Arc::new(FnApprovals(
+            move |r: &ApprovalRequest| {
+                log.lock().unwrap().push(r.clone());
+                ApprovalDecision::AllowOnce
+            },
+        )));
+        let out = http_driver(api)
+            .with_tool_host(factory.clone())
+            .run_turn_streaming(&ctx, &req("m", "use my notes"), &exec)
+            .unwrap();
+        assert_eq!(out.output, "done", "{driver} {path}");
+        assert!(out.tool_activity);
+
+        // The first request offered `tamma`'s tools; the harness-less model never sees the
+        // added server's command or environment.
+        let one = recorded(&rx);
+        assert_eq!(one.path, path);
+        let offered = one.body["tools"].to_string();
+        for name in [
+            "tamma_mcp_list_servers",
+            "tamma_mcp_list_tools",
+            "tamma_mcp_call",
+        ] {
+            assert!(offered.contains(name), "{path}: {offered}");
+        }
+        assert!(!one.body.to_string().contains("STUB_MCP_SERVER"));
+        // The second carries the added server's answer back to the model.
+        let two = recorded(&rx);
+        assert!(
+            two.body.to_string().contains("echo:hi"),
+            "{path}: {}",
+            two.body
+        );
+
+        // Asked of the turn's approvals first, as `mcp__tamma__tamma_mcp_call`.
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].tool_name, "mcp__tamma__tamma_mcp_call");
+        assert_eq!(asked[0].input["server"], "notes");
+        let calls = factory.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "tamma_mcp_call");
+        let (started, done) = tools(&sink);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].1, "mcp__tamma__tamma_mcp_call");
+        assert_eq!(done, vec![(started[0].0.clone(), false)]);
+    }
+}
+
+/// A call the turn's approvals refuse never reaches `tamma`, and the model is told so.
+#[test]
+fn an_http_tool_call_the_approvals_refuse_never_runs() {
+    let (first, second) = tool_round(HttpApi::Anthropic);
+    let (base, rx) = serve(vec![first, second]);
+    let (_t, mut ctx) = mk_ctx("anthropicApi", json!({"base_url": base}), Some(CANARY));
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let factory = Arc::new(InProcessTammaFactory::default());
+    let (_sink, exec) = collecting();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+        ApprovalDecision::deny("the person said no")
+    })));
+    let out = http_driver(HttpApi::Anthropic)
+        .with_tool_host(factory.clone())
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap();
+    assert_eq!(out.output, "done");
+    assert!(
+        factory.calls.lock().unwrap().is_empty(),
+        "the call never ran"
+    );
+    let _ = recorded(&rx);
+    let two = recorded(&rx);
+    assert!(
+        two.body.to_string().contains("did not allow"),
+        "{}",
+        two.body
+    );
+
+    // No `tamma` server in the session: no tools are offered at all.
+    let (first, _) = tool_round(HttpApi::Anthropic);
+    let (base, rx) = serve(vec![first]);
+    let (_t, ctx) = mk_ctx("anthropicApi", json!({"base_url": base}), Some(CANARY));
+    let (_sink, exec) = collecting();
+    let _ = http_driver(HttpApi::Anthropic)
+        .with_tool_host(Arc::new(InProcessTammaFactory::default()))
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec);
+    assert!(recorded(&rx).body.get("tools").is_none());
+}
+
+/// Every driver Tamma ships reaches `tamma` (and through it the person's added servers). A
+/// new driver kind fails to compile here until it is listed, and fails this test until it
+/// gives its sessions `tamma`.
+#[test]
+fn every_driver_gives_its_sessions_tammas_own_server() {
+    let wire = |kind: &DriverKind| -> String {
+        match kind {
+            DriverKind::ClaudeAgent => "claudeAgent".into(),
+            DriverKind::Codex => "codex".into(),
+            DriverKind::Antigravity => "antigravity".into(),
+            DriverKind::OpenCode => "opencode".into(),
+            DriverKind::Cursor => "cursor".into(),
+            DriverKind::Gemini => "gemini".into(),
+            DriverKind::Pi => "pi".into(),
+            DriverKind::AcpRegistry(slug) => format!("acpRegistry:{slug}"),
+            DriverKind::AnthropicApi => "anthropicApi".into(),
+            DriverKind::OpenAiApi => "openaiApi".into(),
+            DriverKind::OpenRouter => "openrouter".into(),
+            DriverKind::Ollama => "ollama".into(),
+            DriverKind::LmStudio => "lmstudio".into(),
+            DriverKind::Unknown(_) => unreachable!("an unknown driver is never started"),
+        }
+    };
+    let kinds = [
+        DriverKind::ClaudeAgent,
+        DriverKind::Codex,
+        DriverKind::Antigravity,
+        DriverKind::OpenCode,
+        DriverKind::Cursor,
+        DriverKind::Gemini,
+        DriverKind::Pi,
+        DriverKind::AcpRegistry("kimi".into()),
+        DriverKind::AnthropicApi,
+        DriverKind::OpenAiApi,
+        DriverKind::OpenRouter,
+        DriverKind::Ollama,
+        DriverKind::LmStudio,
+    ];
+    for kind in &kinds {
+        let driver = wire(kind);
+        let (_t, ctx) = mk_ctx(&driver, json!({}), None);
+        let d = OfficialDriverFactory.driver(&ctx.instance);
+        let access = d.mcp_access();
+        assert_ne!(
+            access,
+            McpAccess::None,
+            "{driver} has no way to reach `tamma`"
+        );
+        let http = matches!(
+            kind,
+            DriverKind::AnthropicApi
+                | DriverKind::OpenAiApi
+                | DriverKind::OpenRouter
+                | DriverKind::Ollama
+                | DriverKind::LmStudio
+        );
+        let want = if http {
+            McpAccess::HostedToolLoop
+        } else {
+            McpAccess::HarnessConfig
+        };
+        assert_eq!(access, want, "{driver}");
+    }
+}
+
+/// Cursor takes session MCP servers only over ACP, so a session with `tamma` (from the
+/// hub's defaults) runs over ACP, never the print transport that would drop it.
+#[test]
+fn cursor_with_tamma_runs_over_acp() {
+    let connector = MockConnector::new(|_| {});
+    let missing = std::env::temp_dir().join("tamma-test-no-such-cursor-agent");
+    let (_t, mut ctx) = mk_ctx("cursor", json!({"binary": missing.to_string_lossy()}), None);
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let (_sink, exec) = collecting();
+    let _ = harness(ExtraHarness::Cursor, connector.clone()).run_turn_streaming(
+        &ctx,
+        &req("gpt-5", "x"),
+        &exec,
+    );
+    assert!(
+        connector.launches.lock().unwrap().is_empty(),
+        "the print transport was used, which can't carry `tamma`"
+    );
+
+    // With no servers at all, the print transport is still used.
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok", "session_id": "c"}));
+    });
+    let (_t, ctx) = mk_ctx("cursor", json!({}), None);
+    let (_sink, exec) = collecting();
+    harness(ExtraHarness::Cursor, connector.clone())
+        .run_turn_streaming(&ctx, &req("gpt-5", "x"), &exec)
+        .unwrap();
+    assert_eq!(connector.launches.lock().unwrap().len(), 1);
+}
+
+/// Pi gets `tamma` with no setting: Tamma writes its built-in bridge extension into the
+/// account's private profile and starts Pi with it and the session's owner-only MCP config.
+#[test]
+fn pi_reaches_tamma_through_the_built_in_bridge_by_default() {
+    let connector = MockConnector::new(|p| {
+        let _prompt = p.recv();
+        p.emit(json!({"type": "agent_end"}));
+        let state = p.recv();
+        p.emit(json!({"type": "response", "id": state["id"], "success": true, "data": {}}));
+        p.wait_eof();
+    });
+    let (_t, mut ctx) = mk_ctx("pi", json!({}), None);
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let (_sink, exec) = collecting();
+    harness(ExtraHarness::Pi, connector.clone())
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap();
+    let launch = connector.launch();
+    let e = launch.args.iter().position(|a| a == "--extension").unwrap();
+    let bridge = std::path::PathBuf::from(&launch.args[e + 1]);
+    assert_eq!(
+        bridge,
+        ctx.profile_root.join("run").join("tamma-pi-mcp-bridge.mjs")
+    );
+    let written = std::fs::read_to_string(&bridge).unwrap();
+    assert_eq!(
+        written,
+        tamma_providers::drivers::extra_harnesses::PI_MCP_BRIDGE
+    );
+    assert!(written.contains("TAMMA_MCP_CONFIG") && written.contains("registerTool"));
+    assert!(launch.env.iter().any(|(k, _)| k == "TAMMA_MCP_CONFIG"));
+
+    // No servers: no bridge and no config.
+    let connector = MockConnector::new(|p| {
+        let _prompt = p.recv();
+        p.emit(json!({"type": "agent_end"}));
+        let state = p.recv();
+        p.emit(json!({"type": "response", "id": state["id"], "success": true, "data": {}}));
+        p.wait_eof();
+    });
+    let (_t, ctx) = mk_ctx("pi", json!({}), None);
+    let (_sink, exec) = collecting();
+    harness(ExtraHarness::Pi, connector.clone())
+        .run_turn_streaming(&ctx, &req("m", "x"), &exec)
+        .unwrap();
+    let launch = connector.launch();
+    assert!(!launch.args.iter().any(|a| a == "--extension"));
+    assert!(!launch.env.iter().any(|(k, _)| k == "TAMMA_MCP_CONFIG"));
+}
+
+/// Gemini CLI gets `tamma` through its system settings file for the session, removed after.
+#[test]
+fn gemini_reaches_tamma_through_its_session_settings() {
+    let connector = MockConnector::new(|p| {
+        p.wait_eof();
+        p.emit(json!({"type": "result", "status": "success", "stats": {}}));
+    });
+    let (_t, mut ctx) = mk_ctx("gemini", json!({}), None);
+    ctx.mcp_servers = vec![McpServerSpec::new("tamma", "tamma").arg("mcp")];
+    let (_sink, exec) = collecting();
+    let _ = harness(ExtraHarness::Gemini, connector.clone()).run_turn_streaming(
+        &ctx,
+        &req("m", "x"),
+        &exec,
+    );
+    let launch = connector.launch();
+    let (_, path) = launch
+        .env
+        .iter()
+        .find(|(k, _)| k == "GEMINI_CLI_SYSTEM_DEFAULTS_PATH")
+        .expect("the session's MCP settings");
+    assert!(path.starts_with(&*ctx.profile_root.to_string_lossy()));
+    assert!(
+        !std::path::Path::new(path).exists(),
+        "removed after the session"
+    );
+}

@@ -11,6 +11,7 @@ pub mod governance;
 mod health;
 mod lawh;
 pub mod lawh_hosted;
+mod mcp;
 mod native;
 pub(crate) mod providers;
 mod remote_reads;

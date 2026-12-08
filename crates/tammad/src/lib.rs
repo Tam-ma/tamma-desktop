@@ -71,6 +71,7 @@ pub fn maybe_run_sandbox_subcommand() -> Option<i32> {
 
 mod decisions;
 mod juice_keychain;
+mod mcp_servers;
 pub use decisions::CODE_KEYCHAIN_UNAVAILABLE;
 #[cfg(target_os = "macos")]
 mod keychain_acl;

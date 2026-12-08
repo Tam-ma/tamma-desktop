@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 393 | 379 |
-| network | 102 | 102 |
-| durable_state | 658 | 261 |
-| **all** | **1156** | **742** |
+| fs_write | 400 | 386 |
+| network | 107 | 107 |
+| durable_state | 660 | 259 |
+| **all** | **1170** | **752** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -74,6 +74,7 @@ acts **Tamma itself** performs outside a turn.
 | `drivers/antigravity_errors.rs` | `open`: 1 durable_state | none |
 | `drivers/antigravity_login.rs` | `login_response`: 1 network; `owned_dir`: 1 fs_write; `parse_authorization_url`: 1 network; `sign_in`: 1 fs_write; `single`: 1 network; `windows_copy`: 3 fs_write | none |
 | `drivers/antigravity_skills.rs` | `copy_tree`: 2 fs_write; `remove_any`: 2 fs_write; `remove_previous_copies`: 1 fs_write; `share_one`: 8 fs_write; `write_manifest`: 1 fs_write | none |
+| `drivers/extra_harnesses.rs` | `builtin_pi_bridge`: 4 fs_write | none |
 | `drivers/http_api.rs` | `<module>`: 1 network; `auth_headers`: 1 network; `client`: 3 network; `is_loopback_url`: 1 network; `plan`: 1 network; `read_error_body`: 1 network; `transport_error`: 1 network; `validate_base_url`: 1 network | none |
 
 ## Turn sandbox: profile, launcher, scratch folder
@@ -173,7 +174,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `devruns/driver.rs` | `devrun_after`: 1 durable_state; `devrun_error`: 1 durable_state; `devruns_respond`: 1 durable_state; `devruns_retry`: 1 durable_state; `link_dependency_folders`: 3 fs_write; `restore_red_tests`: 4 fs_write | (event via helper), DEVRUN.RED.RESTORED, DEVRUN.RUN.ANSWERED, DEVRUN.RUN.RETRIED, DEVRUN.RUN.STALLED, IMPLEMENT.DEPS.PENDING [DEVRUN.AGENT.RECONCILE_REQUIRED, DEVRUN.AGENT.UNAVAILABLE, DEVRUN.CHILD.LOST, DEVRUN.CHILD.PROTOCOL, DEVRUN.CHILD.STOPPED, DEVRUN.HANDOFF.STALE, …] |
+| `devruns/driver.rs` | `devrun_after`: 1 durable_state; `devrun_error`: 1 durable_state; `devruns_answer`: 1 durable_state; `devruns_retry`: 1 durable_state; `link_dependency_folders`: 3 fs_write; `restore_red_tests`: 4 fs_write | (event via helper), DEVRUN.RED.RESTORED, DEVRUN.RUN.ANSWERED, DEVRUN.RUN.RETRIED, DEVRUN.RUN.STALLED, IMPLEMENT.DEPS.PENDING [DEVRUN.AGENT.RECONCILE_REQUIRED, DEVRUN.AGENT.UNAVAILABLE, DEVRUN.CHILD.LOST, DEVRUN.CHILD.PROTOCOL, DEVRUN.CHILD.STOPPED, DEVRUN.HANDOFF.STALE, …] |
 | `devruns/stages.rs` | `turn`: 2 fs_write | none |
 | `devruns/store.rs` | `add_doc`: 1 durable_state; `forget_token`: 1 durable_state; `insert`: 2 durable_state; `save`: 1 durable_state; `save_facts`: 1 durable_state | none |
 | `devruns/test_report.rs` | `save_full_output_non_unix`: 1 fs_write; `write_atomic_non_unix`: 6 fs_write | none |
@@ -190,7 +191,7 @@ acts **Tamma itself** performs outside a turn.
 | `design_snapshot.rs` | `acquire`: 2 fs_write; `clear_readonly`: 1 fs_write; `create_symlink`: 1 fs_write; `make_removable`: 1 fs_write; `remove_path`: 2 fs_write; `set_executable`: 1 fs_write; `write_entry`: 2 fs_write | none |
 | `design_tools.rs` | `save_design`: 4 fs_write | none |
 | `docs.rs` | `insert_document`: 4 durable_state; `set_state`: 2 durable_state | none [DOCUMENT.REGISTER.RECORDED, DOCUMENT.REVISION.EXISTS, DOCUMENT.VALIDATE.FAILED] |
-| `done_gates.rs` | `ask_person`: 2 durable_state; `hold`: 2 durable_state; `hold_for_orchestrator`: 1 durable_state; `release`: 1 durable_state; `resume`: 1 durable_state | (event via helper), WORKFLOW.RUN.NOT_DONE |
+| `done_gates.rs` | `ask_person`: 2 durable_state; `hold_advised`: 2 durable_state; `hold_for_orchestrator`: 1 durable_state; `release`: 1 durable_state; `resume`: 1 durable_state | (event via helper), WORKFLOW.RUN.NOT_DONE |
 | `engine.rs` | `apply_diff_verdict`: 1 durable_state; `auto_continue_stopped`: 1 durable_state; `close_reviewer_question`: 1 durable_state; `cloud_deliver`: 1 durable_state; `drive_cloud`: 1 durable_state; `drive_step`: 17 durable_state; `fail_workflow`: 3 durable_state; `finish_occurrence`: 1 durable_state; `implement_via_devrun`: 1 durable_state; `premerge_gate`: 4 durable_state; `release_stage_limits_wait`: 1 durable_state; `resume_cloud_backoff`: 1 durable_state; `resume_failed`: 3 durable_state; `revisit_implementation_tx`: 1 durable_state; `run_effect_for`: 2 durable_state; `save_stage_state`: 1 durable_state; `set_escalation_field`: 1 durable_state; `settle_diff_review`: 1 durable_state; `stage_started`: 1 durable_state; `start_completion_remediation`: 1 durable_state; `start_workflow`: 1 durable_state; `triage_failure`: 1 durable_state; `wait_for_limits`: 1 durable_state; `workflow_cancel`: 2 durable_state; `workflow_resume`: 5 durable_state | (event via helper), CHECKPOINT.CAPTURE.SUCCEEDED, EFFECT.DISPATCH.FAILED, LAWH.DECISION.LOCKED, SUBTHREAD.SPAWN.RECORDED, SUBTHREAD.STATUS.CHANGED, TASK.GATE.RESOLVED, WORKFLOW.ACCEPTANCE.REQUESTED, WORKFLOW.DEFINITION.UNKNOWN, WORKFLOW.EFFECT.COMPLETED, WORKFLOW.PREMERGE.CHECKED, WORKFLOW.RUN.CANCELLED, WORKFLOW.RUN.COMPLETED, WORKFLOW.RUN.ESCALATED, WORKFLOW.RUN.FAILED, WORKFLOW.RUN.FIXING, WORKFLOW.RUN.REJECTED, WORKFLOW.RUN.RESUMED, WORKFLOW.RUN.STARTED, WORKFLOW.RUN.WAITING, WORKFLOW.STAGE.COMPLETED, WORKFLOW.STAGE.FAILED, WORKFLOW.STAGE.STARTED, WORKFLOW.STATE.TERMINAL [IMPLEMENT.AGENT.FAILED, IMPLEMENT.BOUNDARY.VIOLATION, IMPLEMENT.DEPS.DECLINED, IMPLEMENT.DEPS.FAILED, IMPLEMENT.DEPS.PENDING, IMPLEMENT.GIT.FAILED, …] |
 | `events.rs` | `emit_keyed`: 1 durable_state; `mark_delivered`: 1 durable_state | (event via helper) |
 | `evidence.rs` | `fill`: 1 fs_write; `real_dir`: 1 fs_write; `remove_tree`: 5 fs_write; `seal`: 2 fs_write; `write_folder`: 3 fs_write | none |
@@ -204,6 +205,7 @@ acts **Tamma itself** performs outside a turn.
 | `net_hosts.rs` | `governance_hosts_clear`: 1 durable_state; `governance_hosts_grant`: 1 durable_state; `governance_hosts_revoke`: 1 durable_state; `open`: 1 durable_state; `record_caller_ask`: 3 durable_state | NET.CALLER_INFO.ASKED, NET.CALLER_INFO.CLEARED, NET.HOST.GRANTED, NET.HOST.REVOKED |
 | `orc.rs` | `begin_boot`: 1 durable_state; `ensure_orc`: 1 durable_state; `orc_approve_start`: 3 durable_state; `orc_boot`: 2 durable_state; `orc_chat_work`: 1 durable_state; `orc_dismiss_start`: 1 durable_state; `orc_project_chat_from`: 2 durable_state; `orc_steer_mirror`: 1 durable_state; `orc_tool`: 1 durable_state; `orc_turn`: 2 durable_state; `orc_wake`: 4 durable_state; `record_message`: 1 durable_state; `run_completed`: 1 durable_state; `run_not_done`: 1 durable_state; `start_replacing_cards`: 2 durable_state | (event via helper), ORC.MESSAGE.APPENDED, ORC.MESSAGE.SUBMITTED, ORC.MIGRATION.COMPLETED, ORC.PROJECT.RESTORED, ORC.START.DISMISSED, ORC.TOOL.APPROVAL_REQUIRED, ORC.TOOL.COMPLETED, ORC.TOOL.DENIED, ORC.TOOL.FAILED, SUBTHREAD.STEER.SUBMITTED [LIFECYCLE.PROVIDER.FAILED, ORC.START.BAD_ARGUMENTS, ORC.START.NO_FOLDER, ORC.TRIGGER.RECEIVED, ORC.WORK.NOT_STARTED, WORKFLOW.START.REQUIREMENTS_OPEN, …] |
 | `orc/agent.rs` | `record`: 1 durable_state | none |
+| `orc/asks.rs` | `answer_escalation`: 1 durable_state | LAWH.DECISION.LOCKED, TASK.GATE.RESOLVED |
 | `orc/peer.rs` | `dispatch_outbound_peer`: 1 durable_state; `orc_peer_receive`: 1 durable_state; `orc_peer_send`: 2 durable_state; `record_and_deliver_reply`: 1 durable_state; `save_inbound`: 1 durable_state; `save_outbound`: 1 durable_state | (event via helper) [ORC.PEER.APPROVAL_REQUIRED, ORC.PEER.QUEUED, ORC.PEER.RECEIVED, ORC.PEER.REJECTED, ORC.PEER.REPLIED, ORC.PEER.SENT, …] |
 | `orc/subthreads.rs` | `finish_side_quest`: 1 durable_state | (event via helper) [ORC.CONTEXT.READ, ORC.SIDE_QUEST.FINISHED, ORC.SIDE_QUEST.STARTED] |
 | `policy.rs` | `governance_dial_request`: 1 durable_state; `store_policy`: 1 durable_state | POLICY.DIAL.OUT_OF_RANGE, TASK.GATE.CANCELLED [POLICY.AUTONOMY.CHANGED, POLICY.GENERATION.CONFLICT, POLICY.TUTORIAL.COMPLETED] |
@@ -236,7 +238,7 @@ acts **Tamma itself** performs outside a turn.
 | `projects.rs` | `project_change`: 4 durable_state | PROJECT.REGISTRATION.RECORDED, PROJECT.REGISTRATION.REMOVED [PROJECT.GIT.INITIALIZED, PROJECT.JEV_REASONING.CHANGED] |
 | `prompts.rs` | `config_prompt_reset`: 1 fs_write; `config_prompt_set`: 2 fs_write; `write_atomic`: 4 fs_write | (event via helper) |
 | `service.rs` | `open`: 2 fs_write; `receipt_store`: 1 durable_state; `recover`: 4 durable_state | THREAD.ATTEMPT.INTERRUPTED |
-| `tree.rs` | `apply_steer`: 1 durable_state; `attach_orch`: 1 durable_state; `begin_attempt`: 4 durable_state; `cleanup_workspace`: 1 fs_write; `enqueue`: 1 durable_state; `fail`: 2 durable_state; `finish_attempt`: 8 durable_state; `interrupt`: 4 durable_state; `note_resume_blocked`: 1 durable_state; `notify_parent`: 2 durable_state; `process_wakes`: 3 durable_state; `record_completed_turn`: 3 durable_state; `record_outputs`: 3 durable_state; `set_state`: 1 durable_state; `settle_drained`: 1 durable_state; `thread_cancel`: 7 durable_state; `thread_create`: 1 durable_state; `thread_merge_back`: 2 durable_state; `thread_respond`: 2 durable_state | (event via helper), SUBTHREAD.OUTPUT.APPENDED, SUBTHREAD.STATUS.CHANGED, SUBTHREAD.STEER.REPLIED, SUBTHREAD.STEER.SUBMITTED, THREAD.APPROVAL.RESOLVED, THREAD.ATTEMPT.FENCED, THREAD.ATTEMPT.STARTED, THREAD.ATTEMPT.SUPERSEDED, THREAD.ATTEMPT.SUSPENDED, THREAD.CANCEL.REQUESTED, THREAD.CANCEL.SETTLED, THREAD.CHILD.SIGNALLED, THREAD.CREATE.COMMITTED, THREAD.INTERVENTION.MIRRORED, THREAD.MESSAGE.DELIVERED, THREAD.PARENT.WOKEN, THREAD.RESUME.BLOCKED, THREAD.STATE.CHANGED, THREAD.STEER.APPLIED, THREAD.TRANSFER.COMMITTED, THREAD.TURN.COMPLETED [CHECKPOINT.CAPTURE.SUCCEEDED, THREAD.MESSAGE.QUEUED, THREAD.PROVIDER.SWITCHED] |
+| `tree.rs` | `apply_steer`: 1 durable_state; `attach_orch`: 1 durable_state; `begin_attempt`: 5 durable_state; `cleanup_workspace`: 1 fs_write; `enqueue`: 1 durable_state; `fail`: 2 durable_state; `finish_attempt`: 8 durable_state; `interrupt`: 4 durable_state; `note_resume_blocked`: 1 durable_state; `notify_parent`: 2 durable_state; `process_wakes`: 3 durable_state; `record_completed_turn`: 3 durable_state; `record_outputs`: 3 durable_state; `set_state`: 1 durable_state; `settle_drained`: 1 durable_state; `thread_cancel`: 7 durable_state; `thread_create`: 1 durable_state; `thread_merge_back`: 2 durable_state; `thread_respond`: 2 durable_state | (event via helper), SUBTHREAD.OUTPUT.APPENDED, SUBTHREAD.STATUS.CHANGED, SUBTHREAD.STEER.REPLIED, SUBTHREAD.STEER.SUBMITTED, THREAD.APPROVAL.RESOLVED, THREAD.ATTEMPT.FENCED, THREAD.ATTEMPT.STARTED, THREAD.ATTEMPT.SUPERSEDED, THREAD.ATTEMPT.SUSPENDED, THREAD.CANCEL.REQUESTED, THREAD.CANCEL.SETTLED, THREAD.CHILD.SIGNALLED, THREAD.CREATE.COMMITTED, THREAD.INTERVENTION.MIRRORED, THREAD.MESSAGE.DELIVERED, THREAD.PARENT.WOKEN, THREAD.RESUME.BLOCKED, THREAD.STATE.CHANGED, THREAD.STEER.APPLIED, THREAD.TRANSFER.COMMITTED, THREAD.TURN.COMPLETED [CHECKPOINT.CAPTURE.SUCCEEDED, THREAD.MESSAGE.QUEUED, THREAD.PROVIDER.SWITCHED] |
 
 ## Connectors and plugins (forge, publish, vault, cache)
 
@@ -250,6 +252,7 @@ acts **Tamma itself** performs outside a turn.
 | `http/https.rs` | `<module>`: 2 network; `builder`: 1 network; `loopback_fixture`: 2 network | none |
 | `juice/oauth.rs` | `<module>`: 1 network; `form`: 1 network | none |
 | `juice/outcome.rs` | `is_juice_https`: 1 network | none |
+| `mcp_remote/mod.rs` | `<module>`: 2 network; `map_send_error`: 1 network; `with_headers`: 2 network | none |
 | `service/accounts.rs` | `account_bind`: 3 durable_state; `account_remove`: 4 durable_state | CONNECTOR.ACCOUNT.CHANGED |
 | `service/forge.rs` | `create_one_pr`: 2 durable_state; `ingest_checks`: 1 durable_state; `merge_one`: 1 durable_state; `reconcile_outbox_row`: 6 durable_state; `upsert_pr`: 1 durable_state | (event via helper), PR.LINK.CHANGED, PR.MERGE.SETTLED, PR.READINESS.CHANGED [CI.ATTEMPT.CHANGED, CI.RERUN.REQUESTED, CONNECTOR.SYNC.COMMITTED, PR.REPLY.POSTED, PR.REVIEW.POSTED] |
 | `service/linear.rs` | `ingest_node`: 1 durable_state | none [CONNECTOR.SYNC.COMMITTED, TASK.ISSUE.SYNCED, TRACKER.LINEAR.PAGE_COMMITTED, TRACKER.MUTATION.SETTLED] |
@@ -362,6 +365,7 @@ acts **Tamma itself** performs outside a turn.
 | `ipc/transport.rs` | `accept`: 1 network; `bind`: 2 fs_write, 2 network; `cleanup`: 1 fs_write; `connect`: 2 network | none |
 | `lock.rs` | `open_private`: 1 fs_write; `publish`: 2 fs_write; `release`: 1 fs_write | none |
 | `logging.rs` | `open_log`: 2 fs_write | none |
+| `mcp_servers.rs` | `save`: 3 fs_write | none [MCP.OAUTH.DISCONNECTED, MCP.OAUTH.STARTED, MCP.SERVER.ADDED, MCP.SERVER.DISABLED, MCP.SERVER.ENABLED, MCP.SERVER.REMOVED, …] |
 | `parent_watch.rs` | `unpublish_own_pid`: 1 fs_write | none |
 | `storage/walk.rs` | `remove_item`: 3 fs_write; `truncate_log`: 1 fs_write | (event via helper) |
 

@@ -154,6 +154,11 @@ pub fn resolve_tamma_cli(
 ///
 /// Same argv as `tamma_mcp::tamma_mcp_spec` (which depends on this crate, so it cannot be
 /// reused here): attach-only (`--no-bootstrap`), all read-only tools.
+///
+/// This is the only MCP server a harness is given. The person's added MCP servers are never
+/// injected: the agent reaches them through this server's `tamma_mcp_list_servers`,
+/// `tamma_mcp_list_tools` and `tamma_mcp_call` tools, and the daemon runs them
+/// (`crate::mcp_servers`).
 pub fn tamma_mcp_spec(
     cli: &std::path::Path,
     root: &StateRoot,

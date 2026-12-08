@@ -19,6 +19,15 @@
 //!   embedded user info. Local engines default to loopback; health never probes the network
 //!   unless the endpoint is loopback **and** `config.health_probe = true`.
 //!
+//! Tools: a direct API has no harness, so Tamma hosts the tool loop. When the session has
+//! Tamma's own `tamma` MCP server, its tools are offered to the model as function tools in the
+//! dialect's shape (Messages `tools`, Responses `function` tools, Chat Completions / Ollama
+//! `function` tools); each call the model makes is first decided by the turn's approvals as
+//! `mcp__tamma__<tool>`, exactly as a harness's call is, then run by the `tamma` server, and
+//! its result goes back to the model. The person's added MCP servers are reached only through
+//! `tamma`'s `tamma_mcp_*` tools. The loop is bounded by the turn's `max_turns` (or
+//! [`MAX_TOOL_ROUNDS`]); the last request offers no tools, so the model must answer.
+//!
 //! The driver contract is blocking, so each call runs its own single-threaded Tokio runtime on a
 //! scoped worker thread (safe to call from inside or outside an existing runtime).
 
@@ -37,6 +46,10 @@ use crate::driver::{
 };
 use crate::drivers::harness::classify_text;
 use crate::ids::DriverKind;
+use crate::mcp_client::{
+    McpClientError, McpTool, McpToolResult, StdioLaunch, StdioLimits, StdioMcpClient, ToolHost,
+};
+use crate::mcp_config::{merge_servers, validate_servers};
 use crate::usage::{UsageSnapshot, WindowKind};
 
 /// Largest single SSE event / NDJSON line accepted from an endpoint.
@@ -236,6 +249,7 @@ impl std::fmt::Debug for Plan {
 pub struct HttpApiDriver {
     api: HttpApi,
     limits: HttpLimits,
+    tools: std::sync::Arc<dyn ToolHostFactory>,
 }
 
 impl HttpApiDriver {
@@ -243,7 +257,14 @@ impl HttpApiDriver {
         HttpApiDriver {
             api,
             limits: HttpLimits::default(),
+            tools: std::sync::Arc::new(TammaStdioTools),
         }
+    }
+
+    /// Where the turn's tools come from (tests use an in-process host).
+    pub fn with_tool_host(mut self, tools: std::sync::Arc<dyn ToolHostFactory>) -> Self {
+        self.tools = tools;
+        self
     }
 
     /// The adapter for `kind`, when it is an HTTP driver.
@@ -306,10 +327,10 @@ impl HttpApiDriver {
             .map_or_else(|| req.input.clone(), |h| h.framed_prompt(&req.input))
     }
 
-    /// Turn restrictions on a direct API call. The request body never carries a `tools`
-    /// payload, so the call is exactly one model completion with no tool execution: an empty
-    /// allowlist and any `max_turns >= 1` are enforced by construction. A non-empty allowlist
-    /// names harness tools this transport can neither run nor restrict, so it fails closed.
+    /// Turn restrictions on a direct API call. Tamma hosts the tool loop itself: an empty
+    /// allowlist offers no tools (one completion), `max_turns` bounds the model requests (the
+    /// last one is offered no tools, so the model must answer). A non-empty allowlist names
+    /// harness tools this transport can neither run nor restrict, so it fails closed.
     fn check_restrictions(req: &TurnRequest) -> Result<(), ProviderError> {
         crate::driver::validate_restrictions(req.allowed_tools.as_deref(), req.max_turns)?;
         if req.allowed_tools.as_ref().is_some_and(|t| !t.is_empty()) {
@@ -1134,9 +1155,32 @@ struct Acc {
     done: bool,
     reported: crate::driver::UsageReported,
     model: Option<String>,
+    /// Tool calls the model asked for, by their place in the reply.
+    calls: std::collections::BTreeMap<u64, ToolCall>,
+}
+
+/// One function call the model asked for: its id, the tool's name and its arguments as the
+/// JSON text the model wrote.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ToolCall {
+    id: String,
+    name: String,
+    arguments: String,
 }
 
 impl Acc {
+    fn call_at(&mut self, index: u64) -> &mut ToolCall {
+        self.calls.entry(index).or_default()
+    }
+
+    fn tool_calls(&self) -> Vec<ToolCall> {
+        self.calls
+            .values()
+            .filter(|c| !c.name.is_empty())
+            .cloned()
+            .collect()
+    }
+
     fn text(&mut self, sink: &dyn TurnEventSink, t: &str) {
         if t.is_empty() {
             return;
@@ -1205,10 +1249,31 @@ fn decode_anthropic(
                 acc.anthropic_usage(u);
             }
         }
+        "content_block_start" => {
+            if str_at(v, "/content_block/type") == Some("tool_use") {
+                let index = u64_at(v, "/index").unwrap_or(0);
+                let call = acc.call_at(index);
+                call.id = str_at(v, "/content_block/id")
+                    .unwrap_or_default()
+                    .to_owned();
+                call.name = str_at(v, "/content_block/name")
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+        }
         "content_block_delta" => match str_at(v, "/delta/type") {
             Some("text_delta") => acc.text(sink, str_at(v, "/delta/text").unwrap_or_default()),
             Some("thinking_delta") => {
                 Acc::thinking(sink, str_at(v, "/delta/thinking").unwrap_or_default());
+            }
+            Some("input_json_delta") => {
+                let index = u64_at(v, "/index").unwrap_or(0);
+                let part = str_at(v, "/delta/partial_json")
+                    .unwrap_or_default()
+                    .to_owned();
+                if acc.calls.contains_key(&index) {
+                    acc.call_at(index).arguments.push_str(&part);
+                }
             }
             _ => {}
         },
@@ -1281,6 +1346,18 @@ fn decode_responses(
                 let text = responses_output_text(response);
                 acc.text(sink, &text);
             }
+            let calls = response
+                .get("output")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|i| str_at(i, "/type") == Some("function_call"));
+            for (n, item) in calls.enumerate() {
+                let call = acc.call_at(n as u64);
+                call.id = str_at(item, "/call_id").unwrap_or_default().to_owned();
+                call.name = str_at(item, "/name").unwrap_or_default().to_owned();
+                call.arguments = str_at(item, "/arguments").unwrap_or_default().to_owned();
+            }
             acc.done = true;
         }
         "response.failed" => {
@@ -1331,6 +1408,24 @@ fn decode_chat(acc: &mut Acc, v: &Value, sink: &dyn TurnEventSink) -> Result<(),
         if let Some(t) = str_at(delta, "/content") {
             acc.text(sink, t);
         }
+        for (n, tc) in delta
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let index = u64_at(tc, "/index").unwrap_or(n as u64);
+            let call = acc.call_at(index);
+            if let Some(id) = str_at(tc, "/id").filter(|i| !i.is_empty()) {
+                call.id = id.to_owned();
+            }
+            if let Some(name) = str_at(tc, "/function/name").filter(|n| !n.is_empty()) {
+                call.name = name.to_owned();
+            }
+            call.arguments
+                .push_str(str_at(tc, "/function/arguments").unwrap_or_default());
+        }
         if choice.get("finish_reason").is_some_and(|f| !f.is_null()) {
             acc.done = true;
         }
@@ -1358,6 +1453,24 @@ fn decode_ollama(acc: &mut Acc, v: &Value, sink: &dyn TurnEventSink) -> Result<(
     }
     if let Some(t) = str_at(v, "/message/content") {
         acc.text(sink, t);
+    }
+    for tc in v
+        .pointer("/message/tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let index = acc.calls.len() as u64;
+        let call = acc.call_at(index);
+        call.id = format!("call_{index}");
+        call.name = str_at(tc, "/function/name").unwrap_or_default().to_owned();
+        call.arguments = tc
+            .pointer("/function/arguments")
+            .map(|a| match a {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
     }
     if v.get("done").and_then(Value::as_bool) == Some(true) {
         acc.usage = TokenUsage {
@@ -1475,7 +1588,7 @@ async fn stream_turn(
     sink: &dyn TurnEventSink,
     control: &TurnControl,
     limits: HttpLimits,
-) -> Result<TurnOutcome, ProviderError> {
+) -> Result<(TurnOutcome, Vec<ToolCall>), ProviderError> {
     let deadline = tokio::time::Instant::now() + limits.turn_timeout;
     let client = client(limits)?;
     let model = requested_model(&plan);
@@ -1543,8 +1656,8 @@ async fn stream_turn(
         )
         .uncertain());
     }
-    sink.on_event(TurnEvent::UsageUpdated(acc.usage));
-    Ok(TurnOutcome {
+    let calls = acc.tool_calls();
+    let outcome = TurnOutcome {
         output: acc.text,
         native_thread_id: None,
         usage: acc.usage,
@@ -1554,10 +1667,388 @@ async fn stream_turn(
         model: acc.model,
         usage_reported: Some(acc.reported),
         usage_from_session_log: false,
-        // One HTTP completion per turn.
+        // One HTTP completion; the tool loop counts its own.
         single_request: true,
         tool_activity: false,
-    })
+    };
+    Ok((outcome, calls))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tamma's own tool loop.
+// ---------------------------------------------------------------------------------------------
+
+/// The most model requests one turn makes when the turn names no `max_turns`.
+pub const MAX_TOOL_ROUNDS: u16 = 24;
+/// The most tool calls one model reply may ask for.
+const MAX_CALLS_PER_REPLY: usize = 16;
+/// The longest tool result handed back to the model.
+const MAX_TOOL_RESULT: usize = 64 * 1024;
+/// The prefix of a `tamma` tool's identity, as every harness names it.
+pub const TAMMA_TOOL_PREFIX: &str = "mcp__tamma__";
+
+/// Opens the tools a direct API turn may use: Tamma's own `tamma` MCP server, through which
+/// the model lists and calls the person's added MCP servers.
+pub trait ToolHostFactory: Send + Sync + std::fmt::Debug {
+    /// `servers` are the turn's MCP servers (the context's and the turn's, merged). `None`
+    /// when none of them is Tamma's.
+    fn open(
+        &self,
+        ctx: &DriverContext,
+        servers: &[crate::driver::McpServerSpec],
+    ) -> Result<Option<Box<dyn ToolHost>>, ProviderError>;
+}
+
+/// Starts the turn's `tamma` MCP server (`tamma mcp`, attach-only) over stdio. Its agent and
+/// turn credentials travel in an owner-only file in the account's private profile, never on
+/// its command line.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TammaStdioTools;
+
+/// A live `tamma` session and the private file its credentials are in.
+struct TammaSession {
+    client: StdioMcpClient,
+    _config: Option<crate::mcp_config::McpConfigFile>,
+}
+
+impl ToolHost for TammaSession {
+    fn tools(&mut self) -> Result<Vec<McpTool>, McpClientError> {
+        self.client.list_tools()
+    }
+    fn call(&mut self, name: &str, arguments: &Value) -> Result<McpToolResult, McpClientError> {
+        self.client.call_tool(name, arguments, None)
+    }
+}
+
+impl ToolHostFactory for TammaStdioTools {
+    fn open(
+        &self,
+        ctx: &DriverContext,
+        servers: &[crate::driver::McpServerSpec],
+    ) -> Result<Option<Box<dyn ToolHost>>, ProviderError> {
+        let Some(spec) = servers.iter().find(|s| s.name == "tamma") else {
+            return Ok(None);
+        };
+        let mut one = [spec.clone()];
+        let config = crate::mcp_config::private_agent_config(&ctx.profile_root, &mut one)?;
+        let [spec] = one;
+        let launch = StdioLaunch {
+            command: spec.command,
+            args: spec.args,
+            env: spec.env,
+            cwd: ctx.cwd.clone(),
+        };
+        let client = StdioMcpClient::start(&launch, StdioLimits::default()).map_err(|e| {
+            ProviderError::new(
+                ErrorKind::Unavailable,
+                format!("cannot reach Tamma's own tools: {e}"),
+            )
+        })?;
+        Ok(Some(Box::new(TammaSession {
+            client,
+            _config: config,
+        })))
+    }
+}
+
+/// The function tools offered to the model, in the dialect's shape.
+fn tools_payload(dialect: Dialect, tools: &[McpTool]) -> Value {
+    let one = |t: &McpTool| match dialect {
+        Dialect::Anthropic => json!({
+            "name": t.name, "description": t.description, "input_schema": t.input_schema,
+        }),
+        Dialect::Responses => json!({
+            "type": "function", "name": t.name, "description": t.description,
+            "parameters": t.input_schema,
+        }),
+        Dialect::Chat | Dialect::Ollama => json!({
+            "type": "function",
+            "function": {"name": t.name, "description": t.description, "parameters": t.input_schema},
+        }),
+    };
+    Value::Array(tools.iter().map(one).collect())
+}
+
+/// The arguments the model wrote, as an object (`{}` for none). `Err` for text that is not a
+/// JSON object.
+fn call_arguments(raw: &str) -> Result<Value, ()> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        _ => Err(()),
+    }
+}
+
+/// The conversation so far, in the dialect's own shape: the person's prompt first, then each
+/// round's assistant reply and tool results.
+#[derive(Debug)]
+struct Conversation {
+    dialect: Dialect,
+    items: Vec<Value>,
+}
+
+impl Conversation {
+    fn new(dialect: Dialect, prompt: &str) -> Self {
+        Conversation {
+            dialect,
+            items: vec![json!({"role": "user", "content": prompt})],
+        }
+    }
+
+    /// Appends the model's reply that asked for `calls` and what each call returned.
+    fn push_round(&mut self, text: &str, calls: &[ToolCall], results: &[(String, bool)]) {
+        match self.dialect {
+            Dialect::Anthropic => {
+                let mut content = Vec::new();
+                if !text.is_empty() {
+                    content.push(json!({"type": "text", "text": text}));
+                }
+                for c in calls {
+                    content.push(json!({
+                        "type": "tool_use", "id": c.id, "name": c.name,
+                        "input": call_arguments(&c.arguments).unwrap_or_else(|()| json!({})),
+                    }));
+                }
+                self.items
+                    .push(json!({"role": "assistant", "content": content}));
+                let outputs = calls
+                    .iter()
+                    .zip(results)
+                    .map(|(c, (out, err))| {
+                        json!({"type": "tool_result", "tool_use_id": c.id, "content": out, "is_error": err})
+                    })
+                    .collect::<Vec<_>>();
+                self.items.push(json!({"role": "user", "content": outputs}));
+            }
+            Dialect::Responses => {
+                if !text.is_empty() {
+                    self.items
+                        .push(json!({"role": "assistant", "content": text}));
+                }
+                for (c, (out, _)) in calls.iter().zip(results) {
+                    self.items.push(json!({
+                        "type": "function_call", "call_id": c.id, "name": c.name,
+                        "arguments": c.arguments,
+                    }));
+                    self.items.push(json!({
+                        "type": "function_call_output", "call_id": c.id, "output": out,
+                    }));
+                }
+            }
+            Dialect::Chat => {
+                let tool_calls = calls
+                    .iter()
+                    .map(|c| {
+                        json!({"id": c.id, "type": "function",
+                               "function": {"name": c.name, "arguments": c.arguments}})
+                    })
+                    .collect::<Vec<_>>();
+                self.items.push(json!({
+                    "role": "assistant",
+                    "content": if text.is_empty() { Value::Null } else { json!(text) },
+                    "tool_calls": tool_calls,
+                }));
+                for (c, (out, _)) in calls.iter().zip(results) {
+                    self.items
+                        .push(json!({"role": "tool", "tool_call_id": c.id, "content": out}));
+                }
+            }
+            Dialect::Ollama => {
+                let tool_calls = calls
+                    .iter()
+                    .map(|c| {
+                        json!({"function": {"name": c.name,
+                               "arguments": call_arguments(&c.arguments).unwrap_or_else(|()| json!({}))}})
+                    })
+                    .collect::<Vec<_>>();
+                self.items
+                    .push(json!({"role": "assistant", "content": text, "tool_calls": tool_calls}));
+                for (c, (out, _)) in calls.iter().zip(results) {
+                    self.items
+                        .push(json!({"role": "tool", "tool_name": c.name, "content": out}));
+                }
+            }
+        }
+    }
+
+    /// Puts the conversation, and the tools when offered, into a request body.
+    fn apply(&self, body: &mut Value, tools: Option<&Value>) {
+        let key = if self.dialect == Dialect::Responses {
+            "input"
+        } else {
+            "messages"
+        };
+        if self.items.len() > 1 || self.dialect != Dialect::Responses {
+            body[key] = Value::Array(self.items.clone());
+        }
+        if let Some(t) = tools.filter(|t| t.as_array().is_some_and(|a| !a.is_empty())) {
+            body["tools"] = t.clone();
+        }
+    }
+}
+
+fn add_usage(total: &mut TokenUsage, more: &TokenUsage) {
+    total.input_tokens += more.input_tokens;
+    total.output_tokens += more.output_tokens;
+    total.cached_input_tokens += more.cached_input_tokens;
+    total.reasoning_tokens += more.reasoning_tokens;
+    total.cache_write_input_tokens += more.cache_write_input_tokens;
+}
+
+impl HttpApiDriver {
+    /// One turn: model requests, and between them the tools the model asked for, run by Tamma
+    /// through the turn's own approvals and then the `tamma` MCP server, until the model
+    /// answers or the turn's request budget ends.
+    fn tool_loop(
+        &self,
+        ctx: &DriverContext,
+        req: &TurnRequest,
+        exec: &TurnExecutionContext,
+    ) -> Result<TurnOutcome, ProviderError> {
+        // Validates the request (credential, model, restrictions) before any effect.
+        let first = self.plan(ctx, req)?;
+        let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
+        validate_servers(&servers)?;
+        let budget = req.max_turns.unwrap_or(MAX_TOOL_ROUNDS).max(1);
+        let tools_allowed = req.allowed_tools.is_none() && budget > 1;
+        let mut host = if tools_allowed {
+            self.tools.open(ctx, &servers)?
+        } else {
+            None
+        };
+        let catalog = match host.as_mut().map(|h| h.tools()) {
+            Some(Ok(t)) => t,
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "tamma tools unavailable for a direct API turn");
+                host = None;
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        let offered = tools_payload(first.dialect, &catalog);
+        let mut convo = Conversation::new(first.dialect, &Self::prompt(req));
+        let mut usage = TokenUsage::default();
+        let mut cost: Option<i64> = None;
+        let mut reported = crate::driver::UsageReported::default();
+        let mut tool_activity = false;
+        let mut plan = Some(first);
+        for round in 0..budget {
+            let mut this = match plan.take() {
+                Some(p) => p,
+                None => self.plan(ctx, req)?,
+            };
+            let last = round + 1 >= budget;
+            convo.apply(
+                &mut this.body,
+                (!catalog.is_empty() && !last).then_some(&offered),
+            );
+            let scrub = this.auth_value.clone();
+            let sink = exec.sink.clone();
+            let control = exec.cancel.clone();
+            let limits = self.limits;
+            let api = self.api;
+            let (mut outcome, calls) = run_isolated(move || async move {
+                stream_turn(api, this, sink.as_ref(), &control, limits).await
+            })
+            .map_err(|e| scrub_error(e, scrub.as_deref()))?;
+            add_usage(&mut usage, &outcome.usage);
+            if let Some(c) = outcome.reported_cost_micros {
+                cost = Some(cost.unwrap_or(0) + c);
+            }
+            if let Some(r) = outcome.usage_reported {
+                reported = reported.union(r);
+            }
+            exec.sink.on_event(TurnEvent::UsageUpdated(usage));
+            let Some(tools) = host.as_mut().filter(|_| !calls.is_empty() && !last) else {
+                outcome.usage = usage;
+                outcome.reported_cost_micros = cost;
+                outcome.usage_reported = Some(reported);
+                outcome.single_request = round == 0;
+                outcome.tool_activity = tool_activity;
+                return Ok(outcome);
+            };
+            if exec.cancel.is_cancelled() {
+                return Err(cancelled_error(tool_activity));
+            }
+            let calls = calls
+                .into_iter()
+                .take(MAX_CALLS_PER_REPLY)
+                .enumerate()
+                .map(|(n, mut c)| {
+                    if c.id.is_empty() {
+                        c.id = format!("call_{round}_{n}");
+                    }
+                    c
+                })
+                .collect::<Vec<_>>();
+            let mut results = Vec::with_capacity(calls.len());
+            for call in &calls {
+                tool_activity = true;
+                results.push(run_tool(exec, tools.as_mut(), &catalog, call));
+            }
+            convo.push_round(&outcome.output, &calls, &results);
+        }
+        Err(ProviderError::new(
+            ErrorKind::Unknown,
+            "the turn ended its request budget without an answer",
+        ))
+    }
+}
+
+/// Runs one tool the model asked for: the turn's approvals decide it as
+/// `mcp__tamma__<tool>` (as any harness would ask), then the `tamma` server runs it. Returns
+/// the text handed back to the model and whether it is an error.
+fn run_tool(
+    exec: &TurnExecutionContext,
+    host: &mut dyn ToolHost,
+    catalog: &[McpTool],
+    call: &ToolCall,
+) -> (String, bool) {
+    if !catalog.iter().any(|t| t.name == call.name) {
+        return (format!("unknown tool `{}`", call.name), true);
+    }
+    let Ok(arguments) = call_arguments(&call.arguments) else {
+        return ("the tool arguments are not a JSON object".to_owned(), true);
+    };
+    let name = format!("{TAMMA_TOOL_PREFIX}{}", call.name);
+    let req = crate::driver::ApprovalRequest {
+        request_id: format!("http-{}", uuid::Uuid::new_v4().simple()),
+        tool_name: name.clone(),
+        input: arguments.clone(),
+        tool_use_id: Some(call.id.clone()),
+        suggestions: None,
+        tool_set: None,
+    };
+    exec.sink
+        .on_event(TurnEvent::ApprovalRequested(req.clone()));
+    let decision = if exec.cancel.is_cancelled() {
+        crate::driver::ApprovalDecision::deny("the turn is being cancelled")
+    } else {
+        exec.decide(&req)
+    };
+    if let crate::driver::ApprovalDecision::Deny { reason } = decision {
+        return (format!("Tamma did not allow this call: {reason}"), true);
+    }
+    exec.sink.on_event(TurnEvent::ToolCallStarted {
+        call_id: call.id.clone(),
+        name,
+        input: arguments.clone(),
+        tool_set: None,
+    });
+    let (text, is_error) = match host.call(&call.name, &arguments) {
+        Ok(r) => (r.text(), r.is_error),
+        Err(e) => (e.to_string(), true),
+    };
+    let text = tamma_core::redact::truncate_to_budget(&text, MAX_TOOL_RESULT).into_owned();
+    exec.sink.on_event(TurnEvent::ToolCallCompleted {
+        call_id: call.id.clone(),
+        output: text.clone(),
+        is_error,
+        exit_code: None,
+    });
+    (text, is_error)
 }
 
 /// `reasoning_effort` for OpenAI's reasoning models (`o1`/`o3`/`o4`/`gpt-5` and later) on
@@ -1582,6 +2073,10 @@ pub(crate) fn model_options(model: &str) -> Vec<ModelOption> {
 }
 
 impl ProviderDriver for HttpApiDriver {
+    fn mcp_access(&self) -> crate::driver::McpAccess {
+        crate::driver::McpAccess::HostedToolLoop
+    }
+
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut c = Capabilities::none(Protocol::Http);
         c.structured_turns = true;
@@ -1740,20 +2235,7 @@ impl ProviderDriver for HttpApiDriver {
                 "HTTP APIs have no native sessions to fork",
             ))
         } else {
-            match self.plan(ctx, req) {
-                Err(e) => Err(e),
-                Ok(plan) => {
-                    let scrub = plan.auth_value.clone();
-                    let sink = exec.sink.clone();
-                    let control = exec.cancel.clone();
-                    let limits = self.limits;
-                    let api = self.api;
-                    run_isolated(move || async move {
-                        stream_turn(api, plan, sink.as_ref(), &control, limits).await
-                    })
-                    .map_err(|e| scrub_error(e, scrub.as_deref()))
-                }
-            }
+            self.tool_loop(ctx, req, exec)
         };
         match &result {
             Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),

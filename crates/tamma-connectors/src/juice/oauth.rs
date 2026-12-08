@@ -119,6 +119,8 @@ impl std::error::Error for SignInError {}
 /// The authorization server's endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthServer {
+    /// The hosts this sign-in's endpoints may be on: a token is only ever sent there.
+    pub hosts: EndpointHosts,
     pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
@@ -141,6 +143,30 @@ impl std::fmt::Debug for Tokens {
             .field("refresh", &self.refresh_token.is_some())
             .field("expires_in", &self.expires_in)
             .finish_non_exhaustive()
+    }
+}
+
+/// Which hosts a sign-in's endpoints (authorization, token, registration) may be on. A refresh
+/// token later goes to the token endpoint, so an endpoint elsewhere is never taken from the
+/// server's metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointHosts {
+    /// `tryjuice.ai` and its subdomains.
+    Juice,
+    /// These hosts exactly (an added MCP server's own host and the issuer it names).
+    Exact(Vec<String>),
+}
+
+impl EndpointHosts {
+    /// Whether `raw` is an HTTPS address with no user info on one of these hosts.
+    pub fn allows(&self, raw: &str) -> bool {
+        match self {
+            EndpointHosts::Juice => is_juice_https(raw),
+            EndpointHosts::Exact(hosts) => https_url(raw).is_some_and(|url| {
+                url.host_str()
+                    .is_some_and(|h| hosts.iter().any(|a| a.eq_ignore_ascii_case(h)))
+            }),
+        }
     }
 }
 
@@ -183,10 +209,21 @@ fn get_json(transport: &dyn HttpTransport, url: &str) -> Result<Option<Value>, S
         .filter(Value::is_object))
 }
 
-/// Finds the authorization server that protects `mcp_url`.
+/// Finds the authorization server that protects `mcp_url` (Juice's own hosts only).
 pub(crate) fn discover(
     transport: &dyn HttpTransport,
     mcp_url: &str,
+) -> Result<AuthServer, SignInError> {
+    discover_for(transport, mcp_url, false)
+}
+
+/// [`discover`] for any server: with `any_server` false the endpoints must be Juice's;
+/// otherwise they must be on the MCP server's own host or the issuer's (the one the server
+/// names in its resource metadata).
+pub(crate) fn discover_for(
+    transport: &dyn HttpTransport,
+    mcp_url: &str,
+    any_server: bool,
 ) -> Result<AuthServer, SignInError> {
     let resource = https_url(mcp_url).ok_or(SignInError::NotSupported)?;
     // The resource says who protects it; a server that publishes nothing is its own.
@@ -203,6 +240,20 @@ pub(crate) fn discover(
         }
     }
     let issuer_url = https_url(&issuer).ok_or(SignInError::NotSupported)?;
+    let hosts = match any_server {
+        false => EndpointHosts::Juice,
+        true => {
+            let mut hosts = Vec::new();
+            for url in [&resource, &issuer_url] {
+                if let Some(h) = url.host_str() {
+                    if !hosts.iter().any(|x: &String| x.eq_ignore_ascii_case(h)) {
+                        hosts.push(h.to_owned());
+                    }
+                }
+            }
+            EndpointHosts::Exact(hosts)
+        }
+    };
     let candidates = [
         well_known(&issuer_url, "oauth-authorization-server"),
         well_known(&issuer_url, "openid-configuration"),
@@ -223,12 +274,12 @@ pub(crate) fn discover(
     {
         return Err(SignInError::NotSupported);
     }
-    // Only Juice's own host gets the sign-in: the refresh token later goes to the token
+    // Only the allowed hosts get the sign-in: the refresh token later goes to the token
     // endpoint, so an endpoint elsewhere is never taken from the metadata.
     let endpoint = |key: &str| {
         meta[key]
             .as_str()
-            .filter(|raw| is_juice_https(raw))
+            .filter(|raw| hosts.allows(raw))
             .map(str::to_owned)
     };
     let pkce = meta["code_challenge_methods_supported"]
@@ -238,6 +289,7 @@ pub(crate) fn discover(
         return Err(SignInError::NotSupported);
     }
     Ok(AuthServer {
+        hosts: hosts.clone(),
         issuer,
         authorization_endpoint: endpoint("authorization_endpoint")
             .ok_or(SignInError::NotSupported)?,
@@ -346,9 +398,10 @@ pub(crate) enum TokenReply {
 fn token_request(
     transport: &dyn HttpTransport,
     token_endpoint: &str,
+    hosts: &EndpointHosts,
     pairs: &[(&str, &str)],
 ) -> TokenReply {
-    if !is_juice_https(token_endpoint) {
+    if !hosts.allows(token_endpoint) {
         return TokenReply::Failed;
     }
     let request = HttpRequest {
@@ -404,6 +457,7 @@ pub(crate) fn exchange(
     token_request(
         transport,
         &server.token_endpoint,
+        &server.hosts,
         &[
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -415,9 +469,28 @@ pub(crate) fn exchange(
     )
 }
 
-/// Trades a refresh token for new tokens.
+/// Trades a refresh token for new tokens (Juice's token endpoint only).
 pub(crate) fn refresh(
     transport: &dyn HttpTransport,
+    token_endpoint: &str,
+    client_id: &str,
+    refresh_token: &str,
+    resource: &str,
+) -> TokenReply {
+    refresh_for(
+        transport,
+        &EndpointHosts::Juice,
+        token_endpoint,
+        client_id,
+        refresh_token,
+        resource,
+    )
+}
+
+/// [`refresh`] at a token endpoint on one of `hosts`.
+pub(crate) fn refresh_for(
+    transport: &dyn HttpTransport,
+    hosts: &EndpointHosts,
     token_endpoint: &str,
     client_id: &str,
     refresh_token: &str,
@@ -426,6 +499,7 @@ pub(crate) fn refresh(
     token_request(
         transport,
         token_endpoint,
+        hosts,
         &[
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
@@ -588,11 +662,15 @@ pub(crate) fn wait_for_code(
                     respond(&mut stream, status, "Nothing to see here.");
                 }
                 Callback::Code(code) => {
-                    respond(
-                        &mut stream,
-                        200,
-                        "Juice is connected. You can close this tab and go back to Tamma.",
-                    );
+                    let connected = match server.hosts {
+                        EndpointHosts::Juice => {
+                            "Juice is connected. You can close this tab and go back to Tamma."
+                        }
+                        EndpointHosts::Exact(_) => {
+                            "The MCP server is connected. You can close this tab and go back to Tamma."
+                        }
+                    };
+                    respond(&mut stream, 200, connected);
                     done = Some(Ok(code));
                     break;
                 }
@@ -621,7 +699,7 @@ pub(crate) fn wait_for_code(
 /// One line for many refusals, so a flood of them can't grow the log without bound.
 fn log_refusals(refused: u64) {
     if refused > 0 {
-        tracing::warn!(refused, "juice sign-in callback refused requests");
+        tracing::warn!(refused, "sign-in callback refused requests");
     }
 }
 
@@ -675,6 +753,7 @@ mod tests {
 
     fn server() -> AuthServer {
         AuthServer {
+            hosts: EndpointHosts::Juice,
             issuer: "https://auth.tryjuice.ai".into(),
             authorization_endpoint: "https://auth.tryjuice.ai/authorize".into(),
             token_endpoint: "https://auth.tryjuice.ai/token".into(),
@@ -707,6 +786,52 @@ mod tests {
                 metadata(),
             );
         assert_eq!(discover(&routes, MCP).unwrap(), server());
+    }
+
+    #[test]
+    fn any_server_sign_in_keeps_its_endpoints_on_the_server_and_issuer_hosts() {
+        let mcp = "https://mcp.example.com/mcp";
+        let meta = json!({
+            "issuer": "https://login.example.org",
+            "authorization_endpoint": "https://login.example.org/authorize",
+            "token_endpoint": "https://login.example.org/token",
+            "registration_endpoint": "https://evil.example.net/register",
+            "code_challenge_methods_supported": ["S256"],
+        });
+        let routes = Routes::default()
+            .json(
+                "GET https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                json!({"resource": mcp, "authorization_servers": ["https://login.example.org"]}),
+            )
+            .json(
+                "GET https://login.example.org/.well-known/oauth-authorization-server",
+                meta,
+            );
+        let found = discover_for(&routes, mcp, true).unwrap();
+        assert_eq!(
+            found.hosts,
+            EndpointHosts::Exact(vec!["mcp.example.com".into(), "login.example.org".into()])
+        );
+        assert_eq!(found.token_endpoint, "https://login.example.org/token");
+        // A registration endpoint elsewhere is never used.
+        assert_eq!(found.registration_endpoint, None);
+        // Juice's own discovery refuses these endpoints outright.
+        assert_eq!(discover(&routes, mcp), Err(SignInError::NotSupported));
+        // A refresh goes only to an allowed host.
+        assert_eq!(
+            refresh_for(
+                &routes,
+                &found.hosts,
+                "https://evil.example.net/token",
+                "c",
+                "rt",
+                mcp
+            ),
+            TokenReply::Failed
+        );
+        assert!(found.hosts.allows("https://login.example.org/x"));
+        assert!(!found.hosts.allows("http://login.example.org/x"));
+        assert!(!EndpointHosts::Juice.allows("https://login.example.org/x"));
     }
 
     #[test]

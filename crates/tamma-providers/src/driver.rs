@@ -823,10 +823,31 @@ pub enum RedeemOutcome {
     AlreadyRedeemed,
 }
 
+/// How a driver's sessions reach Tamma's own `tamma` MCP server, through which an agent lists
+/// and calls the person's added MCP servers (`tamma_mcp_list_servers`, `tamma_mcp_list_tools`,
+/// `tamma_mcp_call`). Every registered driver must have one (the registry's structural test).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAccess {
+    /// The harness launches `tamma` (and only Tamma's servers) from the per-session config
+    /// Tamma writes for it.
+    HarnessConfig,
+    /// Tamma hosts the model's tool loop itself and calls `tamma`'s tools in-process.
+    HostedToolLoop,
+    /// The driver gives its sessions no MCP server.
+    None,
+}
+
 /// The driver contract. Calls are blocking; the daemon runs them on blocking threads without
 /// holding the hub lock.
 pub trait ProviderDriver: Send + Sync + Debug {
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities;
+
+    /// How this driver's sessions reach the `tamma` MCP server ([`McpAccess`]). A driver that
+    /// does not say has none, and the registry's structural test fails.
+    fn mcp_access(&self) -> McpAccess {
+        McpAccess::None
+    }
 
     /// Quiet health: version/protocol probe only.
     fn health(&self, ctx: &DriverContext) -> HealthReport;

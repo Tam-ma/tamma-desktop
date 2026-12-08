@@ -38,6 +38,11 @@
 //!   unknown; the engine allows its list only inside a verified sandbox. Where the turn knows
 //!   the folder (the session's previous command left it with a sure `cd`), the rules place the
 //!   `cd` themselves and no model is asked.
+//! - A tool on an MCP server the action map does not know (`mcp.unclassified`, the MCP
+//!   fallback, level 101) is unread, not policy: it goes to the Orchestrator's model
+//!   ([`RouteRule::Unclear`], [`RouteTo::Judge`]), never straight to the person, unless a
+//!   policy or scope guard holds it too. The engine decides by the levels of the actions the
+//!   model names (`mcp.read.unverified`, `mcp.write.unverified`, ...).
 //! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
 //! - A shell call that changes the user or the privileges anywhere (`sudo`, `doas`, `su`,
 //!   `pkexec`, `runas`, `run0`, `chroot`, ...; supervisor's ruling) is held by the rules at
@@ -84,6 +89,9 @@ use crate::matrix::{MapRejectionReason, PartDecision, ACTION_MISSING};
 
 /// The agent asking the person a question ([`RouteRule::AgentQuestion`]).
 pub const ASK_PERSON_ACTION: &str = "agent.ask.person";
+
+/// The MCP fallback: a tool on a server the action map does not know.
+pub const MCP_UNCLASSIFIED: &str = "mcp.unclassified";
 
 /// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
 /// Synchronous: a clear ask is decided here by the rules, with no model call.
@@ -166,6 +174,13 @@ fn route_by_rules(ask: &Ask<'_>) -> Routing {
         || (unreadable_shell(&ask.rules.action_id) && ask.shell && read_parts_within_dial(ask))
         || (guard == ReasonCode::ActionMissing && only_unread_parts_reach(ask))
     {
+        return unclear();
+    }
+    // A tool on an MCP server the action map does not know (`mcp.unclassified`, level 101 as
+    // the MCP fallback): unread, not policy. The Orchestrator's model names the actions it
+    // performs and the engine decides by their levels; the person is never asked straight
+    // from it. Its allow of a read is remembered for the tool (Layer 3).
+    if ask.rules.action_id == MCP_UNCLASSIFIED {
         return unclear();
     }
     let always_ask = ask.level >= ALWAYS_HUMAN

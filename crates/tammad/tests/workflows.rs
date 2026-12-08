@@ -2315,12 +2315,14 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
             req: &TurnRequest,
         ) -> Result<TurnOutcome, ProviderError> {
             if req.workflow_id == "wf-generic-start" {
-                let has_turn_cred = req.mcp_servers.iter().any(|s| {
-                    s.env.contains_key("TAMMA_TURN_TOKEN")
-                        || s.env.contains_key("TAMMA_TURN_ID")
-                        || s.env.contains_key("TAMMA_AGENT_CONFIG")
+                // A generic turn carries a credential for the person's added MCP servers
+                // (`tamma_mcp_*`), never the ask tools: its `tamma` has no `--tools agent`, and
+                // the daemon refuses its credential for `tamma_ask_orchestrator`
+                // (`authenticate_running_turn` requires a stage or sub-agent turn).
+                let has_ask_tools = req.mcp_servers.iter().any(|s| {
+                    s.name == "tamma" && s.args.windows(2).any(|w| w == ["--tools", "agent"])
                 });
-                *self.generic_start_seen.lock().unwrap() = Some(has_turn_cred);
+                *self.generic_start_seen.lock().unwrap() = Some(has_ask_tools);
                 return Ok(TurnOutcome {
                     output: "generic ok".into(),
                     native_thread_id: Some("native-generic".into()),
@@ -2752,7 +2754,7 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
     assert_eq!(
         *generic_start_seen.lock().unwrap(),
         Some(false),
-        "generic provider.turn.start must not receive turn ask credentials"
+        "generic provider.turn.start must not receive the ask tools"
     );
 
     daemon.shutdown().await;

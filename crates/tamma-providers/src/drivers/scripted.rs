@@ -426,6 +426,10 @@ pub struct ScriptedDriver {
 }
 
 impl ProviderDriver for ScriptedDriver {
+    fn mcp_access(&self) -> crate::driver::McpAccess {
+        crate::driver::McpAccess::HarnessConfig
+    }
+
     fn capabilities(&self, _ctx: &DriverContext) -> Capabilities {
         self.account.lock().capabilities.clone()
     }

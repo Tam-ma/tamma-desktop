@@ -13,6 +13,24 @@
       "locked": false
     },
     {
+      "about": "See the MCP servers the person added to Tamma and the tools each one offers. Never their commands, settings or credentials.",
+      "id": "mcp.servers.read",
+      "level": 0,
+      "locked": false
+    },
+    {
+      "about": "Ask Tamma to call a tool on one of the person's added MCP servers. Tamma decides the call itself as `mcp__<server>__<tool>` before it runs.",
+      "id": "mcp.servers.call",
+      "level": 0,
+      "locked": false
+    },
+    {
+      "about": "Tamma starts one of the person's added MCP servers, or its own `tamma` server for a direct API account, to call a tool on it.",
+      "id": "mcp.server.start",
+      "level": 0,
+      "locked": false
+    },
+    {
       "about": "Read or search files inside the project folder.",
       "id": "fs.read",
       "level": 0,

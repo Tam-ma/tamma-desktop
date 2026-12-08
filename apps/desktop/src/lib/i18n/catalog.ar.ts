@@ -1844,7 +1844,7 @@ export const ar: Record<MessageKey, string> = {
   "tutorial.s7.where": "When Tamma needs you, the question waits in Needs you, on this computer and on your phone.",
   "tutorial.s7.once": "Approving allows that one action, once. There is no \"allow for this session\".",
   "tutorial.s7.scheduled": "Scheduled work waits there too.",
-  "tutorial.s7.mcp": "If an agent uses a tool Tamma doesn't know, Tamma asks you once what the tool does.",
+  "tutorial.s7.mcp": "إذا استخدم أحد الوكلاء أداة لا يعرفها Tamma، مثل أداة من خادم MCP أضفته، يحدّد المنسّق ما تفعله الأداة ويتذكّر Tamma الإجابة. لن يُطلب منك القرار إلا إذا كانت الأداة ستفعل شيئًا يتجاوز مستوى الأتمتة لديك.",
   "tutorial.s7.try": "Try it: approve one of these requests and decline the other. They're for practice; nothing will run.",
   "tutorial.s7.sample.push": "Push the branch fix-login",
   "tutorial.s7.sample.command": "Run a command Tamma doesn't recognise: ./scripts/cleanup.sh",
