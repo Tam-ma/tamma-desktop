@@ -510,6 +510,81 @@ struct TurnState {
     act: act_log::ActState,
 }
 
+/// The agent shell session's folders, `(PWD, OLDPWD)`, as the turn's own shell calls leave
+/// them (`None`: unknown). They start at the turn's folder and the policy's `shell_oldpwd`.
+/// A shell call is held by its call id when it starts, and moves them only when it ends without
+/// an error ([`tamma_decide::matrix::session_folders_after`]): a call is approved before it
+/// runs, so its own approval sees the folders it starts in. An error, a call Tamma cannot read
+/// as text, or two shell calls at once leave both unknown, for the rest of the turn.
+#[derive(Debug, Default)]
+struct ShellFolders {
+    pwd: Option<std::path::PathBuf>,
+    oldpwd: Option<std::path::PathBuf>,
+    /// Shell calls started and not ended yet, by call id: their command, when it is text.
+    running: HashMap<String, Option<String>>,
+}
+
+impl ShellFolders {
+    fn new(pwd: Option<std::path::PathBuf>, oldpwd: Option<std::path::PathBuf>) -> Self {
+        Self {
+            oldpwd: oldpwd.filter(|_| pwd.is_some()),
+            pwd,
+            running: HashMap::new(),
+        }
+    }
+
+    fn unknown(&mut self) {
+        self.pwd = None;
+        self.oldpwd = None;
+    }
+
+    fn started(&mut self, call_id: &str, command: Option<&str>) {
+        // Two at once: which ends last, and where each starts, is not known.
+        if !self.running.is_empty() {
+            self.unknown();
+        }
+        if self.running.len() < 256 {
+            self.running
+                .insert(call_id.to_owned(), command.map(str::to_owned));
+        } else {
+            self.unknown();
+        }
+    }
+
+    fn completed(&mut self, call_id: &str, succeeded: bool, scratch: Option<&std::path::Path>) {
+        let Some(command) = self.running.remove(call_id) else {
+            return;
+        };
+        match command.filter(|_| succeeded) {
+            Some(command) => {
+                (self.pwd, self.oldpwd) = tamma_decide::matrix::session_folders_after(
+                    &command,
+                    self.pwd.as_deref(),
+                    scratch,
+                    self.oldpwd.as_deref(),
+                );
+            }
+            None => self.unknown(),
+        }
+    }
+
+    /// The session's `OLDPWD` for a call the rules start in `start`: only while the session's
+    /// own folder is that folder.
+    fn oldpwd_from(&self, start: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        let same = |a: &std::path::Path, b: &std::path::Path| {
+            a == b
+                || matches!(
+                    (tamma_core::paths::canonicalize(a), tamma_core::paths::canonicalize(b)),
+                    (Ok(a), Ok(b)) if a == b
+                )
+        };
+        match (self.pwd.as_deref(), start) {
+            (Some(pwd), Some(start)) if same(pwd, start) => self.oldpwd.clone(),
+            _ => None,
+        }
+    }
+}
+
 struct LiveTurn {
     decisions: Arc<dyn DecisionEngine>,
     cwd: Option<std::path::PathBuf>,
@@ -547,6 +622,9 @@ struct LiveTurn {
     /// Dropped once the turn finishes, releasing whatever the notifier holds (e.g. the
     /// starting connection's outbound queue).
     notify: Mutex<Option<TurnNotifier>>,
+    /// The agent shell session's `(PWD, OLDPWD)` as the turn's own shell calls leave them
+    /// ([`ShellFolders`]). Its own lock, never held with `state`.
+    shell_folders: Mutex<ShellFolders>,
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`.
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// Effective `CLAUDE_CONFIG_DIR` passed to the child process via `LaunchEnv`.
@@ -993,9 +1071,11 @@ impl LiveTurn {
                 .iter()
                 .map(|a| a.action.clone())
                 .collect::<Vec<_>>();
+            // An allow that rests on a folder the turn did not know is this call's alone.
+            let folder_unknown = crate::orchestrator_judge::unknown_folder(ask);
             if let Some(key) = shape
                 .as_ref()
-                .filter(|_| !kept)
+                .filter(|_| !kept && !folder_unknown)
                 .and_then(|s| s.key_for(&named))
             {
                 policy.memory.remember(&NewMemory {
@@ -1203,12 +1283,22 @@ impl LiveTurn {
             claude_dir.is_some() && claude_dir != self.policy.claude_config_dir;
         let session_changed = harness_session_id.is_some()
             && harness_session_id != self.policy.harness_session_id.as_deref();
+        // The shell session's `$OLDPWD`, as the turn's shell calls left it: taken only while the
+        // session's own folder is the one the rules start the call in, and only inside a
+        // verified sandbox (which folder the agent's shell keeps between calls is the harness's).
+        let shell_oldpwd = self
+            .shell_folders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .oldpwd_from(self.cwd.as_deref())
+            .filter(|_| sandbox_verified);
         if confirmed_checks.is_none()
             && agent_anchor.is_none()
             && !xdg_changed
             && !claude_dir_changed
             && !session_changed
             && sandbox_verified == self.policy.sandbox_verified
+            && shell_oldpwd == self.policy.shell_oldpwd
         {
             std::borrow::Cow::Borrowed(&self.policy)
         } else {
@@ -1223,9 +1313,35 @@ impl LiveTurn {
                     .map(str::to_owned)
                     .or_else(|| self.policy.harness_session_id.clone()),
                 sandbox_verified,
+                shell_oldpwd,
                 ..self.policy.clone()
             })
         }
+    }
+
+    /// A tool call started: a shell command is held by its call id until it ends.
+    fn shell_call_started(&self, call_id: &str, name: &str, input: &Value) {
+        if !crate::env_access::SHELL_TOOLS.contains(&name.to_ascii_lowercase().as_str()) {
+            return;
+        }
+        let command = input.get("command").and_then(Value::as_str);
+        self.shell_folders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .started(call_id, command);
+    }
+
+    /// A tool call ended: when it was a shell command, the session's folders after it.
+    fn shell_call_completed(&self, call_id: &str, is_error: bool, exit_code: Option<i32>) {
+        let mut folders = self
+            .shell_folders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        folders.completed(
+            call_id,
+            !is_error && exit_code.is_none_or(|c| c == 0),
+            self.policy.scratch_dir.as_deref(),
+        );
     }
 
     /// The event sink and handler may arrive in either order. Evaluate once outside the
@@ -1774,6 +1890,7 @@ impl TurnEventSink for RegistrySink {
                 tool_set,
             } => {
                 self.turn.policy.checkout_memo.tool_started(call_id, name);
+                self.turn.shell_call_started(call_id, name, input);
                 self.turn.lock().shell.started(call_id, name, input);
                 self.turn.net_watch_start(call_id, name, input);
                 self.turn.act_tool_started(call_id, name, input, *tool_set);
@@ -1785,6 +1902,8 @@ impl TurnEventSink for RegistrySink {
                 exit_code,
             } => {
                 self.turn.policy.checkout_memo.tool_completed(call_id);
+                self.turn
+                    .shell_call_completed(call_id, *is_error, *exit_code);
                 self.turn.lock().shell.completed(call_id, output, *is_error);
                 self.turn.net_watch_end(call_id, output);
                 self.turn
@@ -2661,6 +2780,10 @@ impl ActiveTurnRegistry {
             answering: Mutex::new(()),
             changed: Condvar::new(),
             notify: Mutex::new(notify),
+            shell_folders: Mutex::new(ShellFolders::new(
+                spec.cwd.clone(),
+                spec.approval_policy.shell_oldpwd.clone(),
+            )),
             xdg_config_home: xdg_slot.clone(),
             claude_config_dir: claude_dir_slot.clone(),
             cli: cli_slot.clone(),
