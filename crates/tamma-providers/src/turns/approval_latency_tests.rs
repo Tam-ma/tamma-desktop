@@ -219,7 +219,7 @@ fn approve(
 fn gridcalc_approvals_start_no_git_process_cold_or_warm() {
     let in_process = crate::approvals::git_config::read_in_process();
     if !in_process {
-        eprintln!("this environment moves git's config: git is asked, and kept per folder");
+        eprintln!("this environment moves git's config: git is asked once per decision");
     }
     for (i, ask) in gridcalc_asks().into_iter().enumerate() {
         let c = Checkout::new();
@@ -240,9 +240,9 @@ fn gridcalc_approvals_start_no_git_process_cold_or_warm() {
             if in_process {
                 assert!(spawned.is_empty(), "{id}: git {spawned:?}");
             } else {
-                // Asked of git once per folder and environment, then kept.
-                assert!(round > 0 || config.len() <= 2, "{id}: git {config:?}");
-                assert!(round == 0 || config.is_empty(), "{id}: git {config:?}");
+                // Asked of git at most once per decision (the ask and the dispatch) and kind
+                // of read (Tamma's environment, the preflight's): never once per part.
+                assert!(config.len() <= 4, "{id}: git {config:?}");
             }
         }
         if let Some(answer) = ask.answer {

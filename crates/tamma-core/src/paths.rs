@@ -87,6 +87,8 @@ pub fn looked_once<T: Clone + 'static>(
 #[must_use = "the scope ends when dropped"]
 pub struct DiskScope {
     outermost: bool,
+    /// The memo is this thread's: the scope stays on it.
+    _thread: std::marker::PhantomData<*const ()>,
 }
 
 impl DiskScope {
@@ -99,7 +101,10 @@ impl DiskScope {
             *l = Some(Looked::default());
             true
         });
-        Self { outermost }
+        Self {
+            outermost,
+            _thread: std::marker::PhantomData,
+        }
     }
 }
 

@@ -59,12 +59,22 @@ pub(super) fn entries(cwd: &Path, preflight: bool) -> Option<Arc<Vec<Entry>>> {
 
 fn look(cwd: &Path, preflight: bool) -> Option<Arc<Vec<Entry>>> {
     let env = Env::current();
+    // Kept by the real folder, resolved now: a link to it moved to another repository is
+    // another folder. What can't be resolved is asked of git.
+    let Ok(cwd) = std::fs::canonicalize(cwd) else {
+        return probe(cwd, preflight).map(Arc::new);
+    };
+    let cwd = cwd.as_path();
     let key = (cwd.to_path_buf(), preflight);
     if env.supported {
-        let cache = cache();
-        if let Some(kept) = cache.get(&key) {
-            if kept.env == env.hash && kept.sources.iter().all(Source::unchanged) {
-                return Some(kept.entries.clone());
+        // Looked at outside the lock: each check stats files.
+        let kept = cache()
+            .get(&key)
+            .filter(|k| k.env == env.hash)
+            .map(|k| (k.sources.clone(), k.entries.clone()));
+        if let Some((sources, entries)) = kept {
+            if sources.iter().all(Source::unchanged) {
+                return Some(entries);
             }
         }
     }
@@ -75,12 +85,9 @@ fn look(cwd: &Path, preflight: bool) -> Option<Arc<Vec<Entry>>> {
             entries,
             sources,
         }) => (Arc::new(entries), Some(sources)),
-        Some(Read {
-            exact: false,
-            sources,
-            ..
-        }) => (Arc::new(probe(cwd, preflight)?), Some(sources)),
-        None => (Arc::new(probe(cwd, preflight)?), None),
+        // What git read beyond what is modelled here is not all among the sources: asked of
+        // git, and kept for this decision only.
+        Some(Read { exact: false, .. }) | None => (Arc::new(probe(cwd, preflight)?), None),
     };
     // Kept only when every source is still as it was before it was read (and the probe ran),
     // and none changed within the clock's resolution.
@@ -94,7 +101,7 @@ fn look(cwd: &Path, preflight: bool) -> Option<Arc<Vec<Entry>>> {
                 key,
                 Kept {
                     env: env.hash,
-                    sources,
+                    sources: Arc::new(sources),
                     entries: entries.clone(),
                 },
             );
@@ -120,7 +127,7 @@ const MAX_INCLUDE_DEPTH: usize = 10;
 
 struct Kept {
     env: u64,
-    sources: Vec<Source>,
+    sources: Arc<Vec<Source>>,
     entries: Arc<Vec<Entry>>,
 }
 
@@ -359,10 +366,48 @@ impl Source {
         let Some(stat) = self.stat else {
             return false;
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(i128::MAX, |d| d.as_nanos() as i128);
-        now - stat.modified.max(stat.changed) < RACY_NS
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return true;
+        };
+        (now.as_nanos() as i128) - stat.modified.max(stat.changed) < RACY_NS
+    }
+}
+
+/// Most bytes read from one file: git's own files are small, and a bigger one is git's to read.
+const MAX_FILE_BYTES: u64 = 1 << 20;
+
+/// A file as read here.
+enum Small {
+    Missing,
+    Bytes(Vec<u8>),
+    /// Not a regular file (a FIFO, a device, a folder), too big, or unreadable.
+    Unusual,
+}
+
+/// Reads `path` when it is a small regular file. Opened without blocking (a FIFO put in its
+/// place does not stall the approval) and checked on the open file itself.
+fn small_file(path: &Path) -> Small {
+    use std::io::Read as _;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    }
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if missing(&e) => return Small::Missing,
+        Err(_) => return Small::Unusual,
+    };
+    match file.metadata() {
+        Ok(m) if m.is_file() && m.len() <= MAX_FILE_BYTES => {}
+        _ => return Small::Unusual,
+    }
+    let mut bytes = Vec::new();
+    match file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes) {
+        Ok(n) if n as u64 <= MAX_FILE_BYTES => Small::Bytes(bytes),
+        _ => Small::Unusual,
     }
 }
 
@@ -438,7 +483,8 @@ pub(crate) fn reads() -> usize {
 /// Whether this process's environment lets the files be read here (else git is asked).
 #[cfg(test)]
 pub(crate) fn read_in_process() -> bool {
-    Env::current().supported && config_paths(Env::current().hash).is_some()
+    // Off Unix a folder's owner is not checked here, so every read is left to git.
+    cfg!(unix) && Env::current().supported && config_paths(Env::current().hash).is_some()
 }
 
 /// Reads git's configuration for `cwd` in-process. `None` when the files can't be known.
@@ -534,9 +580,13 @@ impl Reader {
                     return self.repo(dir, dotgit);
                 }
                 Some(_) => {
-                    let text = std::fs::read_to_string(&dotgit).map_err(|_| ())?;
+                    let text = match small_file(&dotgit) {
+                        Small::Bytes(b) => String::from_utf8(b).ok(),
+                        Small::Missing | Small::Unusual => None,
+                    };
                     let Some(target) = text
-                        .strip_prefix("gitdir:")
+                        .as_deref()
+                        .and_then(|t| t.strip_prefix("gitdir:"))
                         .map(|t| t.trim_end_matches(['\n', '\r']).trim_start())
                         .filter(|t| !t.is_empty() && !t.contains('\n'))
                     else {
@@ -568,8 +618,9 @@ impl Reader {
     }
 
     fn repo(&mut self, worktree: &Path, gitdir: PathBuf) -> Result<Option<Repo>, ()> {
-        let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-            Ok(text) => {
+        let common = match small_file(&gitdir.join("commondir")) {
+            Small::Bytes(text) => {
+                let text = String::from_utf8(text).unwrap_or_default();
                 let text = text.trim_end_matches(['\n', '\r']);
                 if text.is_empty() || text.contains('\n') {
                     self.exact = false;
@@ -577,8 +628,11 @@ impl Reader {
                 }
                 gitdir.join(text)
             }
-            Err(e) if missing(&e) => gitdir.clone(),
-            Err(_) => return Err(()),
+            Small::Missing => gitdir.clone(),
+            Small::Unusual => {
+                self.exact = false;
+                return Ok(None);
+            }
         };
         // `safe.directory`: git reads no repository config of a repository someone else owns.
         if !owned(worktree)? || !owned(&gitdir)? || !owned(&common)? {
@@ -597,13 +651,19 @@ impl Reader {
             return Ok(false);
         }
         let common = if commondir.is_some() {
-            let text = std::fs::read_to_string(dir.join("commondir")).map_err(|_| ())?;
+            let Small::Bytes(text) = small_file(&dir.join("commondir")) else {
+                return Ok(false);
+            };
+            let Ok(text) = String::from_utf8(text) else {
+                return Ok(false);
+            };
             dir.join(text.trim_end_matches(['\n', '\r']))
         } else {
             dir.to_path_buf()
         };
-        let objects = Source::look(&common.join("objects"))?.stat;
-        let refs = Source::look(&common.join("refs"))?.stat;
+        // Watched: without them this is no git dir, and git looks further up.
+        let objects = self.look(&common.join("objects"))?;
+        let refs = self.look(&common.join("refs"))?;
         Ok(objects.is_some_and(|s| s.dir) && refs.is_some_and(|s| s.dir))
     }
 
@@ -620,10 +680,10 @@ impl Reader {
             self.exact = false;
             return Ok(());
         }
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) if missing(&e) => return Ok(()),
-            Err(_) => {
+        let bytes = match small_file(path) {
+            Small::Bytes(b) => b,
+            Small::Missing => return Ok(()),
+            Small::Unusual => {
                 self.exact = false;
                 return Ok(());
             }
@@ -909,6 +969,10 @@ impl Chars {
                     return None;
                 }
             }
+            // A NUL ends a name in git's C strings; a control character is not modelled.
+            if c.is_control() {
+                return None;
+            }
             name.push(c);
         }
         (self.next().0 == ']').then_some(name)
@@ -978,8 +1042,13 @@ impl Chars {
 #[cfg(unix)]
 fn owned(path: &Path) -> Result<bool, ()> {
     use std::os::unix::fs::MetadataExt;
+    let euid = nix::unistd::geteuid();
+    // Under sudo git checks against `SUDO_UID`: left to git.
+    if euid.is_root() && std::env::var_os("SUDO_UID").is_some() {
+        return Ok(false);
+    }
     let m = std::fs::metadata(path).map_err(|_| ())?;
-    Ok(m.uid() == nix::unistd::geteuid().as_raw())
+    Ok(m.uid() == euid.as_raw())
 }
 
 #[cfg(not(unix))]
@@ -1024,6 +1093,9 @@ mod tests {
             keys("[s \"a\\\"b\"]k=\"v\\tw\""),
             vec![("s.a\"b.k".into(), Some("v\tw".into()))]
         );
+        // git ends a name at a NUL; such a file is left to git.
+        assert_eq!(parse(b"[filter \"evil\x00x\"]\n\tclean = sh x\n"), None);
+        assert_eq!(parse(b"[diff \"a\tb\"]\n\tcommand = x\n"), None);
         for bad in [
             "k=v",
             "[s]\n1k=v",
@@ -1251,6 +1323,74 @@ mod tests {
         assert!(
             !super::super::git_programs(&root).diff,
             "rewritten in place, time set back"
+        );
+    }
+
+    fn settle() {
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+    }
+
+    /// What is not read exactly here is asked of git and kept for one decision only: its
+    /// sources are not all known. A valueless `worktreeConfig` (true to git) is not modelled;
+    /// a `config.worktree` written later is seen.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_left_to_git_is_not_kept() {
+        if !read_in_process() {
+            return;
+        }
+        let (_t, root) = repo();
+        let config = root.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[extensions]\n\tworktreeConfig\n");
+        std::fs::write(&config, text).unwrap();
+        settle();
+        assert!(!read(&root, &Env::current()).unwrap().exact);
+        assert!(!super::super::git_programs(&root).other);
+        assert!(!super::super::git_programs(&root).other);
+        std::fs::write(
+            root.join(".git/config.worktree"),
+            "[core]\n\tfsmonitor = hook.sh\n",
+        )
+        .unwrap();
+        assert!(super::super::git_programs(&root).other, "config.worktree");
+    }
+
+    /// Kept by the real folder: a link moved from one repository to another is read again.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_moved_to_another_repository_is_read_again() {
+        let (_safe_t, safe) = repo();
+        let (_evil_t, evil) = repo();
+        git(&evil, &["config", "diff.external", "sh x"]);
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("cwd");
+        std::os::unix::fs::symlink(&safe, &link).unwrap();
+        settle();
+        assert!(!super::super::git_programs(&link).diff);
+        assert!(!super::super::git_programs(&link).diff);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&evil, &link).unwrap();
+        assert!(super::super::git_programs(&link).diff, "moved link");
+    }
+
+    /// A git dir that loses its `objects` is no git dir: git looks further up, and so does
+    /// this.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_dir_that_loses_its_objects_is_seen() {
+        let (_t, outer) = repo();
+        git(&outer, &["config", "diff.external", "sh x"]);
+        let inner = outer.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        git(&inner, &["init", "-q"]);
+        settle();
+        assert!(!super::super::git_programs(&inner).diff);
+        assert!(!super::super::git_programs(&inner).diff);
+        std::fs::rename(inner.join(".git/objects"), inner.join("objects-away")).unwrap();
+        assert!(
+            super::super::git_programs(&inner).diff,
+            "the outer repository"
         );
     }
 }
