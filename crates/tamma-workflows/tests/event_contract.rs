@@ -31,6 +31,7 @@ impl Implementer for Escaping {
             models: Default::default(),
             changed_files: vec!["/etc/passwd".into()],
             summary: String::new(),
+            needs_person: None,
         })
     }
 }

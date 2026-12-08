@@ -242,6 +242,7 @@ impl Implementer for EscapingImplementer {
             models: Default::default(),
             changed_files: vec!["../outside.rs".into()],
             summary: "escaped".into(),
+            needs_person: None,
         })
     }
 }

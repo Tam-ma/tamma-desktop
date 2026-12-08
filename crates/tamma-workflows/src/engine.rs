@@ -7114,6 +7114,13 @@ impl Workflows {
         // the approved requirements), as it reaches every other stage.
         let asked = self.request_inputs(wf)?;
         let base_available = self.available_inputs(wf)?;
+        // An implement turn that stopped with a question for the person waits for their
+        // answer; the answer goes to every implement turn after it.
+        if let Some(step) = self.implement_question(wf, stage_id, &mut state)? {
+            return Ok(step);
+        }
+        let person_notes: Vec<String> =
+            serde_json::from_value(state["person_notes"].clone()).unwrap_or_default();
         let implement = |phase: ImplementPhase,
                          diagnosis: Option<(Value, String)>,
                          attempt: u32,
@@ -7202,6 +7209,7 @@ impl Workflows {
                     checks,
                     open_review,
                     env_facts,
+                    person_notes: person_notes.clone(),
                     approval_policy,
                     project_id: wf.project_id.clone(),
                     workflow_id: wf.workflow_id.clone(),
@@ -7223,6 +7231,10 @@ impl Workflows {
                     WorkflowError::coded(tamma_core::ErrorCode::Conflict, code, e.message)
                         .with_data(json!({"code": code, "outcome_unknown": e.outcome_unknown}))
                 })?;
+            // A stop reply: nothing to verify, the person is asked first.
+            if let Some(question) = &report.needs_person {
+                return Ok(json!({"needs_person": question}));
+            }
             if let Some(bad) = report
                 .changed_files
                 .iter()
@@ -7369,12 +7381,18 @@ impl Workflows {
             // 2. Red: failing tests first.
             if remediation.is_none() && state.get("red").is_none() {
                 let red = implement(ImplementPhase::Red, None, 0, None, None)?;
+                if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &red)? {
+                    return Ok(step);
+                }
                 state["red"] = red;
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
             // 3. Green.
             if remediation.is_none() && state.get("green").is_none() {
                 let green = implement(ImplementPhase::Green, None, 0, None, None)?;
+                if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &green)? {
+                    return Ok(step);
+                }
                 state["passed"] = green["passed"].clone();
                 state["last_failure"] = green["output_tail"].clone();
                 state["last_failure_check"] = green["failed_check"].clone();
@@ -7397,6 +7415,13 @@ impl Workflows {
                     implement_checks(&state),
                     None,
                 )?;
+                if fix["needs_person"].is_string() {
+                    // The review stays pending: the fix round runs again after the answer.
+                    state["pending_review"] = feedback;
+                    return Ok(self
+                        .implement_asks(wf, stage_id, &mut state, &fix)?
+                        .unwrap_or(Step::Stale));
+                }
                 let addressed =
                     crate::review_history::addressed_comments(&feedback, &fix["summary"]);
                 state["passed"] = fix["passed"].clone();
@@ -7487,6 +7512,9 @@ impl Workflows {
                     implement_checks(&state),
                     open_review,
                 )?;
+                if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &fix)? {
+                    return Ok(step);
+                }
                 state["passed"] = fix["passed"].clone();
                 state["last_failure"] = fix["output_tail"].clone();
                 state["last_failure_check"] = fix["failed_check"].clone();
@@ -7907,6 +7935,130 @@ impl Workflows {
                 }))
             }
         }
+    }
+
+    /// An implement turn's result that is a stop reply (`{"needs_person": …}`): the question
+    /// is kept in the stage state and the stage waits for the person's answer.
+    fn implement_asks(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        state: &mut Value,
+        out: &Value,
+    ) -> Result<Option<Step>> {
+        let Some(question) = out["needs_person"].as_str() else {
+            return Ok(None);
+        };
+        state["pending_question"] = json!({"question": question});
+        self.save_stage_state(&wf.workflow_id, stage_id, state)?;
+        Ok(Some(
+            self.implement_question(wf, stage_id, state)?
+                .unwrap_or(Step::Stale),
+        ))
+    }
+
+    /// The implementer's open question to the person ([`LifecycleOutcome::NeedsPerson`]), as
+    /// the document-producing stages ask theirs: `Some` waits for (or ends with) the person;
+    /// `None` when nothing is asked, or once they answered: the question and the answer are
+    /// added to `state["person_notes"]` for the turns that run again.
+    fn implement_question(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        state: &mut Value,
+    ) -> Result<Option<Step>> {
+        let Some(question) = state["pending_question"]["question"]
+            .as_str()
+            .map(str::to_owned)
+        else {
+            return Ok(None);
+        };
+        let asked = state["person_questions"].as_u64().unwrap_or(0);
+        let now = self.now();
+        let subject_id = format!("{stage_id}:needs_person");
+        let revision = format!("g{}", wf.generation);
+        let gate = Gate {
+            workflow_id: &wf.workflow_id,
+            generation: wf.generation,
+            gate: "escalation",
+            subject_id: &subject_id,
+            subject_revision: &revision,
+            attempt: i64::try_from(asked).unwrap_or(i64::MAX),
+        };
+        let outcome = LifecycleOutcome::NeedsPerson.as_str();
+        let evidence = json!({"question": question});
+        let request = json!({"outcome": outcome, "stage_id": stage_id, "evidence": evidence});
+        let bm = self.tx(|tx| {
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            if cur.generation != wf.generation || cur.stage_index != wf.stage_index {
+                return Ok(None);
+            }
+            let (bm, fresh) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", &now)?;
+            if fresh {
+                create_task(
+                    tx,
+                    &bm.bookmark_id,
+                    &NewTask {
+                        kind: "escalation",
+                        workflow_id: wf.workflow_id.clone(),
+                        issue_id: wf.issue_id.clone(),
+                        project_id: wf.project_id.clone(),
+                        title: "Implementation needs your answer".into(),
+                        summary: format!(
+                            "Stage {stage_id} asks: {question} Answer it to run the stage again, or reject."
+                        ),
+                        subject: json!({"kind": "stage", "id": stage_id, "outcome": outcome, "evidence": evidence}),
+                        action_key: "agent-action:implement-task".into(),
+                        reason: outcome.into(),
+                        always_escalate: false,
+                    },
+                    &now,
+                )?;
+                wf_event(
+                    tx,
+                    "WORKFLOW.LIFECYCLE.ESCALATED",
+                    wf,
+                    "escalated",
+                    json!({"stage_id": stage_id, "outcome": outcome}),
+                )?;
+            }
+            Ok(Some(bm))
+        })?;
+        let Some(bm) = bm else {
+            return Ok(Some(Step::Stale));
+        };
+        if bm.is_open() {
+            return Ok(Some(Step::Waiting {
+                bookmark_id: bm.bookmark_id,
+                kind: "escalation".into(),
+            }));
+        }
+        let response = bm.response.unwrap_or_default();
+        let decision = response["decision"].as_str().unwrap_or_default();
+        if !matches!(decision, "accept" | "request_revision") {
+            return Ok(Some(Step::Rejected {
+                reason: format!("The {stage_id} stage asked the person: {question}"),
+            }));
+        }
+        // As the document stages take it: the person's words, or (approved without any)
+        // a go-ahead with what the implementer proposed.
+        let answer = response["feedback"]
+            .as_str()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(crate::ports::person_feedback)
+            .unwrap_or_else(|| "Approved. Proceed with your proposed resolution.".to_owned());
+        let mut notes: Vec<String> =
+            serde_json::from_value(state["person_notes"].clone()).unwrap_or_default();
+        notes.push(format!("{}{question}", crate::ports::PERSON_ASKED));
+        notes.push(format!("{}{answer}", crate::ports::PERSON_ANSWERED));
+        state["person_notes"] = json!(notes);
+        state["person_questions"] = json!(asked + 1);
+        if let Some(s) = state.as_object_mut() {
+            s.remove("pending_question");
+        }
+        self.save_stage_state(&wf.workflow_id, stage_id, state)?;
+        Ok(None)
     }
 
     /// A debug or coding run that escalated (or kept ending unfinished) asks the person before
