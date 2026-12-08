@@ -18,7 +18,10 @@ use serde_json::json;
 
 use crate::error::Result;
 use crate::events::ev;
-use crate::issues::{IssueChange, IssueContext, IssueRef, Tracker, TRIAGING_LABEL};
+use crate::issues::{
+    fence_untrusted, is_tamma_label, IssueChange, IssueContext, IssueRef, NewIssue, Tracker,
+    TRIAGING_LABEL, UNTRUSTED_NOTE,
+};
 use crate::service::{stable_id, CellRunPresence, Workflows};
 
 /// One `tamma:triaging` marker that Desktop itself set for a `desktop-triage` cell run.
@@ -116,6 +119,20 @@ fn row_to_marker(r: &rusqlite::Row<'_>) -> rusqlite::Result<TriageMarker> {
         created_at: r.get(5)?,
         updated_at: r.get(6)?,
     })
+}
+
+/// Longest issue text (title, body and labels) one local triage turn reads.
+const MAX_TRIAGE_ISSUE_CHARS: usize = 8000;
+
+/// Most sub-issues one `split.create` step files.
+pub const MAX_TRIAGE_CHILDREN: usize = 10;
+
+/// One sub-issue a `desktop-triage` split proposes. Its text stays on this computer: it goes to
+/// the tracker only, never to the Brain cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriageChild {
+    pub title: String,
+    pub body: String,
 }
 
 const SELECT_MARKER: &str =
@@ -233,6 +250,107 @@ impl Workflows {
             Ok(())
         })?;
         Ok(true)
+    }
+
+    fn triage_ctx(&self, project_id: &str) -> Result<IssueContext> {
+        stable_id("project_id", project_id)?;
+        Ok(IssueContext {
+            project_id: project_id.to_owned(),
+            repo_path: self.known_project_folder(project_id)?,
+            tracked_repos: Vec::new(),
+        })
+    }
+
+    /// The issue a `desktop-triage` run triages, as input for a local turn: its title, body and
+    /// labels fenced as untrusted data. The text goes to the local model only, never to the cell.
+    pub fn triage_issue_input(&self, project_id: &str, issue: &IssueRef) -> Result<String> {
+        let ctx = self.triage_ctx(project_id)?;
+        let found = self
+            .issue_sources()
+            .read(&ctx, issue)
+            .map_err(|e| crate::error::WorkflowError::invalid(e.message))?;
+        let text = format!(
+            "Title: {}\nLabels: {}\n\n{}",
+            found.title.trim(),
+            found.labels.join(", "),
+            found.body.trim()
+        );
+        let clipped: String = text.chars().take(MAX_TRIAGE_ISSUE_CHARS).collect();
+        Ok(format!(
+            "{UNTRUSTED_NOTE}\n\nThe issue to triage:\n{}",
+            fence_untrusted(&clipped)
+        ))
+    }
+
+    /// Adds Tamma's triage labels (`tamma:` labels only, never `tamma:triaging`) to `issue`.
+    /// Labels a person added are never removed.
+    pub fn triage_labels_write(
+        &self,
+        project_id: &str,
+        issue: &IssueRef,
+        run_id: &str,
+        labels: &[String],
+    ) -> Result<()> {
+        stable_id("run_id", run_id)?;
+        if labels.is_empty()
+            || labels
+                .iter()
+                .any(|l| !is_tamma_label(l) || l.eq_ignore_ascii_case(TRIAGING_LABEL))
+        {
+            return Err(crate::error::WorkflowError::invalid(
+                "Triage writes only Tamma's own labels.",
+            ));
+        }
+        let ctx = self.triage_ctx(project_id)?;
+        let change = IssueChange {
+            labels_add: labels.to_vec(),
+            ..IssueChange::default()
+        };
+        self.issue_sources()
+            .update(
+                &ctx,
+                issue,
+                &change,
+                &format!("triage-labels:{run_id}"),
+                true,
+            )
+            .map_err(|e| crate::error::WorkflowError::invalid(e.message))?;
+        Ok(())
+    }
+
+    /// Files the sub-issues a `desktop-triage` split proposed under `parent`, returning how
+    /// many were filed. Each one's command id is stable per run, so a retried step does not
+    /// file it twice on a tracker that honors command ids.
+    pub fn triage_split_create(
+        &self,
+        project_id: &str,
+        parent: &IssueRef,
+        run_id: &str,
+        children: &[TriageChild],
+    ) -> Result<u32> {
+        stable_id("run_id", run_id)?;
+        if children.is_empty() || children.len() > MAX_TRIAGE_CHILDREN {
+            return Err(crate::error::WorkflowError::invalid(format!(
+                "A split files 1 to {MAX_TRIAGE_CHILDREN} sub-issues."
+            )));
+        }
+        let ctx = self.triage_ctx(project_id)?;
+        let sources = self.issue_sources();
+        let mut filed = 0u32;
+        for (i, child) in children.iter().enumerate() {
+            let new = NewIssue {
+                title: child.title.trim().to_owned(),
+                body: child.body.trim().to_owned(),
+                labels: Vec::new(),
+                parent: Some(parent.clone()),
+                source_alert: None,
+            };
+            sources
+                .create(&ctx, &new, &format!("triage-split:{run_id}:{i}"), true)
+                .map_err(|e| crate::error::WorkflowError::invalid(e.message))?;
+            filed += 1;
+        }
+        Ok(filed)
     }
 
     /// Looks up the locally owned `tamma:triaging` marker for one Brain cell run.
