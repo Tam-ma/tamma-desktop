@@ -1471,21 +1471,26 @@ impl RetryAdvice {
     }
 }
 
-/// Whether an earlier not-done question of `wf` failed on exactly the checks in `failed`: the
+/// Whether an earlier not-done question of the run failed on exactly the checks in `failed`: the
 /// run was released from it (checked again or repaired) and the same checks failed once more.
-fn failed_the_same_before(tx: &Connection, wf: &WorkflowRow, failed: &[String]) -> Result<bool> {
+/// A question that asked to confirm commands or completion does not count.
+fn failed_the_same_before(tx: &Connection, workflow_id: &str, failed: &[String]) -> Result<bool> {
     let mut want = failed.to_vec();
     want.sort_unstable();
     let mut stmt = tx.prepare(
         "SELECT request FROM bookmarks WHERE workflow_id = ?1 AND gate = ?2 AND subject_id = ?3",
     )?;
     let requests = stmt
-        .query_map(params![wf.workflow_id, GATE, NOT_DONE], |r| {
+        .query_map(params![workflow_id, GATE, NOT_DONE], |r| {
             r.get::<_, String>(0)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(requests.iter().any(|raw| {
         let request: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+        // A card that only asked to confirm commands or completion was no failed retry.
+        if needs_command_confirmation(&request) || request["confirm_completion"] == true {
+            return false;
+        }
         let mut had: Vec<String> = request["failed_checks"]
             .as_array()
             .into_iter()
@@ -1556,7 +1561,7 @@ pub(crate) fn hold_advised(
         attempt: attempt + 1,
     };
     let confirm_completion = failed == [DoneGate::DecisionGate.id()];
-    let failed_again = failed_the_same_before(tx, wf, &failed)?;
+    let failed_again = failed_the_same_before(tx, &wf.workflow_id, &failed)?;
     let retry_recommended = advice.retry_recommended != Some(false) && !failed_again;
     let diagnosis = advice
         .diagnosis
@@ -1580,13 +1585,11 @@ pub(crate) fn hold_advised(
     let (bm, _) = open_bookmark(tx, &gate, &request, "not-done/v1", now)?;
     // Why checking again will not pass, first: the Orchestrator's diagnosis, else that the
     // same checks failed again.
-    let not_again = if retry_recommended {
-        String::new()
-    } else {
-        let why = diagnosis.clone().unwrap_or_else(|| {
-            "the same checks already failed again after the last check".to_owned()
-        });
-        format!(" Checking again is not likely to pass: {why}.")
+    let not_again = match (&diagnosis, failed_again) {
+        _ if retry_recommended => String::new(),
+        (Some(why), _) => format!(" Checking again is not likely to pass: {why}."),
+        (None, true) => " Checking again is not likely to pass: the same checks already failed again after the last check.".to_owned(),
+        (None, false) => " Checking again is not likely to pass without changes.".to_owned(),
     };
     let mut summary = if repair_stalled {
         format!(
@@ -1980,6 +1983,40 @@ pub(crate) fn release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an earlier not-done question that failed on the same checks makes a failure a
+    /// repeat: one that only asked to confirm commands or completion does not.
+    #[test]
+    fn a_confirmation_only_question_is_not_a_failed_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let failed = vec!["exact_strings".to_owned()];
+        let open = |n: i64, request: Value| {
+            conn.execute(
+                "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                    subject_revision, attempt, request, response_schema, opened_at)
+                 VALUES (?1, 'wf-1', 0, ?2, ?3, 'check', ?4, ?5, 'not-done/v1', '2026-01-01')",
+                params![format!("bm-{n}"), GATE, NOT_DONE, n, request.to_string()],
+            )
+            .unwrap();
+        };
+        assert!(!failed_the_same_before(&conn, "wf-1", &failed).unwrap());
+        open(
+            1,
+            json!({"failed_checks": ["exact_strings"], "needs_confirmation": ["d1"]}),
+        );
+        open(
+            2,
+            json!({"failed_checks": ["exact_strings"], "confirm_completion": true}),
+        );
+        open(3, json!({"failed_checks": ["exact_strings", "acceptance"]}));
+        assert!(!failed_the_same_before(&conn, "wf-1", &failed).unwrap());
+        open(
+            4,
+            json!({"failed_checks": ["exact_strings"], "needs_confirmation": []}),
+        );
+        assert!(failed_the_same_before(&conn, "wf-1", &failed).unwrap());
+    }
 
     /// A run held for the Orchestrator's decision is not released by a check-again or resume:
     /// it stays held, with nothing changed.

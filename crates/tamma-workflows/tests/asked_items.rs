@@ -1681,6 +1681,25 @@ fn a_card_does_not_recommend_check_again_when_the_orchestrator_says_it_cannot_pa
     assert!(bad.is_err());
 }
 
+/// `retry_recommended: false` with no diagnosis on the run's first not-done card: nothing
+/// failed again yet, so the card does not say so.
+#[test]
+fn a_first_card_without_a_diagnosis_does_not_claim_the_checks_failed_again() {
+    let (run, work, _) = tabby_row_run(RowTests::LooseAfterRepair);
+    let card = orc_asks_person(
+        &run,
+        &work,
+        json!({"workflow_id": work, "retry_recommended": false}),
+    );
+    assert!(recommended(&card).is_empty(), "{card}");
+    let summary = card["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with("Not done: exact_strings. Checking again is not likely to pass without changes. Reply with what to change, or stop the run."),
+        "{summary}"
+    );
+    assert!(!summary.contains("failed again"), "{summary}");
+}
+
 /// The same loop found by Tamma itself: the person chose the recommended "Check again", the
 /// repair round left the very same check failing, and the Orchestrator asked the person again
 /// without saying anything about retries. The same checks already failed after a check again,

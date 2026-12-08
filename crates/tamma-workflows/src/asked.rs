@@ -3462,6 +3462,7 @@ mod tests {
             "Tests that assert formula text compare it exactly, for example \"=B2*C2\".",
             "Tests compare formula text exactly, for instance `=A1+B1`.",
             "Compare formula text exactly, e.g. `=A1+B1`.",
+            "Compare formula text exactly, e.g., `=A1+B1`.",
             "Compare it exactly, eg `=A1+B1`.",
             "Tests compare labels exactly, such as `Total`.",
         ] {

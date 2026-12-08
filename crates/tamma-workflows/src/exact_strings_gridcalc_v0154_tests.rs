@@ -156,6 +156,7 @@ fn every_asked_string_of_the_run_is_proven_on_its_change() {
                     .into()
             },
             full_output: None,
+            report: None,
         }
     };
     let test = vec!["npm".to_owned(), "run".to_owned(), "test".to_owned()];
