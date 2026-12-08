@@ -667,3 +667,169 @@ async fn chat_word_messages_stdin_redaction_and_governance_boundaries() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_ignores_readonly_workflow_status_and_refuses_ambiguous_projects() {
+    let fx = ChatFx::unattended();
+    let daemon = fx.start().await;
+
+    let added = fx
+        .run_cli(
+            &["project", "add", fx.repo.path().to_str().unwrap(), "--json"],
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(code(&added), 0);
+    let project_id = stdout_json(&added)["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Start a real workflow directly (without an open requirements chat gate) so
+    // `workflow.status` returns a completed result containing `workflow_id`.
+    let mut c = client(&daemon).await;
+    let started = c
+        .call(
+            "workflow.start",
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": project_id,
+                "title": "Existing run",
+                "command_id": tamma_core::CommandId::generate().to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+    let existing_wf = started["workflow_id"].as_str().unwrap().to_owned();
+
+    // Turn with read-only `workflow.status` alone: `workflow_id` must stay null.
+    push_reply(
+        &fx.chat,
+        "",
+        vec![ToolCall {
+            tool: "workflow.status".into(),
+            args: json!({"workflow_id": existing_wf}),
+        }],
+    );
+    push_reply(&fx.chat, "Run 1 is in progress.", vec![]);
+    let status_turn = fx
+        .run_cli(
+            &[
+                "chat",
+                "--project",
+                &project_id,
+                "How is run 1 going?",
+                "--json",
+            ],
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(
+        code(&status_turn),
+        0,
+        "{}",
+        String::from_utf8_lossy(&status_turn.stderr)
+    );
+    let status_json = stdout_json(&status_turn);
+    assert_eq!(
+        status_json["chat"]["tool_results"][0]["tool"],
+        "workflow.status"
+    );
+    assert_eq!(
+        status_json["chat"]["tool_results"][0]["status"],
+        "completed"
+    );
+    assert_eq!(
+        status_json["chat"]["tool_results"][0]["result"]["workflow_id"],
+        existing_wf
+    );
+    assert!(
+        status_json["workflow_id"].is_null(),
+        "workflow.status must not populate top-level workflow_id: {status_json}"
+    );
+    assert!(status_json["proposal_id"].is_null(), "{status_json}");
+
+    // Turn with `workflow.status` (completed) + `workflow.start` (approval_required):
+    // must expose `proposal_id` and keep `workflow_id` null!
+    push_reply(
+        &fx.chat,
+        "",
+        vec![
+            ToolCall {
+                tool: "workflow.status".into(),
+                args: json!({"workflow_id": existing_wf}),
+            },
+            start_call(false),
+        ],
+    );
+    push_reply(&fx.chat, "Checked run 1 and proposed run 2.", vec![]);
+    let mixed = fx
+        .run_cli(
+            &[
+                "chat",
+                "--project",
+                &project_id,
+                "Check run 1 and propose run 2",
+                "--json",
+            ],
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(
+        code(&mixed),
+        0,
+        "{}",
+        String::from_utf8_lossy(&mixed.stderr)
+    );
+    let mixed_json = stdout_json(&mixed);
+    assert_eq!(
+        mixed_json["chat"]["tool_results"][0]["result"]["workflow_id"],
+        existing_wf
+    );
+    assert!(
+        mixed_json["proposal_id"].is_string(),
+        "expected proposal_id: {mixed_json}"
+    );
+    assert!(
+        mixed_json["workflow_id"].is_null(),
+        "workflow.status must not leak workflow_id beside a proposal: {mixed_json}"
+    );
+
+    // Register a second project: omitting `--project` must fail with usage error instead of
+    // silently routing to `"default"`.
+    let repo2 = tempfile::Builder::new().prefix("r2").tempdir().unwrap();
+    init_repo(repo2.path());
+    let added2 = fx
+        .run_cli(
+            &["project", "add", repo2.path().to_str().unwrap(), "--json"],
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(code(&added2), 0);
+
+    let ambiguous = fx
+        .run_cli(&["chat", "hello without project", "--json"], None, &[])
+        .await;
+    assert_eq!(
+        code(&ambiguous),
+        2,
+        "ambiguous multi-project chat must exit 2: stdout={} stderr={}",
+        String::from_utf8_lossy(&ambiguous.stdout),
+        String::from_utf8_lossy(&ambiguous.stderr)
+    );
+    let amb_json = stdout_json(&ambiguous);
+    assert_eq!(amb_json["error"]["category"], "usage");
+    assert!(
+        amb_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--project"),
+        "{amb_json}"
+    );
+
+    daemon.shutdown().await;
+}

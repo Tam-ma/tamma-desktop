@@ -25,6 +25,15 @@ const DEFAULT_PROJECT: &str = "default";
 /// Upper bound when reading a chat message from stdin (guards against unbounded input).
 const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 
+/// Tools in `orc.chat` `tool_results` whose completion means a workflow was actually started
+/// or resumed (excluding read-only lookups, cancellations, and questions).
+const START_OR_RESUME_TOOLS: &[&str] = &[
+    "workflow.start",
+    "workflow.resume",
+    "schedule.run_now",
+    "issue.work",
+];
+
 /// Event types that compose a project's Orchestrator chat thread (matching Desktop's projection).
 const CHAT_HISTORY_TYPES: &[&str] = &[
     "ORC.MESSAGE.SUBMITTED",
@@ -63,18 +72,23 @@ fn clean_id<'a>(raw: &'a str, flag: &str) -> Result<&'a str, CliError> {
     Ok(trimmed)
 }
 
-fn read_stdin_text() -> Result<String, CliError> {
-    let mut buf = String::new();
-    std::io::stdin()
-        .take(MAX_STDIN_BYTES + 1)
-        .read_to_string(&mut buf)
+fn read_bounded_utf8<R: std::io::Read>(reader: R, max_bytes: u64) -> Result<String, CliError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| CliError::usage(format!("cannot read chat message from stdin: {e}")))?;
-    if buf.len() as u64 > MAX_STDIN_BYTES {
+    if bytes.len() as u64 > max_bytes {
         return Err(CliError::usage(format!(
-            "chat message on stdin exceeds {MAX_STDIN_BYTES} bytes"
+            "chat message on stdin exceeds {max_bytes} bytes"
         )));
     }
-    Ok(buf)
+    String::from_utf8(bytes)
+        .map_err(|e| CliError::usage(format!("chat message on stdin is not valid UTF-8: {e}")))
+}
+
+fn read_stdin_text() -> Result<String, CliError> {
+    read_bounded_utf8(std::io::stdin(), MAX_STDIN_BYTES)
 }
 
 fn resolve_message_text(args: &ChatArgs) -> Result<String, CliError> {
@@ -103,7 +117,7 @@ fn resolve_message_text(args: &ChatArgs) -> Result<String, CliError> {
 }
 
 /// Resolves `--project` or picks the sole registered project, a unique project matching the
-/// current working directory's folder name, or `default`.
+/// current working directory's folder name, or `default` when no projects are registered.
 async fn resolve_project(s: &mut Session, explicit: Option<&str>) -> Result<String, CliError> {
     if let Some(p) = explicit {
         return Ok(clean_id(p, "--project")?.to_owned());
@@ -138,9 +152,6 @@ fn pick_project(
                     return Ok((*one).to_owned());
                 }
             }
-            if many.iter().any(|(id, _)| *id == DEFAULT_PROJECT) {
-                return Ok(DEFAULT_PROJECT.to_owned());
-            }
             Err(CliError::usage(
                 "multiple projects are registered; specify one with --project <ID>",
             ))
@@ -165,10 +176,13 @@ fn extract_proposal(chat: &Value, project_id: &str) -> (Option<String>, Option<V
         .get("tool_results")
         .and_then(Value::as_array)
         .and_then(|results| {
-            results
-                .iter()
-                .rev()
-                .find(|r| non_empty_str(r, "proposal_id").is_some())
+            results.iter().rev().find(|r| {
+                r.get("status").and_then(Value::as_str) == Some("approval_required")
+                    && r.get("dry_run") != Some(&Value::Bool(true))
+                    && r.get("result").and_then(|res| res.get("dry_run"))
+                        != Some(&Value::Bool(true))
+                    && non_empty_str(r, "proposal_id").is_some()
+            })
         });
 
     let (proposal_id, source) = if let Some(entry) = from_tool {
@@ -227,6 +241,12 @@ fn extract_workflow_id(chat: &Value) -> Option<String> {
     }
     if let Some(results) = chat.get("tool_results").and_then(Value::as_array) {
         for entry in results.iter().rev() {
+            let Some(tool) = entry.get("tool").and_then(Value::as_str) else {
+                continue;
+            };
+            if !START_OR_RESUME_TOOLS.contains(&tool) {
+                continue;
+            }
             if entry.get("dry_run") == Some(&Value::Bool(true))
                 || entry.get("result").and_then(|r| r.get("dry_run")) == Some(&Value::Bool(true))
             {
@@ -799,25 +819,100 @@ mod tests {
 
         let none = json!({"reply": "Just chatting", "tool_results": []});
         assert_eq!(extract_proposal(&none, "shop"), (None, None));
+
+        // Non-pending or dry-run tool_results carrying a proposal_id must be ignored.
+        for ignored in [
+            json!({
+                "tool_results": [{
+                    "tool": "workflow.start",
+                    "status": "completed",
+                    "proposal_id": "prop-done"
+                }]
+            }),
+            json!({
+                "tool_results": [{
+                    "tool": "workflow.start",
+                    "status": "failed",
+                    "proposal_id": "prop-failed"
+                }]
+            }),
+            json!({
+                "tool_results": [{
+                    "tool": "workflow.start",
+                    "status": "approval_required",
+                    "dry_run": true,
+                    "proposal_id": "prop-dry"
+                }]
+            }),
+        ] {
+            assert_eq!(
+                extract_proposal(&ignored, "shop"),
+                (None, None),
+                "{ignored}"
+            );
+        }
     }
 
     #[test]
-    fn extract_workflow_id_handles_direct_tool_intake_and_ignores_dry_run() {
+    fn extract_workflow_id_handles_direct_tool_intake_and_ignores_dry_run_and_non_start_tools() {
         assert_eq!(
             extract_workflow_id(&json!({"workflow_id": "wf-repair"})).as_deref(),
             Some("wf-repair")
         );
-        assert_eq!(
-            extract_workflow_id(&json!({
-                "tool_results": [{
-                    "tool": "workflow.start",
+        for tool in START_OR_RESUME_TOOLS {
+            assert_eq!(
+                extract_workflow_id(&json!({
+                    "tool_results": [{
+                        "tool": tool,
+                        "status": "completed",
+                        "result": {"workflow_id": "wf-started"}
+                    }]
+                }))
+                .as_deref(),
+                Some("wf-started"),
+                "{tool}"
+            );
+        }
+        // Read-only lookups, cancellations, questions, and switches must NOT populate workflow_id.
+        for tool in [
+            "workflow.status",
+            "workflow.cancel",
+            "workflow.ask_person",
+            "provider.switch",
+        ] {
+            assert_eq!(
+                extract_workflow_id(&json!({
+                    "tool_results": [{
+                        "tool": tool,
+                        "status": "completed",
+                        "result": {"workflow_id": "wf-other"}
+                    }]
+                })),
+                None,
+                "{tool}"
+            );
+        }
+        // A completed workflow.status alongside a pending workflow.start proposal yields None.
+        let mixed = json!({
+            "tool_results": [
+                {
+                    "tool": "workflow.status",
                     "status": "completed",
-                    "result": {"workflow_id": "wf-started"}
-                }]
-            }))
-            .as_deref(),
-            Some("wf-started")
+                    "result": {"workflow_id": "wf-existing"}
+                },
+                {
+                    "tool": "workflow.start",
+                    "status": "approval_required",
+                    "proposal_id": "prop-99"
+                }
+            ]
+        });
+        assert_eq!(extract_workflow_id(&mixed), None);
+        assert_eq!(
+            extract_proposal(&mixed, "shop").0.as_deref(),
+            Some("prop-99")
         );
+
         assert_eq!(
             extract_workflow_id(&json!({
                 "tool_results": [{
@@ -847,28 +942,54 @@ mod tests {
         );
         assert_eq!(
             pick_project(
-                &[("p1", Some("alpha".into())), ("p2", Some("beta".into())),],
+                &[("p1", Some("alpha".into())), ("p2", Some("beta".into()))],
                 Some("beta")
             )
             .unwrap(),
             "p2"
         );
-        assert_eq!(
-            pick_project(
-                &[
-                    ("default", Some("alpha".into())),
-                    ("p2", Some("beta".into())),
-                ],
-                Some("other")
-            )
-            .unwrap(),
-            "default"
-        );
+        // Ambiguous multi-project invocations must fail even when one project has id `default`.
         assert!(pick_project(
-            &[("p1", Some("alpha".into())), ("p2", Some("beta".into())),],
+            &[
+                ("default", Some("alpha".into())),
+                ("p2", Some("beta".into())),
+            ],
             Some("other")
         )
         .is_err());
+        assert!(pick_project(
+            &[
+                ("default", Some("alpha".into())),
+                ("p2", Some("beta".into())),
+            ],
+            None
+        )
+        .is_err());
+        assert!(pick_project(
+            &[("p1", Some("alpha".into())), ("p2", Some("beta".into()))],
+            Some("other")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn read_bounded_utf8_reports_size_limit_even_across_multibyte_boundary() {
+        // 5 copies of a 2-byte UTF-8 char = 10 bytes; with max_bytes = 5, take(6) splits a code
+        // point if read into String directly, so reading bytes first must report the size limit.
+        let payload = "é".repeat(5);
+        let err = read_bounded_utf8(payload.as_bytes(), 5).unwrap_err();
+        assert!(
+            err.message.contains("exceeds 5 bytes"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert_eq!(read_bounded_utf8(payload.as_bytes(), 10).unwrap(), payload);
+        let invalid = read_bounded_utf8(&[0xff, 0xfe][..], 10).unwrap_err();
+        assert!(
+            invalid.message.contains("UTF-8"),
+            "unexpected error: {}",
+            invalid.message
+        );
     }
 
     #[test]

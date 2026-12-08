@@ -773,7 +773,7 @@ Examples:
 
 #[derive(Debug, Args)]
 pub struct ChatArgs {
-    /// Project id (default: the sole registered project, or `default`).
+    /// Project id (default: the sole registered project, a unique cwd match, or `default` when none are registered).
     #[arg(long, short = 'p', value_name = "ID")]
     pub project: Option<String>,
 
@@ -790,11 +790,19 @@ pub struct ChatArgs {
     pub stdin: bool,
 
     /// Idempotency key for `orc.chat` (retrying with the same id replays the previous answer).
-    #[arg(long, value_name = "ID")]
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["history", "status", "proposal", "dismiss_proposal"]
+    )]
     pub command_id: Option<String>,
 
     /// Run id this turn's usage counts toward (e.g. a benchmark run spanning several turns).
-    #[arg(long, value_name = "ID")]
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["history", "status", "proposal", "dismiss_proposal"]
+    )]
     pub run_id: Option<String>,
 
     /// Show recent Orchestrator chat history for the project instead of sending a message.
@@ -1519,7 +1527,7 @@ mod tests {
             Some(Command::Chat(ChatArgs { dismiss_proposal: Some(ref id), .. })) if id == "prop-1"
         ));
 
-        // Conflicting modes fail with exit 2.
+        // Conflicting modes and send-only flags fail with exit 2.
         for bad in [
             &["chat", "hi", "--message", "bye"][..],
             &["chat", "hi", "--stdin"][..],
@@ -1527,6 +1535,14 @@ mod tests {
             &["chat", "hi", "--status"][..],
             &["chat", "--history", "--status"][..],
             &["chat", "--proposal", "p", "--dismiss-proposal", "p"][..],
+            &["chat", "--command-id", "c1", "--history"][..],
+            &["chat", "--command-id", "c1", "--status"][..],
+            &["chat", "--command-id", "c1", "--proposal", "p1"][..],
+            &["chat", "--command-id", "c1", "--dismiss-proposal", "p1"][..],
+            &["chat", "--run-id", "r1", "--history"][..],
+            &["chat", "--run-id", "r1", "--status"][..],
+            &["chat", "--run-id", "r1", "--proposal", "p1"][..],
+            &["chat", "--run-id", "r1", "--dismiss-proposal", "p1"][..],
         ] {
             let err = parse(bad).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{bad:?}");
