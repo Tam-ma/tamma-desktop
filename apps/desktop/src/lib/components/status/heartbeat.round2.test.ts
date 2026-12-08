@@ -50,8 +50,9 @@ it("displays measured native latency, diagnoses slow replies and clears the read
   // The policy toast now lives in App's in-flow toast stack (v0141-toasts-and-composer.test.ts),
   // so the status bar must not render its own copy.
   expect(screen.queryByTestId("policy-toast")).toBeNull();
-  await fireEvent.click(screen.getByTestId("failover-indicator"));
-  expect(ui.usageTab).toBe("limits");
+  // One provider-health control replaces the separate ⇆ switch counter (provider-health.test.ts).
+  expect(screen.queryByTestId("failover-indicator")).toBeNull();
+  expect(screen.getByTestId("provider-health")).toBeInTheDocument();
   view.unmount();
   request.mockClear();
   await vi.advanceTimersByTimeAsync(10000);
