@@ -1992,12 +1992,14 @@ where = ["in"]
 required_any_option = ["-n"]
 # `sh FILE -n` runs FILE with `-n` as its `$1`: the option only counts before the file.
 options_after_positionals = false
+# The operand is a file already in the checkout, never a `+` option: `+n` undoes `-n` and the
+# shell runs its stdin.
 double_dash = "forbidden"
 options = [
   { names = ["-n"], arity = "flag" },
 ]
-positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }] }
-examples = { match = ["sh -n scripts/check.sh"], not_match = ["sh -n /opt/x.sh", "sh -n", "sh scripts/check.sh -n"] }
+positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }] }
+examples = { match = ["sh -n scripts/check.sh"], not_match = ["sh -n /opt/x.sh", "sh -n", "sh scripts/check.sh -n", "sh -n +n"] }
 
 # A script file of the run's checkout, run by `sh` like `node scripts/x.mjs`: a local run, which
 # asks until it runs in a verified sandbox. Only a file already in the checkout: `-c`, stdin, a
@@ -2028,12 +2030,14 @@ where = ["in"]
 required_any_option = ["-n"]
 # `sh FILE -n` runs FILE with `-n` as its `$1`: the option only counts before the file.
 options_after_positionals = false
+# The operand is a file already in the checkout, never a `+` option: `+n` undoes `-n` and the
+# shell runs its stdin.
 double_dash = "forbidden"
 options = [
   { names = ["-n"], arity = "flag" },
 ]
-positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }] }
-examples = { match = ["bash -n scripts/check.sh"], not_match = ["bash -n /opt/x.sh", "bash -n", "bash scripts/check.sh -n"] }
+positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }] }
+examples = { match = ["bash -n scripts/check.sh"], not_match = ["bash -n /opt/x.sh", "bash -n", "bash scripts/check.sh -n", "bash -n +n"] }
 
 # A script file of the run's checkout, run by `bash` like `node scripts/x.mjs`: a local run,
 # which asks until it runs in a verified sandbox. Only a file already in the checkout: `-c`,
@@ -2064,12 +2068,14 @@ where = ["in"]
 required_any_option = ["-n"]
 # `sh FILE -n` runs FILE with `-n` as its `$1`: the option only counts before the file.
 options_after_positionals = false
+# The operand is a file already in the checkout, never a `+` option: `+n` undoes `-n` and the
+# shell runs its stdin.
 double_dash = "forbidden"
 options = [
   { names = ["-n"], arity = "flag" },
 ]
-positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }] }
-examples = { match = ["zsh -n scripts/check.sh"], not_match = ["zsh -n /opt/x.sh", "zsh -n", "zsh scripts/check.sh -n"] }
+positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }] }
+examples = { match = ["zsh -n scripts/check.sh"], not_match = ["zsh -n /opt/x.sh", "zsh -n", "zsh scripts/check.sh -n", "zsh -n +n"] }
 
 # A script file of the run's checkout, run by `zsh` like `node scripts/x.mjs`: a local run,
 # which asks until it runs in a verified sandbox. Only a file already in the checkout: `-c`,
@@ -2100,12 +2106,14 @@ where = ["in"]
 required_any_option = ["-n"]
 # `sh FILE -n` runs FILE with `-n` as its `$1`: the option only counts before the file.
 options_after_positionals = false
+# The operand is a file already in the checkout, never a `+` option: `+n` undoes `-n` and the
+# shell runs its stdin.
 double_dash = "forbidden"
 options = [
   { names = ["-n"], arity = "flag" },
 ]
-positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }] }
-examples = { match = ["dash -n scripts/check.sh"], not_match = ["dash -n /opt/x.sh", "dash -n", "dash scripts/check.sh -n"] }
+positionals = { any = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }] }
+examples = { match = ["dash -n scripts/check.sh"], not_match = ["dash -n /opt/x.sh", "dash -n", "dash scripts/check.sh -n", "dash -n +n"] }
 
 # A script file of the run's checkout, run by `dash` like `node scripts/x.mjs`: a local run,
 # which asks until it runs in a verified sandbox. Only a file already in the checkout: `-c`,
@@ -2156,7 +2164,8 @@ examples = { match = ["uuidgen", "uuidgen -r"], not_match = ["uuidgen --sha1 -n 
 # `test` and `[ … ]` (which the shell reader writes as `test`): compares strings and numbers, or
 # checks that a file of the run's exists or is a folder. It changes nothing and prints nothing. A
 # file test of a path outside the run does not match (`test -f /etc/shadow`). `-nt`, `-ot` and
-# `-ef` compare two files of any place, so they never match: options take their value only as
+# `-ef` compare two files of any place, so they never match, nor does `-a` (a unary `-a FILE` is
+# `-e FILE` in sh and bash, on any path): options take their value only as
 # the next word (`-nt` is never `-n` with `t`), and `-n`/`-z` never take a word starting with
 # `-` (`test -n -ot /etc/hosts` compares files). A secret named anywhere in the words is still
 # `fs.read.secrets` (the matcher's universal secret-read check).
@@ -2170,10 +2179,10 @@ double_dash = "forbidden"
 options = [
   { names = ["-e", "-f", "-d", "-r", "-w", "-x", "-s", "-L", "-h", "-p", "-S", "-b", "-c", "-g", "-u", "-k", "-O", "-G", "-N"], arity = "separate_only", value_kind = { kind = "path_in_project" } },
   { names = ["-n", "-z"], arity = "separate_only", value_kind = { kind = "test_operand" } },
-  { names = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-a", "-o", "-t"], arity = "flag" },
+  { names = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-o", "-t"], arity = "flag" },
 ]
 positionals = { any = [{ kind = { kind = "text" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["test -n x", "test -f package.json", "test -d src", "test 1 -ne 0", "test a = b", "test -z ''"], not_match = ["test -f /etc/shadow", "test -d /opt/x", "test -n -ot /etc/hosts", "test -z -nt /etc/hosts", "test x -nt /etc/hosts", "test /etc/hosts -ef x", "test x -ot /etc/hosts", "test -fpackage.json"] }
+examples = { match = ["test -n x", "test -f package.json", "test -d src", "test 1 -ne 0", "test a = b", "test -z ''"], not_match = ["test -f /etc/shadow", "test -d /opt/x", "test -n -ot /etc/hosts", "test -z -nt /etc/hosts", "test x -nt /etc/hosts", "test /etc/hosts -ef x", "test x -ot /etc/hosts", "test -fpackage.json", "test -a /etc/hosts", "test ! -a /etc/hosts"] }
 [[form]]
 id = "python3.stdin"
 command = "python3"

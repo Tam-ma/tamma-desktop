@@ -63,6 +63,30 @@ fn a_shell_option_after_the_script_is_no_syntax_check() {
     assert!(c.action_id.starts_with("fs.read"), "{:?}", parts(&c));
 }
 
+/// `+n` undoes `-n`: `sh -n +n` runs its stdin. Never a syntax check, however stdin comes.
+#[test]
+fn a_plus_option_after_n_is_no_syntax_check() {
+    let l = checkout();
+    for sh in ["sh", "bash", "zsh", "dash"] {
+        for line in [
+            format!("{sh} -n +n"),
+            format!("{sh} -n +n < scripts/check.sh"),
+            format!("cat scripts/check.sh | {sh} -n +n"),
+        ] {
+            let c = l.classify(&line, true);
+            assert!(
+                !c.action_id.starts_with("fs.read") && c.level > 1,
+                "{line}: {} {} {:?}",
+                c.action_id,
+                c.level,
+                parts(&c)
+            );
+            let w = wrong(&l, &[line.as_str()], true);
+            assert!(w.is_empty(), "{w:#?}");
+        }
+    }
+}
+
 #[test]
 fn a_plus_shell_option_is_no_script() {
     let l = checkout();
@@ -107,6 +131,9 @@ fn a_test_operand_never_takes_an_option_or_a_path_outside() {
             "test x -ot /etc/hosts",
             "test /etc/hosts -ef x",
             "test -f ~/.ssh/id_rsa",
+            "test -a /etc/hosts",
+            "test ! -a /etc/hosts",
+            "[ -a /etc/hosts ]",
         ],
         true,
     );
