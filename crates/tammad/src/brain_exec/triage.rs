@@ -25,6 +25,13 @@ use super::{turn_restriction_gap, DaemonExecutor, Delivery, TurnPermissions};
 /// The governance action every tracker write of a triage run goes through.
 const TRIAGE_ACTION: &str = "agent-action:triage-issue";
 
+/// Adding or removing labels on the issue (`tracker.issue.label`, level 55): `triage.mark`
+/// and `labels.write` also need it, so a low dial or a rule on tracker writes asks first.
+const LABEL_ACTION: &str = "effect:git.issue.labels.set";
+
+/// Filing an issue (`tracker.issue.create`, level 65): `split.create` also needs it.
+const CREATE_ACTION: &str = "tool:issue.create";
+
 /// The one label triage writes when it reached `labels.write` without a decision.
 const ERROR_LABEL: &str = "tamma:error";
 
@@ -56,7 +63,20 @@ impl TriageTarget {
 pub(crate) struct TriageLocal {
     decision: TriageReceipt,
     children: Vec<TriageChild>,
+    /// Which `split.decompose` answer `children` holds (part of each sub-issue's command id).
+    round: u32,
     filed: Option<u32>,
+}
+
+impl TriageLocal {
+    /// Forgets the drafted decision (kind, priority, automation, split, cause): a draft that
+    /// failed or that a review rejected must never reach `labels.write`.
+    fn drop_draft(&mut self) {
+        self.decision = TriageReceipt {
+            clarity: self.decision.clarity.take(),
+            ..Default::default()
+        };
+    }
 }
 
 /// What a triage stage asks its local turn to return, in the closed vocabulary.
@@ -200,12 +220,25 @@ impl DaemonExecutor {
         self.triage_state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Every action a tracker write needs, asked in order; the first refusal stops.
+    fn allowed_all(&self, ctx: &StepContext<'_>, actions: &[(&str, &str)]) -> bool {
+        actions
+            .iter()
+            .all(|(action, title)| self.allowed(ctx, action, title))
+    }
+
     /// `triage.mark`: adds `tamma:triaging`, recording ownership only when Desktop added it.
     fn triage_mark(&self, ctx: &StepContext<'_>) -> CallOutcome {
         let (Some(target), Some(w)) = (&self.triage, self.workflows.upgrade()) else {
             return CallOutcome::blocked("triage.no_issue");
         };
-        if !self.allowed(ctx, TRIAGE_ACTION, "Mark this issue as being triaged?") {
+        if !self.allowed_all(
+            ctx,
+            &[
+                (TRIAGE_ACTION, "Triage this issue?"),
+                (LABEL_ACTION, "Mark this issue as being triaged?"),
+            ],
+        ) {
             return CallOutcome::blocked("governance.denied");
         }
         let workflow_id = self.workflow.as_ref().map(|wf| wf.workflow_id.as_str());
@@ -243,10 +276,15 @@ impl DaemonExecutor {
         let (Some(target), Some(w)) = (&self.triage, self.workflows.upgrade()) else {
             return CallOutcome::blocked("triage.no_issue");
         };
-        if !self.allowed(
+        if !self.allowed_all(
             ctx,
-            TRIAGE_ACTION,
-            "Label this issue with Tamma's triage decision?",
+            &[
+                (TRIAGE_ACTION, "Triage this issue?"),
+                (
+                    LABEL_ACTION,
+                    "Label this issue with Tamma's triage decision?",
+                ),
+            ],
         ) {
             return CallOutcome::blocked("governance.denied");
         }
@@ -278,14 +316,29 @@ impl DaemonExecutor {
         if let Some(n) = self.triage_state().filed {
             return filed(n);
         }
-        if !self.allowed(ctx, TRIAGE_ACTION, "File the sub-issues triage proposed?") {
+        if !self.allowed_all(
+            ctx,
+            &[
+                (TRIAGE_ACTION, "Triage this issue?"),
+                (CREATE_ACTION, "File the sub-issues triage proposed?"),
+            ],
+        ) {
             return CallOutcome::blocked("governance.denied");
         }
-        let children = self.triage_state().children.clone();
+        let (children, round) = {
+            let state = self.triage_state();
+            (state.children.clone(), state.round)
+        };
         if children.is_empty() {
             return needs_revision();
         }
-        match w.triage_split_create(&target.project_id, &target.issue, ctx.run_id, &children) {
+        match w.triage_split_create(
+            &target.project_id,
+            &target.issue,
+            ctx.run_id,
+            round,
+            &children,
+        ) {
             Ok(n) => {
                 self.triage_state().filed = Some(n);
                 filed(n)
@@ -300,9 +353,35 @@ impl DaemonExecutor {
         }
     }
 
+    /// One read-only turn of a triage stage. A new draft replaces the old one, and a draft
+    /// that fails or that a review does not approve is forgotten, so `labels.write` then
+    /// writes `tamma:error` rather than a rejected decision.
+    fn triage_turn(
+        &self,
+        ctx: &StepContext<'_>,
+        role: Role,
+        allowed_tools: &[String],
+        max_turns: u16,
+        delivery: &mut Delivery,
+    ) -> CallOutcome {
+        let stage = ctx.directive.stage_id.as_str();
+        let draft = stage == "decision.draft";
+        if draft {
+            self.triage_state().drop_draft();
+        }
+        let outcome = self.triage_stage_turn(ctx, role, allowed_tools, max_turns, delivery);
+        let rejected =
+            outcome.status != CallStatus::Succeeded || outcome.review_approved == Some(false);
+        if rejected && (draft || tamma_brain_client::triage::is_desktop_triage_review_stage(stage))
+        {
+            self.triage_state().drop_draft();
+        }
+        outcome
+    }
+
     /// One read-only turn of a triage stage in the run's worktree, its answer mapped onto the
     /// closed triage vocabulary.
-    fn triage_turn(
+    fn triage_stage_turn(
         &self,
         ctx: &StepContext<'_>,
         role: Role,
@@ -376,10 +455,18 @@ impl DaemonExecutor {
                 if children.is_empty() {
                     return needs_revision();
                 }
-                let count = children.len() as u32;
                 let mut state = self.triage_state();
-                state.children = children;
-                state.filed = None;
+                // Sub-issues are filed once per run: a decomposition after they were filed
+                // reports what was filed and files nothing new.
+                let count = match state.filed {
+                    Some(n) => n,
+                    None => {
+                        let count = children.len() as u32;
+                        state.children = children;
+                        state.round += 1;
+                        count
+                    }
+                };
                 outcome.triage = Some(TriageReceipt {
                     child_count: Some(count),
                     ..Default::default()

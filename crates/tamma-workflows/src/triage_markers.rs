@@ -147,6 +147,9 @@ impl Workflows {
     /// already carries `tamma:triaging` (e.g. set manually by a person or another runner), does
     /// not claim ownership and returns `Ok(None)` so cleanup will never remove someone else's
     /// marker.
+    ///
+    /// The caller must already have the person's (or the policy's) approval for changing the
+    /// issue's labels (`tracker.issue.label`): the tracker call is sent as confirmed.
     pub fn triage_marker_set(
         &self,
         project_id: &str,
@@ -284,6 +287,9 @@ impl Workflows {
 
     /// Adds Tamma's triage labels (`tamma:` labels only, never `tamma:triaging`) to `issue`.
     /// Labels a person added are never removed.
+    ///
+    /// The caller must already have the person's (or the policy's) approval for changing the
+    /// issue's labels (`tracker.issue.label`): the tracker call is sent as confirmed.
     pub fn triage_labels_write(
         &self,
         project_id: &str,
@@ -319,13 +325,18 @@ impl Workflows {
     }
 
     /// Files the sub-issues a `desktop-triage` split proposed under `parent`, returning how
-    /// many were filed. Each one's command id is stable per run, so a retried step does not
-    /// file it twice on a tracker that honors command ids.
+    /// many were filed. Each one's command id is stable per run and decomposition `round`, so
+    /// a retried step does not file it twice on a tracker that honors command ids, and a new
+    /// decomposition never reuses an earlier one's ids.
+    ///
+    /// The caller must already have the person's (or the policy's) approval for filing issues
+    /// (`tracker.issue.create`): the tracker call is sent as confirmed.
     pub fn triage_split_create(
         &self,
         project_id: &str,
         parent: &IssueRef,
         run_id: &str,
+        round: u32,
         children: &[TriageChild],
     ) -> Result<u32> {
         stable_id("run_id", run_id)?;
@@ -346,7 +357,12 @@ impl Workflows {
                 source_alert: None,
             };
             sources
-                .create(&ctx, &new, &format!("triage-split:{run_id}:{i}"), true)
+                .create(
+                    &ctx,
+                    &new,
+                    &format!("triage-split:{run_id}:{round}:{i}"),
+                    true,
+                )
                 .map_err(|e| crate::error::WorkflowError::invalid(e.message))?;
             filed += 1;
         }

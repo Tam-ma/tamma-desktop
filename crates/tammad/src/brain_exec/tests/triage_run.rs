@@ -55,6 +55,11 @@ fn answer(req: &TurnRequest) -> TurnOutcome {
     } else {
         format!("Context gathered for {TITLE_CANARY}")
     };
+    reply(output)
+}
+
+/// A finished turn that answered `output`.
+fn reply(output: String) -> TurnOutcome {
     TurnOutcome {
         output,
         native_thread_id: None,
@@ -423,4 +428,217 @@ async fn a_triage_turn_without_the_runs_worktree_never_runs() {
         "a turn ran outside the worktree"
     );
     w.assert_nothing_leaked();
+}
+
+/// Runs one `desktop-triage` stage's default call through the executor, as the driver does.
+fn step(exec: &DaemonExecutor, run_id: &str, stage: &str, role: Role) -> CallOutcome {
+    use tamma_brain_client::protocol::{ModelTier, StepDirective};
+    let directive = StepDirective {
+        step_id: stage.into(),
+        step_seq: 1,
+        stage_id: stage.into(),
+        pack_version: "core@2026.11".into(),
+        workflow_version: "3".into(),
+        role,
+        recommended_tier: ModelTier::Balanced,
+        compiled_brief: format!("## {stage}\nTriage the issue."),
+        acceptance_checks: vec![],
+        exact_calls: vec![],
+        max_retries: 1,
+        directive_hash: "0".repeat(64),
+        expires_at_ms: 0,
+        watermark_id: String::new(),
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ctx = StepContext {
+        run_id,
+        depth: 0,
+        directive: &directive,
+        cancel: &cancel,
+    };
+    let call = tamma_brain_client::driver::default_turn(&directive);
+    tokio::task::block_in_place(|| exec.execute(&ctx, &call))
+}
+
+fn decided(w: &World, action: &str) -> bool {
+    w.wf.decide_action(action).unwrap().decision == tamma_workflows::governance::Decision::Automated
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracker_writes_wait_for_their_own_level_not_the_triage_level() {
+    let w = world().await;
+    w.issues.add(issue("acme/ledger#20", &["bug"]));
+    // No work run: a write the policy does not automate is refused at once (no card).
+    let exec = DaemonExecutor::new(
+        Some(w.hub.clone()),
+        Some(w.checkout.clone()),
+        Arc::downgrade(&w.wf),
+        None,
+        w.pids.clone(),
+    )
+    .with_triage_issue(PROJECT, IssueRef::parse("acme/ledger#20").unwrap());
+
+    // At dial 50 the triage action itself (level 1) is automated, but changing labels (55)
+    // and filing issues (65) are not: every tracker write is refused and nothing is written.
+    w.wf.governance_dial_set(json!({"value": 50}), "desktop")
+        .unwrap();
+    assert!(decided(&w, "agent-action:triage-issue"));
+    assert!(!decided(&w, "effect:git.issue.labels.set"));
+    assert!(!decided(&w, "tool:issue.create"));
+    for stage in ["triage.mark", "labels.write", "split.create"] {
+        let o = step(&exec, "triage-run-1", stage, Role::Orchestrator);
+        assert_eq!(o.status, CallStatus::Blocked, "{stage}");
+        assert_eq!(o.note.as_deref(), Some("governance.denied"), "{stage}");
+    }
+    assert!(w.issues.updates().is_empty(), "{:?}", w.issues.updates());
+    assert!(w.issues.creates().is_empty());
+    assert!(w.wf.triage_markers_for_project(PROJECT).unwrap().is_empty());
+
+    // At dial 60 labels may change, but filing sub-issues still is not automated.
+    w.wf.governance_dial_set(json!({"value": 60}), "desktop")
+        .unwrap();
+    assert_eq!(
+        step(&exec, "triage-run-1", "triage.mark", Role::Orchestrator).status,
+        CallStatus::Succeeded
+    );
+    let split = step(&exec, "triage-run-1", "split.create", Role::Orchestrator);
+    assert_eq!(split.note.as_deref(), Some("governance.denied"));
+    assert!(w.issues.creates().is_empty());
+    assert_eq!(w.issues.updates().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_a_review_rejected_or_that_failed_is_never_written_as_labels() {
+    let w = world().await;
+    let draft = || {
+        reply(
+            json!({"kind": "backend-bug", "priority": "p1", "automation": "auto", "split": false})
+                .to_string(),
+        )
+    };
+    // A review that asks for changes.
+    w.issues.add(issue("acme/ledger#21", &["bug"]));
+    let exec = w.executor("acme/ledger#21");
+    w.account.next_turn_from(move |_| draft());
+    w.account.next_turn_from(|_| {
+        reply(
+            json!({"verdict": "request_changes", "issues": [
+                {"id": "R1", "severity": "blocking", "description": "Wrong kind."}]})
+            .to_string(),
+        )
+    });
+    let drafted = step(&exec, "triage-run-21", "decision.draft", Role::Planner);
+    assert!(drafted
+        .triage
+        .as_ref()
+        .is_some_and(|t| t.automation.is_some()));
+    let review = step(
+        &exec,
+        "triage-run-21",
+        "decision.review.developer",
+        Role::Reviewer,
+    );
+    assert_eq!(review.review_approved, Some(false));
+    assert_eq!(
+        step(&exec, "triage-run-21", "labels.write", Role::Orchestrator).status,
+        CallStatus::Succeeded
+    );
+    let labels = w.issues.issue("acme/ledger#21").unwrap().labels;
+    assert_eq!(labels, vec!["bug", "tamma:error"]);
+
+    // A later draft that fails replaces an earlier good one.
+    w.issues.add(issue("acme/ledger#22", &["bug"]));
+    let exec = w.executor("acme/ledger#22");
+    w.account.next_turn_from(move |_| draft());
+    w.account
+        .next_turn_from(|_| reply("I could not decide.".to_owned()));
+    assert_eq!(
+        step(&exec, "triage-run-22", "decision.draft", Role::Planner).status,
+        CallStatus::Succeeded
+    );
+    assert_eq!(
+        step(&exec, "triage-run-22", "decision.draft", Role::Planner).status,
+        CallStatus::NeedsRevision
+    );
+    let wrote = step(&exec, "triage-run-22", "labels.write", Role::Orchestrator);
+    assert_eq!(wrote.status, CallStatus::Succeeded, "{wrote:?}");
+    let labels = w.issues.issue("acme/ledger#22").unwrap().labels;
+    assert_eq!(labels, vec!["bug", "tamma:error"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sub_issues_are_filed_once_per_run() {
+    let w = world().await;
+    w.issues.add(issue("acme/ledger#23", &["bug"]));
+    let exec = w.executor("acme/ledger#23");
+    let children = |n: usize| {
+        let items: Vec<_> = (0..n)
+            .map(|i| json!({"title": format!("Part {i}"), "body": "Do it."}))
+            .collect();
+        reply(json!({ "children": items }).to_string())
+    };
+    w.account.next_turn_from(move |_| children(2));
+    w.account.next_turn_from(move |_| children(3));
+    let count = |o: &CallOutcome| o.triage.as_ref().and_then(|t| t.child_count);
+
+    assert_eq!(
+        count(&step(
+            &exec,
+            "triage-run-1",
+            "split.decompose",
+            Role::Planner
+        )),
+        Some(2)
+    );
+    assert_eq!(
+        count(&step(
+            &exec,
+            "triage-run-1",
+            "split.create",
+            Role::Orchestrator
+        )),
+        Some(2)
+    );
+    // A retried create files nothing more.
+    assert_eq!(
+        count(&step(
+            &exec,
+            "triage-run-1",
+            "split.create",
+            Role::Orchestrator
+        )),
+        Some(2)
+    );
+    // A decomposition after the filing reports what was filed, and files nothing new.
+    assert_eq!(
+        count(&step(
+            &exec,
+            "triage-run-1",
+            "split.decompose",
+            Role::Planner
+        )),
+        Some(2)
+    );
+    assert_eq!(
+        count(&step(
+            &exec,
+            "triage-run-1",
+            "split.create",
+            Role::Orchestrator
+        )),
+        Some(2)
+    );
+    let ids: Vec<String> = w
+        .issues
+        .creates()
+        .into_iter()
+        .map(|c| c.command_id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "triage-split:triage-run-1:1:0",
+            "triage-split:triage-run-1:1:1"
+        ]
+    );
 }
