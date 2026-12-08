@@ -13,6 +13,7 @@
 mod act_sink;
 mod brain_devruns;
 mod brain_exec;
+mod brain_keychain;
 mod brain_requirements;
 pub mod client;
 pub mod daemon;

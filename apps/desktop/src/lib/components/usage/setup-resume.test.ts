@@ -3,7 +3,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import { tick } from "svelte";
 import { i18n } from "../../i18n/i18n.svelte";
 import { daemon } from "../../stores/daemon.svelte";
+import { openExternal } from "../../shell/open-external";
 import ProviderSetup from "./ProviderSetup.svelte";
+
+vi.mock("../../shell/open-external", () => ({ openExternal: vi.fn() }));
 
 const pending = { instance_id: "docs", login_id: "existing", status: "pending", awaiting_code: true };
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
@@ -56,4 +59,20 @@ it("stops reading sign-in status when setup closes during an outstanding poll", 
   finish({ login: pending });
   await vi.advanceTimersByTimeAsync(100);
   expect(polls).toBe(1);
+});
+
+it("does not open the sign-in page for a sign-in reply that arrives after setup closed", async () => {
+  vi.mocked(openExternal).mockClear();
+  let finish!: (value: unknown) => void;
+  vi.spyOn(daemon, "request").mockImplementation(async (_, args) => {
+    if (!("op" in args)) throw new Error("Unexpected host request");
+    if (args.op.op === "provider_login_start") return new Promise(resolve => { finish = resolve; });
+    throw new Error("Unexpected setup request");
+  });
+  const view = render(ProviderSetup, { instanceId: "docs", initialLogin: true, pollMs: 100 });
+  await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+  view.unmount();
+  finish({ login: { ...pending, verification_uri: "https://accounts.google.com/device" } });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(openExternal).not.toHaveBeenCalled();
 });

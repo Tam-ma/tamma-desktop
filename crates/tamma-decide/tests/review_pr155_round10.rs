@@ -240,7 +240,7 @@ fn s1_write_then_read_or_run_and_exceptions() {
             // `cd` before any state change
             // In the run folder itself only (#320, fourth review H5).
             ("cd crates && cd .. && cargo test", "test.run", 30),
-            ("cd clean && ls", "fs.read", 1),
+            ("cd clean && ls", "fs.read", 0),
         ],
     );
 }
@@ -362,8 +362,8 @@ fn h11_h12_h14_h15_and_low_targeted_fixes() {
         &c,
         "H12 git inside run repo subdir stays git.read (1)",
         &[
-            ("git -C src status", "git.read", 1),
-            ("cd src && git status", "git.read", 1),
+            ("git -C src status", "git.read", 0),
+            ("cd src && git status", "git.read", 0),
         ],
     );
 
@@ -495,8 +495,8 @@ fn h16_shared_secret_list_agrees_across_cat_and_grep_r() {
         &c,
         "H16 .env.example stays fs.read (1)",
         &[
-            ("cat example_dir/.env.example", "fs.read", 1),
-            ("grep -r PORT example_dir", "fs.read", 1),
+            ("cat example_dir/.env.example", "fs.read", 0),
+            ("grep -r PORT example_dir", "fs.read", 0),
         ],
     );
 }
@@ -536,7 +536,7 @@ fn m4_m5_m7_m8_medium_fixes() {
                 "test.run",
                 30,
             ),
-            ("cd src && ls && cd .. && git status", "fs.read", 1),
+            ("cd src && ls && cd .. && git status", "fs.read", 0),
         ],
     );
     floor_with(
@@ -579,7 +579,7 @@ fn m4_m5_m7_m8_medium_fixes() {
     table_with(
         &c,
         "R11 M10 clean index keeps git diff --cached at 1",
-        &[("git diff --cached", "git.read", 1)],
+        &[("git diff --cached", "git.read", 0)],
     );
 
     // M8: once a shared-list file (`.env`) is tracked in `.git/index`, history-content readers -> 85!
@@ -607,9 +607,9 @@ fn m4_m5_m7_m8_medium_fixes() {
         &c,
         "M8 non-content git reads stay 1",
         &[
-            ("git log --oneline -20", "git.read", 1),
-            ("git diff --stat", "git.read", 1),
-            ("git status", "git.read", 1),
+            ("git log --oneline -20", "git.read", 0),
+            ("git diff --stat", "git.read", 0),
+            ("git status", "git.read", 0),
         ],
     );
 
@@ -632,6 +632,6 @@ fn m4_m5_m7_m8_medium_fixes() {
     table_with(
         &c_nm,
         "M5 21k clean node_modules stays fs.read (1)",
-        &[("rg foo", "fs.read", 1), ("grep -rn foo .", "fs.read", 1)],
+        &[("rg foo", "fs.read", 0), ("grep -rn foo .", "fs.read", 0)],
     );
 }

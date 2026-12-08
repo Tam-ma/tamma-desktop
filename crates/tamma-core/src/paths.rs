@@ -11,7 +11,110 @@ use crate::error::CoreError;
 
 /// Canonical paths for project folders, Git arguments and provider working directories.
 /// On Windows, ordinary drive paths keep the spelling understood by command-line tools.
-pub use dunce::{canonicalize, simplified};
+pub use dunce::simplified;
+
+/// What one decision has looked at on this thread's disk ([`DiskScope`]).
+#[derive(Default)]
+struct Looked {
+    /// Each path that resolved, and where to.
+    canonical: std::collections::HashMap<PathBuf, PathBuf>,
+    /// Other looks, by kind and path ([`looked_once`]).
+    other: std::collections::HashMap<(&'static str, PathBuf), Box<dyn std::any::Any>>,
+}
+
+std::thread_local! {
+    static LOOKED: std::cell::RefCell<Option<Looked>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The canonical path of `path` ([`dunce::canonicalize`]: links resolved, on Windows in the
+/// spelling command-line tools understand). While a [`DiskScope`] is open on this thread, a
+/// path that resolved is resolved once: the answer is kept until the scope closes. A path that
+/// did not resolve is looked at again each time.
+pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let path = path.as_ref();
+    let kept = LOOKED.with(|l| {
+        l.borrow()
+            .as_ref()
+            .and_then(|l| l.canonical.get(path).cloned())
+    });
+    if let Some(real) = kept {
+        return Ok(real);
+    }
+    let real = dunce::canonicalize(path)?;
+    LOOKED.with(|l| {
+        if let Some(l) = l.borrow_mut().as_mut() {
+            l.canonical.insert(path.to_path_buf(), real.clone());
+        }
+    });
+    Ok(real)
+}
+
+/// `look()`, a look at the disk about `path` of the given `kind`, taken once while a
+/// [`DiskScope`] is open on this thread (each later ask gets the same answer until it closes),
+/// and every time when none is.
+pub fn looked_once<T: Clone + 'static>(
+    kind: &'static str,
+    path: &Path,
+    look: impl FnOnce() -> T,
+) -> T {
+    let key = (kind, path.to_path_buf());
+    let kept = LOOKED.with(|l| {
+        l.borrow()
+            .as_ref()
+            .and_then(|l| l.other.get(&key))
+            .and_then(|v| v.downcast_ref::<T>())
+            .cloned()
+    });
+    if let Some(v) = kept {
+        return v;
+    }
+    let v = look();
+    LOOKED.with(|l| {
+        if let Some(l) = l.borrow_mut().as_mut() {
+            l.other.insert(key, Box::new(v.clone()));
+        }
+    });
+    v
+}
+
+/// One decision's view of the disk. An approval asks the same paths' real places (and whether
+/// a folder can be entered, where a path lands) from many checks: each pass over a shell
+/// command, each part of it, each component of a path. While a scope is open, each is looked
+/// at once on this thread ([`canonicalize`], [`looked_once`]); the decision then reads one
+/// state of the disk, and the next decision (or a recheck at dispatch) reads it again. Nested
+/// scopes share the outermost one.
+#[derive(Debug)]
+#[must_use = "the scope ends when dropped"]
+pub struct DiskScope {
+    outermost: bool,
+    /// The memo is this thread's: the scope stays on it.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl DiskScope {
+    pub fn open() -> Self {
+        let outermost = LOOKED.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.is_some() {
+                return false;
+            }
+            *l = Some(Looked::default());
+            true
+        });
+        Self {
+            outermost,
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for DiskScope {
+    fn drop(&mut self) {
+        if self.outermost {
+            LOOKED.with(|l| *l.borrow_mut() = None);
+        }
+    }
+}
 
 /// Environment variable overriding the state root.
 pub const TAMMA_HOME_ENV: &str = "TAMMA_HOME";
@@ -227,5 +330,53 @@ mod tests {
         assert_eq!(a, c);
         assert_eq!(a.lock_path(), b.lock_path());
         assert_eq!(a.pipe_name(), c.pipe_name());
+    }
+
+    /// Inside a scope a resolved path keeps its answer; a missing one is looked at again; once
+    /// the scope closes, the disk is read again.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_scope_resolves_each_path_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir(base.join("a")).unwrap();
+        std::fs::create_dir(base.join("b")).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(base.join("a"), &link).unwrap();
+        let missing = base.join("later");
+        {
+            let _scope = DiskScope::open();
+            assert_eq!(canonicalize(&link).unwrap(), base.join("a"));
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(base.join("b"), &link).unwrap();
+            assert_eq!(
+                canonicalize(&link).unwrap(),
+                base.join("a"),
+                "kept in the scope"
+            );
+            assert!(canonicalize(&missing).is_err());
+            std::fs::create_dir(&missing).unwrap();
+            assert_eq!(
+                canonicalize(&missing).unwrap(),
+                missing,
+                "a miss is not kept"
+            );
+            let listable = || looked_once("listable", &base, || std::fs::read_dir(&base).is_ok());
+            assert!(listable());
+            let _inner = DiskScope::open();
+            assert!(
+                looked_once("listable", &base, || false),
+                "kept in a nested scope"
+            );
+        }
+        assert_eq!(
+            canonicalize(&link).unwrap(),
+            base.join("b"),
+            "read again after"
+        );
+        assert!(
+            !looked_once("listable", &base, || false),
+            "looked again after"
+        );
     }
 }

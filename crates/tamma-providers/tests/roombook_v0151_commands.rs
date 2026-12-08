@@ -11,10 +11,10 @@
 //! | 1 | 1565 | red-2 write-tests            | shell.run 85           | `perl -pi -e`: `map.unlisted_option`        | shell.run.local 40, runs |
 //! | 2 | 1579 | red-2 write-tests            | shell.run 85           | three `perl -pi -e`                         | shell.run.local 40, runs |
 //! | 3 | 1590 | red-2 write-tests            | shell.run 85           | `perl -pi -e … && npm run lint …`           | shell.run.local 40, runs |
-//! | 4 | 1605 | red-2 write-tests            | shell.run 85           | `awk '!seen[$0]++'`: `positional_kind_failed` | fs.read 1, runs |
+//! | 4 | 1605 | red-2 write-tests            | shell.run 85           | `awk '!seen[$0]++'`: `positional_kind_failed` | fs.read 0, runs |
 //! | 5 | 1940 | green-4 implement-feature    | shell.run 85           | `printf '%s\n' '' …`: `positional_kind_failed` | fs.write 25, runs |
 //! | 6 | 2129 | green-5 implement-feature    | unknown 101            | `$TMPDIR/sa*.txt` over ~9,450 folders       | shell.run 85, asks (code then read, S1) |
-//! | 7 | 2140 | green-5 implement-feature    | unknown 101            | same glob                                   | fs.read 1, runs |
+//! | 7 | 2140 | green-5 implement-feature    | unknown 101            | same glob                                   | fs.read 0, runs |
 //! | 8 | 2177 | green-5 implement-feature    | unknown 101            | `$TMPDIR/full*.txt`; checks in a loop       | test.run 30, runs |
 //! | 9 | 2192 | green-5 implement-feature    | unknown 101            | glob, `$(seq 1 3)`                          | shell.run 85, asks (code then read, S1) |
 //! |10 | 2203 | green-5 implement-feature    | unknown 101            | glob, `$(seq 1 3)`                          | test.run 30, runs |
@@ -165,9 +165,20 @@ impl Run {
     }
 
     fn decide(&self, edits: bool, line: &str) -> Verdict {
-        let d =
-            self.policy(edits)
-                .classify_decision("", "", Some(&self.worktree), &self.request(line));
+        self.decide_under(self.policy(edits), line)
+    }
+
+    /// As [`Run::decide`], with no verified sandbox.
+    fn decide_unsandboxed(&self, edits: bool, line: &str) -> Verdict {
+        let policy = ReadPolicy {
+            sandbox_verified: false,
+            ..self.policy(edits)
+        };
+        self.decide_under(policy, line)
+    }
+
+    fn decide_under(&self, policy: ReadPolicy, line: &str) -> Verdict {
+        let d = policy.classify_decision("", "", Some(&self.worktree), &self.request(line));
         let dec = DecisionModule::with_rules(75).decide(&d);
         Verdict {
             asks: !dec.is_proceed(),
@@ -201,9 +212,9 @@ fn the_routine_asks_run_at_75() {
         (1, ASK1, ("shell.run.local", 40)),
         (2, ASK2, ("shell.run.local", 40)),
         (3, ASK3, ("shell.run.local", 40)),
-        (4, ASK4, ("fs.read", 1)),
+        (4, ASK4, ("fs.read", 0)),
         (5, ASK5, ("fs.write", 25)),
-        (7, ASK7, ("fs.read", 1)),
+        (7, ASK7, ("fs.read", 0)),
     ] {
         let got = run.decide(WRITES, line);
         assert_eq!(
@@ -238,19 +249,26 @@ fn the_confirmed_check_into_scratch_runs_where_the_sandbox_is_proven() {
 }
 
 /// Asks 6 and 9 run `node --test` (code the agent picks, not the confirmed check) and then
-/// `grep` its output files: "other code before the read" stays floored in the verified sandbox
-/// (docs/spec/SHELL-WRITE-THEN-READ.md, S1), so they still ask, at 85 and no longer as an
-/// unreadable 101. The same lines with the confirmed check in place of `node --test` run.
+/// `grep` its output files. Inside the verified macOS/Linux sandbox the write-then-read floor no
+/// longer applies (owner's rule, gridcalc v0.1.54, docs/spec/SHELL-WRITE-THEN-READ.md), so they
+/// run (at 85 elsewhere, no longer an unreadable 101); with no sandbox they still ask. The same lines
+/// with the confirmed check in place of `node --test` run.
 #[test]
-fn code_then_a_read_of_its_output_still_asks_and_the_confirmed_check_does_not() {
+fn code_then_a_read_of_its_output_asks_only_without_a_sandbox() {
     let run = &*RUN;
     for line in [ASK6, ASK9] {
         let got = run.decide(WRITES, line);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(!got.asks && got.level <= 40, "{line}\n  got {got:?}");
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         assert_eq!(
             (got.action.as_str(), got.level, got.asks),
             ("shell.run", 85, true),
             "{line}"
         );
+        // With no sandbox `$TMPDIR` is not the run's private folder either.
+        let got = run.decide_unsandboxed(WRITES, line);
+        assert!(got.asks && got.level >= 85, "{line}\n  got {got:?}");
     }
     let checked = "for i in $(seq 1 3); do npm test > $TMPDIR/sa$i.txt 2>&1 & done; wait; grep -l '^not ok' $TMPDIR/sa*.txt; grep -h -A30 '^not ok' $TMPDIR/sa*.txt | head -80";
     let got = run.decide(WRITES, checked);
@@ -311,12 +329,27 @@ fn the_boundaries_still_ask() {
         "for i in $(seq 1 1000); do echo hi > $TMPDIR/q-$i.txt; done",
         "IFS=:; for i in $(seq 1 3); do echo hi > $TMPDIR/q-$i.txt; done",
         "seq() { echo /etc/passwd; }; for i in $(seq 1 3); do echo hi > $TMPDIR/q-$i.txt; done",
-        // A check after a write the line made in the run still runs what was written.
-        "sed -i 's/a/b/' src/move.js; npm test > $TMPDIR/o.txt 2>&1; grep -c ok $TMPDIR/o.txt",
         // A glob that matches thousands of entries.
         "ls -d $TMPDIR/roombook-*",
     ] {
         let got = run.decide(WRITES, line);
         assert!(got.asks && got.level >= 85, "{line}\n  got {got:?}");
     }
+}
+
+/// A check after a write the line made in the run runs what was written: inside the verified
+/// macOS/Linux sandbox that is running the app, which never asks (owner's rule, gridcalc
+/// v0.1.54); with no sandbox the write-then-read floor still asks.
+#[test]
+fn a_check_after_the_lines_own_write_asks_only_without_a_sandbox() {
+    let run = &*RUN;
+    let line =
+        "sed -i 's/a/b/' src/move.js; npm test > $TMPDIR/o.txt 2>&1; grep -c ok $TMPDIR/o.txt";
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let got = run.decide(WRITES, line);
+        assert!(!got.asks, "{got:?}");
+    }
+    let got = run.decide_unsandboxed(WRITES, line);
+    assert!(got.asks && got.level >= 85, "{got:?}");
 }

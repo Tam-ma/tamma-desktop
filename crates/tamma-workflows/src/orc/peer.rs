@@ -173,15 +173,9 @@ impl PeerTransport for LocalOnlyPeerTransport {
     }
 }
 
+/// A generic name, never the OS hostname or computer name: those often carry the person's
+/// own name, and peer messages carry this name to other computers.
 fn default_computer_name() -> String {
-    for key in ["HOSTNAME", "COMPUTERNAME"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-    }
     "This computer".to_owned()
 }
 
@@ -2033,6 +2027,14 @@ fn build_peer_wake_prompt(rec: &InboundPeerRecord, boundary: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_local_only_transport_names_the_computer_generically() {
+        assert_eq!(
+            LocalOnlyPeerTransport::default().local_computer_name(),
+            "This computer"
+        );
+    }
 
     #[test]
     fn peer_wake_prompt_escapes_delimiters_and_boundary_tokens() {

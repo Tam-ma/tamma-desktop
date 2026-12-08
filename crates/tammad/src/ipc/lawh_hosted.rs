@@ -112,7 +112,7 @@ impl HostedAuth for BrainAuth {
     ) -> futures_util::future::BoxFuture<'a, Option<Vec<(&'static str, String)>>> {
         Box::pin(async move {
             let bearer = self.0.seat_bearer().await.ok()?;
-            let device = self.0.device();
+            let device = self.0.device().ok()?;
             let now = u64::try_from(now_ms()).unwrap_or(0);
             let proof = device
                 .sign_dpop(method, path, bearer.as_str(), now, None)

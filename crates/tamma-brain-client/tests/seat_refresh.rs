@@ -353,24 +353,31 @@ async fn a_seat_without_a_refresh_value_is_never_refreshed() {
         .as_str()
         .unwrap()
         .to_owned();
-    SessionStore::new(&r.dir.path().join("brain"))
-        .save_session(&SeatSession {
-            brain_origin: origin,
-            auth_origin: Some(r.auth.url()),
-            seat_jwt: Zeroizing::new("h.e30.s".to_owned()),
-            refresh_token: None,
-            expires_at_ms: Some(now_ms() + SHORT_LIFETIME_MS),
-            seat_tier: None,
-            tamma_ai_enabled: Some(true),
-            email: None,
-        })
-        .unwrap();
-    assert_eq!(r.svc.status().unwrap()["signed_in"], true);
-    r.svc.start_seat_refresher();
+    let brain_dir = r.dir.path().join("brain");
+    SessionStore::new(
+        &brain_dir,
+        tamma_brain_client::MemorySeatVault::for_dir(&brain_dir),
+    )
+    .save_session(&SeatSession {
+        brain_origin: origin,
+        auth_origin: Some(r.auth.url()),
+        seat_jwt: Zeroizing::new("h.e30.s".to_owned()),
+        refresh_token: None,
+        expires_at_ms: Some(now_ms() + SHORT_LIFETIME_MS),
+        seat_tier: None,
+        tamma_ai_enabled: Some(true),
+        email: None,
+    })
+    .unwrap();
+    // The app reopened after the session was stored (from the same keychain).
+    let svc =
+        Arc::new(BrainService::open(cfg(r.dir.path(), &r.auth, false), Arc::new(Pass)).unwrap());
+    assert_eq!(svc.status().unwrap()["signed_in"], true);
+    svc.start_seat_refresher();
     tokio::time::sleep(Duration::from_millis(DUE_AFTER_MS + 600)).await;
     assert_eq!(refreshes(&r.auth), 0);
     assert!(r.auth.presented_refresh().is_empty());
-    r.svc.shutdown(Duration::from_secs(3)).await;
+    svc.shutdown(Duration::from_secs(3)).await;
 }
 
 #[tokio::test]

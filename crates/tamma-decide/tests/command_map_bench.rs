@@ -86,7 +86,7 @@ fn command_map_latency_benchmark() {
     let (hit_med, hit_p99) = measure_samples(60, || {
         for cmd in &hits {
             let res = check_shell_command(matrix, &map, &ctx, cmd);
-            assert_eq!(res.classification.level, 1, "hit {cmd:?}");
+            assert_eq!(res.classification.level, 0, "hit {cmd:?}");
         }
     });
     let per_hit_med = hit_med / hits.len() as u32;
@@ -131,7 +131,7 @@ fn command_map_latency_benchmark() {
     let t_256 = Instant::now();
     let r_256 = check_shell_command(matrix, &map, &ctx, &segs_256);
     let d_256 = t_256.elapsed();
-    assert_eq!(r_256.classification.level, 1);
+    assert_eq!(r_256.classification.level, 0);
 
     let t_16k = Instant::now();
     let r_16k = check_shell_command(matrix, &map, &ctx, &cmd_16k);

@@ -365,24 +365,40 @@ pub enum UnattendedApprovalsAction {
     /// What is waiting for an answer.
     #[command(after_help = UNATTENDED_EXIT_CODES)]
     List,
-    /// Allow or deny one waiting approval (its id from `list`).
+    /// Allow, deny or revise one waiting approval (its id from `list`). `list` shows the
+    /// answers each card takes: a review escalation card (the review rounds ran out) takes
+    /// `revise -m <feedback>` (one more fix round) or `deny` (stop the work), never `allow`.
     #[command(after_help = UNATTENDED_EXIT_CODES)]
     Answer {
         /// The approval's id, as `list` shows it.
         id: String,
         #[arg(value_enum)]
-        decision: AllowDeny,
-        /// Why (recorded with a denial). For a test command card, the command to confirm
-        /// with `allow` (one `list` suggested, or another): it is never taken without it.
-        #[arg(long, short = 'm')]
+        decision: ApprovalAnswer,
+        /// Why (recorded with a denial). With `revise`, the feedback to send (required). For a
+        /// test command card, the command to confirm with `allow` (one `list` suggested, or
+        /// another): it is never taken without it.
+        #[arg(long, short = 'm', visible_alias = "message")]
         reason: Option<String>,
     },
 }
 
+/// An answer to a waiting approval (`tamma unattended approvals answer`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum AllowDeny {
+pub enum ApprovalAnswer {
     Allow,
     Deny,
+    /// Ask for a revision with feedback (`-m`), as Request revision on the card does.
+    Revise,
+}
+
+impl ApprovalAnswer {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ApprovalAnswer::Allow => "allow",
+            ApprovalAnswer::Deny => "deny",
+            ApprovalAnswer::Revise => "revise",
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]

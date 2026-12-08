@@ -33,6 +33,9 @@ pub(crate) fn remote_error(e: BrainClientError) -> WorkflowError {
         BrainClientError::DeviceNotRegistered => {
             "Register this computer with Tamma AI to continue."
         }
+        BrainClientError::KeychainUnavailable => {
+            "Unlock the keychain: Tamma AI keeps its sign-in and device key there."
+        }
         _ => "Tamma AI could not take this step. Tamma tries again.",
     };
     WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
@@ -88,8 +91,12 @@ impl BrainRequirements {
         }
     }
 
-    fn device_id(&self) -> String {
-        self.service.device().device_id().to_owned()
+    /// This computer's device id (its key is read from the keychain on first use).
+    fn device_id(&self) -> Result<String> {
+        self.service
+            .device()
+            .map(|d| d.device_id().to_owned())
+            .map_err(remote_error)
     }
 
     fn wire_context(&self, ctx: &RunContext) -> Result<WireContext> {
@@ -100,7 +107,7 @@ impl BrainRequirements {
             _ => return Err(WorkflowError::invalid("unknown requirements origin")),
         };
         Ok(WireContext {
-            device_id: self.device_id(),
+            device_id: self.device_id()?,
             thread_id: ctx.thread_id.clone(),
             project_id: ctx.project_id.clone(),
             request_id: ctx.request_id.clone(),
@@ -118,7 +125,7 @@ pub(crate) fn handoff_context(service: &BrainService, ctx: &RunContext) -> Optio
         _ => return None,
     };
     Some(WireContext {
-        device_id: service.device().device_id().to_owned(),
+        device_id: service.device().ok()?.device_id().to_owned(),
         thread_id: ctx.thread_id.clone(),
         project_id: ctx.project_id.clone(),
         request_id: ctx.request_id.clone(),
@@ -409,7 +416,7 @@ impl RequirementsBackend for BrainRequirements {
 
     fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
         let req = ActiveRunsRequest {
-            device_id: Some(self.device_id()),
+            device_id: Some(self.device_id()?),
             thread_id: thread_id.map(str::to_owned),
             project_id: None,
         };

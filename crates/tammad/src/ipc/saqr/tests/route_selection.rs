@@ -590,12 +590,32 @@ fn an_ack_uses_the_receivers_timestamp_or_the_authenticated_commit_time() {
 }
 
 #[test]
-fn a_pairing_link_labels_an_unnamed_computer() {
-    assert_eq!(super::super::computer_label(None), "This computer");
+fn a_pairing_link_labels_the_computer_by_its_setting_never_its_os_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+    let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+    let mut cfg = crate::DaemonConfig::new(root).saqr_config();
+    cfg.root_key = Some(std::sync::Arc::new(
+        tamma_saqr::MemoryRootKeyStore::default(),
+    ));
+    let host = super::super::SaqrHost::new(cfg, store.clone());
+    // What `device.peer.connect` sends as this computer's label, and the remote `device.list`
+    // `hostName`: the generic default until the person names the computer.
+    assert_eq!(host.host_label(), "This computer");
+    let svc = host.runtime().unwrap();
     assert_eq!(
-        super::super::computer_label(Some("Studio".into())),
+        svc.call("device.list", json!({})).unwrap()["hostName"],
+        "This computer"
+    );
+    host.set_host_label(Some(" Studio ".into()));
+    assert_eq!(host.host_label(), "Studio");
+    assert_eq!(
+        svc.call("device.list", json!({})).unwrap()["hostName"],
         "Studio"
     );
+    host.set_host_label(None);
+    assert_eq!(host.host_label(), "This computer");
+    store.shutdown();
 }
 
 #[test]

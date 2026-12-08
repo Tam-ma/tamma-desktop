@@ -1,9 +1,9 @@
 /**
  * Add project's other ways in: New project, Clone from a connected host, Git URL and
- * Start without a project. Each runs on an Add project target (`add-project-target`; today
- * only this computer, whose native host makes the folder under the projects root and checks
+ * Start without a project. Each runs on an Add project target (`add-project-target`: this
+ * computer, whose native host makes the folder under the projects root and checks
  * names and URLs again in `project_create.rs`). Every option then ends in the target's
- * `addFolder` (`addProjectFromPath`), the same checks as a typed folder path.
+ * `addFolder` (`addPathResult`), the same checks as a typed folder path.
  *
  * The checks here only give feedback while typing. No path, URL or repository name is
  * logged or put in an event.

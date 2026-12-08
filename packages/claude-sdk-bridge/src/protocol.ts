@@ -1,5 +1,9 @@
 /**
- * Tamma ⇄ `@tamma/claude-sdk-bridge` NDJSON protocol, version 1.
+ * Tamma ⇄ `@tamma/claude-sdk-bridge` NDJSON protocol, version 2.
+ *
+ * v2 (#478): an `approval` frame can no longer rewrite a tool's input. Instead of a
+ * freeform `updatedInput`, it may carry `stripDisableSandbox: true`, and the bridge
+ * itself removes only `dangerouslyDisableSandbox` from the input the tool asked with.
  *
  * One JSON object per line in each direction. The Rust Claude driver
  * (`crates/tamma-providers/src/drivers/claude.rs`, `BridgeWire`) is the only
@@ -22,7 +26,7 @@
 
 import { Buffer } from "node:buffer";
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 /** Upper bound on any single inbound line. */
 export const MAX_LINE_BYTES = 4 * 1024 * 1024;
@@ -73,9 +77,10 @@ export interface ApprovalFrame {
   readonly scope?: "once" | "session";
   readonly message?: string;
   readonly updatedPermissions?: unknown;
-  /** The input an allowed tool runs with instead of the one it asked with (Tamma removes a
-   * request to turn the sandbox off). Absent: the tool runs with its own input. */
-  readonly updatedInput?: Record<string, unknown>;
+  /** `true`: the allowed tool runs with its own input minus `dangerouslyDisableSandbox`
+   * (Tamma never turns the sandbox off). Absent: the tool runs with its own input. The
+   * driver cannot change any other part of the input. */
+  readonly stripDisableSandbox?: true;
 }
 
 export interface InterruptFrame {
@@ -225,7 +230,7 @@ function parseMaxTurns(v: unknown): number | null {
 }
 
 function parseApproval(o: Json): ApprovalFrame {
-  onlyKeys(o, ["type", "requestId", "behavior", "scope", "message", "updatedPermissions", "updatedInput"]);
+  onlyKeys(o, ["type", "requestId", "behavior", "scope", "message", "updatedPermissions", "stripDisableSandbox"]);
   const behavior = o["behavior"];
   if (behavior !== "allow" && behavior !== "deny") {
     throw new ProtocolError("`behavior` must be `allow` or `deny`");
@@ -235,9 +240,12 @@ function parseApproval(o: Json): ApprovalFrame {
     throw new ProtocolError("`scope` must be `once` or `session`");
   }
   const message = str(o, "message", { optional: true });
-  const updatedInput = o["updatedInput"];
-  if (updatedInput !== undefined && !isObject(updatedInput)) {
-    throw new ProtocolError("`updatedInput` must be an object");
+  const strip = o["stripDisableSandbox"];
+  if (strip !== undefined && strip !== true) {
+    throw new ProtocolError("`stripDisableSandbox` must be true when supplied");
+  }
+  if (strip === true && behavior !== "allow") {
+    throw new ProtocolError("`stripDisableSandbox` only applies to `allow`");
   }
   return {
     type: "approval",
@@ -246,7 +254,7 @@ function parseApproval(o: Json): ApprovalFrame {
     ...(scope === undefined ? {} : { scope }),
     ...(message === undefined || message === null ? {} : { message }),
     ...(o["updatedPermissions"] === undefined ? {} : { updatedPermissions: o["updatedPermissions"] }),
-    ...(updatedInput === undefined ? {} : { updatedInput }),
+    ...(strip === true ? { stripDisableSandbox: true as const } : {}),
   };
 }
 

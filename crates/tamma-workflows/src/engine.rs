@@ -694,8 +694,19 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
     let Some(current) = runs.last() else {
         return Ok(None);
     };
+    // A wait held for the Orchestrator is not the person's yet (`crate::orc::asks`).
+    let mut held = std::collections::HashSet::new();
+    for r in &runs {
+        if let Some(w) = &r.wait {
+            if crate::orc::asks::held(c, crate::orc::asks::DEVRUN, &r.run_id, &w.wait_id)? {
+                held.insert(r.run_id.clone());
+            }
+        }
+    }
     let asks = |r: &crate::devruns::DevRunRow| {
-        r.phase == crate::devruns::store::phase::HUMAN && r.waiting_for == "human"
+        r.phase == crate::devruns::store::phase::HUMAN
+            && r.waiting_for == "human"
+            && !held.contains(&r.run_id)
     };
     let waiting_for_person = runs.iter().any(asks);
     // A failed call leaves the run active with its error: nothing drives it until a resume.
@@ -1029,9 +1040,15 @@ pub(crate) fn start_completion_remediation(
     let Some((index, stage)) = skipped.or(target) else {
         return Ok(false);
     };
+    let checked = request["revision"]
+        .as_str()
+        .filter(|r| !r.is_empty())
+        .map(crate::done_gates::checked_where)
+        .unwrap_or_default();
     let mut review = json!({
         "verdict": "request_changes",
-        "summary": "The result did not pass completion. Fix the flagged gaps and preserve the rest of the delivery.",
+        "summary": format!("The result did not pass completion. Fix the flagged gaps and preserve the rest of the delivery. {checked}").trim_end(),
+        "checked_commit": request["revision"],
         "issues": issues,
         "evidence": {
             "excerpts": evidence["excerpts"],
@@ -1603,9 +1620,42 @@ fn sub_thread_waiting_on(
 /// on its own (`waiting_on` = `coding`), or on a timed retry of a cloud call, works.
 fn sub_thread_wait_status(gate: &str, waiting_on: Option<&str>) -> &'static str {
     match (gate, waiting_on) {
-        ("devrun", Some("coding")) | ("cloud_backoff", _) => "running",
+        ("devrun", Some("coding")) | ("cloud_backoff", _) | (_, Some("orchestrator")) => "running",
         _ => "waiting",
     }
+}
+
+/// A stopped run's card held for the Orchestrator reached the person ([`crate::orc::asks`]):
+/// the run and its stage now wait on them.
+pub(crate) fn escalation_released(
+    conn: &Connection,
+    workflow_id: &str,
+    bookmark_id: &str,
+) -> Result<()> {
+    let wf = load_workflow(conn, workflow_id)?;
+    if wf.status != "waiting" {
+        return Ok(());
+    }
+    let Some(stage) = wf.graph.get(wf.stage_index) else {
+        return Ok(());
+    };
+    wf_event(
+        conn,
+        "WORKFLOW.RUN.WAITING",
+        &wf,
+        "waiting",
+        json!({"stage_id": stage.id(), "bookmark_id": bookmark_id, "gate": "escalation",
+               "waiting_on": "person", "asked_by": crate::orc::asks::BY}),
+    )?;
+    sub_thread_waiting_on(
+        conn,
+        &wf,
+        stage,
+        "SUBTHREAD.STATUS.CHANGED",
+        "waiting",
+        None,
+        Some("person"),
+    )
 }
 
 /// Says again on the work run's stage sub-thread whether the person is needed, as its coding
@@ -1967,11 +2017,34 @@ impl Workflows {
 
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false)
+        self.start_workflow(raw, principal, false, None)
     }
 
     pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, true)
+        self.start_workflow(raw, principal, true, None)
+    }
+
+    /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
+    /// while `thread` has an open requirements run, so a reply sent while that run works
+    /// never starts a second flow beside it. A person's "new request" never comes here.
+    pub(crate) fn start_unless_requirements_open(
+        &self,
+        raw: Value,
+        principal: &str,
+        thread: &str,
+    ) -> Result<Value> {
+        self.start_workflow(raw, principal, true, Some(thread))
+    }
+
+    /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
+    /// run: an issue a Tamma turn takes on (`issue.work`, #529).
+    pub(crate) fn workflow_start_unless_requirements_open(
+        &self,
+        raw: Value,
+        principal: &str,
+        thread: &str,
+    ) -> Result<Value> {
+        self.start_workflow(raw, principal, false, Some(thread))
     }
 
     fn start_workflow(
@@ -1979,9 +2052,18 @@ impl Workflows {
         raw: Value,
         principal: &str,
         approved_proposal: bool,
+        unless_open_on: Option<&str>,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
         p.context = p.context.map(|context| context.sanitize_and_bound());
+        // The chat's settled questions come only from the Orchestrator's own read of the
+        // person's messages (an approved or automated start). A direct start's caller (a CLI,
+        // a schedule, an issue) never sets them: they let requirements skip asking.
+        if !approved_proposal {
+            if let Some(input) = p.input.as_mut().and_then(Value::as_object_mut) {
+                input.remove("chat_settled");
+            }
+        }
         let normalized = serde_json::to_value(&p)?;
         let def = definition(&p.definition_id).ok_or_else(|| {
             WorkflowError::coded(
@@ -2203,6 +2285,10 @@ impl Workflows {
                     return Ok((previous["workflow_id"].as_str().unwrap_or_default().to_owned(), Some(previous)));
                 }
             }
+            if let Some(thread) = unless_open_on {
+                let project_id = p.project_id.as_deref().unwrap_or("default");
+                crate::requirements::driver::refuse_if_requirements_open(tx, project_id, thread)?;
+            }
             let workflow_id = format!("wf-{}", new_id());
             let issue_id = p.issue_id.clone().unwrap_or_else(|| format!("local-{}", new_id()));
             let project_id = p.project_id.clone().unwrap_or_else(|| "default".into());
@@ -2294,7 +2380,8 @@ impl Workflows {
         lock(&self.driving).keys().cloned().collect()
     }
 
-    /// What [`coding_view`] reads live for one work run (outside the store's connection).
+    /// What [`coding_view`] reads live for one work run: not stored, so a caller that must
+    /// agree with the store reads it inside its transaction.
     fn coding_live(&self, workflow_id: &str) -> CodingLive {
         CodingLive {
             approvals: self.coding_approvals(workflow_id),
@@ -2657,14 +2744,38 @@ impl Workflows {
 
     /// `workflow.ask_person`: the Orchestrator decided that the person is needed on a run
     /// held for its decision; the person gets the run's not-done question
-    /// ([`crate::done_gates::ask_person`]).
+    /// ([`crate::done_gates::ask_person`]). Optional `retry_recommended: false` and
+    /// `diagnosis` say that checking again cannot pass, and why: the card then does not
+    /// recommend "Check again".
+    ///
+    /// The same call gives the person every question of the run held for the Orchestrator
+    /// ([`crate::orc::asks`]): a coding, debugging or requirements run's wait, or a stopped
+    /// run's card.
     pub fn workflow_ask_person(&self, args: &Value) -> Result<Value> {
         let id = args["workflow_id"]
             .as_str()
             .ok_or_else(|| WorkflowError::invalid("workflow_id is required"))?
             .to_owned();
+        let advice = crate::done_gates::RetryAdvice::from_args(args)?;
         let now = self.now();
-        self.tx(|tx| crate::done_gates::ask_person(tx, &id, &now))
+        self.tx(|tx| {
+            let wf = load_workflow(tx, &id)?;
+            let held_run = crate::done_gates::held_for_orchestrator(&wf);
+            let released = self.release_asks_of_workflow(tx, &id, &now)?;
+            if held_run {
+                let mut v = crate::done_gates::ask_person(tx, &id, &advice, &now)?;
+                if released > 0 {
+                    v["questions_given_to_person"] = json!(released);
+                }
+                return Ok(v);
+            }
+            if released == 0 {
+                return Err(WorkflowError::invalid(
+                    "This run is not waiting on the Orchestrator's decision.",
+                ));
+            }
+            Ok(json!({"workflow_id": id, "questions_given_to_person": released}))
+        })
     }
 
     /// `workflow.cancel`: closes every open gate, cancels its tasks and bumps the generation
@@ -4676,7 +4787,6 @@ impl Workflows {
                 Ok(None)
             }
             Step::Waiting { bookmark_id, kind } => {
-                let live = (kind == "devrun").then(|| self.coding_live(&wf.workflow_id));
                 let cloud_retry_after: Option<i64> = self.tx(|tx| {
                     let retry_after_ms = if kind == "cloud_backoff" {
                         load_workflow(tx, &wf.workflow_id)?
@@ -4712,6 +4822,11 @@ impl Workflows {
                         if let Some(until) = retry_after_ms {
                             payload["retry_after_ms"] = json!(until);
                         }
+                        // Read in the transaction, as `coding_approvals_changed` reads it: an
+                        // approval raised before this read is seen here, and one raised after
+                        // it syncs again once this commits (it waits on this transaction), so
+                        // the event never records `running` past an open approval.
+                        let live = (kind == "devrun").then(|| self.coding_live(&wf.workflow_id));
                         if let Some(live) = &live {
                             // Waiting on its own coding run is not waiting on the person: say
                             // which (the run's own waits and approvals have their own events).
@@ -4720,6 +4835,14 @@ impl Workflows {
                                 payload["waiting_on"] = json!(waiting_on(&waiting, false, Some(&coding)));
                                 payload["coding"] = json!({"kind": coding["kind"], "step": coding["step"]});
                             }
+                        }
+                        // A stopped run's card held for the Orchestrator is not the person's
+                        // yet: the stage works on (`crate::orc::asks`).
+                        if kind == "escalation"
+                            && crate::orc::asks::held(tx, crate::orc::asks::ESCALATION, &bookmark_id, &bookmark_id)?
+                        {
+                            payload["waiting_on"] = json!(crate::orc::asks::BY);
+                            payload["held_for"] = json!(crate::orc::asks::BY);
                         }
                         let on = payload["waiting_on"].as_str().map(str::to_owned);
                         let sub_status = sub_thread_wait_status(&kind, on.as_deref());
@@ -7061,6 +7184,12 @@ impl Workflows {
             }
         };
         let root = ws.active_path(&worktree_id).map_err(git_err)?;
+        // An implement turn that stopped with a question for the person waits for their
+        // answer (the answer goes to every implement turn after it). It comes before the
+        // dependency check: edits made before the question cannot hold the answer back.
+        if let Some(step) = self.implement_question(wf, stage_id, &mut state)? {
+            return Ok(step);
+        }
         // Re-check lockfile hash and ensure dependencies are ready before test/run execution.
         if let Some(step) = self
             .before_step_deps_check(wf, &worktree_id, crate::deps::StepClass::TestOrRun)?
@@ -7114,6 +7243,8 @@ impl Workflows {
         // the approved requirements), as it reaches every other stage.
         let asked = self.request_inputs(wf)?;
         let base_available = self.available_inputs(wf)?;
+        let person_notes: Vec<String> =
+            serde_json::from_value(state["person_notes"].clone()).unwrap_or_default();
         let implement = |phase: ImplementPhase,
                          diagnosis: Option<(Value, String)>,
                          attempt: u32,
@@ -7202,6 +7333,7 @@ impl Workflows {
                     checks,
                     open_review,
                     env_facts,
+                    person_notes: person_notes.clone(),
                     approval_policy,
                     project_id: wf.project_id.clone(),
                     workflow_id: wf.workflow_id.clone(),
@@ -7223,6 +7355,13 @@ impl Workflows {
                     WorkflowError::coded(tamma_core::ErrorCode::Conflict, code, e.message)
                         .with_data(json!({"code": code, "outcome_unknown": e.outcome_unknown}))
                 })?;
+            // A stop reply: nothing to verify, the person is asked first.
+            if let Some(question) = &report.needs_person {
+                return Ok(with_models(
+                    json!({"needs_person": question, "provider": report.provider, "provider_instance_id": report.provider_instance_id}),
+                    &report.models,
+                ));
+            }
             if let Some(bad) = report
                 .changed_files
                 .iter()
@@ -7277,6 +7416,7 @@ impl Workflows {
                     timed_out: false,
                     output_tail: String::new(),
                     full_output: None,
+                    report: None,
                 },
             };
             let lint_result = if phase != ImplementPhase::Red && outcome.passed() {
@@ -7369,12 +7509,18 @@ impl Workflows {
             // 2. Red: failing tests first.
             if remediation.is_none() && state.get("red").is_none() {
                 let red = implement(ImplementPhase::Red, None, 0, None, None)?;
+                if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &red)? {
+                    return Ok(step);
+                }
                 state["red"] = red;
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
             // 3. Green.
             if remediation.is_none() && state.get("green").is_none() {
                 let green = implement(ImplementPhase::Green, None, 0, None, None)?;
+                if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &green)? {
+                    return Ok(step);
+                }
                 state["passed"] = green["passed"].clone();
                 state["last_failure"] = green["output_tail"].clone();
                 state["last_failure_check"] = green["failed_check"].clone();
@@ -7397,6 +7543,13 @@ impl Workflows {
                     implement_checks(&state),
                     None,
                 )?;
+                if fix["needs_person"].is_string() {
+                    // The review stays pending: the fix round runs again after the answer.
+                    state["pending_review"] = feedback;
+                    return Ok(self
+                        .implement_asks(wf, stage_id, &mut state, &fix)?
+                        .unwrap_or(Step::Stale));
+                }
                 let addressed =
                     crate::review_history::addressed_comments(&feedback, &fix["summary"]);
                 state["passed"] = fix["passed"].clone();
@@ -7487,6 +7640,9 @@ impl Workflows {
                     implement_checks(&state),
                     open_review,
                 )?;
+                if let Some(step) = self.implement_asks(wf, stage_id, &mut state, &fix)? {
+                    return Ok(step);
+                }
                 state["passed"] = fix["passed"].clone();
                 state["last_failure"] = fix["output_tail"].clone();
                 state["last_failure_check"] = fix["failed_check"].clone();
@@ -7909,6 +8065,146 @@ impl Workflows {
         }
     }
 
+    /// An implement turn's result that is a stop reply (`{"needs_person": …}`): the question
+    /// is kept in the stage state and the stage waits for the person's answer.
+    fn implement_asks(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        state: &mut Value,
+        out: &Value,
+    ) -> Result<Option<Step>> {
+        let Some(question) = out["needs_person"].as_str() else {
+            return Ok(None);
+        };
+        // The turn may have edited the worktree before it stopped: its account and models
+        // are among the change's authors, so it is never chosen to review the change.
+        if let Some(author) = crate::ports::TurnAuthor::read(out) {
+            let mut authors = state["fix_authors"].as_array().cloned().unwrap_or_default();
+            if !authors
+                .iter()
+                .filter_map(crate::ports::TurnAuthor::read)
+                .any(|a| a.same(&author))
+            {
+                authors.push(json!(author));
+                state["fix_authors"] = json!(authors);
+            }
+        }
+        state["pending_question"] = json!({"question": crate::inputs::one_line(question)});
+        self.save_stage_state(&wf.workflow_id, stage_id, state)?;
+        Ok(Some(
+            self.implement_question(wf, stage_id, state)?
+                .unwrap_or(Step::Stale),
+        ))
+    }
+
+    /// The implementer's open question to the person ([`LifecycleOutcome::NeedsPerson`]), as
+    /// the document-producing stages ask theirs: `Some` waits for (or ends with) the person;
+    /// `None` when nothing is asked, or once they answered: the question and the answer are
+    /// added to `state["person_notes"]` for the turns that run again.
+    fn implement_question(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        state: &mut Value,
+    ) -> Result<Option<Step>> {
+        let Some(question) = state["pending_question"]["question"]
+            .as_str()
+            .map(str::to_owned)
+        else {
+            return Ok(None);
+        };
+        let asked = state["person_questions"].as_u64().unwrap_or(0);
+        let now = self.now();
+        let subject_id = format!("{stage_id}:needs_person");
+        let revision = format!("g{}", wf.generation);
+        let gate = Gate {
+            workflow_id: &wf.workflow_id,
+            generation: wf.generation,
+            gate: "escalation",
+            subject_id: &subject_id,
+            subject_revision: &revision,
+            attempt: i64::try_from(asked).unwrap_or(i64::MAX),
+        };
+        let outcome = LifecycleOutcome::NeedsPerson.as_str();
+        let evidence = json!({"question": question});
+        let request = json!({"outcome": outcome, "stage_id": stage_id, "evidence": evidence});
+        let bm = self.tx(|tx| {
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            if cur.generation != wf.generation
+                || cur.stage_index != wf.stage_index
+                || !matches!(cur.status.as_str(), "running" | "waiting")
+            {
+                return Ok(None);
+            }
+            let (bm, fresh) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", &now)?;
+            if fresh {
+                create_task(
+                    tx,
+                    &bm.bookmark_id,
+                    &NewTask {
+                        kind: "escalation",
+                        workflow_id: wf.workflow_id.clone(),
+                        issue_id: wf.issue_id.clone(),
+                        project_id: wf.project_id.clone(),
+                        title: "Implementation needs your answer".into(),
+                        summary: format!(
+                            "Stage {stage_id} asks: {question} Answer it to run the stage again, or reject."
+                        ),
+                        subject: json!({"kind": "stage", "id": stage_id, "outcome": outcome, "evidence": evidence}),
+                        action_key: "agent-action:implement-task".into(),
+                        reason: outcome.into(),
+                        always_escalate: false,
+                    },
+                    &now,
+                )?;
+                wf_event(
+                    tx,
+                    "WORKFLOW.LIFECYCLE.ESCALATED",
+                    wf,
+                    "escalated",
+                    json!({"stage_id": stage_id, "outcome": outcome}),
+                )?;
+            }
+            Ok(Some(bm))
+        })?;
+        let Some(bm) = bm else {
+            return Ok(Some(Step::Stale));
+        };
+        if bm.is_open() {
+            return Ok(Some(Step::Waiting {
+                bookmark_id: bm.bookmark_id,
+                kind: "escalation".into(),
+            }));
+        }
+        let response = bm.response.unwrap_or_default();
+        let decision = response["decision"].as_str().unwrap_or_default();
+        if !matches!(decision, "accept" | "request_revision") {
+            return Ok(Some(Step::Rejected {
+                reason: format!("The {stage_id} stage asked the person: {question}"),
+            }));
+        }
+        // As the document stages take it: the person's words, or (approved without any)
+        // a go-ahead with what the implementer proposed.
+        let answer = response["feedback"]
+            .as_str()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(crate::ports::person_feedback)
+            .unwrap_or_else(|| "Approved. Proceed with your proposed resolution.".to_owned());
+        let mut notes: Vec<String> =
+            serde_json::from_value(state["person_notes"].clone()).unwrap_or_default();
+        notes.push(format!("{}{question}", crate::ports::PERSON_ASKED));
+        notes.push(format!("{}{answer}", crate::ports::PERSON_ANSWERED));
+        state["person_notes"] = json!(notes);
+        state["person_questions"] = json!(asked + 1);
+        if let Some(s) = state.as_object_mut() {
+            s.remove("pending_question");
+        }
+        self.save_stage_state(&wf.workflow_id, stage_id, state)?;
+        Ok(None)
+    }
+
     /// A debug or coding run that escalated (or kept ending unfinished) asks the person before
     /// the work goes on: request a revision to run it again (with their guidance), or reject to
     /// stop. There is nothing to approve as it is, so the task offers no "Approve and continue".
@@ -7971,33 +8267,75 @@ impl Workflows {
                 } else {
                     "coding"
                 };
-                create_task(
-                    tx,
-                    &bm.bookmark_id,
-                    &NewTask {
-                        kind: "escalation",
-                        workflow_id: wf.workflow_id.clone(),
-                        issue_id: wf.issue_id.clone(),
-                        project_id: wf.project_id.clone(),
-                        title: format!("Escalated: the {what} run stopped ({code})"),
-                        summary: summary.clone(),
-                        subject: subject.clone(),
-                        action_key: "agent-action:implement-task".into(),
-                        reason: code.clone(),
-                        always_escalate: false,
-                    },
-                    &now,
-                )?;
+                let title = format!("Escalated: the {what} run stopped ({code})");
+                let action_key = "agent-action:implement-task";
+                // The Orchestrator's run asks the Orchestrator first: the card reaches the
+                // person only if it gives it to them (see `crate::orc::asks`).
+                let mediator =
+                    crate::orc::asks::mediating_run(tx, self.has_waker(), Some(&wf.workflow_id))?;
+                if let Some(owner) = &mediator {
+                    let task = json!({
+                        "workflow_id": wf.workflow_id,
+                        "issue_id": wf.issue_id,
+                        "project_id": wf.project_id,
+                        "title": title,
+                        "summary": summary,
+                        "subject": subject,
+                        "action_key": action_key,
+                        "reason": code,
+                    });
+                    let note = format!("{title}. {summary}");
+                    let message_id = crate::orc::asks::hold(
+                        tx,
+                        owner,
+                        &crate::orc::asks::Ask {
+                            kind: crate::orc::asks::ESCALATION,
+                            id: &bm.bookmark_id,
+                            wait_id: &bm.bookmark_id,
+                            run_id: &run.run_id,
+                            flow: what,
+                            stage: stage_id,
+                            reason: Some(&code),
+                            question: &summary,
+                            questions: json!([]),
+                            options: vec!["request_revision".into(), "reject".into()],
+                            note: &note,
+                            task,
+                        },
+                        &now,
+                    )?;
+                    self.queue_ask_wake(&wf.project_id, &message_id);
+                } else {
+                    create_task(
+                        tx,
+                        &bm.bookmark_id,
+                        &NewTask {
+                            kind: "escalation",
+                            workflow_id: wf.workflow_id.clone(),
+                            issue_id: wf.issue_id.clone(),
+                            project_id: wf.project_id.clone(),
+                            title,
+                            summary: summary.clone(),
+                            subject: subject.clone(),
+                            action_key: action_key.into(),
+                            reason: code.clone(),
+                            always_escalate: false,
+                        },
+                        &now,
+                    )?;
+                }
                 wf_event(
                     tx,
                     "WORKFLOW.LIFECYCLE.ESCALATED",
                     wf,
                     "escalated",
-                    json!({"stage_id": stage_id, "outcome": code, "devrun_id": run.run_id}),
+                    json!({"stage_id": stage_id, "outcome": code, "devrun_id": run.run_id,
+                           "held_for": mediator.is_some().then_some(crate::orc::asks::BY)}),
                 )?;
             }
             Ok(Some(bm))
         })?;
+        self.flush_ask_wakes();
         let Some(bm) = bm else {
             return Ok(DevrunEscalation::Waiting(Step::Stale));
         };
@@ -8387,13 +8725,15 @@ impl Workflows {
             let review = json!({
                 "verdict": "request_changes",
                 "summary": format!(
-                    "Tamma's own checks failed before merge: {}. Fix only these checks.",
-                    fixing.join(", ")
+                    "Tamma's own checks failed before merge: {}. Fix only these checks. {}",
+                    fixing.join(", "),
+                    crate::done_gates::checked_where(&result.revision)
                 ),
                 "issues": issues,
                 "evidence": {
                     "excerpts": result.local["excerpts"],
                     "criteria_missing": result.local["criteria_missing"],
+                    "checked_commit": result.revision,
                 },
             });
             let mut outputs = wf.outputs.clone();

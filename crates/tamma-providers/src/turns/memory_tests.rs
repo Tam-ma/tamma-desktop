@@ -3,8 +3,9 @@
 //!
 //! Recorded input: the benchmark gridcalc run (`task-gridcalc-sort`, 2026-12-05/06) asked about
 //! the same shapes again and again in one project. Its audits recorded the parts
-//! `npm test | tail` (`test.run` + `fs.read`) and `git status` (`git.read`); the commands below
-//! are those shapes with different values each time.
+//! `npm test | tail` (`test.run` + `fs.read`) and `git status` (`git.read`). Reads are level 0
+//! and run even at dial 0, so these tests use `mkdir -p build` (`fs.write`) for the second shape
+//! that asks; the commands below are those shapes with different values each time.
 
 use super::*;
 use tamma_decide::approval_memory::{ApprovalMemory, ApprovalMemorySource};
@@ -276,7 +277,7 @@ fn audits(t: &Turn) -> Vec<Value> {
 fn gridcalc_commands(round: usize) -> [String; 2] {
     [
         format!("npm test 2>&1 | tail -n {}", 20 * (round + 1)),
-        "git status".to_owned(),
+        "mkdir -p build".to_owned(),
     ]
 }
 
@@ -301,7 +302,7 @@ fn repeated_gridcalc_shapes_ask_at_most_once_per_project() {
         cards[0]["remember"]["shape"], "npm test · tail -n <1 arg>",
         "{cards:#?}"
     );
-    assert_eq!(cards[1]["remember"]["shape"], "git status");
+    assert_eq!(cards[1]["remember"]["shape"], "mkdir -p <1 arg>");
     // The card shows the command; what it remembers holds no value from it.
     assert!(!cards[0]["remember"].to_string().contains("20"));
     assert_eq!(rows.active().len(), 2);
@@ -353,11 +354,11 @@ fn repeated_gridcalc_shapes_ask_at_most_once_per_project() {
 fn a_remembered_allow_counts_as_one_that_may_change_something() {
     let rows = Arc::new(Rows::default());
     let t = turn("p1", project_memory(&rows, "p1"), always_allow);
-    assert!(ask(&t, &bash("a", "git status")).is_allow());
+    assert!(ask(&t, &bash("a", "mkdir -p build")).is_allow());
     assert_eq!(rows.active().len(), 1);
     t.exec.reset_tool_activity();
     assert!(!t.exec.allowed_side_effects());
-    assert!(ask(&t, &bash("b", "git status")).is_allow());
+    assert!(ask(&t, &bash("b", "mkdir -p build")).is_allow());
     assert_eq!(
         t.cards.lock().unwrap().len(),
         1,
@@ -370,10 +371,10 @@ fn a_remembered_allow_counts_as_one_that_may_change_something() {
 fn a_remembered_refusal_refuses_without_asking() {
     let rows = Arc::new(Rows::default());
     let t = turn("p1", project_memory(&rows, "p1"), always_refuse);
-    let first = ask(&t, &bash("a", "git status"));
+    let first = ask(&t, &bash("a", "mkdir -p build"));
     assert!(!first.is_allow());
     assert_eq!(rows.active()[0].decision, MemoryDecision::Deny);
-    let again = ask(&t, &bash("b", "git status"));
+    let again = ask(&t, &bash("b", "mkdir -p build"));
     assert_eq!(again, ApprovalDecision::deny(REMEMBERED_REFUSAL));
     assert_eq!(t.cards.lock().unwrap().len(), 1);
     let audit = audits(&t)
@@ -443,7 +444,7 @@ fn an_env_floor_raise_asks_even_when_memory_would_allow_it() {
     assert_eq!(*memory.0.lock().unwrap(), 0);
     // An ordinary request is answered by that memory: the guard, not the memory, said no.
     assert_eq!(
-        ask(&t, &bash("plain", "git status")),
+        ask(&t, &bash("plain", "mkdir -p build")),
         ApprovalDecision::AllowOnce
     );
     assert_eq!(*memory.0.lock().unwrap(), 1);
@@ -453,19 +454,19 @@ fn an_env_floor_raise_asks_even_when_memory_would_allow_it() {
 fn removing_an_entry_restores_asking() {
     let rows = Arc::new(Rows::default());
     let t = turn("p1", project_memory(&rows, "p1"), always_allow);
-    ask(&t, &bash("a", "git status"));
-    ask(&t, &bash("b", "git status"));
+    ask(&t, &bash("a", "mkdir -p build"));
+    ask(&t, &bash("b", "mkdir -p build"));
     assert_eq!(t.cards.lock().unwrap().len(), 1);
     rows.remove_all("p1");
-    ask(&t, &bash("c", "git status"));
+    ask(&t, &bash("c", "mkdir -p build"));
     assert_eq!(t.cards.lock().unwrap().len(), 2);
 }
 
 #[test]
 fn without_a_memory_the_card_offers_nothing_and_always_is_refused() {
     let t = turn("p1", ApprovalMemory::default(), always_allow);
-    ask(&t, &bash("a", "git status"));
-    ask(&t, &bash("b", "git status"));
+    ask(&t, &bash("a", "mkdir -p build"));
+    ask(&t, &bash("b", "mkdir -p build"));
     // The shape could be remembered, but nothing would keep it: still asks each time, and the
     // card offers no "Always" its answer could not keep.
     let cards = t.cards.lock().unwrap().clone();
@@ -485,9 +486,9 @@ fn without_a_memory_the_card_offers_nothing_and_always_is_refused() {
 fn an_orchestrator_decision_never_answers_the_persons_ask() {
     let rows = Arc::new(Rows::default());
     let memory = project_memory(&rows, "p1");
-    // The key the gate computes for `git status` in this project.
+    // The key the gate computes for `mkdir -p build` in this project.
     let t = turn("p1", memory.clone(), |_| ApprovalChoice::AllowOnce);
-    let req = bash("probe", "git status");
+    let req = bash("probe", "mkdir -p build");
     let key = t.exec_memory_key(&req).expect("rememberable");
     memory.remember(&NewMemory {
         key: &key,
@@ -496,7 +497,7 @@ fn an_orchestrator_decision_never_answers_the_persons_ask() {
         decided_by: "orchestrator",
         source_request_id: Some("orc-1"),
     });
-    ask(&t, &bash("a", "git status"));
+    ask(&t, &bash("a", "mkdir -p build"));
     assert_eq!(
         t.cards.lock().unwrap().len(),
         1,
@@ -513,7 +514,7 @@ fn an_orchestrator_entry_is_audited_as_its_own() {
         "p1",
         "wf",
         None,
-        &bash("x", "git status"),
+        &bash("x", "mkdir -p build"),
     );
     let r = Remembered {
         entry_id: "am-9".into(),
@@ -616,10 +617,10 @@ impl DecisionEngine for BusyModel {
     }
 }
 
-/// A generous bound for an answer that should take well under the 100 ms budget, so the check
+/// A generous bound for an answer that should take well under the 10 ms budget, so the check
 /// stays stable on a loaded CI machine running a debug build (each classification there can
 /// take ~100 ms). It still fails an answer that waited on the busy model (10 s) or a person.
-/// The budget itself is enforced by recording: an answer over 100 ms says `slow_auto_approval`.
+/// The budget itself is enforced by recording: an answer over it says `slow_auto_approval`.
 const QUICK: Duration = Duration::from_secs(5);
 
 fn wait_until(what: &str, done: impl Fn() -> bool) {
@@ -643,12 +644,12 @@ fn a_remembered_answer_calls_no_model_and_is_quick() {
         0,
     );
     // The first ask is reviewed by the model, and the person remembers the answer.
-    assert!(ask(&t, &bash("first", "git status")).is_allow());
+    assert!(ask(&t, &bash("first", "mkdir -p build")).is_allow());
     assert_eq!(model.calls(), 1);
     for i in 0..20 {
         let started = Instant::now();
         assert_eq!(
-            ask(&t, &bash(&format!("again-{i}"), "git status")),
+            ask(&t, &bash(&format!("again-{i}"), "mkdir -p build")),
             ApprovalDecision::AllowOnce
         );
         assert!(started.elapsed() < QUICK, "{:?}", started.elapsed());
@@ -669,7 +670,11 @@ fn a_remembered_answer_calls_no_model_and_is_quick() {
             .as_u64()
             .expect("an automated answer records its delay");
         assert!(ms < 5000, "{a}");
-        assert_eq!(a.get("delayReason").is_some(), ms > 100, "{a}");
+        assert_eq!(
+            a.get("delayReason").is_some(),
+            ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS,
+            "{a}"
+        );
     }
 }
 
@@ -777,13 +782,17 @@ fn memory_never_answers_an_always_ask_unknown_opaque_missing_or_guarded_ask() {
     let cards = t.cards.lock().unwrap().clone();
     assert_eq!(cards.len(), requests.len(), "{cards:#?}");
     assert!(cards.iter().all(|c| c.get("remember").is_none()));
-    assert_eq!(*memory.0.lock().unwrap(), 0);
+    // Only the `ACTION.MISSING` ask reads memory, and only for the Orchestrator's own Layer-3
+    // keys (gridcalc v0.1.54: one per set of read actions a judge's allow may be kept for):
+    // the person's allow this memory gives back never answers it.
+    let layer3 = crate::approvals::JUDGE_MEMORY_ACTIONS.len() as u32;
+    assert_eq!(*memory.0.lock().unwrap(), layer3);
     // The control: an ordinary ask above the dial is answered by that memory.
     assert_eq!(
-        ask(&t, &bash("plain", "git status")),
+        ask(&t, &bash("plain", "mkdir -p build")),
         ApprovalDecision::AllowOnce
     );
-    assert_eq!(*memory.0.lock().unwrap(), 1);
+    assert_eq!(*memory.0.lock().unwrap(), layer3 + 1);
 }
 
 /// A project check that changed since the run pinned it puts the request before the person:

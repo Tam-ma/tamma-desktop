@@ -371,6 +371,8 @@ export class DaemonStore {
 
   stop(): void {
     this.epoch += 1;
+    // A chat-provider reply still in flight belongs to the ended session: it is dropped.
+    this.chatProviderSeq += 1;
     if (!this.retryingNow) this.retry = null;
     // Events still buffered are applied without a transport: nothing they ask for is read
     // into a session that has ended.

@@ -3350,6 +3350,21 @@ impl HubState {
                             .exclusions
                             .iter()
                             .any(|e| matches!(e, Exclusion::OverThreshold { .. })),
+                        // An account too small for the prompt cannot run this turn: its
+                        // remaining quota does not keep a sibling that holds it out (#589).
+                        // Unless another of its own ranked models holds the prompt and may
+                        // take the turn: then the work stays on this account.
+                        too_small: curd
+                            .exclusions
+                            .iter()
+                            .any(|e| matches!(e, Exclusion::ContextTooSmall { .. }))
+                            && !plain.iter().any(|d| {
+                                d.position != cur.position
+                                    && d.instance_id.eq_ignore_ascii_case(&cur.instance_id)
+                                    && d.eligible
+                                    && (policy.mode != SwitchMode::AutoWithinTier
+                                        || d.tier == cur.tier)
+                            }),
                     }),
                 ),
                 None => plain.clone(),

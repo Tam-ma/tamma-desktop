@@ -392,10 +392,13 @@ fn tabby_red_temp_output_patterns_match_expected_sandbox_and_s1_rules() {
         assert!(!allows(&unsandboxed, cmd), "{cmd}");
     }
     // Inside it the check's redirect into the run's own scratch folder (`$TMPDIR`, or its literal
-    // path), then a read of it, runs. The shared `/tmp` never counts for that rule, even where the
-    // private `/tmp` is mounted (supervisor's ruling on PR #579), so that line still asks.
+    // path), then a read of it, runs. Inside the verified sandbox the write-then-read floor no
+    // longer applies at all (owner's rule, gridcalc v0.1.54), so the `/tmp` line turns on where
+    // `/tmp` is: the shared one is a write outside the run and still asks; the run's private
+    // mounted `/tmp` is its own temp output, and the line runs.
+    assert!(!allows(&sandboxed_no_mount, &cmd21_tmp));
+    assert!(allows(&sandboxed_mounted, &cmd21_tmp));
     for sandboxed in [&sandboxed_no_mount, &sandboxed_mounted] {
-        assert!(!allows(sandboxed, &cmd21_tmp));
         assert!(allows(sandboxed, &cmd21_tmpdir));
         assert!(allows(sandboxed, &cmd21_literal));
     }

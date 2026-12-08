@@ -176,7 +176,7 @@ fn insert_child(
     };
     tx.execute(
         &format!(
-            "INSERT INTO threads ({THREAD_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, 'delegated', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, ?26, NULL, 'working', ?17, ?18, 1, 0, ?19, ?20, ?21, ?22, ?23, ?24, 0, 0, NULL, NULL, ?25, ?25)"
+            "INSERT INTO threads ({THREAD_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, 'delegated', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, ?26, NULL, 'working', ?17, ?18, 1, 0, ?19, ?20, ?21, ?22, ?23, ?24, 0, 0, NULL, NULL, ?25, ?25, NULL)"
         ),
         params![
             spec.id,
@@ -725,7 +725,12 @@ impl Threads {
                         "UPDATE threads SET workspace_state = 'failed' WHERE thread_id = ?1",
                         [&row.thread_id],
                     )?;
-                    fail(tx, &mut row, &format!("worktree checkout failed: {e}"))?;
+                    fail(
+                        tx,
+                        &mut row,
+                        &format!("worktree checkout failed: {e}"),
+                        crate::failure::FailureCode::WorkspaceUnavailable,
+                    )?;
                 }
             }
             Ok(())
@@ -1091,7 +1096,8 @@ impl Threads {
                 }
                 tx.execute(
                     "UPDATE threads SET provider_instance_id = ?2, model_id = ?3, options = ?4,
-                       last_error = CASE WHEN ?5 THEN NULL ELSE last_error END, updated_at = ?6
+                       last_error = CASE WHEN ?5 THEN NULL ELSE last_error END,
+                       last_error_code = CASE WHEN ?5 THEN NULL ELSE last_error_code END, updated_at = ?6
                      WHERE thread_id = ?1",
                     params![
                         row.thread_id,

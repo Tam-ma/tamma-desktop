@@ -194,6 +194,10 @@ impl AskPolicy for Port<'_> {
     fn soft_scope_guard(&self) -> bool {
         self.policy.soft_scope_guard(self.root, self.req).is_some()
     }
+
+    fn writes_outside_scratch(&self) -> bool {
+        self.policy.writes_outside_scratch(self.root, self.req)
+    }
 }
 
 /// Who answers `ask`, the rule that bound it, and the Orchestrator's answer when it answers.
