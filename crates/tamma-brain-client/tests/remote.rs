@@ -518,7 +518,10 @@ async fn repointing_the_brain_url_signs_out_and_never_forwards_the_session() {
 #[test]
 fn a_session_bound_to_one_origin_is_invisible_to_another() {
     let dir = tempfile::tempdir().unwrap();
-    let store = tamma_brain_client::SessionStore::new(dir.path());
+    let store = tamma_brain_client::SessionStore::new(
+        dir.path(),
+        tamma_brain_client::MemorySeatVault::for_dir(dir.path()),
+    );
     store.save("https://brain.example.test", "a.b.c").unwrap();
     assert!(store.load("https://brain.example.test").unwrap().is_some());
     assert!(store.load("http://127.0.0.1:9").unwrap().is_none());
@@ -647,7 +650,13 @@ async fn every_endpoint_checks_consent_and_evaluation_receipts_are_sanitized_on_
     let dir = tempfile::tempdir().unwrap();
     let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
     let store = Arc::new(BrainStore::open(dir.path()).unwrap());
-    let device = Arc::new(DeviceIdentity::load_or_create(dir.path()).unwrap());
+    let device = Arc::new(
+        DeviceIdentity::load_or_create(
+            dir.path(),
+            &*tamma_brain_client::MemorySeatVault::for_dir(dir.path()),
+        )
+        .unwrap(),
+    );
     let client = RemoteWorkflowBrain::new(
         build_http(&Default::default()).unwrap(),
         mock.url(),
@@ -1353,7 +1362,13 @@ async fn cell_run_presence_reports_exists_missing_and_unknown() {
     let raw_client = RemoteWorkflowBrain::new(
         tamma_brain_client::client::build_http(&Default::default()).unwrap(),
         mock.url(),
-        Arc::new(DeviceIdentity::load_or_create(&dir.path().join("brain")).unwrap()),
+        Arc::new(
+            DeviceIdentity::load_or_create(
+                &dir.path().join("brain"),
+                &*tamma_brain_client::MemorySeatVault::for_dir(&dir.path().join("brain")),
+            )
+            .unwrap(),
+        ),
         Some(Zeroizing::new(fixture.to_owned())),
         svc.store().clone(),
     );
@@ -2053,8 +2068,18 @@ async fn answering_a_child_question_completes_the_parent() {
 async fn direct_driver_start_persists_the_directive_cursor_and_device_identity() {
     use tamma_brain_client::{BrainStore, DeviceIdentity, RemoteRunDriver, RemoteWorkflowBrain};
     let dir = tempfile::tempdir().unwrap();
-    let device = Arc::new(DeviceIdentity::load_or_create(dir.path()).unwrap());
-    let restored = DeviceIdentity::load_or_create(dir.path()).unwrap();
+    let device = Arc::new(
+        DeviceIdentity::load_or_create(
+            dir.path(),
+            &*tamma_brain_client::MemorySeatVault::for_dir(dir.path()),
+        )
+        .unwrap(),
+    );
+    let restored = DeviceIdentity::load_or_create(
+        dir.path(),
+        &*tamma_brain_client::MemorySeatVault::for_dir(dir.path()),
+    )
+    .unwrap();
     assert_eq!(device.created_at(), restored.created_at());
     assert_eq!(device.device_id(), restored.device_id());
     let store = Arc::new(BrainStore::open_in_memory().unwrap());

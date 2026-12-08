@@ -5,7 +5,9 @@ export {
   type BridgeOptions,
   errorText,
   runBridge,
+  SANDBOX_OFF_FLAG,
   sdkOptions,
+  withoutSandboxEscape,
 } from "./bridge.js";
 export {
   type ApprovalFrame,

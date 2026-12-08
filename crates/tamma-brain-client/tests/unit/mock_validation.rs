@@ -5,9 +5,15 @@ use crate::{device::DeviceIdentity, BrainResult};
 fn the_mock_rejects_incomplete_proofs_and_keys_that_do_not_match_the_registered_device(
 ) -> BrainResult<()> {
     let dir = tempfile::tempdir()?;
-    let device = DeviceIdentity::load_or_create(dir.path())?;
+    let device = DeviceIdentity::load_or_create(
+        dir.path(),
+        &*crate::seat_vault::MemorySeatVault::for_dir(dir.path()),
+    )?;
     let other_dir = tempfile::tempdir()?;
-    let other = DeviceIdentity::load_or_create(other_dir.path())?;
+    let other = DeviceIdentity::load_or_create(
+        other_dir.path(),
+        &*crate::seat_vault::MemorySeatVault::for_dir(other_dir.path()),
+    )?;
     let proof = device.sign_dpop("GET", "/test", "fixture", now_ms(), None)?;
     let mut state = State::default();
     let (payload, _) = proof

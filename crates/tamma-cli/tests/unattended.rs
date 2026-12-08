@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use common::*;
 use serde_json::{json, Value};
+use tamma_brain_client::seat_vault::{DEVICE_SEED_ITEM, SESSION_ITEM};
+use tamma_brain_client::SeatVault as _;
 use tamma_connectors::http::HttpResponse;
 use tamma_connectors::testing::Scripted;
 use tamma_connectors::vault::{MemoryVault, SecretRef, SecretVault};
@@ -49,6 +51,13 @@ const ANSWERING: [&[&str]; 3] = [
 
 /// `tamma unattended …` with `HOME` pointed at `fake_home` (so the default `~/.tamma` is a
 /// throwaway folder) and `--home` only when given.
+/// The in-process daemon's stand-in keychain for the folder's seat sign-in and device key.
+fn seat_vault(home: &Path) -> Arc<tamma_brain_client::MemorySeatVault> {
+    tamma_brain_client::MemorySeatVault::for_dir(
+        &std::fs::canonicalize(home).unwrap().join("brain"),
+    )
+}
+
 fn cmd(fake_home: &Path, home: Option<&Path>, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_tamma"));
     c.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
@@ -503,8 +512,10 @@ async fn a_fresh_marked_folder_is_set_up_without_desktop_and_leaks_nothing() {
         0,
     );
     assert_eq!(v["seat_tier"], "free");
-    // Stored where Desktop's own sign-in keeps it.
-    assert!(home.join("brain").join("session.dat").is_file());
+    // Stored where Desktop's own sign-in keeps it: the keychain (in memory in a test binary),
+    // never a file.
+    assert!(seat_vault(&home).contains(SESSION_ITEM));
+    assert!(!home.join("brain").join("session.dat").exists());
     // A token that is not a seat token is a bad token.
     step(
         run(
@@ -615,7 +626,7 @@ async fn a_fresh_marked_folder_is_set_up_without_desktop_and_leaks_nothing() {
     }
     daemon.shutdown().await;
 
-    // Nothing secret in any output, log, event or file — the seat only in the session file
+    // Nothing secret in any output, log, event or file — the seat only in the keychain item
     // Desktop's sign-in also writes.
     let mut files = Vec::new();
     files_under(&home, &mut files);
@@ -624,22 +635,17 @@ async fn a_fresh_marked_folder_is_set_up_without_desktop_and_leaks_nothing() {
         std::fs::metadata(&log).unwrap().len() > 0,
         "the daemon log must have captured something"
     );
-    let session = home.join("brain").join("session.dat");
     let seats = [paid_seat, free_seat];
-    // Positive control: the scan finds a secret where one is meant to be.
-    let stored = std::fs::read(&session).unwrap();
-    assert!(stored
-        .windows(free_seat.len())
-        .any(|w| w == free_seat.as_bytes()));
+    // Positive control: the secret is where it is meant to be.
+    let stored = seat_vault(&home).get(SESSION_ITEM).unwrap().unwrap();
+    assert!(stored.contains(free_seat));
+    assert!(!home.join("brain").join("session.dat").exists());
     // Messages name the secret by its position only, never its value.
     for (n, secret) in keys.iter().chain(&argv_secrets).chain(&seats).enumerate() {
         for out in &outputs {
             assert!(!out.contains(secret), "secret #{n} leaked to CLI output");
         }
         for file in &files {
-            if *file == session && seats.contains(secret) {
-                continue;
-            }
             let bytes = std::fs::read(file).unwrap();
             assert!(
                 !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
@@ -1107,6 +1113,37 @@ async fn the_kit_answers_real_approvals_but_never_desktop_cards() {
     );
     drop(agent);
 
+    // Neither takes a revision (a gate would take one as a denial): `revise` is refused before
+    // asking for feedback, with the answers that apply, and answers nothing.
+    assert_eq!(tool["answers"], json!(["allow", "deny"]), "{tool}");
+    assert_eq!(gate["answers"], json!(["allow", "deny"]), "{gate}");
+    for (item, what) in [(&tool, "a tool approval"), (&gate, "this action card")] {
+        let item_id = item["id"].as_str().unwrap().to_owned();
+        for feedback in [None, Some("try again")] {
+            let mut args = vec![
+                "approvals".to_owned(),
+                "answer".into(),
+                item_id.clone(),
+                "revise".into(),
+            ];
+            if let Some(f) = feedback {
+                args.extend(["-m".to_owned(), f.to_owned()]);
+            }
+            let v = expect(&step(args).await, USAGE);
+            let why = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                why.starts_with(&format!("{what} takes no `revise`"))
+                    && why.contains(&format!("approvals answer {item_id} deny")),
+                "{v}"
+            );
+        }
+    }
+    assert_eq!(
+        listed(&fake_home, &home).await.0.len(),
+        2,
+        "nothing was answered"
+    );
+
     // The kit answers both.
     let v = expect(
         &step(vec![
@@ -1161,6 +1198,234 @@ async fn the_kit_answers_real_approvals_but_never_desktop_cards() {
         .unwrap()
         .iter()
         .any(|t| t["task_id"] == peer_task.as_str()));
+    daemon.shutdown().await;
+}
+
+/// #238: a benchmark run whose diff reviews keep asking for changes reaches the escalation
+/// card #235 opens once the fix rounds are spent. `approvals list` names the card's kind and
+/// the answers it takes; `allow` is refused with the way out; `revise` needs feedback; and
+/// `revise -m <feedback>` sends it as a revision, so the run gets one more fix round carrying it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_kit_grants_another_fix_round_on_a_review_escalation_card() {
+    use tamma_workflows::documents::DocumentTypeKey;
+    use tamma_workflows::ports::{
+        ImplementPhase, RecordingForge, Scripted as Turn, ScriptedAgent, ScriptedChat,
+        ScriptedImplementer, ScriptedRunner,
+    };
+
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let home = tmp.path().join("h");
+    expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+    tamma_workflows::tutorial::testing::seed_finished(&home.join("workflows")).unwrap();
+
+    // Scripted agents: the plan's review approves; the first diff review and both fix rounds'
+    // reviews (max_rounds 2) ask for changes; the round the kit grants is approved.
+    let agent = ScriptedAgent::new();
+    for verdict in [
+        "approve",
+        "reject",
+        "request_changes",
+        "request_changes",
+        "approve",
+    ] {
+        let issues = if verdict == "approve" {
+            vec![]
+        } else {
+            vec![
+                json!({"id": "overflow", "severity": "major", "category": "correctness",
+                        "description": "The total can overflow.", "proposedAction": "Use checked addition."}),
+            ]
+        };
+        agent.push(
+            DocumentTypeKey::Review,
+            Turn::Review {
+                verdict: verdict.into(),
+                issues,
+            },
+        );
+    }
+    let implementer = ScriptedImplementer::new();
+    implementer.on(
+        ImplementPhase::Green,
+        &[("src/sum.rs", "pub fn sum() {}\n")],
+    );
+    let runner = ScriptedRunner::new();
+    runner.outcomes(&[false, true]);
+    let (mut cfg, _) = scripted_config(&home);
+    cfg.workflows.ports = tamma_workflows::Ports {
+        agent: agent.clone(),
+        implementer: implementer.clone(),
+        runner,
+        forge: RecordingForge::new(),
+        chat: ScriptedChat::new(),
+        workspace: None,
+        hub: None,
+        ..tamma_workflows::Ports::with_agent_pids(tamma_core::agent_pids::AgentPidRegistry::new())
+    };
+    cfg.workflow_ports_injected = true;
+    cfg.workflows.requirements.gate_work = false;
+    cfg.workflows.devruns.enabled = false;
+    cfg.decision_vault = Some(Arc::new(MemoryVault::new()));
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut desktop = client(&daemon).await;
+    let step = |args: Vec<String>| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(cmd(&fake_home, Some(&home), &args), None)
+    };
+    let fixes = || {
+        implementer
+            .calls()
+            .into_iter()
+            .filter(|r| r.phase == ImplementPhase::Fix)
+            .collect::<Vec<_>>()
+    };
+
+    desktop
+        .call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    git_repo(&repo);
+    desktop
+        .call(
+            "config.set_local",
+            json!({"repo_path": repo, "scope": "runtime", "path": "project.test_command",
+                   "value": ["make", "test"]}),
+        )
+        .await
+        .unwrap();
+    let wf = desktop
+        .call(
+            "workflow.start",
+            json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-238", "project_id": "work",
+                   "repo_path": repo.to_string_lossy(), "test_command": ["make", "test"], "title": "Sum"}),
+        )
+        .await
+        .unwrap();
+    let workflow_id = wf["workflow_id"].clone();
+    assert_eq!(wf["status"], "waiting", "{wf}");
+    assert_eq!(fixes().len(), 2, "{wf}");
+
+    // The list names the card's kind and the answers it takes, in JSON and for a person.
+    let (items, _) = listed(&fake_home, &home).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let card = items[0].clone();
+    assert_eq!(card["type"], "task", "{card}");
+    assert_eq!(card["kind"], "escalation", "{card}");
+    assert_eq!(card["card"], "review_escalation", "{card}");
+    assert_eq!(card["answers"], json!(["revise", "deny"]), "{card}");
+    let id = card["id"].as_str().unwrap().to_owned();
+    let human = Command::new(env!("CARGO_BIN_EXE_tamma"))
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
+        .arg("--home")
+        .arg(&home)
+        .args(["unattended", "approvals", "list"])
+        .env("HOME", &fake_home)
+        .env_remove("TAMMA_HOME")
+        .env_remove(tamma_core::AGENT_SESSION_ENV)
+        .env("TAMMA_NO_BOOTSTRAP", "1")
+        .output()
+        .unwrap();
+    let human = text(&human);
+    for want in ["KIND", "ANSWERS", "review_escalation", "revise|deny"] {
+        assert!(human.contains(want), "{want}: {human}");
+    }
+
+    // `allow` is refused here, before the daemon is asked, with the answers that apply.
+    let v = expect(
+        &step(vec![
+            "approvals".into(),
+            "answer".into(),
+            id.clone(),
+            "allow".into(),
+        ])
+        .await,
+        USAGE,
+    );
+    let why = v["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        why.contains(&format!("approvals answer {id} revise -m <feedback>"))
+            && why.contains(&format!("approvals answer {id} deny")),
+        "{v}"
+    );
+    // `revise` without feedback, or with only spaces, is refused the same way.
+    for extra in [
+        vec![],
+        vec!["-m".to_owned(), "   ".to_owned()],
+        vec!["--message".to_owned(), String::new()],
+    ] {
+        let mut args = vec![
+            "approvals".to_owned(),
+            "answer".into(),
+            id.clone(),
+            "revise".into(),
+        ];
+        args.extend(extra);
+        let v = expect(&step(args).await, USAGE);
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("-m <feedback>"),
+            "{v}"
+        );
+    }
+    let (items, _) = listed(&fake_home, &home).await;
+    assert_eq!(items, vec![card.clone()], "nothing was answered");
+
+    // `revise -m` grants one more fix round, which carries the feedback.
+    let v = expect(
+        &step(vec![
+            "approvals".into(),
+            "answer".into(),
+            id.clone(),
+            "revise".into(),
+            "--message".into(),
+            "Keep the output format unchanged.".into(),
+        ])
+        .await,
+        0,
+    );
+    assert_eq!(v["decision"], "revised", "{v}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let run = loop {
+        let run = desktop
+            .call("workflow.status", json!({"workflow_id": workflow_id}))
+            .await
+            .unwrap();
+        if fixes().len() == 3 && run["status"] != "running" && run["status"] != "waiting" {
+            break run;
+        }
+        assert!(std::time::Instant::now() < deadline, "no fix round: {run}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_ne!(run["status"], "rejected", "{run}");
+    let review = fixes()[2].diagnosis.clone().unwrap();
+    assert_eq!(
+        review["personFeedback"], "Keep the output format unchanged.",
+        "{review}"
+    );
+    let all = desktop
+        .call("task.inbox", json!({"state": "all"}))
+        .await
+        .unwrap();
+    let answered = all["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(answered["state"], "resolved", "{answered}");
+    assert_eq!(
+        answered["response"]["decision"], "request_revision",
+        "{answered}"
+    );
     daemon.shutdown().await;
 }
 
@@ -1572,7 +1837,11 @@ async fn a_test_seat_enrolls_with_a_one_time_code_from_a_file_or_stdin() {
     assert_eq!(v["signed_in"], true, "{v}");
     assert_eq!(v["seat_tier"], "pro", "{v}");
     assert!(!text(&out).contains(&code));
-    assert!(home.join("brain").join("session.dat").is_file());
+    assert!(seat_vault(&home).contains(SESSION_ITEM));
+    assert!(seat_vault(&home).contains(DEVICE_SEED_ITEM));
+    for name in ["session.dat", "device.key"] {
+        assert!(!home.join("brain").join(name).exists(), "{name}");
+    }
 
     // The same code again, from stdin: used up, so a bad secret.
     let out = run(

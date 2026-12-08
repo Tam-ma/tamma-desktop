@@ -86,3 +86,56 @@ it("shows the numbers of ignore rules added and files untracked after a complete
   await waitFor(() => expect(row).toHaveAttribute("data-outcome", "fixed"));
   expect(row).toHaveTextContent("3 rules added to .gitignore, 8 files no longer tracked. Nothing was committed.");
 });
+
+it("keeps a confirmed project model when the first model readback arrives later", async () => {
+  const state = host();
+  state.modelWriteRefused = false;
+  let finishRead!: (value: { instance_id: string; model: string }) => void;
+  vi.mocked(daemon.projectTammaModel).mockImplementation(() => new Promise(resolve => { finishRead = resolve; }));
+  render(ProjectsSection, { show: "projects" });
+  const select = await screen.findByTestId("project-tamma-model");
+  await waitFor(() => expect(finishRead).toBeTypeOf("function"));
+  await fireEvent.change(select, { target: { value: "work\0two" } });
+  await waitFor(() => expect(state.savedModel).toBe("two"));
+  finishRead({ instance_id: "work", model: "one" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(select).toHaveValue("work\0two");
+});
+
+it("keeps a confirmed project model through status updates and a failed later readback", async () => {
+  const state = host();
+  state.modelReadRefused = false;
+  render(ProjectsSection, { show: "projects" });
+  const [select] = await screen.findAllByTestId("project-tamma-model");
+  await waitFor(() => expect(select).toHaveValue("work\0one"));
+  const reads = vi.mocked(daemon.projectTammaModel).mock.calls.length;
+  daemon.state.projects[0]!.status = "running";
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(daemon.projectTammaModel).toHaveBeenCalledTimes(reads);
+  state.modelReadRefused = true;
+  daemon.state.projects = [...daemon.state.projects, { ...daemon.state.projects[0]!, id: "api", name: "Api" }];
+  await waitFor(() => expect(daemon.projectTammaModel).toHaveBeenCalledWith("api"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(select).toHaveValue("work\0one");
+});
+
+it("locks the project model while a change is saving, so a second pick can't race it", async () => {
+  const state = host();
+  state.modelReadRefused = false;
+  let finishWrite!: () => void;
+  vi.mocked(daemon.setProjectTammaModel).mockImplementation(async (_id, choice) => {
+    await new Promise<void>(resolve => { finishWrite = resolve; });
+    state.savedModel = choice?.model ?? "";
+  });
+  render(ProjectsSection, { show: "projects" });
+  const select = await screen.findByTestId("project-tamma-model");
+  await waitFor(() => expect(select).toHaveValue("work\0one"));
+  await fireEvent.change(select, { target: { value: "work\0two" } });
+  expect(select).toBeDisabled();
+  await fireEvent.change(select, { target: { value: "" } });
+  expect(daemon.setProjectTammaModel).toHaveBeenCalledTimes(1);
+  finishWrite();
+  await waitFor(() => expect(select).toBeEnabled());
+  expect(state.savedModel).toBe("two");
+  expect(select).toHaveValue("work\0two");
+});
