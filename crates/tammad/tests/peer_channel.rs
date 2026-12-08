@@ -861,3 +861,179 @@ async fn remote_peer_stays_queued_offline_when_ws_peer_does_not_ack_or_forges_re
 
     daemon_a.shutdown().await;
 }
+
+/// Sends a peer message from `client` and approves it on the sender's Desktop.
+async fn send_approved_peer_message(
+    client: &mut Client,
+    message_id: &str,
+    from_project: &str,
+    to_project: &str,
+    device: &str,
+) -> Value {
+    let pending = client
+        .call(
+            "orc.peer.send",
+            json!({
+                "message_id": message_id,
+                "from_project_id": from_project,
+                "to_project_id": to_project,
+                "to_device_id": device,
+                "text": format!("hello from {message_id}"),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending["state"], "needs_you", "{pending}");
+    let inbox = client.call("task.inbox", json!({})).await.unwrap();
+    let task = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"] == pending["task_id"])
+        .unwrap()
+        .clone();
+    client
+        .call(
+            "task.respond",
+            json!({
+                "task_id": task["task_id"],
+                "expected_revision": task["revision"],
+                "response": "accept",
+                "command_id": uuid::Uuid::now_v7().to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+}
+
+async fn inbound_message_ids(client: &mut Client, project: &str) -> Vec<String> {
+    let msgs = client
+        .call("orc.peer.messages", json!({"project_id": project}))
+        .await
+        .unwrap();
+    msgs["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["direction"] == "inbound")
+        .map(|m| m["message_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Issue #288: pairing two computers goes both ways, and both keep what they need to reach the
+/// other after both daemons restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_computers_message_each_other_both_ways_after_both_restart() {
+    let home_a = Home::new();
+    let home_b = Home::new();
+    let daemon_a = start_fast(&home_a).await;
+    let daemon_b = start_fast(&home_b).await;
+    let mut client_a = client(&daemon_a).await;
+    let mut client_b = client(&daemon_b).await;
+    sign_in_subject(&mut client_a, "usr_two_way_001").await;
+    sign_in_subject(&mut client_b, "usr_two_way_001").await;
+    let repos = tempfile::tempdir().unwrap();
+    let proj_a = register_project(&mut client_a, repos.path(), "app-a").await;
+    let proj_b = register_project(&mut client_b, repos.path(), "service-b").await;
+    enable_lan(&mut client_b).await;
+
+    // A joins B: link, SAS on both screens, approval on B, completion on A.
+    let start_b = client_b.call("device.pair.start", json!({})).await.unwrap();
+    let challenge = client_a
+        .call("device.peer.connect", json!({"uri": start_b["uri"]}))
+        .await
+        .unwrap();
+    let sas = challenge["sas"].as_str().unwrap().to_owned();
+    let pending_b = client_b
+        .call("device.pair.pending", json!({}))
+        .await
+        .unwrap();
+    let req_b = pending_b["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["sas"] == sas.as_str())
+        .unwrap()
+        .clone();
+    client_b
+        .call(
+            "device.pair.approve",
+            json!({"requestId": req_b["requestId"], "sas": sas}),
+        )
+        .await
+        .unwrap();
+    let completed = client_a
+        .call(
+            "device.peer.complete",
+            json!({"pairingId": challenge["pairingId"], "sas": sas}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed["twoWay"], true, "{completed}");
+    let device = completed["deviceId"].as_str().unwrap().to_owned();
+
+    // Both computers restart.
+    drop(client_a);
+    drop(client_b);
+    daemon_a.shutdown().await;
+    daemon_b.shutdown().await;
+    let daemon_a = start_fast(&home_a).await;
+    let daemon_b = start_fast(&home_b).await;
+    let mut client_a = client(&daemon_a).await;
+    let mut client_b = client(&daemon_b).await;
+    sign_in_subject(&mut client_a, "usr_two_way_001").await;
+    sign_in_subject(&mut client_b, "usr_two_way_001").await;
+
+    // Each computer lists the other under the pair's one id.
+    for c in [&mut client_a, &mut client_b] {
+        let list = c.call("device.list", json!({})).await.unwrap();
+        assert!(
+            list["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["deviceId"] == device.as_str()
+                    && d["status"] == "active"
+                    && d["deviceKind"] == "desktop"),
+            "{list}"
+        );
+    }
+
+    // The LAN ports changed with the restart: each side learns the other's new address.
+    let route_a = enable_lan(&mut client_a).await;
+    let route_b = enable_lan(&mut client_b).await;
+    client_a
+        .call(
+            "device.peer.configure",
+            json!({"deviceId": device, "peerRoute": route_b}),
+        )
+        .await
+        .unwrap();
+    client_b
+        .call(
+            "device.peer.configure",
+            json!({"deviceId": device, "peerRoute": route_a}),
+        )
+        .await
+        .unwrap();
+
+    // A -> B.
+    let sent =
+        send_approved_peer_message(&mut client_a, "two-way-ab", &proj_a, &proj_b, &device).await;
+    assert_eq!(sent["peer"]["state"], "acked", "{sent}");
+    assert_eq!(
+        inbound_message_ids(&mut client_b, &proj_b).await,
+        ["two-way-ab"]
+    );
+    // B -> A, which the one-way pairing could not do at all.
+    let sent =
+        send_approved_peer_message(&mut client_b, "two-way-ba", &proj_b, &proj_a, &device).await;
+    assert_eq!(sent["peer"]["state"], "acked", "{sent}");
+    assert_eq!(
+        inbound_message_ids(&mut client_a, &proj_a).await,
+        ["two-way-ba"]
+    );
+
+    daemon_a.shutdown().await;
+    daemon_b.shutdown().await;
+}

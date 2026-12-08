@@ -126,6 +126,13 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "devices", "peer_route", "TEXT")?;
     ensure_column(&conn, "devices", "peer_relay_handle", "TEXT")?;
     ensure_column(&conn, "devices", "peer_relay_key", "BLOB")?;
+    // Issue #288, two-way computer pairing. Each side pins the other computer's host keys and
+    // keeps its own device Noise key for the pair (wrapped), so either side can open a Noise IK
+    // session to the other after a restart. Null on rows paired one way, before this existed.
+    ensure_column(&conn, "devices", "remote_signing_public", "TEXT")?;
+    ensure_column(&conn, "devices", "remote_noise_public", "TEXT")?;
+    ensure_column(&conn, "devices", "brain_device_id", "TEXT")?;
+    ensure_column(&conn, "devices", "local_noise_key", "BLOB")?;
     ensure_column(
         &conn,
         "pairing_requests",
@@ -280,7 +287,7 @@ const LEGACY_KEY_FILE: &str = "saqr.key";
 pub(crate) const DB_FILE: &str = "saqr.sqlite";
 
 /// Whether the database at `path` holds anything wrapped under a root key: the host identity,
-/// a device envelope secret or a peer relay key. Read-only: a missing file holds nothing and is
+/// a device envelope secret, a peer relay key or a peer device Noise key. Read-only: a missing file holds nothing and is
 /// never created, and a schema from an older build (no `peer_relay_key` yet) is read as it is.
 /// A database that can't be read is an error, never "nothing" (that would mint a useless key).
 fn holds_wrapped_secrets(path: &Path) -> Result<bool> {
@@ -293,6 +300,7 @@ fn holds_wrapped_secrets(path: &Path) -> Result<bool> {
         ("host_identity", "wrapped_secrets"),
         ("envelope_keys", "wrapped_secret"),
         ("devices", "peer_relay_key"),
+        ("devices", "local_noise_key"),
     ] {
         let present: bool = db.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
@@ -422,6 +430,11 @@ mod root_key_tests {
                 "INSERT INTO host_identity VALUES (1, 'host-1', 'sig', 'noise', x'00', 1, 0)"
             }
             "envelope_keys" => "INSERT INTO envelope_keys VALUES ('dev-1', 1, x'00', 0, NULL)",
+            "local_noise_key" => {
+                "INSERT INTO devices (device_id, label, platform, jkt, signing_public, \
+                 noise_public, generation, status, approved_at, envelope_epoch, local_noise_key) \
+                 VALUES ('dev-1', 'Studio', 'macos', 'j', 's', 'n', 1, 'active', 0, 1, x'00')"
+            }
             _ => {
                 "INSERT INTO devices (device_id, label, platform, jkt, signing_public, \
                  noise_public, generation, status, approved_at, envelope_epoch, peer_relay_key) \
@@ -433,7 +446,12 @@ mod root_key_tests {
 
     #[test]
     fn a_missing_key_with_wrapped_rows_left_is_refused_and_nothing_is_minted() {
-        for table in ["host_identity", "envelope_keys", "devices"] {
+        for table in [
+            "host_identity",
+            "envelope_keys",
+            "devices",
+            "local_noise_key",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             database_with_wrapped_row(dir.path(), table);
             let before = std::fs::read(dir.path().join(DB_FILE)).unwrap();
