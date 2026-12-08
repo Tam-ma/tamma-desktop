@@ -418,31 +418,116 @@ fn the_sweep_folds_copies_into_their_account_and_skips_missing_items() {
 /// A keychain in a temporary folder with a random password, deleted on drop. Never the
 /// person's login keychain.
 struct TempKeychain {
-    _dir: tempfile::TempDir,
-    path: PathBuf,
+    // Fields drop in order: the open handle, then the keychain file, then its folder.
     keychain: SecKeychain,
+    _created: CreatedKeychain,
+    _dir: tempfile::TempDir,
+}
+
+/// A keychain file `security create-keychain` made. Dropping it deletes the keychain, so
+/// one that could not be opened or unlocked never stays behind on the machine.
+struct CreatedKeychain {
+    path: PathBuf,
+}
+
+impl Drop for CreatedKeychain {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.to_str() {
+            // Also takes it out of the search list `create-keychain` added it to.
+            let _ = security(&["delete-keychain", path]);
+        }
+        if self.path.exists() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The variable that turns a missing temporary keychain from a NOT RUN into a failure.
+const REQUIRE_TEMP_KEYCHAIN: &str = "TAMMA_REQUIRE_TEMP_KEYCHAIN";
+
+/// What a test does when it has no temporary keychain.
+#[derive(Debug, PartialEq)]
+enum NoKeychain {
+    /// Fail the test with this message.
+    Fail(String),
+    /// Print this message and end the test without running it.
+    NotRun(String),
+}
+
+fn when_no_keychain(reason: &str, required: Option<&str>) -> NoKeychain {
+    if required == Some("1") {
+        NoKeychain::Fail(format!(
+            "no temporary keychain ({reason}) and {REQUIRE_TEMP_KEYCHAIN}=1"
+        ))
+    } else {
+        NoKeychain::NotRun(format!(
+            "NOT RUN ({reason}) — set {REQUIRE_TEMP_KEYCHAIN}=1 to make this a failure"
+        ))
+    }
+}
+
+/// Print why the test is not run, or fail it when `TAMMA_REQUIRE_TEMP_KEYCHAIN=1`.
+fn not_run_unless_required(reason: &str) {
+    let required = std::env::var(REQUIRE_TEMP_KEYCHAIN).ok();
+    match when_no_keychain(reason, required.as_deref()) {
+        NoKeychain::Fail(message) => panic!("{message}"),
+        NoKeychain::NotRun(message) => eprintln!("{message}"),
+    }
+}
+
+/// Open and unlock a keychain just created. On failure the keychain is deleted as `created`
+/// drops, and the error says which step failed and why.
+fn open_and_unlock(
+    created: CreatedKeychain,
+    password: &str,
+) -> Result<(SecKeychain, CreatedKeychain), String> {
+    let mut keychain = SecKeychain::open(&created.path).map_err(|e| {
+        format!(
+            "could not open the temporary keychain {}: {e} (OSStatus {})",
+            created.path.display(),
+            e.code()
+        )
+    })?;
+    keychain.unlock(Some(password)).map_err(|e| {
+        format!(
+            "could not unlock the temporary keychain {}: {e} (OSStatus {})",
+            created.path.display(),
+            e.code()
+        )
+    })?;
+    Ok((keychain, created))
 }
 
 impl TempKeychain {
+    /// A temporary keychain, or `None` after printing why the test is not run. Fails the
+    /// test instead when `TAMMA_REQUIRE_TEMP_KEYCHAIN=1`.
     fn new() -> Option<Self> {
-        let dir = tempfile::tempdir().ok()?;
-        let path = dir.path().join("tamma-acl-test.keychain-db");
-        let password = uuid::Uuid::new_v4().simple().to_string();
-        if !security(&["create-keychain", "-p", &password, path.to_str()?]) {
-            eprintln!("skipped: no temporary keychain on this machine");
-            return None;
+        match Self::make() {
+            Ok(kc) => Some(kc),
+            Err(reason) => {
+                not_run_unless_required(&reason);
+                None
+            }
         }
-        let mut keychain = SecKeychain::open(&path).ok()?;
-        keychain.unlock(Some(&password)).ok()?;
-        Some(Self {
-            _dir: dir,
-            path,
-            keychain,
-        })
     }
 
-    fn path(&self) -> &str {
-        self.path.to_str().unwrap_or_default()
+    fn make() -> Result<Self, String> {
+        let dir =
+            tempfile::tempdir().map_err(|e| format!("could not make a temporary folder: {e}"))?;
+        let path = dir.path().join("tamma-acl-test.keychain-db");
+        let path_text = path
+            .to_str()
+            .ok_or_else(|| format!("the temporary path {} is not UTF-8", path.display()))?
+            .to_owned();
+        let password = uuid::Uuid::new_v4().simple().to_string();
+        security(&["create-keychain", "-p", &password, &path_text])
+            .map_err(|e| format!("security create-keychain failed: {e}"))?;
+        let (keychain, created) = open_and_unlock(CreatedKeychain { path }, &password)?;
+        Ok(Self {
+            keychain,
+            _created: created,
+            _dir: dir,
+        })
     }
 
     fn exposure(&self, account: &str) -> Option<&'static str> {
@@ -528,20 +613,66 @@ impl TempKeychain {
     }
 }
 
-impl Drop for TempKeychain {
-    fn drop(&mut self) {
-        let path = self.path().to_owned();
-        security(&["delete-keychain", &path]);
+/// Run the security tool. The error carries its exit status and what it wrote to stderr.
+fn security(args: &[&str]) -> Result<(), String> {
+    let output = Command::new(SECURITY_TOOL)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run {SECURITY_TOOL}: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    Err(if stderr.is_empty() {
+        format!("{}", output.status)
+    } else {
+        format!("{}: {stderr}", output.status)
+    })
+}
+
+#[test]
+fn a_missing_temporary_keychain_fails_only_when_required() {
+    let reason = "security create-keychain failed: exit status: 1: denied";
+    assert_eq!(
+        when_no_keychain(reason, Some("1")),
+        NoKeychain::Fail(format!(
+            "no temporary keychain ({reason}) and TAMMA_REQUIRE_TEMP_KEYCHAIN=1"
+        ))
+    );
+    let not_run = NoKeychain::NotRun(format!(
+        "NOT RUN ({reason}) — set TAMMA_REQUIRE_TEMP_KEYCHAIN=1 to make this a failure"
+    ));
+    for required in [None, Some(""), Some("0"), Some("true")] {
+        assert_eq!(when_no_keychain(reason, required), not_run);
     }
 }
 
-fn security(args: &[&str]) -> bool {
-    Command::new(SECURITY_TOOL)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+#[test]
+fn a_created_keychain_file_is_removed_when_its_guard_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("not-really-a-keychain.keychain-db");
+    std::fs::write(&path, b"stand-in").unwrap();
+    drop(CreatedKeychain { path: path.clone() });
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_keychain_that_cannot_be_unlocked_is_deleted_and_the_reason_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tamma-acl-unlock-test.keychain-db");
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    if let Err(e) = security(&["create-keychain", "-p", &password, path.to_str().unwrap()]) {
+        return not_run_unless_required(&format!("security create-keychain failed: {e}"));
+    }
+    let created = CreatedKeychain { path: path.clone() };
+    let error = open_and_unlock(created, "not-the-password")
+        .err()
+        .expect("wrong password");
+    assert!(error.contains("could not unlock"), "{error}");
+    assert!(error.contains("OSStatus"), "{error}");
+    assert!(!path.exists(), "the half-made keychain was left behind");
 }
 
 #[test]
