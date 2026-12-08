@@ -389,6 +389,10 @@ pub struct RunCounts {
     /// The failed build is a missing symbol, with test files that parse (red's missing code).
     #[serde(default)]
     pub missing_code: bool,
+    /// Where the counts came from: `report` (the runner's machine-readable report) or
+    /// `heuristic` (its printed output); `None` for a run saved before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// One red result Tamma did not accept, kept with its step: what the next attempt was told
@@ -448,6 +452,10 @@ pub struct Facts {
     /// The tail of Desktop's last test run (local; the next prompt and a debug hand-off read it).
     #[serde(default)]
     pub last_test_output: Option<String>,
+    /// Where Tamma's last test run's verdicts came from: `report:<runner>` (the runner's
+    /// machine-readable report) or `heuristic` (its printed output).
+    #[serde(default)]
+    pub last_test_source: Option<String>,
     // --- debug ---
     #[serde(default)]
     pub environment: Option<String>,

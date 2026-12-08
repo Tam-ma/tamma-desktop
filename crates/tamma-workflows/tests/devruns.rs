@@ -72,6 +72,7 @@ impl CommandRunner for TextRunner {
             timed_out: false,
             output_tail: text,
             full_output: None,
+            report: None,
         }
     }
 }
@@ -4506,7 +4507,8 @@ fn a_red_result_tamma_refuses_says_why_and_asks_the_person_after_three() {
         let m = &k["inputs"];
         assert_eq!(m["refused"], "old_test_broke", "{k}");
         assert_eq!(m["undeclared"], json!(["totals::existing_total"]), "{k}");
-        assert_eq!(m["source"], "parsed_output", "{k}");
+        assert_eq!(m["source"], "heuristic", "{k}");
+        assert_eq!(m["runner"], json!(null), "{k}");
         assert_eq!(m["failedCount"], 3, "{k}");
         assert_eq!(m["failingNamed"], 3, "{k}");
         assert!(

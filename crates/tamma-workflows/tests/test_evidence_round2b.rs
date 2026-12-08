@@ -16,6 +16,7 @@ fn output(text: &str, passed: bool) -> CommandOutcome {
         timed_out: false,
         output_tail: text.into(),
         full_output: None,
+        report: None,
     }
 }
 
