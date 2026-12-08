@@ -709,8 +709,9 @@ pub enum QuotaSwitch {
     #[default]
     Automatic,
     /// Stop and offer the next ranked account ([`ev::QUOTA_SWITCH_OFFERED`]); only the person
-    /// switches, from Desktop ([`ProviderHub::accept_switch`]). Tamma's chat. In an unattended
-    /// data folder nobody is there to answer, so it is automatic there.
+    /// switches ([`ProviderHub::accept_switch`]). Tamma's chat no longer uses it: the chat
+    /// falls back on its own and says so. In an unattended data folder nobody is there to
+    /// answer, so it is automatic there.
     Offer,
 }
 
@@ -869,6 +870,42 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
     }
 }
 
+/// An account as a chat note names it: "Codex (personal)", or its id when it is unknown.
+fn account_note_label(inner: &Inner, id: &str) -> String {
+    inner
+        .state
+        .registry
+        .get(id)
+        .map(|i| {
+            let tool = if i.display_name.is_empty() {
+                i.driver.display_provider().to_owned()
+            } else {
+                i.display_name.clone()
+            };
+            if i.account_label.is_empty() {
+                tool
+            } else {
+                format!("{tool} ({})", i.account_label)
+            }
+        })
+        .unwrap_or_else(|| id.to_owned())
+}
+
+/// "Claude (work) is out until Dec 5 04:59; continuing on Codex (personal)." The note a turn
+/// carries when it moved on its own off an account that ran out of usage (the provider
+/// notice's words, [`ev::QUOTA_FELL_BACK`]), so the chat says it and never offers a switch.
+fn quota_fallback_note(inner: &Inner, fallback: &Value, now: i64) -> String {
+    let from = account_note_label(inner, fallback["from"].as_str().unwrap_or_default());
+    let to = account_note_label(inner, fallback["to"].as_str().unwrap_or_default());
+    match fallback["resets_at_ms"].as_i64().filter(|at| *at > now) {
+        Some(at) => format!(
+            "{from} is out until {}; continuing on {to}.",
+            crate::limits::local_time_label(at)
+        ),
+        None => format!("{from} is out of usage; continuing on {to}."),
+    }
+}
+
 /// "Your chosen account is out of quota; switched to Codex (personal) gpt-5 instead." Written
 /// before the turn runs, so it names the account and the model Tamma asks for (requested),
 /// never a model that ran.
@@ -878,25 +915,7 @@ fn pin_fallback_note(
     fallback_instance: &str,
     requested_model: &str,
 ) -> String {
-    let label = |id: &str| -> String {
-        inner
-            .state
-            .registry
-            .get(id)
-            .map(|i| {
-                let tool = if i.display_name.is_empty() {
-                    i.driver.display_provider().to_owned()
-                } else {
-                    i.display_name.clone()
-                };
-                if i.account_label.is_empty() {
-                    tool
-                } else {
-                    format!("{tool} ({})", i.account_label)
-                }
-            })
-            .unwrap_or_else(|| id.to_owned())
-    };
+    let label = |id: &str| account_note_label(inner, id);
     let chosen = fallback["instance_id"].as_str().unwrap_or_default();
     let reason = fallback["reason"].as_str().unwrap_or("cannot_run");
     let mut note = format!(
@@ -8005,6 +8024,8 @@ impl ProviderHub {
         let mut carried: Vec<CanonicalRun> = Vec::new();
         // Set when the pinned account could not run and the turn fell back to the order.
         let mut pin_fallback: Option<Value> = None;
+        // Set when the turn moved on its own off an account that ran out of usage.
+        let mut quota_fallback: Option<Value> = None;
         let pinned = pin.clone();
         self.read_unread_fallback_limits(&req, fallback.as_ref(), strict);
         // Counted on the chain a turn really walks (a review adds other models to it).
@@ -8154,6 +8175,19 @@ impl ProviderHub {
                     }
                 }
                 let mut events = inner.state.episode_events(&e, now, false);
+                // Work moved on its own off an account that ran out: the completed turn says
+                // so ([`quota_fallback_note`]), so a chat reply opens with it.
+                if let Some(moved) = events.iter().find(|event| {
+                    event.event_type == ev::QUOTA_FELL_BACK
+                        && event.payload["mode"] == "automatic"
+                        && event.payload["fromReason"] == "out_of_usage"
+                }) {
+                    quota_fallback = Some(json!({
+                        "from": moved.payload["fromAccountId"],
+                        "to": moved.payload["toAccountId"],
+                        "resets_at_ms": moved.payload["resetsAt"],
+                    }));
+                }
                 let Some(selection) = e.selection().cloned() else {
                     let mut v = e.view();
                     if let Some(failed) = no_reviewer_left(&spec, &v, &attempts, &budget_excluded) {
@@ -8710,6 +8744,9 @@ impl ProviderHub {
                                 &dispatch.selection.model
                             ));
                             o.insert("pin_fallback".into(), fallback);
+                        } else if let Some(mut fallback) = quota_fallback.take() {
+                            fallback["note"] = json!(quota_fallback_note(inner, &fallback, now));
+                            o.insert("quota_fallback".into(), fallback);
                         }
                     }
                     return Ok(v);
