@@ -63,6 +63,10 @@ pub fn apply(conn: &Connection, event: &StoredEvent) -> Result<()> {
     let Some(spec) = spec_for(event.event_type.aggregate()) else {
         return Ok(());
     };
+    // An erased event contributes nothing, exactly as if its scope had never written it.
+    if crate::shred::is_erased(&event.payload) {
+        return Ok(());
+    }
     if event.schema_version > spec.max_schema_version {
         return Err(StoreError::UnsupportedSchema {
             event_type: event.event_type.to_string(),

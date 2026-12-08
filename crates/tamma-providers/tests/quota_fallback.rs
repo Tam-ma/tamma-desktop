@@ -15,6 +15,7 @@ use tamma_providers::driver::{
     ProviderError, TurnEvent, TurnExecutionContext, TurnOutcome,
 };
 use tamma_providers::drivers::{InteractiveTurn, ScriptedFactory};
+use tamma_providers::hub::HandoffStep;
 use tamma_providers::usage::WindowKind;
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
 
@@ -946,6 +947,17 @@ fn quota_mid_work_continues_the_same_task_on_the_next_account() {
         .iter()
         .find(|e| e.event_type == "CONTEXT_HANDOFF.PREPARE.SUCCEEDED")
         .expect("handoff prepared");
+    // The handoff names the account the work came from (`b` is handed `a`'s run).
+    assert_eq!(
+        prepared.payload["fromInstanceId"], "a",
+        "{}",
+        prepared.payload
+    );
+    assert_eq!(
+        prepared.payload["targetInstanceId"], "b",
+        "{}",
+        prepared.payload
+    );
     let continues = &prepared.payload["continues"];
     assert_eq!(continues["fromInstanceId"], "a", "{continues}");
     assert_eq!(continues["reason"], "quota_exhausted", "{continues}");
@@ -953,6 +965,59 @@ fn quota_mid_work_continues_the_same_task_on_the_next_account() {
     assert_eq!(continues["filesChanged"], 2, "{continues}");
     assert_eq!(continues["commandsRun"], 1, "{continues}");
     assert_eq!(continues["toolCalls"], 2, "{continues}");
+}
+
+#[test]
+fn a_chained_failover_names_the_account_each_handoff_comes_from() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "c", "driver": "claude", "account": "c@example.com",
+            "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"},
+            "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "b", "model": "m"},
+                {"instance_id": "c", "model": "m"},
+            ],
+        }})))
+        .unwrap();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    // `a` works, then runs out; `b` runs out at once, before doing anything.
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    rig.factory
+        .account("b")
+        .fail_next_turn(weekly_out(T0 + 5 * HOUR));
+
+    let r = rig
+        .hub
+        .run_turn_streaming(coder_turn("wf-chain", &root, "Implement step 2."), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "c", "{r}");
+
+    let fell_back = rig.of("PROVIDER_FAILOVER.QUOTA.FELL_BACK");
+    let last_switch = fell_back.last().expect("a fallback record");
+    assert_eq!(last_switch["fromAccountId"], "b", "{last_switch}");
+    assert_eq!(last_switch["toAccountId"], "c", "{last_switch}");
+    // The handoff to `c` comes from `b`, the account its switch left, though `b` recorded
+    // no run: so the switch `b -> c` is the one marked as carried.
+    let prepared = rig.of("CONTEXT_HANDOFF.PREPARE.SUCCEEDED");
+    let to_c = prepared
+        .iter()
+        .rfind(|p| p["targetInstanceId"] == "c")
+        .expect("a handoff to c");
+    assert_eq!(to_c["fromInstanceId"], "b", "{to_c}");
+    let to_b = prepared
+        .iter()
+        .find(|p| p["targetInstanceId"] == "b")
+        .expect("a handoff to b");
+    assert_eq!(to_b["fromInstanceId"], "a", "{to_b}");
 }
 
 #[test]
@@ -1021,6 +1086,96 @@ fn r9_a_fresh_step_of_another_stage_is_handed_nothing_and_resumes_no_thread() {
     let requests = rig.factory.account("b").requests();
     let last = requests.last().unwrap();
     assert!(last.input.ends_with("Test step 2."), "{}", last.input);
+    assert!(last.handoff.is_none(), "{:?}", last.handoff);
+    assert_eq!(last.native_thread_id, None);
+}
+
+#[test]
+fn the_switch_preview_carries_what_a_fresh_step_would_be_handed() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    // An earlier, finished turn of the same work: it has a session to resume.
+    rig.hub
+        .run_turn(coder_turn("wf-preview", &root, "Write the plan."))
+        .unwrap();
+    let step = |stage: &str, input: &str| {
+        let mut s = coder_turn("wf-preview", &root, input);
+        s.fresh_session = true;
+        s.stage_id = Some(stage.into());
+        s
+    };
+    // The implement step stops on a after its tools ran, and fails on b too: it stays
+    // interrupted.
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    rig.factory
+        .account("b")
+        .fail_next_turn(ProviderError::new(ErrorKind::Unknown, "boom"));
+    let _ = rig
+        .hub
+        .run_turn_streaming(step("implement", "Implement step 2."), &exec);
+    let fresh = |stage: &str| HandoffStep {
+        fresh_session: true,
+        stage_id: Some(stage.into()),
+        review: false,
+    };
+
+    // A turn that continues the session is handed the whole lineage.
+    let whole = rig.hub.plan_handoff("wf-preview", "b").unwrap();
+    assert!(
+        whole.summary.contains("Write the plan."),
+        "{}",
+        whole.summary
+    );
+
+    // The implement step again: only its own stopped attempt, no earlier step, no session.
+    let implement = rig
+        .hub
+        .plan_handoff_for("wf-preview", "b", &fresh("implement"))
+        .unwrap();
+    assert!(!implement.covered_runs.is_empty());
+    assert!(implement.covered_runs.len() < whole.covered_runs.len());
+    assert!(
+        !implement.summary.contains("Write the plan."),
+        "{}",
+        implement.summary
+    );
+    assert!(
+        implement.summary.contains("cargo test"),
+        "{}",
+        implement.summary
+    );
+    assert_eq!(implement.target_native_thread_id, None);
+
+    // Another stage's fresh step and a review are handed nothing, as their turns are.
+    for preview in [
+        rig.hub
+            .plan_handoff_for("wf-preview", "b", &fresh("test"))
+            .unwrap(),
+        rig.hub
+            .plan_handoff_for(
+                "wf-preview",
+                "b",
+                &HandoffStep {
+                    review: true,
+                    ..HandoffStep::default()
+                },
+            )
+            .unwrap(),
+    ] {
+        assert!(!preview.has_prompt(), "{}", preview.summary);
+        assert!(preview.covered_runs.is_empty());
+        assert_eq!(preview.target_native_thread_id, None);
+    }
+
+    // What the preview said is what the test step's turn is then handed: nothing.
+    let r = rig
+        .hub
+        .run_turn_streaming(step("test", "Test step 2."), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    let requests = rig.factory.account("b").requests();
+    let last = requests.last().unwrap();
     assert!(last.handoff.is_none(), "{:?}", last.handoff);
     assert_eq!(last.native_thread_id, None);
 }

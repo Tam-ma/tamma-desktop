@@ -66,6 +66,8 @@ const DEMO_PROMPTS: readonly DemoPrompt[] = [
 ];
 
 export class DemoOps {
+  /** `daemon.health.check` findings (screenshot scenes; #590). */
+  healthFindings: { code: string; detail: string; healable: boolean }[] = [];
   private terminals: DemoTerminal[] = [];
   private nextTerm = 1;
   private fence = 10;
@@ -300,6 +302,8 @@ export class DemoOps {
         }
         return result;
       }
+      case "daemon_health_check":
+        return { healthy: this.healthFindings.length === 0, findings: this.healthFindings, deep: false };
       case "provider_turn_list": {
         const turns = [...this.providerTurns.values()]
           .sort((a, b) => a.started_at_ms - b.started_at_ms)

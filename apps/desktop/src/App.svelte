@@ -38,6 +38,7 @@
   import type { Transport } from "./lib/ipc/transport";
   import { isMacPlatform } from "./lib/keybindings";
   import { daemon } from "./lib/stores/daemon.svelte";
+  import { approvalRecords } from "./lib/stores/approval-records.svelte";
   import { tammaAi } from "./lib/brain/brain.svelte";
   import { requirements } from "./lib/requirements/requirements.svelte";
   import { devruns } from "./lib/devruns/devruns.svelte";
@@ -64,6 +65,11 @@
 
   $effect(() => {
     if (daemon.isLive) return daemon.watchApprovals();
+  });
+
+  // #590: answered approvals the store has not taken yet (health check on connect, then polled).
+  $effect(() => {
+    if (daemon.isLive) return untrack(() => approvalRecords.watch(() => daemon.request("daemon_call", { op: { op: "daemon_health_check" } })));
   });
 
   // Questions and approvals paused Tamma AI runs wait on (local reads; shown in Settings).

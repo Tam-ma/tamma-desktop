@@ -1,7 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StoredEvent } from "../ipc/types";
-import { applyStoredEvents, codingStatusLines, codingWaitText, formatAccountDisplayName, MAX_DCB_LOG, runApprovalCount, runChipText, seqGreater, subThreadWaitsOnApproval } from "./projection";
+import { applyStoredEvents, codingStatusLines, codingWaitText, formatAccountDisplayName, MAX_DCB_LOG, providerHealthText, runApprovalCount, runChipText, seqGreater, subThreadWaitsOnApproval } from "./projection";
 import { initialDaemonState, type Effect } from "./reducer";
+
+// Every reset time below is shown relative to "now" (`Tue 23:39` inside six days, `Fri 18 Dec
+// 19:00` beyond), so pin the clock: Mon 30 Nov 2026, 12:00 local time, whatever day CI runs on.
+const NOW = new Date(2026, 10, 30, 12, 0);
+beforeEach(() => {
+  vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 let n = 0;
 function ev(type: string, payload: Record<string, unknown>, seq?: string): StoredEvent {
@@ -469,33 +479,43 @@ describe("live projection", () => {
     expect(s.workflowRuns["wf-1"]!.codingWait).toBeUndefined();
   });
 
-  it("tells you once when an account runs out and when it is back", () => {
+  it("re-reads the limits when an account is changed or removed and when the Orchestrator reports a provider problem", () => {
+    const reads = (type: string, payload: Record<string, unknown>) => {
+      const fx: Effect[] = [];
+      applyStoredEvents(live(), [ev(type, payload)], false, fx);
+      return fx.filter((e) => e.type === "limits.read").length;
+    };
+    expect(reads("PROVIDER.ACCOUNT.UPDATED", { accountId: "glm", enabled: false })).toBe(1);
+    expect(reads("PROVIDER.ACCOUNT.REMOVED", { accountId: "glm" })).toBe(1);
+    expect(reads("ORC.MESSAGE.APPENDED", { projectId: "p", text: "x", author: "orc", messageId: "m1", kind: "provider.health", providerHealth: { event: "sign_in", account: { accountId: "codex", provider: "codex", account: "Work" } } })).toBe(1);
+    expect(reads("ORC.MESSAGE.APPENDED", { projectId: "p", text: "hi", author: "orc", messageId: "m2" })).toBe(0);
+  });
+
+  it("keeps an account's run-out state but never raises a banner: the Orchestrator tells the person in the chat", () => {
     const s = live();
     const fx: Effect[] = [];
     const resets = new Date(2026, 11, 1, 23, 39).getTime();
     applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "glm", provider: "GLM", account: "Work", notice: "out", window: "5h", resetsAt: resets })], false, fx);
     expect(s.accounts.find((a) => a.id === "glm")?.status).toBe("exhausted");
-    const out = fx.filter((e) => e.type === "notice");
-    expect(out).toHaveLength(1);
-    expect(out[0]).toMatchObject({ level: "error" });
-    expect(out[0]!.type === "notice" && out[0]!.message).toMatch(/^GLM Work is out until \w{3} 23:39$/);
-
     // The bars and badges re-read the fresh limits, once per batch of events.
     expect(fx.filter((e) => e.type === "limits.read")).toHaveLength(1);
     applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "zai", provider: "Z.ai", account: "Team", notice: "out", resetsAt: resets, resetSource: "estimated", limits: { state: "out", resets_at_ms: resets, source: "estimated" } })], false, fx);
-    expect(fx.filter((e) => e.type === "notice").at(-1)).toMatchObject({ message: expect.stringMatching(/^Z\.ai Team is out until \w{3} 23:39 · estimated$/) });
     expect(s.accounts.find((a) => a.id === "zai")?.limit).toMatchObject({ state: "out", source: "estimated" });
-    applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "pi", provider: "Pi", account: "", notice: "out", limits: { state: "out", can_auto_check: false } })], false, fx);
-    expect(fx.filter((e) => e.type === "notice").at(-1)).toMatchObject({ message: "Pi is out of usage and can't tell us when it's back. Press Try again in Settings, or check the account." });
-    applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "kimi", provider: "Kimi", account: "", notice: "out" })], false, fx);
-    expect(fx.at(-1)).toMatchObject({ type: "notice", message: "Kimi is out of usage. Tamma will check again and say when it's back." });
-
     applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "glm", notice: "back", detection: "early" })], false, fx);
     expect(s.accounts.find((a) => a.id === "glm")?.status).toBe("standby");
-    expect(fx.at(-1)).toMatchObject({ type: "notice", level: "info", message: "GLM Work is available again" });
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.QUOTA.UPDATED", { accountId: "codex-work", provider: "codex", account: "codex-work", status: "active" }),
+        ev("PROVIDER.QUOTA.RECOVERED", { accountId: "claude-hamza", switchedFrom: "codex-work", provider: "claude", account: "claude-Hamza" }),
+      ],
+      false,
+      fx,
+    );
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
   });
 
-  it("deduplicates doubled provider prefixes in limit and recovery notices", () => {
+  it("deduplicates doubled provider prefixes in account names", () => {
     expect(formatAccountDisplayName("claude", "claude-Hamza")).toBe("claude-Hamza");
     expect(formatAccountDisplayName("claude", "Claude")).toBe("Claude");
     expect(formatAccountDisplayName("claude", "claude_work")).toBe("claude_work");
@@ -507,41 +527,42 @@ describe("live projection", () => {
     expect(formatAccountDisplayName("Z.ai", "Team")).toBe("Z.ai Team");
     expect(formatAccountDisplayName("Pi", "")).toBe("Pi");
     expect(formatAccountDisplayName("pi", "pipeline")).toBe("pi pipeline");
+  });
 
+  it("shows the Orchestrator's provider notices as normal chat messages in the person's language", () => {
     const s = live();
     const fx: Effect[] = [];
-    const resets = new Date(2026, 11, 1, 23, 39).getTime();
-
-    applyStoredEvents(
-      s,
-      [ev("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", resetsAt: resets })],
-      false,
-      fx,
-    );
-    const hamzaNotice = fx.filter((e) => e.type === "notice").at(-1);
-    expect(hamzaNotice?.type === "notice" && hamzaNotice.message).toMatch(/^claude-Hamza is out until \w{3} 23:39$/);
-    expect(hamzaNotice?.type === "notice" && hamzaNotice.message).not.toContain("claude claude-Hamza");
-
-    applyStoredEvents(
-      s,
-      [ev("PROVIDER.LIMIT.NOTICE", { accountId: "claude-plain", provider: "claude", account: "Claude", notice: "out", resetsAt: resets })],
-      false,
-      fx,
-    );
-    const plainNotice = fx.filter((e) => e.type === "notice").at(-1);
-    expect(plainNotice?.type === "notice" && plainNotice.message).toMatch(/^Claude is out until \w{3} 23:39$/);
-
+    const resets = new Date(2026, 11, 18, 19, 0).getTime();
+    const kimi = { accountId: "kimi", provider: "kimi", account: "kimi-code" };
+    const claude = { accountId: "claude-msd", provider: "claude", account: "claude-msd" };
+    const notice = (id: string, providerHealth: Record<string, unknown>, text = "fallback text") =>
+      ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", kind: "provider.health", messageId: id, text, providerHealth });
     applyStoredEvents(
       s,
       [
-        ev("PROVIDER.QUOTA.UPDATED", { accountId: "codex-work", provider: "codex", account: "codex-work", status: "active" }),
-        ev("PROVIDER.QUOTA.RECOVERED", { accountId: "claude-hamza", switchedFrom: "codex-work", provider: "claude", account: "claude-Hamza" }),
+        notice("m-out", { event: "out", account: kimi, resetsAt: resets, fallback: claude }),
+        notice("m-sign", { event: "sign_in", account: { accountId: "codex", provider: "codex", account: "codex" }, fallback: claude }),
+        notice("m-down", { event: "unreachable", account: { accountId: "gemini", provider: "Gemini", account: "Ultra" }, fallback: null }),
+        notice("m-back", { event: "back", account: kimi, switchedBack: true }),
+        notice("m-move", { event: "switched", account: kimi, to: claude, reason: "preemptive" }),
+        notice("m-new", { event: "from-a-newer-daemon", account: kimi }, "Plain text from the daemon."),
       ],
       false,
       fx,
     );
-    const recoveredNotice = fx.filter((e) => e.type === "notice").at(-1);
-    expect(recoveredNotice).toMatchObject({ type: "notice", level: "info", message: "Quota recovered — switched back to claude-Hamza" });
+    const texts = (s.threads["shop"] ?? []).flatMap((i) => (i.kind === "message" && i.role === "orc" ? [i.text] : []));
+    expect(texts[0]).toBe("kimi-code is out until Fri 18 Dec 19:00; I'll use claude-msd meanwhile.");
+    expect(texts.slice(1)).toEqual([
+      "codex needs sign-in; I'll use claude-msd meanwhile.",
+      "Gemini Ultra isn't responding, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → Providers.",
+      "kimi-code is back; switching back to it.",
+      "kimi-code is nearly used up, so I moved work to claude-msd.",
+      "Plain text from the daemon.",
+    ]);
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+    expect(providerHealthText({ event: "out", account: kimi, resetsAt: null, fallback: claude })).toBe("kimi-code is out of usage; I'll use claude-msd until it's back.");
+    expect(providerHealthText({ event: "sign_in", account: kimi, fallback: null })).toMatch(/work waits until you sign in again/);
+    expect(providerHealthText(null)).toBeNull();
   });
 
   it("fails over on QUOTA.EXHAUSTED and switches back on QUOTA.RECOVERED", () => {
@@ -568,7 +589,190 @@ describe("live projection", () => {
     expect(s.accounts.find((a) => a.id === "codex")?.status).toBe("standby");
     expect(s.failover.at(-1)).toMatchObject({ from: "codex", to: "claude", reason: "recovered" });
     expect(s.quota.provider).toBe("Claude");
-    expect(fx.some((e) => e.type === "notice" && /switched back/.test(e.message))).toBe(true);
+    // The switch back is the Orchestrator's chat message now, never a banner.
+    expect(fx.some((e) => e.type === "notice")).toBe(false);
+  });
+
+  it("records a quota failover once from FELL_BACK, TRIGGERED and EXHAUSTED, marks its handoff, and shows no banner", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.QUOTA.UPDATED", { accountId: "claude", provider: "Claude", account: "Max", status: "active", live: { pct: 99 } }),
+        ev("PROVIDER.QUOTA.UPDATED", { accountId: "codex", provider: "OpenAI", account: "Pro", status: "standby", live: { pct: 10 } }),
+      ],
+      false,
+      fx,
+    );
+    // What the hub records for one `SwitchReason::Exhausted` switch, in its order.
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.FAILOVER.TRIGGERED", { workflowId: "w1", task: "D5-2", from: "claude", to: "codex", cause: "exhausted" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", role: "implementer", mode: "automatic", fromAccountId: "claude", fromModel: "opus", fromReason: "out_of_usage", toAccountId: "codex", toModel: "gpt", toPosition: 1, window: "session", resetsAt: null }),
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "claude", status: "exhausted", to: "codex", task: "D5-2", workflowId: "w1" }),
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", handoffId: "h1", targetInstanceId: "codex", fromInstanceId: "claude", strategy: "summary", coveredRuns: [1], throughOrdinal: 1, summaryBytes: 120, generator: "deterministic" }),
+      ],
+      false,
+      fx,
+    );
+    expect(s.failover).toHaveLength(1);
+    expect(s.failover[0]).toMatchObject({ from: "claude", to: "codex", reason: "exhausted", task: "D5-2", workflowId: "w1", carried: true });
+    expect(s.accounts.find((a) => a.id === "claude")?.status).toBe("exhausted");
+    expect(s.accounts.find((a) => a.id === "codex")?.status).toBe("active");
+    expect(s.quota.provider).toBe("OpenAI");
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+
+    // The same switch delivered again under later sequence numbers (same event ids) adds
+    // nothing: the projection itself, not the sequence check, keeps it one entry.
+    const again = live();
+    const replay = [
+      ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w2", mode: "automatic", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+      ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "claude", to: "codex", workflowId: "w2" }),
+    ];
+    applyStoredEvents(again, replay, false, fx);
+    expect(again.failover).toHaveLength(1);
+    applyStoredEvents(again, replay.map((e, i) => ({ ...e, seq: String(100 + i) })), false, fx);
+    expect(again.lastSeq).toBe("101");
+    expect(again.failover).toHaveLength(1);
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+  });
+
+  it("records a routing fallback, a nearly-used-up move and an accepted offer from FELL_BACK alone", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.QUOTA.UPDATED", { accountId: "claude", provider: "Claude", account: "Max", status: "active", live: { pct: 92 } }),
+        ev("PROVIDER.QUOTA.UPDATED", { accountId: "codex", provider: "OpenAI", account: "Pro", status: "standby", live: { pct: 10 } }),
+        // Nearly used up: the account still runs, so it is not marked out.
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", mode: "automatic", fromAccountId: "claude", fromReason: "nearly_used_up", toAccountId: "codex" }),
+      ],
+      false,
+      fx,
+    );
+    expect(s.failover.at(-1)).toMatchObject({ from: "claude", to: "codex", reason: "preemptive", workflowId: "w1" });
+    expect(s.accounts.find((a) => a.id === "claude")?.status).toBe("standby");
+    expect(s.accounts.find((a) => a.id === "codex")?.status).toBe("active");
+
+    // The person accepted the offered switch: a manual switch, one entry with its EXHAUSTED.
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w2", mode: "accepted", fromAccountId: "codex", fromReason: "out_of_usage", toAccountId: "claude" }),
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "codex", to: "claude", workflowId: "w2" }),
+      ],
+      false,
+      fx,
+    );
+    expect(s.failover).toHaveLength(2);
+    expect(s.failover.at(-1)).toMatchObject({ from: "codex", to: "claude", reason: "manual", workflowId: "w2" });
+    expect(s.accounts.find((a) => a.id === "codex")?.status).toBe("exhausted");
+
+    // Incomplete or self-referencing records are ignored; a handoff with no switch marks nothing.
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w3", fromAccountId: "claude" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w3", fromAccountId: "claude", toAccountId: "claude" }),
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w9", targetInstanceId: "gemini" }),
+      ],
+      false,
+      fx,
+    );
+    expect(s.failover).toHaveLength(2);
+    expect(s.failover.some((f) => f.carried)).toBe(false);
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+  });
+
+  it("keeps the specific reason when EXHAUSTED arrives before FELL_BACK", () => {
+    const s = live();
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "claude", to: "codex", workflowId: "w1" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", mode: "accepted", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "codex", to: "gemini", workflowId: "w2" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w2", mode: "automatic", fromAccountId: "codex", fromReason: "nearly_used_up", toAccountId: "gemini" }),
+        // Exhausted naming itself as where the work went is no switch.
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "gemini", to: "gemini", workflowId: "w3" }),
+      ],
+      false,
+      [],
+    );
+    expect(s.failover.map((f) => [f.workflowId, f.from, f.to, f.reason])).toEqual([
+      ["w1", "claude", "codex", "manual"],
+      ["w2", "codex", "gemini", "preemptive"],
+    ]);
+  });
+
+  it("marks a switch carried only by its own work's handoff from the account it left", () => {
+    const s = live();
+    applyStoredEvents(
+      s,
+      [
+        // An unnamed switch is not joined by a named one, nor the reverse.
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "claude", to: "codex" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w2", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+        // w1: A -> B with nothing carried (a fresh step or a review).
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", fromAccountId: "a", fromReason: "out_of_usage", toAccountId: "b" }),
+        // A routine later turn on B is handed B's own history: not the switch's handoff.
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "b", fromInstanceId: "b" }),
+        // An older event without a source says nothing about the switch either.
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "b" }),
+        // A handoff naming no work never marks the switch naming none either.
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { targetInstanceId: "codex", fromInstanceId: "claude" }),
+        // Another work's handoff from A to B does not mark w1's switch.
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w9", targetInstanceId: "b", fromInstanceId: "a" }),
+      ],
+      false,
+      [],
+    );
+    expect(s.failover.map((f) => [f.workflowId ?? null, f.from, f.to])).toEqual([
+      [null, "claude", "codex"],
+      ["w2", "claude", "codex"],
+      ["w1", "a", "b"],
+    ]);
+    expect(s.failover.some((f) => f.carried)).toBe(false);
+
+    // w1 moves on, B -> C; a late handoff to B does not reach back to the superseded A -> B.
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.FAILOVER.SWITCHED", { workflowId: "w1", from: "b", to: "c", kind: "error" }),
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "b", fromInstanceId: "a" }),
+      ],
+      false,
+      [],
+    );
+    expect(s.failover.some((f) => f.carried)).toBe(false);
+
+    // The handoff of B's work to C marks only the latest switch.
+    applyStoredEvents(s, [ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "c", fromInstanceId: "b" })], false, []);
+    expect(s.failover.filter((f) => f.carried).map((f) => [f.from, f.to])).toEqual([["b", "c"]]);
+  });
+
+  it("keeps two different works' quota switches apart and a later switch of the same work", () => {
+    const s = live();
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w2", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+        ev("PROVIDER.FAILOVER.SWITCHED", { workflowId: "w1", from: "codex", to: "claude", kind: "error" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+      ],
+      false,
+      [],
+    );
+    expect(s.failover.map((f) => [f.workflowId, f.from, f.to])).toEqual([
+      ["w1", "claude", "codex"],
+      ["w2", "claude", "codex"],
+      ["w1", "codex", "claude"],
+      ["w1", "claude", "codex"],
+    ]);
   });
 });
 

@@ -54,6 +54,49 @@ async fn a_daemon_whose_store_b_cannot_open_still_runs_and_warns() {
     daemon.shutdown().await;
 }
 
+fn degraded_events(root: &tamma_core::StateRoot) -> i64 {
+    let conn = rusqlite::Connection::open_with_flags(
+        root.db_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM dcb_events WHERE type = 'DAEMON.HEALTH.DEGRADED'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// #590: a quiet check answers the same findings and records nothing; without `quiet` an
+/// unhealthy check is recorded as before.
+#[tokio::test]
+async fn a_quiet_health_check_reports_without_recording_degraded() {
+    let home = Home::new();
+    std::fs::write(home.root.context_dir(), b"not a folder").unwrap();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    let before = degraded_events(&home.root);
+    for _ in 0..3 {
+        let health = c
+            .call("daemon.health.check", json!({"quiet": true}))
+            .await
+            .unwrap();
+        assert_eq!(health["healthy"], false);
+        assert!(
+            has_finding(&health, "CONTEXT_STORE_UNAVAILABLE"),
+            "{health}"
+        );
+    }
+    assert_eq!(degraded_events(&home.root), before);
+    for params in [json!({}), json!({"quiet": false})] {
+        let health = c.call("daemon.health.check", params).await.unwrap();
+        assert_eq!(health["healthy"], false);
+    }
+    assert_eq!(degraded_events(&home.root), before + 2);
+    daemon.shutdown().await;
+}
+
 fn a_rows(root: &tamma_core::StateRoot) -> (i64, i64) {
     let conn = rusqlite::Connection::open_with_flags(
         root.db_path(),

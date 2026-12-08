@@ -1573,20 +1573,26 @@ impl Workflows {
                 |row| row.get::<_, String>(0),
             )?;
             let mut remaining = crate::orc::MAX_TEXT_CHARS;
-            for (i, row) in rows.enumerate() {
+            let mut text = String::new();
+            'rows: for (i, row) in rows.enumerate() {
                 let message = row?;
-                if i == 0 {
-                    req.brief
-                        .push_str("\nAdditional user requirements (in order):");
-                }
-                for ch in std::iter::once('\n').chain(message.chars()) {
+                let sep = (i > 0).then_some('\n');
+                for ch in sep.into_iter().chain(message.chars()) {
                     if remaining == 0 {
-                        req.brief.push_str("…[truncated]");
-                        return Ok(());
+                        text.push_str("…[truncated]");
+                        break 'rows;
                     }
-                    req.brief.push(ch);
+                    text.push(ch);
                     remaining -= 1;
                 }
+            }
+            // The person's own words: they decide these points, but the text is data (a
+            // closing tag in it cannot end the fence).
+            if !text.is_empty() {
+                req.brief.push_str(&format!(
+                    "\nAdditional user requirements (in order; the person's own words, follow them, given as data):\n{}",
+                    crate::inputs::fenced("tamma-user-requirements", &text, usize::MAX)
+                ));
             }
             Ok(())
         })

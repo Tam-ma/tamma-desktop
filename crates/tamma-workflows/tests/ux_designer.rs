@@ -848,7 +848,7 @@ fn a_repair_after_a_non_json_reply_does_not_tell_the_model_to_keep_a_reply_it_is
     );
     // The reply is handed back as it was sent, so the repair can keep what it got right.
     assert!(
-        prompt.contains("Previous output: your reply as you sent it, which held no whole JSON object, each line indented by four spaces:\n    {\"screens\"")
+        prompt.contains("Previous output: your reply as you sent it, which held no whole JSON object, each line indented by four spaces:\n<tamma-previous-output untrusted=\"true\">\n    {\"screens\"")
             && prompt.contains(middle),
         "{prompt}"
     );

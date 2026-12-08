@@ -24,6 +24,7 @@ pub mod logging;
 #[cfg(unix)]
 pub mod parent_pipe;
 pub mod parent_watch;
+mod provider_health;
 pub mod run_timing;
 mod storage;
 pub mod telemetry;

@@ -63,6 +63,8 @@ export interface LimitAccount {
   checkedAt: number | null;
   credentialGeneration?: number;
   checkEnabled?: boolean;
+  /** False when the person turned the account off (checks also stop while signed out). */
+  enabled?: boolean;
   probeSupported?: boolean;
   reason?: string;
   /** Stable reason code when `reason` is `cannot_run` (e.g. `agy_sign_in_unconfirmed`). */
@@ -236,6 +238,7 @@ export function normalizeQuotaSnapshot(raw: unknown): QuotaReading[] {
         credentialGeneration: n(o["credential_generation"]),
         probeSupported: o["probe_supported"] !== false,
         checkEnabled: o["check_enabled"] !== false,
+        enabled: o["enabled"] !== false,
         reason: s(obj(o["unavailable"])["reason"]),
         code: s(obj(o["unavailable"])["code"]),
         failure: s(obj(o["unavailable"])["message"]),

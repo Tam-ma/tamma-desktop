@@ -5,7 +5,8 @@
 //!    digest is an ID-reuse error;
 //! 2. check the Dynamic Consistency Boundary: no event matching any selector may exist beyond
 //!    the command's observed head (this also catches the *first* event of an empty scope);
-//! 3. pin referenced blobs, append events and tags, fold projections, persist the receipt;
+//! 3. append events and tags (sealing scoped payloads) and fold projections, then pin
+//!    referenced blobs once per owner the append links them to, and persist the receipt;
 //! 4. commit. Only then does the caller see a response or subscribers see a hint.
 //!
 //! A definitive boundary conflict commits a receipt alone, so a retried command reports the
@@ -19,6 +20,7 @@ use uuid::Uuid;
 
 use crate::blob::is_valid_digest;
 use crate::error::{Result, StoreError};
+use crate::shred::{self, Keyring, Sealer};
 use crate::{projection, query};
 
 /// Most events a single command may append.
@@ -114,6 +116,15 @@ pub fn prepare(req: &mut AppendRequest) -> Result<()> {
                 "an event cannot contain a secret value".into(),
             ));
         }
+        shred::check_reserved(&event.payload)?;
+        shred::check_one_project(&event.tags, &event.payload)?;
+        // `STORE.*` events (an erase's audit record) are written by the store itself only.
+        if event.event_type.aggregate() == "STORE" {
+            return Err(StoreError::Invalid(format!(
+                "`{}` is recorded by the store itself",
+                event.event_type
+            )));
+        }
     }
     if let Some(boundary) = &req.boundary {
         boundary.validate()?;
@@ -190,14 +201,18 @@ fn store_receipt(conn: &Connection, ident: &CommandIdentity, receipt: &Receipt) 
     Ok(())
 }
 
-fn pin_blobs(conn: &Connection, digests: &[String]) -> Result<()> {
+/// Adds `per_digest` references to each blob. An append takes one reference per owner it links
+/// the blob to (see [`link_blobs`]), so `blobs.ref_count` always equals the references from
+/// before `0006` plus the sum of the blob's `blob_scopes.ref_count`.
+fn pin_blobs(conn: &Connection, digests: &[String], per_digest: usize) -> Result<()> {
+    let delta = i64::try_from(per_digest).unwrap_or(i64::MAX);
     for digest in digests {
         let changed = conn
             .prepare_cached(
-                "UPDATE blobs SET ref_count = ref_count + 1
+                "UPDATE blobs SET ref_count = ref_count + ?2
                  WHERE digest = ?1 AND evicted_at IS NULL",
             )?
-            .execute([digest])?;
+            .execute(params![digest, delta])?;
         if changed == 0 {
             return Err(StoreError::BlobUnavailable {
                 digest: digest.clone(),
@@ -208,13 +223,21 @@ fn pin_blobs(conn: &Connection, digests: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn insert_event(
+/// An appended event as its reducers and caller see it (plaintext), and the scope its stored
+/// payload was sealed under.
+pub(crate) struct Inserted {
+    pub event: StoredEvent,
+    pub scope_hash: Option<String>,
+}
+
+pub(crate) fn insert_event(
     conn: &Connection,
     event: &NewEvent,
     command: Option<&CommandIdentity>,
     default_correlation: Uuid,
     recorded_at: &str,
-) -> Result<StoredEvent> {
+    sealer: &mut Sealer<'_>,
+) -> Result<Inserted> {
     let event_id = Uuid::now_v7();
     let correlation_id = event.correlation_id.unwrap_or(default_correlation);
     let payload = if event.payload.is_null() {
@@ -222,6 +245,13 @@ fn insert_event(
     } else {
         event.payload.clone()
     };
+    let (stored_payload, scope_hash) = sealer.seal(
+        conn,
+        event_id,
+        event,
+        &payload,
+        command.map(|c| c.principal.as_str()),
+    )?;
     conn.prepare_cached(
         "INSERT INTO dcb_events
            (event_id, type, schema_version, recorded_at, correlation_id, causation_id,
@@ -237,7 +267,7 @@ fn insert_event(
         event.causation_id.map(|u| u.to_string()),
         command.map(|c| c.command_id.to_string()),
         command.map(|c| c.principal.as_str().to_owned()),
-        serde_json::to_string(&payload)?,
+        stored_payload,
     ])?;
     let seq = Seq::from_sql(conn.last_insert_rowid())?;
     let mut tag_stmt = conn.prepare_cached(
@@ -246,22 +276,46 @@ fn insert_event(
     for tag in &event.tags {
         tag_stmt.execute(params![seq.as_sql(), tag.key, tag.value])?;
     }
-    Ok(StoredEvent {
-        seq,
-        event_id,
-        event_type: event.event_type.clone(),
-        schema_version: event.schema_version,
-        recorded_at: recorded_at.to_owned(),
-        correlation_id,
-        causation_id: event.causation_id,
-        command_id: command.map(|c| c.command_id.as_uuid()),
-        payload,
-        tags: event.tags.clone(),
+    Ok(Inserted {
+        event: StoredEvent {
+            seq,
+            event_id,
+            event_type: event.event_type.clone(),
+            schema_version: event.schema_version,
+            recorded_at: recorded_at.to_owned(),
+            correlation_id,
+            causation_id: event.causation_id,
+            command_id: command.map(|c| c.command_id.as_uuid()),
+            payload,
+            tags: event.tags.clone(),
+        },
+        scope_hash,
     })
 }
 
+/// Records which scopes referenced each blob, and how often, so erasing a scope removes only
+/// the blobs no one else references. Each scope among an append's events owns that append's
+/// reference; an unscoped event's reference goes to [`shred::UNSCOPED_BLOB_OWNER`], which no
+/// erase ever removes.
+fn link_blobs(conn: &Connection, digests: &[String], scopes: &[String]) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO blob_scopes (digest, scope_hash, ref_count) VALUES (?1, ?2, 1)
+         ON CONFLICT (digest, scope_hash) DO UPDATE SET ref_count = ref_count + 1",
+    )?;
+    for digest in digests {
+        for scope in scopes {
+            stmt.execute(params![digest, scope])?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs the full commit protocol. The caller must have run [`prepare`].
-pub fn commit(conn: &mut Connection, req: &AppendRequest) -> Result<AppendOutcome> {
+pub(crate) fn commit(
+    conn: &mut Connection,
+    req: &AppendRequest,
+    keys: &Keyring,
+) -> Result<AppendOutcome> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     if let Some(ident) = &req.command {
@@ -310,18 +364,35 @@ pub fn commit(conn: &mut Connection, req: &AppendRequest) -> Result<AppendOutcom
         }
     }
 
-    pin_blobs(&tx, &req.blob_refs)?;
-
     let correlation = req
         .command
         .as_ref()
         .map_or_else(Uuid::now_v7, |c| c.command_id.as_uuid());
+    let mut sealer = Sealer::new(keys);
     let mut stored = Vec::with_capacity(req.events.len());
+    let mut scopes = Vec::new();
     for event in &req.events {
-        let event = insert_event(&tx, event, req.command.as_ref(), correlation, &completed_at)?;
-        projection::apply(&tx, &event)?;
-        stored.push(event);
+        let inserted = insert_event(
+            &tx,
+            event,
+            req.command.as_ref(),
+            correlation,
+            &completed_at,
+            &mut sealer,
+        )?;
+        projection::apply(&tx, &inserted.event)?;
+        if let Some(scope) = inserted.scope_hash {
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        } else if !scopes.iter().any(|s| s == shred::UNSCOPED_BLOB_OWNER) {
+            scopes.push(shred::UNSCOPED_BLOB_OWNER.to_owned());
+        }
+        stored.push(inserted.event);
     }
+    // Every event either has a scope or adds the unscoped owner, so `scopes` is never empty.
+    pin_blobs(&tx, &req.blob_refs, scopes.len())?;
+    link_blobs(&tx, &req.blob_refs, &scopes)?;
 
     let (first_seq, last_seq) = match (stored.first(), stored.last()) {
         (Some(f), Some(l)) => (f.seq, l.seq),
@@ -344,6 +415,7 @@ pub fn commit(conn: &mut Connection, req: &AppendRequest) -> Result<AppendOutcom
         store_receipt(&tx, ident, &receipt)?;
     }
     tx.commit()?;
+    sealer.publish();
     Ok(AppendOutcome {
         receipt,
         replayed: false,

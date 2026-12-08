@@ -54,6 +54,7 @@ pub mod open_points;
 pub mod orc;
 pub mod policy;
 pub mod ports;
+pub mod provider_health;
 pub mod read_only_watch;
 pub(crate) mod remote_cancel;
 pub mod repo_hygiene;

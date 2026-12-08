@@ -682,6 +682,10 @@ export interface FailoverEntry {
   to: string;
   reason: FailoverReason;
   task: string;
+  /** The work that moved, when the event names it: one switch is one entry per work. */
+  workflowId?: string;
+  /** The task's context was handed to the new account (`CONTEXT_HANDOFF.PREPARE.SUCCEEDED`). */
+  carried?: boolean;
 }
 
 // -- Tasks (Linear / GitHub / Jira intake) -----------------------------------

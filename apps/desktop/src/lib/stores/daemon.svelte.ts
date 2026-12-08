@@ -39,6 +39,7 @@ import {
   type FastDecisionSettings,
 } from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
+import { approvalRecords } from "./approval-records.svelte";
 import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval } from "./projection";
 import { readEscalation } from "../lawh/escalation";
 import { readNotDoneOpenWork } from "../workflows/not-done";
@@ -1187,6 +1188,7 @@ export class DaemonStore {
               const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: 256, after_seq: after } }));
               if (!stopped && this.chatStreams[project]?.turn === turn && page.events.length) {
                 this.noteCallerInfo(project, turn, page.events);
+                approvalRecords.noteTurnEvents(page.events);
                 this.chatStreams[project] = appendChatTurnEvents(this.chatStreams[project], turn, page.nextAfterSeq, page.events);
               }
             } catch {
@@ -1204,6 +1206,7 @@ export class DaemonStore {
           const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: chat ? 256 : 1, ...(after_seq !== undefined ? { after_seq } : {}) } }));
           if (chat && !stopped) {
             this.noteCallerInfo(project, turn, page.events);
+            approvalRecords.noteTurnEvents(page.events);
             this.chatStreams[project] = appendChatTurnEvents(this.chatStreams[project], turn, page.nextAfterSeq, page.events);
           }
           return page.approvals.map(a => ({ ...a, projectId: String(t["project_id"] ?? ""), subThreadId: typeof t["sub_thread_id"] === "string" ? t["sub_thread_id"] : null }));

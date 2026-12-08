@@ -81,7 +81,7 @@ impl RequirementsModel for UnavailableRequirementsModel {
 }
 
 /// One round of answers, kept on this computer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerRound {
     pub round: u32,
     #[serde(default)]
@@ -89,6 +89,27 @@ pub struct AnswerRound {
     /// A chat message given as the answer to the whole round.
     #[serde(default)]
     pub note: Option<String>,
+    /// The note is a chat message the person routed as an answer while the run worked on its
+    /// own (no wait was open): the next steps read it, but it answers none of the round's
+    /// questions (a skipped question stays open).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub busy: bool,
+    /// A busy note the current document was written without: the run writes the document
+    /// again before the person is asked to approve it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unwritten: bool,
+}
+
+impl AnswerRound {
+    /// The note when it is the reply to the whole round (never a busy note).
+    pub fn round_reply(&self) -> Option<&str> {
+        self.note.as_deref().filter(|_| !self.busy)
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,10 +293,17 @@ pub fn qa_text(asked: &[ReqQuestion], answers: &[AnswerRound]) -> String {
     }
     for round in answers {
         if let Some(note) = &round.note {
-            out.push_str(&format!(
-                "The person's reply to round {}: {note}\n",
-                round.round
-            ));
+            if round.busy {
+                out.push_str(&format!(
+                    "The person added while Tamma worked (round {}): {note}\n",
+                    round.round
+                ));
+            } else {
+                out.push_str(&format!(
+                    "The person's reply to round {}: {note}\n",
+                    round.round
+                ));
+            }
         }
     }
     out
@@ -362,7 +390,11 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
         }
         policy::ASK => {
             open_points(&mut findings);
-            if !inp.asked.is_empty() {
+            let answered = inp
+                .answers
+                .iter()
+                .any(|r| !r.answers.is_empty() || r.note.is_some());
+            if !inp.asked.is_empty() || answered {
                 // With the answers: a question already answered in other words is not asked
                 // again.
                 findings.push_str("Already asked, with the person's answers (do not ask again, in any wording):\n");
@@ -472,12 +504,10 @@ pub fn inputs(
     }
     set.add(InputKind::Request, &format!("request-{run_id}"));
     // What each stage's prompt carries (see `prompt`).
-    let qa = match stage {
-        policy::ASSESS => true,
-        policy::ASK => !inp.asked.is_empty(),
-        policy::INCORPORATE | policy::WRITE => true,
-        _ => false,
-    };
+    let qa = matches!(
+        stage,
+        policy::ASSESS | policy::ASK | policy::INCORPORATE | policy::WRITE
+    );
     if qa && answered {
         set.add(InputKind::Answers, &format!("answers-{run_id}"));
     }
@@ -772,7 +802,7 @@ fn answered_question(inp: &StageInputs, q: &ReqQuestion) -> bool {
             .answers
             .iter()
             .any(|a| a.question_id == q.id && !a.answer.trim().is_empty())
-            || (round.note.as_deref().is_some_and(|n| !n.trim().is_empty())
+            || (round.round_reply().is_some_and(|n| !n.trim().is_empty())
                 && q.id.starts_with(&format!("r{}q", round.round)))
     })
 }
@@ -1222,7 +1252,7 @@ mod tests {
                         answer: "  ".into(),
                     },
                 ],
-                note: None,
+                ..AnswerRound::default()
             }],
             seeds: vec!["Who?".into(), "Rounding?".into()],
             ..inputs()
