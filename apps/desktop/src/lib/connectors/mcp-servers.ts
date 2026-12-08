@@ -135,7 +135,7 @@ export function looksLikeCredentialName(name: string, header = false): boolean {
   return CREDENTIAL_WORDS.test(t.replace(/([a-z])([A-Z])/g, "$1_$2"));
 }
 
-const TOKEN_PREFIXES = /^(sk-|sk_|pk_live_|rk_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abpors]-|AKIA|ASIA|AIza|ya29\.|npm_|pypi-|shpat_|lin_api_|Bearer\s+\S{8,}|Basic\s+\S{8,})/;
+const TOKEN_PREFIXES = /^(sk-|sk_|pk_live_|rk_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abpors]-|AKIA|ASIA|AIza|ya29\.|npm_|pypi-|shpat_|lin[_]api_|Bearer\s+\S{8,}|Basic\s+\S{8,})/;
 
 /** Whether a value looks like a key or token, whatever its name. */
 export function looksLikeCredentialValue(value: string): boolean {

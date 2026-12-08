@@ -5,7 +5,7 @@
 //! - Tamma's own listing and call tools are level 0: a harness asks for them and they run at
 //!   dial 0, with no card and no model.
 //! - A tool of an added server the action map doesn't know goes to the Orchestrator's judge,
-//!   never to the person; the judge's read is remembered, so the same call again asks no model.
+//!   never to the person; the judge's read is remembered, so the very same call again asks no model.
 //! - The turn's credential reaches only `tamma_mcp_*`: never `mcp.servers.*` (Desktop's) and
 //!   never the ask tools.
 //! - Secrets (#125 references) are read inside the daemon only when it connects: never in the
@@ -235,6 +235,7 @@ impl McpTurnDriver {
             .unwrap();
         let mut calls = Vec::new();
         for (server, tool, args) in [
+            ("notes", "echo", json!({"text": "hi"})),
             ("notes", "echo", json!({"text": "hi"})),
             ("notes", "echo", json!({"text": "again"})),
             ("notes", "read_secret", json!({})),
@@ -525,23 +526,25 @@ async fn a_running_turn_reaches_added_stdio_and_http_servers_only_through_tamma(
     assert_eq!(calls["web_tools"]["tools"][0]["name"], "lookup");
     let replies = calls["calls"].as_array().unwrap();
     assert_eq!(replies[0]["content"][0]["text"], "echo:hi", "{calls}");
-    assert_eq!(replies[1]["content"][0]["text"], "echo:again");
-    let secret_reply = replies[2]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(replies[1]["content"][0]["text"], "echo:hi");
+    assert_eq!(replies[2]["content"][0]["text"], "echo:again");
+    let secret_reply = replies[3]["content"][0]["text"].as_str().unwrap();
     assert!(secret_reply.starts_with("the secret is "), "{secret_reply}");
     assert!(!secret_reply.contains(STDIO_SECRET), "{secret_reply}");
-    let web_reply = replies[3]["content"][0]["text"].as_str().unwrap();
+    let web_reply = replies[4]["content"][0]["text"].as_str().unwrap();
     assert!(web_reply.starts_with("found tamma"), "{web_reply}");
     assert!(!web_reply.contains(HTTP_SECRET), "{web_reply}");
     assert_eq!(calls["forged"], true, "a made-up token is refused");
     for (method, refused) in calls["refused"].as_object().unwrap() {
         assert_eq!(refused, &json!(true), "{method} with a turn's credential");
     }
-    // Each unknown tool went to the Orchestrator's judge once; the second `echo` was answered
-    // from the judge's remembered read, with no model.
+    // Each new call went to the Orchestrator's judge; the same `echo` again was answered from
+    // the judge's remembered read, with no model, while `echo` with other words was judged
+    // (a string argument is remembered verbatim, never by its shape).
     assert_eq!(
         driver.judge_turns.load(Ordering::SeqCst),
-        3,
-        "echo, read_secret and lookup each judged once"
+        4,
+        "echo hi, echo again, read_secret and lookup each judged once"
     );
 
     // The harness was never given an added server's command, address or secrets.
@@ -571,7 +574,7 @@ async fn a_running_turn_reaches_added_stdio_and_http_servers_only_through_tamma(
     );
     assert_eq!(
         types.iter().filter(|t| **t == "MCP.TOOL.CALLED").count(),
-        4,
+        5,
         "{types:?}"
     );
     // Each unknown tool was routed to the Orchestrator's judge, never straight to the person,

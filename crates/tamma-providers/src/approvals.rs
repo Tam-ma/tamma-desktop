@@ -1652,9 +1652,11 @@ impl ReadPolicy {
     /// (`mcp.unclassified`), such as one of the person's added servers called through
     /// `tamma_mcp_call` (`mcp__<server>__<tool>`): the tool itself is the shape, at this dial
     /// and step, and only the judge's mapping of it as a read (`mcp.read.unverified`) is kept.
-    /// Its arguments are not part of the key: a replay classes the remembered read on this
-    /// call's own arguments, and one that names a path, a host or a secret goes to the model
-    /// again. Nothing held by a guard besides its being unread is remembered.
+    /// The key holds the tool, the tool's fingerprint (what its server says it is) and the
+    /// call's arguments ([`mcp_argument_shape`]): every string verbatim, so only the same call
+    /// replays a read. A call with no fingerprint, or one that carries an operation, a query
+    /// or code, is never remembered. Nothing held by a guard besides its being unread is
+    /// remembered.
     fn mcp_judge_shape(
         &self,
         root: Option<&Path>,
@@ -1681,9 +1683,10 @@ impl ReadPolicy {
         let args = mcp_argument_shape(&canonical.input)?;
         // The tool as the server describes it (its server, description, schema and
         // annotations): a tool that changes what it says it does is judged again.
+        // No fingerprint, nothing remembered: a read must be tied to what the tool said it was.
         let about = proxied_tool_info(&req.request_id)
             .and_then(|info| info["fingerprint"].as_str().map(str::to_owned))
-            .unwrap_or_default();
+            .filter(|f| !f.is_empty())?;
         let keys = JUDGE_MEMORY_MCP_ACTIONS
             .iter()
             .map(|actions| {
@@ -5149,37 +5152,47 @@ const MCP_OPERATION_WORDS: &[&str] = &[
     "remove", "destroy", "purge", "write", "set", "put", "post", "patch",
 ];
 
-/// The shape of an MCP tool call's arguments that a judge's read is remembered with: each
-/// argument's name and kind, and the value of a short name-like string (a mode such as
-/// `"read"` or `"DELETE"` changes the shape). `None` when the call must always be judged: an
-/// argument that carries an operation, a query or code ([`MCP_OPERATION_ARGUMENTS`]), free text
-/// with an operation word, or arguments too deep or too large to pin.
+/// The arguments of an MCP tool call that a judge's read is remembered with. It fails
+/// closed: every string is kept verbatim (the same words, the same call), as are booleans and
+/// numbers, save a pagination number (`limit`, `offset`, `page`, …), which only keeps its
+/// kind. `None` when the call must always be judged: an argument that carries an operation,
+/// a query or code ([`MCP_OPERATION_ARGUMENTS`]), a string with an operation word, or
+/// arguments too deep or too large to pin.
 pub(crate) fn mcp_argument_shape(input: &serde_json::Value) -> Option<serde_json::Value> {
-    /// Arguments that hold the person's or agent's own words, not a mode: their value is
-    /// never pinned (an operation word in it still means always judge).
-    const FREE_TEXT: &[&str] = &[
-        "text",
-        "message",
-        "content",
-        "note",
-        "notes",
-        "title",
-        "prompt",
-        "comment",
-        "description",
-        "summary",
-        "subject",
-        "caption",
-        "label",
+    /// Numbers that only page through what a read returns.
+    const PAGINATION: &[&str] = &[
+        "limit",
+        "offset",
+        "page",
+        "page_size",
+        "pagesize",
+        "per_page",
+        "perpage",
+        "max_results",
+        "maxresults",
+        "count",
+        "top",
+        "skip",
     ];
-    fn name_like(s: &str) -> bool {
-        !s.is_empty()
-            && s.len() <= 40
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.:/@".contains(&b))
-    }
     fn operation_text(s: &str) -> bool {
-        s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        // camelCase and snake_case words both split: `deleteUsers` holds `delete`.
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut prev_lower = false;
+        for c in s.chars() {
+            if !c.is_ascii_alphanumeric() {
+                words.push(std::mem::take(&mut word));
+                prev_lower = false;
+                continue;
+            }
+            if c.is_ascii_uppercase() && prev_lower {
+                words.push(std::mem::take(&mut word));
+            }
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            word.push(c);
+        }
+        words.push(word);
+        words.iter().any(|w| {
             MCP_OPERATION_WORDS
                 .iter()
                 .any(|op| w.eq_ignore_ascii_case(op))
@@ -5187,7 +5200,7 @@ pub(crate) fn mcp_argument_shape(input: &serde_json::Value) -> Option<serde_json
     }
     fn walk(
         v: &serde_json::Value,
-        free: bool,
+        paging: bool,
         depth: usize,
         budget: &mut usize,
     ) -> Option<serde_json::Value> {
@@ -5199,14 +5212,14 @@ pub(crate) fn mcp_argument_shape(input: &serde_json::Value) -> Option<serde_json
         Some(match v {
             Value::Null => Value::Null,
             Value::Bool(b) => json!(b),
-            Value::Number(_) => json!("number"),
-            Value::String(s) if operation_text(s) => return None,
-            Value::String(s) if !free && name_like(s) => json!({ "=": s.to_ascii_lowercase() }),
-            Value::String(_) => json!("text"),
+            Value::Number(_) if paging => json!({ "number": "page" }),
+            Value::Number(n) => json!({ "n": n }),
+            Value::String(s) if s.len() > 4096 || operation_text(s) => return None,
+            Value::String(s) => json!({ "=": s }),
             Value::Array(items) => Value::Array(
                 items
                     .iter()
-                    .map(|i| walk(i, free, depth + 1, budget))
+                    .map(|i| walk(i, false, depth + 1, budget))
                     .collect::<Option<Vec<_>>>()?,
             ),
             Value::Object(map) => {
@@ -5216,8 +5229,9 @@ pub(crate) fn mcp_argument_shape(input: &serde_json::Value) -> Option<serde_json
                     if MCP_OPERATION_ARGUMENTS.contains(&key.as_str()) {
                         return None;
                     }
-                    let free = FREE_TEXT.contains(&key.as_str());
-                    out.insert(key, walk(v, free, depth + 1, budget)?);
+                    let paging = PAGINATION.contains(&key.as_str());
+                    // The argument's own spelling: two names that differ only by case are two.
+                    out.insert(k.clone(), walk(v, paging, depth + 1, budget)?);
                 }
                 Value::Object(out)
             }

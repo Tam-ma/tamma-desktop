@@ -414,7 +414,75 @@ fn sign_in_addresses_are_https_and_off_this_computer() {
 }
 
 fn oauth_url_ok(raw: &str, loopback_ok: bool) -> bool {
-    sign_in_url_ok(raw, loopback_ok)
+    sign_in_url_ok(
+        raw,
+        SignInReach {
+            loopback_ok,
+            private_ok: loopback_ok,
+        },
+    )
+}
+
+#[test]
+fn an_ipv4_address_inside_ipv6_is_checked_as_ipv4() {
+    for (v6, v4) in [
+        ("::ffff:127.0.0.1", "127.0.0.1"),
+        ("64:ff9b::127.0.0.1", "127.0.0.1"),
+        ("::169.254.169.254", "169.254.169.254"),
+        ("64:ff9b:1:a9fe:a9:fe00::", "169.254.169.254"),
+        ("::10.0.0.1", "10.0.0.1"),
+    ] {
+        assert_eq!(
+            unwrap_v4(v6.parse().unwrap()),
+            v4.parse::<IpAddr>().unwrap(),
+            "{v6}"
+        );
+    }
+    for itself in ["::", "::1", "2001:db8::1", "fd12::1"] {
+        let ip: IpAddr = itself.parse().unwrap();
+        assert_eq!(unwrap_v4(ip), ip, "{itself}");
+    }
+    assert!(forbidden_ip("::169.254.169.254".parse().unwrap()));
+    assert!(forbidden_ip("64:ff9b:1:a9fe:a9:fe00::".parse().unwrap()));
+    // NAT64's loopback is this computer: not for an internet server's sign-in.
+    assert!(!oauth_url_ok("https://[64:ff9b::7f00:1]/token", false));
+    assert!(!oauth_url_ok("https://[::127.0.0.1]/token", false));
+}
+
+#[test]
+fn an_internet_servers_sign_in_never_goes_to_a_private_network() {
+    let public = SignInReach::default();
+    for bad in [
+        "https://192.168.1.1/token",
+        "https://10.0.0.1/token",
+        "https://172.16.4.2/token",
+        "https://100.64.0.1/token",
+        "https://[fd12::1]/token",
+        "https://[::ffff:192.168.1.1]/token",
+        "https://[64:ff9b::a00:1]/token",
+    ] {
+        assert!(!sign_in_url_ok(bad, public), "{bad}");
+    }
+    assert!(sign_in_url_ok("https://auth.example.com/token", public));
+    // A server on a private network may sign in there, but not on this computer.
+    let lan = SignInReach::of_server("https://192.168.1.20/mcp");
+    assert_eq!(
+        lan,
+        SignInReach {
+            loopback_ok: false,
+            private_ok: true
+        }
+    );
+    assert!(sign_in_url_ok("https://10.0.0.1/token", lan));
+    assert!(!sign_in_url_ok("https://127.0.0.1/token", lan));
+    assert_eq!(
+        SignInReach::of_server("https://localhost:8443/mcp"),
+        SignInReach {
+            loopback_ok: true,
+            private_ok: true
+        }
+    );
+    assert_eq!(SignInReach::of_server("https://8.8.8.8/mcp"), public);
 }
 
 #[test]
@@ -432,6 +500,10 @@ fn the_sign_in_client_refuses_addresses_before_connecting() {
         "https://169.254.169.254/latest".to_owned(),
         "https://[fd00:ec2::254]/latest".to_owned(),
         "http://example.com/token".to_owned(),
+        format!("https://[64:ff9b::7f00:1]:{port}/token"),
+        "https://192.168.1.1/token".to_owned(),
+        "https://10.0.0.1/token".to_owned(),
+        "https://[fd12::1]/token".to_owned(),
     ] {
         let req = HttpRequest {
             method: "GET".into(),

@@ -244,12 +244,14 @@ pub(crate) fn discover_for(
     }
     let issuer_url = https_url(&issuer).ok_or(SignInError::NotSupported)?;
     // Any server's sign-in only goes to addresses an added server may reach: never a
-    // link-local or metadata address, and never this computer unless the server is on it.
-    let loopback_ok = any_server
-        && resource
-            .host_str()
-            .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]"));
-    if any_server && !crate::mcp_remote::sign_in_url_ok(issuer_url.as_str(), loopback_ok) {
+    // link-local or metadata address, never this computer unless the server is on it, and
+    // never a private network unless the server is on one.
+    let reach = if any_server {
+        crate::mcp_remote::SignInReach::of_server(resource.as_str())
+    } else {
+        crate::mcp_remote::SignInReach::default()
+    };
+    if any_server && !crate::mcp_remote::sign_in_url_ok(issuer_url.as_str(), reach) {
         return Err(SignInError::NotSupported);
     }
     let hosts = match any_server {
@@ -292,7 +294,7 @@ pub(crate) fn discover_for(
         meta[key]
             .as_str()
             .filter(|raw| hosts.allows(raw))
-            .filter(|raw| !any_server || crate::mcp_remote::sign_in_url_ok(raw, loopback_ok))
+            .filter(|raw| !any_server || crate::mcp_remote::sign_in_url_ok(raw, reach))
             .map(str::to_owned)
     };
     let pkce = meta["code_challenge_methods_supported"]
@@ -802,7 +804,7 @@ mod tests {
     }
 
     #[test]
-    fn any_server_sign_in_never_goes_to_a_metadata_link_local_or_local_address() {
+    fn any_server_sign_in_never_goes_to_a_metadata_local_or_private_address() {
         let mcp = "https://mcp.example.com/mcp";
         for issuer in [
             "https://169.254.169.254",
@@ -812,6 +814,14 @@ mod tests {
             "https://127.0.0.1:8443",
             "https://localhost",
             "https://[::1]",
+            // IPv4 inside IPv6: NAT64's loopback, IPv4-compatible metadata.
+            "https://[64:ff9b::7f00:1]",
+            "https://[::a9fe:a9fe]",
+            // A private network, from a server on the internet.
+            "https://192.168.1.1",
+            "https://10.0.0.1",
+            "https://[fd12::1]",
+            "https://100.64.0.1",
         ] {
             let meta = json!({
                 "issuer": issuer,

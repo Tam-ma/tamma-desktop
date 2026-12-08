@@ -1254,9 +1254,65 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "exchange",
+      "kind": "network",
+      "site": "let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|_| refused())?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
       "function": "map_send_error",
       "kind": "network",
       "site": "fn map_send_error(error: reqwest::Error) -> RemoteError {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "let mut builder = reqwest::Client::builder()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "let mut headers = reqwest::header::HeaderMap::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "reqwest::header::ACCEPT,"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "reqwest::header::HeaderName::from_bytes(name.as_bytes()),"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "reqwest::header::HeaderValue::from_static(\"text/event-stream\"),"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "reqwest::header::HeaderValue::from_str(&value),"
     },
     {
       "count": 1,

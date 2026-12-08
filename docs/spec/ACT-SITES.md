@@ -59,9 +59,9 @@ acts **Tamma itself** performs outside a turn.
 |---|---:|---:|
 | spawn | 3 | 0 |
 | fs_write | 432 | 417 |
-| network | 107 | 107 |
-| durable_state | 663 | 260 |
-| **all** | **1205** | **784** |
+| network | 114 | 114 |
+| durable_state | 663 | 261 |
+| **all** | **1212** | **792** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -252,7 +252,7 @@ acts **Tamma itself** performs outside a turn.
 | `http/https.rs` | `<module>`: 2 network; `builder`: 1 network; `loopback_fixture`: 2 network | none |
 | `juice/oauth.rs` | `<module>`: 1 network; `form`: 1 network | none |
 | `juice/outcome.rs` | `is_juice_https`: 1 network | none |
-| `mcp_remote/mod.rs` | `<module>`: 2 network; `map_send_error`: 1 network; `with_headers`: 2 network | none |
+| `mcp_remote/mod.rs` | `<module>`: 2 network; `exchange`: 1 network; `map_send_error`: 1 network; `open_sse_once`: 6 network; `with_headers`: 2 network | none |
 | `service/accounts.rs` | `account_bind`: 3 durable_state; `account_remove`: 4 durable_state | CONNECTOR.ACCOUNT.CHANGED |
 | `service/forge.rs` | `create_one_pr`: 2 durable_state; `ingest_checks`: 1 durable_state; `merge_one`: 1 durable_state; `reconcile_outbox_row`: 6 durable_state; `upsert_pr`: 1 durable_state | (event via helper), PR.LINK.CHANGED, PR.MERGE.SETTLED, PR.READINESS.CHANGED [CI.ATTEMPT.CHANGED, CI.RERUN.REQUESTED, CONNECTOR.SYNC.COMMITTED, PR.REPLY.POSTED, PR.REVIEW.POSTED] |
 | `service/linear.rs` | `ingest_node`: 1 durable_state | none [CONNECTOR.SYNC.COMMITTED, TASK.ISSUE.SYNCED, TRACKER.LINEAR.PAGE_COMMITTED, TRACKER.MUTATION.SETTLED] |
@@ -310,7 +310,8 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `bin/uniffi-bindgen.rs` | `rewrite_kotlin_file`: 1 fs_write | none |
-| `service.rs` | `backup_restore`: 7 durable_state; `commit`: 5 durable_state; `emit`: 1 durable_state; `expire_pending`: 1 durable_state; `flush`: 1 durable_state; `open`: 1 fs_write; `pair_approve`: 6 durable_state; `pair_handshake`: 2 durable_state; `pair_reject`: 1 durable_state; `pair_start`: 1 durable_state; `provision_envelope`: 2 durable_state; `register_outbound_desktop_peer`: 4 durable_state; `release_reservation`: 1 durable_state; `restrict_dir`: 1 fs_write; `revoke`: 4 durable_state; `session_open`: 1 durable_state; `settle_reservations`: 2 durable_state; `store_identity`: 1 durable_state; `write_peer_envelope_secret`: 3 durable_state; `write_peer_route`: 1 durable_state | (event via helper), DEVICE.ACCESS.RESTORED, DEVICE.ACCESS.REVOKED, DEVICE.PAIRING.APPROVED, DEVICE.PAIRING.EXPIRED, DEVICE.PAIRING.REJECTED, DEVICE.PAIRING.REQUESTED, DEVICE.SESSION.STARTED, REMOTE.IDENTITY.CREATED, REMOTE.IDENTITY.RESTORED, REMOTE.INVITATION.CREATED [REMOTE.BACKUP.EXPORTED, REMOTE.ROUTE.SELECTED] |
+| `service.rs` | `backup_restore`: 7 durable_state; `commit`: 5 durable_state; `emit`: 1 durable_state; `expire_pending`: 1 durable_state; `flush`: 1 durable_state; `open`: 1 fs_write; `pair_approve`: 6 durable_state; `pair_handshake`: 2 durable_state; `pair_reject`: 1 durable_state; `pair_start`: 1 durable_state; `provision_envelope`: 2 durable_state; `release_reservation`: 1 durable_state; `restrict_dir`: 1 fs_write; `revoke`: 4 durable_state; `session_open`: 1 durable_state; `settle_reservations`: 2 durable_state; `store_identity`: 1 durable_state; `write_peer_envelope_secret`: 3 durable_state; `write_peer_route`: 1 durable_state | (event via helper), DEVICE.ACCESS.RESTORED, DEVICE.ACCESS.REVOKED, DEVICE.PAIRING.APPROVED, DEVICE.PAIRING.EXPIRED, DEVICE.PAIRING.REJECTED, DEVICE.PAIRING.REQUESTED, DEVICE.SESSION.STARTED, REMOTE.IDENTITY.CREATED, REMOTE.IDENTITY.RESTORED, REMOTE.INVITATION.CREATED [REMOTE.BACKUP.EXPORTED, REMOTE.ROUTE.SELECTED] |
+| `service/two_way.rs` | `register_outbound_desktop_peer`: 3 durable_state; `write_two_way`: 1 durable_state | DEVICE.PAIRING.APPROVED |
 | `store.rs` | `ensure_column`: 1 durable_state; `holds_wrapped_secrets`: 1 durable_state; `load`: 1 fs_write; `meta_set`: 1 durable_state; `open`: 2 durable_state; `remove_legacy`: 1 fs_write | none |
 
 ## Computer use: headless browser

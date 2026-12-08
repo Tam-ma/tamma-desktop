@@ -144,7 +144,8 @@ pub fn prompt(ask: &Ask<'_>) -> Result<String, JudgeOutcome> {
 }
 
 /// The judge's view of an added MCP server's own description of the tool: marked as the
-/// server's words, which may be wrong or written to persuade, and capped.
+/// server's words, which may be wrong or written to persuade, capped, and with `<`, `>` and
+/// `&` escaped so no spelling of a closing tag can end the section early.
 fn tool_description_section(info: &serde_json::Value) -> String {
     fn capped(text: &str, max: usize) -> String {
         let clean = tamma_core::redact::strip_control_and_bidi(text);
@@ -156,7 +157,10 @@ fn tool_description_section(info: &serde_json::Value) -> String {
         if cut < clean.len() {
             out.push_str(" …");
         }
-        out.replace("</server_says>", "")
+        // No tag of any spelling survives: the server's text can't close the section.
+        out.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
     }
     let description = capped(info["description"].as_str().unwrap_or_default(), 2000);
     let schema = capped(&info["input_schema"].to_string(), 2000);

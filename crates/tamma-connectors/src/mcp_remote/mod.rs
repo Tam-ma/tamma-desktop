@@ -84,31 +84,38 @@ const METADATA_V6: &[std::net::Ipv6Addr] = &[std::net::Ipv6Addr::new(
     0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254,
 )];
 
+/// The IPv4 address an IPv6 address carries, if it carries one: IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`, not `::` or `::1`), NAT64's well-known prefix
+/// (`64:ff9b::/96`) and its local-use prefix (`64:ff9b:1::/48`, RFC 8215, the address split
+/// around the reserved `u` octet as RFC 6052 lays a /48 out). Every other address is itself.
+pub(crate) fn unwrap_v4(ip: IpAddr) -> IpAddr {
+    let IpAddr::V6(v6) = ip else {
+        return ip;
+    };
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return IpAddr::V4(v4);
+    }
+    let s = v6.segments();
+    let o = v6.octets();
+    let v4 = |a: u8, b: u8, c: u8, d: u8| IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d));
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return v4(o[12], o[13], o[14], o[15]);
+    }
+    if s[..3] == [0x64, 0xff9b, 0x0001] {
+        return v4(o[6], o[7], o[9], o[10]);
+    }
+    if s[..6] == [0; 6] && !v6.is_unspecified() && !v6.is_loopback() {
+        return v4(o[12], o[13], o[14], o[15]);
+    }
+    ip
+}
+
 /// Whether `ip` is an address Tamma never connects an added server (or its sign-in) to:
 /// unspecified, link-local (which holds most clouds' metadata service, `169.254.169.254`),
 /// multicast, broadcast, or a cloud metadata address elsewhere. An IPv4 address carried in
-/// IPv6 (mapped, compatible, or NAT64 `64:ff9b::/96`) is checked as the IPv4 address.
+/// IPv6 ([`unwrap_v4`]) is checked as the IPv4 address.
 pub(crate) fn forbidden_ip(ip: IpAddr) -> bool {
-    let ip = match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .or_else(|| {
-                let s = v6.segments();
-                // NAT64 (RFC 6052 well-known prefix): the last 32 bits are the IPv4 address.
-                (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]).then(|| {
-                    std::net::Ipv4Addr::new(
-                        (s[6] >> 8) as u8,
-                        s[6] as u8,
-                        (s[7] >> 8) as u8,
-                        s[7] as u8,
-                    )
-                })
-            })
-            .map(IpAddr::V4)
-            .unwrap_or(ip),
-        v4 => v4,
-    };
-    match ip {
+    match unwrap_v4(ip) {
         IpAddr::V4(v4) => {
             v4.is_unspecified()
                 || v4.is_link_local()
@@ -126,11 +133,73 @@ pub(crate) fn forbidden_ip(ip: IpAddr) -> bool {
 }
 
 fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
+    match unwrap_v4(ip) {
+        IpAddr::V6(v6) => v6.is_loopback(),
         IpAddr::V4(v4) => v4.is_loopback(),
+    }
+}
+
+/// Whether `ip` is on a private network: `10/8`, `172.16/12`, `192.168/16`, carrier-grade NAT
+/// (`100.64/10`) or an IPv6 unique-local address (`fc00::/7`), however it is carried.
+pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
+    match unwrap_v4(ip) {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+/// Where an added server's sign-in may go, by where the server itself is: a server on the
+/// internet signs in only on the internet; one on a private network may also sign in there;
+/// one on this computer may also sign in on this computer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SignInReach {
+    /// Addresses on this computer.
+    pub loopback_ok: bool,
+    /// Addresses on a private network (LAN, VPN, unique-local).
+    pub private_ok: bool,
+}
+
+impl SignInReach {
+    /// The reach of the server at `raw`, from its host as written and, for a name, what the
+    /// name resolves to now. A server that can't be resolved reaches only the internet.
+    pub fn of_server(raw: &str) -> SignInReach {
+        let Ok(url) = Url::parse(raw.trim()) else {
+            return SignInReach::default();
+        };
+        if names_loopback(&url) {
+            return SignInReach {
+                loopback_ok: true,
+                private_ok: true,
+            };
+        }
+        let host = url.host_str().unwrap_or_default();
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let addrs: Vec<IpAddr> = match bare.parse::<IpAddr>() {
+            Ok(ip) => vec![ip],
+            Err(_) => (bare, url.port_or_known_default().unwrap_or(443))
+                .to_socket_addrs()
+                .map(|a| a.map(|a| a.ip()).collect())
+                .unwrap_or_default(),
+        };
+        let all = |f: fn(IpAddr) -> bool| !addrs.is_empty() && addrs.iter().all(|ip| f(*ip));
+        if all(is_loopback_ip) {
+            return SignInReach {
+                loopback_ok: true,
+                private_ok: true,
+            };
+        }
+        SignInReach {
+            loopback_ok: false,
+            private_ok: all(|ip| is_private_ip(ip) || is_loopback_ip(ip)),
+        }
+    }
+
+    /// Whether this reach allows the address `ip`.
+    fn allows(self, ip: IpAddr) -> bool {
+        (self.loopback_ok || !is_loopback_ip(ip)) && (self.private_ok || !is_private_ip(ip))
     }
 }
 
@@ -179,17 +248,29 @@ pub fn validate_url(raw: &str) -> Result<Url, RemoteError> {
 }
 
 /// Whether `raw` may be an address in an added server's sign-in (its authorization server,
-/// metadata or token endpoint): HTTPS that passes [`validate_url`], and not this computer
-/// unless `loopback_ok` (the MCP server itself is on this computer). The name is checked again
-/// when it is resolved ([`PinnedHttps`]).
-pub(crate) fn sign_in_url_ok(raw: &str, loopback_ok: bool) -> bool {
+/// metadata or token endpoint): HTTPS that passes [`validate_url`], and, written as a literal
+/// or `localhost`, only somewhere `reach` allows (never this computer or a private network for
+/// a server on the internet). The name is checked again when it is resolved
+/// ([`PinnedHttps`]).
+pub(crate) fn sign_in_url_ok(raw: &str, reach: SignInReach) -> bool {
     let Ok(url) = validate_url(raw) else {
         return false;
     };
     if url.scheme() != "https" {
         return false;
     }
-    loopback_ok || !names_loopback(&url)
+    if !reach.loopback_ok && names_loopback(&url) {
+        return false;
+    }
+    let host = url.host_str().unwrap_or_default();
+    match host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
+        Ok(ip) => reach.allows(ip),
+        Err(_) => true,
+    }
 }
 
 /// Whether `url`'s host is written as this computer (`localhost` or a loopback literal).
@@ -207,12 +288,22 @@ fn names_loopback(url: &Url) -> bool {
 
 /// The HTTPS client an added server's sign-in uses (discovery, registration, tokens): each
 /// address is checked with [`validate_url`] and resolved once with [`resolve_checked`], the
-/// connection is pinned to the checked addresses, redirects are never followed, and this
-/// computer is refused unless `loopback_ok`.
+/// connection is pinned to the checked addresses, redirects are never followed, and only
+/// addresses its [`SignInReach`] allows are used: never this computer or a private network for
+/// a server on the internet.
 #[derive(Debug, Default, Clone)]
 pub struct PinnedHttps {
-    /// Allow addresses on this computer (only for a server that is itself on this computer).
-    pub loopback_ok: bool,
+    /// Where the server's sign-in may go ([`SignInReach::of_server`]).
+    pub reach: SignInReach,
+}
+
+impl PinnedHttps {
+    /// The sign-in client for the server at `raw`.
+    pub fn for_server(raw: &str) -> PinnedHttps {
+        PinnedHttps {
+            reach: SignInReach::of_server(raw),
+        }
+    }
 }
 
 impl PinnedHttps {
@@ -224,14 +315,14 @@ impl PinnedHttps {
         use crate::http::TransportError;
         let refused = || TransportError::Offline("address not allowed".into());
         let url = validate_url(&req.url).map_err(|_| refused())?;
-        if url.scheme() != "https" && !self.loopback_ok {
+        if url.scheme() != "https" && !self.reach.loopback_ok {
             return Err(refused());
         }
-        if !self.loopback_ok && names_loopback(&url) {
+        if !self.reach.loopback_ok && names_loopback(&url) {
             return Err(refused());
         }
         let addrs = resolve_checked(&url).map_err(|_| refused())?;
-        if !self.loopback_ok && addrs.iter().any(|a| is_loopback_ip(a.ip())) {
+        if !addrs.iter().all(|a| self.reach.allows(a.ip())) {
             return Err(refused());
         }
         let host = url.host_str().unwrap_or_default().to_owned();

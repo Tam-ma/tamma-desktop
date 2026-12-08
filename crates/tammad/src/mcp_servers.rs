@@ -658,7 +658,7 @@ struct Health {
 }
 
 enum Session {
-    Stdio(StdioMcpClient),
+    Stdio(Box<StdioMcpClient>),
     Remote(Box<RemoteMcpClient>),
 }
 
@@ -687,9 +687,14 @@ impl Connection {
     ) -> Vec<Zeroizing<String>> {
         if let Some(current) = self.bearer.as_ref().and_then(|b| b.bearer()) {
             if !self.sign_in.iter().any(|t| t.as_str() == current) {
-                self.sign_in = sign_in_tokens(registry, server);
-                if !self.sign_in.iter().any(|t| t.as_str() == current) {
-                    self.sign_in.push(Zeroizing::new(current));
+                // Kept, not replaced: a token from before the refresh may still be echoed.
+                for token in sign_in_tokens(registry, server)
+                    .into_iter()
+                    .chain(std::iter::once(Zeroizing::new(current)))
+                {
+                    if !self.sign_in.iter().any(|t| t.as_str() == token.as_str()) {
+                        self.sign_in.push(token);
+                    }
                 }
             }
         }
@@ -730,6 +735,10 @@ pub(crate) struct McpServers {
     /// person's own keychain or 1Password items.
     registry: RwLock<Arc<SecretRegistry>>,
     http: Arc<dyn tamma_connectors::http::HttpTransport>,
+    /// Whether each server's sign-in gets its own pinned client, reaching only where that
+    /// server is ([`tamma_connectors::mcp_remote::PinnedHttps::for_server`]); off when a test
+    /// gives `http`.
+    pinned: bool,
     list: Mutex<Vec<ServerRecord>>,
     connections: Mutex<HashMap<String, Arc<Mutex<Option<Connection>>>>>,
     health: Mutex<HashMap<String, Health>>,
@@ -926,6 +935,7 @@ impl McpServers {
             root: root.to_owned(),
             registry: RwLock::new(registry),
             http,
+            pinned: false,
             list: Mutex::new(list),
             connections: Mutex::default(),
             health: Mutex::default(),
@@ -941,17 +951,29 @@ impl McpServers {
     /// The daemon's list under `root`, its events in `store`. Its secret providers are set by
     /// the daemon ([`Self::set_registry`]); until then no secret is saved or read.
     pub(crate) fn for_state(store: &tamma_store::Store, root: &Path) -> Arc<Self> {
-        let servers = Self::open(
+        let mut servers = Self::open(
             root,
             Arc::new(SecretRegistry::empty()),
             Arc::new(tamma_connectors::mcp_remote::PinnedHttps::default()),
         );
+        servers.pinned = true;
         let store = store.clone();
         servers.set_events(Arc::new(move |ty: &str, payload: Value| {
             let server = payload["server"].as_str().unwrap_or_default().to_owned();
             crate::ipc::record_event(&store, ty, payload, &[("mcpServer", server.as_str())]);
         }));
         Arc::new(servers)
+    }
+
+    /// The HTTPS client for the sign-in of the server at `url`: one that reaches only where
+    /// the server is (the internet; a private network for a server on one; this computer for
+    /// a server on it).
+    fn sign_in_http(&self, url: &str) -> Arc<dyn tamma_connectors::http::HttpTransport> {
+        if self.pinned {
+            Arc::new(tamma_connectors::mcp_remote::PinnedHttps::for_server(url))
+        } else {
+            self.http.clone()
+        }
     }
 
     /// The secret providers (#125) the servers' secrets are saved to and read from.
@@ -1467,7 +1489,7 @@ impl McpServers {
                 };
                 match StdioMcpClient::start(&launch, self.stdio_limits) {
                     Ok(client) => Ok(Connection {
-                        session: Session::Stdio(client),
+                        session: Session::Stdio(Box::new(client)),
                         tools: None,
                         known,
                         bearer: None,
@@ -1499,7 +1521,7 @@ impl McpServers {
                 };
                 let bearer: Option<Arc<dyn BearerSource>> = oauth.then(|| {
                     Arc::new(remote_oauth::OAuthBearer::new(
-                        self.http.clone(),
+                        self.sign_in_http(url),
                         Arc::new(SlotTokens::new(self.registry(), &record.name)),
                     )) as Arc<dyn BearerSource>
                 });
@@ -1784,7 +1806,7 @@ impl McpServers {
             previous.cancel();
         }
         let store = Arc::new(SlotTokens::new(self.registry(), name));
-        let pending = remote_oauth::start(self.http.clone(), &url, store, SIGN_IN_WINDOW)
+        let pending = remote_oauth::start(self.sign_in_http(&url), &url, store, SIGN_IN_WINDOW)
             .map_err(|e| McpError::Connect(e.message().replace("Juice", "The server")))?;
         let open = pending.url.clone();
         lock(&self.sign_ins).insert(name.to_owned(), pending);
