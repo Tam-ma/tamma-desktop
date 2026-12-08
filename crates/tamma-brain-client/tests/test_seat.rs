@@ -13,6 +13,8 @@ use tamma_brain_client::auth_flow::auth_paths;
 use tamma_brain_client::mock::{MockBrain, SeatLedger};
 use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
 use tamma_brain_client::protocol::ExactCall;
+use tamma_brain_client::seat_vault::{DEVICE_SEED_ITEM, SESSION_ITEM};
+use tamma_brain_client::SeatVault as _;
 use tamma_brain_client::{
     BrainClientError, BrainConfig, BrainService, CallOutcome, ConfigureParams,
     EnrollTestSeatParams, ExactCallExecutor, RetryPolicy, RunStartParams, StepContext,
@@ -102,6 +104,15 @@ fn files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// A keychain item of the rig's data folder (`""` when absent).
+fn stored(r: &Rig, item: &str) -> String {
+    tamma_brain_client::MemorySeatVault::for_dir(&r.dir.path().join("brain"))
+        .get(item)
+        .unwrap()
+        .map(|v| v.as_str().to_owned())
+        .unwrap_or_default()
+}
+
 fn file_contains(path: &std::path::Path, needle: &str) -> bool {
     std::fs::read(path).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
 }
@@ -140,20 +151,18 @@ async fn a_code_signs_the_test_seat_in_binds_this_device_key_and_registers_it() 
     for f in &files {
         assert!(!file_contains(f, &code), "the code was written to {f:?}");
     }
-    // Seat and refresh values live only in the 0600 session file, as after a browser sign-in.
-    let session = r.dir.path().join("brain/session.dat");
-    assert!(file_contains(&session, &seat));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&session).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        let key = std::fs::metadata(r.dir.path().join("brain/device.key"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(key, 0o600);
+    // Seat and refresh values and the device key live only in the keychain, as after a
+    // browser sign-in: never in a file.
+    let session = stored(&r, SESSION_ITEM);
+    assert!(session.contains(&seat));
+    let seed = stored(&r, DEVICE_SEED_ITEM);
+    assert!(!seed.is_empty());
+    for f in &files {
+        for s in [&seat, &r.auth.minted_refresh()[0], &seed] {
+            assert!(!file_contains(f, s), "a secret was written to {f:?}");
+        }
+        let name = f.file_name().unwrap().to_string_lossy();
+        assert!(name != "session.dat" && name != "device.key", "{f:?}");
     }
 
     // Single use: the same code again is refused as a bad code.
@@ -192,10 +201,7 @@ async fn a_test_seat_refreshes_with_a_key_proof_and_keeps_working() {
         .filter(|s| s.path == auth_paths::TOKEN_REFRESH)
         .all(|s| s.status == 200));
     let rots = r.auth.minted_refresh();
-    assert!(file_contains(
-        &r.dir.path().join("brain/session.dat"),
-        rots.last().unwrap()
-    ));
+    assert!(stored(&r, SESSION_ITEM).contains(rots.last().unwrap().as_str()));
     assert!(!r.auth.reuse_detected());
 }
 

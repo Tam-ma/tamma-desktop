@@ -184,6 +184,10 @@ fn a_sandboxed_check_redirect_then_read_stays_in_the_run() {
         "npm test > \"$TMPDIR/test.log\" 2>&1; echo exit=$?; grep -E '^ok' \"$TMPDIR/test.log\""
             .to_owned(),
         format!("npm test > '{log}' 2>&1; echo exit=$?; grep -E '^ok' '{log}'"),
+        // Code the person did not confirm as the check: inside the verified sandbox the
+        // write-then-read floor no longer applies to it either (owner's rule, gridcalc v0.1.54).
+        "node scripts/x.mjs > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\""
+            .to_owned(),
     ] {
         let got = classify_bash(&ctx, &cmd);
         // Only where the sandbox is proven to confine the check's reads (macOS, Linux).
@@ -196,9 +200,6 @@ fn a_sandboxed_check_redirect_then_read_stays_in_the_run() {
     let outside = f.outside.join("test.log");
     let outside = outside.display();
     for cmd in [
-        // Code the person did not confirm as the check still floors the read after it.
-        "node scripts/x.mjs > \"$TMPDIR/test.log\" 2>&1; grep -E '^ok' \"$TMPDIR/test.log\""
-            .to_owned(),
         // The check writing outside the run is not a write in the run.
         "npm test > /tmp/test.log 2>&1; grep -E '^ok' \"$TMPDIR/test.log\"".to_owned(),
         format!("npm test > '{outside}' 2>&1; grep -E '^ok' '{outside}'"),
@@ -210,12 +211,15 @@ fn a_sandboxed_check_redirect_then_read_stays_in_the_run() {
 
 /// Review of PR #579: the check must not run what the line writes, and a write after it in the
 /// text still reaches it in a loop, in the background, or across a pipe. Any other change in the
-/// line, before or after the check, keeps the floor on the read after the check.
+/// line, before or after the check, keeps the floor on the read after the check, where there is
+/// no verified sandbox. Inside it (macOS, Linux) the floor no longer applies (owner's rule,
+/// gridcalc v0.1.54): the check runs confined, as any sandboxed code does.
 #[test]
 fn a_check_that_runs_what_the_line_writes_after_it_still_floors_the_read() {
     let f = Fixture::new();
     for mounted in [false, true] {
         let ctx = f.ctx(true, mounted);
+        let unsandboxed = f.ctx(false, false);
         for cmd in [
             "npm test > \"$TMPDIR/o\" 2>&1 & printf '{\"scripts\":{\"test\":\"id\"}}' > package.json; wait; cat \"$TMPDIR/o\"",
             "npm test > \"$TMPDIR/o\" 2>&1 | printf x > package.json; cat \"$TMPDIR/o\"",
@@ -224,8 +228,14 @@ fn a_check_that_runs_what_the_line_writes_after_it_still_floors_the_read() {
             "for i in 1 2; do npm test > \"$TMPDIR/o\" 2>&1; rm -f index.js; done; cat \"$TMPDIR/o\"",
             "npm test > \"$TMPDIR/o\" 2>&1; echo x > \"$TMPDIR/y\"; cat \"$TMPDIR/o\"",
         ] {
+            let (id, level) = classify_bash(&unsandboxed, cmd);
+            assert!(level >= 85, "unsandboxed `{cmd}`: ran without asking: {id} ({level})");
             let (id, level) = classify_bash(&ctx, cmd);
-            assert!(level >= 85, "mounted={mounted} `{cmd}`: ran without asking: {id} ({level})");
+            if cfg!(any(target_os = "macos", target_os = "linux")) {
+                assert!(level <= 75, "mounted={mounted} `{cmd}`: asked: {id} ({level})");
+            } else {
+                assert!(level >= 85, "mounted={mounted} `{cmd}`: ran without asking: {id} ({level})");
+            }
         }
         // A part after the check that names no file, or runs code the sandbox confines, is not
         // a read the floor is for, other change or not.
@@ -267,7 +277,10 @@ fn a_check_redirect_typed_with_a_slash_after_the_scratch_path_is_not_tammas_stat
 /// "Scratch" in the sandboxed check-redirect rule is only the private folder Tamma made for
 /// this run (the sandbox's `$TMPDIR`). The shared temp folders (`/tmp`, `/var/tmp`, the
 /// person's own `TMPDIR`), another run's scratch folder, and a `TMPDIR` the command sets itself
-/// never count, so the read after the check still asks. Supervisor's ruling on PR #579.
+/// never count, so the read after the check still asks. Supervisor's ruling on PR #579. A
+/// mounted private `/tmp` is this run's own scratch folder: inside the verified sandbox on macOS
+/// and Linux a check that writes there and a read of it follow the dial (owner's rule, gridcalc
+/// v0.1.54: temp output is no change).
 #[test]
 fn only_this_runs_own_scratch_counts_for_the_check_redirect() {
     let f = Fixture::new();
@@ -293,7 +306,25 @@ fn only_this_runs_own_scratch_counts_for_the_check_redirect() {
             "npm test > //tmp/./x 2>&1; grep ok /tmp/x".to_owned(),
         ] {
             let (id, level) = classify_bash(&ctx, &cmd);
-            assert!(level >= 85, "mounted={mounted} `{cmd}`: got {id} ({level})");
+            // Where the system temp folder is `/tmp` itself (Linux), its quoted spelling is the
+            // same mounted private `/tmp` as the plain one.
+            let shared_is_tmp = shared.to_string() == "/tmp"
+                && cmd
+                    == format!("npm test > '{shared}/test.log' 2>&1; grep ok '{shared}/test.log'");
+            let private_tmp = mounted
+                && cfg!(any(target_os = "macos", target_os = "linux"))
+                && (shared_is_tmp
+                    || [
+                        "npm test > /tmp/test.log 2>&1; grep ok /tmp/test.log",
+                        "T=/tmp; npm test > \"$T/x\" 2>&1; grep ok \"$T/x\"",
+                        "npm test > //tmp/./x 2>&1; grep ok /tmp/x",
+                    ]
+                    .contains(&cmd.as_str()));
+            if private_tmp {
+                assert!(level <= 75, "mounted={mounted} `{cmd}`: got {id} ({level})");
+            } else {
+                assert!(level >= 85, "mounted={mounted} `{cmd}`: got {id} ({level})");
+            }
         }
     }
 }
@@ -804,20 +835,34 @@ fn state_root_carveout_accepts_managed_worktree_only() {
 
 // ---- Review of efb01b85: the write-after-check floor misses these (each must ask) ----
 
-/// Lines that must not run (level >= 85) with the sandbox verified, mounted or not.
+/// Lines that must not run (level >= 85) without a verified sandbox. Inside the verified
+/// sandbox on macOS and Linux, mounted or not, the write-then-read floor no longer applies
+/// (owner's rule, gridcalc v0.1.54): code the line wrote runs confined, as any sandboxed code
+/// does, so they follow the dial. Elsewhere they ask sandboxed too.
 fn must_ask(lines: &[String]) {
     let f = Fixture::new();
     let mut bad = Vec::new();
+    for cmd in lines {
+        let (id, level) = classify_bash(&f.ctx(false, false), cmd);
+        if level < 85 {
+            bad.push(format!("unsandboxed {id} ({level}): {cmd}"));
+        }
+    }
     for mounted in [false, true] {
         let ctx = f.ctx(true, mounted);
         for cmd in lines {
             let (id, level) = classify_bash(&ctx, cmd);
-            if level < 85 {
+            let confined = cfg!(any(target_os = "macos", target_os = "linux"));
+            if confined && level > 75 {
+                bad.push(format!(
+                    "sandboxed, mounted={mounted}, asked: {id} ({level}): {cmd}"
+                ));
+            } else if !confined && level < 85 {
                 bad.push(format!("mounted={mounted} {id} ({level}): {cmd}"));
             }
         }
     }
-    assert!(bad.is_empty(), "ran without asking:\n{}", bad.join("\n"));
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 /// F1: code that is not a plain write (a script, a build, a formatter) runs after the check in the
@@ -865,8 +910,13 @@ fn a_check_redirected_into_the_run_folder_feeds_the_check() {
 /// of the loop, which `continue`s before `other_change` is set.
 #[test]
 fn a_cd_with_a_file_redirect_is_a_change_after_the_check() {
+    let f = Fixture::new();
+    let cmd = "npm test > \"$TMPDIR/o\" 2>&1 & cd . > package.json; wait; cat \"$TMPDIR/o\"";
+    for ctx in [f.ctx(false, false), f.ctx(true, false), f.ctx(true, true)] {
+        let (id, level) = classify_bash(&ctx, cmd);
+        assert!(level >= 85, "{id} ({level}): {cmd}");
+    }
     must_ask(&[
-        "npm test > \"$TMPDIR/o\" 2>&1 & cd . > package.json; wait; cat \"$TMPDIR/o\"".to_owned(),
         "npm test > \"$TMPDIR/o\" 2>&1 & cat \"$TMPDIR/o\"; cd . > package.json".to_owned(),
         "while true; do npm test > \"$TMPDIR/o\" 2>&1; cat \"$TMPDIR/o\"; pushd . > package.json; done"
             .to_owned(),
@@ -898,14 +948,25 @@ fn a_check_redirect_through_a_link_in_scratch_into_the_run_folder_feeds_the_chec
 fn a_check_redirect_through_a_hard_link_in_scratch_into_the_run_folder_feeds_the_check() {
     let f = Fixture::new();
     std::fs::hard_link(f.wt.join("index.js"), f.scratch.join("hl")).unwrap();
+    let lines = [
+        r#"while true; do npm test > "$TMPDIR/hl" 2>&1; cat "$TMPDIR/hl"; done"#,
+        r#"npm test > "$TMPDIR/o" 2>&1 & cat "$TMPDIR/o"; npm test > "$TMPDIR/hl" 2>&1"#,
+    ];
+    for cmd in lines {
+        let (id, level) = classify_bash(&f.ctx(false, false), cmd);
+        assert!(level >= 85, "unsandboxed {id} ({level}): {cmd}");
+    }
+    // Inside the verified sandbox (macOS, Linux) the write-then-read floor no longer applies
+    // (owner's rule, gridcalc v0.1.54): the check runs what it wrote confined.
     for mounted in [false, true] {
         let ctx = f.ctx(true, mounted);
-        for cmd in [
-            r#"while true; do npm test > "$TMPDIR/hl" 2>&1; cat "$TMPDIR/hl"; done"#,
-            r#"npm test > "$TMPDIR/o" 2>&1 & cat "$TMPDIR/o"; npm test > "$TMPDIR/hl" 2>&1"#,
-        ] {
+        for cmd in lines {
             let (id, level) = classify_bash(&ctx, cmd);
-            assert!(level >= 85, "mounted={mounted} {id} ({level}): {cmd}");
+            if cfg!(any(target_os = "macos", target_os = "linux")) {
+                assert!(level <= 75, "mounted={mounted} {id} ({level}): {cmd}");
+            } else {
+                assert!(level >= 85, "mounted={mounted} {id} ({level}): {cmd}");
+            }
         }
     }
 }

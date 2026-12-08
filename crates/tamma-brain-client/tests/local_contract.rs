@@ -40,7 +40,13 @@ async fn a_fresh_store_distinguishes_absent_runs_and_absent_signin_attempts() {
 #[tokio::test]
 async fn invalid_installation_ticket_is_refused_before_transport_and_diagnostics_hide_content() {
     let dir = tempfile::tempdir().unwrap();
-    let device = Arc::new(DeviceIdentity::load_or_create(dir.path()).unwrap());
+    let device = Arc::new(
+        DeviceIdentity::load_or_create(
+            dir.path(),
+            &*tamma_brain_client::MemorySeatVault::for_dir(dir.path()),
+        )
+        .unwrap(),
+    );
     let store = Arc::new(BrainStore::open_in_memory().unwrap());
     let brain = RemoteWorkflowBrain::new(
         reqwest::Client::new(),
@@ -133,7 +139,11 @@ async fn reusing_a_rotated_fixture_refresh_invalidates_that_devices_current_valu
         server.url(),
     );
     let dir = tempfile::tempdir().unwrap();
-    let device = DeviceIdentity::load_or_create(dir.path()).unwrap();
+    let device = DeviceIdentity::load_or_create(
+        dir.path(),
+        &*tamma_brain_client::MemorySeatVault::for_dir(dir.path()),
+    )
+    .unwrap();
     let old = portal
         .enroll_test_seat(&server.issue_enrollment_code(), &device, None)
         .await

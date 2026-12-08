@@ -14,7 +14,7 @@ it("writes the fatal start error to stdout and sets the process exit status", as
     await import("../src/main.js");
     expect(process.exitCode).toBe(1);
     expect(out.join("").trim().split("\n").map(s => JSON.parse(s))).toEqual([
-      { type: "ready", protocol: 1, sdkVersion: null },
+      { type: "ready", protocol: 2, sdkVersion: null },
       { type: "error", message: "frame is not valid JSON" },
       { type: "done" },
     ]);

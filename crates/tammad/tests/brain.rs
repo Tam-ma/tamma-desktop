@@ -283,8 +283,9 @@ async fn brain_ipc_free_then_paid_full_run() {
     assert_eq!(st["signed_in"], false);
     assert_eq!(st["device_registered"], false);
     assert_eq!(st["seat_tier"], "free");
-    assert!(st["device_id"].as_str().unwrap().starts_with("dev-"));
-    assert_eq!(st["key_thumbprint"].as_str().unwrap().len(), 43);
+    // Free mode never reads the device key from the keychain: no identity is made yet.
+    assert!(st["device_id"].is_null(), "{st}");
+    assert_eq!(st["keychain_unavailable"], false);
 
     // ── configure validation ─────────────────────────────────────────────────────────────
     let e = c
@@ -313,7 +314,7 @@ async fn brain_ipc_free_then_paid_full_run() {
     assert_eq!(st["brain_url"], mock.url());
     assert_eq!(st["mode"], "free_basic_local");
 
-    // ── sign in (stored 0600, never echoed) ──────────────────────────────────────────────
+    // ── sign in (OS keychain only, never echoed) ─────────────────────────────────────────
     let st = c
         .call(
             "brain.auth.set_session",
@@ -324,11 +325,35 @@ async fn brain_ipc_free_then_paid_full_run() {
     assert_eq!(st["signed_in"], true);
     assert_eq!(st["seat_tier"], "team");
     assert!(!st.to_string().contains(&fixture));
-    #[cfg(unix)]
+    // The sign-in is in the (test binary's in-memory) keychain; no file holds it.
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let meta = std::fs::metadata(home.root.path().join("brain").join("session.dat")).unwrap();
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        use tamma_brain_client::SeatVault as _;
+        let brain_dir = home.root.path().join("brain");
+        let vault = tamma_brain_client::MemorySeatVault::for_dir(&brain_dir);
+        let item = vault
+            .get(tamma_brain_client::seat_vault::SESSION_ITEM)
+            .unwrap()
+            .unwrap();
+        assert!(item.contains(fixture.as_str()));
+        assert!(!brain_dir.join("session.dat").exists());
+        assert!(!brain_dir.join("device.key").exists());
+        let mut stack = vec![home.root.path().to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    assert!(
+                        !bytes
+                            .windows(fixture.len())
+                            .any(|w| w == fixture.as_bytes()),
+                        "the seat is on disk in {}",
+                        path.display()
+                    );
+                }
+            }
+        }
     }
 
     // ── Free mode: run.start fails locally, zero requests reach the Brain ────────────────
@@ -1913,3 +1938,48 @@ async fn with_nobody_to_answer_a_run_without_a_test_command_ends_not_done() {
 
 #[path = "brain/human_answer.rs"]
 mod human_answer;
+
+/// Issues #197 / #298: with the OS keychain locked, signing in fails closed with the daemon's
+/// keychain code (`tamma` exit 14), writes no file, and works once the keychain opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_keychain_fails_sign_in_closed_with_the_keychain_code() {
+    use tamma_brain_client::seat_vault::{DEVICE_SEED_ITEM, SESSION_ITEM};
+    let fixture = ["h.", "e30", ".locked-seat"].concat();
+    let home = Home::new();
+    let vault = Arc::new(tamma_brain_client::MemorySeatVault::new());
+    let mut cfg = home.config();
+    cfg.brain.vault = vault.clone();
+    // Locked from the start (a sign-in once read is kept in memory). The daemon still starts.
+    vault.set_locked(true);
+    let d = tammad::start(cfg).await.unwrap();
+    let mut c = client(&d).await;
+    let st = c
+        .call("brain.configure", json!({"tamma_ai_enabled": true}))
+        .await
+        .unwrap();
+    assert_eq!(st["keychain_unavailable"], true);
+    assert_eq!(st["signed_in"], false);
+    for (method, params) in [
+        ("brain.auth.set_session", json!({"seat_jwt": fixture})),
+        ("brain.auth.clear_session", json!({})),
+    ] {
+        let e = c.call(method, params).await.unwrap_err();
+        assert_eq!(code_of(&e), tammad::CODE_KEYCHAIN_UNAVAILABLE, "{method}");
+        assert!(!format!("{e:?}").contains("locked-seat"));
+    }
+    let brain_dir = home.root.path().join("brain");
+    for name in ["session.dat", "device.key", "device.json"] {
+        assert!(!brain_dir.join(name).exists(), "{name} must not be written");
+    }
+    assert!(!vault.contains(SESSION_ITEM) && !vault.contains(DEVICE_SEED_ITEM));
+
+    vault.set_locked(false);
+    let st = c
+        .call("brain.auth.set_session", json!({"seat_jwt": fixture}))
+        .await
+        .unwrap();
+    assert_eq!(st["signed_in"], true);
+    assert!(vault.contains(SESSION_ITEM));
+    assert!(!brain_dir.join("session.dat").exists());
+    d.shutdown().await;
+}

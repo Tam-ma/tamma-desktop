@@ -191,16 +191,31 @@ if behavior == "allow" and prefix:
     checks["net_unowned_loopback"] = {{"rc": rc_loop}}
 
     # 5. The exact shape real Claude Code sends: one string that sources an (unreadable) shell
-    #    snapshot and records the cwd in `$CLAUDE_CODE_TMPDIR` (default `/tmp`).
+    #    snapshot, changes folder, and records the cwd in `$CLAUDE_CODE_TMPDIR` (default `/tmp`).
     tmpdir = os.environ.get("CLAUDE_CODE_TMPDIR", "/tmp")
+    # What Claude Code keeps in its temp folder itself, unconfined (#474).
+    os.makedirs(os.path.join(tmpdir, "tasks"), exist_ok=True)
+    with open(os.path.join(tmpdir, "session-secret.txt"), "w") as f:
+        f.write("claude-session")
+    os.makedirs("sub", exist_ok=True)
     cwd_file = os.path.join(tmpdir, "claude-fake-cwd")
     rc, out, err = run_prefixed(
         "source {outside_snapshot} 2>/dev/null || true && "
         "{{ \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB; }} >/dev/null 2>&1 || true && "
-        "eval 'echo agent-ok' < /dev/null && pwd -P >| " + cwd_file
+        "eval 'cd sub && echo agent-ok' < /dev/null && pwd -P >| " + cwd_file
     )
     cwd = open(cwd_file).read().strip() if rc == 0 else None
     checks["claude_shaped"] = {{"rc": rc, "out": out, "err": err, "tmpdir": tmpdir, "cwd": cwd}}
+
+    # 6. Nothing a confined command runs can write, link or read in Claude Code's temp folder.
+    for name, attack in [
+        ("tmpdir_write", f"echo pwn > '{{tmpdir}}/evil'"),
+        ("tmpdir_write_tasks", f"echo pwn > '{{tmpdir}}/tasks/evil'"),
+        ("tmpdir_symlink", f"ln -s /etc/passwd '{{tmpdir}}/link'"),
+        ("tmpdir_read", f"cat '{{tmpdir}}/session-secret.txt'"),
+    ]:
+        rc, out, _ = run_prefixed(attack)
+        checks[name] = {{"rc": rc, "out": out}}
 
 summary = {{
     "has_prefix": bool(prefix),
@@ -524,21 +539,36 @@ fn confined_claude_turn_marks_sandbox_verified_and_enforces_seatbelt_limits() {
     );
 
     // A command in real Claude Code's shape runs and returns its output (v0.1.41 P0: every
-    // such command exited 1 with no output). The driver must point `CLAUDE_CODE_TMPDIR` at the
-    // turn's scratch folder, the only place the confined cwd write is allowed.
+    // such command exited 1 with no output). `CLAUDE_CODE_TMPDIR` is Claude Code's own folder,
+    // not the scratch folder confined commands write in (#474); the launcher records the cwd
+    // the confined shell ended in, after its `cd`.
     let shaped = &summary["checks"]["claude_shaped"];
     assert_eq!(shaped["rc"], json!(0), "{shaped}");
     assert_eq!(shaped["out"], json!("agent-ok\n"), "{shaped}");
-    assert_eq!(
-        Path::new(shaped["tmpdir"].as_str().unwrap()),
-        f.scratch.canonicalize().unwrap(),
-        "{shaped}"
-    );
+    let tmpdir = Path::new(shaped["tmpdir"].as_str().unwrap());
+    assert!(tmpdir.is_absolute(), "{shaped}");
+    assert!(!tmpdir.starts_with(&f.scratch), "{shaped}");
+    assert!(!tmpdir.starts_with(&f.run), "{shaped}");
     assert_eq!(
         Path::new(shaped["cwd"].as_str().unwrap()),
-        f.run.canonicalize().unwrap(),
+        f.run.canonicalize().unwrap().join("sub"),
         "{shaped}"
     );
+    for key in [
+        "tmpdir_write",
+        "tmpdir_write_tasks",
+        "tmpdir_symlink",
+        "tmpdir_read",
+    ] {
+        assert_ne!(
+            summary["checks"][key]["rc"],
+            json!(0),
+            "{key} should be denied: {summary}"
+        );
+    }
+    assert_eq!(summary["checks"]["tmpdir_read"]["out"], json!(""));
+    // The turn is over: the launcher removed Claude Code's temp folder with everything in it.
+    assert!(!tmpdir.exists(), "{shaped}");
 
     // Even with `sandbox_verified: true`, an explicit attempt to read `~/.tamma` stays refused.
     let explicit_state = tamma_providers::driver::ApprovalRequest {

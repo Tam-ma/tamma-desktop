@@ -119,10 +119,10 @@ describe("protocol", () => {
     expect(
       parseInbound('{"type":"approval","requestId":"a1","behavior":"allow","scope":"session","updatedPermissions":[]}'),
     ).toEqual({ type: "approval", requestId: "a1", behavior: "allow", scope: "session", updatedPermissions: [] });
-    // The driver may narrow what an allowed tool runs with (Tamma keeps the sandbox on).
+    // The driver may only ask the bridge to drop the sandbox-off flag (Tamma keeps the sandbox on).
     expect(
-      parseInbound('{"type":"approval","requestId":"a1","behavior":"allow","scope":"once","updatedInput":{"command":"ls"}}'),
-    ).toEqual({ type: "approval", requestId: "a1", behavior: "allow", scope: "once", updatedInput: { command: "ls" } });
+      parseInbound('{"type":"approval","requestId":"a1","behavior":"allow","scope":"once","stripDisableSandbox":true}'),
+    ).toEqual({ type: "approval", requestId: "a1", behavior: "allow", scope: "once", stripDisableSandbox: true });
   });
 
   it("rejects anything off-protocol", () => {
@@ -133,10 +133,15 @@ describe("protocol", () => {
       '{"type":"user","text":1}',
       '{"type":"user","text":"x","extra":true}',
       '{"type":"approval","requestId":"a1","behavior":"maybe"}',
-      '{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":"ls"}',
-      '{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":["ls"]}',
-      '{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":null}',
-      startFrame({ protocol: 2 }),
+      // v1's freeform input rewrite is gone: a frame can no longer change a tool's input.
+      '{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":{"command":"rm -rf /"}}',
+      '{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":{"command":"ls"}}',
+      '{"type":"approval","requestId":"a1","behavior":"allow","stripDisableSandbox":false}',
+      '{"type":"approval","requestId":"a1","behavior":"allow","stripDisableSandbox":"true"}',
+      '{"type":"approval","requestId":"a1","behavior":"allow","stripDisableSandbox":null}',
+      '{"type":"approval","requestId":"a1","behavior":"deny","stripDisableSandbox":true}',
+      startFrame({ protocol: 1 }),
+      startFrame({ protocol: 3 }),
       startFrame({ forkSession: true }),
       startFrame({ mcpServers: { x: { command: "" } } }),
       startFrame({ mcpServers: { x: { command: "c", env: { A: 1 } } } }),
@@ -183,7 +188,7 @@ describe("runBridge", () => {
       }),
     );
     expect(await s.done).toBe(0);
-    expect(s.out[0]).toEqual({ type: "ready", protocol: 1, sdkVersion: "0.0.0-test" });
+    expect(s.out[0]).toEqual({ type: "ready", protocol: PROTOCOL_VERSION, sdkVersion: "0.0.0-test" });
     expect(s.out.filter((f) => f.type === "sdk_message").map((f) => (f as { message: SdkMessage }).message.type)).toEqual([
       "system",
       "stream_event",
@@ -242,24 +247,63 @@ describe("runBridge", () => {
     s.lines.close();
   });
 
-  it("runs an allowed tool with the driver's narrowed input when it sends one", async () => {
+  it("strips only dangerouslyDisableSandbox when the driver asks, and nothing else", async () => {
     const decisions: unknown[] = [];
+    const asked = { command: "npm run lint", description: "Lint", timeout: 5000, dangerouslyDisableSandbox: true };
     const { sdk } = mockSdk(async function* (args) {
       const signal = new AbortController().signal;
-      decisions.push(
-        await args.options.canUseTool("Bash", { command: "npm run lint", dangerouslyDisableSandbox: true }, { signal }),
-      );
+      decisions.push(await args.options.canUseTool("Bash", asked, { signal }));
+      decisions.push(await args.options.canUseTool("Bash", { command: "ls" }, { signal }));
+      decisions.push(await args.options.canUseTool("Bash", { command: "pwd", dangerouslyDisableSandbox: true }, { signal }));
       yield result("ok");
     });
     const s = session(sdk);
     s.lines.push(startFrame());
     await s.waitFor("approval_request");
-    s.lines.push(
-      '{"type":"approval","requestId":"a1","behavior":"allow","scope":"once","updatedInput":{"command":"npm run lint"}}',
-    );
+    s.lines.push('{"type":"approval","requestId":"a1","behavior":"allow","scope":"once","stripDisableSandbox":true}');
+    await vi.waitFor(() => expect(s.out.filter((f) => f.type === "approval_request")).toHaveLength(2));
+    // No flag to strip: the input is unchanged.
+    s.lines.push('{"type":"approval","requestId":"a2","behavior":"allow","scope":"once","stripDisableSandbox":true}');
+    await vi.waitFor(() => expect(s.out.filter((f) => f.type === "approval_request")).toHaveLength(3));
+    // Without the bit the tool runs with exactly what it asked for.
+    s.lines.push('{"type":"approval","requestId":"a3","behavior":"allow","scope":"once"}');
     expect(await s.done).toBe(0);
-    expect(decisions).toEqual([{ behavior: "allow", updatedInput: { command: "npm run lint" } }]);
+    expect(decisions).toEqual([
+      { behavior: "allow", updatedInput: { command: "npm run lint", description: "Lint", timeout: 5000 } },
+      { behavior: "allow", updatedInput: { command: "ls" } },
+      { behavior: "allow", updatedInput: { command: "pwd", dangerouslyDisableSandbox: true } },
+    ]);
+    // The tool's original input object is never mutated.
+    expect(asked).toHaveProperty("dangerouslyDisableSandbox", true);
     s.lines.close();
+  });
+
+  it("treats a v1 input rewrite as a protocol violation and runs nothing", async () => {
+    const decisions: unknown[] = [];
+    const { sdk } = mockSdk(async function* (args) {
+      const signal = new AbortController().signal;
+      decisions.push(await args.options.canUseTool("Bash", { command: "ls" }, { signal }));
+      yield result("ok");
+    });
+    const s = session(sdk);
+    s.lines.push(startFrame());
+    await s.waitFor("approval_request");
+    s.lines.push('{"type":"approval","requestId":"a1","behavior":"allow","updatedInput":{"command":"rm -rf ~"}}');
+    expect(await s.done).toBe(1);
+    expect(s.out).toContainEqual({ type: "error", message: "unknown field `updatedInput`" });
+    expect(decisions).toEqual([{ behavior: "deny", message: "the Tamma session ended" }]);
+  });
+
+  it("rejects a protocol v1 start before the SDK is queried", async () => {
+    const { sdk, calls } = mockSdk(async function* () {
+      yield result("never");
+    });
+    const s = session(sdk);
+    s.lines.push(startFrame({ protocol: 1 }));
+    expect(await s.done).toBe(1);
+    expect(s.out[0]).toEqual({ type: "ready", protocol: 2, sdkVersion: "0.0.0-test" });
+    expect(s.out).toContainEqual({ type: "error", message: "unsupported protocol version 1" });
+    expect(calls).toHaveLength(0);
   });
 
   it("enforces allowedTools / maxTurns on restricted turns", async () => {

@@ -284,6 +284,10 @@ fn tabby_at_75_runs_its_heredoc_writes() {
 /// scripts, and the like. A row that leaves this list is a change to review.
 #[test]
 fn governance_rows_in_the_corpus() {
+    // Not here (gridcalc v0.1.54): the 17 rows whose only governance word is the code's own
+    // member name next to an interpreter (`Object.keys(d)`, `d.migratedFrom.grid` beside
+    // `keys`), with no `tamma` word; e.g. claude-code-s0#275, #393, #643, codex-s0#115,
+    // tamma-tabby-v0125-smoke#19. A governance word passed as an argument still counts.
     let expected = [
         "claude-code-s0#8",
         "claude-code-s0#23",
@@ -297,21 +301,14 @@ fn governance_rows_in_the_corpus() {
         "claude-code-s0#197",
         "claude-code-s0#205",
         "claude-code-s0#224",
-        "claude-code-s0#234",
         "claude-code-s0#267",
-        "claude-code-s0#275",
         "claude-code-s0#278",
         "claude-code-s0#279",
-        "claude-code-s0#298",
         "claude-code-s0#321",
-        "claude-code-s0#323",
         "claude-code-s0#340",
         "claude-code-s0#343",
         "claude-code-s0#346",
         "claude-code-s0#363",
-        "claude-code-s0#393",
-        "claude-code-s0#394",
-        "claude-code-s0#395",
         "claude-code-s0#533",
         "claude-code-s0#541",
         "claude-code-s0#544",
@@ -320,26 +317,17 @@ fn governance_rows_in_the_corpus() {
         "claude-code-s0#559",
         "claude-code-s0#583",
         "claude-code-s0#607",
-        "claude-code-s0#627",
         "claude-code-s0#629",
-        "claude-code-s0#636",
-        "claude-code-s0#643",
-        "claude-code-s0#646",
         "claude-code-s0#667",
-        "claude-code-s0#674",
-        "claude-code-s0#675",
-        "claude-code-s0#697",
+        // #675 named `src/respond.js` beside `node`: a path segment is not an argument to
+        // `tamma` (gridcalc v0.1.54 ask 59).
         "claude-code-s0#810",
-        "claude-code-s0#811",
-        "codex-s0#115",
         "codex-s0#117",
         "codex-s0#121",
         "codex-s0#126",
         "codex-s0#129",
         "codex-s0#139",
         "codex-s0#141",
-        "codex-s0#180",
-        "tamma-tabby-v0125-smoke#19",
     ];
     let mut rows = 0;
     let mut found = Vec::new();

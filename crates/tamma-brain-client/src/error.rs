@@ -10,6 +10,10 @@ pub const ENTITLEMENT_REQUIRED: &str = "ENTITLEMENT.TAMMA_AI_REQUIRED";
 /// (`TAMMA_BORROWED_SEAT=1`).
 pub const BORROWED_SEAT: &str = "BRAIN.BORROWED_SEAT";
 
+/// Stable code for a locked or unavailable OS keychain (the seat sign-in and the device key
+/// live only there).
+pub const KEYCHAIN_UNAVAILABLE: &str = "BRAIN.KEYCHAIN_UNAVAILABLE";
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum BrainClientError {
     /// Tamma AI is OFF locally: refused before any network I/O.
@@ -63,6 +67,10 @@ pub enum BrainClientError {
     /// network I/O or local change.
     #[error("This app is using another computer's Tamma AI sign-in, so it can't sign in, sign out, unlink or disconnect GitHub.")]
     BorrowedSeat,
+    /// The OS keychain, the only place the seat sign-in and the device key are kept, is
+    /// locked or unavailable. Nothing is written to a file instead.
+    #[error("the OS keychain is locked or unavailable: Tamma AI keeps its sign-in and device key only there; unlock it and try again")]
+    KeychainUnavailable,
 }
 
 impl BrainClientError {
@@ -93,6 +101,7 @@ impl BrainClientError {
             BrainClientError::WaitExpired => "BRAIN.WAIT_EXPIRED".to_owned(),
             BrainClientError::Cancelled => "BRAIN.CANCELLED".to_owned(),
             BrainClientError::BorrowedSeat => BORROWED_SEAT.to_owned(),
+            BrainClientError::KeychainUnavailable => KEYCHAIN_UNAVAILABLE.to_owned(),
         }
     }
 
