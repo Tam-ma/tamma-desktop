@@ -2947,9 +2947,6 @@ fn path_rule_matches(
         };
         plat_path::below(path, &root).map(|p| plat_path::fold(&p))
     };
-    let rel_to_run = relative_to(ctx.run_root.as_deref());
-    let rel_to_project = relative_to(ctx.project_root.as_deref());
-
     let mut pat = plat_path::fold(&pattern.trim().replace('\\', "/"));
 
     // Expand `${run.scratch}` / `${project.root}`.
@@ -3028,11 +3025,14 @@ fn path_rule_matches(
     }
 
     // Relative pattern: test against relative paths (run_root / project_root) and raw path.
+    // Worked out only here: every other kind of pattern has returned above.
+    let rel_to_run = relative_to(ctx.run_root.as_deref());
     if let Some(ref rel) = rel_to_run {
         if path_glob_match(&pat, rel) {
             return true;
         }
     }
+    let rel_to_project = relative_to(ctx.project_root.as_deref());
     if let Some(ref rel) = rel_to_project {
         if path_glob_match(&pat, rel) {
             return true;
@@ -8285,7 +8285,9 @@ fn classify_bash_within(
                         expanded_raw: dir.to_string_lossy().into_owned(),
                     };
                     infer_path_scope(&rp, &current_ctx) == Some("run")
-                        && super::host_disk::read_dir(dir).is_ok()
+                        && tamma_core::paths::looked_once("listable", dir, || {
+                            super::host_disk::read_dir(dir).is_ok()
+                        })
                 });
             // The line's first part is a `cd` the reader found sure to run and succeed (a folder
             // that is there and can be entered, outside any branch, loop or function): nothing
@@ -20591,6 +20593,19 @@ fn glob_match_slice(p: &[char], t: &[char]) -> bool {
 
 /// Path-aware glob matcher supporting `**` (zero or more path segments) and `*` (within segment).
 fn path_glob_match(pattern: &str, path: &str) -> bool {
+    // The pattern's whole segments before its first wildcard (`*`, `[`; `**` among them) are
+    // matched exactly, from the start: a path that does not begin with them cannot match. Most
+    // rules are rejected here, without splitting either side (each approval checks every path
+    // against every rule, on every pass).
+    let literal = match pattern.find(['*', '[']) {
+        None => return pattern == path && !path_exceeds_shape_bounds(path),
+        Some(at) => pattern[..at]
+            .rfind('/')
+            .map_or("", |slash| &pattern[..slash]),
+    };
+    if !path.starts_with(literal) {
+        return false;
+    }
     if path_exceeds_shape_bounds(path) {
         return false;
     }
@@ -20614,6 +20629,73 @@ fn path_segs_match(p: &[&str], t: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The early rejection changes no answer: every pair agrees with the plain segment match.
+    #[test]
+    fn path_glob_match_agrees_with_the_segment_match() {
+        let plain = |pattern: &str, path: &str| {
+            !super::path_exceeds_shape_bounds(path)
+                && super::path_segs_match(
+                    &pattern.split('/').collect::<Vec<_>>(),
+                    &path.split('/').collect::<Vec<_>>(),
+                )
+        };
+        let patterns = [
+            "",
+            "/",
+            "/a",
+            "/a/",
+            "/a/b",
+            "/a/**",
+            "/a/**/b",
+            "**",
+            "**/x",
+            "a/**/b",
+            "/a/*",
+            "/a/b*",
+            "/a/*/c",
+            "/a/[0-9]x/*",
+            "/a/[abc]",
+            "[abc]",
+            "/a/b/**/c/*.js",
+            "~/.ssh/**",
+            "/etc/*",
+            "a/b",
+            "/a/**/**",
+            "/ab/**",
+        ];
+        let paths = [
+            "",
+            "/",
+            "/a",
+            "/a/",
+            "/a/b",
+            "/a/b/c",
+            "/a/x/b",
+            "/ab",
+            "/ab/c",
+            "a/b",
+            "a/x/y/b",
+            "/a/5x/z",
+            "/a/[abc]",
+            "[abc]",
+            "/a/b/q/c/x.js",
+            "~/.ssh/id",
+            "/etc/passwd",
+            "x",
+            "/a/bb",
+            "/a//b",
+        ];
+        for pattern in patterns {
+            for path in paths {
+                assert_eq!(
+                    super::path_glob_match(pattern, path),
+                    plain(pattern, path),
+                    "{pattern:?} {path:?}"
+                );
+            }
+        }
+    }
+
     /// A process substitution's pipe is no path in the flat text; one the line spells is kept.
     #[test]
     fn shell_flat_text_writes_a_process_pipe_as_no_file() {

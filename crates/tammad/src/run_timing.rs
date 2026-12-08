@@ -250,7 +250,7 @@ pub struct Phase {
     /// How long asking turns waited on the Orchestrator's model in this phase, whatever it
     /// answered (`routing.judge.delayMs`): the LLM path's delay, apart from the rules' own.
     pub llm_judge_ms: u64,
-    /// Automatic answers (no person) that took longer than the accepted delay (100 ms, the
+    /// Automatic answers (no person) that took longer than the accepted delay (10 ms, the
     /// audit's `delayMs`): each is a defect.
     pub slow_auto_approvals: u32,
     pub steps: Vec<Step>,

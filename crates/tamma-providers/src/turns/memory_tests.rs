@@ -616,10 +616,10 @@ impl DecisionEngine for BusyModel {
     }
 }
 
-/// A generous bound for an answer that should take well under the 100 ms budget, so the check
+/// A generous bound for an answer that should take well under the 10 ms budget, so the check
 /// stays stable on a loaded CI machine running a debug build (each classification there can
 /// take ~100 ms). It still fails an answer that waited on the busy model (10 s) or a person.
-/// The budget itself is enforced by recording: an answer over 100 ms says `slow_auto_approval`.
+/// The budget itself is enforced by recording: an answer over it says `slow_auto_approval`.
 const QUICK: Duration = Duration::from_secs(5);
 
 fn wait_until(what: &str, done: impl Fn() -> bool) {
@@ -669,7 +669,11 @@ fn a_remembered_answer_calls_no_model_and_is_quick() {
             .as_u64()
             .expect("an automated answer records its delay");
         assert!(ms < 5000, "{a}");
-        assert_eq!(a.get("delayReason").is_some(), ms > 100, "{a}");
+        assert_eq!(
+            a.get("delayReason").is_some(),
+            ms > tamma_decide::decision::AUTO_APPROVAL_BUDGET_MS,
+            "{a}"
+        );
     }
 }
 

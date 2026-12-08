@@ -4584,37 +4584,19 @@ fn git_preflight_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32
 /// probes can NEVER execute a repository-configured clean/process/smudge filter.
 /// Returns `None` (fail closed) if Git config cannot be inspected.
 fn configured_filter_disable_args(cwd: &Path) -> Option<Vec<String>> {
-    let (code, stdout) = git_preflight_output(
-        cwd,
-        &[
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "config",
-            "--includes",
-            "--null",
-            "--get-regexp",
-            r"^filter\..*\.(clean|process|smudge)$",
-        ],
-        &[0, 1],
-    )?;
-    if code == 1 {
-        return Some(Vec::new());
-    }
+    // `^filter\..*\.(clean|process|smudge)$`, read as the preflight probes read git's config.
+    let entries = git_config::entries(cwd, true)?;
     let mut names: BTreeSet<String> = BTreeSet::new();
-    for entry in stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        let entry = std::str::from_utf8(entry).ok()?;
-        let (key, _) = entry.split_once('\n').unwrap_or((entry, ""));
-        if let Some(rest) = key.strip_prefix("filter.") {
-            if let Some(name) = rest
-                .strip_suffix(".clean")
-                .or_else(|| rest.strip_suffix(".process"))
-                .or_else(|| rest.strip_suffix(".smudge"))
-            {
-                if !name.is_empty() {
-                    names.insert(name.to_owned());
-                }
-            }
+    for e in entries.iter() {
+        let Some(rest) = e.key.strip_prefix(b"filter.") else {
+            continue;
+        };
+        let name = rest
+            .strip_suffix(b".clean")
+            .or_else(|| rest.strip_suffix(b".process"))
+            .or_else(|| rest.strip_suffix(b".smudge"));
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            names.insert(std::str::from_utf8(name).ok()?.to_owned());
         }
     }
     let mut disable = Vec::with_capacity(names.len() * 8);
@@ -4650,7 +4632,11 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         config_program: true,
         fsmonitor_enabled: true,
     };
-    let Some(config_program) = repo_config_programs(cwd) else {
+    // Every setting git reads here, read once for all three questions below.
+    let Some(entries) = git_config::entries(cwd, false) else {
+        return unknown;
+    };
+    let Some(config_program) = repo_config_programs(&entries) else {
         return unknown;
     };
     let mut found = GitPrograms {
@@ -4659,38 +4645,17 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         config_program,
         fsmonitor_enabled: false,
     };
-    let Some((code, stdout)) = git_output(
-        cwd,
-        &[
-            "config",
-            "--includes",
-            "--show-scope",
-            "--null",
-            "--get-regexp",
-            r"^(diff|filter)\.|^core\.fsmonitor$",
-        ],
-        &[0, 1],
-    ) else {
-        return unknown;
-    };
-    if code == 1 {
-        // None of these settings.
-        return found;
-    }
     let mut filters = Vec::new();
-    // Each entry is `scope\0key\nvalue\0` (or `scope\0key\0` with no value): a name can't
-    // hide behind a blank. Git gives the section and the name in lower case, a driver's name
-    // as written.
-    let mut fields = stdout.split(|b| *b == 0);
-    while let Some(scope) = fields.next() {
-        if scope.is_empty() {
-            continue;
-        }
-        let Some(Ok(entry)) = fields.next().map(std::str::from_utf8) else {
+    // `^(diff|filter)\.|^core\.fsmonitor$`, in git's order. Git gives the section and the
+    // name in lower case, a driver's name as written; a name can't hide behind a blank.
+    for e in entries.iter().filter(|e| {
+        e.key.starts_with(b"diff.") || e.key.starts_with(b"filter.") || e.key == b"core.fsmonitor"
+    }) {
+        let (Ok(key), Ok(value)) = (std::str::from_utf8(&e.key), std::str::from_utf8(&e.value))
+        else {
             return unknown;
         };
-        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-        if cfg!(windows) && git_for_windows_default(scope, key, value) {
+        if cfg!(windows) && git_for_windows_default(e.scope.as_bytes(), key, value) {
             continue;
         }
         if key.starts_with("diff.") {
@@ -4738,32 +4703,41 @@ fn git_for_windows_default(scope: &[u8], key: &str, value: &str) -> bool {
 /// names a program git may start for a command that changes the repository or talks to a
 /// remote ([`names_program`]). The person's global and system config, and Tamma's own
 /// environment, are theirs. `None` when git can't tell.
-fn repo_config_programs(cwd: &Path) -> Option<bool> {
-    let (code, stdout) = git_output(
-        cwd,
-        &[
-            "config",
-            "--includes",
-            "--show-scope",
-            "--null",
-            "--get-regexp",
-            r"^(merge|gpg|credential|remote|protocol|difftool|mergetool|trailer|sendemail|uploadpack|ssh|sequence)\.|^core\.(sshcommand|editor|askpass|gitproxy|alternaterefscommand|hookspath)$",
-        ],
-        &[0, 1],
-    )?;
-    if code == 1 {
-        return Some(false);
-    }
-    // Each entry is `scope\0key\nvalue\0`.
-    let mut fields = stdout.split(|b| *b == 0);
+fn repo_config_programs(entries: &[git_config::Entry]) -> Option<bool> {
+    const SECTIONS: &[&[u8]] = &[
+        b"merge",
+        b"gpg",
+        b"credential",
+        b"remote",
+        b"protocol",
+        b"difftool",
+        b"mergetool",
+        b"trailer",
+        b"sendemail",
+        b"uploadpack",
+        b"ssh",
+        b"sequence",
+    ];
+    const CORE: &[&[u8]] = &[
+        b"core.sshcommand",
+        b"core.editor",
+        b"core.askpass",
+        b"core.gitproxy",
+        b"core.alternaterefscommand",
+        b"core.hookspath",
+    ];
+    // `^(merge|gpg|...|sequence)\.|^core\.(sshcommand|...|hookspath)$`
+    let matches = |key: &[u8]| {
+        CORE.contains(&key)
+            || SECTIONS
+                .iter()
+                .any(|s| key.strip_prefix(*s).is_some_and(|r| r.starts_with(b".")))
+    };
     let mut named = false;
-    while let Some(scope) = fields.next() {
-        if scope.is_empty() {
-            continue;
-        }
-        let entry = std::str::from_utf8(fields.next()?).ok()?;
-        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-        if matches!(scope, b"local" | b"worktree") {
+    for e in entries.iter().filter(|e| matches(&e.key)) {
+        let key = std::str::from_utf8(&e.key).ok()?;
+        let value = std::str::from_utf8(&e.value).ok()?;
+        if matches!(&*e.scope, "local" | "worktree") {
             named |= names_program(key, value.trim());
         }
     }
@@ -10101,6 +10075,8 @@ mod heredoc_data_353 {
         assert!(command_list("cat a", false).is_none());
     }
 }
+
+pub(crate) mod git_config;
 
 #[cfg(all(test, unix))]
 mod mounted_path_tests;
