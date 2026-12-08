@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use common::*;
 use serde_json::{json, Value};
+use tamma_brain_client::seat_vault::{DEVICE_SEED_ITEM, SESSION_ITEM};
+use tamma_brain_client::SeatVault as _;
 use tamma_connectors::http::HttpResponse;
 use tamma_connectors::testing::Scripted;
 use tamma_connectors::vault::{MemoryVault, SecretRef, SecretVault};
@@ -49,6 +51,13 @@ const ANSWERING: [&[&str]; 3] = [
 
 /// `tamma unattended …` with `HOME` pointed at `fake_home` (so the default `~/.tamma` is a
 /// throwaway folder) and `--home` only when given.
+/// The in-process daemon's stand-in keychain for the folder's seat sign-in and device key.
+fn seat_vault(home: &Path) -> Arc<tamma_brain_client::MemorySeatVault> {
+    tamma_brain_client::MemorySeatVault::for_dir(
+        &std::fs::canonicalize(home).unwrap().join("brain"),
+    )
+}
+
 fn cmd(fake_home: &Path, home: Option<&Path>, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_tamma"));
     c.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
@@ -503,8 +512,10 @@ async fn a_fresh_marked_folder_is_set_up_without_desktop_and_leaks_nothing() {
         0,
     );
     assert_eq!(v["seat_tier"], "free");
-    // Stored where Desktop's own sign-in keeps it.
-    assert!(home.join("brain").join("session.dat").is_file());
+    // Stored where Desktop's own sign-in keeps it: the keychain (in memory in a test binary),
+    // never a file.
+    assert!(seat_vault(&home).contains(SESSION_ITEM));
+    assert!(!home.join("brain").join("session.dat").exists());
     // A token that is not a seat token is a bad token.
     step(
         run(
@@ -615,7 +626,7 @@ async fn a_fresh_marked_folder_is_set_up_without_desktop_and_leaks_nothing() {
     }
     daemon.shutdown().await;
 
-    // Nothing secret in any output, log, event or file — the seat only in the session file
+    // Nothing secret in any output, log, event or file — the seat only in the keychain item
     // Desktop's sign-in also writes.
     let mut files = Vec::new();
     files_under(&home, &mut files);
@@ -624,22 +635,17 @@ async fn a_fresh_marked_folder_is_set_up_without_desktop_and_leaks_nothing() {
         std::fs::metadata(&log).unwrap().len() > 0,
         "the daemon log must have captured something"
     );
-    let session = home.join("brain").join("session.dat");
     let seats = [paid_seat, free_seat];
-    // Positive control: the scan finds a secret where one is meant to be.
-    let stored = std::fs::read(&session).unwrap();
-    assert!(stored
-        .windows(free_seat.len())
-        .any(|w| w == free_seat.as_bytes()));
+    // Positive control: the secret is where it is meant to be.
+    let stored = seat_vault(&home).get(SESSION_ITEM).unwrap().unwrap();
+    assert!(stored.contains(free_seat));
+    assert!(!home.join("brain").join("session.dat").exists());
     // Messages name the secret by its position only, never its value.
     for (n, secret) in keys.iter().chain(&argv_secrets).chain(&seats).enumerate() {
         for out in &outputs {
             assert!(!out.contains(secret), "secret #{n} leaked to CLI output");
         }
         for file in &files {
-            if *file == session && seats.contains(secret) {
-                continue;
-            }
             let bytes = std::fs::read(file).unwrap();
             assert!(
                 !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
@@ -1572,7 +1578,11 @@ async fn a_test_seat_enrolls_with_a_one_time_code_from_a_file_or_stdin() {
     assert_eq!(v["signed_in"], true, "{v}");
     assert_eq!(v["seat_tier"], "pro", "{v}");
     assert!(!text(&out).contains(&code));
-    assert!(home.join("brain").join("session.dat").is_file());
+    assert!(seat_vault(&home).contains(SESSION_ITEM));
+    assert!(seat_vault(&home).contains(DEVICE_SEED_ITEM));
+    for name in ["session.dat", "device.key"] {
+        assert!(!home.join("brain").join(name).exists(), "{name}");
+    }
 
     // The same code again, from stdin: used up, so a bad secret.
     let out = run(

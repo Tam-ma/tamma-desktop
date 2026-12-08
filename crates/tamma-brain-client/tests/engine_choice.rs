@@ -558,8 +558,8 @@ async fn disabling_tamma_ai_mid_lite_registration_skips_the_second_full_post() {
     let svc = Arc::new(
         BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap(),
     );
-    let device_id = svc.device().device_id().to_owned();
-    let thumb = svc.device().thumbprint();
+    let device_id = svc.device().unwrap().device_id().to_owned();
+    let thumb = svc.device().unwrap().thumbprint();
     let server_paths = seen_paths.clone();
     let server = tokio::spawn(async move {
         let mut arrived = Some(lite_arrived_tx);

@@ -10,7 +10,9 @@
 //!
 //! Modules:
 //! * [`protocol`] — exact v1 wire DTOs.
-//! * [`device`] — Ed25519 device identity, DPoP proofs and the `0600` seat session file.
+//! * [`device`] — Ed25519 device identity, DPoP proofs and the stored seat sign-in.
+//! * [`seat_vault`] — the OS keychain store for the seat sign-in and the device private key
+//!   (never a file).
 //! * [`auth_flow`] — one-click browser sign-in (RFC 8628 device flow) and silent seat refresh.
 //! * [`engine`] — which engine (full Brain or Lite) a seat's runs use, and its paths.
 //! * [`client`] — pooled HTTP/2 client with TLS enforcement and typed errors.
@@ -42,6 +44,7 @@ pub mod protocol;
 pub mod requirements;
 pub mod scrub;
 pub mod seat_refresh;
+pub mod seat_vault;
 pub mod service;
 pub mod store;
 pub mod triage;
@@ -58,9 +61,12 @@ pub use driver::{
     RunOutcome, StepContext,
 };
 pub use engine::{token_engine, Engine, Route};
-pub use error::{BrainClientError, BrainResult, BORROWED_SEAT, ENTITLEMENT_REQUIRED};
+pub use error::{
+    BrainClientError, BrainResult, BORROWED_SEAT, ENTITLEMENT_REQUIRED, KEYCHAIN_UNAVAILABLE,
+};
 pub use github_app::{GithubApp, GithubAppConfig, GithubHost, LocalRepo};
 pub use oidc::{IssuerVault, MemoryVault, NoVault};
+pub use seat_vault::{MemorySeatVault, NoSeatVault, SeatVault};
 pub use service::{
     borrowed_seat_value, BrainConfig, BrainService, ConfigureParams, EnrollTestSeatParams,
     LoginIdParams, LoginStartParams, RegisterParams, RevokeParams, RunEventsParams, RunIdParams,
