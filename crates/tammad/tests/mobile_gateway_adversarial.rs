@@ -2631,13 +2631,9 @@ async fn two_phones_are_isolated_on_lan() {
     // One socket owns one session: opening B's session on A's socket closes A's.
     let mut sb2 = wire_session(&mut wa, &bundle, &b, now).await.unwrap();
     let listed = cmd(&mut wa, &mut sb2, "device.list", json!({}), now).await["result"].clone();
-    let active: u64 = listed["devices"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d["activeSessions"].as_u64().unwrap())
-        .sum();
-    assert_eq!(active, 1);
+    // A phone's `device.list` carries only its named fields; session counts stay local.
+    assert!(listed["devices"][0].get("activeSessions").is_none());
+    assert_eq!(h.sessions().await, 1);
     assert_eq!(
         cmd(&mut wa, &mut sb2, "remote.ping", json!({}), now).await["result"]["ok"],
         true

@@ -27,6 +27,7 @@ import {
   type CompletionVerdict,
   type ReadyToMerge,
   type DecisionOption,
+  type FailoverEntry,
   type FailoverReason,
   type LawhDecision,
   type OrcItem,
@@ -122,6 +123,8 @@ export const PROJECTED_TYPES = [
   "PROVIDER.QUOTA.UPDATED",
   "PROVIDER.QUOTA.EXHAUSTED",
   "PROVIDER.FAILOVER.SWITCHED",
+  "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+  "CONTEXT_HANDOFF.PREPARE.SUCCEEDED",
   "PROVIDER.QUOTA.RECOVERED",
   "PROVIDER.LIMIT.NOTICE",
   "LAWH.DECISION.PUBLISHED",
@@ -202,6 +205,11 @@ export function seqGreater(a: string, b: string): boolean {
 const START_FAILURES = new Map<string, { label: MessageKey; detail: MessageKey }>([
   ["ORC.START.BAD_ARGUMENTS", { label: "chat.startRefused.label", detail: "chat.startRefused.detail" }],
   ["ORC.START.NO_FOLDER", { label: "chat.startNoFolder.label", detail: "chat.startNoFolder.detail" }],
+]);
+
+/** A start Tamma's turn did not make for a reason other than the person's settings (#529). */
+const START_REFUSALS = new Map<string, { label: MessageKey; detail: MessageKey }>([
+  ["WORKFLOW.START.REQUIREMENTS_OPEN", { label: "chat.startRequirementsOpen.label", detail: "chat.startRequirementsOpen.detail" }],
 ]);
 
 /** Why a turn that meant to start work ended with none started and none waiting on you. */
@@ -1031,9 +1039,43 @@ function setStatus(state: DaemonState, id: string, status: AccountStatus): void 
   if (a) a.status = status;
 }
 
-function failover(state: DaemonState, ev: StoredEvent, from: string, to: string, reason: FailoverReason, task: string): void {
+/** Events recorded for one switch land within this of each other. */
+const SAME_SWITCH_MS = 60_000;
+
+/** The newest recorded switch that `match` accepts. */
+function latestFailover(state: DaemonState, match: (f: FailoverEntry) => boolean): FailoverEntry | undefined {
+  for (let i = state.failover.length - 1; i >= 0; i -= 1) {
+    const f = state.failover[i]!;
+    if (match(f)) return f;
+  }
+  return undefined;
+}
+
+/** The id of the work an event names, from its payload or its tag. */
+function eventWorkflow(ev: StoredEvent): string | undefined {
+  return (ev.payload ? str(ev.payload, "workflowId") : null) ?? tag(ev, "workflowId") ?? undefined;
+}
+
+/**
+ * Records one account switch. `quota` marks the two records of one quota switch
+ * (`PROVIDER_FAILOVER.QUOTA.FELL_BACK` and `PROVIDER.QUOTA.EXHAUSTED` with `to`, in either
+ * order): the second joins the first, so one switch is one entry, and keeps the more
+ * specific reason (an accepted offer or a nearly-used-up move over "ran out").
+ */
+function failover(state: DaemonState, ev: StoredEvent, from: string, to: string, reason: FailoverReason, task: string, quota = false): void {
   if (state.failover.some((f) => f.id === ev.event_id)) return;
-  state.failover.push({ id: ev.event_id, at: at(ev), from, to, reason, task });
+  const when = at(ev);
+  const workflowId = eventWorkflow(ev);
+  if (quota) {
+    // Only the latest switch of the same work (both naming none counts as the same).
+    const last = latestFailover(state, (f) => f.workflowId === workflowId);
+    if (last && last.from === from && last.to === to && Math.abs(last.at - when) <= SAME_SWITCH_MS) {
+      if (last.reason === "exhausted" && reason !== "exhausted") last.reason = reason;
+      if (!last.task && task) last.task = task;
+      return;
+    }
+  }
+  state.failover.push({ id: ev.event_id, at: when, from, to, reason, task, ...(workflowId ? { workflowId } : {}) });
   if (state.failover.length > 200) state.failover.splice(0, state.failover.length - 200);
 }
 
@@ -1187,8 +1229,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const flowLabel = plainFlowKind(str(p, "flowKind")) ?? plainFlowTitle(str(p, "flowTitle"));
       // A start refused for its argument shape, or for a missing project folder, says what it
       // means by its closed code; every other failure keeps the general card.
+      // A start refused because the thread's requirements run is still open is no settings block.
       const startCard = ev.type === "ORC.TOOL.FAILED" && p["tool"] === "workflow.start"
-        ? START_FAILURES.get(String(p["code"])) : undefined;
+        ? START_FAILURES.get(String(p["code"]))
+        : ev.type === "ORC.TOOL.DENIED" ? START_REFUSALS.get(String(p["code"])) : undefined;
       if (startCard) {
         pushThread(state, projectId, {
           kind: "activity", id: ev.event_id, at: at(ev), label: i18n.t(startCard.label), projectId,
@@ -1593,9 +1637,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!id) return;
       upsertAccount(state, { ...p, status: "exhausted" });
       const to = str(p, "to");
-      if (to) {
+      if (to && to !== id) {
         setStatus(state, to, "active");
-        failover(state, ev, id, to, "exhausted", str(p, "task") ?? "");
+        failover(state, ev, id, to, "exhausted", str(p, "task") ?? "", true);
       }
       syncQuotaPill(state);
       return;
@@ -1608,6 +1652,38 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       setStatus(state, to, "active");
       failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error"] as const) ?? "manual", str(p, "task") ?? "");
       syncQuotaPill(state);
+      return;
+    }
+    case "PROVIDER_FAILOVER.QUOTA.FELL_BACK": {
+      // Work moved off a used-up (or nearly used-up) account. A quota switch has no
+      // `PROVIDER.FAILOVER.SWITCHED`, so this is its record in the recent switches. The person
+      // hears about it from the Orchestrator in the chat, never as a banner.
+      const from = str(p, "fromAccountId");
+      const to = str(p, "toAccountId");
+      if (!from || !to || from === to) return;
+      const out = p["fromReason"] !== "nearly_used_up";
+      if (out) setStatus(state, from, "exhausted");
+      else if (state.accounts.find((a) => a.id === from)?.status === "active") setStatus(state, from, "standby");
+      setStatus(state, to, "active");
+      const reason: FailoverReason = p["mode"] === "accepted" ? "manual" : out ? "exhausted" : "preemptive";
+      failover(state, ev, from, to, reason, str(p, "task") ?? "", true);
+      syncQuotaPill(state);
+      return;
+    }
+    case "CONTEXT_HANDOFF.PREPARE.SUCCEEDED": {
+      // The task's context was handed to the account the work moved to: marks that switch.
+      // Only the work's latest switch, and only a handoff of the work from the account it
+      // left (`fromInstanceId`): a routine turn handed its own account's history, a handoff
+      // of other work, or one older than the switch changes nothing.
+      const target = str(p, "targetInstanceId") ?? tag(ev, "providerInstanceId");
+      const source = str(p, "fromInstanceId");
+      if (!target || !source || source === target) return;
+      const workflowId = eventWorkflow(ev);
+      if (!workflowId) return;
+      const entry = latestFailover(state, (f) => f.workflowId === workflowId);
+      if (!entry || entry.to !== target || entry.from !== source) return;
+      const after = at(ev) - entry.at;
+      if (after >= 0 && after <= SAME_SWITCH_MS) entry.carried = true;
       return;
     }
     case "PROVIDER.QUOTA.RECOVERED": {

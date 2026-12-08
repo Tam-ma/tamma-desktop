@@ -11,6 +11,7 @@ import App from "../../App.svelte";
 import "../../app.css";
 import { i18n } from "../../lib/i18n/i18n.svelte";
 import { SETTINGS_SECTIONS } from "../../lib/settings/pages";
+import { approvalRecords } from "../../lib/stores/approval-records.svelte";
 import { daemon } from "../../lib/stores/daemon.svelte";
 import type { ChromePlatform, WindowController } from "../../lib/shell/window-chrome.svelte";
 import { ui, type SettingsSection, type ThemePref } from "../../lib/stores/ui.svelte";
@@ -117,6 +118,15 @@ function providerHealthScene(variant: "issues" | "open" | "ok"): void {
   }
 }
 
+/**
+ * `approval-records` (#590): the store keeps refusing answered approvals' records, so the
+ * health check reports them waiting and the status bar says they are not saved yet.
+ */
+function approvalRecordsScene(): void {
+  transport.setHealthFindings([{ code: "APPROVAL_RECORDS_PENDING", detail: "3 approval records wait to be written to the store", healable: false }]);
+  void daemon.request("daemon_call", { op: { op: "daemon_health_check" } }).then((answer) => approvalRecords.applyHealth(answer));
+}
+
 function applyScene(): void {
   if (scene.startsWith("settings-")) {
     // settings-<section> or settings-<section>-<page>, e.g. settings-providers-fallback.
@@ -136,6 +146,7 @@ function applyScene(): void {
   else if (scene === "provider-health") providerHealthScene("issues");
   else if (scene === "provider-health-open") providerHealthScene("open");
   else if (scene === "provider-health-ok") providerHealthScene("ok");
+  else if (scene === "approval-records") approvalRecordsScene();
 }
 
 // Let the fixture stream land before switching scene, then signal readiness.

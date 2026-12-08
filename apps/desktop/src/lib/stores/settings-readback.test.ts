@@ -87,3 +87,20 @@ it("retains the selected project's chat model when the prior project's routing r
   expect(store.state.activeProjectId).toBe("beta");
   expect(store.chatModel).toEqual({ instance_id: "second", model: "small" });
 });
+
+it("drops a chat-provider reply that arrives after the connection stopped", async () => {
+  const store = new DaemonStore();
+  let finish!: (value: unknown) => void;
+  vi.spyOn(store, "call").mockImplementation(async op => {
+    if (op.op === "provider_account_list") return { accounts: [{ instance_id: "late", vendor: "vendor", models: ["small"] }] };
+    if (op.op === "routing_simulate") return new Promise(resolve => { finish = resolve; });
+    return {};
+  });
+  const pending = store.loadChatProvider();
+  await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+  store.stop();
+  finish({ status: "selected", selected: { instance_id: "late", model: "small" } });
+  await pending;
+  expect(store.chatModel).toBeNull();
+  expect(store.modelCatalog).toEqual([]);
+});

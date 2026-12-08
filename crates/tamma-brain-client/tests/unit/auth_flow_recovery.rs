@@ -3,23 +3,24 @@ use super::*;
 #[test]
 fn interrupted_device_access_preserves_the_last_published_identity() -> BrainResult<()> {
     let dir = tempfile::tempdir()?;
-    let first = Arc::new(DeviceIdentity::load_or_create(dir.path())?);
-    let slot = DeviceSlot::new(dir.path().into(), first.clone());
+    let vault: Arc<dyn SeatVault> = Arc::new(crate::seat_vault::MemorySeatVault::new());
+    let first = Arc::new(DeviceIdentity::load_or_create(dir.path(), &*vault)?);
+    let slot = DeviceSlot::with_identity(dir.path().into(), vault, first.clone());
     crate::interrupt_lock_owner(|| {
         slot.current
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     });
-    assert!(Arc::ptr_eq(&first, &slot.current()));
+    assert!(Arc::ptr_eq(&first, &slot.current()?));
     let next = slot.rotate()?;
-    assert!(next.device_id() != first.device_id() && Arc::ptr_eq(&next, &slot.current()));
+    assert!(next.device_id() != first.device_id() && Arc::ptr_eq(&next, &slot.current()?));
     crate::interrupt_lock_owner(|| {
         slot.rotate_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     });
     assert!(matches!(slot.rotate(),Err(BrainClientError::Local(m)) if m.contains("rotation lock")));
-    assert!(Arc::ptr_eq(&next, &slot.current()));
+    assert!(Arc::ptr_eq(&next, &slot.current()?));
     Ok(())
 }
 

@@ -221,6 +221,24 @@ pub(crate) fn for_work_stage(
         .optional()?)
 }
 
+/// The run of `kind` this computer holds for a server run, newest first.
+pub(crate) fn by_remote(
+    conn: &Connection,
+    kind: &str,
+    remote_run_id: &str,
+) -> Result<Option<DevRunRow>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "{SELECT} WHERE kind = ?1 AND remote_run_id = ?2 AND engine <> 'local'
+                 ORDER BY started_at_ms DESC, run_id DESC LIMIT 1"
+            ),
+            [kind, remote_run_id],
+            row,
+        )
+        .optional()?)
+}
+
 /// The debug hand-offs of a coding run, newest first.
 pub(crate) fn children(conn: &Connection, parent: &str) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(
@@ -389,6 +407,10 @@ pub struct RunCounts {
     /// The failed build is a missing symbol, with test files that parse (red's missing code).
     #[serde(default)]
     pub missing_code: bool,
+    /// Where the counts came from: `report` (the runner's machine-readable report) or
+    /// `heuristic` (its printed output); `None` for a run saved before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// One red result Tamma did not accept, kept with its step: what the next attempt was told
@@ -448,6 +470,10 @@ pub struct Facts {
     /// The tail of Desktop's last test run (local; the next prompt and a debug hand-off read it).
     #[serde(default)]
     pub last_test_output: Option<String>,
+    /// Where Tamma's last test run's verdicts came from: `report:<runner>` (the runner's
+    /// machine-readable report) or `heuristic` (its printed output).
+    #[serde(default)]
+    pub last_test_source: Option<String>,
     // --- debug ---
     #[serde(default)]
     pub environment: Option<String>,

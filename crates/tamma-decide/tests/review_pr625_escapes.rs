@@ -522,3 +522,22 @@ fn a_listing_beside_a_printf_that_assigns_is_unknown() {
     let c = l.classify("printf '%s\\n' done; wc -l $(git ls-files)", true);
     assert!(c.level <= 1, "{:?}", parts(&c));
 }
+
+// ---- PR #625 review r5 ---------------------------------------------------------------------------
+
+/// Blocking 1: an unquoted leading `=` is zsh's `=cmd` expansion (a program's path), never a
+/// typed word, even once the line is flattened; quoted, it is text.
+#[test]
+fn a_leading_equals_outside_quotes_is_an_expansion() {
+    let l = layout();
+    for line in [
+        "printf =ls x",
+        "printf =mycmd 'psvar[$(id)]'",
+        "cat =ls",
+        "ls src; printf =mycmd 'psvar[$(id)]'",
+    ] {
+        asks_everywhere(&l, line);
+    }
+    let c = l.classify("printf '=ls' x", true);
+    assert!(c.level <= 1, "{:?}", parts(&c));
+}

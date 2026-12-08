@@ -41,9 +41,11 @@ pub(crate) fn is_usage_method(method: &str) -> bool {
     matches!(method, "provider.usage.totals" | "provider.usage.turns")
 }
 
-/// Records read so far per store: the last event seq seen and the parsed records. Each call
-/// reads only events appended since the previous call, so totals never rescan history.
-type RecordCache = std::collections::HashMap<String, (Seq, Arc<Vec<TurnUsageRecord>>)>;
+/// Records read so far per store: the last event seq seen, the store's erase epoch, and the
+/// parsed records. Each call reads only events appended since the previous call, so totals
+/// never rescan history, unless an erase ran since: then records may be erased, and it starts
+/// over.
+type RecordCache = std::collections::HashMap<String, (Seq, u64, Arc<Vec<TurnUsageRecord>>)>;
 
 fn record_cache() -> std::sync::MutexGuard<'static, RecordCache> {
     static CACHE: OnceLock<Mutex<RecordCache>> = OnceLock::new();
@@ -53,23 +55,43 @@ fn record_cache() -> std::sync::MutexGuard<'static, RecordCache> {
         .unwrap_or_else(|p| p.into_inner())
 }
 
+/// How many times a read starts over because an erase landed while it was reading.
+const MAX_SHRED_RETRIES: usize = 8;
+
 /// Every stored turn record, oldest first. Records that fail to parse are skipped.
 pub(crate) fn turn_records(store: &Store) -> Result<Arc<Vec<TurnUsageRecord>>, RpcError> {
+    for _ in 0..MAX_SHRED_RETRIES {
+        if let Some(records) = turn_records_once(store)? {
+            return Ok(records);
+        }
+    }
+    // Erases kept landing mid-read: nothing read was cached.
+    Err(RpcError::new(
+        ErrorCode::Overloaded,
+        "usage is being erased; try again in a moment",
+    ))
+}
+
+/// One read of the records. `None` when an erase ran while reading: some pages were read
+/// before it, so nothing is cached and the caller reads again.
+fn turn_records_once(store: &Store) -> Result<Option<Arc<Vec<TurnUsageRecord>>>, RpcError> {
     let internal = |e: String| RpcError::new(ErrorCode::Internal, e);
     let ty = EventType::parse(tamma_providers::events::TURN_USAGE_RECORDED)
         .expect("TURN_USAGE_RECORDED is a valid event type");
     let key = format!("{}|{}", store.store_id(), store.db_path().display());
+    let epoch = store.shred_epoch();
     let head = store.head().map_err(|e| internal(e.to_string()))?;
-    let (mut after, mut records) = match record_cache().get(&key) {
-        // A head behind the cursor means the store was replaced: start over.
-        Some((seq, recs)) if *seq <= head => (*seq, recs.as_ref().clone()),
-        _ => (Seq::ZERO, Vec::new()),
+    let cached = record_cache()
+        .get(&key)
+        // A head behind the cursor means the store was replaced; a new erase epoch means
+        // records may have been erased: either way, start over.
+        .filter(|(seq, at, _)| *seq <= head && *at == epoch)
+        .map(|(seq, _, recs)| (*seq, recs.clone()));
+    let (mut after, mut records) = match cached {
+        Some((seq, recs)) if seq == head => return Ok(Some(recs)),
+        Some((seq, recs)) => (seq, recs.as_ref().clone()),
+        None => (Seq::ZERO, Vec::new()),
     };
-    if after == head {
-        if let Some((_, recs)) = record_cache().get(&key) {
-            return Ok(recs.clone());
-        }
-    }
     loop {
         let mut q = EventQuery::after(after);
         q.filter = EventFilter {
@@ -88,9 +110,12 @@ pub(crate) fn turn_records(store: &Store) -> Result<Arc<Vec<TurnUsageRecord>>, R
         }
         after = page.next_after_seq;
     }
+    if store.shred_epoch() != epoch {
+        return Ok(None);
+    }
     let records = Arc::new(records);
-    record_cache().insert(key, (after.max(head), records.clone()));
-    Ok(records)
+    record_cache().insert(key, (after.max(head), epoch, records.clone()));
+    Ok(Some(records))
 }
 
 pub(crate) fn call(
@@ -195,6 +220,27 @@ mod tests {
         .join()
         .is_err());
         assert!(Arc::ptr_eq(&saved, &turn_records(&store).unwrap()));
+    }
+
+    #[test]
+    fn an_erase_drops_the_projects_cached_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_at(
+            &dir.path().join("t.db"),
+            &dir.path().join("blobs"),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let ty = EventType::parse(tamma_providers::events::TURN_USAGE_RECORDED).unwrap();
+        store
+            .append(AppendRequest::events(vec![NewEvent::new(
+                ty,
+                record("1", "implementer", Some("r1"), Some(100)),
+            )]))
+            .unwrap();
+        assert_eq!(turn_records(&store).unwrap().len(), 1);
+        store.shred_project("p1").unwrap();
+        assert!(turn_records(&store).unwrap().is_empty());
     }
 
     #[test]

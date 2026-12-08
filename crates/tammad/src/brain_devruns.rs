@@ -63,7 +63,12 @@ impl BrainDev {
             _ => return Err(WorkflowError::invalid("unknown run origin")),
         };
         Ok(Wire {
-            device_id: self.service.device().device_id().to_owned(),
+            device_id: self
+                .service
+                .device()
+                .map_err(remote_error)?
+                .device_id()
+                .to_owned(),
             thread_id: ctx.thread_id.clone(),
             project_id: ctx.project_id.clone(),
             request_id: ctx.request_id.clone(),
@@ -173,20 +178,26 @@ fn refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
 /// A gateway that cannot cancel a child yet answers `not_a_root`: the child is left to expire
 /// there, as before, and the cancel counts as done (no retry, nothing shown to the person).
 fn cancel_refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
-    let message = match e.code() {
-        Some(ErrorCode::InstanceFinished | ErrorCode::UnknownInstance) => {
-            "The run had already finished on Tamma AI."
+    let (code, message) = match e.code() {
+        Some(ErrorCode::InstanceFinished) => {
+            ("cancelled", "The run had already finished on Tamma AI.")
+        }
+        // Pruned past retention: nothing is left to end there, and how it ended is unknown. A
+        // run that still waits here restarts from what is stored here, as on any other call
+        // (`devruns.resume`); for a run cancelled here it is the same as an end.
+        Some(ErrorCode::UnknownInstance) => {
+            ("unknown_instance", "Tamma AI no longer holds this run.")
         }
         Some(ErrorCode::NotARoot) => {
             tracing::info!("Tamma AI cannot cancel a child run yet; it expires there");
-            "Tamma AI ends this run when it expires."
+            ("cancelled", "Tamma AI ends this run when it expires.")
         }
         _ => return Err(remote_error(e)),
     };
     Ok(DevAdvance {
         token: token.to_owned(),
         decision: DevDecision::Halt {
-            code: "cancelled".into(),
+            code: code.into(),
             message: message.into(),
         },
         remote_run_id: None,
@@ -291,7 +302,13 @@ impl DevBackend for BrainDev {
 
     fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
         let req = ActiveRunsRequest {
-            device_id: Some(self.service.device().device_id().to_owned()),
+            device_id: Some(
+                self.service
+                    .device()
+                    .map_err(remote_error)?
+                    .device_id()
+                    .to_owned(),
+            ),
             thread_id: thread_id.map(str::to_owned),
             project_id: None,
         };
@@ -541,6 +558,13 @@ mod tests {
             assert_eq!(code, "cancelled");
             assert!(!message.contains("/home/"));
         }
+        // Pruned past retention: an end, but not a cancel the run can be said to have had.
+        let a = cancel_refused("tok", api(ErrorCode::UnknownInstance)).unwrap();
+        assert!(a.decision.is_terminal());
+        let DevDecision::Halt { code, .. } = a.decision else {
+            panic!("not a halt");
+        };
+        assert_eq!(code, "unknown_instance");
         // Anything else did not reach an end: the runtime sends the cancel again on resume.
         for code in [ErrorCode::Unavailable, ErrorCode::Conflict] {
             assert!(cancel_refused("tok", api(code)).is_err());

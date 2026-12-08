@@ -70,6 +70,17 @@ impl SaqrError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Internal, codes::INTERNAL, message)
     }
+
+    /// The keychain has no Saqr root key, yet `saqr.sqlite` holds secrets wrapped under one.
+    /// A new key could never unwrap them, so none is made.
+    pub fn root_key_missing() -> Self {
+        Self::new(
+            ErrorKind::Internal,
+            codes::ROOT_KEY_MISSING,
+            "the keychain item that unlocks remote access is missing; restore it from a \
+             keychain backup, or pair your devices again on purpose to start over",
+        )
+    }
 }
 
 impl fmt::Display for SaqrError {
@@ -99,6 +110,7 @@ pub mod codes {
     pub const UNKNOWN_METHOD: &str = "SAQR.UNKNOWN_METHOD";
     pub const INTERNAL: &str = "SAQR.INTERNAL";
     pub const STORE: &str = "SAQR.STORE";
+    pub const ROOT_KEY_MISSING: &str = "SAQR.ROOT_KEY_MISSING";
 
     pub const QR_MALFORMED: &str = "PAIRING.QR_MALFORMED";
     pub const QR_UNSUPPORTED_VERSION: &str = "PAIRING.QR_UNSUPPORTED_VERSION";

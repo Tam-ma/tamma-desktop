@@ -99,6 +99,7 @@ impl CommandRunner for QueueRunner {
             timed_out: false,
             output_tail: text,
             full_output: None,
+            report: None,
         }
     }
 }

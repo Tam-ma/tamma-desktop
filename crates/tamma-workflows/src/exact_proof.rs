@@ -551,6 +551,7 @@ mod tests {
                 format!("test {failing} ... FAILED\ntest result: FAILED. 0 passed; 1 failed")
             },
             full_output: None,
+            report: None,
         }
     }
 
@@ -877,6 +878,7 @@ mod tests {
             timed_out: false,
             output_tail: text.to_owned(),
             full_output: None,
+            report: None,
         };
         assert!(caught(&outcome(false, "t"), PASSED));
         assert!(!caught(&outcome(true, "t"), PASSED));
@@ -920,6 +922,7 @@ mod tests {
             timed_out: false,
             output_tail: "✘ [ERROR] Transform failed with 1 error".into(),
             full_output: None,
+            report: None,
         };
         let p = prove_in(&given(), &diff, dir.path(), PASSED, &[], &mut run).unwrap();
         assert_eq!(p[0].verdict, Verdict::NotProven, "{p:?}");

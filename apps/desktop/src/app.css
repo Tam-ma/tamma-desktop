@@ -514,7 +514,8 @@ button:not(:disabled),
 
   /*
    * Conversation row: the full width of the centre pane on 24 px gutters, the same edges as
-   * the composer, so cards, messages and the message box line up from edge to edge.
+   * the composer's text, so cards, messages and what is typed line up; the message box itself
+   * is docked edge to edge under the thread.
    */
   .thread-col {
     width: 100%;

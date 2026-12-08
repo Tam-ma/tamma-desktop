@@ -195,6 +195,11 @@ export class DemoTransport implements Transport {
     return reason === undefined ? { commandId: this.id("cmd"), state } : { commandId: this.id("cmd"), state, reason };
   }
 
+  /** What the next `daemon.health.check` reports (screenshot harness scenes; #590). */
+  setHealthFindings(findings: { code: string; detail: string; healable: boolean }[]): void {
+    this.ops.healthFindings = findings;
+  }
+
   /** Delivers one engine event as if tammad sent it (screenshot harness scenes). */
   inject(event: DaemonEvent): void {
     this.emit(event);

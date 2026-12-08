@@ -28,6 +28,7 @@ impl Implementer for NoReport {
             models: tamma_workflows::ports::TurnModels::new(None, Some("model"), None),
             changed_files: vec![],
             summary: String::new(),
+            needs_person: None,
         })
     }
 }

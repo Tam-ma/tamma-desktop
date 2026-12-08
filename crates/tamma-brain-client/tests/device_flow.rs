@@ -13,10 +13,11 @@ use tamma_brain_client::auth_flow::auth_paths;
 use tamma_brain_client::mock::{MockBrain, SeatLedger};
 use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
 use tamma_brain_client::protocol::ExactCall;
+use tamma_brain_client::seat_vault::{DEVICE_SEED_ITEM, SESSION_ITEM};
 use tamma_brain_client::{
     BrainClientError, BrainConfig, BrainService, CallOutcome, ConfigureParams, ExactCallExecutor,
-    LoginIdParams, LoginStartParams, RegisterParams, RetryPolicy, RevokeParams, RunStartParams,
-    StepContext, BORROWED_SEAT,
+    LoginIdParams, LoginStartParams, MemorySeatVault, RegisterParams, RetryPolicy, RevokeParams,
+    RunStartParams, SeatVault, StepContext, BORROWED_SEAT,
 };
 
 const MARKER: &str = "SENTINEL-16b-device-flow";
@@ -134,6 +135,31 @@ fn file_contains(path: &std::path::Path, needle: &str) -> bool {
     std::fs::read(path).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
 }
 
+/// The rig's in-memory keychain (the test binary's stand-in for the OS keychain).
+fn vault(r: &Rig) -> Arc<MemorySeatVault> {
+    MemorySeatVault::for_dir(&r.dir.path().join("brain"))
+}
+
+/// A keychain item's value (`""` when absent).
+fn item(r: &Rig, name: &str) -> String {
+    vault(r)
+        .get(name)
+        .unwrap()
+        .map(|v| v.as_str().to_owned())
+        .unwrap_or_default()
+}
+
+/// No legacy secret file, revoked or not, is anywhere in the data folder.
+fn assert_no_secret_files(brain_dir: &std::path::Path) {
+    for entry in std::fs::read_dir(brain_dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with("session.dat") && !name.starts_with("device.key"),
+            "{name} must never be written"
+        );
+    }
+}
+
 async fn signed_in(r: &Rig) -> Value {
     let login = r.svc.login_start(start(Some("CI laptop"))).await.unwrap();
     assert!(r.auth.approve_latest());
@@ -196,16 +222,18 @@ async fn device_flow_signs_in_registers_the_device_and_runs() {
     // No refresh was needed for a fresh, long-lived seat.
     assert_eq!(r.auth.count(auth_paths::TOKEN_REFRESH), 0);
 
-    // Nothing secret in any response, in SQLite or anywhere on disk but session.dat.
+    // Nothing secret in any response, in SQLite or anywhere on disk: the sign-in and the
+    // device key are in the keychain only.
     for v in [&login, &again, &done, &st, &run] {
         assert_no_secrets(&r.auth, v);
     }
     let brain_dir = r.dir.path().join("brain");
+    assert_no_secret_files(&brain_dir);
+    let seed = item(&r, DEVICE_SEED_ITEM);
+    assert!(!seed.is_empty());
     for entry in std::fs::read_dir(&brain_dir).unwrap().flatten() {
         let path = entry.path();
-        if path.file_name().is_some_and(|n| n == "session.dat") {
-            continue;
-        }
+        assert!(!file_contains(&path, &seed), "device key on disk");
         for s in secrets(&r.auth) {
             assert!(
                 !file_contains(&path, &s),
@@ -214,17 +242,12 @@ async fn device_flow_signs_in_registers_the_device_and_runs() {
             );
         }
     }
-    let session = brain_dir.join("session.dat");
+    let session = item(&r, SESSION_ITEM);
     for dc in r.auth.device_codes() {
-        assert!(!file_contains(&session, &dc), "device code persisted");
+        assert!(!session.contains(&dc), "device code persisted");
     }
-    assert!(file_contains(&session, &r.auth.minted_refresh()[0]));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&session).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
+    // Positive control: the keychain item holds the sign-in.
+    assert!(session.contains(&r.auth.minted_refresh()[0]));
 }
 
 #[tokio::test]
@@ -363,10 +386,11 @@ async fn seats_refresh_silently_before_expiry_and_after_a_401() {
     let run = r.svc.run_start(run_params()).await.unwrap();
     assert_eq!(run["status"], "completed", "{run}");
     assert_eq!(r.auth.count(auth_paths::TOKEN_REFRESH), 1);
-    let session = r.dir.path().join("brain/session.dat");
+    let session = item(&r, SESSION_ITEM);
     let rots = r.auth.minted_refresh();
-    assert!(file_contains(&session, rots.last().unwrap()));
-    assert!(!file_contains(&session, &rots[0]), "rotated value replaced");
+    assert!(session.contains(rots.last().unwrap().as_str()));
+    assert!(!session.contains(&rots[0]), "rotated value replaced");
+    assert_no_secret_files(&r.dir.path().join("brain"));
 
     // After a 401 (seat expired server-side): refreshed once and retried.
     let current = r.auth.minted_seats().last().cloned().unwrap();
@@ -397,7 +421,11 @@ async fn logout_revokes_the_refresh_value_and_clears_the_session() {
     assert_eq!(v["device_registered"], false);
     assert_eq!(v["seat_tier"], "free");
     assert_eq!(r.auth.revoked_count(), 1);
-    assert!(!r.dir.path().join("brain/session.dat").exists());
+    assert!(
+        !vault(&r).contains(SESSION_ITEM),
+        "sign-out clears the keychain"
+    );
+    assert_no_secret_files(&r.dir.path().join("brain"));
     assert_no_secrets(&r.auth, &v);
     let e = r.svc.run_start(run_params()).await.unwrap_err();
     assert_eq!(e.stable_code(), "BRAIN.NOT_SIGNED_IN");
@@ -438,7 +466,7 @@ async fn sign_out_then_sign_in_succeeds_with_new_device_id_and_archives_old_file
     let old_device_id = old_status["device_id"].as_str().unwrap().to_owned();
     let old_thumb = old_status["key_thumbprint"].as_str().unwrap().to_owned();
     let old_json_bytes = std::fs::read(brain_dir.join("device.json")).unwrap();
-    let old_key_bytes = std::fs::read(brain_dir.join("device.key")).unwrap();
+    let old_seed = item(&r, DEVICE_SEED_ITEM);
 
     let first = signed_in(&r).await;
     assert_eq!(first["email"], "ada@example.com");
@@ -455,25 +483,26 @@ async fn sign_out_then_sign_in_succeeds_with_new_device_id_and_archives_old_file
     );
     assert_ne!(new_thumb, old_thumb, "sign-out must rotate key pair");
 
-    // Old files are archived, not deleted, with owner-only permissions.
+    // The old public record is archived with owner-only permissions; the revoked private key
+    // is replaced in the keychain and kept nowhere, and the sign-in is cleared.
     let archived_json = archived_files(&brain_dir, "device.json.revoked-");
-    let archived_key = archived_files(&brain_dir, "device.key.revoked-");
     assert_eq!(archived_json.len(), 1, "device.json must be archived");
-    assert_eq!(archived_key.len(), 1, "device.key must be archived");
     assert_eq!(std::fs::read(&archived_json[0]).unwrap(), old_json_bytes);
-    assert_eq!(std::fs::read(&archived_key[0]).unwrap(), old_key_bytes);
+    let new_seed = item(&r, DEVICE_SEED_ITEM);
+    assert!(!new_seed.is_empty() && new_seed != old_seed);
+    assert!(!vault(&r).contains(SESSION_ITEM));
+    assert_no_secret_files(&brain_dir);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        for p in [&archived_json[0], &archived_key[0]] {
-            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(
-                mode,
-                0o600,
-                "{} must keep owner-only permissions",
-                p.display()
-            );
-        }
+        let p = &archived_json[0];
+        let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "{} must keep owner-only permissions",
+            p.display()
+        );
     }
 
     // Signing in again succeeds with the fresh device_id even though the portal tombstoned the old one.
@@ -498,7 +527,7 @@ async fn revoked_device_poll_rotates_and_retries_sign_in_once_without_looping() 
         .unwrap()
         .to_owned();
     let old_json = std::fs::read(brain_dir.join("device.json")).unwrap();
-    let old_key = std::fs::read(brain_dir.join("device.key")).unwrap();
+    let old_seed = item(&r, DEVICE_SEED_ITEM);
 
     // Simulate a device already tombstoned on the server (e.g. signed out on v0.1.9).
     r.auth.tombstone_device(&old_id);
@@ -535,10 +564,8 @@ async fn revoked_device_poll_rotates_and_retries_sign_in_once_without_looping() 
         std::fs::read(&archived_files(&brain_dir, "device.json.revoked-")[0]).unwrap(),
         old_json
     );
-    assert_eq!(
-        std::fs::read(&archived_files(&brain_dir, "device.key.revoked-")[0]).unwrap(),
-        old_key
-    );
+    assert_ne!(item(&r, DEVICE_SEED_ITEM), old_seed);
+    assert_no_secret_files(&brain_dir);
 
     // Approving the retried sign-in succeeds cleanly.
     assert!(r.auth.approve_latest());
@@ -649,13 +676,13 @@ fn reopen(r: &Rig, borrowed: bool) -> BrainService {
     BrainService::open(cfg, Arc::new(Pass)).unwrap()
 }
 
-const SEAT_FILES: [&str; 3] = ["device.json", "device.key", "session.dat"];
-
-fn seat_files(brain_dir: &std::path::Path) -> Vec<Vec<u8>> {
-    SEAT_FILES
-        .iter()
-        .map(|f| std::fs::read(brain_dir.join(f)).unwrap())
-        .collect()
+/// The lent seat: the public `device.json`, then the keychain's device key and sign-in.
+fn seat_state(r: &Rig) -> Vec<Vec<u8>> {
+    vec![
+        std::fs::read(r.dir.path().join("brain/device.json")).unwrap(),
+        item(r, DEVICE_SEED_ITEM).into_bytes(),
+        item(r, SESSION_ITEM).into_bytes(),
+    ]
 }
 
 #[test]
@@ -679,7 +706,7 @@ async fn borrowed_seat_refuses_sign_in_sign_out_and_unlink_without_network_or_fi
     let r = rig(MockAuthOptions::default(), true).await;
     signed_in(&r).await;
     let brain_dir = r.dir.path().join("brain");
-    let before = seat_files(&brain_dir);
+    let before = seat_state(&r);
     let svc = reopen(&r, true);
     let status = svc.status().unwrap();
     assert!(svc.borrowed_seat());
@@ -716,9 +743,9 @@ async fn borrowed_seat_refuses_sign_in_sign_out_and_unlink_without_network_or_fi
     // Nothing reached the portal or the Brain, and the lent files are untouched.
     assert_eq!(r.auth.seen().len(), auth_seen);
     assert_eq!(r.brain.request_count(), brain_seen);
-    assert_eq!(seat_files(&brain_dir), before);
+    assert_eq!(seat_state(&r), before);
     assert!(archived_files(&brain_dir, "device.json.revoked-").is_empty());
-    assert!(archived_files(&brain_dir, "device.key.revoked-").is_empty());
+    assert_no_secret_files(&brain_dir);
     let after = svc.status().unwrap();
     assert_eq!(after["signed_in"], true);
     assert_eq!(after["device_registered"], true);
@@ -731,7 +758,7 @@ async fn borrowed_seat_refuses_sign_in_sign_out_and_unlink_without_network_or_fi
         .await
         .unwrap();
     assert_eq!(v["device_id"], device_id.as_str());
-    assert_eq!(seat_files(&brain_dir)[..2], before[..2]);
+    assert_eq!(seat_state(&r)[..2], before[..2]);
 }
 
 #[tokio::test]
@@ -754,8 +781,9 @@ async fn without_borrowed_seat_a_reopened_app_signs_in_unlinks_and_signs_out_as_
 
     let v = svc.logout().await.unwrap();
     assert_eq!(v["signed_out"], true);
-    assert!(!brain_dir.join("session.dat").exists());
-    assert_eq!(archived_files(&brain_dir, "device.key.revoked-").len(), 1);
+    assert!(!vault(&r).contains(SESSION_ITEM));
+    assert_eq!(archived_files(&brain_dir, "device.json.revoked-").len(), 1);
+    assert_no_secret_files(&brain_dir);
 }
 
 #[tokio::test]
@@ -771,7 +799,7 @@ async fn a_borrowed_seat_never_sends_its_refresh_value_near_expiry_or_after_a_40
     .await;
     signed_in(&r).await;
     let brain_dir = r.dir.path().join("brain");
-    let before = seat_files(&brain_dir);
+    let before = seat_state(&r);
     let svc = reopen(&r, true);
     let status = svc.status().unwrap();
     assert_eq!(status["seat_refreshable"], false);
@@ -798,7 +826,7 @@ async fn a_borrowed_seat_never_sends_its_refresh_value_near_expiry_or_after_a_40
 
     assert_eq!(r.auth.count(auth_paths::TOKEN_REFRESH), 0);
     assert!(r.auth.presented_refresh().is_empty());
-    assert_eq!(seat_files(&brain_dir), before);
+    assert_eq!(seat_state(&r), before);
     assert!(archived_files(&brain_dir, "device.json.revoked-").is_empty());
 }
 
