@@ -25,7 +25,7 @@ mod more {
 
 /// The recorded asks name fixed ports (3917, 3177, 3187): deciding one binds the port for a
 /// moment to see that nothing listens there, so two replays at once would see each other.
-static FIXED_PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static FIXED_PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The previous-folder asks name POSIX paths (`/etc`, `$TMPDIR`) and lean on the shell's `cd`;
 /// elsewhere the rules read them as they must, and these tests say nothing.
@@ -48,7 +48,7 @@ fn shell_ran(exec: &TurnExecutionContext, id: &str, line: &str, is_error: bool, 
 }
 
 /// The judge's answer, were it asked: no ask below should reach it.
-const DENY: &str = r#"{"decision":"deny","guidance":"no"}"#;
+pub(super) const DENY: &str = r#"{"decision":"deny","guidance":"no"}"#;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
@@ -69,14 +69,14 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// The benchmark's project: a node app in git (tracking a `.gitignore`), the run's worktree of
 /// it, and the run's scratch folder.
-struct Gridcalc {
+pub(super) struct Gridcalc {
     _home: tempfile::TempDir,
-    project: PathBuf,
-    worktree: PathBuf,
+    pub(super) project: PathBuf,
+    pub(super) worktree: PathBuf,
     /// Each checkpoint's short id in the recorded run, and its short id here.
     checkpoints: Vec<(String, String)>,
-    scratch: PathBuf,
-    base: String,
+    pub(super) scratch: PathBuf,
+    pub(super) base: String,
 }
 
 /// The short ids of Tamma's checkpoint commits the recorded run printed (asks 50-56).
@@ -86,7 +86,7 @@ const CHECKPOINTS: [&str; 9] = [
 ];
 
 impl Gridcalc {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
         let root = tamma_core::paths::canonicalize(home.path()).unwrap();
         let project = root.join("project");
@@ -174,7 +174,7 @@ impl Gridcalc {
         }
     }
 
-    fn line(&self, ask: &str) -> String {
+    pub(super) fn line(&self, ask: &str) -> String {
         let mut line = ask
             .replace("{WT}", &self.worktree.to_string_lossy())
             .replace("{BASE}", &self.base)
@@ -186,7 +186,7 @@ impl Gridcalc {
     }
 
     /// The step's policy, as a coding step's turn gets it.
-    fn policy(&self, edits: bool) -> crate::approvals::ReadPolicy {
+    pub(super) fn policy(&self, edits: bool) -> crate::approvals::ReadPolicy {
         crate::approvals::ReadPolicy {
             dial: 75,
             worktree_edits: edits,
@@ -217,7 +217,7 @@ impl Gridcalc {
     }
 
     /// [`Self::step`] with a policy of the test's own.
-    fn step_in(
+    pub(super) fn step_in(
         &self,
         run: &Run,
         workflow: &str,
@@ -294,7 +294,7 @@ fn ask(
 
 /// Asks `req` of a live turn; a card that reaches the person is denied at once. Returns the
 /// decision, whether a card went up, and the ask's audit when one was written.
-fn ask_on(
+pub(super) fn ask_on(
     run: &Run,
     turn: &Arc<LiveTurn>,
     exec: &TurnExecutionContext,
@@ -1125,7 +1125,9 @@ fn ask_38_shapes_that_escape_still_ask() {
 /// rules hold (out of scope, an unknown folder, a compound line, above the dial, always-ask, a
 /// secret, a change of user, an unseeable value) is routed by the Orchestrator first, and its
 /// audit says how. An ask held only because its `cd` goes back to an unknown folder reaches the
-/// Orchestrator's model, never the person straight from the rules.
+/// Orchestrator's model, never the person straight from the rules. And since v0.1.61 a
+/// workflow step's ask that would have gone to the person does not either: the Orchestrator
+/// refuses it (`step_held`), its rule still on the record.
 #[test]
 fn no_classifier_result_reaches_the_person_without_the_orchestrator() {
     if !CONFINED {
@@ -1192,6 +1194,14 @@ fn no_classifier_result_reaches_the_person_without_the_orchestrator() {
             let (decision, carded, audit) = ask(&run, &g, "wf-any", "verify-change", edits, &req);
             let a = audit.unwrap_or_default();
             let (to, rule, calls) = expected(line);
+            // What would have gone to the person, the Orchestrator holds in a workflow step.
+            let held = to == "person";
+            let to = if held { json!("orchestrator") } else { to };
+            if held && a["routing"]["answer"] != "step_held" {
+                bad.push(format!(
+                    "{line} (edits {edits}): not held for the Orchestrator {a}"
+                ));
+            }
             if a["routing"]["to"] != to || a["routing"]["rule"] != rule || judge.calls() != calls {
                 bad.push(format!(
                     "{line} (edits {edits}): routed to {} by {} with {} model calls, not \
@@ -1201,8 +1211,8 @@ fn no_classifier_result_reaches_the_person_without_the_orchestrator() {
                     judge.calls()
                 ));
             }
-            // The person only by the Orchestrator's routing, with the model never asked.
-            if carded != (to == "person") {
+            // Never the person from a workflow step.
+            if carded {
                 bad.push(format!("{line} (edits {edits}): carded={carded} {a}"));
             }
             if calls == 1 && !a["routing"]["judge"]["delayMs"].is_u64() {

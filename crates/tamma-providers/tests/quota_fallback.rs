@@ -1,6 +1,7 @@
 //! When an account runs out of usage: agents move to the next ranked account on their own and
-//! the move is recorded (account ids only); Tamma's chat says why, until when, and offers the
-//! next account without switching; an unattended folder falls back on its own; the routing
+//! the move is recorded (account ids only); Tamma's chat does the same and its completed turn
+//! carries the note it opens with (`quota_fallback`); a turn that offers the switch instead
+//! (`QuotaSwitch::Offer`, no longer the chat's) says why and until when; an unattended folder falls back on its own; the routing
 //! dry run marks the used-up account and shows the fallback; and the used-up state ends at the
 //! reset time.
 #![allow(clippy::disallowed_types)]
@@ -122,6 +123,16 @@ impl Rig {
             .unwrap()
     }
 
+    /// Tamma's chat turn as the chat runs it: it falls back on its own.
+    fn auto_chat_turn(&self) -> Value {
+        self.hub
+            .run_turn(spec(json!({
+                "workflow_id": "orc-shop", "role": "orchestrator", "input": "hello",
+                "quota_switch": "automatic",
+            })))
+            .unwrap()
+    }
+
     fn accept(&self, offer: &Value) -> Result<Value, tamma_providers::HubError> {
         self.hub.accept_switch(spec(offer.clone()))
     }
@@ -197,6 +208,65 @@ fn an_agent_falls_back_to_the_next_account_and_the_move_is_recorded() {
     assert_eq!(rec["account_id"], "b", "{rec}");
     assert_eq!(rec["rank_position"], 1, "{rec}");
     assert_eq!(rec["fallback_reason"], "quota_exhausted", "{rec}");
+}
+
+/// Tamma's chat runs out: it continues on the next ranked account on its own, records the move
+/// for the status bar (automatic, ids only), and its turn carries the note the reply opens
+/// with. Nothing is offered.
+#[test]
+fn the_chat_falls_back_on_its_own_and_carries_the_note() {
+    let rig = Rig::new();
+    assert_eq!(rig.auto_chat_turn()["selected"]["instance_id"], "a");
+    let resets = T0 + 3 * 24 * HOUR + 4 * HOUR + 59 * MIN;
+    rig.factory.account("a").fail_next_turn(weekly_out(resets));
+
+    let r = rig.auto_chat_turn();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!(
+        r["quota_fallback"]["note"],
+        format!(
+            "Tool (a@example.com) is out until {}; continuing on Tool (b@example.com).",
+            tamma_providers::limits::local_time_label_at(resets, 0)
+        ),
+        "{r}"
+    );
+    assert!(rig.of(OFFERED).is_empty(), "{:?}", rig.of(OFFERED));
+    let moved = rig.of(FELL_BACK);
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0]["mode"], "automatic");
+    assert_eq!(
+        (&moved[0]["fromAccountId"], &moved[0]["toAccountId"]),
+        (&json!("a"), &json!("b"))
+    );
+    assert_ids_only(&moved[0]);
+    // The next reply stays on `b` and carries no note: the move was told once.
+    let r = rig.auto_chat_turn();
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert!(r.get("quota_fallback").is_none(), "{r}");
+}
+
+/// Every ranked account is out: the chat stops with the real reason and no account to switch
+/// to.
+#[test]
+fn the_chat_with_no_account_left_stops_with_the_reason_and_no_offer() {
+    let rig = Rig::new();
+    let resets = T0 + 2 * HOUR;
+    rig.factory.account("a").fail_next_turn(weekly_out(resets));
+    rig.factory.account("b").fail_next_turn(weekly_out(resets));
+    let r = rig.auto_chat_turn();
+    assert_ne!(r["status"], "completed", "{r}");
+    assert_ne!(r["suspension"]["reason"], "switch_offered", "{r}");
+    let q = &r["quota"];
+    assert!(
+        q["message"]
+            .as_str()
+            .unwrap()
+            .contains("out of weekly usage until"),
+        "{r}"
+    );
+    assert!(q["switch_to"].is_null(), "{r}");
+    assert!(rig.of(OFFERED).is_empty(), "{:?}", rig.of(OFFERED));
 }
 
 #[test]

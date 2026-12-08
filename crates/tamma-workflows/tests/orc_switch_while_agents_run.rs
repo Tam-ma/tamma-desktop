@@ -10,7 +10,7 @@ mod common;
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tamma_providers::clock::SystemClock;
@@ -347,48 +347,96 @@ fn after_a_switch_the_orchestrator_gets_the_route_digest_then_its_fresh_prompt()
     );
 }
 
-/// An agent's tool ask that waits for the person keeps only the agent's own turn open: the
-/// Orchestrator's route is free, so its switch runs at once.
+/// An agent's tool ask from a workflow step never waits for the person (owner's rule,
+/// v0.1.61): the Orchestrator refuses what it does not allow, with what to do instead, so no
+/// step's turn holds a card open, and the Orchestrator's route is free for a switch at once.
 #[test]
-fn an_agents_pending_ask_does_not_hold_the_orchestrators_session() {
+fn an_agents_ask_never_waits_for_the_person_nor_holds_the_orchestrators_session() {
     let rig = Rig::new();
     let chat = rig.chat();
     rig.factory.account("first").next_interactive_turn(
         tamma_providers::drivers::scripted::InteractiveTurn {
             approval_tool: Some("Bash".into()),
             approval_input: Some(json!({"command": "git push origin main"})),
-            text_after: "pushed".into(),
+            text_after: "blocked: the push needs the person".into(),
             ..Default::default()
         },
     );
-    std::thread::scope(|s| {
-        let step = s.spawn(|| rig.agent().run(&plan_step()));
-        let pending_turn = wait_for(|| {
-            rig.turns.list()["turns"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["status"] == "running" && t["pending_approvals"] == 1)
-                .map(|t| t["turn_id"].as_str().unwrap().to_owned())
-        });
-        let reply = chat
-            .reply(&chat_request("use second", Some(("second", "m"))))
-            .unwrap();
-        assert_eq!(reply.provider_instance_id.as_deref(), Some("second"));
-        rig.turns.cancel(&pending_turn).unwrap();
-        let _ = step.join().unwrap();
-    });
+    let step = rig.agent().run(&plan_step());
+    assert!(step.is_ok(), "{step:?}");
+    let decisions = rig.factory.account("first").decisions();
+    assert_eq!(
+        decisions,
+        vec![tamma_providers::driver::ApprovalDecision::deny(
+            tamma_decide::decision::STEP_HELD_REFUSAL
+        )]
+    );
+    assert_eq!(approvals_requested(&rig), 0);
+    let reply = chat
+        .reply(&chat_request("use second", Some(("second", "m"))))
+        .unwrap();
+    assert_eq!(reply.provider_instance_id.as_deref(), Some("second"));
 }
 
-fn wait_for<T>(mut probe: impl FnMut() -> Option<T>) -> T {
-    let until = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(v) = probe() {
-            return v;
+/// How many tool approvals were put to a person (`DECISION.APPROVAL.REQUESTED`).
+fn approvals_requested(rig: &Rig) -> usize {
+    rig.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == tamma_core::act_events::APPROVAL_REQUESTED)
+        .count()
+}
+
+/// The live path of a workflow's `implement` step: each agent's tool call goes through the
+/// step's own turn (`HubAgent`, the `ActiveTurnRegistry`, the provider's approval callback).
+/// What the step may do runs; what it may not (a secret, a force push, a project write from a
+/// step that may not change the project) the Orchestrator refuses with what to do instead.
+/// Not one reaches the person.
+#[test]
+fn an_implement_steps_tool_calls_run_or_are_refused_and_none_reaches_the_person() {
+    let rig = Rig::new();
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/engine.js"), "export {}\n").unwrap();
+    for (command, edits, runs) in [
+        ("ls src", true, true),
+        ("grep -n export src/engine.js | head -5", false, true),
+        ("cat ~/.ssh/id_rsa", true, false),
+        ("git push --force origin main", true, false),
+        ("echo x > src/engine.js", false, false),
+    ] {
+        rig.factory.account("first").next_interactive_turn(
+            tamma_providers::drivers::scripted::InteractiveTurn {
+                approval_tool: Some("Bash".into()),
+                approval_input: Some(json!({ "command": command })),
+                text_after: "done".into(),
+                tool_set: Some(tamma_providers::tool_actions::ToolSet::Claude),
+                ..Default::default()
+            },
+        );
+        let mut step = plan_step();
+        step.stage_id = Some("implement".into());
+        step.cwd = Some(root.clone());
+        step.approval_policy.worktree_edits = edits;
+        let ran = rig.agent().run(&step);
+        assert!(ran.is_ok(), "{command}: {ran:?}");
+        let decision = rig.factory.account("first").decisions().pop().unwrap();
+        assert_eq!(decision.is_allow(), runs, "{command}: {decision:?}");
+        if let tamma_providers::driver::ApprovalDecision::Deny { reason } = &decision {
+            assert!(
+                reason.starts_with("the Orchestrator refused it"),
+                "{command}: {reason}"
+            );
         }
-        assert!(Instant::now() < until, "timed out");
-        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(approvals_requested(&rig), 0, "{command}");
     }
+    assert!(rig.turns.list()["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["pending_approvals"].as_u64().unwrap_or(0) == 0));
 }
 
 /// A chat model that holds its first reply open until released.

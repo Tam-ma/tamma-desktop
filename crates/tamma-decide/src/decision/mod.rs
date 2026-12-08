@@ -390,6 +390,7 @@ impl DecisionReason {
                 ReasonCode::OrchestratorRefused,
                 "the Orchestrator refused it: the act is outside what this step may touch",
             ),
+            OrchestratorAnswer::StepHeld => (ReasonCode::OrchestratorRefused, STEP_HELD_REFUSAL),
         };
         Self {
             code,
@@ -1390,6 +1391,15 @@ pub const HOST_PROCESS_LIST_REFUSAL: &str = "the Orchestrator refused it: a list
      whether your server is up, check your server by requesting its port, e.g. curl \
      localhost:<port>, or use the pid your own command started";
 
+/// The Orchestrator's refusal of a workflow step's ask that would otherwise have gone to a
+/// person ([`OrchestratorAnswer::StepHeld`]), as the agent reads it: what to do instead.
+pub const STEP_HELD_REFUSAL: &str = "the Orchestrator refused it: a workflow step's tool \
+     calls are never put to the person. Do the work another way that stays within this step's \
+     scope (the project checkout, and scratch files under $TMPDIR), or, if the step cannot be \
+     finished without it, stop and report the blocker back to the Orchestrator in your final \
+     message: what you needed to run, and why. The Orchestrator decides whether to ask the \
+     person in the main chat";
+
 /// What the Orchestrator answered when it answered an agent's ask itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1410,6 +1420,13 @@ pub enum OrchestratorAnswer {
     /// Refused: a soft scope guard below the dial held the call, and the Orchestrator's model
     /// refused it with guidance for the agent ([`RouteRule::GuardTriage`]).
     GuardTriaged,
+    /// Refused: a workflow step's ask that would otherwise have gone to a person (above the
+    /// dial, always-ask, a guard that names the person, the agent's own question, or anything
+    /// the Orchestrator's model could not clear). No agent's tool approval reaches a person
+    /// from a workflow step (owner's rule, v0.1.61): the agent stays within its step's scope or
+    /// reports the blocker back to the Orchestrator, which decides whether to ask the person
+    /// in the main chat ([`STEP_HELD_REFUSAL`]).
+    StepHeld,
 }
 
 impl OrchestratorAnswer {
@@ -1417,7 +1434,9 @@ impl OrchestratorAnswer {
     pub const fn allows(self) -> bool {
         match self {
             Self::ScratchWrite | Self::LocalRun | Self::Judged => true,
-            Self::ProjectWrite | Self::HostProcessList | Self::GuardTriaged => false,
+            Self::ProjectWrite | Self::HostProcessList | Self::GuardTriaged | Self::StepHeld => {
+                false
+            }
         }
     }
 }

@@ -115,6 +115,308 @@ fn confirmed_with(config: &Value, key: &str) -> Option<Vec<String>> {
     (!argv.is_empty() && !stored.is_empty() && stored == current).then_some(argv)
 }
 
+/// Whether a start's or run's check command `argv` needs nobody's OK (P0 v0.1.61: running and
+/// testing the project never asks within the autonomy dial). It does only when all of these
+/// hold, and asks otherwise (fail closed):
+///
+/// - it is one of the checks the project's own files declare for its slot (`test_candidates`
+///   for the test command, `lint_candidates` for the lint command, which the host reads from
+///   the project's manifests and never runs), and the person has not declined that check;
+/// - every argument is a plain word that shows as it runs (no space, quote, shell, glob,
+///   home, parent or absolute path character);
+/// - what it runs is known and read: the command itself, and for a package script every body
+///   the package manager runs for it (`pre<name>`, `<name>`, `post<name>` from package.json),
+///   with no package-manager setting that changes the shell. A Makefile recipe, a script that
+///   runs another runner (`npm run x`, `make`, `npx` …) or a script that cannot be read asks;
+/// - the shell classifier reads the command and each body, at the project folder, as plain
+///   local runs there (`shell.run.local`): nothing but the missing OS sandbox raised them (no
+///   wrapper, pipe to a shell, elevation, network, secret or path outside the folder). Checks
+///   run on the host without an OS sandbox, and the classifier is told so: only its `no_sandbox`
+///   raise is set aside, because what runs was read and is the project's own local code;
+/// - the person's autonomy settings automate `shell.run.local` at its own level (40 <= the
+///   default dial 75): at dial 30, or with it (or its group) switched to asking, it asks.
+pub(crate) fn check_runs_under_dial(
+    conn: &Connection,
+    repo: &Path,
+    config: &Value,
+    argv: &[String],
+    lint: bool,
+) -> Result<bool> {
+    use crate::governance::Decision;
+    let plain = |a: &String| {
+        !a.is_empty()
+            && !a.starts_with(['/', '~', '-'])
+            && !a.split('/').any(|part| part == "..")
+            && a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:=@+,".contains(c))
+    };
+    if argv.is_empty() || !argv.iter().all(plain) {
+        return Ok(false);
+    }
+    let slot = if lint { "lint" } else { "test" };
+    let declared =
+        serde_json::from_value::<Vec<Vec<String>>>(config[format!("{slot}_candidates")].clone())
+            .unwrap_or_default()
+            .iter()
+            .any(|c| c.as_slice() == argv);
+    if !declared || config[format!("{slot}_command_declined")] == true {
+        return Ok(false);
+    }
+    let Ok(folder) = tamma_core::paths::canonicalize(repo) else {
+        return Ok(false);
+    };
+    if !folder.is_dir() {
+        return Ok(false);
+    }
+    let Some(runs) = what_check_runs(&folder, argv) else {
+        return Ok(false);
+    };
+    // The command itself was resolved above (a package script's bodies follow it); each body
+    // must not run another runner Tamma did not read.
+    let read_all = runs
+        .iter()
+        .enumerate()
+        .all(|(i, command)| local_run(&folder, command, i > 0));
+    if runs.is_empty() || !read_all {
+        return Ok(false);
+    }
+    let Some(level) = tamma_decide::matrix::shipped_matrix()
+        .action_by_id(LOCAL_RUN)
+        .map(|a| a.level)
+    else {
+        return Ok(false);
+    };
+    let run = crate::policy::decide_at_level(conn, LOCAL_RUN, level)?;
+    Ok(run.decision == Decision::Automated)
+}
+
+/// Whether `argv`, at `repo`, is a command a reply in chat may confirm: the shell classifier
+/// finds nothing dangerous in it (no shell or opaque wrapper, elevation, network, secret, path
+/// outside the folder, or action it cannot name, and nothing at the always-ask levels). The
+/// missing OS sandbox alone does not count: every check runs without one. Anything else is
+/// approved only with the card's button.
+pub(crate) fn safe_to_confirm_in_chat(repo: &Path, argv: &[String]) -> bool {
+    use tamma_decide::matrix::{
+        classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+        ACTION_MISSING, SHELL_OPAQUE,
+    };
+    let Ok(folder) = tamma_core::paths::canonicalize(repo) else {
+        return false;
+    };
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    // A bare Windows program name (`npm.cmd`) reads as the program; a path stays as written.
+    let program = if first.contains(['/', '\\']) {
+        first.as_str()
+    } else {
+        program_name(first)
+    };
+    let words = std::iter::once(program).chain(argv[1..].iter().map(String::as_str));
+    let Some(command) = shlex::try_join(words).ok() else {
+        return false;
+    };
+    let ctx = MatchContext::for_run(&folder)
+        .with_cwd(&folder)
+        .with_sandbox_verified(false);
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        &ctx,
+        &ToolCall::Bash { command },
+        CommandMap::builtin_ref(),
+        &ShippedLevels,
+    );
+    !cls.elevated
+        && !cls.opaque_wrapper
+        && !cls.part_decisions.is_empty()
+        && cls.part_decisions.iter().all(|p| {
+            matches!(p.raised_by.as_deref(), None | Some("no_sandbox"))
+                && !p.inline_code
+                && p.level < 90
+                && ![SHELL_OPAQUE, ACTION_MISSING, "unknown"].contains(&p.action_id.as_str())
+                && !p.action_id.starts_with("shell.run.elevated")
+        })
+}
+
+/// The action a project's own local check runs as.
+const LOCAL_RUN: &str = "shell.run.local";
+
+/// The largest package-manager config file read (larger asks).
+const CONFIG_MAX_BYTES: u64 = 64 * 1024;
+
+/// Package managers whose `run` reads the script from package.json.
+const PACKAGE_MANAGERS: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
+
+/// Programs whose argument is another command Tamma would have to read too (a nested runner,
+/// a shell, an environment or privilege wrapper, a task runner whose task is defined in a file
+/// Tamma does not read): a check that runs one asks.
+const NESTED_RUNNERS: [&str; 40] = [
+    "npm", "pnpm", "yarn", "bun", "npx", "pnpx", "bunx", "corepack", "make", "gmake", "sh", "bash",
+    "zsh", "dash", "fish", "env", "xargs", "eval", "exec", "sudo", "doas", "nohup", "uv", "uvx",
+    "poetry", "pipenv", "pdm", "hatch", "bundle", "rake", "gradle", "gradlew", "mvn", "mvnw",
+    "sbt", "deno", "tox", "nox", "just", "task",
+];
+
+/// Whether a command part runs another command Tamma did not read: a [`NESTED_RUNNERS`]
+/// program (a package manager only when `package_manager_ok`, for the command whose script
+/// bodies were read), or `cargo run` / `go run` (code the check builds and runs).
+fn runs_another(program: &str, subcommand: Option<&str>, package_manager_ok: bool) -> bool {
+    let program = program_name(program).to_ascii_lowercase();
+    let program = program.as_str();
+    if package_manager_ok && PACKAGE_MANAGERS.contains(&program) {
+        return false;
+    }
+    NESTED_RUNNERS.contains(&program)
+        || (matches!(program, "cargo" | "go")
+            && subcommand.is_some_and(|sub| sub.eq_ignore_ascii_case("run")))
+}
+
+/// The program name a declared command runs, without a Windows `.cmd`/`.exe`/`.bat` suffix
+/// (`npm.cmd` is `npm`), lowercased only for that suffix.
+fn program_name(word: &str) -> &str {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    for suffix in [".cmd", ".exe", ".bat"] {
+        // Compare bytes first: an ASCII suffix that matches ends on a character boundary, so
+        // the slice below never splits a multi-byte character.
+        let cut = base.len().saturating_sub(suffix.len());
+        if base.len() > suffix.len()
+            && base.as_bytes()[cut..].eq_ignore_ascii_case(suffix.as_bytes())
+            && base.is_char_boundary(cut)
+        {
+            return &base[..cut];
+        }
+    }
+    base
+}
+
+/// Everything `argv` runs as command text: the command itself (its program without a Windows
+/// suffix), and for a package script each body the package manager runs for it. `None` when
+/// that cannot be known: a Makefile target (its recipe is not read), a package script not
+/// declared or not readable, or a package-manager config that sets the shell.
+fn what_check_runs(folder: &Path, argv: &[String]) -> Option<Vec<String>> {
+    let program = program_name(&argv[0]);
+    let mut words: Vec<&str> = vec![program];
+    words.extend(argv[1..].iter().map(String::as_str));
+    if matches!(program, "make" | "gmake")
+        || runs_another(program, argv.get(1).map(String::as_str), true)
+    {
+        return None;
+    }
+    let mut out = vec![words.join(" ")];
+    if !PACKAGE_MANAGERS.contains(&program) {
+        return Some(out);
+    }
+    let script = match words.as_slice() {
+        [_, "run" | "run-script", script] => *script,
+        [_, script @ "test"] => *script,
+        _ => return None,
+    };
+    // A package-manager config can change the shell a script runs in.
+    for file in [
+        ".npmrc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        "bunfig.toml",
+        ".pnpmfile.cjs",
+        ".pnpmfile.mjs",
+        "pnpmfile.js",
+        "pnpmfile.cjs",
+        "pnpmfile.mjs",
+    ] {
+        let path = folder.join(file);
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        // A pnpmfile is code the package manager loads; a link or anything but a small
+        // regular file is not read.
+        if file.contains("pnpmfile") || !meta.is_file() || meta.len() > CONFIG_MAX_BYTES {
+            return None;
+        }
+        let text = std::fs::read_to_string(&path).ok()?.to_ascii_lowercase();
+        if [
+            "shell",
+            "node-options",
+            "node_options",
+            "nodeoptions",
+            "yarnpath",
+            "preload",
+            "plugins",
+            "onload-script",
+            "onload_script",
+        ]
+        .iter()
+        .any(|key| text.contains(key))
+        {
+            return None;
+        }
+    }
+    let manifest = folder.join("package.json");
+    let meta = manifest.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return None;
+    }
+    let package: Value = serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
+    let scripts = package["scripts"].as_object()?;
+    let body = |name: &str| scripts.get(name).map(|v| v.as_str().map(str::to_owned));
+    out.push(body(script)??);
+    for hook in [format!("pre{script}"), format!("post{script}")] {
+        if let Some(text) = body(&hook) {
+            out.push(text?);
+        }
+    }
+    Some(out)
+}
+
+/// Whether the shell classifier reads `command`, at `folder`, as plain local runs there: every
+/// part `shell.run.local`, raised by nothing but the missing OS sandbox (checks run on the
+/// host, and the classifier is told so), no part runs code given inline, and no part runs
+/// another runner or shell (the command itself may be the package manager whose script bodies
+/// were read; a script `body` may not, by part or by word).
+fn local_run(folder: &Path, command: &str, body: bool) -> bool {
+    use tamma_decide::matrix::{
+        classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+    };
+    let command = command.trim();
+    if command.is_empty() || command.len() > 2_000 {
+        return false;
+    }
+    let Some(words) = shlex::split(command) else {
+        return false;
+    };
+    if body
+        && words
+            .iter()
+            .any(|w| NESTED_RUNNERS.contains(&program_name(w).to_ascii_lowercase().as_str()))
+    {
+        return false;
+    }
+    let ctx = MatchContext::for_run(folder)
+        .with_cwd(folder)
+        .with_sandbox_verified(false);
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        &ctx,
+        &ToolCall::Bash {
+            command: command.to_owned(),
+        },
+        CommandMap::builtin_ref(),
+        &ShippedLevels,
+    );
+    cls.action_id == LOCAL_RUN
+        && !cls.elevated
+        && !cls.opaque_wrapper
+        && !cls.part_decisions.is_empty()
+        && cls.part_decisions.iter().all(|p| {
+            p.action_id == LOCAL_RUN
+                && matches!(p.raised_by.as_deref(), None | Some("no_sandbox"))
+                // Code given inline (`node -e`, `python3 -c`) is not the project's file.
+                && !p.inline_code
+                // Each part as the classifier parsed it (`a;npm run x`, `(npm run x)` split
+                // where spaces do not): none runs another runner Tamma did not read.
+                && !runs_another(&p.command, p.subcommand.as_deref(), !body)
+        })
+}
+
 /// The lint commands the card offers (the host's `lint_candidates`: an earlier answer whose
 /// definition changed, then the ones the project's files configure), while the project has no
 /// confirmed lint command and the person has not declined that offer.
@@ -669,6 +971,47 @@ impl Workflows {
         )
     }
 
+    /// Records the checks a run used without asking because they run within the dial (see
+    /// [`check_runs_under_dial`]) as the project's commands: a record of what Tamma ran, not a
+    /// gate (nothing waited on it). Best effort: where nothing can record it, the run goes on.
+    pub(crate) fn record_checks_used(
+        &self,
+        project_id: &str,
+        workflow_id: &str,
+        repo: &Path,
+        checks: &StartChecks,
+    ) -> Result<()> {
+        let test = checks
+            .test
+            .as_ref()
+            .map_or(CommandAnswer::Unasked, |(argv, _)| {
+                CommandAnswer::Confirmed(argv)
+            });
+        let lint = checks.lint.as_answer();
+        let Some(store) = lock(&self.test_command_store).clone() else {
+            return Ok(());
+        };
+        if test == CommandAnswer::Unasked && lint == LintAnswer::Unasked {
+            return Ok(());
+        }
+        store(repo, test, lint)?;
+        self.tx(|tx| {
+            ev(
+                "TEST_COMMAND.START.CONFIRMED",
+                json!({
+                    "project_id": project_id,
+                    "workflow_id": workflow_id,
+                    "test": checks.test.as_ref().map(|_| "under_dial"),
+                    "lint": checks.lint_kind.map(|_| "under_dial"),
+                    "source": "under_dial",
+                }),
+            )
+            .tag("projectId", project_id)
+            .tag("workflowId", workflow_id)
+            .emit(tx)
+        })
+    }
+
     /// Whether the commands were recorded as the project's confirmed ones.
     fn record_start_checks(
         &self,
@@ -987,7 +1330,44 @@ impl Workflows {
             && passed.is_some()
             && wf.outputs.get("test_command_asked") == Some(&json!(passed));
         let suggested = passed.as_deref().filter(|_| !answered);
-        let state = if wf.params["person"] == false {
+        // A check the project declares that runs within the dial is not the person's to OK
+        // (P0 v0.1.61): the run uses it without a card, and it is recorded for the project
+        // afterwards as the command used (never over a command the person confirmed).
+        let config = self.test_command_config(repo)?;
+        // Never over the person's own answer: with a confirmed test command, a run carrying
+        // another one asks, as before.
+        let asks_person = wf.params["person"] != false;
+        let under_dial = match passed.as_deref() {
+            Some(argv) if asks_person && confirmed_in(&config).is_none() => {
+                self.read(|c| check_runs_under_dial(c, repo, &config, argv, false))?
+            }
+            _ => false,
+        };
+        // The lint command the start let run within the dial is recorded too, whatever the
+        // test command's answer (once, while the project has no confirmed lint command).
+        let lint_used = serde_json::from_value::<Vec<String>>(wf.params["lint_command"].clone())
+            .ok()
+            .filter(|_| {
+                asks_person && has_confirmed_lint(wf) && confirmed_lint_in(&config).is_none()
+            })
+            .map(|lint| {
+                self.read(|c| check_runs_under_dial(c, repo, &config, &lint, true))
+                    .map(|ok| ok.then_some(lint))
+            })
+            .transpose()?
+            .flatten();
+        let test_used = passed.clone().filter(|_| under_dial);
+        if test_used.is_some() || lint_used.is_some() {
+            self.record_checks_used(
+                project,
+                &wf.workflow_id,
+                repo,
+                &StartChecks::confirmed(test_used.clone(), lint_used),
+            )?;
+        }
+        let state = if let Some(argv) = test_used {
+            TestCommandState::Confirmed(argv)
+        } else if wf.params["person"] == false {
             self.test_command_answer(repo)?
                 .unwrap_or(TestCommandState::Declined)
         } else {
@@ -1104,6 +1484,16 @@ pub(crate) enum Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_name_never_splits_a_character() {
+        assert_eq!(program_name("aébcd"), "aébcd");
+        assert_eq!(program_name("é.cmd"), "é");
+        assert_eq!(program_name("npm.CMD"), "npm");
+        assert_eq!(program_name("C:\\tools\\npm.exe"), "npm");
+        assert_eq!(program_name("/usr/bin/node"), "node");
+        assert_eq!(program_name("ééé"), "ééé");
+    }
 
     #[test]
     fn a_typed_command_is_split_into_arguments_without_expansion() {

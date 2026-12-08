@@ -1484,8 +1484,16 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
 
         let mut cmd = sandbox.command(&policy, &program, args)?;
         cmd.current_dir(&cwd);
-        cmd.stdin(Stdio::inherit());
-        cmd.stderr(Stdio::inherit());
+        // A stdin or stderr naming a file the sandbox hides (Claude Code's FIFOs in its private
+        // temp folder) is one the command cannot even `fstat`: node aborts on it. Both reach
+        // the command as pipes the launcher relays instead (`confined_stdio`).
+        if confined_stdio::stdin_needs_relay(&[policy.run_root(), policy.scratch()]) {
+            let relayed = confined_stdio::relay_stdin().map_err(|_| Unavailable::SpawnFailed)?;
+            cmd.stdin(Stdio::from(relayed));
+        } else {
+            cmd.stdin(Stdio::inherit());
+        }
+        cmd.stderr(Stdio::piped());
 
         if let Some(raw_path) = std::env::var_os("PATH").and_then(|v| v.into_string().ok()) {
             let clean = tamma_core::tool_path::sanitize(&raw_path);
@@ -1529,6 +1537,11 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             let _ = verified.child().wait();
             return Err(e);
         }
+        let stderr_relay = verified
+            .child()
+            .stderr
+            .take()
+            .map(|e| confined_stdio::StderrRelay::start(std::os::fd::OwnedFd::from(e)));
         let mut out = std::io::stdout().lock();
         let mut buf = [0u8; 4096];
         loop {
@@ -1546,7 +1559,11 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         let status = verified
             .child()
             .wait()
-            .map_err(|_| Unavailable::SpawnFailed)?;
+            .map_err(|_| Unavailable::SpawnFailed);
+        if let Some(relay) = stderr_relay {
+            relay.finish();
+        }
+        let status = status?;
         if let Some(relay) = cwd_relay {
             relay.deliver();
         }
@@ -3083,3 +3100,6 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod launcher_lifetime_tests;
+
+#[cfg(unix)]
+mod confined_stdio;
