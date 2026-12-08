@@ -472,6 +472,32 @@ fn help_options(subject: &Value) -> Value {
     Value::Array(out)
 }
 
+/// The response ids (`accept`, `request_revision`, `reject`, …) the card for `task` offers, as
+/// `task.inbox` lists it: the same options Desktop's card shows, for clients that answer
+/// without Desktop (`tamma unattended approvals`).
+pub fn offered_responses(task: &Value) -> Vec<String> {
+    let kind = task["kind"].as_str().unwrap_or_default();
+    let subject = &task["subject"];
+    let options = if kind == crate::orc::agent::HELP_GATE {
+        help_options(subject)
+    } else {
+        let escalated = kind == "escalation" || subject.get("escalated_from").is_some();
+        options_for(
+            kind,
+            escalated,
+            subject,
+            task["summary"].as_str().unwrap_or_default(),
+            task["reason"].as_str().unwrap_or_default(),
+        )
+    };
+    options
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
 fn static_task_kind(kind: &str) -> &'static str {
     match kind {
         "acceptance" => "acceptance",

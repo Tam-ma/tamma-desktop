@@ -1107,6 +1107,37 @@ async fn the_kit_answers_real_approvals_but_never_desktop_cards() {
     );
     drop(agent);
 
+    // Neither takes a revision (a gate would take one as a denial): `revise` is refused before
+    // asking for feedback, with the answers that apply, and answers nothing.
+    assert_eq!(tool["answers"], json!(["allow", "deny"]), "{tool}");
+    assert_eq!(gate["answers"], json!(["allow", "deny"]), "{gate}");
+    for (item, what) in [(&tool, "a tool approval"), (&gate, "this action card")] {
+        let item_id = item["id"].as_str().unwrap().to_owned();
+        for feedback in [None, Some("try again")] {
+            let mut args = vec![
+                "approvals".to_owned(),
+                "answer".into(),
+                item_id.clone(),
+                "revise".into(),
+            ];
+            if let Some(f) = feedback {
+                args.extend(["-m".to_owned(), f.to_owned()]);
+            }
+            let v = expect(&step(args).await, USAGE);
+            let why = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                why.starts_with(&format!("{what} takes no `revise`"))
+                    && why.contains(&format!("approvals answer {item_id} deny")),
+                "{v}"
+            );
+        }
+    }
+    assert_eq!(
+        listed(&fake_home, &home).await.0.len(),
+        2,
+        "nothing was answered"
+    );
+
     // The kit answers both.
     let v = expect(
         &step(vec![
