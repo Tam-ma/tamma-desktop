@@ -90,10 +90,10 @@ fn diff_flags_before_dd_turn_the_program_off() {
     let repo = Repo::new();
     let got =
         repo.classify_diff_program_on("git diff --no-ext-diff --no-textconv HEAD~1 -- README.md");
-    assert_eq!(got, ("git.read".to_owned(), 1));
+    assert_eq!(got, ("git.read".to_owned(), 0));
     // Without them the guard steps aside: the line is not the plain read.
     let got = repo.classify_diff_program_on("git diff HEAD~1 -- README.md");
-    assert_ne!(got, ("git.read".to_owned(), 1));
+    assert_ne!(got, ("git.read".to_owned(), 0));
 }
 
 /// After `--` the two words are paths: the external program still runs. Probed on the head:
@@ -110,7 +110,7 @@ fn diff_flags_after_dd_are_paths_not_options() {
         "git diff --no-textconv HEAD~1 -- --no-ext-diff",
     ] {
         let got = repo.classify_diff_program_on(line);
-        assert_ne!(got, ("git.read".to_owned(), 1), "{line}");
+        assert_ne!(got, ("git.read".to_owned(), 0), "{line}");
     }
 }
 
@@ -120,7 +120,7 @@ fn diff_flags_after_dd_are_paths_not_options() {
 fn rebinds(repo: &Repo, line: &str) -> bool {
     let (action, level) = repo.classify(line);
     match (action.as_str(), level) {
-        ("fs.read", 1) => true,
+        ("fs.read", 0) => true,
         (_, l) if l >= 85 => false,
         other => panic!("{line}: unexpected {other:?}"),
     }
@@ -206,7 +206,7 @@ fn a_cd_with_a_redirection_then_semicolon_leaves_the_folder_unknown() {
         "cd /etc build; cat passwd",
     ] {
         let (action, level) = repo.classify(line);
-        assert_ne!((action.as_str(), level), ("fs.read", 1), "{line}");
+        assert_ne!((action.as_str(), level), ("fs.read", 0), "{line}");
     }
 }
 

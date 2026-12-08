@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(m.dial.never, 101);
         let level = |id: &str| m.actions.iter().find(|a| a.id == id).map(|a| a.level);
         // The five examples on screen 3.
-        assert_eq!(level("fs.read"), Some(1));
+        assert_eq!(level("fs.read"), Some(0));
         assert_eq!(level("fs.write"), Some(25));
         assert_eq!(level("git.commit"), Some(30));
         assert_eq!(level("git.push"), Some(60));

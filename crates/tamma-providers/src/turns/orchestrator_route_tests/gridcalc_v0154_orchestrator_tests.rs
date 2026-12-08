@@ -372,7 +372,7 @@ fn a_read_only_steps_unread_ask_goes_to_the_judge_first() {
     g.run.judged_by(judge.clone(), Duration::from_secs(5));
     let req = bash(
         "seq-8298",
-        &format!("git check-attr -a src/cli.js > {out}; cat {out} | head"),
+        &format!("git annotate -s src/cli.js > {out}; cat {out} | head"),
     );
     let (decision, carded, audits) = g.ask(
         "wf-8298",
@@ -440,7 +440,7 @@ impl ApprovalMemorySource for Kept {
     }
 }
 
-/// The model's list for `git check-attr -a <path>`: a read of the path.
+/// The model's list for `git annotate -s <path>`: a read of the path.
 fn reads(path: &str) -> String {
     format!(r#"{{"parts":[{{"part":1,"actions":[{{"action":"git.read","paths":["{path}"]}}]}}]}}"#)
 }
@@ -452,9 +452,9 @@ fn a_judged_unknown_program_is_remembered_and_answered_without_the_model_next_ti
     let memory = ApprovalMemory::new(Some(kept.clone()));
     let judge = FakeJudge::new(&reads(".run-output"));
     g.run.judged_by(judge.clone(), Duration::from_secs(5));
-    // Call 1: `git check-attr` is a subcommand the command map does not know
+    // Call 1: `git annotate` is a subcommand the command map does not know
     // (`ACTION.MISSING`, 85): the model maps it, the engine allows it, and the allow is kept.
-    let first = bash("check-ignore-1", "git check-attr -a .run-output");
+    let first = bash("check-ignore-1", "git annotate -s .run-output");
     let (decision, carded, audits) = g.ask(
         "wf-l3-1",
         "plan-implementation",
@@ -475,7 +475,7 @@ fn a_judged_unknown_program_is_remembered_and_answered_without_the_model_next_ti
         assert!(key.starts_with("judge:v1:"), "{key}");
         // The key is a digest: no word of the call.
         assert!(
-            !key.contains("run-output") && !key.contains("check"),
+            !key.contains("run-output") && !key.contains("annotate"),
             "{key}"
         );
         assert_eq!(
@@ -484,7 +484,7 @@ fn a_judged_unknown_program_is_remembered_and_answered_without_the_model_next_ti
         );
     }
     // Call 2, the same shape with another path: answered from memory, with no model call.
-    let second = bash("check-ignore-2", "git check-attr -a package.json");
+    let second = bash("check-ignore-2", "git annotate -s package.json");
     let started = Instant::now();
     let (decision, carded, audits) = g.ask(
         "wf-l3-2",
@@ -509,7 +509,7 @@ fn a_judged_unknown_program_is_remembered_and_answered_without_the_model_next_ti
     // best of three, so a test machine busy with other tests does not stand for the path.
     let mut best = a["routing"]["judge"]["delayMs"].as_u64().unwrap();
     for i in 0..2 {
-        let req = bash(&format!("check-ignore-r{i}"), "git check-attr -a SPEC.md");
+        let req = bash(&format!("check-ignore-r{i}"), "git annotate -s SPEC.md");
         let (decision, _, audits) = g.ask(
             &format!("wf-l3-r{i}"),
             "plan-implementation",
@@ -536,18 +536,18 @@ fn a_remembered_shape_never_clears_a_value_it_was_not_shown() {
     let memory = ApprovalMemory::new(Some(kept.clone()));
     let judge = FakeJudge::new(&reads(".run-output"));
     g.run.judged_by(judge.clone(), Duration::from_secs(5));
-    let first = bash("ci-1", "git check-attr -a .run-output");
+    let first = bash("ci-1", "git annotate -s .run-output");
     let (decision, ..) = g.ask("wf-v-1", "implement-feature", true, memory.clone(), &first);
     assert_eq!(decision, ApprovalDecision::AllowOnce);
     assert_eq!(judge.calls(), 1);
     for (i, command) in [
         // A secret file: the engine classes it a secret read, so the model is asked (and its
         // list, which leaves the path out, is not enough).
-        "git check-attr -a .env",
+        "git annotate -s .env",
         // A path outside the run.
-        "git check-attr -a /etc/hosts",
+        "git annotate -s /etc/hosts",
         // A word that is no file here: perhaps a host.
-        "git check-attr -a example.com",
+        "git annotate -s example.com",
     ]
     .into_iter()
     .enumerate()
@@ -570,7 +570,7 @@ fn a_remembered_shape_never_clears_a_value_it_was_not_shown() {
     }
     // A read-only step is a key of its own.
     let calls = judge.calls();
-    let req = bash("ci-ro", "git check-attr -a package.json");
+    let req = bash("ci-ro", "git annotate -s package.json");
     let (_, _, audits) = g.ask("wf-v-ro", "verify-change", false, memory.clone(), &req);
     assert_eq!(audits.last().unwrap().get("remembered"), None);
     assert_eq!(judge.calls(), calls + 1);
@@ -693,12 +693,12 @@ fn a_redirect_never_reaches_a_remembered_shape() {
     let (asked, answered, kept) = remembered_then(
         &g,
         "redir",
-        "git check-attr -a .run-output",
+        "git annotate -s .run-output",
         &named("git.read", &[".run-output"]),
         &[
-            "git check-attr -a SPEC.md > src/ops.js",
-            "git check-attr -a SPEC.md; git check-attr -a README.md",
-            "git check-attr -a SPEC.md | head",
+            "git annotate -s SPEC.md > src/ops.js",
+            "git annotate -s SPEC.md; git annotate -s README.md",
+            "git annotate -s SPEC.md | head",
         ],
     );
     assert_eq!((asked, answered), (3, 0));
@@ -714,10 +714,10 @@ fn a_redirect_never_reaches_a_remembered_shape() {
         ..Default::default()
     };
     for command in [
-        "git check-attr -a SPEC.md > /dev/null",
-        "git check-attr -a SPEC.md < README.md",
-        "git check-attr -a SPEC.md && true",
-        "git check-attr -a $(ls)",
+        "git annotate -s SPEC.md > /dev/null",
+        "git annotate -s SPEC.md < README.md",
+        "git annotate -s SPEC.md && true",
+        "git annotate -s $(ls)",
     ] {
         assert!(
             policy
@@ -756,7 +756,7 @@ fn only_a_list_of_reads_is_remembered() {
 fn a_kept_refusal_is_never_written_over() {
     let g = GitRun::new();
     let root = g.run.root_path();
-    let req = bash("deny-0", "git check-attr -a .run-output");
+    let req = bash("deny-0", "git annotate -s .run-output");
     let policy = crate::approvals::ReadPolicy {
         dial: 75,
         worktree_edits: true,
@@ -844,11 +844,11 @@ fn only_an_allow_of_an_unknown_program_is_remembered() {
     // Escalated: the model's list names a read outside the run.
     let judge = FakeJudge::new(&reads("/etc/hosts"));
     g.run.judged_by(judge.clone(), Duration::from_secs(5));
-    let req = bash("esc", "git check-attr -a /etc/hosts");
+    let req = bash("esc", "git annotate -s /etc/hosts");
     let (decision, ..) = g.ask("wf-o-1", "implement-feature", true, memory.clone(), &req);
     assert!(!decision.is_allow());
     // Unseeable: a variable the model cannot see.
-    let req = bash("unseen", "git check-attr -a $DIR");
+    let req = bash("unseen", "git annotate -s $DIR");
     let (decision, ..) = g.ask("wf-o-2", "implement-feature", true, memory.clone(), &req);
     assert!(!decision.is_allow());
     // Written then run: allowed by the model, never remembered (the file's content is a value).
@@ -873,7 +873,7 @@ fn only_an_allow_of_an_unknown_program_is_remembered() {
 fn a_kept_allow_that_does_not_replay_still_lets_the_model_allow() {
     let g = GitRun::new();
     let root = g.run.root_path();
-    let req = bash("kept-0", "git check-attr -a .run-output");
+    let req = bash("kept-0", "git annotate -s .run-output");
     let policy = crate::approvals::ReadPolicy {
         dial: 75,
         worktree_edits: true,

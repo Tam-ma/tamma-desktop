@@ -3,6 +3,7 @@
 //! and R3 abstract-only fallback logging.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -104,6 +105,13 @@ enum RemoteUrlRisk {
     OutsideProject,
 }
 
+/// A map for the per-classification caches below: their keys are paths and command words,
+/// hashed many times per approval, where the standard hasher's cost showed.
+type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+
+/// `(action, rule)` indexes into a matrix's actions and each one's `match_rules`, in order.
+type RuleIndexes = Arc<Vec<(usize, usize)>>;
+
 /// Shared per-classification path evaluation budget and symlink/canonicalize/walk memoization cache.
 #[derive(Debug, Default)]
 struct PathEvalState {
@@ -113,8 +121,10 @@ struct PathEvalState {
     /// ([`MAX_GLOB_DIR_SCAN_ENTRIES`]). Only a matched entry is a path evaluation.
     glob_scan_entries: usize,
     budget_exceeded: bool,
-    canon_cache: HashMap<PathBuf, Option<PathBuf>>,
-    is_symlink_cache: HashMap<PathBuf, bool>,
+    /// Keyed by the path's bytes (hashing a `Path` walks its components; a path spelled two
+    /// ways is looked at twice, with the same answer).
+    canon_cache: FastMap<std::ffi::OsString, Option<PathBuf>>,
+    is_symlink_cache: FastMap<std::ffi::OsString, bool>,
     tree_walk_cache: HashMap<(PathBuf, bool, bool), TreeWalkOutcome>,
     /// The names a glob segment matched in a directory (`None`: the directory could not be
     /// listed), so a glob the classification judges several times lists its directory once.
@@ -124,6 +134,20 @@ struct PathEvalState {
     git_global_url_rules_cache: Option<GitGlobalUrlRules>,
     git_packed_refs_cache: HashMap<PathBuf, Option<Arc<HashSet<String>>>>,
     git_index_check_cache: HashMap<PathBuf, IndexCheckOutcome>,
+    /// The rules each path matches ([`path_rules_matched`]).
+    path_rules_cache: FastMap<PathRulesKey, RuleIndexes>,
+    /// Which roots are managed run or scratch folders ([`MatchContext::managed_root`]).
+    managed_root_cache: FastMap<(&'static str, PathBuf, PathBuf), bool>,
+    /// Which paths are secret files ([`MatchContext::sensitive_file`]).
+    sensitive_cache: FastMap<std::ffi::OsString, bool>,
+    /// Each path's canonical spelling, its missing tail kept ([`canonicalize_with_suffix`]).
+    canon_suffix_cache: FastMap<std::ffi::OsString, Option<PathBuf>>,
+    /// Whether a path escapes a root by a link ([`escapes_root_via_symlink`]).
+    escapes_cache: FastMap<[std::ffi::OsString; 3], bool>,
+    /// The repository each folder is in ([`resolve_git_repo_for_dir`]).
+    git_repo_cache: FastMap<std::ffi::OsString, Option<GitRepoInfo>>,
+    /// The rules matched against a whole command, for one matrix ([`whole_bash_rules`]).
+    whole_bash_rules: Option<(usize, RuleIndexes)>,
     total_tree_walk_entries: usize,
     /// When the walks of this classification must stop, together: set by the first walk to
     /// `ctx.walk_budget` from then.
@@ -217,6 +241,12 @@ pub struct MatchContext {
     /// `--no-ext-diff --no-textconv` leave on (a clean filter an attributes file names, an
     /// fsmonitor hook). Defaults to `false`.
     pub git_no_other_program: bool,
+    /// The caller read every git setting the run's repository sees (system, global, local,
+    /// worktree and the files they include) and none looks like a credential: no
+    /// `credential.*` or `*.extraheader` key, no password or token key, and no URL with a user
+    /// or password in it ([`crate::matrix::git_config_holds_secret`]). The
+    /// `requires_git_config_clean` form guard: `git config --list` prints them all.
+    pub git_config_clean: bool,
     /// The run's own commits, as full ids (the run's base and the change under review): a
     /// commit a form may name besides `HEAD` ([`ArgKind::RunCommit`]). Set by the caller.
     pub run_commits: Vec<String>,
@@ -285,6 +315,7 @@ impl Default for MatchContext {
             private_tmp_mounted: false,
             git_no_diff_program: false,
             git_no_other_program: false,
+            git_config_clean: false,
             run_commits: Vec::new(),
             sure_first_cd: None,
             pipe_name_spelled: false,
@@ -462,27 +493,87 @@ impl MatchContext {
 
     fn cached_canonicalize(&self, path: &Path) -> Option<PathBuf> {
         if let Ok(s) = self.eval_state.lock() {
-            if let Some(hit) = s.canon_cache.get(path) {
+            if let Some(hit) = s.canon_cache.get(path.as_os_str()) {
                 return hit.clone();
             }
         }
-        let res = super::host_disk::canonicalize(path).ok();
+        // A path that is not there (or can't be: a part is a file, a name is too long) has no
+        // canonical spelling: one `lstat` tells, where resolving it looks at each part.
+        let missing = matches!(
+            super::host_disk::symlink_metadata(path),
+            Err(e) if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::InvalidFilename
+            )
+        );
+        let res = if missing {
+            None
+        } else {
+            super::host_disk::canonicalize(path).ok()
+        };
         if let Ok(mut s) = self.eval_state.lock() {
-            s.canon_cache.insert(path.to_path_buf(), res.clone());
+            s.canon_cache
+                .insert(path.as_os_str().to_os_string(), res.clone());
         }
         res
     }
 
+    /// Whether `root` is a managed run (or scratch) folder strictly inside `state_root`, looked
+    /// at once per classification: every path a line reads asks it.
+    fn managed_root(
+        &self,
+        kind: &'static str,
+        root: &Path,
+        state_root: &Path,
+        check: impl FnOnce() -> bool,
+    ) -> bool {
+        let key = (kind, root.to_path_buf(), state_root.to_path_buf());
+        if let Some(hit) = self
+            .eval_state
+            .lock()
+            .ok()
+            .and_then(|s| s.managed_root_cache.get(&key).copied())
+        {
+            return hit;
+        }
+        let managed = check();
+        if let Ok(mut s) = self.eval_state.lock() {
+            s.managed_root_cache.insert(key, managed);
+        }
+        managed
+    }
+
+    /// [`is_sensitive_file_path`], once per classification for each path.
+    fn sensitive_file(&self, path: &Path) -> bool {
+        if let Some(hit) = self
+            .eval_state
+            .lock()
+            .ok()
+            .and_then(|s| s.sensitive_cache.get(path.as_os_str()).copied())
+        {
+            return hit;
+        }
+        let sensitive = is_sensitive_file_path(path);
+        if let Ok(mut s) = self.eval_state.lock() {
+            s.sensitive_cache
+                .insert(path.as_os_str().to_os_string(), sensitive);
+        }
+        sensitive
+    }
+
     fn cached_is_symlink(&self, path: &Path) -> bool {
         if let Ok(s) = self.eval_state.lock() {
-            if let Some(&hit) = s.is_symlink_cache.get(path) {
+            if let Some(&hit) = s.is_symlink_cache.get(path.as_os_str()) {
                 return hit;
             }
         }
         let is_link =
             super::host_disk::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
         if let Ok(mut s) = self.eval_state.lock() {
-            s.is_symlink_cache.insert(path.to_path_buf(), is_link);
+            s.is_symlink_cache
+                .insert(path.as_os_str().to_os_string(), is_link);
         }
         is_link
     }
@@ -566,6 +657,13 @@ impl MatchContext {
     pub fn with_git_programs_off(mut self, no_diff: bool, no_other: bool) -> Self {
         self.git_no_diff_program = no_diff;
         self.git_no_other_program = no_other;
+        self
+    }
+
+    /// Whether every git setting the run's repository sees is free of credentials (the
+    /// `requires_git_config_clean` form guard).
+    pub fn with_git_config_clean(mut self, clean: bool) -> Self {
+        self.git_config_clean = clean;
         self
     }
 
@@ -2102,6 +2200,24 @@ fn match_glob_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, us
 /// unmatched trailing glob through an existing symlink like `src/sub/hl/.zshrc`), canonicalizes
 /// its nearest existing ancestor and re-joins the remaining trailing components.
 fn canonicalize_with_suffix(path: &Path, ctx: &MatchContext) -> Option<PathBuf> {
+    // Looked at once per classification for each path: every read of it asks.
+    if let Some(hit) = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .and_then(|s| s.canon_suffix_cache.get(path.as_os_str()).cloned())
+    {
+        return hit;
+    }
+    let canon = canonicalize_with_suffix_uncached(path, ctx);
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.canon_suffix_cache
+            .insert(path.as_os_str().to_os_string(), canon.clone());
+    }
+    canon
+}
+
+fn canonicalize_with_suffix_uncached(path: &Path, ctx: &MatchContext) -> Option<PathBuf> {
     if let Some(canon) = ctx.cached_canonicalize(path) {
         return Some(canon);
     }
@@ -2422,6 +2538,21 @@ fn normalize_path(path: &Path) -> PathBuf {
     if let Some(p) = plat_path::normalized(path) {
         return p;
     }
+    // Most paths are normal already: no `.` or `..` part, no doubled or trailing `/`. Their
+    // components put back are the same bytes, so they are kept as they are.
+    #[cfg(unix)]
+    {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let plain = !bytes.is_empty()
+            && (bytes == b"/" || !bytes.ends_with(b"/"))
+            && !bytes.windows(2).any(|w| w == b"//")
+            && bytes
+                .split(|b| *b == b'/')
+                .all(|part| part != b"." && part != b"..");
+        if plain {
+            return path.to_path_buf();
+        }
+    }
     if cfg!(windows) && plat_path::is_verbatim(path) {
         return path.to_path_buf();
     }
@@ -2445,6 +2576,29 @@ fn normalize_path(path: &Path) -> PathBuf {
 /// Uses per-classification memoization for `canonicalize` and `symlink_metadata`, and skips system
 /// symlink prefixes above `root` (such as `/var -> /private/var` on macOS).
 fn escapes_root_via_symlink(
+    raw_joined: &Path,
+    normalized: &Path,
+    root: &Path,
+    ctx: &MatchContext,
+) -> bool {
+    // Looked at once per classification for each path and root: every read of it asks.
+    let key = [raw_joined, normalized, root].map(|p| p.as_os_str().to_os_string());
+    if let Some(hit) = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .and_then(|s| s.escapes_cache.get(&key).copied())
+    {
+        return hit;
+    }
+    let escapes = escapes_root_via_symlink_uncached(raw_joined, normalized, root, ctx);
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.escapes_cache.insert(key, escapes);
+    }
+    escapes
+}
+
+fn escapes_root_via_symlink_uncached(
     raw_joined: &Path,
     normalized: &Path,
     root: &Path,
@@ -2858,39 +3012,56 @@ fn is_env_example_file(path_str: &str) -> bool {
 /// same files as `.env` and `.git/hooks` on a case-insensitive disk.
 const PROTECTED_FOLD_LEVEL: u8 = 70;
 
-/// A relative path rule matched with both sides lowercased (see [`PROTECTED_FOLD_LEVEL`]).
-fn protected_rule_matches_folded(
-    pattern: &str,
-    raw_path: &str,
-    resolved: &ResolvedPath,
-    ctx: &MatchContext,
-) -> bool {
-    let pat = pattern.trim().replace('\\', "/");
-    if pat.starts_with('/') || pat.starts_with('~') || pat.contains("${") {
-        return false;
-    }
-    let pat = pat.to_lowercase();
-    let mut subjects = vec![
-        raw_path.trim().replace('\\', "/"),
-        resolved.expanded_raw.replace('\\', "/"),
-    ];
-    if !resolved.unplaceable {
-        for root in [ctx.run_root.as_deref(), ctx.project_root.as_deref()]
-            .into_iter()
-            .flatten()
-            .chain(ctx.read_roots.iter().map(PathBuf::as_path))
-        {
-            if let Some(rel) = plat_path::below(&resolved.path, &normalize_path(root)) {
-                subjects.push(rel);
+/// What a protected rule (at [`PROTECTED_FOLD_LEVEL`] or above, relative) is matched against,
+/// lowercased, with the rule lowercased too: worked out once per path, as each path is checked
+/// against every rule.
+struct FoldedSubjects {
+    /// The typed path, its expansion, and the path below each root.
+    subjects: Vec<Subject>,
+    /// The whole resolved path, for a `**/` rule (`None` when unplaceable).
+    full: Option<Subject>,
+}
+
+impl FoldedSubjects {
+    fn new(raw_path: &str, resolved: &ResolvedPath, ctx: &MatchContext) -> Self {
+        let mut subjects = vec![
+            raw_path.trim().replace('\\', "/").to_lowercase(),
+            resolved.expanded_raw.replace('\\', "/").to_lowercase(),
+        ];
+        let mut full = None;
+        if !resolved.unplaceable {
+            for root in [ctx.run_root.as_deref(), ctx.project_root.as_deref()]
+                .into_iter()
+                .flatten()
+                .chain(ctx.read_roots.iter().map(PathBuf::as_path))
+            {
+                if let Some(rel) = plat_path::below(&resolved.path, &normalize_path(root)) {
+                    subjects.push(rel.to_lowercase());
+                }
             }
+            full = Some(Subject::new(
+                resolved
+                    .path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_lowercase(),
+            ));
         }
-        if pat.starts_with("**/") {
-            subjects.push(resolved.path.to_string_lossy().replace('\\', "/"));
+        Self {
+            subjects: subjects.into_iter().map(Subject::new).collect(),
+            full,
         }
     }
-    subjects
-        .iter()
-        .any(|s| path_glob_match(&pat, &s.to_lowercase()))
+
+    fn matches(&self, pattern: &str) -> bool {
+        let pat = pattern.trim().replace('\\', "/");
+        if pat.starts_with('/') || pat.starts_with('~') || pat.contains("${") {
+            return false;
+        }
+        let pat = pat.to_lowercase();
+        self.subjects.iter().any(|s| s.glob(&pat))
+            || (pat.starts_with("**/") && self.full.as_ref().is_some_and(|s| s.glob(&pat)))
+    }
 }
 
 fn windows_drive_prefix(path: &str) -> bool {
@@ -2913,6 +3084,8 @@ fn windows_protection_spelling(path: &str) -> &str {
     &path[..end]
 }
 
+/// Whether a `Read(...)` or `Edit(...)` pattern matches a path ([`RuleSubjects::matches`]).
+#[cfg(all(test, windows))]
 fn path_rule_matches(
     pattern: &str,
     raw_path: &str,
@@ -2920,131 +3093,344 @@ fn path_rule_matches(
     ctx: &MatchContext,
     always_human: bool,
 ) -> bool {
-    // Windows names differ only in ASCII case: rules match folded text there.
-    let protected_spelling = |path| {
-        if cfg!(windows) && always_human {
-            windows_protection_spelling(path)
-        } else {
-            path
-        }
-    };
-    let spelling = |path| plat_path::fold(&protected_spelling(path).replace('\\', "/"));
-    let resolved_text = resolved.path.to_string_lossy();
-    let resolved_slash = spelling(&resolved_text);
-    let raw_slash = spelling(raw_path.trim());
-    let expanded_slash = spelling(&resolved.expanded_raw);
+    RuleSubjects::new(raw_path, resolved, ctx, always_human).matches(pattern, ctx)
+}
 
-    // Relative path inside run_root or project_root (for rules like `Edit(.claude/**)`, `Read(**/.env)`).
-    let relative_to = |root: Option<&Path>| {
-        if resolved.unplaceable && !(cfg!(windows) && always_human) {
-            return None;
-        }
-        let root = normalize_path(root?);
-        let path = if cfg!(windows) && always_human {
-            Path::new(protected_spelling(&resolved_text))
-        } else {
-            &resolved.path
-        };
-        plat_path::below(path, &root).map(|p| plat_path::fold(&p))
-    };
-    let mut pat = plat_path::fold(&pattern.trim().replace('\\', "/"));
+/// One text a path rule is matched against, with whether it exceeds the shape bounds
+/// ([`path_exceeds_shape_bounds`]), worked out once.
+struct Subject {
+    text: String,
+    oversized: bool,
+}
 
-    // Expand `${run.scratch}` / `${project.root}`.
-    if pat.contains("${run.scratch}") {
-        let Some(ref sr) = ctx.scratch_root else {
-            return false;
-        };
-        let sr_s = plat_path::fold(&normalize_path(sr).to_string_lossy().replace('\\', "/"));
-        pat = pat.replace("${run.scratch}", &sr_s);
-    }
-    if pat.contains("${project.root}") {
-        let Some(pr) = ctx.project_root.as_ref().or(ctx.run_root.as_ref()) else {
-            return false;
-        };
-        let pr_s = plat_path::fold(&normalize_path(pr).to_string_lossy().replace('\\', "/"));
-        pat = pat.replace("${project.root}", &pr_s);
+impl Subject {
+    fn new(text: String) -> Self {
+        let oversized = path_exceeds_shape_bounds(&text);
+        Self { text, oversized }
     }
 
-    // Double leading slash (`//usr/include/**`) denotes filesystem root `/usr/include/**`.
-    if let Some(stripped) = pat.strip_prefix("//") {
-        let abs_pat = format!("/{stripped}");
-        return path_glob_match(&abs_pat, &resolved_slash)
-            || path_glob_match(&abs_pat, &raw_slash)
-            || path_glob_match(&abs_pat, &expanded_slash);
+    /// [`path_glob_match`] of `pattern` against this text.
+    fn glob(&self, pattern: &str) -> bool {
+        path_glob_match_sized(pattern, &self.text, || self.oversized)
+    }
+}
+
+/// What a `Read(...)` or `Edit(...)` rule is matched against, worked out
+/// once per path, as each path is checked against every rule.
+struct RuleSubjects {
+    always_human: bool,
+    unplaceable: bool,
+    resolved_slash: Subject,
+    raw_slash: Subject,
+    expanded_slash: Subject,
+    /// The path below the run's folder and the project's (for rules like `Edit(.claude/**)`).
+    rel_to_run: Option<Subject>,
+    rel_to_project: Option<Subject>,
+    /// The home folder, as a rule's `~/` expands to.
+    home: Option<String>,
+}
+
+impl RuleSubjects {
+    fn new(
+        raw_path: &str,
+        resolved: &ResolvedPath,
+        ctx: &MatchContext,
+        always_human: bool,
+    ) -> Self {
+        // Windows names differ only in ASCII case: rules match folded text there.
+        let protected_spelling = |path| {
+            if cfg!(windows) && always_human {
+                windows_protection_spelling(path)
+            } else {
+                path
+            }
+        };
+        let spelling = |path| plat_path::fold(&protected_spelling(path).replace('\\', "/"));
+        let resolved_text = resolved.path.to_string_lossy();
+        // Relative path inside run_root or project_root.
+        let relative_to = |root: Option<&Path>| {
+            if resolved.unplaceable && !(cfg!(windows) && always_human) {
+                return None;
+            }
+            let root = normalize_path(root?);
+            let path = if cfg!(windows) && always_human {
+                Path::new(protected_spelling(&resolved_text))
+            } else {
+                &resolved.path
+            };
+            plat_path::below(path, &root).map(|p| plat_path::fold(&p))
+        };
+        Self {
+            always_human,
+            unplaceable: resolved.unplaceable,
+            resolved_slash: Subject::new(spelling(&resolved_text)),
+            raw_slash: Subject::new(spelling(raw_path.trim())),
+            expanded_slash: Subject::new(spelling(&resolved.expanded_raw)),
+            rel_to_run: relative_to(ctx.run_root.as_deref()).map(Subject::new),
+            rel_to_project: relative_to(ctx.project_root.as_deref()).map(Subject::new),
+            home: ctx.home_dir.as_ref().map(|home| {
+                plat_path::fold(&normalize_path(home).to_string_lossy().replace('\\', "/"))
+            }),
+        }
     }
 
-    // Tilde home prefix (`~/.cargo/registry/**`, `~/.ssh/**`, `~/Library/LaunchAgents/**`).
-    if let Some(rest) = pat.strip_prefix("~/") {
-        if raw_slash.starts_with("~/") && path_glob_match(&pat, &raw_slash) {
-            return true;
+    fn matches(&self, pattern: &str, ctx: &MatchContext) -> bool {
+        let always_human = self.always_human;
+        let resolved_slash = &self.resolved_slash;
+        let raw_slash = &self.raw_slash;
+        let expanded_slash = &self.expanded_slash;
+        let mut pat = plat_path::fold(&pattern.trim().replace('\\', "/"));
+
+        // Expand `${run.scratch}` / `${project.root}`.
+        if pat.contains("${run.scratch}") {
+            let Some(ref sr) = ctx.scratch_root else {
+                return false;
+            };
+            let sr_s = plat_path::fold(&normalize_path(sr).to_string_lossy().replace('\\', "/"));
+            pat = pat.replace("${run.scratch}", &sr_s);
         }
-        if expanded_slash.starts_with("~/") && path_glob_match(&pat, &expanded_slash) {
-            return true;
+        if pat.contains("${project.root}") {
+            let Some(pr) = ctx.project_root.as_ref().or(ctx.run_root.as_ref()) else {
+                return false;
+            };
+            let pr_s = plat_path::fold(&normalize_path(pr).to_string_lossy().replace('\\', "/"));
+            pat = pat.replace("${project.root}", &pr_s);
         }
-        // `~otheruser/.ssh/id_rsa` matches `~/.ssh/**`.
-        if let Some(after_tilde) = raw_slash.strip_prefix('~') {
-            if let Some((_, tail)) = after_tilde.split_once('/') {
-                if path_glob_match(rest, tail) {
+
+        // Double leading slash (`//usr/include/**`) denotes filesystem root `/usr/include/**`.
+        if let Some(stripped) = pat.strip_prefix("//") {
+            let abs_pat = format!("/{stripped}");
+            return resolved_slash.glob(&abs_pat)
+                || raw_slash.glob(&abs_pat)
+                || expanded_slash.glob(&abs_pat);
+        }
+
+        // Tilde home prefix (`~/.cargo/registry/**`, `~/.ssh/**`, `~/Library/LaunchAgents/**`).
+        if let Some(rest) = pat.strip_prefix("~/") {
+            if raw_slash.text.starts_with("~/") && raw_slash.glob(&pat) {
+                return true;
+            }
+            if expanded_slash.text.starts_with("~/") && expanded_slash.glob(&pat) {
+                return true;
+            }
+            // `~otheruser/.ssh/id_rsa` matches `~/.ssh/**`.
+            if let Some(after_tilde) = raw_slash.text.strip_prefix('~') {
+                if let Some((_, tail)) = after_tilde.split_once('/') {
+                    if path_glob_match(rest, tail) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(ref home_s) = self.home {
+                let home_s = home_s.trim_end_matches('/');
+                // The pattern opens with the home folder and a `/`: a path that does not is
+                // no match (checked first, when the folder's name has no wildcard in it).
+                let may_match = home_s.contains(['*', '['])
+                    || resolved_slash
+                        .text
+                        .strip_prefix(home_s)
+                        .is_some_and(|r| r.starts_with('/'));
+                if may_match {
+                    let expanded_pat = format!("{home_s}/{rest}");
+                    if resolved_slash.glob(&expanded_pat) {
+                        return true;
+                    }
+                }
+            }
+            // Also match `/Users/<any>/<rest>` and `/home/<any>/<rest>` so paths like
+            // `/Users/$USER/.aws/credentials` still hit `Read(~/.aws/**)`. Each opens with
+            // its first folder and a `/` (on Windows a drive's may be any letter).
+            let home_prefixes: &[(&str, &str)] = if cfg!(windows) {
+                &[
+                    ("/users/*/", "/users/"),
+                    ("/home/*/", "/home/"),
+                    ("?:/users/*/", ""),
+                ]
+            } else {
+                &[("/Users/*/", "/Users/"), ("/home/*/", "/home/")]
+            };
+            for (user_home_prefix, opens) in home_prefixes {
+                let subjects = [resolved_slash, raw_slash, expanded_slash];
+                if !subjects.iter().any(|s| s.text.starts_with(opens)) {
+                    continue;
+                }
+                let any_home_pat = format!("{user_home_prefix}{rest}");
+                if subjects.iter().any(|s| s.glob(&any_home_pat)) {
                     return true;
                 }
             }
+            return false;
         }
-        if let Some(ref home) = ctx.home_dir {
-            let home_s =
-                plat_path::fold(&normalize_path(home).to_string_lossy().replace('\\', "/"));
-            let expanded_pat = format!("{}/{}", home_s.trim_end_matches('/'), rest);
-            if path_glob_match(&expanded_pat, &resolved_slash) {
+
+        // Absolute pattern (e.g. expanded `${project.root}/**`).
+        if pat.starts_with('/') {
+            return resolved_slash.glob(&pat);
+        }
+        if cfg!(windows) && windows_drive_prefix(&pat) && pat.as_bytes().get(2) == Some(&b'/') {
+            return (!self.unplaceable || always_human) && resolved_slash.glob(&pat);
+        }
+
+        // Relative pattern: test against relative paths (run_root / project_root) and raw path.
+        if let Some(ref rel) = self.rel_to_run {
+            if rel.glob(&pat) {
                 return true;
             }
         }
-        // Also match `/Users/<any>/<rest>` and `/home/<any>/<rest>` so paths like
-        // `/Users/$USER/.aws/credentials` still hit `Read(~/.aws/**)`.
-        let home_prefixes: &[&str] = if cfg!(windows) {
-            &["/users/*/", "/home/*/", "?:/users/*/"]
-        } else {
-            &["/Users/*/", "/home/*/"]
+        if let Some(ref rel) = self.rel_to_project {
+            if rel.glob(&pat) {
+                return true;
+            }
+        }
+        // For `**/` patterns, also match against the full resolved path (e.g., `/tmp/.env` matches `**/.env`).
+        if pat.starts_with("**/") && (resolved_slash.glob(&pat) || expanded_slash.glob(&pat)) {
+            return true;
+        }
+        raw_slash.glob(&pat) || expanded_slash.glob(&pat)
+    }
+}
+
+/// The subjects of one path for every kind of rule, each worked out once ([`RuleSubjects`],
+/// [`FoldedSubjects`]). On Windows a rule at [`ALWAYS_HUMAN`] matches another spelling.
+struct PathSubjects {
+    plain: RuleSubjects,
+    human: Option<RuleSubjects>,
+    folded: FoldedSubjects,
+}
+
+impl PathSubjects {
+    fn new(raw_path: &str, resolved: &ResolvedPath, ctx: &MatchContext) -> Self {
+        Self {
+            plain: RuleSubjects::new(raw_path, resolved, ctx, false),
+            human: cfg!(windows).then(|| RuleSubjects::new(raw_path, resolved, ctx, true)),
+            folded: FoldedSubjects::new(raw_path, resolved, ctx),
+        }
+    }
+
+    /// Whether a rule at `level` matches the path, as written or, at [`PROTECTED_FOLD_LEVEL`]
+    /// or above, whatever the case.
+    fn rule_matches(&self, inner: &str, level: u8, ctx: &MatchContext) -> bool {
+        let subjects = match &self.human {
+            Some(human) if level >= ALWAYS_HUMAN => human,
+            _ => &self.plain,
         };
-        for user_home_prefix in home_prefixes {
-            let any_home_pat = format!("{user_home_prefix}{rest}");
-            if path_glob_match(&any_home_pat, &resolved_slash)
-                || path_glob_match(&any_home_pat, &raw_slash)
-                || path_glob_match(&any_home_pat, &expanded_slash)
-            {
-                return true;
+        subjects.matches(inner, ctx)
+            || (level >= PROTECTED_FOLD_LEVEL && self.folded.matches(inner))
+    }
+}
+
+/// Which kind of path rule a check matches: `Read(...)` or `Edit(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PathRuleKind {
+    Read,
+    Edit,
+}
+
+/// What [`path_rules_matched`] is a function of: the path (typed, resolved, and where its links
+/// lead) and the folders a rule's relative, `~/` and `${...}` forms name. Nothing else (no
+/// disk, no fact) decides which rules a path matches.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PathRulesKey {
+    kind: PathRuleKind,
+    matrix: usize,
+    raw_path: String,
+    path: OsString,
+    raw_joined: OsString,
+    unplaceable: bool,
+    expanded_raw: String,
+    canon: Option<(String, OsString, OsString, String)>,
+    raw_env_example: bool,
+    canon_env_example: bool,
+    run_root: Option<OsString>,
+    project_root: Option<OsString>,
+    read_roots: Vec<OsString>,
+    scratch_root: Option<OsString>,
+    home_dir: Option<OsString>,
+}
+
+/// Every `(action, rule)` of `matrix`, in order, whose `Read(...)` (or `Edit(...)`) pattern the
+/// path matches, the typed spelling or (when links lead elsewhere) the canonical one. A
+/// `fs.read.secrets` `.env` rule is skipped for a spelling that is a `.env.example` (and the
+/// like) itself. Worked out once per classification for each path: a line reads the same path
+/// from many parts and passes, and each check matches it against every rule.
+#[allow(clippy::too_many_arguments)]
+fn path_rules_matched(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    kind: PathRuleKind,
+    raw_path: &str,
+    resolved: &ResolvedPath,
+    canon: Option<&(String, ResolvedPath)>,
+    raw_env_example: bool,
+    canon_env_example: bool,
+) -> RuleIndexes {
+    // Paths by their bytes: hashing a `Path` walks its components.
+    let bytes = |p: &Path| p.as_os_str().to_os_string();
+    let key = PathRulesKey {
+        kind,
+        matrix: std::ptr::from_ref(matrix) as usize,
+        raw_path: raw_path.to_owned(),
+        path: bytes(&resolved.path),
+        raw_joined: bytes(&resolved.raw_joined),
+        unplaceable: resolved.unplaceable,
+        expanded_raw: resolved.expanded_raw.clone(),
+        canon: canon.map(|(cs, cr)| {
+            debug_assert_eq!(cr.unplaceable, resolved.unplaceable);
+            (
+                cs.clone(),
+                bytes(&cr.path),
+                bytes(&cr.raw_joined),
+                cr.expanded_raw.clone(),
+            )
+        }),
+        raw_env_example,
+        canon_env_example,
+        run_root: ctx.run_root.as_deref().map(bytes),
+        project_root: ctx.project_root.as_deref().map(bytes),
+        read_roots: ctx.read_roots.iter().map(|r| bytes(r)).collect(),
+        scratch_root: ctx.scratch_root.as_deref().map(bytes),
+        home_dir: ctx.home_dir.as_deref().map(bytes),
+    };
+    if let Some(hit) = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .and_then(|s| s.path_rules_cache.get(&key).cloned())
+    {
+        return hit;
+    }
+    let prefix = match kind {
+        PathRuleKind::Read => "Read(",
+        PathRuleKind::Edit => "Edit(",
+    };
+    let raw_subjects = PathSubjects::new(raw_path, resolved, ctx);
+    let canon_subjects = canon.map(|(cs, cr)| PathSubjects::new(cs, cr, ctx));
+    let mut matched = Vec::new();
+    for (ai, action) in matrix.actions.iter().enumerate() {
+        for (ri, rule) in action.match_rules.iter().enumerate() {
+            let Some(inner) = rule.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')) else {
+                continue;
+            };
+            // §6 & §15 note 3: `.env.example`, `.env.sample`, `.env.template` are ordinary reads,
+            // but ONLY when that spelling is not aliasing a canonical `.env` target.
+            let env_rule = kind == PathRuleKind::Read
+                && action.id == "fs.read.secrets"
+                && inner.contains(".env");
+            let raw_matched = !(env_rule && raw_env_example)
+                && raw_subjects.rule_matches(inner, action.level, ctx);
+            let canon_matched = !(env_rule && canon_env_example)
+                && canon_subjects
+                    .as_ref()
+                    .is_some_and(|c| c.rule_matches(inner, action.level, ctx));
+            if raw_matched || canon_matched {
+                matched.push((ai, ri));
             }
         }
-        return false;
     }
-
-    // Absolute pattern (e.g. expanded `${project.root}/**`).
-    if pat.starts_with('/') {
-        return path_glob_match(&pat, &resolved_slash);
+    let matched = Arc::new(matched);
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.path_rules_cache.insert(key, matched.clone());
     }
-    if cfg!(windows) && windows_drive_prefix(&pat) && pat.as_bytes().get(2) == Some(&b'/') {
-        return (!resolved.unplaceable || always_human) && path_glob_match(&pat, &resolved_slash);
-    }
-
-    // Relative pattern: test against relative paths (run_root / project_root) and raw path.
-    // Worked out only here: every other kind of pattern has returned above.
-    let rel_to_run = relative_to(ctx.run_root.as_deref());
-    if let Some(ref rel) = rel_to_run {
-        if path_glob_match(&pat, rel) {
-            return true;
-        }
-    }
-    let rel_to_project = relative_to(ctx.project_root.as_deref());
-    if let Some(ref rel) = rel_to_project {
-        if path_glob_match(&pat, rel) {
-            return true;
-        }
-    }
-    // For `**/` patterns, also match against the full resolved path (e.g., `/tmp/.env` matches `**/.env`).
-    if pat.starts_with("**/")
-        && (path_glob_match(&pat, &resolved_slash) || path_glob_match(&pat, &expanded_slash))
-    {
-        return true;
-    }
-    path_glob_match(&pat, &raw_slash) || path_glob_match(&pat, &expanded_slash)
+    matched
 }
 
 fn classify_read_single(
@@ -3096,11 +3482,11 @@ fn classify_read_single(
     // Never let a `.env.example` alias exempt a canonical `.env` (or sensitive) target: each
     // spelling must independently pass, and when canonicalization followed a symlink both
     // requested and canonical targets must be checked on their own names.
-    let raw_sensitive = !raw_is_env_example && is_sensitive_file_path(Path::new(raw_path));
-    let resolved_sensitive = !resolved_is_env_example && is_sensitive_file_path(&resolved.path);
+    let raw_sensitive = !raw_is_env_example && ctx.sensitive_file(Path::new(raw_path));
+    let resolved_sensitive = !resolved_is_env_example && ctx.sensitive_file(&resolved.path);
     let canon_sensitive = canon_resolved
         .as_ref()
-        .is_some_and(|(_, cr)| !canon_is_env_example && is_sensitive_file_path(&cr.path));
+        .is_some_and(|(_, cr)| !canon_is_env_example && ctx.sensitive_file(&cr.path));
 
     if raw_sensitive || resolved_sensitive || canon_sensitive {
         if let Some(act) = matrix.action_by_id("fs.read.secrets") {
@@ -3141,41 +3527,29 @@ fn classify_read_single(
 
     let mut unknown_facts = BTreeSet::new();
     let mut candidates = Vec::new();
-    for action in &matrix.actions {
-        for rule in &action.match_rules {
-            let Some(inner) = rule.strip_prefix("Read(").and_then(|s| s.strip_suffix(')')) else {
-                continue;
-            };
-            // §6 & §15 note 3: `.env.example`, `.env.sample`, `.env.template` are ordinary reads,
-            // but ONLY when that spelling is not aliasing a canonical `.env` target.
-            let skip_raw_env = action.id == "fs.read.secrets"
-                && (raw_is_env_example || resolved_is_env_example)
-                && inner.contains(".env");
-            let skip_canon_env =
-                action.id == "fs.read.secrets" && canon_is_env_example && inner.contains(".env");
-            let always_human = action.level >= ALWAYS_HUMAN;
-            let raw_matched = !skip_raw_env
-                && (path_rule_matches(inner, raw_path, resolved, ctx, always_human)
-                    || (action.level >= PROTECTED_FOLD_LEVEL
-                        && protected_rule_matches_folded(inner, raw_path, resolved, ctx)));
-            let canon_matched = !skip_canon_env
-                && canon_resolved.as_ref().is_some_and(|(cs, cr)| {
-                    path_rule_matches(inner, cs, cr, ctx, always_human)
-                        || (action.level >= PROTECTED_FOLD_LEVEL
-                            && protected_rule_matches_folded(inner, cs, cr, ctx))
-                });
-            let rule_matched = raw_matched || canon_matched;
-            if rule_matched && evaluate_when(matrix, action, &facts, &mut unknown_facts) {
-                let level = matrix
-                    .effective_level_with(&action.id, resolver)
-                    .map_or(action.level, |(l, _)| l);
-                candidates.push(MatchedCandidate {
-                    action,
-                    rule_key: rule.as_str(),
-                    has_when: !action.when.is_empty(),
-                    level,
-                });
-            }
+    let matched = path_rules_matched(
+        matrix,
+        ctx,
+        PathRuleKind::Read,
+        raw_path,
+        resolved,
+        canon_resolved.as_ref(),
+        raw_is_env_example || resolved_is_env_example,
+        canon_is_env_example,
+    );
+    for &(ai, ri) in matched.iter() {
+        let action = &matrix.actions[ai];
+        let rule = &action.match_rules[ri];
+        if evaluate_when(matrix, action, &facts, &mut unknown_facts) {
+            let level = matrix
+                .effective_level_with(&action.id, resolver)
+                .map_or(action.level, |(l, _)| l);
+            candidates.push(MatchedCandidate {
+                action,
+                rule_key: rule.as_str(),
+                has_when: !action.when.is_empty(),
+                level,
+            });
         }
     }
 
@@ -3285,13 +3659,19 @@ fn path_is_inside_state_root(
     // validating BOTH the original pre-canonicalization spelling and the canonical root.
     let managed_run = ctx.run_root.as_deref().filter(|rr| {
         let raw = ctx.raw_run_root.as_deref().unwrap_or(rr);
-        super::risky_services::is_managed_run_root_under_state_root(raw, sr)
-            && super::risky_services::is_managed_run_root_under_state_root(rr, sr)
+        ctx.managed_root("run", raw, sr, || {
+            super::risky_services::is_managed_run_root_under_state_root(raw, sr)
+        }) && ctx.managed_root("run", rr, sr, || {
+            super::risky_services::is_managed_run_root_under_state_root(rr, sr)
+        })
     });
     let managed_scratch = ctx.scratch_root.as_deref().filter(|sc| {
         let raw = ctx.raw_scratch_root.as_deref().unwrap_or(sc);
-        super::risky_services::is_managed_scratch_root_under_state_root(raw, sr)
-            && super::risky_services::is_managed_scratch_root_under_state_root(sc, sr)
+        ctx.managed_root("scratch", raw, sr, || {
+            super::risky_services::is_managed_scratch_root_under_state_root(raw, sr)
+        }) && ctx.managed_root("scratch", sc, sr, || {
+            super::risky_services::is_managed_scratch_root_under_state_root(sc, sr)
+        })
     });
     for allowed in [managed_run, managed_scratch].into_iter().flatten() {
         let norm_allowed = normalize_path(allowed);
@@ -3387,8 +3767,20 @@ fn classify_edit_single(
 
     let mut unknown_facts = BTreeSet::new();
     let mut candidates = Vec::new();
-    for action in &matrix.actions {
-        for rule in &action.match_rules {
+    let matched = path_rules_matched(
+        matrix,
+        ctx,
+        PathRuleKind::Edit,
+        raw_path,
+        resolved,
+        canon_resolved.as_ref(),
+        false,
+        false,
+    );
+    for &(ai, ri) in matched.iter() {
+        let action = &matrix.actions[ai];
+        let rule = &action.match_rules[ri];
+        {
             let Some(inner) = rule.strip_prefix("Edit(").and_then(|s| s.strip_suffix(')')) else {
                 continue;
             };
@@ -3397,17 +3789,7 @@ fn classify_edit_single(
             if scope_is_outside && action.level < ALWAYS_HUMAN && !inner.starts_with("~/") {
                 continue;
             }
-            let always_human = action.level >= ALWAYS_HUMAN;
-            let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx, always_human)
-                || canon_resolved
-                    .as_ref()
-                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx, always_human))
-                || action.level >= PROTECTED_FOLD_LEVEL
-                    && (protected_rule_matches_folded(inner, raw_path, resolved, ctx)
-                        || canon_resolved.as_ref().is_some_and(|(cs, cr)| {
-                            protected_rule_matches_folded(inner, cs, cr, ctx)
-                        }));
-            if rule_matched && evaluate_when(matrix, action, &facts, &mut unknown_facts) {
+            if evaluate_when(matrix, action, &facts, &mut unknown_facts) {
                 let level = matrix
                     .effective_level_with(&action.id, resolver)
                     .map_or(action.level, |(l, _)| l);
@@ -4496,6 +4878,25 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize, brackets: bool) -> Option<(S
                 }
                 i = j + 1;
                 continue;
+            }
+        }
+        // A git object peel `REV^{tree}` (`^{commit}`, `^{blob}`, `^{tag}`, `^{object}`, `^{}`)
+        // after a revision: no comma or `..` inside the braces, so no shell expands it, and a
+        // `^` straight before `{` is no zsh `EXTENDED_GLOB` negation of a name.
+        if b == b'^' && saw_any && bytes.get(i + 1) == Some(&b'{') {
+            let close = bytes[i + 2..].iter().position(|&c| c == b'}');
+            if let Some(len) = close {
+                let inner = &bytes[i + 2..i + 2 + len];
+                if matches!(
+                    inner,
+                    b"" | b"tree" | b"commit" | b"blob" | b"tag" | b"object"
+                ) {
+                    for &ch in &bytes[i..i + 3 + len] {
+                        word.push(ch as char);
+                    }
+                    i += 3 + len;
+                    continue;
+                }
             }
         }
         if b.is_ascii_alphanumeric()
@@ -9742,17 +10143,22 @@ fn split_shell_pipelines(command: &str) -> Vec<String> {
     out
 }
 
-/// Checks rules that explicitly match pipelines/background/env-prefix forms on the full command.
-fn match_whole_bash_rules(
-    matrix: &ActionMatrix,
-    ctx: &MatchContext,
-    command: &str,
-    resolver: &dyn LevelResolver,
-) -> Option<Classification> {
-    let mut unknown_facts = BTreeSet::new();
-    let mut candidates = Vec::new();
-    for action in &matrix.actions {
-        for rule in &action.match_rules {
+/// Every `(action, rule)` of `matrix`, in order, whose `Bash(...)` pattern is matched against
+/// the whole command: a pipeline, a background job, an env prefix, a substitution. Listed once
+/// per classification (each part of a line asks).
+fn whole_bash_rules(matrix: &ActionMatrix, ctx: &MatchContext) -> RuleIndexes {
+    let id = std::ptr::from_ref(matrix) as usize;
+    if let Some(hit) = ctx.eval_state.lock().ok().and_then(|s| {
+        s.whole_bash_rules
+            .as_ref()
+            .filter(|(m, _)| *m == id)
+            .map(|(_, r)| r.clone())
+    }) {
+        return hit;
+    }
+    let mut rules = Vec::new();
+    for (ai, action) in matrix.actions.iter().enumerate() {
+        for (ri, rule) in action.match_rules.iter().enumerate() {
             let Some(inner) = rule.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
                 continue;
             };
@@ -9762,22 +10168,45 @@ fn match_whole_bash_rules(
                 || inner.starts_with("HUSKY=0")
                 || inner.contains("<(")
                 || inner.contains("$(");
-            if !is_whole_pattern {
-                continue;
+            if is_whole_pattern {
+                rules.push((ai, ri));
             }
-            if bash_pattern_matches(inner, command)
-                && evaluate_when(matrix, action, &ctx.facts, &mut unknown_facts)
-            {
-                let level = matrix
-                    .effective_level_with(&action.id, resolver)
-                    .map_or(action.level, |(l, _)| l);
-                candidates.push(MatchedCandidate {
-                    action,
-                    rule_key: rule.as_str(),
-                    has_when: !action.when.is_empty(),
-                    level,
-                });
-            }
+        }
+    }
+    let rules = Arc::new(rules);
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.whole_bash_rules = Some((id, rules.clone()));
+    }
+    rules
+}
+
+/// Checks rules that explicitly match pipelines/background/env-prefix forms on the full command.
+fn match_whole_bash_rules(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    command: &str,
+    resolver: &dyn LevelResolver,
+) -> Option<Classification> {
+    let mut unknown_facts = BTreeSet::new();
+    let mut candidates = Vec::new();
+    for &(ai, ri) in whole_bash_rules(matrix, ctx).iter() {
+        let action = &matrix.actions[ai];
+        let rule = &action.match_rules[ri];
+        let Some(inner) = rule.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
+            continue;
+        };
+        if bash_pattern_matches(inner, command)
+            && evaluate_when(matrix, action, &ctx.facts, &mut unknown_facts)
+        {
+            let level = matrix
+                .effective_level_with(&action.id, resolver)
+                .map_or(action.level, |(l, _)| l);
+            candidates.push(MatchedCandidate {
+                action,
+                rule_key: rule.as_str(),
+                has_when: !action.when.is_empty(),
+                level,
+            });
         }
     }
     select_winner(&candidates).map(|winner| {
@@ -13972,6 +14401,22 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 !own && run.git_dir != run.common_dir
             }
             FormGuard::RequiresSignalConfined => signals_confined(self.eff_ctx),
+            FormGuard::RequiresGitConfigClean => {
+                // The settings were read for the run's own repository: another one (a `-C`
+                // into another checkout) has settings nobody read.
+                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
+                    return false;
+                };
+                let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
+                let same = match (
+                    resolve_git_repo_for_dir(run_root, self.eff_ctx),
+                    resolve_git_repo_for_dir(eff_dir, self.eff_ctx),
+                ) {
+                    (Some(r), Some(e)) => r.git_dir == e.git_dir,
+                    _ => false,
+                };
+                same && self.eff_ctx.git_config_clean
+            }
         }
     }
 
@@ -16358,14 +16803,14 @@ fn bash_fallback(
     }
 }
 
-fn expand_bash_template(pattern: &str, ctx: &MatchContext) -> String {
+fn expand_bash_template<'a>(pattern: &'a str, ctx: &MatchContext) -> std::borrow::Cow<'a, str> {
     if pattern.contains("${project.root}") {
         if let Some(pr) = ctx.project_root.as_ref().or(ctx.run_root.as_ref()) {
             let pr_s = normalize_path(pr).to_string_lossy().replace('\\', "/");
-            return pattern.replace("${project.root}", &pr_s);
+            return pattern.replace("${project.root}", &pr_s).into();
         }
     }
-    pattern.to_owned()
+    pattern.into()
 }
 
 fn worse_path_scope(a: Option<&'static str>, b: &'static str) -> &'static str {
@@ -16523,6 +16968,24 @@ struct GitRepoInfo {
 /// worktree/submodule `.git` pointer files with `commondir`, and bare repos with `HEAD`+`objects/`+`refs/`)
 /// by walking ancestors from `start`. Never spawns `git`.
 fn resolve_git_repo_for_dir(start: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
+    // Looked at once per classification for each folder: each git part of a line asks.
+    if let Some(hit) = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .and_then(|s| s.git_repo_cache.get(start.as_os_str()).cloned())
+    {
+        return hit;
+    }
+    let repo = resolve_git_repo_for_dir_uncached(start, ctx);
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.git_repo_cache
+            .insert(start.as_os_str().to_os_string(), repo.clone());
+    }
+    repo
+}
+
+fn resolve_git_repo_for_dir_uncached(start: &Path, ctx: &MatchContext) -> Option<GitRepoInfo> {
     let mut cur = ctx
         .cached_canonicalize(start)
         .unwrap_or_else(|| normalize_path(start));
@@ -20531,6 +20994,12 @@ fn bash_pattern_matches(pattern: &str, command: &str) -> bool {
 }
 
 fn bash_glob_with_optional_gaps(pattern: &str, command: &str) -> bool {
+    // Every form tried below (the pattern, and each with a ` * ` gap closed) begins with the
+    // pattern's text before its first wildcard: a command that does not is matched by none.
+    let literal = &pattern[..pattern.find(['*', '[']).unwrap_or(pattern.len())];
+    if !command.starts_with(literal) {
+        return false;
+    }
     if glob_match(pattern, command) {
         return true;
     }
@@ -20549,25 +21018,32 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     if lit_prefix_end > 0 && !text.starts_with(&pattern[..lit_prefix_end]) {
         return false;
     }
+    // ASCII text is the same sequence as bytes and as chars: match it with no copy (each
+    // approval matches every path against every rule, segment by segment).
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_slice(pattern.as_bytes(), text.as_bytes(), *b"*[-]");
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    glob_match_slice(&p, &t)
+    glob_match_slice(&p, &t, ['*', '[', '-', ']'])
 }
 
-fn glob_match_slice(p: &[char], t: &[char]) -> bool {
+/// [`glob_match`] over bytes or chars; `marks` is `*`, `[`, `-`, `]` in that unit.
+fn glob_match_slice<T: Copy + PartialOrd>(p: &[T], t: &[T], marks: [T; 4]) -> bool {
+    let [star, open, dash, close] = marks;
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_p: Option<usize> = None;
     let mut star_t: usize = 0;
 
     while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
+        if pi < p.len() && p[pi] == star {
             star_p = Some(pi);
             star_t = ti;
             pi += 1;
         } else if pi + 4 < p.len()
-            && p[pi] == '['
-            && p[pi + 2] == '-'
-            && p[pi + 4] == ']'
+            && p[pi] == open
+            && p[pi + 2] == dash
+            && p[pi + 4] == close
             && t[ti] >= p[pi + 1]
             && t[ti] <= p[pi + 3]
         {
@@ -20585,7 +21061,7 @@ fn glob_match_slice(p: &[char], t: &[char]) -> bool {
         }
     }
 
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
     pi == p.len()
@@ -20593,12 +21069,18 @@ fn glob_match_slice(p: &[char], t: &[char]) -> bool {
 
 /// Path-aware glob matcher supporting `**` (zero or more path segments) and `*` (within segment).
 fn path_glob_match(pattern: &str, path: &str) -> bool {
+    path_glob_match_sized(pattern, path, || path_exceeds_shape_bounds(path))
+}
+
+/// [`path_glob_match`], told whether `path` exceeds the shape bounds (worked out once for a
+/// path matched against many rules).
+fn path_glob_match_sized(pattern: &str, path: &str, oversized: impl FnOnce() -> bool) -> bool {
     // The pattern's whole segments before its first wildcard (`*`, `[`; `**` among them) are
     // matched exactly, from the start: a path that does not begin with them cannot match. Most
     // rules are rejected here, without splitting either side (each approval checks every path
     // against every rule, on every pass).
     let literal = match pattern.find(['*', '[']) {
-        None => return pattern == path && !path_exceeds_shape_bounds(path),
+        None => return pattern == path && !oversized(),
         Some(at) => pattern[..at]
             .rfind('/')
             .map_or("", |slash| &pattern[..slash]),
@@ -20606,12 +21088,38 @@ fn path_glob_match(pattern: &str, path: &str) -> bool {
     if !path.starts_with(literal) {
         return false;
     }
-    if path_exceeds_shape_bounds(path) {
+    if oversized() {
         return false;
     }
-    let p_segs: Vec<&str> = pattern.split('/').collect();
-    let t_segs: Vec<&str> = path.split('/').collect();
-    path_segs_match(&p_segs, &t_segs)
+    // `**/a/b` with no other `**`: the leading `**` takes every segment but the last ones, which
+    // the rest matches one by one (`**` matches zero segments or more, and the rest exactly as
+    // many as it has). The same answer, without trying each start or splitting the whole path.
+    if let Some(rest) = pattern.strip_prefix("**/") {
+        if !rest.split('/').any(|seg| seg == "**") {
+            let mut tail = path.rsplitn(rest.split('/').count() + 1, '/');
+            return rest
+                .rsplit('/')
+                .all(|seg| tail.next().is_some_and(|t| glob_match(seg, t)));
+        }
+    }
+    with_segments(pattern, |p_segs| {
+        with_segments(path, |t_segs| path_segs_match(p_segs, t_segs))
+    })
+}
+
+/// `f` of the `/`-separated segments of `text`, gathered on the stack when there are few.
+fn with_segments<R>(text: &str, f: impl FnOnce(&[&str]) -> R) -> R {
+    let mut buf = [""; 48];
+    let mut n = 0;
+    for seg in text.split('/') {
+        let Some(slot) = buf.get_mut(n) else {
+            let all: Vec<&str> = text.split('/').collect();
+            return f(&all);
+        };
+        *slot = seg;
+        n += 1;
+    }
+    f(&buf[..n])
 }
 
 fn path_segs_match(p: &[&str], t: &[&str]) -> bool {
@@ -21167,7 +21675,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "git.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -21178,7 +21686,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "git.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -21189,7 +21697,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "git.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -21625,7 +22133,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "fs.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -21636,7 +22144,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "fs.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },

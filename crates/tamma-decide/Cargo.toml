@@ -19,6 +19,7 @@ serde.workspace = true
 sha2.workspace = true
 hmac.workspace = true
 shlex = "2.0"
+foldhash = "0.2"
 hex.workspace = true
 tamma-core.workspace = true
 tamma-git.workspace = true

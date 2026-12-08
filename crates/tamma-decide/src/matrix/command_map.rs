@@ -234,6 +234,11 @@ pub enum FormGuard {
     ///
     /// [`signals_confined`]: crate::matrix::matcher::signals_confined
     RequiresSignalConfined,
+    /// The caller read every git setting the repository sees and none holds a credential
+    /// ([`MatchContext::with_git_config_clean`]): `git config --list` may print them.
+    ///
+    /// [`MatchContext::with_git_config_clean`]: crate::matrix::MatchContext::with_git_config_clean
+    RequiresGitConfigClean,
 }
 
 /// One option specification inside a [`CommandFormSpec`].

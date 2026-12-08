@@ -11,7 +11,7 @@ fn each_invalid_catalog_descriptor_names_its_field_and_the_duplicate_row() {
     let mut broken = template.clone();
     broken.key = "not an action id".into();
     broken.group = "not a group".into();
-    broken.shipped_min_autonomy = 0;
+    broken.shipped_min_autonomy = ALWAYS_HUMAN + 1;
     cat.descriptors.push(broken);
     cat.descriptors.push(template);
     let errors = validate_catalog(&cat);

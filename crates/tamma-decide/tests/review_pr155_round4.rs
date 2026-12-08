@@ -150,7 +150,7 @@ fn high2_rg_pre_and_rg_files() {
         &[
             ("rg --pre-glob '*.rs' foo", "shell.run", 85),
             ("rg --files ~", "fs.read.outside", 90),
-            ("rg --files src", "fs.read", 1),
+            ("rg --files src", "fs.read", 0),
         ],
     );
 }
@@ -440,15 +440,15 @@ fn archive_create_list_exception_and_over_raise_baselines() {
     table(
         "everyday safe commands stay low",
         &[
-            ("ls -la", "fs.read", 1),
-            ("cat src/x.rs", "fs.read", 1),
-            ("rg foo", "fs.read", 1),
-            ("find . -name '*.rs'", "fs.read", 1),
-            ("git status", "git.read", 1),
-            ("git diff", "git.read", 1),
-            ("git log", "git.read", 1),
-            ("NO_COLOR=1 git status", "git.read", 1),
-            ("LANG=C ls", "fs.read", 1),
+            ("ls -la", "fs.read", 0),
+            ("cat src/x.rs", "fs.read", 0),
+            ("rg foo", "fs.read", 0),
+            ("find . -name '*.rs'", "fs.read", 0),
+            ("git status", "git.read", 0),
+            ("git diff", "git.read", 0),
+            ("git log", "git.read", 0),
+            ("NO_COLOR=1 git status", "git.read", 0),
+            ("LANG=C ls", "fs.read", 0),
             ("cargo test", "test.run", 30),
             ("npm test", "test.run", 30),
             // git add/commit and tar are intentionally omitted from the initial command map -> 85.

@@ -144,7 +144,7 @@ fn every_named_action_within_the_dial_runs() {
     let read = &mapped.actions[0];
     assert_eq!(
         (read.part, read.action.as_str(), read.level),
-        (1, "fs.read", 1)
+        (1, "fs.read", 0)
     );
     // The read, and the write that would touch the same path (a protected path asks either way).
     assert_eq!(read.targets.len(), 2);
@@ -155,7 +155,7 @@ fn every_named_action_within_the_dial_runs() {
     assert!(read.targets[1].allowed);
     assert_eq!(mapped.actions[1].targets[0].kind, "host");
     let reason = mapped.reason.unwrap();
-    assert!(reason.contains("fs.read 1"), "{reason}");
+    assert!(reason.contains("fs.read 0"), "{reason}");
     assert!(reason.contains("within the dial 75"), "{reason}");
     // The record keeps each target, redacted, beside what the engine made of it.
     assert_eq!(read.targets[0].target, "src/a.txt");
