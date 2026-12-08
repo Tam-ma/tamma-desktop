@@ -21,7 +21,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::Result;
 
 /// Bumped with each additive migration.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS threads (
     tokens INTEGER NOT NULL DEFAULT 0,
     summary TEXT,
     last_error TEXT,
+    last_error_code TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -369,6 +370,18 @@ pub fn open(path: &Path) -> Result<Connection> {
                     "ALTER TABLE thread_approvals ADD COLUMN {column} TEXT"
                 ))?;
             }
+        }
+    }
+    if version < 5 {
+        // The closed failure code a paired phone reads (#549). Checked by column, as a
+        // database opened by a build that already had it must not fail on a second ALTER.
+        let has_code: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name = 'last_error_code')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_code {
+            tx.execute_batch("ALTER TABLE threads ADD COLUMN last_error_code TEXT")?;
         }
     }
     tx.execute(
