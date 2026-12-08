@@ -5,11 +5,19 @@
 //! adapters from the shipped [`crate::governance::ActionCatalog`] and
 //! [`crate::governance::AutonomyPolicy`] to [`DecisionRequest`].
 
+mod forks;
+
 use std::collections::BTreeSet;
 
 use rusqlite::Connection;
 use tamma_decide::StageKind;
 
+pub use tamma_decide::decision::{
+    asks_person, decide_fork, fork_choice_label, ForkAsk, ForkFacts, ForkOutcome, ForkSource,
+    WorkflowFork, CHOICE_ANSWER, CHOICE_ASK_PERSON, CHOICE_DECLINE, CHOICE_FIX, CHOICE_LARGE,
+    CHOICE_MEDIUM, CHOICE_NORMAL, CHOICE_ONCE_MORE, CHOICE_QUIET, CHOICE_REPAIR, CHOICE_REPLAN,
+    CHOICE_SMALL, CHOICE_SPLIT, CHOICE_STOP_AND_ASK, CHOICE_URGENT,
+};
 pub use tamma_decide::decision::{
     forecast_planned_actions, AbstractContext, ActionCategory, ActionEntry, ActionRef, ActionTrait,
     AuditEvent, AuditSink, ChoiceId, ChoiceOption, ChoiceSet, CollectingAuditSink, Decider,
@@ -21,6 +29,8 @@ pub use tamma_decide::decision::{
     CHOICE_REQUEST_REVISION, CHOICE_RETRY, CHOICE_STOP_ESCALATE, CHOICE_SWITCH_AGENT,
     DECISION_MADE_EVENT, DEFAULT_ACT_CONFIDENCE, DIAL_MAX, DIAL_MIN,
 };
+
+pub use forks::{ForkStep, FORK_RECEIPT_SCOPE};
 
 use crate::documents::DocumentTypeKey;
 use crate::error::Result;

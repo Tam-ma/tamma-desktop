@@ -15,6 +15,7 @@ use serde_json::Value;
 use tamma_brain_client::protocol::{ExactCall, Role};
 use tamma_brain_client::triage::{allow_tamma_label, TriageReceipt, ALLOWED_KINDS};
 use tamma_brain_client::{CallOutcome, CallStatus, StepContext};
+use tamma_workflows::decision::CHOICE_SPLIT;
 use tamma_workflows::engine::WorkflowRow;
 use tamma_workflows::issues::IssueRef;
 use tamma_workflows::triage_markers::{TriageChild, MAX_TRIAGE_CHILDREN};
@@ -66,6 +67,8 @@ pub(crate) struct TriageLocal {
     /// Which `split.decompose` answer `children` holds (part of each sub-issue's command id).
     round: u32,
     filed: Option<u32>,
+    /// How many `decision.draft` turns ran: each draft is its own size fork (#204).
+    drafts: u32,
 }
 
 impl TriageLocal {
@@ -93,6 +96,7 @@ Return a JSON object with:
 - "kind": one of {}
 - "priority": "p0", "p1", "p2" or "p3"
 - "automation": "auto", "assist" or "needs-human"
+- "size": "small", "medium" or "large": how much work the issue is for one run
 - "split": true when the issue should be split into sub-issues, else false
 - "cause_unknown": true for a bug whose cause is not known, else false"#,
             ALLOWED_KINDS
@@ -379,6 +383,71 @@ impl DaemonExecutor {
         outcome
     }
 
+    /// The triage size fork (#204) on a drafted decision: small / medium / large / split. The
+    /// rule takes `split` when the draft proposed one and otherwise the draft's own size
+    /// (`medium` when it named none). Hard cap: `split` is not allowed once this run filed
+    /// sub-issues. Jev sees closed facts only (split proposed, needs a person, ambiguous); the
+    /// issue's text, labels and the draft's size words never leave this computer. Returns the
+    /// step only when Jev settled the fork, so the draft stays as the turn wrote it otherwise.
+    fn triage_size_fork(
+        &self,
+        ctx: &StepContext<'_>,
+        w: &tamma_workflows::Workflows,
+        target: &TriageTarget,
+        draft: &TriageReceipt,
+        size: Option<&str>,
+    ) -> Option<&'static str> {
+        use tamma_workflows::decision::{
+            ForkAsk, ForkFacts, WorkflowFork, CHOICE_LARGE, CHOICE_MEDIUM, CHOICE_SMALL,
+        };
+        let (split_proposed, needs_person, ambiguous, filed, draft_no) = {
+            let mut state = self.triage_state();
+            state.drafts += 1;
+            (
+                draft.split == Some(true),
+                draft.automation.as_deref() == Some("needs-human"),
+                state.decision.clarity.as_deref() == Some("ambiguous"),
+                state.filed.is_some(),
+                state.drafts,
+            )
+        };
+        let mut allowed = vec![CHOICE_SMALL, CHOICE_MEDIUM, CHOICE_LARGE];
+        if !filed {
+            allowed.push(CHOICE_SPLIT);
+        }
+        let rule = if split_proposed && !filed {
+            CHOICE_SPLIT
+        } else {
+            match size.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+                Some("small") => CHOICE_SMALL,
+                Some("large") => CHOICE_LARGE,
+                _ => CHOICE_MEDIUM,
+            }
+        };
+        let ask = ForkAsk::new(WorkflowFork::TriageSize, &allowed, rule)?.with_facts(ForkFacts {
+            split_proposed: Some(split_proposed),
+            needs_person: Some(needs_person),
+            ambiguous: Some(ambiguous),
+            ..ForkFacts::new(WorkflowFork::TriageSize)
+        });
+        let run_id = self
+            .workflow
+            .as_ref()
+            .map_or(ctx.run_id, |wf| wf.workflow_id.as_str());
+        let key = format!("triage:{}:triage_size:{draft_no}", ctx.run_id);
+        match w.workflow_fork(&target.project_id, run_id, &key, &ask) {
+            Ok(step) if step.by_jev() => Some(step.choice),
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!(
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "triage size fork fell back to the draft"
+                );
+                None
+            }
+        }
+    }
+
     /// One read-only turn of a triage stage in the run's worktree, its answer mapped onto the
     /// closed triage vocabulary.
     fn triage_stage_turn(
@@ -435,7 +504,7 @@ impl DaemonExecutor {
                 let Some(t) = triage.filter(|t| t.kind.is_some() && t.automation.is_some()) else {
                     return needs_revision();
                 };
-                let draft = TriageReceipt {
+                let mut draft = TriageReceipt {
                     kind: t.kind,
                     priority: t.priority,
                     automation: t.automation,
@@ -443,6 +512,11 @@ impl DaemonExecutor {
                     cause_unknown: t.cause_unknown,
                     ..Default::default()
                 };
+                let size = answer.as_ref().and_then(|a| a["size"].as_str());
+                let fork = self.triage_size_fork(ctx, &w, target, &draft, size);
+                if let Some(choice) = fork {
+                    draft.split = Some(choice == CHOICE_SPLIT);
+                }
                 let mut state = self.triage_state();
                 state.decision = TriageReceipt {
                     clarity: state.decision.clarity.take(),

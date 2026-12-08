@@ -591,6 +591,9 @@ pub struct ModuleDecisionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<StageKind>,
     pub option_count: u8,
+    /// Closed facts of a workflow fork (#204); absent for every other decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<crate::decision::ForkFacts>,
 }
 
 /// Strictly typed abstract state — the only data that can cross the network boundary to TypeSafe.

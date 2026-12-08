@@ -31,6 +31,11 @@ fn planned_decisions_offer_the_choices_the_resolver_can_consume() {
         HelpRequest => &[],
         Completion => &["done", "not_finished"],
         PeerRequest => &["accept", "deny"],
+        TriageSize => &["small", "medium", "large", "split"],
+        FailureRecovery => &["retry", "repair", "replan", "ask_person"],
+        ReviewResult => &["fix", "answer", "decline", "ask_person"],
+        VerifyRepair => &["once_more", "stop_and_ask"],
+        NotificationLevel => &["quiet", "normal", "urgent"],
     ) {
         let plan = planned_action_from_catalog(
             "Read project file",
