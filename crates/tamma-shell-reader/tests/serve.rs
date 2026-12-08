@@ -11,7 +11,10 @@ use support::*;
 /// The contract's budgets, for a release build. A debug build is given four times as long.
 fn budget(ms: u64) -> Duration {
     let debug = cfg!(debug_assertions) && !release_binary();
-    Duration::from_millis(if debug { ms * 4 } else { ms })
+    let ms = if debug { ms * 4 } else { ms };
+    // Windows starts processes and opens files several times slower, and its CI runner runs
+    // the whole workspace's tests at once beside this one.
+    Duration::from_millis(if cfg!(windows) { ms * 3 } else { ms })
 }
 
 /// An unclear call whose tool input is over the judge's 16 KiB once written as JSON (each `"`
@@ -474,7 +477,15 @@ fn a_real_folder_on_this_computer_changes_nothing() {
     std::fs::write(home.join(".curlrc"), "user = a:b\n").unwrap();
     // The same layout by name only: nothing there on this computer.
     let fake = format!("/nonexistent-{}/run", std::process::id());
+    // The contract takes only `/`-rooted paths. On Windows that is the folder on the current
+    // drive (the reader starts in the temp folder, on the same drive): still a real folder.
     let real = root.to_string_lossy().into_owned();
+    let real = if cfg!(windows) {
+        let rooted = real.split_once(':').map_or(real.as_str(), |(_, rest)| rest);
+        rooted.replace('\\', "/")
+    } else {
+        real
+    };
     let mut reader = start();
     let ask = |reader: &mut Reader, request: Value| {
         let mut answer = reader.ask(&request);
@@ -482,7 +493,13 @@ fn a_real_folder_on_this_computer_changes_nothing() {
         answer
     };
     let with_root = |mut request: Value, root: &str| {
-        let home = root.strip_suffix("/run").unwrap().to_owned() + "/home";
+        // Beside the run folder, whichever separator the folder is written with.
+        let home = std::path::Path::new(root)
+            .parent()
+            .unwrap()
+            .join("home")
+            .to_string_lossy()
+            .into_owned();
         request["context"] = json!({"run_root": root, "cwd": root, "home_dir": home});
         request
     };

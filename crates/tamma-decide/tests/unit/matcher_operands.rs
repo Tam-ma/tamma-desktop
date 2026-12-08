@@ -984,12 +984,14 @@ fn native_windows_folder_placement_reports_the_existing_directory_and_missing_ch
     assert!(part_is(OsStr::new("Plans"), "plans"));
     assert!(!part_is(OsStr::new("Planning"), "plans"));
     std::fs::create_dir(root.join("PLAN~1")).unwrap();
-    for name in ["PLAN~1", "NOTES~2"] {
-        let (path, stream) = place(name, Some(&root)).unwrap();
-        assert!(is_windows_path(&path));
-        assert!(!stream);
-        assert!(part_is(path.file_name().unwrap(), name));
-    }
+    // A missing short-looking child is a plain new name.
+    let (path, stream) = place("NOTES~2", Some(&root)).unwrap();
+    assert!(is_windows_path(&path));
+    assert!(!stream);
+    assert!(part_is(path.file_name().unwrap(), "NOTES~2"));
+    // A folder whose own long name still looks like a short one can't be told apart from
+    // another folder's short name: not placed (outside).
+    assert_eq!(place("PLAN~1", Some(&root)), None);
 }
 
 #[test]

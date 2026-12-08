@@ -35,11 +35,33 @@ use tamma_decide::env_floor;
 use tamma_providers::approvals::{AskReason, Baseline, ReadPolicy};
 use tamma_providers::driver::ApprovalRequest;
 
+/// This process's own folder under `<cargo tmp>/<binary>/`. cargo-nextest runs each test in
+/// its own process, all at once, so one shared folder would be emptied under a test still
+/// using it. Folders an earlier run left more than an hour ago are removed, so nothing piles up.
+fn process_folder(binary: &str) -> PathBuf {
+    let parent = Path::new(env!("CARGO_TARGET_TMPDIR")).join(binary);
+    if let Ok(entries) = std::fs::read_dir(&parent) {
+        for entry in entries.flatten() {
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+            if stale {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let dir = parent.join(std::process::id().to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 /// This binary's folder (state root and project), emptied when a run starts; see
 /// `roombook_v0148_commands.rs` for why it is not a temporary folder.
 static HOME: LazyLock<PathBuf> = LazyLock::new(|| {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("roombook_v0151_commands");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = process_folder("roombook_v0151_commands");
     std::fs::create_dir_all(dir.join("state")).unwrap();
     std::fs::create_dir_all(dir.join("project")).unwrap();
     tamma_core::paths::canonicalize(&dir).unwrap()
@@ -57,6 +79,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .args(["-c", "user.email=t@e", "-c", "user.name=t"])
         .args(args)
         .current_dir(dir)
+        // A fixture folder that is not a repository yet never finds the checkout around it.
+        .env("GIT_CEILING_DIRECTORIES", HOME.as_path())
         .output()
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");

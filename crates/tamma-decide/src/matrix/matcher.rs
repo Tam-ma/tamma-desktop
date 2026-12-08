@@ -3260,7 +3260,8 @@ impl RuleSubjects {
                 &[
                     ("/users/*/", "/users/"),
                     ("/home/*/", "/home/"),
-                    ("?:/users/*/", ""),
+                    // Any drive: the glob has ranges but no `?`, so `?:` matched none.
+                    ("[a-z]:/users/*/", ""),
                 ]
             } else {
                 &[("/Users/*/", "/Users/"), ("/home/*/", "/home/")]
@@ -4903,13 +4904,16 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize, brackets: bool) -> Option<(S
             saw_any = true;
             saw_quotes = true;
             i += 1;
+            // The quoted text's bytes, decoded once at the closing quote: a byte of a
+            // multi-byte character pushed as a `char` would be another character.
+            let mut quoted: Vec<u8> = Vec::new();
             while i < bytes.len() && bytes[i] != b'"' {
                 let c = bytes[i];
                 // A backslash that makes `"`, `\`, `$` or `` ` `` itself is one literal
                 // character (a loop's value spliced next to an unknown one, gridcalc v0.1.54
                 // ask 42: `echo "$n $t  data-testid=\"sort-asc\""`).
                 if c == b'\\' && matches!(bytes.get(i + 1), Some(b'"' | b'\\' | b'$' | b'`')) {
-                    word.push(bytes[i + 1] as char);
+                    quoted.push(bytes[i + 1]);
                     i += 2;
                     continue;
                 }
@@ -4920,12 +4924,13 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize, brackets: bool) -> Option<(S
                 if c == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
                     return None;
                 }
-                word.push(c as char);
+                quoted.push(c);
                 i += 1;
             }
             if i >= bytes.len() {
                 return None;
             }
+            word.push_str(&rebuilt_text(quoted));
             i += 1;
             continue;
         }
@@ -7321,8 +7326,18 @@ fn redirect_parts(
 ) {
     let parsed = parse_segment_redirects(text);
     for target in parsed.output_targets.iter().take(8) {
-        let Some(quoted) = shlex::try_quote(target).ok() else {
+        // Single quotes keep every byte as written. shlex would double-quote a `\` and double
+        // it (`"C:\\x"`), which a Windows path reader then takes as two separators.
+        if target.contains('\0') {
             continue;
+        }
+        let quoted = if target.contains('\'') {
+            match shlex::try_quote(target) {
+                Ok(q) => q.into_owned(),
+                Err(_) => continue,
+            }
+        } else {
+            format!("'{target}'")
         };
         let cls = classify_bash_depth(matrix, ctx, &format!(": > {quoted}"), map, resolver, 0);
         parts.push(PartDecision {
@@ -7649,13 +7664,20 @@ fn evaluate_env_assignments(
     best
 }
 
+/// Text rebuilt from a command's own bytes, copied in order with whole parts left out at ASCII
+/// boundaries: still the UTF-8 it was. Each byte is copied, never cast to a `char` (a byte of a
+/// multi-byte character would become another character: `\u{202e}` read as `â\u{80}®`).
+fn rebuilt_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Extracts shell function definitions (`name() { body; }`, `name () { body; }`,
 /// `function name { body; }`, `function name() { body; }`, or `( body )` bodies), returning
 /// `(remaining_command, Vec<(fn_name, fn_body)>)` so function headers never misparse as
 /// invocations (e.g. `cat () { rm -rf ../x; }; cat`).
 fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, String)>) {
     let bytes = command.as_bytes();
-    let mut remaining = String::with_capacity(command.len());
+    let mut remaining: Vec<u8> = Vec::with_capacity(command.len());
     let mut defs = Vec::new();
     let mut i = 0usize;
     let mut at_stmt_start = true;
@@ -7668,7 +7690,7 @@ fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, Strin
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
-            remaining.push(b as char);
+            remaining.push(b);
             if b == b'\'' {
                 in_single = false;
             }
@@ -7677,15 +7699,15 @@ fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, Strin
         }
         if !in_double && b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
             if let Some(end) = skip_ansi_c_single_quote(bytes, i) {
-                remaining.push_str(&command[i..end]);
+                remaining.extend_from_slice(&bytes[i..end]);
                 at_stmt_start = false;
                 i = end;
                 continue;
             }
         }
         if b == b'\\' && i + 1 < bytes.len() {
-            remaining.push(b as char);
-            remaining.push(bytes[i + 1] as char);
+            remaining.push(b);
+            remaining.push(bytes[i + 1]);
             at_stmt_start = false;
             i += 2;
             continue;
@@ -7693,14 +7715,14 @@ fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, Strin
         if !in_double && b == b'\'' {
             in_single = true;
             at_stmt_start = false;
-            remaining.push(b as char);
+            remaining.push(b);
             i += 1;
             continue;
         }
         if b == b'"' {
             in_double = !in_double;
             at_stmt_start = false;
-            remaining.push(b as char);
+            remaining.push(b);
             i += 1;
             continue;
         }
@@ -7715,14 +7737,14 @@ fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, Strin
                 try_parse_function_def(command, k, is_fn_ident_byte)
             {
                 defs.push((fn_name, body));
-                remaining.push_str(&command[i..k]);
+                remaining.extend_from_slice(&bytes[i..k]);
                 i = end_idx;
                 at_stmt_start = true;
                 continue;
             }
         }
 
-        remaining.push(b as char);
+        remaining.push(b);
         if !in_double {
             if matches!(b, b';' | b'\n' | b'&' | b'|') {
                 at_stmt_start = true;
@@ -7733,7 +7755,7 @@ fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, Strin
         i += 1;
     }
 
-    (remaining, defs)
+    (rebuilt_text(remaining), defs)
 }
 
 fn try_parse_function_def<F: Fn(u8) -> bool>(
@@ -7745,7 +7767,7 @@ fn try_parse_function_def<F: Fn(u8) -> bool>(
     let mut k = start;
 
     let mut has_function_kw = false;
-    if command[k..].starts_with("function")
+    if bytes[k..].starts_with(b"function")
         && bytes.get(k + 8).is_some_and(|b| b.is_ascii_whitespace())
     {
         has_function_kw = true;
@@ -7858,7 +7880,7 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
         return (command.to_owned(), Vec::new(), false);
     }
     let bytes = command.as_bytes();
-    let mut remaining = String::with_capacity(command.len());
+    let mut remaining: Vec<u8> = Vec::with_capacity(command.len());
     let mut bodies = Vec::new();
     let mut malformed = false;
     let mut i = 0usize;
@@ -7869,7 +7891,7 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
-            remaining.push(b as char);
+            remaining.push(b);
             if b == b'\'' {
                 in_single = false;
             }
@@ -7878,15 +7900,15 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
         }
         if !in_double && b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
             if let Some(end) = skip_ansi_c_single_quote(bytes, i) {
-                remaining.push_str(&command[i..end]);
+                remaining.extend_from_slice(&bytes[i..end]);
                 at_stmt_start = false;
                 i = end;
                 continue;
             }
         }
         if b == b'\\' && i + 1 < bytes.len() {
-            remaining.push(b as char);
-            remaining.push(bytes[i + 1] as char);
+            remaining.push(b);
+            remaining.push(bytes[i + 1]);
             at_stmt_start = false;
             i += 2;
             continue;
@@ -7894,14 +7916,14 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
         if !in_double && b == b'\'' {
             in_single = true;
             at_stmt_start = false;
-            remaining.push(b as char);
+            remaining.push(b);
             i += 1;
             continue;
         }
         if b == b'"' {
             in_double = !in_double;
             at_stmt_start = false;
-            remaining.push(b as char);
+            remaining.push(b);
             i += 1;
             continue;
         }
@@ -7911,13 +7933,13 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
             while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                 k += 1;
             }
-            if command[k..].starts_with("case")
+            if bytes[k..].starts_with(b"case")
                 && bytes.get(k + 4).is_some_and(|c| c.is_ascii_whitespace())
             {
                 match parse_case_block(command, k) {
                     Some((block_bodies, end_idx)) => {
                         bodies.extend(block_bodies);
-                        remaining.push_str(&command[i..k]);
+                        remaining.extend_from_slice(&bytes[i..k]);
                         i = end_idx;
                         at_stmt_start = true;
                         continue;
@@ -7930,7 +7952,7 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
             }
         }
 
-        remaining.push(b as char);
+        remaining.push(b);
         if !in_double {
             if matches!(b, b';' | b'\n' | b'&' | b'|') {
                 at_stmt_start = true;
@@ -7941,7 +7963,7 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
         i += 1;
     }
 
-    (remaining, bodies, malformed)
+    (rebuilt_text(remaining), bodies, malformed)
 }
 
 fn parse_case_block(command: &str, start: usize) -> Option<(Vec<String>, usize)> {
@@ -7994,7 +8016,7 @@ fn parse_case_block(command: &str, start: usize) -> Option<(Vec<String>, usize)>
         }
         if !dq
             && word_sub_depth == 0
-            && command[i..].starts_with("in")
+            && bytes[i..].starts_with(b"in")
             && (i == word_start || bytes[i - 1].is_ascii_whitespace())
             && bytes
                 .get(i + 2)
@@ -8026,7 +8048,7 @@ fn parse_case_block(command: &str, start: usize) -> Option<(Vec<String>, usize)>
             return None;
         }
         // Check for closing `esac`.
-        if command[i..].starts_with("esac")
+        if bytes[i..].starts_with(b"esac")
             && bytes.get(i + 4).is_none_or(|n| {
                 n.is_ascii_whitespace() || matches!(*n, b';' | b'&' | b'|' | b')' | b'}')
             })
@@ -8140,7 +8162,7 @@ fn parse_case_block(command: &str, start: usize) -> Option<(Vec<String>, usize)>
                     i += 1;
                     continue;
                 }
-                if command[i..].starts_with("case")
+                if bytes[i..].starts_with(b"case")
                     && (i == body_start
                         || bytes[i - 1].is_ascii_whitespace()
                         || bytes[i - 1] == b';')
@@ -8150,7 +8172,7 @@ fn parse_case_block(command: &str, start: usize) -> Option<(Vec<String>, usize)>
                     i += 4;
                     continue;
                 }
-                if command[i..].starts_with("esac")
+                if bytes[i..].starts_with(b"esac")
                     && (i == body_start
                         || bytes[i - 1].is_ascii_whitespace()
                         || bytes[i - 1] == b';')
@@ -11823,10 +11845,10 @@ fn extract_osascript_shell_scripts(argv: &[String]) -> Vec<String> {
             }
             if let Some(&q) = bytes.get(k).filter(|&&b| b == b'"' || b == b'\'') {
                 k += 1;
-                let mut extracted = String::new();
+                let mut extracted: Vec<u8> = Vec::new();
                 while k < bytes.len() {
                     if bytes[k] == b'\\' && k + 1 < bytes.len() {
-                        extracted.push(bytes[k + 1] as char);
+                        extracted.push(bytes[k + 1]);
                         k += 2;
                         continue;
                     }
@@ -11834,9 +11856,10 @@ fn extract_osascript_shell_scripts(argv: &[String]) -> Vec<String> {
                         k += 1;
                         break;
                     }
-                    extracted.push(bytes[k] as char);
+                    extracted.push(bytes[k]);
                     k += 1;
                 }
+                let extracted = rebuilt_text(extracted);
                 if !extracted.trim().is_empty() {
                     out.push(extracted);
                 }
@@ -14124,6 +14147,22 @@ fn unknown_value_picks_action(
     }
 }
 
+/// The path a pathspec with git's short exclude magic names (`:!x`, `:^x`, `:!:x`): git leaves
+/// it out of the command, and it is judged as that path. Any other spelling, other magic
+/// (`:/x`, `:(top)x`) included, is judged as written. Read as a literal name, `:!test/x` is a
+/// folder named `:!test`, which Windows can't place (a `:` names a stream).
+fn pathspec_excluded_path(value: &str) -> &str {
+    let Some(rest) = value.strip_prefix(':') else {
+        return value;
+    };
+    let magic = rest.find(|c| !matches!(c, '!' | '^')).unwrap_or(rest.len());
+    if magic == 0 {
+        return value;
+    }
+    let path = &rest[magic..];
+    path.strip_prefix(':').unwrap_or(path)
+}
+
 struct MatcherFormHost<'a> {
     matrix: &'a ActionMatrix,
     eff_ctx: &'a MatchContext,
@@ -14269,7 +14308,9 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     .iter()
                     .all(|rp| !targets_repo_data(rp, self.eff_ctx))
             }
-            ArgKind::GitPathInRepo => self.validate_path_in_project(value, true, false, read_only),
+            ArgKind::GitPathInRepo => {
+                self.validate_path_in_project(pathspec_excluded_path(value), true, false, read_only)
+            }
             // A word starting with `+` is an option to a shell (`sh +e x.sh`), never its file.
             ArgKind::ExistingWorktreePath => {
                 !value.starts_with('+')
@@ -14725,10 +14766,15 @@ fn classify_bash_segment_inner(
     // require a non-empty verified CommandMap so an empty map fails closed on every shell command.
     // A confirmed command counts only in the run folder itself: in a subfolder (`cd sub && npm
     // test`) it would run a `package.json` or `Makefile` the agent may have written there.
+    // Asked for every segment: the classification's cache looks each folder up once.
+    let canonical = |p: &Path| {
+        ctx.cached_canonicalize(p)
+            .unwrap_or_else(|| tamma_core::paths::simplified(p).to_path_buf())
+    };
     let at_run_root = ctx.run_root.as_deref().is_some_and(|root| {
-        ctx.cwd.as_deref().is_none_or(|c| {
-            canonicalize_if_exists(c.to_path_buf()) == canonicalize_if_exists(root.to_path_buf())
-        })
+        ctx.cwd
+            .as_deref()
+            .is_none_or(|c| canonical(c) == canonical(root))
     });
     let exact_test_matched = !map.is_empty()
         && at_run_root
@@ -21528,6 +21574,88 @@ mod tests {
             .with_log_fallbacks(false)
     }
 
+    /// A name with a hidden direction mark (U+202E) is a plain name in the run, on every OS:
+    /// `ls '\u{202e}x'` is the read `ls x` is. The model is not shown such a call (the
+    /// Orchestrator withholds it), but the rules read it as written.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_name_with_a_direction_mark_is_a_plain_name_in_the_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let ctx = MatchContext::for_run(&root);
+        for name in ["x", "\u{202e}x", "caf\u{e9}", "\u{6587}\u{4ef6}"] {
+            for command in [format!("ls '{name}'"), format!("ls \"{name}\"")] {
+                let cls = classify_call_with_map(
+                    shipped_matrix(),
+                    &ctx,
+                    &ToolCall::Bash {
+                        command: command.clone(),
+                    },
+                    CommandMap::builtin_ref(),
+                    &ShippedLevels,
+                );
+                assert_eq!(
+                    (cls.action_id.as_str(), cls.level),
+                    ("fs.read", 0),
+                    "{command:?}: {:?}",
+                    cls.part_decisions
+                );
+            }
+        }
+    }
+
+    /// The passes that take shell functions, `case` blocks and AppleScript's shell scripts out
+    /// of a line keep every other character as written. Copying a UTF-8 byte as a `char` made
+    /// `\u{202e}` the three characters `â\u{80}®`; U+0080 is a control character, which
+    /// Windows can't place in a file name, so the name was read as outside the run there.
+    #[test]
+    fn the_shell_rewrites_keep_text_that_is_not_ascii() {
+        let plain = "ls \"caf\u{e9}\" \\\u{e9}t\u{e9} '\u{202e}x' \u{6587}";
+        assert_eq!(extract_and_strip_function_defs(plain).0, plain);
+        let (rest, defs) = extract_and_strip_function_defs("f() { :; }; ls '\u{202e}x'");
+        assert_eq!(defs.len(), 1);
+        assert!(rest.ends_with("; ls '\u{202e}x'"), "{rest:?}");
+        // An escaped character that is not ASCII, in a `case` word, pattern and body: read
+        // past whole, never split (the text after it was once sliced inside the character).
+        for command in [
+            "case \\\u{e9} in a) :;; esac",
+            "case a in \\\u{e9}) :;; esac",
+            "case a in a) echo \\\u{e9};; esac",
+            "case a in a) echo \\\u{e9} in esac;; esac",
+        ] {
+            let (_, _, malformed) = extract_and_strip_case_blocks(command);
+            assert!(!malformed, "{command:?}");
+            let cls = classify_call_with_map(
+                shipped_matrix(),
+                &MatchContext::default(),
+                &ToolCall::Bash {
+                    command: command.to_owned(),
+                },
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            );
+            assert_ne!(cls.action_id, "unknown", "{command:?}");
+        }
+        let mut at = 0;
+        assert_eq!(
+            parse_simple_word("\"caf\u{e9} \\\"\u{202e}\\\"\"".as_bytes(), &mut at, false),
+            Some(("caf\u{e9} \"\u{202e}\"".to_owned(), true))
+        );
+        let (rest, bodies, malformed) =
+            extract_and_strip_case_blocks("case a in a) ls '\u{202e}x';; esac; cat '\u{e9}'");
+        assert!(!malformed);
+        assert_eq!(bodies, vec!["ls '\u{202e}x'".to_owned()]);
+        assert!(rest.ends_with("; cat '\u{e9}'"), "{rest:?}");
+        assert_eq!(
+            extract_osascript_shell_scripts(&[
+                "osascript".into(),
+                "-e".into(),
+                "do shell script \"ls \u{202e}x \\\u{e9}\"".into(),
+            ]),
+            vec!["ls \u{202e}x \u{e9}".to_owned()]
+        );
+    }
+
     #[test]
     fn windows_protection_spelling_keeps_drive_prefixes() {
         for (raw, expected) in [
@@ -21617,6 +21745,22 @@ mod tests {
             std::os::unix::fs::symlink(target, &hook).unwrap();
             assert!(git_hooks_present(&ctx));
         }
+    }
+
+    /// The any-drive home prefix matches a drive path: the glob has ranges but no `?`.
+    #[test]
+    fn the_any_drive_home_prefix_matches_every_drive() {
+        for drive in ["c", "d", "z"] {
+            let path = format!("{drive}:/users/dev/private/file.txt");
+            assert!(
+                path_glob_match("[a-z]:/users/*/private/**", &path),
+                "{path}"
+            );
+        }
+        assert!(!path_glob_match(
+            "[a-z]:/users/*/private/**",
+            "c:/program files/private/x"
+        ));
     }
 
     #[cfg(windows)]

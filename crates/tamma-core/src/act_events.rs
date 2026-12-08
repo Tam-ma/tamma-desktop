@@ -191,7 +191,14 @@ pub fn clip(text: &str, max: usize) -> String {
 pub fn shown_path(path: &str, root: Option<&Path>) -> String {
     let p = Path::new(path);
     if let Some(rel) = root.and_then(|r| p.strip_prefix(r).ok()) {
+        // With `/` on Windows too: the same name on every system, and each part is checked
+        // for a credential below (which splits at `/`).
         let rel = rel.to_string_lossy();
+        let rel = if cfg!(windows) {
+            std::borrow::Cow::Owned(rel.replace('\\', "/"))
+        } else {
+            rel
+        };
         return clip(
             &without_credentials(if rel.is_empty() { "." } else { &rel }),
             MAX_NAME_CHARS,

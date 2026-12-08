@@ -289,5 +289,9 @@ fn a_daemon_that_accepts_a_call_but_never_answers_returns_a_timeout() {
         .err()
         .unwrap();
     assert!(err.contains("timed out"));
+    // The timed-out connection is dropped with the call. On Windows its named pipe closes only
+    // once the plane's runtime runs again (its pending read is cancelled there): the plane goes
+    // first, so the daemon sees the end.
+    drop(plane);
     server.join().unwrap();
 }

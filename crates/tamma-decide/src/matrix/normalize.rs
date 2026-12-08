@@ -3646,6 +3646,9 @@ impl State {
             });
             self.cwd = match (dir, self.cwd.take()) {
                 (Some(d), _) if absolute(&d) => Some(d),
+                // On Windows a name with a drive but no root (`C:dir`) or a root but no drive
+                // (`\dir`) is not under the folder before it: unknown.
+                (Some(d), _) if cfg!(windows) && (d.contains(':') || d.starts_with('\\')) => None,
                 (Some(d), Some(cwd)) if !cdpath => {
                     Some(format!("{}/{d}", cwd.trim_end_matches('/')))
                 }

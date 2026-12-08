@@ -81,10 +81,18 @@ async fn the_daemons_own_git_runs_are_act_events_in_the_store() {
             "{p}"
         );
         assert!(tamma_core::act_events::content_keys(p).is_empty(), "{p}");
+        // No path past its redaction: never the full folder, and its name only in the
+        // home-relative form (`~/…`), which a temporary folder in the home folder takes (as on
+        // Windows, `~\AppData\Local\Temp\…`).
+        let text = p.to_string();
+        let full = serde_json::to_string(&repo.to_string_lossy()).unwrap();
         assert!(
-            !p.to_string().contains("project"),
+            !text.contains(full.trim_matches('"')),
             "no path past its redaction: {p}"
         );
+        if !p["cwd"].as_str().is_some_and(|c| c.starts_with('~')) {
+            assert!(!text.contains("project"), "no path past its redaction: {p}");
+        }
     }
     assert!(
         git.iter()

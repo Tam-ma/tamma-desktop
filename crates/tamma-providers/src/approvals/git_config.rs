@@ -1265,7 +1265,10 @@ mod tests {
 
         // A conditional include is git's to judge, and still seen.
         std::fs::write(root.join(".git/when.cfg"), "[diff]\n\texternal = sh x\n").unwrap();
-        let cond = format!("includeIf.gitdir:{}/.path", root.display());
+        // Git matches `gitdir:` against the folder spelled with `/`, on Windows too: a pattern
+        // with `\` there names no folder, and git includes nothing.
+        let gitdir = root.display().to_string().replace('\\', "/");
+        let cond = format!("includeIf.gitdir:{gitdir}/.path");
         git(&root, &["config", &cond, "when.cfg"]);
         assert!(programs(&root, false).diff, "includeIf");
         git(&root, &["config", "--unset", &cond]);

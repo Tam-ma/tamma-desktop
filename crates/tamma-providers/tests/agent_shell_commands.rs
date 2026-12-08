@@ -21,6 +21,10 @@
 mod unix;
 
 fn main() {
+    // The sandbox re-runs this binary as its exec and probe entry points first; those
+    // arguments are never a list request (a command such as `git branch --list` can follow the
+    // exec marker), so each platform's `main` checks for them before
+    // [`answered_a_list_request`].
     #[cfg(unix)]
     unix::main();
     #[cfg(windows)]
@@ -42,6 +46,9 @@ mod windows {
     pub fn main() {
         if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(probe::MARKER)) {
             std::process::exit(probe::main());
+        }
+        if crate::answered_a_list_request("agent_shell_commands") {
+            return;
         }
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -83,4 +90,19 @@ mod windows {
         ));
         println!("agent_shell_commands: windows commands have no OS sandbox: ok");
     }
+}
+
+/// cargo-nextest asks a test binary for its tests with `--list` before running them, then runs
+/// each by name. This binary holds one test, so it answers the way libtest would and runs the
+/// test only when not listing (a list request that ran the test would print free text, which
+/// nextest refuses).
+pub(crate) fn answered_a_list_request(name: &str) -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|a| a == "--list") {
+        return false;
+    }
+    if !args.iter().any(|a| a == "--ignored") {
+        println!("{name}: test");
+    }
+    true
 }

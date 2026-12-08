@@ -35,6 +35,8 @@ fn init_repo(dir: &Path) {
     git(dir, &["config", "user.name", "Dev"]);
     git(dir, &["config", "user.email", "dev@example.invalid"]);
     git(dir, &["config", "commit.gpgsign", "false"]);
+    // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+    git(dir, &["config", "core.autocrlf", "false"]);
 }
 
 fn commit_all(dir: &Path, msg: &str) {
@@ -355,7 +357,7 @@ fn detects_every_supported_ecosystem_and_breaks_ties_with_package_manager() {
 #[test]
 fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let repo = base.join("repo");
     init_repo(&repo);
     std::fs::write(
@@ -630,7 +632,7 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
 #[test]
 fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let repo = base.join("repo");
     init_repo(&repo);
     std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
@@ -800,7 +802,7 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
 #[test]
 fn install_levels_commands_scripts_project_npmrc_and_deps_change() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let git_bin = tamma_git::Git::system().unwrap();
 
     // 1. Clean locked installs -> deps.install.locked (50) with exact scripts-off commands.
@@ -1009,7 +1011,7 @@ wheels = [{ url = "https://files.pythonhosted.org/linux_only-0.2.0-cp312-cp312-m
 #[test]
 fn mid_run_lockfile_change_drops_link_and_takes_install_path() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let repo = base.join("repo");
     init_repo(&repo);
     std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
@@ -1127,7 +1129,7 @@ fn trusted_binary_resolution_and_allowlisted_install_env() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let project = base.join("project");
     let worktree = base.join("worktree");
     let trusted_bin = base.join("trusted-bin");
@@ -1212,7 +1214,7 @@ fn symlink_ancestor_escape_fails_closed_during_provisioning_and_cleanup() {
     use tamma_git::deps::{execute_share, remove_worktree_dep_entry};
 
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let project = base.join("project");
     let worktree = base.join("worktree");
     let outside = base.join("outside-victim");
@@ -1284,7 +1286,7 @@ fn symlink_ancestor_escape_fails_closed_during_provisioning_and_cleanup() {
 #[test]
 fn pnpm_hooks_and_bundler_gemfile_never_run_at_level_50() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let git_bin = tamma_git::Git::system().unwrap();
 
     // 1. `.pnpmfile.mjs` escalates pnpm install to level 85 (`deps.install.scripts`).
@@ -1364,7 +1366,7 @@ fn pnpm_hooks_and_bundler_gemfile_never_run_at_level_50() {
 #[test]
 fn config_change_without_lockfile_change_invalidates_plan_digest_and_refuses_stale_run() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let repo = base.join("repo");
     init_repo(&repo);
     std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
@@ -1428,7 +1430,7 @@ fn cow_clone_rejects_absolute_symlinks_pointing_back_into_project_root() {
     use tamma_git::deps::execute_share;
 
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let repo = base.join("repo");
     init_repo(&repo);
     std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
@@ -1507,7 +1509,7 @@ fn cow_clone_rejects_absolute_symlinks_pointing_back_into_project_root() {
 #[test]
 fn poetry_never_runs_at_level_50_and_missing_files_counts_as_build() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let git_bin = tamma_git::Git::system().unwrap();
 
     assert!(Ecosystem::Poetry.locked_install_argv().is_none());
@@ -1571,7 +1573,7 @@ fn yarn_plugin_and_release_in_place_edit_changes_inputs_hash_and_plan_digest() {
     use tamma_git::deps::compute_inputs_sha256;
 
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let git_bin = tamma_git::Git::system().unwrap();
     let repo = base.join("yarn-berry-plugins");
     init_repo(&repo);
@@ -1619,7 +1621,7 @@ fn yarn_plugin_and_release_in_place_edit_changes_inputs_hash_and_plan_digest() {
 #[test]
 fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packages() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let ws = Workspace::open(WorkspaceConfig::new(base.join("home/worktrees"))).unwrap();
     let probe = FakeRuntimeProbe::matching();
 
@@ -2818,7 +2820,7 @@ fn private_copy_post_check_and_venv_python_symlink_hardening() {
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let repo = base.join("repo");
     init_repo(&repo);
     std::fs::write(repo.join(".gitignore"), "node_modules/\n.venv/\n").unwrap();
@@ -2947,7 +2949,7 @@ fn yarn_plugin_and_release_hashing_fails_closed_on_symlinks() {
     use tamma_git::deps::compute_inputs_sha256;
 
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let repo = base.join("yarn-repo");
     std::fs::create_dir_all(repo.join(".yarn/plugins")).unwrap();
     std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();

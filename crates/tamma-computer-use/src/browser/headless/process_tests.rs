@@ -54,14 +54,17 @@ fn startup_errors_return_actionable_diagnostics_and_no_tab() {
 fn silent_browser() -> (PathBuf, Vec<String>) {
     #[cfg(windows)]
     {
-        let powershell = std::env::var_os("SystemRoot")
+        // `cmd` starts in moments on a busy runner, where PowerShell can take longer than the
+        // wait below. Its `echo` writes straight to the stderr handle; `ping` keeps it running
+        // (about 30 s). The pipe switch Tamma appends lands after the trailing `rem`: cmd drops
+        // the outer quotes of a `/c` line holding `&`, so the switch is part of that remark.
+        let cmd = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
             .unwrap_or_default()
-            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        // The pipe switch Tamma appends lands in the trailing comment.
-        let script = "[Console]::Error.Write('silent-mark'); Start-Sleep 30; #";
-        let args = ["-NoProfile", "-NonInteractive", "-Command", script];
-        (powershell, args.map(String::from).to_vec())
+            .join(r"System32\cmd.exe");
+        let line = "echo silent-mark 1>&2 & ping -n 31 127.0.0.1 >nul & rem";
+        let args = ["/d", "/c", line];
+        (cmd, args.map(String::from).to_vec())
     }
     #[cfg(not(windows))]
     {
@@ -74,7 +77,10 @@ fn silent_browser() -> (PathBuf, Vec<String>) {
 fn a_browser_that_runs_but_never_answers_times_out_with_its_stderr() {
     let (bin, args) = silent_browser();
     let (mut guard, mut cdp) = ChromeProcessGuard::spawn(&bin, &args).unwrap();
-    let failure = wait_until_cdp_answers(&mut guard, &mut cdp, Duration::from_millis(1500));
+    // A process can take seconds to start on a busy Windows runner: wait long enough for its
+    // mark (it still runs 30 s, so it never answers).
+    let wait = Duration::from_millis(if cfg!(windows) { 10_000 } else { 1500 });
+    let failure = wait_until_cdp_answers(&mut guard, &mut cdp, wait);
     match failure {
         Err(StartupFailure::TimedOut { stderr }) => {
             assert!(stderr.contains("silent-mark"), "{stderr}");

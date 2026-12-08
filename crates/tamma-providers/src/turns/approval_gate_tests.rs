@@ -147,7 +147,8 @@ impl PinnedRun {
 
     /// g46's recorded command: the project's tests and lint, in the run folder.
     fn checks_request(&self, id: &str) -> ApprovalRequest {
-        let r = self.root.display();
+        // Unquoted in the line, so written with `/`: bash reads a `\` there as an escape.
+        let r = self.root.display().to_string().replace('\\', "/");
         ApprovalRequest {
             request_id: id.into(),
             tool_name: "Bash".into(),
@@ -441,10 +442,16 @@ fn g46_2_delays(n: usize) -> Vec<Duration> {
 /// g46-2 within 250 ms, none a second or more. The other tests of this crate run alongside it
 /// and can crowd out one round, so it takes the best of up to three rounds; a change that slows
 /// the approval past the bound fails all three.
+///
+/// On Windows the median is 500 ms. The approval runs no process there either; it takes about a
+/// hundred looks at the disk (each path once per decision), and each costs several times what
+/// it does on macOS or Linux: a debug build there measured a steady 310-370 ms median with the
+/// slowest near 400 ms, against about 80 ms on macOS. The release bound below is the same on
+/// every OS.
 #[test]
 fn an_approval_the_rules_run_is_answered_quickly() {
-    let within =
-        |d: &[Duration]| d[10] <= Duration::from_millis(250) && d[20] < Duration::from_secs(1);
+    let median = Duration::from_millis(if cfg!(windows) { 500 } else { 250 });
+    let within = |d: &[Duration]| d[10] <= median && d[20] < Duration::from_secs(1);
     let mut rounds = Vec::new();
     for _ in 0..3 {
         let delays = g46_2_delays(21);

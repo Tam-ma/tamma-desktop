@@ -1675,6 +1675,13 @@ mod tests {
         let home = Path::new("/home/dev");
         let run = Path::new("/home/dev/project/wt");
         let scratch = Path::new("/home/dev/scratch");
+        // These folders are spelled as on macOS and Linux. On Windows a path from the root with
+        // no drive has no one place, so a socket there is never the run's: unidentified (90).
+        let run_owned = if cfg!(windows) {
+            LocalServiceClass::Unidentified
+        } else {
+            LocalServiceClass::Run
+        };
         let tamma = TammaEndpoints {
             ports: Vec::new(),
             state_root: Some(PathBuf::from("/home/dev/.tamma")),
@@ -1745,11 +1752,18 @@ mod tests {
                 &tamma,
                 true
             ),
-            (LocalServiceClass::Run, None)
+            (run_owned, None)
         );
         // Managed worktree inside state_root: run-owned socket inside worktree is Run,
         // while daemon socket directly under state_root stays Tamma (101 locked).
+        // On Windows the carve-out does not hold for the Unix spelling, so the socket stays
+        // under Tamma's state folder: Tamma's (101 locked).
         let managed_run = Path::new("/home/dev/.tamma/worktrees/wt-1");
+        let managed_run_owned = if cfg!(windows) {
+            (LocalServiceClass::Tamma, Some("tamma"))
+        } else {
+            (LocalServiceClass::Run, None)
+        };
         assert_eq!(
             classify_unix_socket(
                 "/home/dev/.tamma/worktrees/wt-1/app.sock",
@@ -1761,7 +1775,7 @@ mod tests {
                 &tamma,
                 true
             ),
-            (LocalServiceClass::Run, None)
+            managed_run_owned
         );
         assert_eq!(
             classify_unix_socket(

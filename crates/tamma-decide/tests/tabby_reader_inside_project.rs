@@ -231,7 +231,11 @@ fn a_script_that_may_change_what_git_reads_has_no_listing() {
     // may set any name (a name read from a variable, a setter under a wrapper) may set one,
     // even when a later `cd` names the checkout again.
     let (_tmp, ctx, repo) = repo_with(|_| {});
-    let back = format!("cd {} && wc -l $(git ls-files)", repo.display());
+    // Unquoted, so written with `/`: bash reads a `\` there as an escape.
+    let back = format!(
+        "cd {} && wc -l $(git ls-files)",
+        repo.display().to_string().replace('\\', "/")
+    );
     assert_inside(&ctx, &back);
     assert_inside(&ctx, &format!("true; {back}"));
     for before in [
