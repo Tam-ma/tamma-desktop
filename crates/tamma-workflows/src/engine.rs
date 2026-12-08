@@ -7061,6 +7061,12 @@ impl Workflows {
             }
         };
         let root = ws.active_path(&worktree_id).map_err(git_err)?;
+        // An implement turn that stopped with a question for the person waits for their
+        // answer (the answer goes to every implement turn after it). It comes before the
+        // dependency check: edits made before the question cannot hold the answer back.
+        if let Some(step) = self.implement_question(wf, stage_id, &mut state)? {
+            return Ok(step);
+        }
         // Re-check lockfile hash and ensure dependencies are ready before test/run execution.
         if let Some(step) = self
             .before_step_deps_check(wf, &worktree_id, crate::deps::StepClass::TestOrRun)?
@@ -7114,11 +7120,6 @@ impl Workflows {
         // the approved requirements), as it reaches every other stage.
         let asked = self.request_inputs(wf)?;
         let base_available = self.available_inputs(wf)?;
-        // An implement turn that stopped with a question for the person waits for their
-        // answer; the answer goes to every implement turn after it.
-        if let Some(step) = self.implement_question(wf, stage_id, &mut state)? {
-            return Ok(step);
-        }
         let person_notes: Vec<String> =
             serde_json::from_value(state["person_notes"].clone()).unwrap_or_default();
         let implement = |phase: ImplementPhase,
@@ -7233,7 +7234,10 @@ impl Workflows {
                 })?;
             // A stop reply: nothing to verify, the person is asked first.
             if let Some(question) = &report.needs_person {
-                return Ok(json!({"needs_person": question}));
+                return Ok(with_models(
+                    json!({"needs_person": question, "provider": report.provider, "provider_instance_id": report.provider_instance_id}),
+                    &report.models,
+                ));
             }
             if let Some(bad) = report
                 .changed_files
@@ -7949,7 +7953,20 @@ impl Workflows {
         let Some(question) = out["needs_person"].as_str() else {
             return Ok(None);
         };
-        state["pending_question"] = json!({"question": question});
+        // The turn may have edited the worktree before it stopped: its account and models
+        // are among the change's authors, so it is never chosen to review the change.
+        if let Some(author) = crate::ports::TurnAuthor::read(out) {
+            let mut authors = state["fix_authors"].as_array().cloned().unwrap_or_default();
+            if !authors
+                .iter()
+                .filter_map(crate::ports::TurnAuthor::read)
+                .any(|a| a.same(&author))
+            {
+                authors.push(json!(author));
+                state["fix_authors"] = json!(authors);
+            }
+        }
+        state["pending_question"] = json!({"question": crate::ports::one_line(question)});
         self.save_stage_state(&wf.workflow_id, stage_id, state)?;
         Ok(Some(
             self.implement_question(wf, stage_id, state)?
@@ -7990,7 +8007,10 @@ impl Workflows {
         let request = json!({"outcome": outcome, "stage_id": stage_id, "evidence": evidence});
         let bm = self.tx(|tx| {
             let cur = load_workflow(tx, &wf.workflow_id)?;
-            if cur.generation != wf.generation || cur.stage_index != wf.stage_index {
+            if cur.generation != wf.generation
+                || cur.stage_index != wf.stage_index
+                || !matches!(cur.status.as_str(), "running" | "waiting")
+            {
                 return Ok(None);
             }
             let (bm, fresh) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", &now)?;
