@@ -411,7 +411,10 @@ fn map_list(ask: &Ask<'_>, list: &ActionList, listings_covered: bool) -> Result<
                     matches!(verb, ActionVerb::Write | ActionVerb::Delete)
                         && *place == ActionWhere::Tamma
                 });
-                if !ask.policy.worktree_edits() && entry.verb.contains(&ActionVerb::Execute) {
+                if !ask.policy.worktree_edits()
+                    && entry.verb.contains(&ActionVerb::Execute)
+                    && !READ_ONLY_LOCAL_RUNS.contains(&entry.id.as_str())
+                {
                     held = Some(format!("{} runs a program in a read-only step", entry.id));
                 } else if !ask.policy.worktree_edits() && writes_tamma {
                     held = Some(format!(
@@ -1079,6 +1082,52 @@ pub fn cannot_place(ask: &Ask<'_>) -> bool {
         || runs_elsewhere(ask)
         || words.inner.iter().any(|inner| !inner_bounded(ask, inner))
         || (shell && super::shell::segments(ask.input).contains(&super::shell::Segment::Hidden))
+}
+
+/// The runs a read-only step may make, as the rules' own read-only answer allows a local run
+/// (`OrchestratorAnswer::LocalRun`): the project's confirmed test or lint command, or a program
+/// run locally or in the sandbox. Each runs only in the run's folder; what it writes is classed
+/// from the paths the model names, in the step's scope. Any other program run (a server, a
+/// container, a build, an agent) stays held in a read-only step.
+const READ_ONLY_LOCAL_RUNS: &[&str] = &["test.run", "shell.run.local", "shell.run.sandboxed"];
+
+/// The list the engine stands in for the model's when the Orchestrator remembered a judge's
+/// allow for the call's exact shape (Layer 3): the read actions that judge's list named
+/// (`actions`), each with the run's files the call names (`paths`, the words the shape left as
+/// `<path>`). [`map_reply`] classes it as it classes any list: every named action at its own
+/// level, every path as a read and as a write, at the turn's dial and step, so a remembered
+/// shape never clears a value it was not shown (a secret, a protected file).
+///
+/// `None`, so the model is asked, for an action that is not a read, or a call whose values the
+/// engine cannot class without the model: one that names a host or a substitution, or a word
+/// the engine cannot place. A path or file name the call names that is not in `paths` leaves
+/// the list short, and [`map_reply`] does not allow it.
+pub fn remembered_list(ask: &Ask<'_>, actions: &[&str], paths: &[String]) -> Option<String> {
+    let reads = actions.iter().all(|id| {
+        shipped_matrix().action_by_id(id).is_some_and(|a| {
+            a.verb.iter().all(|v| *v == ActionVerb::Read)
+                && a.where_.iter().all(|w| *w == ActionWhere::In)
+                && matches!(a.traits.cost, ActionCost::None)
+        })
+    });
+    if actions.is_empty() || !reads || paths.len() > MAX_TARGETS || cannot_place(ask) {
+        return None;
+    }
+    let words = targets_in(ask.input, ask.shell);
+    if words.unresolvable
+        || !words.inner.is_empty()
+        || words.targets.iter().any(|t| matches!(t, Target::Host(_)))
+    {
+        return None;
+    }
+    let named = actions
+        .iter()
+        .map(|a| serde_json::json!({"action": a, "paths": paths}))
+        .collect::<Vec<_>>();
+    let parts = (1..=unread_parts(ask).len())
+        .map(|part| serde_json::json!({"part": part, "actions": named}))
+        .collect::<Vec<_>>();
+    Some(serde_json::json!({ "parts": parts }).to_string())
 }
 
 /// The keys a tool input names its working folder by (the desktop's tool action table).

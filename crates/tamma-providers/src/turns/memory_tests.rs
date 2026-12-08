@@ -782,13 +782,17 @@ fn memory_never_answers_an_always_ask_unknown_opaque_missing_or_guarded_ask() {
     let cards = t.cards.lock().unwrap().clone();
     assert_eq!(cards.len(), requests.len(), "{cards:#?}");
     assert!(cards.iter().all(|c| c.get("remember").is_none()));
-    assert_eq!(*memory.0.lock().unwrap(), 0);
+    // Only the `ACTION.MISSING` ask reads memory, and only for the Orchestrator's own Layer-3
+    // keys (gridcalc v0.1.54: one per set of read actions a judge's allow may be kept for):
+    // the person's allow this memory gives back never answers it.
+    let layer3 = crate::approvals::JUDGE_MEMORY_ACTIONS.len() as u32;
+    assert_eq!(*memory.0.lock().unwrap(), layer3);
     // The control: an ordinary ask above the dial is answered by that memory.
     assert_eq!(
         ask(&t, &bash("plain", "mkdir -p build")),
         ApprovalDecision::AllowOnce
     );
-    assert_eq!(*memory.0.lock().unwrap(), 1);
+    assert_eq!(*memory.0.lock().unwrap(), layer3 + 1);
 }
 
 /// A project check that changed since the run pinned it puts the request before the person:

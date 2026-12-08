@@ -1826,17 +1826,28 @@ fn a_guard_beyond_reading_keeps_an_unclear_call_from_the_judge() {
     assert!(bad.is_empty(), "sent to the judge: {bad:?}");
 }
 
-/// Finding 2. A read-only step runs no program the rules could not read: an action that runs
-/// one goes to the person, whatever paths the list gives.
+/// Finding 2, as gridcalc v0.1.54 moved it. A read-only step may make the local runs the
+/// rules' own read-only answer allows (`test.run`, `shell.run.local`, `shell.run.sandboxed`:
+/// `OrchestratorAnswer::LocalRun`), so the model's list naming one is classed like any other.
+/// Any other program run (a server, a container, a build) still goes to the person, whatever
+/// paths the list gives.
 #[test]
 fn a_program_run_in_a_read_only_step_goes_to_the_person() {
     let mut f = Fixture::new();
-    let run = list(&[&[("shell.run.local", &[], &[])]]);
-    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &run);
-    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+    let local = list(&[&[("shell.run.local", &[], &[])]]);
+    let server = list(&[&[("process.server", &[], &[])]]);
+    let build = list(&[&[("xcode.build", &[], &[])]]);
+    for run in [&local, &server, &build] {
+        let mapped = f.map(&bash(UNKNOWN_PROGRAM), run);
+        assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+    }
     f.policy.worktree_edits = false;
-    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &run);
-    assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
+    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &local);
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+    for run in [&server, &build] {
+        let mapped = f.map(&bash(UNKNOWN_PROGRAM), run);
+        assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
+    }
 }
 
 /// Finding 2. Past the project's spend limit, an action that costs money goes to the person,
