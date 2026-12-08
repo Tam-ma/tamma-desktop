@@ -167,11 +167,11 @@ fn a_role_that_cannot_be_written_as_toml_fails_the_import_and_writes_no_role_fil
     let err = t
         .call("import.legacy_v1", "test", json!({"archive_path": archive}))
         .unwrap_err();
-    assert_eq!(err.stable_code(), Some("IMPORT.SCHEMA_INVALID"));
-    assert!(
-        err.to_string().contains("big-tools"),
-        "names the role: {err}"
-    );
+    // Reduce the error to booleans so no part of it is formatted into the test output.
+    let is_schema_error = err.stable_code() == Some("IMPORT.SCHEMA_INVALID");
+    let names_role = err.to_string().contains("big-tools");
+    assert!(is_schema_error, "fails with IMPORT.SCHEMA_INVALID");
+    assert!(names_role, "the error names the role");
     assert!(
         !fx.home.join("agents").join("big-tools.toml").exists(),
         "no empty role file is materialized"
