@@ -682,7 +682,7 @@ impl SaqrHost {
         let state = self.state.clone();
         svc.set_local_device(Arc::new(move || {
             let brain = state.get()?.upgrade()?.brain.clone()?;
-            Some(brain.device().device_id().to_owned())
+            brain.device_id()
         }));
         svc.set_executor(Arc::new(StoreExecutor(
             self.store.clone(),

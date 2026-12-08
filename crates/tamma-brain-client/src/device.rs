@@ -1,11 +1,18 @@
-//! Local Ed25519 device identity, DPoP proofs and the seat session file.
+//! Local Ed25519 device identity, DPoP proofs and the stored seat sign-in.
 //!
 //! * `TAMMA_HOME/brain/device.json` — public metadata (`device_id`, public key, created_at).
-//! * `TAMMA_HOME/brain/device.key` — the raw 32-byte private seed, `0600` on Unix, read into
-//!   `Zeroizing<[u8; 32]>` and held only inside the `SigningKey` (which zeroizes on drop).
-//! * `TAMMA_HOME/brain/session.dat` — the seat sign-in (seat value, optional rotating refresh
-//!   value, expiry) bound to its Brain and identity-portal origins, `0600` on Unix, held as
-//!   `Zeroizing<String>`. It never enters SQLite, the event store, IPC responses or logs.
+//! * The 32-byte private seed — in the OS keychain ([`crate::seat_vault::DEVICE_SEED_ITEM`]),
+//!   read into `Zeroizing<[u8; 32]>` and held only inside the `SigningKey` (which zeroizes on
+//!   drop).
+//! * The seat sign-in (seat value, optional rotating refresh value, expiry) bound to its Brain
+//!   and identity-portal origins — in the OS keychain ([`crate::seat_vault::SESSION_ITEM`]),
+//!   held as `Zeroizing<String>`. It never enters a file, SQLite, the event store, IPC
+//!   responses or logs.
+//!
+//! Earlier builds kept the seed in `brain/device.key` and the sign-in in `brain/session.dat`.
+//! The first load moves each into the keychain and then overwrites and deletes the file; the
+//! file is kept only while the keychain write has not succeeded. Neither file is ever written
+//! again, and a rotated (revoked) identity archives only its public `device.json`.
 //!
 //! DPoP proofs are byte-compatible with `tamma-brain-core::auth`:
 //! `b64url(json(DpopClaims)) "." b64url(ed25519_sign(payload_b64))`, where the signature
@@ -25,9 +32,13 @@ use zeroize::Zeroizing;
 
 use crate::error::{BrainClientError, BrainResult};
 
+use crate::seat_vault::{SeatVault, DEVICE_SEED_ITEM, SESSION_ITEM};
+
 const DEVICE_FILE: &str = "device.json";
-const DEVICE_SEED_FILE: &str = "device.key";
-const SESSION_FILE: &str = "session.dat";
+/// Where earlier builds kept the private seed: read once, moved to the keychain, deleted.
+pub const LEGACY_DEVICE_SEED_FILE: &str = "device.key";
+/// Where earlier builds kept the seat sign-in: read once, moved to the keychain, deleted.
+pub const LEGACY_SESSION_FILE: &str = "session.dat";
 /// Upper bound accepted for a stored bearer (the server caps credentials at 4096 chars).
 pub const MAX_BEARER_CHARS: usize = 4096;
 
@@ -137,52 +148,84 @@ impl std::fmt::Debug for DeviceIdentity {
 }
 
 impl DeviceIdentity {
-    /// Loads the device identity from `dir`, creating a fresh Ed25519 key on first use.
-    pub fn load_or_create(dir: &Path) -> BrainResult<Self> {
+    /// Loads the device identity of the data folder `dir` (public `device.json`, private seed
+    /// in `vault`), creating a fresh Ed25519 key on first use.
+    ///
+    /// A `device.key` left by an earlier build is moved into the vault, then overwritten and
+    /// deleted; it stays on disk if the vault write fails. A locked or unavailable keychain
+    /// fails with [`BrainClientError::KeychainUnavailable`] and writes nothing.
+    pub fn load_or_create(dir: &Path, vault: &dyn SeatVault) -> BrainResult<Self> {
         fs::create_dir_all(dir)?;
-        let meta = dir.join(DEVICE_FILE);
-        let seed_path = dir.join(DEVICE_SEED_FILE);
-        if meta.is_file() && seed_path.is_file() {
-            let record: DeviceRecord = serde_json::from_slice(&fs::read(&meta)?)
-                .map_err(|e| BrainClientError::Local(format!("device.json: {e}")))?;
-            let raw = Zeroizing::new(fs::read(&seed_path)?);
-            let mut seed = Zeroizing::new([0u8; 32]);
-            if raw.len() != 32 {
-                return Err(BrainClientError::Local(
-                    "device private material has the wrong length".into(),
-                ));
-            }
-            seed.copy_from_slice(&raw);
-            let signing = SigningKey::from_bytes(&seed);
-            if b64e(signing.verifying_key().as_bytes()) != record.public_key {
-                return Err(BrainClientError::Local(
-                    "device.json does not match the stored device private material".into(),
-                ));
-            }
-            restrict(&seed_path);
-            return Ok(DeviceIdentity {
-                device_id: record.device_id,
-                signing,
-                created_at: record.created_at,
-            });
-        }
-        Self::create_and_persist(dir)
+        let legacy = dir.join(LEGACY_DEVICE_SEED_FILE);
+        let Some(record) = read_device_record(dir)? else {
+            // No public record: a fresh identity replaces any stray private material.
+            let identity = Self::create_and_persist(dir, vault)?;
+            wipe_file(&legacy)?;
+            return Ok(identity);
+        };
+        let stored = vault.get(DEVICE_SEED_ITEM)?;
+        let stored_seed = stored.as_deref().map(|v| decode_seed(v));
+        let seed = match stored_seed {
+            Some(Some(seed)) if seed_matches(&record, &seed) => seed,
+            stored_seed => match read_legacy_seed(&legacy)? {
+                // One-time move: the keychain write must succeed before the file goes.
+                Some(seed) if seed_matches(&record, &seed) => {
+                    vault.set(DEVICE_SEED_ITEM, &encode_seed(&seed))?;
+                    seed
+                }
+                None if stored_seed.is_none() => {
+                    // `device.json` without any private key: start again.
+                    return Self::create_and_persist(dir, vault);
+                }
+                _ => {
+                    return Err(BrainClientError::Local(
+                        "device.json does not match the stored device private material".into(),
+                    ))
+                }
+            },
+        };
+        wipe_file(&legacy)?;
+        Ok(DeviceIdentity {
+            device_id: record.device_id,
+            signing: SigningKey::from_bytes(&seed),
+            created_at: record.created_at,
+        })
     }
 
-    /// Archives any existing `device.json` / `device.key` to
-    /// `device.json.revoked-<timestamp>` / `device.key.revoked-<timestamp>` (preserving
-    /// owner-only permissions; never deleting) and persists a fresh Ed25519 identity.
-    pub fn rotate(dir: &Path) -> BrainResult<Self> {
+    /// The public `(device_id, key thumbprint)` of the identity in `dir`, from `device.json`
+    /// alone (no keychain access). `None` before the first identity is made.
+    pub fn public_in(dir: &Path) -> Option<(String, String)> {
+        let record = read_device_record(dir).ok()??;
+        let raw: [u8; 32] = b64d(&record.public_key)?.try_into().ok()?;
+        let key = VerifyingKey::from_bytes(&raw).ok()?;
+        Some((record.device_id, key_thumbprint(&key)))
+    }
+
+    /// Archives `device.json` to `device.json.revoked-<timestamp>` (public data only, owner-only
+    /// permissions, never overwriting an earlier archive) and replaces the private seed in
+    /// `vault` with a fresh identity's. The revoked private seed is not kept anywhere; a
+    /// `device.key` left by an earlier build is overwritten and deleted.
+    pub fn rotate(dir: &Path, vault: &dyn SeatVault) -> BrainResult<Self> {
         fs::create_dir_all(dir)?;
         let (identity, seed, body) = Self::generate_material()?;
-        Self::archive_existing(dir)?;
-        Self::persist_material(dir, &seed, &body)?;
+        let archived = Self::archive_existing(dir)?;
+        if let Err(e) = vault.set(DEVICE_SEED_ITEM, &encode_seed(&seed)) {
+            // Nothing changed: the previous identity stays as it was.
+            if let Some(archived) = archived {
+                let _ = fs::rename(archived, dir.join(DEVICE_FILE));
+            }
+            return Err(e);
+        }
+        write_private(&dir.join(DEVICE_FILE), &body)?;
+        wipe_file(&dir.join(LEGACY_DEVICE_SEED_FILE))?;
         Ok(identity)
     }
 
-    fn create_and_persist(dir: &Path) -> BrainResult<Self> {
+    fn create_and_persist(dir: &Path, vault: &dyn SeatVault) -> BrainResult<Self> {
         let (identity, seed, body) = Self::generate_material()?;
-        Self::persist_material(dir, &seed, &body)?;
+        // The private seed first: a `device.json` is never left without its key.
+        vault.set(DEVICE_SEED_ITEM, &encode_seed(&seed))?;
+        write_private(&dir.join(DEVICE_FILE), &body)?;
         Ok(identity)
     }
 
@@ -208,36 +251,21 @@ impl DeviceIdentity {
         ))
     }
 
-    fn persist_material(dir: &Path, seed: &[u8; 32], body: &[u8]) -> BrainResult<()> {
+    /// Moves `device.json` aside; returns where it went.
+    fn archive_existing(dir: &Path) -> BrainResult<Option<PathBuf>> {
         let meta = dir.join(DEVICE_FILE);
-        let seed_path = dir.join(DEVICE_SEED_FILE);
-        write_private(&seed_path, seed.as_slice())?;
-        write_private(&meta, body)?;
-        Ok(())
-    }
-
-    fn archive_existing(dir: &Path) -> BrainResult<()> {
-        let meta = dir.join(DEVICE_FILE);
-        let seed_path = dir.join(DEVICE_SEED_FILE);
-        if !meta.exists() && !seed_path.exists() {
-            return Ok(());
+        if !meta.is_file() {
+            return Ok(None);
         }
         let base_ts = archive_timestamp();
         let mut suffix = base_ts.clone();
         let mut attempt = 0u32;
         loop {
             let meta_dst = dir.join(format!("{DEVICE_FILE}.revoked-{suffix}"));
-            let seed_dst = dir.join(format!("{DEVICE_SEED_FILE}.revoked-{suffix}"));
-            if !meta_dst.exists() && !seed_dst.exists() {
-                if meta.is_file() {
-                    fs::rename(&meta, &meta_dst)?;
-                    restrict(&meta_dst);
-                }
-                if seed_path.is_file() {
-                    fs::rename(&seed_path, &seed_dst)?;
-                    restrict(&seed_dst);
-                }
-                return Ok(());
+            if !meta_dst.exists() {
+                fs::rename(&meta, &meta_dst)?;
+                restrict(&meta_dst);
+                return Ok(Some(meta_dst));
             }
             attempt += 1;
             suffix = format!("{base_ts}-{attempt}");
@@ -301,6 +329,72 @@ impl DeviceIdentity {
         let payload = b64e(&serde_json::to_vec(claims).unwrap_or_default());
         let sig = self.signing.sign(payload.as_bytes());
         format!("{payload}.{}", b64e(&sig.to_bytes()))
+    }
+}
+
+fn read_device_record(dir: &Path) -> BrainResult<Option<DeviceRecord>> {
+    match fs::read(dir.join(DEVICE_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| BrainClientError::Local(format!("device.json: {e}"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn seed_matches(record: &DeviceRecord, seed: &[u8; 32]) -> bool {
+    b64e(SigningKey::from_bytes(seed).verifying_key().as_bytes()) == record.public_key
+}
+
+fn encode_seed(seed: &[u8; 32]) -> Zeroizing<String> {
+    Zeroizing::new(b64e(seed))
+}
+
+/// The seed a vault item holds (`None` when it is not one).
+fn decode_seed(value: &str) -> Option<Zeroizing<[u8; 32]>> {
+    let raw = Zeroizing::new(b64d(value.trim())?);
+    let mut seed = Zeroizing::new([0u8; 32]);
+    if raw.len() != 32 {
+        return None;
+    }
+    seed.copy_from_slice(&raw);
+    Some(seed)
+}
+
+/// The raw 32-byte seed an earlier build left in `device.key`, if there is one.
+fn read_legacy_seed(path: &Path) -> BrainResult<Option<Zeroizing<[u8; 32]>>> {
+    let raw = match fs::read(path) {
+        Ok(raw) => Zeroizing::new(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if raw.len() != 32 {
+        return Err(BrainClientError::Local(
+            "device private material has the wrong length".into(),
+        ));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&raw);
+    Ok(Some(seed))
+}
+
+/// Overwrites a file with zeros, then deletes it. Returns whether it existed.
+fn wipe_file(path: &Path) -> BrainResult<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let len = usize::try_from(meta.len())
+                .unwrap_or(0)
+                .min(2 * (MAX_BEARER_CHARS + MAX_ORIGIN_CHARS) + 1024);
+            if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+                let _ = f.write_all(&vec![0u8; len]);
+                let _ = f.sync_all();
+            }
+            fs::remove_file(path)?;
+            sync_parent(path);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -430,15 +524,25 @@ struct SessionDiskIn {
 /// `TAMMA_BRAIN_URL`) or the portal (`TAMMA_AUTH_URL`) can never send an existing seat or
 /// refresh value to a new host.
 ///
-/// On disk (`0600`, atomic replace) it is a small JSON document (`"v": 2`). Files written by
-/// earlier builds (`<origin>\n<bearer>`) still load as a non-refreshable session.
+/// It lives in the OS keychain ([`SeatVault`], item [`SESSION_ITEM`]) as a small JSON document
+/// (`"v": 2`), never in a file. A `session.dat` left by an earlier build (that JSON, or the
+/// older `<origin>\n<bearer>`, which loads as a non-refreshable session) is moved into the
+/// keychain on first load, then overwritten and deleted; it stays on disk if the keychain write
+/// fails. A locked or unavailable keychain fails with
+/// [`BrainClientError::KeychainUnavailable`].
 ///
 /// Every write and removal bumps a generation shared by the store's clones, so a refresh can
 /// store its answer only if nothing else (sign-in, sign-out, another seat) wrote the session
 /// while the refresh was out ([`SessionStore::save_session_if`]).
 #[derive(Debug, Clone)]
 pub struct SessionStore {
-    path: PathBuf,
+    /// `session.dat` of an earlier build (moved into the vault on first load).
+    legacy: PathBuf,
+    vault: Arc<dyn SeatVault>,
+    /// The vault item as last read or written (`Some(None)`: none), so a request does not
+    /// read the keychain every time. Only this store writes the item. Locked after
+    /// `generation`.
+    cached: Arc<std::sync::Mutex<Option<Option<Zeroizing<String>>>>>,
     generation: Arc<std::sync::Mutex<u64>>,
     /// The generation a refresh in flight wrote (its value is not on disk meanwhile; `0`:
     /// none).
@@ -498,9 +602,12 @@ fn check_origin(origin: &str) -> BrainResult<()> {
 }
 
 impl SessionStore {
-    pub fn new(dir: &Path) -> Self {
+    /// The sign-in of the data folder `dir`, kept in `vault`.
+    pub fn new(dir: &Path, vault: Arc<dyn SeatVault>) -> Self {
         SessionStore {
-            path: dir.join(SESSION_FILE),
+            legacy: dir.join(LEGACY_SESSION_FILE),
+            vault,
+            cached: Arc::new(std::sync::Mutex::new(None)),
             generation: Arc::new(std::sync::Mutex::new(0)),
             refreshing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             changed: Arc::new(tokio::sync::Notify::new()),
@@ -559,7 +666,7 @@ impl SessionStore {
         if *g != expected {
             return Ok(false);
         }
-        let existed = self.remove_file()?;
+        let existed = self.remove_item()?;
         *g += 1;
         Ok(existed)
     }
@@ -569,12 +676,12 @@ impl SessionStore {
         matches!(self.load(origin), Ok(Some(_)))
     }
 
-    /// Persists a bare seat value for `origin` (`0600`, atomic replace).
+    /// Stores a bare seat value for `origin`.
     pub fn save(&self, origin: &str, bearer: &str) -> BrainResult<()> {
         self.save_session(&SeatSession::manual(origin, bearer))
     }
 
-    /// Persists a full session (`0600`, atomic replace).
+    /// Stores a full session.
     pub fn save_session(&self, s: &SeatSession) -> BrainResult<()> {
         let mut g = self.gen_lock();
         self.write_session(s)?;
@@ -591,9 +698,6 @@ impl SessionStore {
         if let Some(a) = &s.auth_origin {
             check_origin(a)?;
         }
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
         let out = SessionDiskOut {
             v: 2,
             brain_origin: &s.brain_origin,
@@ -606,58 +710,63 @@ impl SessionStore {
             email: s.email.as_deref(),
         };
         let body = Zeroizing::new(
-            serde_json::to_vec(&out).expect("a stored session holds only strings and scalars"),
+            serde_json::to_string(&out).expect("a stored session holds only strings and scalars"),
         );
-        write_private(&self.path, &body)
+        self.set_item(body)?;
+        // A `session.dat` of an earlier build is stale now.
+        wipe_file(&self.legacy)?;
+        Ok(())
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, Option<Option<Zeroizing<String>>>> {
+        self.cached.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_item(&self, body: Zeroizing<String>) -> BrainResult<()> {
+        let mut cache = self.cache();
+        // Unknown until the write is known to have landed.
+        *cache = None;
+        self.vault.set(SESSION_ITEM, &body)?;
+        *cache = Some(Some(body));
+        Ok(())
+    }
+
+    /// The vault item (from the cache once read). Called with the generation lock held.
+    fn read_item(&self) -> BrainResult<Option<Zeroizing<String>>> {
+        let mut cache = self.cache();
+        if let Some(item) = cache.as_ref() {
+            return Ok(item.clone());
+        }
+        let item = self.vault.get(SESSION_ITEM)?;
+        *cache = Some(item.clone());
+        Ok(item)
+    }
+
+    /// Moves a `session.dat` of an earlier build into the vault, then deletes the file; a
+    /// session already in the vault is newer and wins. The file stays if the vault write
+    /// fails. Called with the generation lock held.
+    fn migrate_legacy(&self) -> BrainResult<()> {
+        if fs::symlink_metadata(&self.legacy).is_err() {
+            return Ok(());
+        }
+        if self.read_item()?.is_none() {
+            let bytes = Zeroizing::new(fs::read(&self.legacy)?);
+            let parsed = std::str::from_utf8(&bytes).ok().and_then(parse_session);
+            if let Some(session) = parsed {
+                // The same session, so the generation does not move.
+                self.write_session(&session)?;
+            }
+        }
+        wipe_file(&self.legacy)?;
+        Ok(())
     }
 
     /// The stored session regardless of its binding (`None` when absent or unreadable as a
     /// session).
     pub fn load_any(&self) -> BrainResult<Option<SeatSession>> {
-        let bytes = match fs::read(&self.path) {
-            Ok(b) => Zeroizing::new(b),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| BrainClientError::Local("session file is not UTF-8".into()))?;
-        if text.trim_start().starts_with('{') {
-            let Ok(d) = serde_json::from_str::<SessionDiskIn>(text) else {
-                return Ok(None);
-            };
-            let seat = Zeroizing::new(d.seat_jwt);
-            let refresh = d.refresh_token.map(Zeroizing::new);
-            if seat.trim().is_empty() {
-                return Ok(None);
-            }
-            let email = d
-                .email
-                .as_deref()
-                .and_then(sanitize_email)
-                .or_else(|| unverified_seat_email(&seat));
-            return Ok(Some(SeatSession {
-                brain_origin: d.brain_origin,
-                auth_origin: d.auth_origin,
-                seat_jwt: seat,
-                refresh_token: refresh.filter(|r| !r.is_empty()),
-                expires_at_ms: d.expires_at_ms,
-                seat_tier: d
-                    .seat_tier
-                    .as_deref()
-                    .and_then(crate::protocol::SeatTier::parse),
-                tamma_ai_enabled: d.tamma_ai_enabled,
-                email,
-            }));
-        }
-        // Legacy `<origin>\n<bearer>` (Wave 14C).
-        let Some((bound, rest)) = text.split_once('\n') else {
-            return Ok(None);
-        };
-        let rest = rest.trim();
-        if rest.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(SeatSession::manual(bound, rest)))
+        let _g = self.gen_lock();
+        self.migrate_legacy()?;
+        Ok(self.read_item()?.as_deref().and_then(|t| parse_session(t)))
     }
 
     /// The stored session if it is bound to `brain_origin` and — when it carries an identity
@@ -682,28 +791,65 @@ impl SessionStore {
         Ok(self.load_session(origin, None)?.map(|s| s.seat_jwt))
     }
 
-    /// Removes the stored session (overwriting it first). Returns whether one existed.
+    /// Removes the stored session (and any `session.dat` of an earlier build). Returns whether
+    /// one existed.
     pub fn clear(&self) -> BrainResult<bool> {
         let mut g = self.gen_lock();
-        let existed = self.remove_file()?;
+        let existed = self.remove_item()?;
         *g += 1;
         Ok(existed)
     }
 
-    fn remove_file(&self) -> BrainResult<bool> {
-        match fs::metadata(&self.path) {
-            Ok(meta) => {
-                let len = usize::try_from(meta.len())
-                    .unwrap_or(0)
-                    .min(2 * (MAX_BEARER_CHARS + MAX_ORIGIN_CHARS) + 1024);
-                let _ = write_private(&self.path, &vec![0u8; len]);
-                fs::remove_file(&self.path)?;
-                Ok(true)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+    fn remove_item(&self) -> BrainResult<bool> {
+        let mut cache = self.cache();
+        let stored = match cache.as_ref() {
+            Some(item) => item.is_some(),
+            None => self.vault.get(SESSION_ITEM)?.is_some(),
+        };
+        *cache = None;
+        self.vault.delete(SESSION_ITEM)?;
+        *cache = Some(None);
+        let legacy = wipe_file(&self.legacy)?;
+        Ok(stored || legacy)
     }
+}
+
+/// A stored session document (the v2 JSON, or the older `<origin>\n<bearer>`); `None` when it
+/// is not one.
+fn parse_session(text: &str) -> Option<SeatSession> {
+    if text.trim_start().starts_with('{') {
+        let d = serde_json::from_str::<SessionDiskIn>(text).ok()?;
+        let seat = Zeroizing::new(d.seat_jwt);
+        let refresh = d.refresh_token.map(Zeroizing::new);
+        if seat.trim().is_empty() {
+            return None;
+        }
+        let email = d
+            .email
+            .as_deref()
+            .and_then(sanitize_email)
+            .or_else(|| unverified_seat_email(&seat));
+        return Some(SeatSession {
+            brain_origin: d.brain_origin,
+            auth_origin: d.auth_origin,
+            seat_jwt: seat,
+            refresh_token: refresh.filter(|r| !r.is_empty()),
+            expires_at_ms: d.expires_at_ms,
+            seat_tier: d
+                .seat_tier
+                .as_deref()
+                .and_then(crate::protocol::SeatTier::parse),
+            tamma_ai_enabled: d.tamma_ai_enabled,
+            email,
+        });
+    }
+    // Legacy `<origin>\n<bearer>` (Wave 14C).
+    let (bound, rest) = text.split_once('\n')?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(SeatSession::manual(bound, rest))
 }
 
 /// Decodes the **unverified** JSON payload object of a compact 3-segment JWT (`h.p.s` with
@@ -905,26 +1051,105 @@ mod device_recovery;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::seat_vault::MemorySeatVault;
     use ed25519_dalek::Signature;
 
+    fn vault() -> Arc<MemorySeatVault> {
+        Arc::new(MemorySeatVault::new())
+    }
+
+    fn store(dir: &Path, vault: &Arc<MemorySeatVault>) -> SessionStore {
+        SessionStore::new(dir, vault.clone())
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn identity_persists_and_reloads_the_same_key() {
+    fn identity_persists_and_reloads_the_same_key_from_the_keychain_only() {
         let dir = tempfile::tempdir().unwrap();
-        let a = DeviceIdentity::load_or_create(dir.path()).unwrap();
-        let b = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        let v = vault();
+        let a = DeviceIdentity::load_or_create(dir.path(), &*v).unwrap();
+        let b = DeviceIdentity::load_or_create(dir.path(), &*v).unwrap();
         assert_eq!(a.device_id(), b.device_id());
         assert_eq!(a.thumbprint(), b.thumbprint());
         assert!(a.device_id().starts_with("dev-"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(dir.path().join(DEVICE_SEED_FILE))
-                .map(|m| m.permissions().mode() & 0o777)
-                .unwrap_or(0);
-            assert_eq!(mode, 0o600);
-        }
+        // Only the public record is on disk; the private seed is in the keychain.
+        assert_eq!(names(dir.path()), vec![DEVICE_FILE.to_owned()]);
+        assert!(v.contains(DEVICE_SEED_ITEM));
+        assert_eq!(
+            DeviceIdentity::public_in(dir.path()),
+            Some((a.device_id().to_owned(), a.thumbprint()))
+        );
         let shown = format!("{a:?}");
         assert!(shown.contains(a.device_id()));
+    }
+
+    #[test]
+    fn a_legacy_device_key_moves_to_the_keychain_and_its_file_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        // An earlier build's files: `device.json` plus the raw seed in `device.key`.
+        let (old, seed, body) = DeviceIdentity::generate_material().unwrap();
+        write_private(&dir.path().join(DEVICE_FILE), &body).unwrap();
+        write_private(&dir.path().join(LEGACY_DEVICE_SEED_FILE), seed.as_slice()).unwrap();
+
+        // A locked keychain: nothing moves, the file stays, nothing new is written.
+        let v = vault();
+        v.set_locked(true);
+        assert_eq!(
+            DeviceIdentity::load_or_create(dir.path(), &*v).unwrap_err(),
+            BrainClientError::KeychainUnavailable
+        );
+        assert!(dir.path().join(LEGACY_DEVICE_SEED_FILE).is_file());
+        assert_eq!(names(dir.path()).len(), 2);
+
+        v.set_locked(false);
+        let moved = DeviceIdentity::load_or_create(dir.path(), &*v).unwrap();
+        assert_eq!(moved.thumbprint(), old.thumbprint());
+        assert_eq!(moved.device_id(), old.device_id());
+        assert!(!dir.path().join(LEGACY_DEVICE_SEED_FILE).exists());
+        // Reloads come from the keychain and never recreate the file.
+        let again = DeviceIdentity::load_or_create(dir.path(), &*v).unwrap();
+        assert_eq!(again.thumbprint(), old.thumbprint());
+        assert_eq!(names(dir.path()), vec![DEVICE_FILE.to_owned()]);
+    }
+
+    #[test]
+    fn a_stale_device_key_never_replaces_the_keychain_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = vault();
+        let current = DeviceIdentity::load_or_create(dir.path(), &*v).unwrap();
+        // A stray seed file (another key) next to a keychain seed that matches device.json.
+        write_private(&dir.path().join(LEGACY_DEVICE_SEED_FILE), &[7u8; 32]).unwrap();
+        let loaded = DeviceIdentity::load_or_create(dir.path(), &*v).unwrap();
+        assert_eq!(loaded.thumbprint(), current.thumbprint());
+        assert!(!dir.path().join(LEGACY_DEVICE_SEED_FILE).exists());
+    }
+
+    #[test]
+    fn a_first_identity_fails_closed_without_a_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = vault();
+        v.set_locked(true);
+        assert_eq!(
+            DeviceIdentity::load_or_create(dir.path(), &*v).unwrap_err(),
+            BrainClientError::KeychainUnavailable
+        );
+        assert!(names(dir.path()).is_empty(), "no file is written instead");
+        assert_eq!(
+            DeviceIdentity::load_or_create(dir.path(), &crate::seat_vault::NoSeatVault)
+                .unwrap_err(),
+            BrainClientError::KeychainUnavailable
+        );
+        assert!(names(dir.path()).is_empty());
+        assert!(DeviceIdentity::public_in(dir.path()).is_none());
     }
 
     #[test]
@@ -962,13 +1187,16 @@ mod tests {
     #[test]
     fn sessions_are_private_and_clearable() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
+        let v = vault();
+        let store = store(dir.path(), &v);
         let origin = "https://brain.example.test";
         assert!(!store.is_signed_in(origin));
         assert!(store.save(origin, "has space").is_err());
         assert!(store.save("bad origin", "a.b.c").is_err());
         assert!(store.save(origin, "a.b.c").is_ok());
         assert!(store.is_signed_in(origin));
+        assert!(v.contains(SESSION_ITEM));
+        assert!(names(dir.path()).is_empty(), "the sign-in is never a file");
         let loaded = store.load(origin).unwrap().unwrap();
         assert_eq!(loaded.as_str(), "a.b.c");
         // Bound to its origin: another host never sees it.
@@ -978,17 +1206,46 @@ mod tests {
             .is_none());
         assert!(!store.is_signed_in("https://attacker.example.test"));
         assert!(store.clear().unwrap_or(false));
+        assert!(!v.contains(SESSION_ITEM));
         assert!(!store.is_signed_in(origin));
         assert!(!store.clear().unwrap_or(true));
     }
 
     #[test]
+    fn a_locked_keychain_fails_closed_and_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = vault();
+        let store = store(dir.path(), &v);
+        v.set_locked(true);
+        let origin = "https://brain.example.test";
+        assert_eq!(
+            store.save(origin, "a.b.c").unwrap_err(),
+            BrainClientError::KeychainUnavailable
+        );
+        assert_eq!(
+            store.load_any().unwrap_err(),
+            BrainClientError::KeychainUnavailable
+        );
+        assert!(store.clear().is_err());
+        assert!(names(dir.path()).is_empty());
+        assert_eq!(
+            SessionStore::new(dir.path(), Arc::new(crate::seat_vault::NoSeatVault))
+                .save(origin, "a.b.c")
+                .unwrap_err()
+                .stable_code(),
+            crate::error::KEYCHAIN_UNAVAILABLE
+        );
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
     fn legacy_session_files_still_load_and_v2_binds_both_origins() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
+        let v = vault();
+        let store = store(dir.path(), &v);
         let origin = "https://brain.example.test";
         write_private(
-            &dir.path().join(SESSION_FILE),
+            &dir.path().join(LEGACY_SESSION_FILE),
             b"https://brain.example.test\na.b.c\n",
         )
         .unwrap();
@@ -998,6 +1255,9 @@ mod tests {
             .unwrap();
         assert_eq!(legacy.seat_jwt.as_str(), "a.b.c");
         assert!(legacy.refresh_token.is_none() && legacy.auth_origin.is_none());
+        // Moved into the keychain; the file is gone.
+        assert!(v.contains(SESSION_ITEM));
+        assert!(names(dir.path()).is_empty());
 
         let fixture_r = ["r", "1"].concat();
         let s = SeatSession {
@@ -1064,21 +1324,72 @@ mod tests {
     }
 
     #[test]
-    fn rotate_archives_previous_identity_with_private_permissions() {
+    fn a_legacy_session_file_migrates_once_and_never_beats_the_keychain() {
+        let origin = "https://brain.example.test";
+        // Migration: read, moved into the keychain, deleted; reloads never recreate it.
         let dir = tempfile::tempdir().unwrap();
-        let first = DeviceIdentity::load_or_create(dir.path()).unwrap();
-        let first_json = fs::read(dir.path().join(DEVICE_FILE)).unwrap();
-        let first_key = fs::read(dir.path().join(DEVICE_SEED_FILE)).unwrap();
+        let v = vault();
+        let legacy_path = dir.path().join(LEGACY_SESSION_FILE);
+        let legacy_doc = br#"{"v":2,"brain_origin":"https://brain.example.test","seat_jwt":"h.legacy.s","refresh_token":"r-legacy"}"#;
+        write_private(&legacy_path, legacy_doc).unwrap();
+        // A locked keychain keeps the file (and fails closed).
+        v.set_locked(true);
+        assert!(store(dir.path(), &v).load_any().is_err());
+        assert!(legacy_path.is_file());
+        v.set_locked(false);
+        let moved = store(dir.path(), &v).load(origin).unwrap().unwrap();
+        assert_eq!(moved.as_str(), "h.legacy.s");
+        assert!(!legacy_path.exists());
+        let fresh = store(dir.path(), &v)
+            .load_session(origin, None)
+            .unwrap()
+            .unwrap();
+        assert!(fresh.refresh_token.is_some());
+        assert!(!legacy_path.exists());
 
-        let second = DeviceIdentity::rotate(dir.path()).unwrap();
+        // A stale file next to a keychain sign-in: the keychain wins, the file goes.
+        write_private(&legacy_path, b"https://brain.example.test\nh.stale.s\n").unwrap();
+        let s = store(dir.path(), &v);
+        assert_eq!(s.load(origin).unwrap().unwrap().as_str(), "h.legacy.s");
+        assert!(!legacy_path.exists());
+
+        // An unreadable file is deleted, not kept.
+        write_private(&legacy_path, b"\xff\xfe").unwrap();
+        s.clear().unwrap();
+        assert!(!legacy_path.exists());
+        assert!(names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn rotate_archives_only_the_public_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = vault();
+        let first = DeviceIdentity::load_or_create(dir.path(), &*v).unwrap();
+        let first_json = fs::read(dir.path().join(DEVICE_FILE)).unwrap();
+        // A seed file an earlier build left is wiped by the rotation too.
+        write_private(&dir.path().join(LEGACY_DEVICE_SEED_FILE), &[1u8; 32]).unwrap();
+
+        // A locked keychain changes nothing.
+        v.set_locked(true);
+        assert!(DeviceIdentity::rotate(dir.path(), &*v).is_err());
+        v.set_locked(false);
+        assert_eq!(fs::read(dir.path().join(DEVICE_FILE)).unwrap(), first_json);
+        assert_eq!(
+            DeviceIdentity::load_or_create(dir.path(), &*v)
+                .unwrap()
+                .thumbprint(),
+            first.thumbprint()
+        );
+
+        let second = DeviceIdentity::rotate(dir.path(), &*v).unwrap();
         assert_ne!(first.device_id(), second.device_id());
         assert_ne!(first.thumbprint(), second.thumbprint());
 
-        let reloaded = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        let reloaded = DeviceIdentity::load_or_create(dir.path(), &*v).unwrap();
         assert_eq!(reloaded.device_id(), second.device_id());
         assert_eq!(reloaded.thumbprint(), second.thumbprint());
 
-        let third = DeviceIdentity::rotate(dir.path()).unwrap();
+        let third = DeviceIdentity::rotate(dir.path(), &*v).unwrap();
         assert_ne!(second.device_id(), third.device_id());
 
         let mut archived_json: Vec<_> = fs::read_dir(dir.path())
@@ -1091,34 +1402,21 @@ mod tests {
                     .is_some_and(|n| n.starts_with("device.json.revoked-"))
             })
             .collect();
-        let mut archived_key: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("device.key.revoked-"))
-            })
-            .collect();
         archived_json.sort();
-        archived_key.sort();
         assert_eq!(
             archived_json.len(),
             2,
             "every rotation archives without overwriting"
         );
-        assert_eq!(archived_key.len(), 2);
         assert!(archived_json
             .iter()
             .any(|p| fs::read(p).unwrap() == first_json));
-        assert!(archived_key
-            .iter()
-            .any(|p| fs::read(p).unwrap() == first_key));
+        // No private material on disk, archived or not.
+        assert!(names(dir.path()).iter().all(|n| n.starts_with(DEVICE_FILE)));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            for p in archived_json.iter().chain(archived_key.iter()) {
+            for p in archived_json.iter() {
                 let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
                 assert_eq!(mode, 0o600, "{}", p.display());
             }
@@ -1128,7 +1426,7 @@ mod tests {
     #[test]
     fn a_conditional_write_is_skipped_once_the_session_changed() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
+        let store = store(dir.path(), &vault());
         let other = store.clone();
         store.save("https://brain.example", "h.seat-a.s").unwrap();
         let gen = store.generation();

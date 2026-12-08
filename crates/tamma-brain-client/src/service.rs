@@ -38,6 +38,7 @@ use crate::protocol::{
     RunEvent, RunEventsRequest, SeatTier, StartRunRequest,
 };
 use crate::scrub::scrub_request_text;
+use crate::seat_vault::SeatVault;
 use crate::store::{status, BrainStore, RunRecord, RunUpdate, DEFAULT_BRAIN_URL};
 use crate::triage::{sanitize_desktop_triage_issue, CellRunPresence, DESKTOP_TRIAGE_WORKFLOW_ID};
 
@@ -76,11 +77,18 @@ pub struct BrainConfig {
     /// Retry delays of the background seat refresh after a transient failure (tests shrink
     /// them).
     pub refresh_backoff: Vec<std::time::Duration>,
+    /// Where the seat sign-in and the device private key are kept: the OS keychain in tammad
+    /// ([`crate::seat_vault`]). Never a file.
+    pub vault: Arc<dyn SeatVault>,
 }
 
 impl BrainConfig {
+    /// A config for the data folder `dir`. Its vault is an in-memory one in a test binary and
+    /// otherwise [`crate::seat_vault::NoSeatVault`] (every sign-in fails closed) until the owner
+    /// sets the OS keychain.
     pub fn new(dir: PathBuf) -> Self {
         BrainConfig {
+            vault: crate::seat_vault::default_for(&dir),
             dir,
             url_override: None,
             auth_url_override: None,
@@ -398,12 +406,11 @@ impl BrainService {
         if interrupted > 0 {
             tracing::info!(interrupted, "brain runs marked interrupted at startup");
         }
-        let device = DeviceSlot::new(
-            cfg.dir.clone(),
-            Arc::new(DeviceIdentity::load_or_create(&cfg.dir)?),
-        )
-        .borrowed(cfg.borrowed_seat);
-        let session = SessionStore::new(&cfg.dir);
+        // The device key is read from the keychain on first use, not here: Free mode never
+        // reads it.
+        let device =
+            DeviceSlot::new(cfg.dir.clone(), cfg.vault.clone()).borrowed(cfg.borrowed_seat);
+        let session = SessionStore::new(&cfg.dir, cfg.vault.clone());
         // Also woken when any refresh ends.
         let seat_changed = session.changed();
         let http = build_http(&cfg.http)?;
@@ -553,8 +560,15 @@ impl BrainService {
         &self.store
     }
 
-    pub fn device(&self) -> Arc<DeviceIdentity> {
+    /// This installation's device identity, read from the keychain (or made) on first use.
+    pub fn device(&self) -> BrainResult<Arc<DeviceIdentity>> {
         self.device.current()
+    }
+
+    /// This installation's device id without reading the keychain (`None` before the first
+    /// identity is made).
+    pub fn device_id(&self) -> Option<String> {
+        self.device.public().map(|(id, _)| id)
     }
 
     /// Whether this app uses another computer's sign-in (`TAMMA_BORROWED_SEAT=1`).
@@ -694,7 +708,10 @@ impl BrainService {
             Ok(v) => v,
             Err(_) => (String::new(), "invalid"),
         };
-        let session = self.current_session().ok().flatten();
+        let session = self.current_session();
+        // A locked keychain reads as signed out, and says so.
+        let keychain_unavailable = matches!(session, Err(BrainClientError::KeychainUnavailable));
+        let session = session.ok().flatten();
         let entitled = session
             .as_ref()
             .is_some_and(|ss| Self::session_entitled(&s, ss));
@@ -707,7 +724,15 @@ impl BrainService {
         let email = session.as_ref().and_then(|ss| ss.email.clone());
         let signed_in = session.is_some();
         drop(session);
-        let device = self.device.current();
+        // With Tamma AI on, the identity is loaded (made on first use); Free mode reads only
+        // the public `device.json`, never the device key. A locked keychain shows the public
+        // record too.
+        let device = s
+            .tamma_ai_enabled
+            .then(|| self.device.current().ok())
+            .flatten()
+            .map(|d| (d.device_id().to_owned(), d.thumbprint()))
+            .or_else(|| self.device.public());
         let route = s.route();
         Ok(json!({
             "mode": if s.tamma_ai_enabled { MODE_PAID } else { MODE_FREE },
@@ -715,8 +740,8 @@ impl BrainService {
             "workflow_consent": self.store.workflow_consent()?,
             "brain_url": url,
             "brain_url_source": source,
-            "device_id": device.device_id(),
-            "key_thumbprint": device.thumbprint(),
+            "device_id": device.as_ref().map(|(id, _)| id),
+            "key_thumbprint": device.as_ref().map(|(_, thumbprint)| thumbprint),
             "device_registered": s.registered_for(route),
             // Registered with the full Brain: GitHub updates and `desktop-requirements` need
             // it whatever engine new runs use.
@@ -738,6 +763,8 @@ impl BrainService {
             "active_runs": self.active_count(),
             // Sign-in, sign-out, unlinking and GitHub disconnect are refused.
             "borrowed_seat": self.cfg.borrowed_seat,
+            // The sign-in could not be read: the OS keychain is locked or unavailable.
+            "keychain_unavailable": keychain_unavailable,
             "updated_at": s.updated_at,
         }))
     }
@@ -821,7 +848,7 @@ impl BrainService {
         Ok(RemoteWorkflowBrain::with_seat_auth(
             self.http.clone(),
             url,
-            self.device.current(),
+            self.device.current()?,
             seat,
             self.store.clone(),
         ))
@@ -875,7 +902,7 @@ impl BrainService {
                 .issuer_login_start(auth, client, brain_origin, brain_source, label)
                 .await;
         }
-        let device = self.device.current();
+        let device = self.device.current()?;
         let (started, restarted_reason) = match auth.start(&device, label.as_deref()).await {
             Ok(s) => (s, None),
             Err(e) => {
@@ -1090,7 +1117,7 @@ impl BrainService {
         }
         self.cancel_all();
         let guard = self.refresh_lock.lock().await;
-        let device = self.device.current();
+        let device = self.device.current()?;
         let mut revoked = false;
         if let Some(s) = self.session.load_any()? {
             if let (Some(current), Some(bound), Ok((auth_url, _))) =
@@ -1202,7 +1229,7 @@ impl BrainService {
                 old.cancel.cancel();
             }
         }
-        let device = self.device.current();
+        let device = self.device.current()?;
         let mut seat = match auth
             .enroll_test_seat(code.trim(), &device, label.as_deref())
             .await
@@ -1334,7 +1361,7 @@ impl BrainService {
         // Revoking would tombstone the other computer's device.
         self.refuse_if_borrowed()?;
         self.require_enabled()?;
-        let device = self.device.current();
+        let device = self.device.current()?;
         let target = match p.device_id {
             Some(d) => {
                 let d = d.trim().to_owned();

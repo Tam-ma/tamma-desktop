@@ -272,6 +272,16 @@ impl DaemonConfig {
             Arc::new(tamma_connectors::vault::MemoryVault::new())
                 as Arc<dyn tamma_connectors::vault::SecretVault>
         });
+        // The Tamma AI seat sign-in and device key live in the OS keychain, never in a file; a
+        // test binary keeps them in memory.
+        let mut brain = tamma_brain_client::BrainConfig::for_state_root(state_root.path());
+        brain.vault = if test_harness {
+            tamma_brain_client::MemorySeatVault::for_dir(&brain.dir)
+        } else {
+            Arc::new(crate::brain_keychain::BrainKeychain::for_state_root(
+                state_root.path(),
+            ))
+        };
         let saqr_vault = test_harness.then(|| {
             Arc::new(tamma_connectors::vault::MemoryVault::new())
                 as Arc<dyn tamma_connectors::vault::SecretVault>
@@ -318,7 +328,7 @@ impl DaemonConfig {
                 .map(tamma_git::secret_hook::BundledCli::into_path),
             sandbox_probe: default_sandbox_probe(),
             sandbox_home: default_sandbox_home(),
-            brain: tamma_brain_client::BrainConfig::for_state_root(state_root.path()),
+            brain,
             state_root,
         }
     }
@@ -748,18 +758,17 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         }
     }
     server_state.brain = open_brain(&config, &server_state).await;
-    if let Some(brain) = &server_state.brain {
-        net_digests.register(
-            tamma_decide::netscan::DigestKind::DeviceId,
-            brain.device().device_id(),
-        );
+    // The public device id (no keychain read): an installation that has never made one has
+    // none to register yet.
+    if let Some(device_id) = server_state.brain.as_ref().and_then(|b| b.device_id()) {
+        net_digests.register(tamma_decide::netscan::DigestKind::DeviceId, &device_id);
     }
     // Answers and approvals given on this computer record its device id (read live, so a
     // re-registered device is picked up).
     if let Some(brain) = &server_state.brain {
         let brain = Arc::downgrade(brain);
         let local: tamma_core::origin::LocalDeviceId =
-            Arc::new(move || brain.upgrade().map(|b| b.device().device_id().to_owned()));
+            Arc::new(move || brain.upgrade().and_then(|b| b.device_id()));
         if let Some(workflows) = &server_state.workflows {
             workflows.set_local_device(local.clone());
         }

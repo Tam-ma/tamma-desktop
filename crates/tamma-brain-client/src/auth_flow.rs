@@ -40,42 +40,87 @@ use crate::device::{
 use crate::error::{BrainClientError, BrainResult};
 use crate::oidc::{IssuerClient, IssuerEndpoints, IssuerPoll, IssuerVault, RefreshFailure};
 use crate::protocol::{SeatTier, DEVICE_KEY_HEADER, DPOP_HEADER};
+use crate::seat_vault::SeatVault;
 use crate::store::BrainStore;
 
-/// Shared, rotatable handle to the installation's Ed25519 device identity.
+/// Shared, rotatable handle to the installation's Ed25519 device identity. It is loaded from
+/// the keychain on first use (Free mode never reads it), and a load that failed (a
+/// locked keychain) is tried again next time.
 #[derive(Debug, Clone)]
 pub(crate) struct DeviceSlot {
     dir: PathBuf,
-    current: Arc<RwLock<Arc<DeviceIdentity>>>,
+    vault: Arc<dyn SeatVault>,
+    current: Arc<RwLock<Option<Arc<DeviceIdentity>>>>,
     rotate_lock: Arc<Mutex<()>>,
-    /// Another computer's device files (`TAMMA_BORROWED_SEAT=1`): never rotated.
+    /// Another computer's device (`TAMMA_BORROWED_SEAT=1`): never rotated.
     borrowed: bool,
 }
 
 impl DeviceSlot {
-    pub(crate) fn new(dir: PathBuf, initial: Arc<DeviceIdentity>) -> Self {
+    pub(crate) fn new(dir: PathBuf, vault: Arc<dyn SeatVault>) -> Self {
         DeviceSlot {
             dir,
-            current: Arc::new(RwLock::new(initial)),
+            vault,
+            current: Arc::new(RwLock::new(None)),
             rotate_lock: Arc::new(Mutex::new(())),
             borrowed: false,
         }
     }
 
-    /// Marks the device files as another computer's: [`Self::rotate`] then refuses.
+    /// A slot that already holds `identity` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_identity(
+        dir: PathBuf,
+        vault: Arc<dyn SeatVault>,
+        identity: Arc<DeviceIdentity>,
+    ) -> Self {
+        let slot = Self::new(dir, vault);
+        *slot.current.write().unwrap_or_else(|e| e.into_inner()) = Some(identity);
+        slot
+    }
+
+    /// Marks the device as another computer's: [`Self::rotate`] then refuses.
     pub(crate) fn borrowed(mut self, borrowed: bool) -> Self {
         self.borrowed = borrowed;
         self
     }
 
-    pub(crate) fn current(&self) -> Arc<DeviceIdentity> {
+    fn loaded(&self) -> Option<Arc<DeviceIdentity>> {
         self.current
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
-    /// Archives the previous `device.json` / `device.key` and swaps in a fresh identity.
+    /// The identity, loaded (or made) on first use. A locked or unavailable keychain is
+    /// [`BrainClientError::KeychainUnavailable`].
+    pub(crate) fn current(&self) -> BrainResult<Arc<DeviceIdentity>> {
+        if let Some(identity) = self.loaded() {
+            return Ok(identity);
+        }
+        let _guard = self
+            .rotate_lock
+            .lock()
+            .map_err(|_| BrainClientError::Local("device rotation lock poisoned".into()))?;
+        if let Some(identity) = self.loaded() {
+            return Ok(identity);
+        }
+        let identity = Arc::new(DeviceIdentity::load_or_create(&self.dir, &*self.vault)?);
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(identity.clone());
+        Ok(identity)
+    }
+
+    /// `(device_id, thumbprint)` without reading the keychain: the loaded identity's, else
+    /// the public `device.json`'s. `None` before the first identity is made.
+    pub(crate) fn public(&self) -> Option<(String, String)> {
+        match self.loaded() {
+            Some(d) => Some((d.device_id().to_owned(), d.thumbprint())),
+            None => DeviceIdentity::public_in(&self.dir),
+        }
+    }
+
+    /// Archives the previous public `device.json`, replaces the private seed in the keychain
+    /// and swaps in a fresh identity.
     pub(crate) fn rotate(&self) -> BrainResult<Arc<DeviceIdentity>> {
         if self.borrowed {
             return Err(BrainClientError::BorrowedSeat);
@@ -84,8 +129,8 @@ impl DeviceSlot {
             .rotate_lock
             .lock()
             .map_err(|_| BrainClientError::Local("device rotation lock poisoned".into()))?;
-        let next = Arc::new(DeviceIdentity::rotate(&self.dir)?);
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
+        let next = Arc::new(DeviceIdentity::rotate(&self.dir, &*self.vault)?);
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(next.clone());
         Ok(next)
     }
 }
@@ -852,7 +897,7 @@ impl Flight {
     async fn run(self) -> BrainResult<Zeroizing<String>> {
         let s = &self.s;
         let out_gen = self.out_gen;
-        let device = self.device.current();
+        let device = self.device.current()?;
         let mut r = match self.auth.refresh(&self.current, &device).await {
             Ok(r) => r,
             Err(e) if nothing_used_up(&e) => {
@@ -1155,7 +1200,10 @@ impl LoginFlow {
         let mut interval = interval.clamp(1, MAX_INTERVAL_SECS);
         let mut failures = 0u32;
         let mut retried = self.initial_retried;
-        let mut current_device = self.device.current();
+        let mut current_device = match self.device.current() {
+            Ok(d) => d,
+            Err(e) => return Outcome::Failed(e.stable_code()),
+        };
         loop {
             let secs = u32::try_from(interval).unwrap_or(60);
             tokio::select! {
@@ -1371,7 +1419,10 @@ impl LoginFlow {
         mut tokens: crate::oidc::IssuerTokens,
     ) -> Outcome {
         let mut retried = self.initial_retried;
-        let mut device = self.device.current();
+        let mut device = match self.device.current() {
+            Ok(d) => d,
+            Err(e) => return Outcome::Failed(e.stable_code()),
+        };
         loop {
             if let Some(rt) = tokens.refresh_token.as_deref() {
                 if let Err(e) = iss.client.store_refresh(iss.vault.as_ref(), rt) {
@@ -1603,10 +1654,12 @@ mod tests {
     #[tokio::test]
     async fn a_bearer_waiting_for_a_refresh_never_returns_another_seats_value() {
         let Ok(dir) = tempfile::tempdir() else { return };
+        let vault: Arc<dyn SeatVault> = Arc::new(crate::seat_vault::MemorySeatVault::new());
         let identity =
-            DeviceIdentity::load_or_create(dir.path()).unwrap_or_else(|_| unreachable!());
-        let device = DeviceSlot::new(dir.path().to_path_buf(), Arc::new(identity));
-        let session = SessionStore::new(dir.path());
+            DeviceIdentity::load_or_create(dir.path(), &*vault).unwrap_or_else(|_| unreachable!());
+        let device =
+            DeviceSlot::with_identity(dir.path().to_path_buf(), vault.clone(), Arc::new(identity));
+        let session = SessionStore::new(dir.path(), vault);
         let store = Arc::new(BrainStore::open_in_memory().unwrap_or_else(|_| unreachable!()));
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let (origin, portal) = ("https://brain.example", "https://portal.example");
@@ -1705,10 +1758,12 @@ mod tests {
     #[test]
     fn a_borrowed_device_is_never_rotated() {
         let Ok(dir) = tempfile::tempdir() else { return };
+        let vault: Arc<dyn SeatVault> = Arc::new(crate::seat_vault::MemorySeatVault::new());
         let identity =
-            DeviceIdentity::load_or_create(dir.path()).unwrap_or_else(|_| unreachable!());
+            DeviceIdentity::load_or_create(dir.path(), &*vault).unwrap_or_else(|_| unreachable!());
         let id = identity.device_id().to_owned();
-        let slot = DeviceSlot::new(dir.path().to_path_buf(), Arc::new(identity)).borrowed(true);
+        let slot = DeviceSlot::with_identity(dir.path().to_path_buf(), vault, Arc::new(identity))
+            .borrowed(true);
         let files = |d: &std::path::Path| {
             let mut names: Vec<_> = std::fs::read_dir(d)
                 .map(|r| r.flatten().map(|e| e.file_name()).collect())
@@ -1718,7 +1773,7 @@ mod tests {
         };
         let before = files(dir.path());
         assert!(matches!(slot.rotate(), Err(BrainClientError::BorrowedSeat)));
-        assert_eq!(slot.current().device_id(), id);
+        assert_eq!(slot.current().unwrap().device_id(), id);
         assert_eq!(files(dir.path()), before);
     }
 

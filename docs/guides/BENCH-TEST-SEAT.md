@@ -9,13 +9,21 @@ The portal's side is in `Tam-ma/tamma-desktop-web` `docs/TEST-SEATS.md`.
 
 ## What the kit stores
 
-All in the bench data folder (`--home`), made by the daemon:
+Made by the daemon for the bench data folder (`--home`):
 
-| File | What | Mode |
+| Where | What | Secret |
 | --- | --- | --- |
-| `<home>/brain/device.json` | device id and public key | not secret |
-| `<home>/brain/device.key` | the Ed25519 private key, made on this machine | 0600 |
-| `<home>/brain/session.dat` | seat token and refresh value | 0600 |
+| `<home>/brain/device.json` | device id and public key | no |
+| OS keychain, service `app.tamma.desktop.brain` | the Ed25519 private key, made on this machine | yes |
+| OS keychain, service `app.tamma.desktop.brain` | seat token and refresh value | yes |
+
+The keychain items are scoped to the data folder (a hash of its path). They are
+never written to a file: the bench machine needs a working OS keychain (the
+macOS login keychain, Windows Credential Manager or the Secret Service). With
+it locked or missing, `enroll` and `signin` fail with exit code 14
+(`DECISION.KEYCHAIN_UNAVAILABLE`). A `brain/device.key` or `brain/session.dat`
+left by an earlier build moves into the keychain the first time it is read and
+is then deleted.
 
 The daemon never writes the enrollment code to `<home>`. Delete the temporary
 local code file once enrollment succeeds; a used code is worthless.

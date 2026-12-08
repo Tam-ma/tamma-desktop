@@ -524,14 +524,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-brain-client/src/device.rs",
-      "function": "archive_existing",
-      "kind": "fs_write",
-      "site": "fs::rename(&seed_path, &seed_dst)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-brain-client/src/device.rs",
       "function": "load_or_create",
       "kind": "fs_write",
       "site": "fs::create_dir_all(dir)?;"
@@ -556,14 +548,6 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-brain-client/src/device.rs",
-      "function": "remove_file",
-      "kind": "fs_write",
-      "site": "fs::remove_file(&self.path)?;"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-brain-client/src/device.rs",
       "function": "restrict",
       "kind": "fs_write",
       "site": "let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));"
@@ -580,6 +564,30 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-brain-client/src/device.rs",
+      "function": "rotate",
+      "kind": "fs_write",
+      "site": "let _ = fs::rename(archived, dir.join(DEVICE_FILE));"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/device.rs",
+      "function": "wipe_file",
+      "kind": "fs_write",
+      "site": "fs::remove_file(path)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/device.rs",
+      "function": "wipe_file",
+      "kind": "fs_write",
+      "site": "if let Ok(mut f) = OpenOptions::new().write(true).open(path) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-brain-client/src/device.rs",
       "function": "write_private",
       "kind": "fs_write",
       "site": "if let Err(e) = fs::rename(&tmp, path) {"
@@ -591,14 +599,6 @@
       "function": "write_private",
       "kind": "fs_write",
       "site": "let _ = fs::remove_file(&tmp);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-brain-client/src/device.rs",
-      "function": "write_session",
-      "kind": "fs_write",
-      "site": "fs::create_dir_all(dir)?;"
     },
     {
       "count": 1,
