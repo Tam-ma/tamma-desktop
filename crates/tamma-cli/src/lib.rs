@@ -172,6 +172,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             Some(Command::WatchCommands { from }) => watch_commands::run(&ctx, &from).await,
             Some(Command::Replay(args)) => commands::replay(&ctx, &args).await,
             Some(Command::Timing(args)) => timing::timing(&ctx, &args).await,
+            Some(Command::Definitions) => ops::definitions(&ctx).await,
             Some(Command::Run(args)) => ops::run(&ctx, &args).await,
             Some(Command::Chat(args)) => chat::run(&ctx, &args).await,
             Some(Command::Stop(args)) => ops::stop(&ctx, &args, json_mode).await,

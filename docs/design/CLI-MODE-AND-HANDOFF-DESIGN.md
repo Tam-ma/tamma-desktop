@@ -262,13 +262,13 @@ All supported non-interactive commands use this table. Commander parse errors ar
 | `6` | Requested object was not found. | Unknown workflow, project, account, or decision. |
 | `7` | Idempotency/state conflict; another actor already changed the object. | Decision already resolved, non-fast-forward attach generation. |
 | `8` | Workflow execution failed after being accepted/started. | Unrecoverable implementation or provider execution error. |
-| `9` | Governance denied the requested action or it awaits a mandatory human decision in a non-interactive run. | Always-escalate merge, forbidden effect. |
+| `9` | Governance denied or refused the requested action. | Forbidden effect, missing Desktop session, non-unattended folder refusal. |
 | `10` | Budget or all eligible provider quota windows are exhausted. | Spend cap reached; no failover account available. |
 | `11` | Tests, CI, acceptance verification, review, or merge gate failed. | Blocking Review, failing required checks. |
 | `12` | Import/upgrade integrity or migration failed without committing a partial final state. | Export checksum mismatch, unsupported export schema. |
 | `130` | Interrupted by SIGINT before a normal result; conventional shell interruption. | Ctrl-C in a non-interactive wait. |
 
-For `process-issue`, a workflow that is legitimately waiting for an interactive approval exits `9` with `state: "waiting_for_decision"`; CI can distinguish that from a successful merge. A successfully completed dry-run is always `0` and never returns a special “plan found” code.
+For `tamma run`, a workflow that started cleanly and is legitimately waiting for a person's decision exits `0` (`ok: true`) with `state: "waiting_for_decision"` and `pending_tasks`; exit `9` is reserved strictly for actual governance refusals/denials. A successfully completed dry-run is always `0` and never returns a special “plan found” code.
 
 ## 10. RPC and event contract
 

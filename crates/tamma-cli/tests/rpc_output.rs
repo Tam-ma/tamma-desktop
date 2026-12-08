@@ -311,18 +311,117 @@ async fn workflow_start_passes_literal_arguments_and_reports_pending_decisions()
     for (state, tasks, code) in [
         ("completed", json!([]), 0),
         ("waiting", json!([]), 0),
-        ("waiting", json!([{"id":"review"}]), 9),
+        ("waiting", json!([{"id":"review"}]), 0),
         ("failed", json!([]), 8),
         ("rejected", json!([]), 8),
     ] {
-        let (exit,text)=invoke(&["run","--definition","fixture","--title","Plan","--brief","Do work","--issue","issue-7","--dry-run","--no-person","--test-command","test 'two words'","--lint-command","lint","file"],
-            "workflow.start",json!({"definition_id":"fixture","title":"Plan","brief":"Do work","issue_id":"issue-7","dry_run":true,"person":false,
+        let has_pending = tasks.as_array().is_some_and(|a| !a.is_empty());
+        let (exit, text) = invoke(
+            &[
+                "run",
+                "--definition",
+                "fixture",
+                "--title",
+                "Plan",
+                "--brief",
+                "Do work",
+                "--issue",
+                "issue-7",
+                "--dry-run",
+                "--no-person",
+                "--test-command",
+                "test 'two words'",
+                "--lint-command",
+                "lint",
+                "file",
+            ],
+            "workflow.start",
+            json!({"definition_id":"fixture","title":"Plan","brief":"Do work","issue_id":"issue-7","dry_run":true,"person":false,
             "test_command":["test","two words"],"lint_command":["lint","file"]}),
-            json!({"workflow_id":"wf","status":state,"stages":[{"stage_id":"review","state":"open"}],"pending_tasks":tasks})).await;
-        assert_eq!(exit, code);
+            json!({"workflow_id":"wf","status":state,"stages":[{"stage_id":"review","state":"open"}],"pending_tasks":tasks}),
+        )
+        .await;
+        assert_eq!(exit, code, "state={state} has_pending={has_pending}");
         assert!(text.contains("review") && text.contains(state));
-        assert_eq!(text.contains("decision(s) waiting"), code == 9);
+        assert_eq!(text.contains("decision(s) waiting"), has_pending);
+        if has_pending {
+            assert!(text.contains("tamma inbox --state pending"), "{text}");
+            assert!(text.contains("tamma unattended approvals list"), "{text}");
+        }
     }
+
+    // Waiting on a person's decision returns exit 0 (`ok: true`) with `state: "waiting_for_decision"`
+    // and `pending_tasks` in `--json` mode (never exit 9 / `ok: false`).
+    let (exit, text) = invoke(
+        &["--json", "run", "-d", "fixture"],
+        "workflow.start",
+        json!({"definition_id":"fixture"}),
+        json!({"workflow_id":"wf-wait","status":"waiting","stages":[{"stage_id":"plan","state":"waiting"}],"pending_tasks":["task-1"]}),
+    )
+    .await;
+    assert_eq!(exit, 0);
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["workflowId"], "wf-wait");
+    assert_eq!(body["state"], "waiting_for_decision");
+    assert_eq!(body["pending_tasks"], json!(["task-1"]));
+
+    // `--no-wait` and `--detach` pass `wait: false` so `workflow.start` returns immediately.
+    for flag in ["--no-wait", "--detach"] {
+        let (exit, text) = invoke(
+            &["--json", "run", "-d", "fixture", flag],
+            "workflow.start",
+            json!({"definition_id":"fixture","wait":false}),
+            json!({"workflow_id":"wf-bg","status":"running","stages":[],"pending_tasks":[]}),
+        )
+        .await;
+        assert_eq!(exit, 0, "{flag}");
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["workflowId"], "wf-bg");
+    }
+
+    // `tamma definitions` and `tamma run --list-definitions` list catalog definitions in both modes.
+    let defs_reply = json!({
+        "workflows": [],
+        "definitions": [
+            {
+                "id": "adl.issue-to-pr",
+                "version": 1,
+                "title": "Fix and merge",
+                "description": "End-to-end issue flow",
+                "stages": ["research", "plan", "implement"]
+            }
+        ]
+    });
+    for args in [vec!["definitions"], vec!["run", "--list-definitions"]] {
+        let (exit, text) = invoke(&args, "workflow.list", json!({}), defs_reply.clone()).await;
+        assert_eq!(exit, 0, "{args:?}");
+        for word in [
+            "ID",
+            "TITLE",
+            "STAGES",
+            "DESCRIPTION",
+            "adl.issue-to-pr",
+            "Fix and merge",
+            "research, plan, implement",
+        ] {
+            assert!(text.contains(word), "{args:?}: missing {word} in:\n{text}");
+        }
+    }
+    let (exit, text) = invoke(
+        &["definitions", "--json"],
+        "workflow.list",
+        json!({}),
+        defs_reply,
+    )
+    .await;
+    assert_eq!(exit, 0);
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["command"], "definitions");
+    assert_eq!(body["count"], 1);
+    assert_eq!(body["definitions"][0]["id"], "adl.issue-to-pr");
 }
 
 #[tokio::test]

@@ -268,6 +268,43 @@ pub(crate) fn subtree(conn: &Connection, id: &str) -> Result<Vec<ThreadRow>> {
     Ok(out)
 }
 
+fn tree_node(
+    c: &Connection,
+    row: &ThreadRow,
+    depth_offset: u32,
+    project_scope: Option<&str>,
+) -> Result<(Value, i64)> {
+    let kids = children(c, &row.thread_id)?;
+    let mut v = json!({
+        "thread_id": row.thread_id,
+        "role_id": row.role_id,
+        "title": row.title,
+        "work_state": row.work_state,
+        "status": desktop_status(&row.work_state),
+        "provider_instance_id": row.provider_instance_id,
+        "model_id": row.model_id,
+        "workspace_mode": row.workspace_mode,
+        "branch": row.branch,
+        "panel_id": row.panel_id,
+        "depth": row.depth.saturating_add(depth_offset),
+        "last_error": row.last_error,
+        "last_error_code": row.last_error_code.map(crate::failure::FailureCode::as_str),
+        "waiting_on": limits_waiting_on(c, row)?,
+    });
+    let mut nodes = Vec::with_capacity(kids.len());
+    let mut count = 1i64;
+    for k in &kids {
+        if project_scope.is_some_and(|scope| k.project_id != scope) {
+            continue;
+        }
+        let (child, child_count) = tree_node(c, k, depth_offset, project_scope)?;
+        nodes.push(child);
+        count += child_count;
+    }
+    v["children"] = json!(nodes);
+    Ok((v, count))
+}
+
 /// Emits `THREAD.STATE.CHANGED` (+ the desktop `SUBTHREAD.STATUS.CHANGED` for children).
 pub(crate) fn set_state(tx: &Transaction<'_>, row: &mut ThreadRow, to: &str) -> Result<()> {
     if row.work_state == to {
@@ -958,31 +995,6 @@ impl Threads {
                     ));
                 }
             }
-            fn node(c: &Connection, row: &ThreadRow) -> Result<Value> {
-                let kids = children(c, &row.thread_id)?;
-                let mut v = json!({
-                    "thread_id": row.thread_id,
-                    "role_id": row.role_id,
-                    "title": row.title,
-                    "work_state": row.work_state,
-                    "status": desktop_status(&row.work_state),
-                    "provider_instance_id": row.provider_instance_id,
-                    "model_id": row.model_id,
-                    "workspace_mode": row.workspace_mode,
-                    "branch": row.branch,
-                    "panel_id": row.panel_id,
-                    "depth": row.depth,
-                    "last_error": row.last_error,
-                    "last_error_code": row.last_error_code.map(crate::failure::FailureCode::as_str),
-                    "waiting_on": limits_waiting_on(c, row)?,
-                });
-                let nodes = kids
-                    .iter()
-                    .map(|k| node(c, k))
-                    .collect::<Result<Vec<_>>>()?;
-                v["children"] = json!(nodes);
-                Ok(v)
-            }
             let root = if start.root_thread_id == start.thread_id {
                 start
             } else {
@@ -995,12 +1007,43 @@ impl Threads {
                     ));
                 }
             }
-            let count: i64 = c.query_row(
-                "SELECT COUNT(*) FROM threads WHERE root_thread_id = ?1",
-                [&root.thread_id],
-                |r| r.get(0),
-            )?;
-            Ok(json!({"root": node(c, &root)?, "threads": count}))
+            let (root_node, count) = tree_node(c, &root, 0, caller_project.as_deref())?;
+            Ok(json!({"root": root_node, "threads": count}))
+        })
+    }
+
+    /// Returns tree nodes (and total thread count) for top-level durable threads linked to
+    /// `workflow_id` via `root_workflow_id`. When `caller_project` is `Some`, every returned
+    /// root and descendant is restricted to that project (cross-project nodes are pruned).
+    pub fn workflow_linked_trees(
+        &self,
+        workflow_id: &str,
+        caller_project: Option<&str>,
+    ) -> Result<(Vec<Value>, i64)> {
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {THREAD_COLS} FROM threads
+                 WHERE root_workflow_id = ?1
+                   AND (?2 IS NULL OR project_id = ?2)
+                   AND (parent_thread_id IS NULL
+                        OR parent_thread_id NOT IN (
+                            SELECT thread_id FROM threads
+                            WHERE root_workflow_id = ?1
+                              AND (?2 IS NULL OR project_id = ?2)
+                        ))
+                 ORDER BY created_at, thread_id"
+            ))?;
+            let roots = stmt
+                .query_map(params![workflow_id, caller_project], ThreadRow::from_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut nodes = Vec::with_capacity(roots.len());
+            let mut total = 0i64;
+            for row in &roots {
+                let (n, count) = tree_node(c, row, 1, caller_project)?;
+                nodes.push(n);
+                total += count;
+            }
+            Ok((nodes, total))
         })
     }
 

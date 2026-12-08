@@ -780,6 +780,33 @@ fn waiting_on(wf: &WorkflowRow, tasks: bool, coding: Option<&Value>) -> Option<&
     }
 }
 
+fn stage_work_state(state: &str) -> &'static str {
+    match state {
+        "done" => "completed",
+        "running" => "working",
+        "waiting" => "waiting_for_approval",
+        "error" => "failed",
+        "cancelled" => "cancelled",
+        _ => "idle",
+    }
+}
+
+fn workflow_work_state(status: &str, waiting_on: Option<&str>, has_pending: bool) -> String {
+    match status {
+        "completed" | "dry_run_completed" => "completed".into(),
+        "failed" | "rejected" => "failed".into(),
+        "cancelled" => "cancelled".into(),
+        "running" => "working".into(),
+        "waiting" | "escalated" => match waiting_on {
+            Some("coding") => "working".into(),
+            Some("person") => "waiting_for_approval".into(),
+            _ if has_pending => "waiting_for_approval".into(),
+            _ => "waiting".into(),
+        },
+        other => other.into(),
+    }
+}
+
 pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> {
     conn.query_row(
         &format!("{SELECT_WORKFLOW} WHERE workflow_id = ?1"),
@@ -2515,6 +2542,145 @@ impl Workflows {
             }
         }
         Ok(status)
+    }
+
+    /// Project that owns `workflow_id` (used for agent scope checks before tree/wait reads).
+    pub fn workflow_project_id(&self, workflow_id: &str) -> Result<String> {
+        self.read(|c| load_workflow(c, workflow_id).map(|wf| wf.project_id))
+    }
+
+    /// Thread-tree view of one workflow run and its stages (used when `thread.tree` is given a
+    /// workflow run id).
+    pub fn workflow_tree(&self, workflow_id: &str) -> Result<Value> {
+        let live = self.coding_live(workflow_id);
+        self.read(|c| {
+            let wf = load_workflow(c, workflow_id)?;
+            let tasks = pending_tasks(c, &wf)?;
+            let coding = coding_view(c, &wf, &live)?;
+            let on = waiting_on(&wf, !tasks.is_empty(), coding.as_ref());
+            let title = wf.params["title"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| definition(&wf.definition_id).map(|d| d.title))
+                .unwrap_or_else(|| wf.definition_id.clone());
+            let stages: Vec<Value> = wf
+                .graph
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let state = if i < wf.stage_index {
+                        "done"
+                    } else if i == wf.stage_index {
+                        match wf.status.as_str() {
+                            "running" => "running",
+                            "waiting" => "waiting",
+                            "failed" => "error",
+                            "dry_run_completed" => "planned",
+                            other => other,
+                        }
+                    } else if wf.dry_run {
+                        "planned"
+                    } else {
+                        "pending"
+                    };
+                    json!({
+                        "thread_id": format!("{}:{}", wf.workflow_id, s.id()),
+                        "kind": "stage",
+                        "stage_id": s.id(),
+                        "role_id": s.agent(),
+                        "title": stage_title(s.id()),
+                        "work_state": stage_work_state(state),
+                        "status": state,
+                        "depth": 1,
+                        "children": [],
+                    })
+                })
+                .collect();
+            let count = 1 + stages.len();
+            let root = json!({
+                "thread_id": wf.workflow_id,
+                "workflow_id": wf.workflow_id,
+                "kind": "workflow",
+                "role_id": wf.definition_id,
+                "title": title,
+                "work_state": workflow_work_state(&wf.status, on, !tasks.is_empty()),
+                "status": wf.status,
+                "waiting_on": on,
+                "pending_tasks": tasks,
+                "depth": 0,
+                "children": stages,
+            });
+            Ok(json!({
+                "root": root,
+                "threads": count,
+                "kind": "workflow",
+                "workflow_id": wf.workflow_id,
+                "project_id": wf.project_id,
+            }))
+        })
+    }
+
+    /// Waits for `workflow_id` to reach a settled (terminal or waiting-on-person/stalled)
+    /// state, up to `timeout_ms` (1,000–600,000 ms), aborting promptly if `cancelled()` returns
+    /// `true` (e.g. daemon shutdown). Used when `thread.wait` is given a workflow run id.
+    pub fn workflow_wait(
+        &self,
+        workflow_id: &str,
+        timeout_ms: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Value> {
+        if !(1000..=600_000).contains(&timeout_ms) {
+            return Err(WorkflowError::invalid("timeout_ms must be 1000–600000"));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            let live = self.coding_live(workflow_id);
+            let (status, on, pending, stage) = self.read(|c| {
+                let wf = load_workflow(c, workflow_id)?;
+                let tasks = pending_tasks(c, &wf)?;
+                let coding = coding_view(c, &wf, &live)?;
+                let on = waiting_on(&wf, !tasks.is_empty(), coding.as_ref());
+                let stage = wf.graph.get(wf.stage_index).map(|s| s.id().to_owned());
+                Ok((wf.status, on, tasks, stage))
+            })?;
+            let active = status == "running" || (status == "waiting" && on == Some("coding"));
+            let done = !active;
+            if done {
+                return Ok(json!({
+                    "timed_out": false,
+                    "kind": "workflow",
+                    "workflow_id": workflow_id,
+                    "status": status,
+                    "work_state": workflow_work_state(&status, on, !pending.is_empty()),
+                    "waiting_on": on,
+                    "pending_tasks": pending,
+                    "stage": stage,
+                }));
+            }
+            if cancelled() {
+                return Err(WorkflowError::new(
+                    tamma_core::ErrorCode::ShuttingDown,
+                    "daemon is shutting down",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(json!({
+                    "timed_out": true,
+                    "kind": "workflow",
+                    "workflow_id": workflow_id,
+                    "status": status,
+                    "work_state": workflow_work_state(&status, on, !pending.is_empty()),
+                    "waiting_on": on,
+                    "pending_tasks": pending,
+                    "stage": stage,
+                }));
+            }
+            let wait = remaining.min(std::time::Duration::from_millis(250));
+            let driving = lock(&self.driving);
+            let _ = self.drive_done.wait_timeout(driving, wait);
+        }
     }
 
     /// `workflow.list`: instances plus the catalog.
