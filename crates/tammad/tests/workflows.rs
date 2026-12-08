@@ -765,6 +765,7 @@ async fn a_benchmark_kit_approves_a_start_but_never_presets_a_test_command() {
     let home = Home {
         dir,
         root,
+        secrets: Home::memory_secrets(),
         saqr_vault: Default::default(),
     };
     home.seed_finished_tutorial();

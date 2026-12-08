@@ -394,12 +394,8 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
     //    before it could read the same file itself. With no sandbox each still asks.
     let unsandboxed = f.edit_policy(75, false);
     for cmd in [
-        r#"node -e "require('fs').symlinkSync('.env', 'lnk')"; cat lnk"#,
-        r#"node -e "require('fs').symlinkSync('.env', 'lnk')"; sed -n 1,40p lnk"#,
         r#"node -e "console.log(1)"; sed -n 1,40p scripts/lint.mjs"#,
         r#"node -e "console.log(1)"; echo ok > src/out.txt"#,
-        r#"node -e "require('fs').symlinkSync('.env', 'out.txt')"; echo "EVIL=1" > out.txt"#,
-        r#"node -e "require('fs').symlinkSync('.env', 'out.txt')"; node -e "console.log('EVIL=1')" > out.txt"#,
         "mv src/split.js src/moved.js; cat src/moved.js",
         r#"node -e "console.log(1)"; rm src/split.js"#,
     ] {
@@ -408,8 +404,14 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
         assert!(!unsandboxed.allows(Some(&f.wt), &bash(cmd)), "{cmd}");
     }
     //    What asks on its own still asks in a verified sandbox: an explicit link to a secret,
-    //    secret and outside reads, writes outside the run, and the shared `/tmp`.
+    //    secret and outside reads, writes outside the run, and the shared `/tmp`. A line
+    //    that names a secret file (even inside code, `symlinkSync('.env', …)`) always asks at
+    //    every dial (secret references, #125).
     for cmd in [
+        r#"node -e "require('fs').symlinkSync('.env', 'lnk')"; cat lnk"#,
+        r#"node -e "require('fs').symlinkSync('.env', 'lnk')"; sed -n 1,40p lnk"#,
+        r#"node -e "require('fs').symlinkSync('.env', 'out.txt')"; echo "EVIL=1" > out.txt"#,
+        r#"node -e "require('fs').symlinkSync('.env', 'out.txt')"; node -e "console.log('EVIL=1')" > out.txt"#,
         r#"node --test > "$TMPDIR/red.txt"; grep -E "^not ok" "$TMPDIR/red.txt""#,
         r#"ln -s .env out.txt; python3 -c "print('EVIL=1')" > out.txt"#,
         "ln -s .env lnk; cat lnk",

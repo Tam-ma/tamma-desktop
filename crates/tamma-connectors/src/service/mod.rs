@@ -131,8 +131,11 @@ pub struct ConnectorsConfig {
     /// `TAMMA_HOME/connectors`.
     pub root: PathBuf,
     pub transport: Arc<dyn HttpTransport>,
-    /// Secret backend (default: `0600` files under `root/vault`).
+    /// Secret backend. Default: the OS keychain through `secrets` (older `0600` files under
+    /// `root/vault` keep resolving until migrated), or the file vault alone without `secrets`.
     pub vault: Option<Arc<dyn SecretVault>>,
+    /// Secret providers (OS keychain, 1Password) for the default vault.
+    pub secrets: Option<Arc<tamma_secrets::SecretRegistry>>,
     pub governance: Arc<dyn Governance>,
     pub faults: Arc<Faults>,
     /// Shares per-repository locks with the worktree service when present.
@@ -152,6 +155,7 @@ impl ConnectorsConfig {
             root,
             transport: Arc::new(UnconfiguredTransport),
             vault: None,
+            secrets: None,
             governance: Arc::new(ConfirmAll),
             faults: Faults::new(),
             workspace: None,
@@ -263,9 +267,14 @@ impl Connectors {
     pub fn open(cfg: ConnectorsConfig, sink: EventSink) -> Result<Self> {
         std::fs::create_dir_all(&cfg.root)?;
         let conn = crate::db::open(&cfg.root.join("connectors.sqlite"))?;
-        let vault: Arc<dyn SecretVault> = match &cfg.vault {
-            Some(v) => v.clone(),
-            None => Arc::new(FileVault::open(cfg.root.join("vault"))?),
+        let vault: Arc<dyn SecretVault> = match (&cfg.vault, &cfg.secrets) {
+            (Some(v), _) => v.clone(),
+            (None, Some(registry)) => Arc::new(crate::vault::KeychainVault::open(
+                registry.clone(),
+                Arc::new(FileVault::open(cfg.root.join("vault"))?),
+                cfg.root.join("vault-index"),
+            )?),
+            (None, None) => Arc::new(FileVault::open(cfg.root.join("vault"))?),
         };
         let git = match &cfg.workspace {
             Some(ws) => Some(ws.git().clone()),
@@ -502,7 +511,100 @@ impl Connectors {
                 ),
             )
         })?;
-        self.vault.resolve(&account.account_id, reference)
+        let secret = self.vault.resolve(&account.account_id, reference)?;
+        if reference.reference.is_none() {
+            // Best effort: a failed migration leaves the old entry working.
+            if let Err(e) = self.migrate_account(account, reference, &secret) {
+                tracing::warn!(account_id = %account.account_id, code = ?e.code, "moving a saved credential to the keychain failed");
+            }
+        }
+        Ok(secret)
+    }
+
+    /// Moves one account's older file credential into the keychain: copy (verified by reading
+    /// back), switch the row only if it still points at the old entry, then delete the file.
+    /// Idempotent; an interruption at any step leaves a working credential.
+    fn migrate_account(&self, account: &Account, old: &SecretRef, secret: &Secret) -> Result<bool> {
+        // Never wait on a bind/remove in progress (it may be the caller); retry on a later use.
+        let _change = match self.credential_change.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+        };
+        let Some(new) = self.vault.migrate(old, secret)? else {
+            return Ok(false);
+        };
+        let new_json = serde_json::to_string(&new)?;
+        let switched = self.tx(|tx| {
+            let current: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT vault_ref FROM connector_accounts WHERE account_id = ?1 AND generation = ?2",
+                    rusqlite::params![
+                        account.account_id,
+                        i64::try_from(old.generation).unwrap_or(i64::MAX)
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let unchanged = current
+                .flatten()
+                .and_then(|v| serde_json::from_str::<SecretRef>(&v).ok())
+                .is_some_and(|r| &r == old);
+            if unchanged {
+                tx.execute(
+                    "UPDATE connector_accounts SET vault_ref = ?1 WHERE account_id = ?2",
+                    rusqlite::params![new_json, account.account_id],
+                )?;
+            }
+            Ok(unchanged)
+        })?;
+        if switched {
+            self.vault.finish_migration(&account.account_id)?;
+        }
+        Ok(switched)
+    }
+
+    /// Startup pass: migrates every older file credential and removes files left behind by an
+    /// interrupted migration. Returns how many accounts moved; a failure on one account is
+    /// logged and the pass continues (it errs only when nothing moved and something failed).
+    pub fn migrate_credentials(&self) -> Result<usize> {
+        let accounts = self.read(|c| {
+            let mut stmt = c.prepare_cached(&format!(
+                "{} WHERE status = 'active' AND vault_ref IS NOT NULL",
+                accounts::SELECT
+            ))?;
+            let rows = stmt.query_map([], accounts::row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let mut moved = 0;
+        let mut first_err = None;
+        // One account failing never stops the others; it is retried on the next start.
+        for account in accounts {
+            let Some(reference) = account.vault_ref.clone() else {
+                continue;
+            };
+            let result = if reference.reference.is_some() {
+                self.vault
+                    .finish_migration(&account.account_id)
+                    .map(|()| false)
+            } else {
+                self.vault
+                    .resolve(&account.account_id, &reference)
+                    .and_then(|secret| self.migrate_account(&account, &reference, &secret))
+            };
+            match result {
+                Ok(true) => moved += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(account_id = %account.account_id, code = ?e.code, "moving a saved credential to the keychain failed; will retry");
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) if moved == 0 => Err(e),
+            _ => Ok(moved),
+        }
     }
 
     /// Runs `f` with the account's authenticated API handle (base defaults to the REST base).

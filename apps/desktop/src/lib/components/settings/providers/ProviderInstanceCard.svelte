@@ -5,12 +5,14 @@
   own variables (API keys are kept in the system keychain and never shown again).
 -->
 <script lang="ts">
+  import AccountSecrets from "./AccountSecrets.svelte";
   import { plainText } from "../../../text-entry";
   import { invoke } from "@tauri-apps/api/core";
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
   import { chosenHome, existingSignIns, sameHome, signInsFor } from "./existingSignIns.svelte";
-  import type { AccountHome } from "../../../ipc/daemon-ops";
+  import { arr, obj, type AccountHome } from "../../../ipc/daemon-ops";
+  import { daemon } from "../../../stores/daemon.svelte";
   import { t, i18n } from "../../../i18n/i18n.svelte";
   import AccountLimits from "../../usage/AccountLimits.svelte";
   import Icon from "../../primitives/Icon.svelte";
@@ -24,6 +26,7 @@
     getProviderStatusKey,
     getProviderSummary,
     getProviderVersionLabel,
+    normalizeProviderInstance,
     PROVIDER_STATUS_DOT_CLASS,
     type ProviderDetection,
     type ProviderInstance,
@@ -239,6 +242,26 @@
 
   /** Which half of the account editor is showing. */
   let editorTab = $state<"account" | "models">("account");
+
+  /** The account's secret variable names: Keys reloads when the Environment list changes them. */
+  const secretNames = $derived(
+    (instance.environment ?? [])
+      .filter((r) => r.secret)
+      .map((r) => r.name)
+      .join(","),
+  );
+
+  /** After Keys adds or removes one, the Environment list shows it too. */
+  async function reloadInstance(): Promise<void> {
+    try {
+      const raw = await daemon.request("daemon_call", { op: { op: "provider_account_list", include_removed: false } });
+      const list = Array.isArray(raw) ? raw : arr(obj(raw)["accounts"]).length ? arr(obj(raw)["accounts"]) : arr(obj(raw)["instances"]);
+      const updated = list.map(normalizeProviderInstance).find((x) => x?.instanceId === instance.instanceId);
+      if (updated) providerSettingsStore.upsertInstance(updated);
+    } catch {
+      // The Environment list catches up on the next refresh.
+    }
+  }
 </script>
 
 {#if mode === "list"}
@@ -563,6 +586,12 @@
     </div>
 
     <ProviderEnvironmentSection {instance} {daemonOffline} />
+
+    <!-- Keys (credential variables from this computer's keychain or a secret provider such as 1Password) -->
+    <div class="flex flex-col gap-2 border-b border-line p-4">
+      <p class="text-xs font-medium text-fg">Keys</p>
+      <AccountSecrets instanceId={instance.instanceId} revision={secretNames} onchange={() => void reloadInstance()} />
+    </div>
 
     {:else}
     <!-- Models -->

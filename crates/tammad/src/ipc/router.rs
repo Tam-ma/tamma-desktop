@@ -146,6 +146,10 @@ pub struct ServerState {
     pub secret_hooks: Option<Arc<super::SecretHooks>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    /// Agent secret requests and "save secret to …" (`None` until the daemon starts it).
+    pub(crate) secrets: Option<Arc<crate::secrets::SecretRequests>>,
+    /// Secret providers (OS keychain, 1Password).
+    pub secret_registry: Arc<tamma_secrets::SecretRegistry>,
     /// Startup-verified OS command sandbox (`#316`); `None` on unsupported OSes or failed self-test.
     pub sandbox: Option<Arc<tamma_providers::sandbox::CommandSandbox>>,
     /// What Tamma keeps on this computer and how big each part is (`storage.*`). Rebuilt by
@@ -219,6 +223,8 @@ impl ServerState {
             github: None,
             secret_hooks: None,
             turns,
+            secrets: None,
+            secret_registry: Arc::new(tamma_secrets::SecretRegistry::empty()),
             sandbox: None,
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
@@ -612,6 +618,7 @@ impl Conn {
                 || super::native::handles(m)
                 || super::health::handles(m)
                 || super::brain::handles(m)
+                || super::secrets::handles(m)
                 || super::secret_hooks::handles(m)
                 || super::storage::handles(m) =>
             {
@@ -966,6 +973,13 @@ async fn dispatch(
 ) -> Result<Value, RpcError> {
     super::governance::enforce_if_required(state, peer, method, raw.as_ref()).await?;
     super::providers::require_rankings(state, method, raw.as_ref())?;
+    let mut raw = raw;
+    if super::secrets::accepts_secret_refs(method) {
+        super::secrets::resolve_refs(state, peer, &mut raw).await?;
+    }
+    if super::secrets::handles(method) {
+        return super::secrets::dispatch(state, peer, method, raw).await;
+    }
     if method.starts_with("worktree.") {
         return super::workspace::dispatch(state, method, raw).await;
     }

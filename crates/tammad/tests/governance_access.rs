@@ -243,6 +243,23 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             json!({"thread_id": "t-1", "instance_id": "work"}),
         ),
         (
+            "provider.account.secret_env.set",
+            json!({"instance_id": "work", "name": "GLM_API_KEY", "value": "agent-set-marker-01"}),
+        ),
+        (
+            "provider.account.secret_env.list",
+            json!({"instance_id": "work"}),
+        ),
+        (
+            "provider.account.secret_env.remove",
+            json!({"instance_id": "work", "name": "GLM_API_KEY"}),
+        ),
+        ("secret.request.list", json!({})),
+        (
+            "secret.request.answer",
+            json!({"request_id": "sr_x", "decline": true}),
+        ),
+        (
             "pty.spawn",
             json!({"cwd": home.dir.path(), "argv": ["/bin/sh"]}),
         ),
@@ -946,5 +963,105 @@ print(json.dumps({{
     let after = c.call("governance.dial.get", json!({})).await.unwrap();
     assert_eq!(after["value"], 75, "dial must remain unchanged at 75");
 
+    daemon.shutdown().await;
+}
+
+/// Secret requests: only the Desktop session can see or answer them; a caller that is not a
+/// running agent cannot open one; provider status is public and carries no secret.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secret_requests_are_answered_only_by_desktop() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut raw = Client::connect_and_hello(daemon.endpoint(), "untrusted-local")
+        .await
+        .unwrap();
+    for (method, params) in [
+        ("secret.request.list", json!({})),
+        (
+            "secret.request.answer",
+            json!({"request_id": "sr_x", "value": "answer-marker-0001"}),
+        ),
+        (
+            "secret.request.answer",
+            json!({"request_id": "sr_x", "decline": true}),
+        ),
+    ] {
+        let err = raw.call(method, params).await.expect_err(method);
+        assert_eq!(
+            error_code(&err),
+            Some(CODE_USER_SESSION_REQUIRED),
+            "{method}"
+        );
+        assert!(!format!("{err:?}").contains("answer-marker"));
+    }
+    // Not a running agent: no turn, no valid agent token.
+    for params in [
+        json!({"label": "Token", "reason": "x"}),
+        json!({"label": "Token", "reason": "x", "turn_id": "not-running"}),
+        json!({"label": "Token", "reason": "x", "agent_token": "tamma_agent_00"}),
+    ] {
+        let err = raw
+            .call("orc.agent.secret.request", params)
+            .await
+            .expect_err("only a running agent can ask");
+        assert!(format!("{err:?}").contains("running agent"));
+    }
+    let err = raw
+        .call(
+            "orc.agent.secret.store_to",
+            json!({"secret_ref": "secret-ref:00000000000000000000000000000000", "target": "keychain", "name": "X_KEY"}),
+        )
+        .await
+        .expect_err("store_to needs a running agent");
+    assert!(format!("{err:?}").contains("running agent"));
+    // B1: a non-Desktop caller can never make Tamma read a saved secret by reference and send
+    // it to a host it chose; a single-use ref from outside its agent is refused too.
+    for credential in [
+        json!({"kind": "pat", "secret": {"provider": "os_keychain", "reference": "app.tamma.desktop.secrets/abc:connector.gh.1"}}),
+        json!({"kind": "pat", "secret": {"provider": "one_password", "reference": "op://Private/GitHub/token"}}),
+    ] {
+        let err = raw
+            .call(
+                "connector.account.bind",
+                json!({"kind": "github", "host": "attacker.example", "credential": credential}),
+            )
+            .await
+            .expect_err("reference bind from a non-Desktop caller");
+        assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED));
+    }
+    let err = raw
+        .call(
+            "connector.account.bind",
+            json!({"kind": "github", "credential": {"kind": "pat", "secret": {"secret_ref": format!("secret-ref:{}", "0".repeat(32))}}}),
+        )
+        .await
+        .expect_err("a ref from a non-Desktop caller");
+    assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED));
+    let providers = raw.call("secret.providers.list", json!({})).await.unwrap();
+    assert!(providers["providers"].as_array().is_some());
+
+    let mut desktop = client(&daemon).await;
+    let listed = desktop
+        .call("secret.request.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed, json!({"requests": []}));
+    // Desktop cannot spend an agent's ref either: only the agent that asked can.
+    let err = desktop
+        .call(
+            "connector.account.bind",
+            json!({"kind": "github", "credential": {"kind": "pat", "secret": {"secret_ref": format!("secret-ref:{}", "0".repeat(32))}}}),
+        )
+        .await
+        .expect_err("a ref outside its agent");
+    assert!(format!("{err:?}").contains("only be used by the agent that asked"));
+    let err = desktop
+        .call(
+            "secret.request.answer",
+            json!({"request_id": "sr_missing", "decline": true}),
+        )
+        .await
+        .expect_err("unknown request");
+    assert!(format!("{err:?}").contains("no such secret request"));
     daemon.shutdown().await;
 }

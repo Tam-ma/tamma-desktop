@@ -4,6 +4,7 @@
 //! no process descended from a launched provider or workflow runner can alter automation levels
 //! or approve actions on the user's behalf.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -12,6 +13,9 @@ use std::time::{Duration, Instant};
 /// Environment marker injected into every provider/agent process launched by `tammad`.
 /// Governance CLI commands refuse to execute whenever this marker is present, regardless of TTY.
 pub const AGENT_SESSION_ENV: &str = "TAMMA_AGENT_SESSION";
+
+/// Per pid: how many guards hold it, and the provider turn it was started for.
+type PidEntries = HashMap<u32, (usize, Option<String>)>;
 
 /// Refcounted registry of live provider/agent child OS process IDs.
 ///
@@ -22,7 +26,7 @@ pub const AGENT_SESSION_ENV: &str = "TAMMA_AGENT_SESSION";
 /// failing open.
 #[derive(Clone)]
 pub struct AgentPidRegistry {
-    pids: Arc<Mutex<HashMap<u32, usize>>>,
+    pids: Arc<Mutex<PidEntries>>,
     /// Set by the first [`ensure_sealed`](Self::ensure_sealed) (every launch calls it) and
     /// never cleared, even when sealing failed.
     ever: Arc<AtomicBool>,
@@ -48,6 +52,30 @@ impl std::fmt::Debug for AgentPidRegistry {
             .field("seals", &self.seals)
             .finish_non_exhaustive()
     }
+}
+
+thread_local! {
+    static CURRENT_TURN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// While held, processes registered on this thread are recorded as started for that turn.
+#[derive(Debug)]
+pub struct TurnScope {
+    previous: Option<String>,
+}
+
+impl Drop for TurnScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        CURRENT_TURN.with(|c| *c.borrow_mut() = previous);
+    }
+}
+
+/// Marks the current thread as running provider turn `turn_id` (see
+/// [`AgentPidRegistry::turn_of`]).
+pub fn enter_turn(turn_id: &str) -> TurnScope {
+    let previous = CURRENT_TURN.with(|c| c.borrow_mut().replace(turn_id.to_owned()));
+    TurnScope { previous }
 }
 
 impl AgentPidRegistry {
@@ -140,9 +168,14 @@ impl AgentPidRegistry {
     /// Records `pid` as a launched provider/agent process in this registry until the returned
     /// guard is dropped.
     pub fn register(&self, pid: u32) -> AgentPidGuard {
+        let turn = CURRENT_TURN.with(|c| c.borrow().clone());
         {
             let mut map = self.pids.lock().unwrap_or_else(|p| p.into_inner());
-            *map.entry(pid).or_insert(0) += 1;
+            let entry = map.entry(pid).or_insert((0, None));
+            entry.0 += 1;
+            if turn.is_some() {
+                entry.1 = turn;
+            }
         }
         // Backstop for a launch that skipped the pre-launch step: the PID is already tracked,
         // and `ever` is set even if sealing fails here, which keeps setup refused in memory.
@@ -178,6 +211,15 @@ impl AgentPidRegistry {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(&pid)
+    }
+
+    /// The provider turn a registered process was started for, when known.
+    pub fn turn_of(&self, pid: u32) -> Option<String> {
+        self.pids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pid)
+            .and_then(|(_, t)| t.clone())
     }
 
     /// Snapshot of all currently registered provider/agent child PIDs in this registry.
@@ -271,7 +313,7 @@ impl AgentPidGuard {
 impl Drop for AgentPidGuard {
     fn drop(&mut self) {
         let mut map = self.registry.pids.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(count) = map.get_mut(&self.pid) {
+        if let Some((count, _)) = map.get_mut(&self.pid) {
             if *count <= 1 {
                 map.remove(&self.pid);
             } else {
@@ -436,6 +478,22 @@ mod tests {
         assert!(reg_a.contains(pid));
         assert!(!reg_b.contains(pid));
         assert!(!contains(pid));
+    }
+
+    #[test]
+    fn processes_remember_the_turn_they_were_started_for() {
+        let reg = AgentPidRegistry::new();
+        let (pid, other) = (4_000_003, 4_000_004);
+        let g = {
+            let _scope = enter_turn("turn-a");
+            reg.register(pid)
+        };
+        let o = reg.register(other);
+        assert_eq!(reg.turn_of(pid).as_deref(), Some("turn-a"));
+        assert_eq!(reg.turn_of(other), None);
+        assert_eq!(AgentPidRegistry::new().turn_of(pid), None, "per daemon");
+        drop((g, o));
+        assert_eq!(reg.turn_of(pid), None);
     }
 }
 

@@ -363,12 +363,29 @@ export type DaemonOp =
   | { op: "decision_key_clear" }
   | { op: "decision_key_check" }
   | { op: "decision_key_verify" }
+  | { op: "decision_key_reference"; provider: string; reference: string }
   // Juice design connector: the person's sign-in only. No op reads a saved key or token back.
   | { op: "connector_juice_status" }
   | { op: "connector_juice_sign_in_start" }
   | { op: "connector_juice_sign_in_cancel" }
   | { op: "connector_juice_key_set"; key: string }
-  | { op: "connector_juice_sign_out" };
+  | { op: "connector_juice_sign_out" }
+  // Secret references and private secret requests. Values go to Tamma and never come back.
+  | { op: "secret_providers_list" }
+  | { op: "secret_request_list" }
+  | {
+      op: "secret_request_answer";
+      request_id: string;
+      value?: string;
+      provider?: string;
+      reference?: string;
+      approve?: boolean;
+      decline?: boolean;
+      add_to_gitignore?: boolean;
+    }
+  | { op: "provider_secret_env_list"; instance_id: string }
+  | { op: "provider_secret_env_set"; instance_id: string; name: string; value?: string; provider?: string; reference?: string }
+  | { op: "provider_secret_env_remove"; instance_id: string; name: string };
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 

@@ -99,6 +99,16 @@ pub struct TurnIdentity {
     pub agent_token_hash: Option<String>,
 }
 
+/// Watches agents' tool calls. A secret delivered as a file is deleted right after the one
+/// tool call that uses it finishes (success or failure), and when the turn ends.
+///
+/// Implementations must not block for long: they run on the turn's event path.
+pub trait ToolCallObserver: Send + Sync {
+    fn started(&self, turn_id: &str, call_id: &str, input: &Value);
+    fn completed(&self, turn_id: &str, call_id: &str);
+    fn turn_finished(&self, turn_id: &str);
+}
+
 /// The daemon's link from live provider turns to each project's Tamma (`agent` channel).
 ///
 /// Implementations must not block for long and must not call back into the turn registry:
@@ -640,6 +650,15 @@ struct LiveTurn {
     judge: JudgeSlot,
     /// The configuration each thread's turns last recorded, shared by the registry's turns.
     act_seen: act_log::SharedSeen,
+    tools: Option<Arc<dyn ToolCallObserver>>,
+}
+
+/// What may be recorded or served from a live turn: secret values Tamma holds (or saved, by
+/// fingerprint) are hidden, and single-use secret handles never appear.
+fn recordable(mut v: Value) -> Value {
+    tamma_secrets::guard::scrub_json(&mut v);
+    tamma_secrets::guard::hide_secret_refs_json(&mut v);
+    v
 }
 
 fn now_ms() -> i64 {
@@ -1789,8 +1808,11 @@ impl LiveTurn {
         }));
     }
 
-    /// Buffers, stores and pushes one event.
+    /// Buffers, stores and pushes one event. Every path into the transcript (tool events,
+    /// approvals, steers, results) goes through here, so this is where held secret values are
+    /// hidden and single-use secret handles are removed.
     fn push(&self, event: Value) {
+        let event = recordable(event);
         let buffered = {
             let mut st = self.lock();
             let b = BufferedEvent {
@@ -1881,6 +1903,17 @@ impl TurnEventSink for RegistrySink {
         if let TurnEvent::ApprovalRequested(req) = &event {
             self.turn.approval(req, self.approval_timeout, false);
             return;
+        }
+        if let Some(tools) = &self.turn.tools {
+            match &event {
+                TurnEvent::ToolCallStarted { call_id, input, .. } => {
+                    tools.started(&self.turn.turn_id, call_id, input)
+                }
+                TurnEvent::ToolCallCompleted { call_id, .. } => {
+                    tools.completed(&self.turn.turn_id, call_id)
+                }
+                _ => {}
+            }
         }
         match &event {
             TurnEvent::ToolCallStarted {
@@ -2256,6 +2289,7 @@ pub struct ActiveTurnRegistry {
     journal_unopened: Option<String>,
     /// The daemon's link to each project's Tamma; attached once workflows are open.
     agent: OnceLock<Arc<dyn AgentChannel>>,
+    tools: OnceLock<Arc<dyn ToolCallObserver>>,
     /// Set by [`Self::cancel_all`] (the daemon is stopping): no new turn starts after it.
     stopping: AtomicBool,
     approvals_listener: ApprovalsListenerSlot,
@@ -2282,6 +2316,7 @@ impl ActiveTurnRegistry {
             store_writer: None,
             journal_unopened: None,
             agent: OnceLock::new(),
+            tools: OnceLock::new(),
             stopping: AtomicBool::new(false),
             approvals_listener: Arc::new(Mutex::new(None)),
             judge: Arc::default(),
@@ -2416,6 +2451,21 @@ impl ActiveTurnRegistry {
             .map(|turn| turn.workflow_id.clone())
     }
 
+    /// The running turn of a delegated thread, if any.
+    pub fn running_turn_for_thread(&self, thread_id: &str) -> Option<TurnIdentity> {
+        let turn_id = self
+            .lock()
+            .values()
+            .find(|t| t.sub_thread_id.as_deref() == Some(thread_id))
+            .map(|t| t.turn_id.clone())?;
+        self.running_identity(&turn_id)
+    }
+
+    /// Attaches the tool-call observer (secret delivery files).
+    pub fn set_tool_observer(&self, tools: Arc<dyn ToolCallObserver>) {
+        let _ = self.tools.set(tools);
+    }
+
     /// Who a **running** turn belongs to, as the daemon registered it (never as a caller
     /// claims). Agent-channel requests are bound to this identity.
     pub fn running_identity(&self, turn_id: &str) -> Option<TurnIdentity> {
@@ -2522,6 +2572,7 @@ impl ActiveTurnRegistry {
         let spawned = std::thread::Builder::new()
             .name("tamma-provider-turn".into())
             .spawn(move || {
+                let _scope = tamma_core::agent_pids::enter_turn(&worker.turn_id);
                 let result = hub.run_turn_streaming(spec, &exec);
                 drop(exec);
                 Self::finish(&worker, &result);
@@ -2597,6 +2648,7 @@ impl ActiveTurnRegistry {
             turn.act_mcp_configured(&turn_servers(hub, &spec));
             spec.place.live_turn_id = Some(turn.turn_id.clone());
             spec.place.sub_thread_id = sub_thread_id.map(str::to_owned);
+            let _scope = tamma_core::agent_pids::enter_turn(&turn.turn_id);
             hub.run_turn_streaming(spec, &exec)
         };
         // Only Tamma's own stop makes a turn `cancelled` (the hub already maps a tool's own
@@ -2788,6 +2840,7 @@ impl ActiveTurnRegistry {
             claude_config_dir: claude_dir_slot.clone(),
             cli: cli_slot.clone(),
             store: self.store.clone(),
+            tools: self.tools.get().cloned(),
             store_writer: self.store_writer.clone(),
             approvals_listener: self.approvals_listener.clone(),
             judge: self.judge.clone(),
@@ -2875,6 +2928,9 @@ impl ActiveTurnRegistry {
             st.finished_at_ms = Some(now_ms());
             std::mem::take(&mut st.readonly_auto_allowed)
         };
+        if let Some(tools) = &turn.tools {
+            tools.turn_finished(&turn.turn_id);
+        }
         let project_id = turn.project_id.as_deref().unwrap_or("");
         for (key, (level, count, slowest)) in readonly_summary {
             if count > 0 {
@@ -3223,7 +3279,8 @@ impl ActiveTurnRegistry {
         let has_more = st.events.back().is_some_and(|e| e.seq > next);
         let mut pending: Vec<&PendingApproval> = st.pending.values().map(|(p, _)| p).collect();
         pending.sort_by_key(|p| p.requested_at_ms);
-        Ok(json!({
+        // Pending approvals carry the raw tool input: cleaned like every transcript event.
+        Ok(recordable(json!({
             "turn_id": turn.turn_id,
             "workflow_id": turn.workflow_id,
             "status": st.status,
@@ -3234,7 +3291,7 @@ impl ActiveTurnRegistry {
             "dropped": st.dropped,
             "pending_approvals": pending,
             "result": st.result,
-        }))
+        })))
     }
 
     /// Live and recently finished turns.
@@ -3449,6 +3506,123 @@ mod tests {
                 assert!(turn.lock().pending.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn tool_calls_are_observed_and_held_secrets_never_reach_the_transcript() {
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<String>>);
+        impl ToolCallObserver for Seen {
+            fn started(&self, t: &str, c: &str, _i: &Value) {
+                self.0.lock().unwrap().push(format!("start {t} {c}"));
+            }
+            fn completed(&self, t: &str, c: &str) {
+                self.0.lock().unwrap().push(format!("done {t} {c}"));
+            }
+            fn turn_finished(&self, t: &str) {
+                self.0.lock().unwrap().push(format!("end {t}"));
+            }
+        }
+        let stored = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_copy = stored.clone();
+        let registry = ActiveTurnRegistry::new(Arc::new(move |e| {
+            sink_copy.lock().unwrap().push(format!("{e:?}"));
+        }));
+        let seen = Arc::new(Seen::default());
+        registry.set_tool_observer(seen.clone());
+        let spec: TurnStartSpec =
+            serde_json::from_value(json!({"workflow_id":"w", "input":"test"})).unwrap();
+        let (turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec.turn_spec(),
+                None,
+                false,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+        let _held = tamma_secrets::SecretValue::new("tool-output-marker-5150").unwrap();
+        exec.sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: "c1".into(),
+            name: "Bash".into(),
+            input: json!({"command": "cat file"}),
+            tool_set: None,
+        });
+        exec.sink.on_event(TurnEvent::ToolCallCompleted {
+            call_id: "c1".into(),
+            output: "value: tool-output-marker-5150".into(),
+            is_error: false,
+            exit_code: None,
+        });
+        exec.sink.on_event(TurnEvent::TextDelta {
+            text: "I found tool-output-marker-5150".into(),
+        });
+        // A tool call that needs approval carries its raw input: still cleaned everywhere.
+        let handle = format!("secret-ref:{}", "c".repeat(32));
+        let req: ApprovalRequest = serde_json::from_value(json!({
+            "tool_name": "Bash", "request_id": "ap1",
+            "input": {"command": format!("deploy --token tool-output-marker-5150 --ref {handle}")}
+        }))
+        .unwrap();
+        exec.sink.on_event(TurnEvent::ApprovalRequested(req));
+        let served = registry
+            .events(&turn.turn_id, 0, 100, Duration::ZERO)
+            .unwrap()
+            .to_string();
+        assert!(served.contains("approval_requested"), "{served}");
+        assert!(!served.contains("tool-output-marker"), "{served}");
+        assert!(!served.contains(&handle), "{served}");
+        let transcript = format!("{:?}", turn.lock().events);
+        assert!(!transcript.contains(&handle));
+        assert!(!transcript.contains("tool-output-marker"), "{transcript}");
+        assert!(transcript.contains(tamma_secrets::guard::REDACTED));
+        assert!(!stored
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.contains("tool-output-marker")));
+        let id = turn.turn_id.clone();
+        assert_eq!(
+            *seen.0.lock().unwrap(),
+            vec![format!("start {id} c1"), format!("done {id} c1")]
+        );
+    }
+
+    #[test]
+    fn pending_approvals_never_serve_held_values_or_handles() {
+        let registry = ActiveTurnRegistry::new(Arc::new(|_| {}));
+        let spec: TurnStartSpec =
+            serde_json::from_value(json!({"workflow_id":"w", "input":"test"})).unwrap();
+        let (turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec.turn_spec(),
+                None,
+                true,
+                Duration::from_secs(5),
+                None,
+                None,
+            )
+            .unwrap();
+        let _held = tamma_secrets::SecretValue::new("pending-approval-marker-77").unwrap();
+        let handle = format!("secret-ref:{}", "d".repeat(32));
+        let req: ApprovalRequest = serde_json::from_value(json!({
+            "tool_name": "Bash", "request_id": "ap1",
+            "input": {"command": format!("x pending-approval-marker-77 {handle}")}
+        }))
+        .unwrap();
+        exec.sink.on_event(TurnEvent::ApprovalRequested(req));
+        assert!(!turn.lock().pending.is_empty(), "the approval is pending");
+        let served = registry
+            .events(&turn.turn_id, 0, 100, Duration::ZERO)
+            .unwrap()
+            .to_string();
+        assert!(served.contains("pending_approvals"));
+        assert!(!served.contains("pending-approval-marker"), "{served}");
+        assert!(!served.contains(&handle), "{served}");
+        turn.control.cancel();
     }
 
     #[test]

@@ -1378,6 +1378,44 @@ fn an_alert_watcher_for_another_repository_is_refused_when_created() {
     assert_eq!(ok["status"], "completed");
 }
 
+#[test]
+fn a_held_secret_never_leaves_through_a_builtin_tool() {
+    let h = Harness::new();
+    let (wf, issues) = open_with_issues(&h);
+    dial(&wf, 100);
+    let _held = tamma_secrets::SecretValue::new("builtin-tool-held-value-77").unwrap();
+    let err = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "issue.update",
+            json!({"issue": "acme/app#12", "comment": "token is builtin-tool-held-value-77"}),
+        )
+        .unwrap_err();
+    assert!(err.message.contains("secret value"));
+    assert!(issues.updates().is_empty(), "nothing was posted");
+    assert!(!h
+        .events_of("ORC.TOOL.COMPLETED")
+        .iter()
+        .any(|e| e.to_string().contains("builtin-tool-held-value")));
+}
+
+#[test]
+fn a_short_held_password_in_tool_arguments_is_refused() {
+    let h = Harness::new();
+    let (wf, issues) = open_with_issues(&h);
+    dial(&wf, 100);
+    let _pw = tamma_secrets::SecretValue::new("h7w2").unwrap();
+    let err = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "issue.update",
+            json!({"issue": "acme/app#12", "comment": "use \"h7w2\" to log in"}),
+        )
+        .unwrap_err();
+    assert!(err.message.contains("secret value"));
+    assert!(issues.updates().is_empty());
+}
+
 /// A fixed account-limits reading (the daemon wires the provider hub).
 struct FixedLimits;
 

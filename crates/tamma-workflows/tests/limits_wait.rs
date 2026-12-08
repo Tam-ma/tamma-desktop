@@ -227,6 +227,7 @@ fn hub_with_glm(h: &Harness) -> (Arc<ScriptedFactory>, Arc<ProviderHub>) {
     let hub = Arc::new(
         ProviderHub::open(
             HubConfig {
+                secrets: None,
                 providers_dir: h.base.join("providers"),
                 factory: factory.clone(),
                 clock: h.clock.clone(),

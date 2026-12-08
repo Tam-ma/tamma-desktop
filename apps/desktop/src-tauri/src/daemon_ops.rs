@@ -1485,6 +1485,48 @@ pub enum DaemonOp {
     DecisionKeyClear {},
     DecisionKeyCheck {},
     DecisionKeyVerify {},
+    /// Points the Fast decisions key at a secret kept elsewhere (e.g. 1Password).
+    DecisionKeyReference {
+        provider: String,
+        reference: String,
+    },
+    // -- Secret references, providers and agent secret requests -------------------
+    SecretProvidersList {},
+    SecretRequestList {},
+    /// Answers a private secret card. The value goes to Tamma and never comes back.
+    SecretRequestAnswer {
+        request_id: String,
+        #[serde(default)]
+        value: Option<SecretFieldInput>,
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        reference: Option<String>,
+        #[serde(default)]
+        approve: bool,
+        #[serde(default)]
+        decline: bool,
+        #[serde(default)]
+        add_to_gitignore: bool,
+    },
+    /// Settings: an account's credential variables ("set" and last 4 only).
+    ProviderSecretEnvList {
+        instance_id: String,
+    },
+    ProviderSecretEnvSet {
+        instance_id: String,
+        name: String,
+        #[serde(default)]
+        value: Option<SecretFieldInput>,
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        reference: Option<String>,
+    },
+    ProviderSecretEnvRemove {
+        instance_id: String,
+        name: String,
+    },
     // -- Juice design connector: the person's sign-in only. Design calls are made by the
     // designer role through governed tools, never from the page. There is no key readback op.
     ConnectorJuiceStatus {},
@@ -1494,6 +1536,38 @@ pub enum DaemonOp {
         key: JuiceKeyInput,
     },
     ConnectorJuiceSignOut {},
+}
+
+/// A secret typed into a private field. `Debug` never prints it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct SecretFieldInput(String);
+
+impl std::fmt::Debug for SecretFieldInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret([REDACTED])")
+    }
+}
+
+/// `{provider, reference}`, or the typed value, as the daemon's `SecretInput`.
+fn secret_input(
+    value: &Option<SecretFieldInput>,
+    provider: &Option<String>,
+    reference: &Option<String>,
+) -> Result<Value, CommandError> {
+    match (value, provider, reference) {
+        (Some(v), None, None) => {
+            if v.0.trim().is_empty() || v.0.len() > 64 * 1024 || v.0.contains('\0') {
+                return Err(bad("enter the secret"));
+            }
+            Ok(json!(v.0))
+        }
+        (None, Some(p), Some(r)) => Ok(json!({
+            "provider": id("provider", p)?,
+            "reference": text("reference", r, 1024)?,
+        })),
+        _ => Err(bad("enter the secret, or choose where it is kept")),
+    }
 }
 
 /// Redacted wrapper for a Juice API key so Debug logs never leak it.
@@ -4489,6 +4563,61 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("key".into(), json!(trimmed));
             "decision.key.set"
         }
+        DaemonOp::DecisionKeyReference {
+            provider,
+            reference,
+        } => {
+            m.insert(
+                "key".into(),
+                secret_input(&None, &Some(provider.clone()), &Some(reference.clone()))?,
+            );
+            "decision.key.set"
+        }
+        DaemonOp::SecretProvidersList {} => "secret.providers.list",
+        DaemonOp::SecretRequestList {} => "secret.request.list",
+        DaemonOp::SecretRequestAnswer {
+            request_id,
+            value,
+            provider,
+            reference,
+            approve,
+            decline,
+            add_to_gitignore,
+        } => {
+            m.insert("request_id".into(), json!(id("request_id", request_id)?));
+            if *decline {
+                m.insert("decline".into(), json!(true));
+            } else if *approve && value.is_none() && provider.is_none() {
+                m.insert("approve".into(), json!(true));
+            } else {
+                m.insert("value".into(), secret_input(value, provider, reference)?);
+            }
+            if *add_to_gitignore {
+                m.insert("add_to_gitignore".into(), json!(true));
+            }
+            "secret.request.answer"
+        }
+        DaemonOp::ProviderSecretEnvList { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.secret_env.list"
+        }
+        DaemonOp::ProviderSecretEnvSet {
+            instance_id,
+            name,
+            value,
+            provider,
+            reference,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            m.insert("name".into(), json!(id("name", name)?));
+            m.insert("value".into(), secret_input(value, provider, reference)?);
+            "provider.account.secret_env.set"
+        }
+        DaemonOp::ProviderSecretEnvRemove { instance_id, name } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            m.insert("name".into(), json!(id("name", name)?));
+            "provider.account.secret_env.remove"
+        }
         DaemonOp::DecisionKeyClear {} => "decision.key.clear",
         DaemonOp::DecisionKeyCheck {} => "decision.key.check",
         DaemonOp::DecisionKeyVerify {} => "decision.key.verify",
@@ -4607,6 +4736,8 @@ fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
             secret: true,
             ..
         } => value.0.trim(),
+        DaemonOp::SecretRequestAnswer { value: Some(v), .. }
+        | DaemonOp::ProviderSecretEnvSet { value: Some(v), .. } => v.0.trim(),
         _ => "",
     };
     if !raw.is_empty() && err.message.contains(raw) {
@@ -6797,6 +6928,80 @@ mod tests {
             "task": "x", "target_instance_id": "codex-1"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn secret_ops_map_and_never_echo_values() {
+        let marker = "fixture-typed-field-0099";
+        let answer =
+            op(json!({"op": "secret_request_answer", "request_id": "sr_1", "value": marker}))
+                .expect("answer parses");
+        assert!(!format!("{answer:?}").contains(marker));
+        let (method, params) = plan(&answer).unwrap();
+        assert_eq!(method, "secret.request.answer");
+        assert!(
+            params == json!({"request_id": "sr_1", "value": marker}),
+            "the typed value is passed through once"
+        );
+        let (_, params) = plan(
+            &op(json!({"op": "secret_request_answer", "request_id": "sr_1", "provider": "one_password", "reference": "op://v/i/f", "add_to_gitignore": true}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            params["value"],
+            json!({"provider": "one_password", "reference": "op://v/i/f"})
+        );
+        assert_eq!(params["add_to_gitignore"], true);
+        let (_, params) = plan(
+            &op(json!({"op": "secret_request_answer", "request_id": "sr_1", "decline": true}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(params, json!({"request_id": "sr_1", "decline": true}));
+        let (_, params) = plan(
+            &op(json!({"op": "secret_request_answer", "request_id": "sr_1", "approve": true}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(params, json!({"request_id": "sr_1", "approve": true}));
+        assert!(
+            plan(&op(json!({"op": "secret_request_answer", "request_id": "sr_1"})).unwrap())
+                .is_err()
+        );
+
+        let set = op(json!({"op": "provider_secret_env_set", "instance_id": "glm", "name": "GLM_API_KEY", "value": marker}))
+            .unwrap();
+        assert!(!format!("{set:?}").contains(marker));
+        let (method, params) = plan(&set).unwrap();
+        assert_eq!(method, "provider.account.secret_env.set");
+        assert!(params["value"] == marker, "the value is passed through");
+        let err = scrub_op_error(
+            &set,
+            CommandError {
+                code: "X".into(),
+                message: format!("bad {marker}"),
+            },
+        );
+        assert!(!err.message.contains(marker));
+        assert_eq!(
+            plan(&op(json!({"op": "provider_secret_env_list", "instance_id": "glm"})).unwrap())
+                .unwrap()
+                .0,
+            "provider.account.secret_env.list"
+        );
+        let (method, params) = plan(
+            &op(json!({"op": "decision_key_reference", "provider": "one_password", "reference": "op://v/i/f"})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(method, "decision.key.set");
+        assert_eq!(params["key"]["provider"], "one_password");
+        assert_eq!(
+            plan(&op(json!({"op": "secret_request_list"})).unwrap())
+                .unwrap()
+                .0,
+            "secret.request.list"
+        );
     }
 
     #[test]

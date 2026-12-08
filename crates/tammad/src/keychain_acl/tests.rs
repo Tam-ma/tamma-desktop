@@ -393,6 +393,22 @@ fn a_delete_removes_the_copy_first_so_a_deleted_value_never_comes_back() {
 }
 
 #[test]
+fn the_sweep_covers_only_this_state_roots_secret_provider_entries() {
+    const SECRETS: &str = tamma_secrets::keychain::TAMMA_SERVICE;
+    let store = Fake::default();
+    store.add(SECRETS, "abcd:connector.github", FAKE).unwrap();
+    store.add(SECRETS, "other:connector.github", FAKE).unwrap();
+    let plan = Plan {
+        jev: None,
+        env: None,
+        saqr: None,
+        secrets: Some((SECRETS, "abcd:", false)),
+    };
+    let swept = sweep(&store, "scope", plan, &Identity::default());
+    assert_eq!(swept, vec![(SECRETS.to_owned(), Ok(Outcome::Clean))]);
+}
+
+#[test]
 fn the_sweep_folds_copies_into_their_account_and_skips_missing_items() {
     let store = Fake::default();
     store.add(SERVICE, &staging("scope/a/n/K/1"), FAKE).unwrap();
@@ -401,6 +417,7 @@ fn the_sweep_folds_copies_into_their_account_and_skips_missing_items() {
         jev: Some((SERVICE, true)),
         env: Some((SERVICE, false)),
         saqr: None,
+        secrets: None,
     };
     let swept = sweep(&store, "scope", plan, &Identity::default());
     assert_eq!(swept, vec![(SERVICE.to_owned(), Ok(Outcome::Clean))]);
@@ -750,6 +767,7 @@ fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
         jev: Some((SERVICE, true)),
         env: Some((SERVICE, true)),
         saqr: None,
+        secrets: None,
     };
     let swept = sweep(k, "scope", plan, &own);
     let resaved = (SERVICE.to_owned(), Ok(Outcome::Resaved));
@@ -768,7 +786,7 @@ fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
 #[test]
 #[should_panic(expected = "real OS keychain")]
 fn the_login_keychain_is_refused_in_tests() {
-    sweep_login("scope", Some(true), true, true, false);
+    sweep_login("scope", Some(true), true, true, None, false);
 }
 
 #[test]
@@ -814,6 +832,7 @@ fn the_sweep_resaves_an_exposed_saqr_root_key_in_its_own_service() {
         jev: None,
         env: None,
         saqr: Some((SAQR, false)),
+        secrets: None,
     };
     let swept = sweep(&store, "scope", plan, &me());
     assert_eq!(swept, vec![(SAQR.to_owned(), Ok(Outcome::Resaved))]);
@@ -837,6 +856,7 @@ fn a_refused_quiet_check_preserves_the_value_and_reports_the_inspection_failure(
             jev: Some((SERVICE, false)),
             env: None,
             saqr: None,
+            secrets: None,
         },
         &me(),
     );

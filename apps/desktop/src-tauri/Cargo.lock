@@ -5161,6 +5161,7 @@ dependencies = [
  "sha2 0.10.9",
  "tamma-core",
  "tamma-git",
+ "tamma-secrets",
  "tamma-store",
  "thiserror 2.0.21",
  "tracing",
@@ -5257,6 +5258,7 @@ dependencies = [
  "tamma-core",
  "tamma-decide",
  "tamma-providers",
+ "tamma-secrets",
  "tamma-store",
  "tamma-workflows",
  "tammad",
@@ -5285,6 +5287,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2 0.10.9",
  "tamma-core",
+ "tamma-secrets",
  "tamma-sensitive-paths",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
@@ -5336,6 +5339,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-sandbox",
+ "tamma-secrets",
  "tamma-sensitive-paths",
  "tempfile",
  "thiserror 2.0.21",
@@ -5404,6 +5408,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-secrets"
+version = "0.1.60"
+dependencies = [
+ "getrandom 0.2.17",
+ "hex",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "tamma-sensitive-paths"
 version = "0.1.60"
 
@@ -5420,6 +5438,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tamma-core",
+ "tamma-secrets",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -5445,6 +5464,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-providers",
+ "tamma-secrets",
  "tamma-store",
  "tamma-workflows",
  "tar",
@@ -5478,6 +5498,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-providers",
+ "tamma-secrets",
  "tamma-store",
  "tempfile",
  "thiserror 2.0.21",
@@ -5521,6 +5542,7 @@ dependencies = [
  "tamma-pty",
  "tamma-sandbox",
  "tamma-saqr",
+ "tamma-secrets",
  "tamma-store",
  "tamma-threads",
  "tamma-workflows",

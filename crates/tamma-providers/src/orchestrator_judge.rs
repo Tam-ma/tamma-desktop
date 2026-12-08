@@ -136,7 +136,21 @@ pub fn judge_key() -> String {
 /// show whole (`TooLarge`), or one holding a secret or hidden characters (`Withheld`)
 /// ([`tamma_decide::orchestrator::judge::prompt`]).
 pub fn prompt(ask: &Ask<'_>) -> Result<String, JudgeOutcome> {
-    ask.with_shared(tamma_decide::orchestrator::judge::prompt)
+    let prompt = ask.with_shared(tamma_decide::orchestrator::judge::prompt)?;
+    withhold_held_secrets(prompt)
+}
+
+/// `Withheld` when `prompt` holds a value Tamma's secret guard holds or saved, whatever its
+/// shape (a password the person typed, an account's API key): the model never sees one. A
+/// single-use handle (`secret-ref:<32 hex>`) is hidden, never shown to the model either.
+pub(crate) fn withhold_held_secrets(prompt: String) -> Result<String, JudgeOutcome> {
+    if tamma_secrets::guard::content_has_secret(prompt.as_bytes()) {
+        return Err(JudgeOutcome::Withheld);
+    }
+    Ok(match tamma_secrets::guard::hide_secret_refs(&prompt) {
+        std::borrow::Cow::Owned(hidden) => hidden,
+        std::borrow::Cow::Borrowed(_) => prompt,
+    })
 }
 
 /// Reads the model's reply to `ask` and classifies it
