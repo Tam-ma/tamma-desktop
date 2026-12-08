@@ -2149,12 +2149,16 @@ impl Workflows {
         let agent = self.cfg.ports.dev_agent.clone().ok_or_else(|| {
             WorkflowError::invalid("No agent can run debugging and coding steps.")
         })?;
-        // Cancelled while this driver prepared the step: no turn starts. (A cancel that lands
-        // between this check and the turn's start ends the turn at its time limit; its reply
-        // is dropped below.)
+        // Cancelled while this driver prepared the step: no turn starts.
         if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
             return Ok(None);
         }
+        // A cancel that lands after that look and before the turn is registered finds no turn
+        // to stop: the turn looks again once registered, and stops at once if it was.
+        let cancelled = || {
+            self.read(|c| store::load(c, &row.run_id))
+                .is_ok_and(|r| r.status != status::ACTIVE)
+        };
         // A read-only step must leave the run folder as it found it: diff it around the turn.
         let before = (!turn.approval_policy.worktree_edits)
             .then(|| {
@@ -2165,7 +2169,7 @@ impl Workflows {
         // The step's working time: from its turn to the end of Tamma's checks after it. A
         // turn stopped by a restart, or parked for account limits, records none.
         let turn_started_ms = self.now_ms();
-        let reply = agent.turn(&turn);
+        let reply = agent.turn_unless(&turn, &cancelled);
         if let (Some(before), Some(g)) = (&before, git.as_ref()) {
             let change = before.change_now(g);
             if let Some(change) = change {
@@ -3145,6 +3149,11 @@ impl Workflows {
                     row.phase = phase::STEP.into();
                     row.waiting_for = "step".into();
                     row.wait = None;
+                    // A new step (or one going on after a failed call) has no tool approval of
+                    // the last turn open: its work run's stage sub-thread says again whether
+                    // the person is needed, so an approval lost to a restart is not left
+                    // saying "Waiting on you".
+                    resync = moved || recovered || from_start;
                     if moved || recovered {
                         let mut payload = match red_refused {
                             Some(code) => json!({"redRefused": code}),
@@ -3345,10 +3354,10 @@ impl Workflows {
                 row.bookmark_token = None;
             }
             store::save(tx, &row)?;
+            store::save_facts(tx, run_id, &data.facts)?;
             if resync {
                 self.sync_work_sub_thread(tx, &row)?;
             }
-            store::save_facts(tx, run_id, &data.facts)?;
             Ok((after, row.phase == phase::DONE, retry_delay_ms))
         })?;
         if is_done {
@@ -3868,6 +3877,22 @@ impl Workflows {
         // (or that another device took over) is settled here instead of waiting forever.
         for kind in [Kind::Debug, Kind::Coding] {
             self.devruns_reconcile_remote(kind, p.thread_id.is_some(), &open)?;
+        }
+        // A restart ends the turns that held tool approvals: each work run's stage sub-thread
+        // says again whether the person is needed, from what is live now, instead of keeping
+        // "Waiting on you" until its coding run's step ends.
+        let mut works: Vec<&str> = open
+            .iter()
+            .filter(|r| r.status == status::ACTIVE)
+            .filter_map(|r| r.work_workflow_id.as_deref())
+            .filter(|w| !w.is_empty())
+            .collect();
+        works.sort_unstable();
+        works.dedup();
+        for work in works {
+            if let Err(e) = self.tx(|tx| self.sync_coding_sub_thread(tx, work)) {
+                tracing::warn!(workflow_id = %work, error = %e, "sub-thread resync on resume failed");
+            }
         }
         // Hand-offs first: a coding run's hand-off answer reads its debug run.
         let (children, roots): (Vec<&DevRunRow>, Vec<&DevRunRow>) =

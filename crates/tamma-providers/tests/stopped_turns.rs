@@ -107,3 +107,48 @@ fn a_turn_tamma_stopped_stays_cancelled_through_the_hub_and_the_registry() {
         .unwrap();
     assert!(cancelled(&v), "{v}");
 }
+
+/// A cancel that looked for the turn before it was registered found nothing to stop: the turn
+/// asks its caller once it is registered (with no registry lock held, so the caller may read
+/// the registry), and stops before it starts instead of running to its time limit.
+#[test]
+fn a_turn_whose_caller_was_cancelled_as_it_registered_stops_before_it_starts() {
+    let (_dir, factory, hub) = rig();
+    factory
+        .account("a")
+        .next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
+            wait_for_steer: true,
+            ..Default::default()
+        });
+    let turns = ActiveTurnRegistry::new(Arc::new(|_| {}));
+    // The cancel lands before the turn exists.
+    turns.cancel_sub_thread("wf-1", "wf-1:coding");
+    let registered = std::sync::atomic::AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let v = turns
+        .run_owned_unless(&hub, turn(), Some("wf-1:coding"), None, &|| {
+            let live = turns.list()["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["workflow_id"] == "wf-1" && t["status"] == "running");
+            registered.store(live, std::sync::atomic::Ordering::SeqCst);
+            true
+        })
+        .unwrap();
+    assert!(registered.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(cancelled(&v), "{v}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    // The turn is recorded as stopped, and nothing reached the provider.
+    let listed = turns.list();
+    let turn = listed["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["workflow_id"] == "wf-1")
+        .cloned()
+        .unwrap();
+    assert_eq!(turn["status"], "cancelled", "{listed}");
+    assert_eq!(factory.account("a").counters().turns, 0);
+    assert!(factory.account("a").requests().is_empty());
+}
