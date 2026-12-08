@@ -993,15 +993,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bounded_run_stops_at_its_timeout() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("git");
-        std::fs::write(
+        tamma_core::spawn_retry::write_executable(
             &fake,
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'git version 2.50.0'; exit 0; fi\nexec sleep 30\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let git = Git::with_binary(fake).unwrap();
         let started = Instant::now();
         let (out, truncated) = git

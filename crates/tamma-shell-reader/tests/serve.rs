@@ -580,6 +580,20 @@ fn tempfile_dir() -> std::path::PathBuf {
     dir
 }
 
+/// How long the reader takes to answer `request`: the fastest of three tries. Each request is
+/// answered from the request alone, so a try held up only by a busy machine (another test's
+/// process scheduled first) is not the reader's time; a slow path is slow on every try. All
+/// three answers must be the same.
+fn fastest(reader: &mut Reader, request: &Value) -> Duration {
+    let (first, mut best) = reader.timed(request);
+    for _ in 0..2 {
+        let (answer, took) = reader.timed(request);
+        assert_eq!(answer, first, "the same request answered differently");
+        best = best.min(took);
+    }
+    best
+}
+
 #[test]
 fn every_request_meets_its_latency_budget() {
     let mut reader = start();
@@ -589,15 +603,15 @@ fn every_request_meets_its_latency_budget() {
         reader.started_in
     );
     for command in roombook_and_gridcalc().into_iter().map(|(_, c, _)| c) {
-        let (_, took) = reader.timed(&read("t", &command));
+        let took = fastest(&mut reader, &read("t", &command));
         assert!(took <= budget(100), "read took {took:?}: {command}");
-        let (_, took) = reader.timed(&judge_prompt("t", &command, 75));
+        let took = fastest(&mut reader, &judge_prompt("t", &command, 75));
         assert!(
             took <= budget(1_000),
             "judge_prompt took {took:?}: {command}"
         );
         let reply = list(&[&[("fs.read", &[], &[])]]);
-        let (_, took) = reader.timed(&judge_reply("t", &command, 75, &reply));
+        let took = fastest(&mut reader, &judge_reply("t", &command, 75, &reply));
         assert!(
             took <= budget(1_000),
             "judge_reply took {took:?}: {command}"

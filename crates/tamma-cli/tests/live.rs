@@ -474,9 +474,24 @@ async fn subscription_streams_and_recovers() {
     )
     .await
     .unwrap();
+    // The worker's cursor is the high water of the last batch it delivered; track it, so the
+    // resumed sync can be checked against what was really seen.
+    let delivered = std::cell::Cell::new(tamma_core::Seq::default());
+    let track = |e: &NetEvent| {
+        if let NetEvent::Events { high_water, .. }
+        | NetEvent::Sync(SyncResponse::Delta { high_water, .. }) = e
+        {
+            delivered.set(delivered.get().max(*high_water));
+        }
+    };
     let mut delta_seen = false;
     while !delta_seen {
-        match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Events { .. })).await {
+        let ev = next_event(&mut ev_rx, |e| {
+            track(e);
+            matches!(e, NetEvent::Events { .. })
+        })
+        .await;
+        match ev {
             NetEvent::Events { events, .. } => {
                 delta_seen |= events
                     .iter()
@@ -486,15 +501,30 @@ async fn subscription_streams_and_recovers() {
         }
     }
 
-    // Daemon goes away → Reconnecting; a new daemon on the same root → resubscribed.
+    // Daemon goes away → Reconnecting; a new daemon on the same root → resubscribed. Batches
+    // still queued before the drop are delivered first, so they count as seen.
     drop(c);
     daemon.shutdown().await;
-    next_event(&mut ev_rx, |e| matches!(e, NetEvent::Reconnecting { .. })).await;
+    next_event(&mut ev_rx, |e| {
+        track(e);
+        matches!(e, NetEvent::Reconnecting { .. })
+    })
+    .await;
+    let seen = delivered.get();
     let daemon = home.start().await;
     next_event(&mut ev_rx, |e| matches!(e, NetEvent::Connected { .. })).await;
     match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Sync(_))).await {
-        // Resumed from the cursor: nothing was missed, nothing is replayed twice.
-        NetEvent::Sync(SyncResponse::Delta { events, .. }) => assert!(events.is_empty()),
+        // Resumed from the cursor, not from scratch: nothing already delivered is replayed.
+        // Events the daemon itself recorded after the last delivered batch (while it shut down
+        // or started again) were missed while disconnected, so they are in the delta, in order.
+        NetEvent::Sync(SyncResponse::Delta { events, high_water }) => {
+            assert!(
+                events.iter().all(|e| e.seq > seen),
+                "replayed an event at or before {seen:?}: {events:?}"
+            );
+            assert!(events.windows(2).all(|w| w[0].seq < w[1].seq), "{events:?}");
+            assert!(high_water >= seen);
+        }
         other => panic!("{other:?}"),
     }
     let mut c = client(&daemon).await;
@@ -505,9 +535,15 @@ async fn subscription_streams_and_recovers() {
         json!([]),
     )
     .await;
-    match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Events { .. })).await {
-        NetEvent::Events { events, .. } => assert_eq!(events[0].payload["line"], "after restart"),
-        other => panic!("{other:?}"),
+    // The new daemon may record its own events first; the live stream carries ours.
+    let mut live_seen = false;
+    while !live_seen {
+        match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Events { .. })).await {
+            NetEvent::Events { events, .. } => {
+                live_seen = events.iter().any(|e| e.payload["line"] == "after restart");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     drop(cmd_tx);
@@ -581,6 +617,13 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
+/// The end of the daemon's own (redacted) log, so a start that never became ready says why.
+fn daemon_log_tail(root: &tamma_core::StateRoot) -> String {
+    let log = std::fs::read_to_string(root.log_path()).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(40)..].join("\n")
+}
+
 /// Auto-bootstrap: the single `tamma` binary spawns its embedded daemon entry mode, clients
 /// converge on it, and `daemon stop` drains it.
 #[test]
@@ -615,7 +658,14 @@ fn bootstrap_start_status_stop() {
         .env_remove("TAMMA_NO_BOOTSTRAP")
         .output()
         .unwrap();
-    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        code(&out),
+        0,
+        "stdout: {}\nstderr: {}\ndaemon log:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        daemon_log_tail(&home.root),
+    );
     assert_eq!(stdout_json(&out)["daemon"]["bootstrapped"], true);
     // …but never when disabled.
     let out = tamma(home.path(), &["daemon", "stop"]);

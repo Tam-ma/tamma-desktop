@@ -306,8 +306,11 @@ impl Juice {
 
     /// Whether Juice is connected and where a browser sign-in stands.
     pub fn status(&self) -> JuiceStatus {
-        let stored = self.load();
+        // The phase first: a sign-in stores its credential and only then leaves `Waiting`, so a
+        // phase read as finished is always matched by the credential loaded after it. (Loaded
+        // the other way round, a sign-in ending in between read as "idle, not connected".)
         let phase = lock(&self.sign_in).phase;
+        let stored = self.load();
         JuiceStatus {
             connected: matches!(stored, Ok(Some(_))),
             method: stored

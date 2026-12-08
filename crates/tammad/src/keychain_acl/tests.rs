@@ -177,8 +177,9 @@ fn the_start_up_gate_holds_reads_while_a_check_runs_and_never_hangs() {
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let (read_after, after) = std::sync::mpsc::channel();
     spawn_check(
+        // `recv` also returns if this test panics and drops `go`, so the check never hangs.
         move || {
-            let _ = wait.recv_timeout(Duration::from_secs(5));
+            let _ = wait.recv();
         },
         // What runs after the check (the key load) reads without waiting on itself.
         move || read_after.send(wait_ready(Duration::from_secs(5))).unwrap(),
@@ -189,27 +190,30 @@ fn the_start_up_gate_holds_reads_while_a_check_runs_and_never_hangs() {
     assert!(!reader.is_finished(), "the read waits for the check");
     go.send(()).unwrap();
     assert_eq!(reader.join().unwrap(), Ok(()));
-    assert_eq!(after.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+    assert_eq!(after.recv_timeout(Duration::from_secs(30)).unwrap(), Ok(()));
 
-    // Two checks: reads wait for both.
+    // Two checks: reads wait for both. Each check's `then` reports once its hold is dropped, so
+    // the steps below wait on the gate's real state, never on a sleep.
     let (go1, wait1) = std::sync::mpsc::channel::<()>();
     let (go2, wait2) = std::sync::mpsc::channel::<()>();
+    let (released1, done1) = std::sync::mpsc::channel::<()>();
+    let (released2, done2) = std::sync::mpsc::channel::<()>();
     spawn_check(
         move || {
-            let _ = wait1.recv_timeout(Duration::from_secs(5));
+            let _ = wait1.recv();
         },
-        || (),
+        move || released1.send(()).unwrap(),
     )
     .unwrap();
     spawn_check(
         move || {
-            let _ = wait2.recv_timeout(Duration::from_secs(5));
+            let _ = wait2.recv();
         },
-        || (),
+        move || released2.send(()).unwrap(),
     )
     .unwrap();
     go1.send(()).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    done1.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(wait_ready(Duration::from_millis(50)), Err(NotReady));
 
     // A prompt left open: the wait gives up at its limit, and at once on shutdown.
@@ -221,8 +225,10 @@ fn the_start_up_gate_holds_reads_while_a_check_runs_and_never_hangs() {
     release_waiters();
     assert_eq!(waiter.join().unwrap(), Err(NotReady));
 
+    // Once the last check's hold is dropped, reads go ahead (even after a shutdown released
+    // the waiters, a read with no check running is never refused).
     go2.send(()).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    done2.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(wait_ready(short), Ok(()));
 
     // A check that panics still releases its hold.
