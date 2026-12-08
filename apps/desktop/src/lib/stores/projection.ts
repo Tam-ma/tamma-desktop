@@ -1672,6 +1672,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const source = str(p, "fromInstanceId");
       if (!target || !source || source === target) return;
       const workflowId = eventWorkflow(ev);
+      if (!workflowId) return;
       const entry = latestFailover(state, (f) => f.workflowId === workflowId);
       if (!entry || entry.to !== target || entry.from !== source) return;
       const after = at(ev) - entry.at;

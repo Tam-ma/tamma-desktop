@@ -722,6 +722,8 @@ describe("live projection", () => {
         ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "b", fromInstanceId: "b" }),
         // An older event without a source says nothing about the switch either.
         ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "b" }),
+        // A handoff naming no work never marks the switch naming none either.
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { targetInstanceId: "codex", fromInstanceId: "claude" }),
         // Another work's handoff from A to B does not mark w1's switch.
         ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w9", targetInstanceId: "b", fromInstanceId: "a" }),
       ],

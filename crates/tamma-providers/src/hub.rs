@@ -1650,6 +1650,23 @@ fn interruption_run(
 }
 
 /// What a handoff tells the account that continues an interrupted attempt (for the event).
+/// The account this turn's routing moved the work off, when it switched: the switch's own
+/// `from`, else (a first route that passed over a used-up account) the account the work left.
+/// `None` when the route was kept: the handoff then comes from the runs it carries.
+fn switched_from(e: &Episode, to: &Selection) -> Option<String> {
+    match &e.outcome {
+        Outcome::Switched(SwitchInfo {
+            from: Some(from), ..
+        }) => Some(from.instance_id.clone()),
+        Outcome::Switched(SwitchInfo {
+            from: None,
+            reason: None,
+            ..
+        }) => HubState::work_left(e, to).map(|d| d.instance_id.clone()),
+        _ => None,
+    }
+}
+
 /// The account that ran the newest run a handoff carries: the account the work comes from.
 /// The same account as the target is a routine turn handed its own history, not a switch.
 fn handed_from(lineage: &Lineage, covered: &[u64]) -> Option<String> {
@@ -8240,7 +8257,8 @@ impl ProviderHub {
                                 "checkpointId": shown.checkpoint_id, "resumesNativeThread": shown.target_native_thread_id.is_some(),
                                 "summaryBytes": handoff.summary.len(), "generator": shown.generator,
                                 "continues": continues,
-                                "fromInstanceId": handed_from(&lineage, &shown.covered_runs),
+                                "fromInstanceId": switched_from(&e, &selection)
+                                    .or_else(|| handed_from(&lineage, &shown.covered_runs)),
                             }),
                         )
                         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())

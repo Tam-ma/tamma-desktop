@@ -967,6 +967,59 @@ fn quota_mid_work_continues_the_same_task_on_the_next_account() {
 }
 
 #[test]
+fn a_chained_failover_names_the_account_each_handoff_comes_from() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "c", "driver": "claude", "account": "c@example.com",
+            "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"},
+            "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "b", "model": "m"},
+                {"instance_id": "c", "model": "m"},
+            ],
+        }})))
+        .unwrap();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    // `a` works, then runs out; `b` runs out at once, before doing anything.
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    rig.factory
+        .account("b")
+        .fail_next_turn(weekly_out(T0 + 5 * HOUR));
+
+    let r = rig
+        .hub
+        .run_turn_streaming(coder_turn("wf-chain", &root, "Implement step 2."), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "c", "{r}");
+
+    let fell_back = rig.of("PROVIDER_FAILOVER.QUOTA.FELL_BACK");
+    let last_switch = fell_back.last().expect("a fallback record");
+    assert_eq!(last_switch["fromAccountId"], "b", "{last_switch}");
+    assert_eq!(last_switch["toAccountId"], "c", "{last_switch}");
+    // The handoff to `c` comes from `b`, the account its switch left, though `b` recorded
+    // no run: so the switch `b -> c` is the one marked as carried.
+    let prepared = rig.of("CONTEXT_HANDOFF.PREPARE.SUCCEEDED");
+    let to_c = prepared
+        .iter()
+        .rfind(|p| p["targetInstanceId"] == "c")
+        .expect("a handoff to c");
+    assert_eq!(to_c["fromInstanceId"], "b", "{to_c}");
+    let to_b = prepared
+        .iter()
+        .find(|p| p["targetInstanceId"] == "b")
+        .expect("a handoff to b");
+    assert_eq!(to_b["fromInstanceId"], "a", "{to_b}");
+}
+
+#[test]
 fn a_fresh_session_step_is_handed_only_its_own_interrupted_attempt() {
     let rig = Rig::new();
     let (_dir, root) = checkout();
