@@ -24,6 +24,7 @@
   import { ui } from "../../stores/ui.svelte";
   import AutonomyDial from "../canvas/AutonomyDial.svelte";
   import ConnectorsView from "../connectors/ConnectorsView.svelte";
+  import McpServersPanel from "../connectors/McpServersPanel.svelte";
   import PreferencesView from "../prefs/PreferencesView.svelte";
   import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
   import WebDecisionsPanel from "../prefs/WebDecisionsPanel.svelte";
@@ -360,6 +361,8 @@
         <RolesPanel />
       {:else if section.id === "projects"}
         <ProjectsSection show={page.id === "worktrees" ? "worktrees" : "projects"} />
+      {:else if key === "connectors/mcp-servers"}
+        <McpServersPanel />
       {:else if section.id === "connectors"}
         <ConnectorsView />
       {:else if key === "automation/messaging"}

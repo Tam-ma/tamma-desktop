@@ -1235,6 +1235,102 @@
       "site": "reqwest::Url::parse(raw).is_ok_and(|url| {"
     },
     {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "<module>",
+      "kind": "network",
+      "site": "use reqwest::blocking::{Client, Response};"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "<module>",
+      "kind": "network",
+      "site": "use reqwest::{redirect, Url};"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "exchange",
+      "kind": "network",
+      "site": "let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|_| refused())?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "map_send_error",
+      "kind": "network",
+      "site": "fn map_send_error(error: reqwest::Error) -> RemoteError {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "let mut builder = reqwest::Client::builder()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "let mut headers = reqwest::header::HeaderMap::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "reqwest::header::ACCEPT,"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "reqwest::header::HeaderName::from_bytes(name.as_bytes()),"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "reqwest::header::HeaderValue::from_static(\"text/event-stream\"),"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "open_sse_once",
+      "kind": "network",
+      "site": "reqwest::header::HeaderValue::from_str(&value),"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "with_headers",
+      "kind": "network",
+      "site": ") -> reqwest::blocking::RequestBuilder {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-connectors/src/mcp_remote/mod.rs",
+      "function": "with_headers",
+      "kind": "network",
+      "site": "mut request: reqwest::blocking::RequestBuilder,"
+    },
+    {
       "count": 3,
       "events": [
         "CONNECTOR.ACCOUNT.CHANGED"
@@ -3683,6 +3779,38 @@
       "function": "write_manifest",
       "kind": "fs_write",
       "site": "let _ = std::fs::write(gemini_home.join(MANIFEST), text);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/drivers/extra_harnesses.rs",
+      "function": "builtin_pi_bridge",
+      "kind": "fs_write",
+      "site": "if let Err(e) = std::fs::rename(&tmp, &path) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/drivers/extra_harnesses.rs",
+      "function": "builtin_pi_bridge",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&tmp);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/drivers/extra_harnesses.rs",
+      "function": "builtin_pi_bridge",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(&dir).map_err(io)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/drivers/extra_harnesses.rs",
+      "function": "builtin_pi_bridge",
+      "kind": "fs_write",
+      "site": "std::fs::write(&tmp, PI_MCP_BRIDGE).map_err(io)?;"
     },
     {
       "count": 1,
@@ -7632,6 +7760,26 @@
     {
       "count": 1,
       "events": [
+        "TASK.GATE.CANCELLED"
+      ],
+      "file": "crates/tamma-workflows/src/policy.rs",
+      "function": "close_stranded_level_requests",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "POLICY.CUSTOM_LEVELS.DROPPED"
+      ],
+      "file": "crates/tamma-workflows/src/policy.rs",
+      "function": "drop_custom_levels",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
         "POLICY.DIAL.OUT_OF_RANGE",
         "TASK.GATE.CANCELLED"
       ],
@@ -7940,7 +8088,9 @@
     },
     {
       "count": 1,
-      "events": [],
+      "events": [
+        "(event via helper)"
+      ],
       "file": "crates/tamma-workflows/src/service.rs",
       "function": "open",
       "kind": "fs_write",
@@ -8529,6 +8679,30 @@
       "function": "open_log",
       "kind": "fs_write",
       "site": "let mut opts = OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/mcp_servers.rs",
+      "function": "save",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_file(&tmp);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/mcp_servers.rs",
+      "function": "save",
+      "kind": "fs_write",
+      "site": "let mut options = std::fs::OpenOptions::new();"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tammad/src/mcp_servers.rs",
+      "function": "save",
+      "kind": "fs_write",
+      "site": "std::fs::rename(&tmp, &self.path)"
     },
     {
       "count": 1,

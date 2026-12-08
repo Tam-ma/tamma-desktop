@@ -1,3 +1,5 @@
+import type { McpServerWire } from "../connectors/mcp-servers";
+
 export type AccountHome = "system" | "isolated" | { custom: string };
 /**
  * `daemon_call`: the closed set of typed tammad read/act operations (mirrors
@@ -385,7 +387,18 @@ export type DaemonOp =
     }
   | { op: "provider_secret_env_list"; instance_id: string }
   | { op: "provider_secret_env_set"; instance_id: string; name: string; value?: string; provider?: string; reference?: string }
-  | { op: "provider_secret_env_remove"; instance_id: string; name: string };
+  | { op: "provider_secret_env_remove"; instance_id: string; name: string }
+  // MCP servers the person adds to Tamma. Secret values go to the daemon and never come back.
+  | { op: "mcp_servers_list" }
+  | { op: "mcp_server_add"; server: McpServerWire }
+  | { op: "mcp_server_update"; server: McpServerWire }
+  | { op: "mcp_server_remove"; name: string }
+  | { op: "mcp_server_set_enabled"; name: string; enabled: boolean }
+  | { op: "mcp_servers_import"; json: string }
+  | { op: "mcp_server_test"; name: string }
+  | { op: "mcp_server_oauth_start"; name: string }
+  | { op: "mcp_server_oauth_cancel"; name: string }
+  | { op: "mcp_server_oauth_disconnect"; name: string };
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 

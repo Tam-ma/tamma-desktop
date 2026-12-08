@@ -389,6 +389,18 @@ cases! {
     ConnectorJuiceSignInCancel "connector_juice_sign_in_cancel" => "connector.juice.sign_in.cancel", "{}";
     ConnectorJuiceKeySet "connector_juice_key_set" => "connector.juice.key.set", r#"{"key":"test-only"}"#;
     ConnectorJuiceSignOut "connector_juice_sign_out" => "connector.juice.sign_out", "{}";
+    McpServersList "mcp_servers_list" => "mcp.servers.list", "{}";
+    McpServerAdd "mcp_server_add" => "mcp.servers.add", r#"{"server":{"name":"notes","kind":"stdio","command":"npx","args":["-y","notes-mcp"],"env":[{"name":"MODE","value":"fast"},{"name":"NOTES_TOKEN","value":"test-only","secret":true},{"name":"OP_TOKEN","provider":"one_password","reference":"op://Dev/notes/token"}]}}"#
+        => r#"{"name":"notes","kind":"stdio","command":"npx","args":["-y","notes-mcp"],"env":{"MODE":{"value":"fast","secret":false},"NOTES_TOKEN":{"value":"test-only","secret":true},"OP_TOKEN":{"reference":{"provider":"one_password","reference":"op://Dev/notes/token"}}}}"#;
+    McpServerUpdate "mcp_server_update" => "mcp.servers.update", r#"{"server":{"name":"docs","kind":"http","url":"https://mcp.example.com/mcp","headers":[{"name":"Authorization","secret":true,"keep":true}],"oauth":true,"enabled":false}}"#
+        => r#"{"name":"docs","kind":"http","enabled":false,"url":"https://mcp.example.com/mcp","headers":{"Authorization":{"secret":true}},"oauth":true}"#;
+    McpServerRemove "mcp_server_remove" => "mcp.servers.remove", r#"{"name":"notes"}"#;
+    McpServerSetEnabled "mcp_server_set_enabled" => "mcp.servers.set_enabled", r#"{"name":"notes","enabled":false}"#;
+    McpServersImport "mcp_servers_import" => "mcp.servers.import", r#"{"json":"{\"mcpServers\":{}}"}"#;
+    McpServerTest "mcp_server_test" => "mcp.list_tools", r#"{"name":"notes"}"# => r#"{"server":"notes"}"#;
+    McpServerOauthStart "mcp_server_oauth_start" => "mcp.servers.oauth.start", r#"{"name":"docs"}"#;
+    McpServerOauthCancel "mcp_server_oauth_cancel" => "mcp.servers.oauth.cancel", r#"{"name":"docs"}"#;
+    McpServerOauthDisconnect "mcp_server_oauth_disconnect" => "mcp.servers.oauth.disconnect", r#"{"name":"docs"}"#;
 }
 
 /// Put this test executable alongside a private bundle and give it a private HOME and PATH.

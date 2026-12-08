@@ -59,6 +59,9 @@ fn route(name: &str) -> &'static str {
         "tamma_juice_share_generation" => "orc.tool.juice.share_generation",
         "tamma_juice_unshare_generation" => "orc.tool.juice.unshare_generation",
         "tamma_juice_delete_generation" => "orc.tool.juice.delete_generation",
+        "tamma_mcp_list_servers" => "mcp.list_servers",
+        "tamma_mcp_list_tools" => "mcp.list_tools",
+        "tamma_mcp_call" => "mcp.call",
         "tamma_request_secret" => "orc.agent.secret.request",
         "tamma_store_secret" => "orc.agent.secret.store_to",
         _ => panic!("new tool {name} needs a routing expectation"),
@@ -72,14 +75,15 @@ fn every_advertised_tool_routes_its_arguments_and_rejects_invalid_inputs() {
         .handle(json!({"id":1,"method":"tools/list"}))
         .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 39);
+    assert_eq!(tools.len(), 42);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
-        // Only the Juice tools leave this computer, and only one of them deletes for good.
+        // Only the Juice tools and a call to an added MCP server may leave this computer, and
+        // only one of them deletes for good.
         let hints = &tool["annotations"];
         assert_eq!(
             hints["openWorldHint"],
-            name.starts_with("tamma_juice_"),
+            name.starts_with("tamma_juice_") || name == "tamma_mcp_call",
             "{name}"
         );
         assert_eq!(
@@ -99,6 +103,7 @@ fn every_advertised_tool_routes_its_arguments_and_rejects_invalid_inputs() {
                 "boolean" => json!(false),
                 "integer" => spec["maximum"].clone(),
                 "array" => json!([{"text":"Proceed","recommended":true}]),
+                "object" => json!({"text": "fixture"}),
                 other => panic!("unhandled schema type {other}"),
             };
         }

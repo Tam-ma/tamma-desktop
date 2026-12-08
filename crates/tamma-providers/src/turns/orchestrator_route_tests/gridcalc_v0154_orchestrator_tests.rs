@@ -424,8 +424,8 @@ fn a_read_only_steps_project_write_is_not_judged() {
 
 /// One project's remembered decisions, in memory, counting lookups.
 #[derive(Debug, Default)]
-struct Kept {
-    rows: Mutex<Vec<(String, MemorySource, MemoryDecision)>>,
+pub(super) struct Kept {
+    pub(super) rows: Mutex<Vec<(String, MemorySource, MemoryDecision)>>,
 }
 
 impl ApprovalMemorySource for Kept {

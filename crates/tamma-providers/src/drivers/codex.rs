@@ -2112,6 +2112,10 @@ pub(crate) fn model_options(model: &str) -> Vec<ModelOption> {
 }
 
 impl ProviderDriver for CodexDriver {
+    fn mcp_access(&self) -> crate::driver::McpAccess {
+        crate::driver::McpAccess::HarnessConfig
+    }
+
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut caps = match CodexTransport::from_config(&ctx.instance.config) {
             Ok(CodexTransport::Exec) => {

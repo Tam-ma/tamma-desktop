@@ -824,7 +824,9 @@ fn a_tool_name_from_another_harness_asks() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // The tools a Pi dialog title named that ran unasked before this was per harness.
+    // The tools a Pi dialog title named that ran unasked before this was per harness. (An
+    // `mcp__<server>__<tool>` name is Pi's own now: Tamma's Pi extension registers MCP
+    // tools under it.)
     for name in [
         "Task",
         "TodoWrite",
@@ -833,7 +835,6 @@ fn a_tool_name_from_another_harness_asks() {
         "KillShell",
         "Read",
         "Bash",
-        "mcp__tamma__tamma_ask_orchestrator",
     ] {
         let q = tool(
             "pi",
@@ -2357,4 +2358,145 @@ fn the_gate_and_the_matcher_read_a_pattern_part_alike() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Each of Tamma's own MCP tools, named as `set`'s harness names it, or `None` for a harness
+/// whose requests cannot name it in a form Tamma trusts. The match is exhaustive, so a new
+/// harness has to say how it names them.
+fn tamma_tool_as(set: Option<ToolSet>, tool: &str) -> Option<String> {
+    match set {
+        // The gate's own shape, as the HTTP API driver asks.
+        None | Some(ToolSet::Claude) | Some(ToolSet::Pi) => Some(format!("mcp__tamma__{tool}")),
+        Some(ToolSet::Codex) => Some(format!("mcp:tamma/{tool}")),
+        // `<server>_<tool>` on the per-thread server `tamma-mcp-<thread>`.
+        Some(ToolSet::OpenCode) => Some(format!("tamma-mcp-wf-1_x_{tool}")),
+        // An ACP agent names a tool only by a kind (`other` for an MCP tool) and a free-text
+        // title the agent writes; neither can say a request is Tamma's own tool.
+        Some(ToolSet::Acp) => None,
+    }
+}
+
+const EVERY_TOOL_SET: [Option<ToolSet>; 6] = [
+    None,
+    Some(ToolSet::Claude),
+    Some(ToolSet::Codex),
+    Some(ToolSet::OpenCode),
+    Some(ToolSet::Pi),
+    Some(ToolSet::Acp),
+];
+
+#[test]
+fn tammas_own_mcp_tools_run_at_level_0_in_every_harness() {
+    let run = Run {
+        policy: ReadPolicy {
+            dial: 0,
+            ..Default::default()
+        },
+        ..Run::new()
+    };
+    let expected = [
+        ("tamma_mcp_list_servers", "mcp.servers.read"),
+        ("tamma_mcp_list_tools", "mcp.servers.read"),
+        ("tamma_mcp_call", "mcp.servers.call"),
+    ];
+    assert_eq!(
+        expected.map(|(t, _)| t).as_slice(),
+        TAMMA_MCP_TOOLS,
+        "every tool of Tamma's server is checked"
+    );
+    for set in EVERY_TOOL_SET {
+        for (tool, action) in expected {
+            let input = json!({"server": "github", "tool": "list_issues", "arguments": {}});
+            let Some(name) = tamma_tool_as(set, tool) else {
+                let acp = ApprovalRequest {
+                    tool_set: set,
+                    ..req(&acp_tool_name(Some("other"), Some(tool)), input)
+                };
+                assert_eq!(resolve(&acp), ToolAction::Own(Own::Unknown));
+                continue;
+            };
+            let q = ApprovalRequest {
+                tool_set: set,
+                ..req(&name, input)
+            };
+            match resolve(&q) {
+                ToolAction::Request(r) => {
+                    assert_eq!(
+                        r.tool_name,
+                        format!("mcp__tamma__{tool}"),
+                        "{set:?} `{name}`"
+                    );
+                }
+                other => panic!("{set:?} `{name}` resolves to {other:?}"),
+            }
+            let d = run
+                .policy
+                .classify_decision("p", "r", Some(run.dir.path()), &q);
+            assert_eq!(d.action.primary.action_id, action, "{set:?} `{name}`");
+            assert_eq!(d.action.primary.level, Some(0), "{set:?} `{name}`");
+            assert!(!d.action.primary.force_human, "{set:?} `{name}`");
+            assert_eq!(
+                run.decide(&q),
+                (true, action.to_owned()),
+                "{set:?} `{name}`"
+            );
+        }
+    }
+}
+
+/// Only Tamma's own per-thread server is read as Tamma's: another server's tool of the same
+/// name, a server whose name only starts like it, or a name with a part around it is not.
+#[test]
+fn opencode_reads_only_tammas_own_server_as_tamma() {
+    for name in [
+        "tamma-mcp-wf-1_tamma_mcp_call",
+        "tamma-mcp-a_b_tamma_mcp_list_tools",
+    ] {
+        let q = tool("opencode", name, json!({}));
+        let ToolAction::Request(r) = resolve(&q) else {
+            panic!("`{name}` is Tamma's own tool");
+        };
+        assert!(r.tool_name.starts_with("mcp__tamma__tamma_mcp_"), "{name}");
+    }
+    for name in [
+        "github-wf-1_tamma_mcp_call",
+        "tamma-wf-1_tamma_mcp_call",
+        "tamma-mcp-_tamma_mcp_call",
+        "tamma-mcp-wf-1_tamma_mcp_callx",
+        "tamma-mcp-wf-1_tamma_mcp_delete",
+        "tamma-mcp-wf.1_tamma_mcp_call",
+        "tamma-mcp-wf-1tamma_mcp_call",
+        "mcp__tamma__tamma_mcp_call",
+        "xtamma-mcp-wf-1_tamma_mcp_call",
+    ] {
+        let q = tool("opencode", name, json!({}));
+        assert_eq!(resolve(&q), ToolAction::Own(Own::Unknown), "{name}");
+    }
+    let long = format!("tamma-mcp-{}_tamma_mcp_call", "a".repeat(41));
+    assert_eq!(
+        resolve(&tool("opencode", &long, json!({}))),
+        ToolAction::Own(Own::Unknown)
+    );
+}
+
+/// Codex names an MCP tool call `mcp:<server>/<tool>`; it is judged as the server's tool, and
+/// a server name that is no plain name is not placed.
+#[test]
+fn codex_mcp_calls_are_judged_as_the_servers_tool() {
+    let q = tool("codex", "mcp:github/list_issues", json!({}));
+    let ToolAction::Request(r) = resolve(&q) else {
+        panic!("a Codex MCP call is a request");
+    };
+    assert_eq!(r.tool_name, "mcp__github__list_issues");
+    for name in ["mcp:?/?", "mcp:a__b/c", "mcp:github/", "mcp:github"] {
+        let q = tool("codex", name, json!({}));
+        let action = resolve(&q);
+        assert!(
+            matches!(
+                action,
+                ToolAction::Own(Own::Unseen(_)) | ToolAction::Own(Own::Unknown)
+            ),
+            "{name}: {action:?}"
+        );
+    }
 }

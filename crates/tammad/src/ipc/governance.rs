@@ -239,6 +239,10 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // The Juice sign-in is the person's: an agent never connects, disconnects or reads
         // how the sign-in stands. Agents reach Juice only through the governed designer tools.
         m if m.starts_with("connector.juice.") => Some("manage the Juice sign-in"),
+        // The MCP servers the person adds hold commands, addresses and keys: only the person
+        // sees (even masked) or changes them, from Tamma Desktop. Agents reach the servers
+        // only through Tamma's `tamma` tools, each call decided by the turn's approvals.
+        m if super::mcp::is_management(m) => Some("manage MCP servers"),
         "brain.workflow_consent" => Some("grant cloud workflow consent"),
         "secret.request.list" | "secret.request.answer" => Some("see or answer secret requests"),
         // A connector sign-in probes the host the call names with the credential at once: a
@@ -1028,6 +1032,26 @@ mod tests {
     }
 
     #[test]
+    fn only_desktop_manages_mcp_servers_and_agents_reach_them_through_tammas_tools() {
+        for method in [
+            "mcp.servers.list",
+            "mcp.servers.add",
+            "mcp.servers.oauth.start",
+        ] {
+            assert_eq!(
+                required_action(method, None),
+                Some("manage MCP servers"),
+                "{method}"
+            );
+        }
+        // Agents list and call added servers through Tamma's `tamma` server: each call is
+        // decided by the calling turn's approvals, not by the person's session.
+        for method in ["mcp.list_servers", "mcp.list_tools", "mcp.call"] {
+            assert!(required_action(method, None).is_none(), "{method}");
+        }
+    }
+
+    #[test]
     fn required_action_covers_all_governance_and_terminal_mutations() {
         // The repository check changes files and names them: agents and callers without the
         // app's session are refused.
@@ -1043,6 +1067,15 @@ mod tests {
             "governance.dial.set",
             "governance.environments.set",
             "governance.tutorial.complete",
+            "mcp.servers.list",
+            "mcp.servers.add",
+            "mcp.servers.update",
+            "mcp.servers.remove",
+            "mcp.servers.set_enabled",
+            "mcp.servers.import",
+            "mcp.servers.oauth.start",
+            "mcp.servers.oauth.cancel",
+            "mcp.servers.oauth.disconnect",
             "task.respond",
             "orc.approve_start",
             "orc.dismiss_start",
