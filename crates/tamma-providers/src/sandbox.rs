@@ -259,39 +259,36 @@ impl CommandSandbox {
             };
             let id = random_hex(16)?;
             let seen_nonce = random_hex(32)?;
-            let config_path = launchers_dir.join(format!("{id}.json"));
-            let script_path = launchers_dir.join(format!("{id}.sh"));
-            let failure_marker = launchers_dir.join(format!("{id}.failed"));
-            let seen_marker = launchers_dir.join(format!("{id}.seen"));
-            let pgids_dir = launchers_dir.join(format!("{id}.pgids"));
-            // Claude Code's own temp folder (`CLAUDE_CODE_TMPDIR`): under the state root, so no
-            // confined command can read or write it. The launcher writes the cwd file there.
-            let claude_tmpdir = launchers_dir.join(format!("{id}.tmp"));
+            // The guard owns every per-turn path from the start: if any step below fails, its
+            // `Drop` removes whatever was already created.
+            let mut guard = LauncherGuard {
+                script_path: launchers_dir.join(format!("{id}.sh")),
+                config_path: launchers_dir.join(format!("{id}.json")),
+                failure_marker: launchers_dir.join(format!("{id}.failed")),
+                failure_marker_id: MarkerIdentity { dev: 0, ino: 0 },
+                seen_marker: launchers_dir.join(format!("{id}.seen")),
+                seen_marker_id: MarkerIdentity { dev: 0, ino: 0 },
+                seen_nonce,
+                pgids_dir: launchers_dir.join(format!("{id}.pgids")),
+                scratch: policy.scratch().to_path_buf(),
+                // Claude Code's own temp folder (`CLAUDE_CODE_TMPDIR`): under the state root, so
+                // no confined command can read or write it. The launcher writes the cwd file there.
+                claude_tmpdir: launchers_dir.join(format!("{id}.tmp")),
+                local_servers,
+                local_servers_unavailable,
+                _tamma_ports: tamma_ports,
+                _network: network,
+            };
 
             // Pre-create both the failure marker and the wrapper-seen marker as empty owner-only
             // (`0o600`) files and capture their exact `(dev, ino)` identities so both controller
             // and launcher verify the exact file inodes without following symlinks or blocking.
-            let marker_meta = write_private_file(&failure_marker, b"", 0o600)?;
-            let failure_marker_id = marker_identity(&marker_meta);
-            let seen_meta = match write_private_file(&seen_marker, b"", 0o600) {
-                Ok(m) => m,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&failure_marker);
-                    return Err(e);
-                }
-            };
-            let seen_marker_id = marker_identity(&seen_meta);
-            if let Err(e) = ensure_private_dir(&pgids_dir) {
-                let _ = std::fs::remove_file(&failure_marker);
-                let _ = std::fs::remove_file(&seen_marker);
-                return Err(e);
-            }
-            if let Err(e) = create_private_dir_new(&claude_tmpdir) {
-                let _ = std::fs::remove_file(&failure_marker);
-                let _ = std::fs::remove_file(&seen_marker);
-                let _ = std::fs::remove_dir_all(&pgids_dir);
-                return Err(e);
-            }
+            let marker_meta = write_private_file(&guard.failure_marker, b"", 0o600)?;
+            guard.failure_marker_id = marker_identity(&marker_meta);
+            let seen_meta = write_private_file(&guard.seen_marker, b"", 0o600)?;
+            guard.seen_marker_id = marker_identity(&seen_meta);
+            ensure_private_dir(&guard.pgids_dir)?;
+            create_private_dir_new(&guard.claude_tmpdir)?;
 
             let cfg = LauncherConfig {
                 probe: self.probe.clone(),
@@ -300,13 +297,13 @@ impl CommandSandbox {
                 run_root: policy.run_root().to_path_buf(),
                 scratch: policy.scratch().to_path_buf(),
                 read_only: read_only.to_vec(),
-                failure_marker: failure_marker.clone(),
-                failure_marker_id,
-                seen_marker: seen_marker.clone(),
-                seen_marker_id,
-                seen_nonce: seen_nonce.clone(),
-                pgids_dir: pgids_dir.clone(),
-                claude_tmpdir: Some(claude_tmpdir.clone()),
+                failure_marker: guard.failure_marker.clone(),
+                failure_marker_id: guard.failure_marker_id,
+                seen_marker: guard.seen_marker.clone(),
+                seen_marker_id: guard.seen_marker_id,
+                seen_nonce: guard.seen_nonce.clone(),
+                pgids_dir: guard.pgids_dir.clone(),
+                claude_tmpdir: Some(guard.claude_tmpdir.clone()),
                 mcp_bypass,
                 network: match local_servers {
                     LocalServers::Off => CommandNetwork::Off,
@@ -319,13 +316,7 @@ impl CommandSandbox {
             };
             let cfg_bytes =
                 serde_json::to_vec(&cfg).map_err(|_| Unavailable::PolicyNotExpressible)?;
-            if let Err(e) = write_private_file(&config_path, &cfg_bytes, 0o600) {
-                let _ = std::fs::remove_file(&failure_marker);
-                let _ = std::fs::remove_file(&seen_marker);
-                let _ = std::fs::remove_dir_all(&pgids_dir);
-                let _ = std::fs::remove_dir_all(&claude_tmpdir);
-                return Err(e);
-            }
+            write_private_file(&guard.config_path, &cfg_bytes, 0o600)?;
 
             let probe_s = single_quote(
                 self.probe
@@ -333,44 +324,24 @@ impl CommandSandbox {
                     .ok_or(Unavailable::PolicyNotExpressible)?,
             )?;
             let cfg_s = single_quote(
-                config_path
+                guard
+                    .config_path
                     .to_str()
                     .ok_or(Unavailable::PolicyNotExpressible)?,
             )?;
             let fail_s = single_quote(
-                failure_marker
+                guard
+                    .failure_marker
                     .to_str()
                     .ok_or(Unavailable::PolicyNotExpressible)?,
             )?;
-            let fail_dev = failure_marker_id.dev;
-            let fail_ino = failure_marker_id.ino;
+            let fail_dev = guard.failure_marker_id.dev;
+            let fail_ino = guard.failure_marker_id.ino;
             let script = format!(
                 "#!/bin/sh\nexec {probe_s} {EXEC_MARKER} --config {cfg_s} --failure-marker {fail_s} --failure-marker-dev {fail_dev} --failure-marker-ino {fail_ino} -- \"$@\"\n"
             );
-            if let Err(e) = write_private_file(&script_path, script.as_bytes(), 0o700) {
-                let _ = std::fs::remove_file(&config_path);
-                let _ = std::fs::remove_file(&failure_marker);
-                let _ = std::fs::remove_file(&seen_marker);
-                let _ = std::fs::remove_dir_all(&pgids_dir);
-                let _ = std::fs::remove_dir_all(&claude_tmpdir);
-                return Err(e);
-            }
-            Ok(LauncherGuard {
-                script_path,
-                config_path,
-                failure_marker,
-                failure_marker_id,
-                seen_marker,
-                seen_marker_id,
-                seen_nonce,
-                pgids_dir,
-                scratch: policy.scratch().to_path_buf(),
-                claude_tmpdir,
-                local_servers,
-                local_servers_unavailable,
-                _tamma_ports: tamma_ports,
-                _network: network,
-            })
+            write_private_file(&guard.script_path, script.as_bytes(), 0o700)?;
+            Ok(guard)
         }
     }
 }
