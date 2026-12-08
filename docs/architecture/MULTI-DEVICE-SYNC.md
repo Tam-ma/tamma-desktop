@@ -71,7 +71,7 @@ Gaps:
 - **The relay** isn't behind the gateway and doesn't know seats.
 - **Files:** there is no remote file read, only `diff.read`.
 - **Adding a project** (#287) runs in the Desktop shell process.
-- **The OS computer name leaks.** `device.list` (`hostName`) and `peer_connect` send it through `computer_name()` in `tamma-saqr/src/util.rs`. This design uses the paired label instead.
+- **The OS computer name no longer leaks.** `device.list` (`hostName`) and `peer_connect` send the person's `remote.host_label`, or "This computer"; `computer_name()` is gone (#294).
 - **Bugs.** Bugs in code that already exists are listed on their own in §14, so they can be fixed separately.
 
 ## 4. Architecture: remote client inside `tammad`
@@ -1009,7 +1009,7 @@ These exist today, independent of this design. Each can be filed and fixed on it
 | `Saqr::commit` holds the `saqr.sqlite` connection lock across `executor.execute()`, so a slow remote command blocks revoke, pairing and every other session | `crates/tamma-saqr/src/service.rs` (`commit`) | Release before execute, with an in-flight table (§9.1) |
 | Saqr receipts have no request digest. A reused `command_id` with a different body silently returns the first receipt. | `crates/tamma-saqr/src/store.rs` (`receipts`), `service.rs` | Add `request_digest`; refuse a mismatch (§9.2) |
 | Revoke drops the in-memory session but leaves an open LAN or relay socket up until its next frame. The relay `allowlist.revoke` is only returned in a purge plan. | `crates/tamma-saqr/src/service.rs` (revoke), `gateway/` | Cancel token per socket; push `allowlist.revoke` at once (§9.3) |
-| The OS computer name is sent to paired devices (`hostName` in `device.list`, and the label in `peer_connect`) | `crates/tamma-saqr/src/util.rs` (`computer_name`), `service.rs`, `crates/tammad/src/ipc/saqr.rs` | Use the paired label |
+| ~~The OS computer name is sent to paired devices (`hostName` in `device.list`, and the label in `peer_connect`)~~ Fixed (#294) | `crates/tamma-saqr/src/util.rs` (`host_label`), `service.rs`, `crates/tammad/src/ipc/saqr.rs` | The person's `remote.host_label`, else "This computer" |
 | Respond paths record `answered_by: "person"` with no computer, and thread approvals record no `answered_by` at all | `tamma-workflows` requirements and devruns drivers, `tamma-threads` approvals | §5.2 |
 | `devruns_resume` never calls `/workflows/active`, so server-side dev runs aren't reconciled after a restart | `crates/tamma-workflows/src/devruns/driver.rs` | Call it, as `requirements_resume` does |
 | Log redaction doesn't remove emails or home-folder paths | `crates/tamma-core/src/redact.rs` | P-b |

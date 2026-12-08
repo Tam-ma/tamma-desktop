@@ -398,6 +398,9 @@ const RETRY_SCOPE: &str = "requirements.retry";
 /// requirements run): the document's own copy is cleared once the writer applies it, but the
 /// change stays part of the request, and its asked items.
 const CHANGES_SCOPE: &str = "requirements.changes";
+/// How many times a run's approval was answered with its late messages (see
+/// [`MAX_LATE_CHANGES`]).
+const LATE_SCOPE: &str = "requirements.late";
 
 /// The changes the person asked for at approval of requirements run `run_id`, oldest first.
 fn changes(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
@@ -530,7 +533,7 @@ fn asked_sources(
             text: data.request.clone(),
         });
     }
-    for round in &data.answers {
+    for (n, round) in data.answers.iter().enumerate() {
         for a in &round.answers {
             out.push(Source {
                 id: format!("{}:{}", row.run_id, a.question_id),
@@ -539,8 +542,13 @@ fn asked_sources(
             });
         }
         if let Some(note) = &round.note {
+            // Several busy notes can share a round: each keeps its own id.
             out.push(Source {
-                id: format!("{}:r{}:note", row.run_id, round.round),
+                id: if round.busy {
+                    format!("{}:r{}:note{n}", row.run_id, round.round)
+                } else {
+                    format!("{}:r{}:note", row.run_id, round.round)
+                },
                 kind: SourceKind::Answer,
                 text: note.clone(),
             });
@@ -621,7 +629,8 @@ pub(crate) fn approved_requirements(
                 .find(|a| a.question_id == question.id)
                 .map(|a| a.answer.as_str())
                 .filter(|text| !text.trim().is_empty())
-                .or(round.note.as_deref())
+                // A busy note informs the document but settles no question of its round.
+                .or(round.round_reply())
                 .map(str::trim)
                 .filter(|t| !t.is_empty());
             if let Some(answer) = answer {
@@ -842,6 +851,7 @@ impl Workflows {
 
     fn requirements_pass(&self, run_id: &str) -> Result<String> {
         let mut consecutive_stage_failures = 0u32;
+        let mut write_reruns = 0u32;
         loop {
             let row = self.read(|c| store::load(c, run_id))?;
             if row.status != status::ACTIVE {
@@ -865,9 +875,13 @@ impl Workflows {
                 phase::STEP => {
                     let receipt: ReqReceipt = match &row.pending_receipt {
                         Some(sent) => serde_json::from_str(sent)?,
-                        None => match self.requirements_run_stage(&row) {
-                            Ok(Some(r)) => r,
-                            Ok(None) => continue,
+                        None => match self.requirements_run_stage(&row, write_reruns) {
+                            Ok(StageRun::Receipt(r)) => r,
+                            Ok(StageRun::Moved) => continue,
+                            Ok(StageRun::Again) => {
+                                write_reruns += 1;
+                                continue;
+                            }
                             Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => {
                                 return Ok(row.status);
                             }
@@ -948,8 +962,13 @@ impl Workflows {
     }
 
     /// Runs the current stage here and records its receipt before it is sent, so a retry
-    /// sends the same receipt. `None`: the run moved meanwhile.
-    fn requirements_run_stage(&self, row: &RequirementsRunRow) -> Result<Option<ReqReceipt>> {
+    /// sends the same receipt. A document written while the person's answers grew is written
+    /// again with all of them (`Again`, at most [`MAX_WRITE_RERUNS`] times per drive).
+    fn requirements_run_stage(
+        &self,
+        row: &RequirementsRunRow,
+        write_reruns: u32,
+    ) -> Result<StageRun> {
         let data = self.read(|c| store::data(c, &row.run_id))?;
         let work = match row.work_workflow_id.as_deref() {
             Some(id) => self.read(|c| load_workflow(c, id)).ok(),
@@ -1115,9 +1134,25 @@ impl Workflows {
                 || r.step_seq != row.step_seq
                 || r.pending_receipt.is_some()
             {
-                return Ok(None);
+                return Ok(StageRun::Moved);
             }
             let mut d = store::data(tx, &row.run_id)?;
+            if row.stage == WRITE && out.document.is_some() {
+                // Answers the person gave while the writer worked (busy notes) are in the
+                // document before the person sees it.
+                let seen = data.answers.len().min(d.answers.len());
+                if d.answers.len() > seen {
+                    if write_reruns < MAX_WRITE_RERUNS {
+                        return Ok(StageRun::Again);
+                    }
+                    for round in &mut d.answers[seen..] {
+                        round.unwritten = true;
+                    }
+                }
+                for round in &mut d.answers[..seen] {
+                    round.unwritten = false;
+                }
+            }
             if let Some(seeds) = &out.seeds {
                 d.seeds.clone_from(seeds);
             }
@@ -1181,7 +1216,7 @@ impl Workflows {
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
             store::save_data(tx, &row.run_id, &d)?;
-            Ok(Some(receipt))
+            Ok(StageRun::Receipt(receipt))
         })
     }
 
@@ -1288,13 +1323,33 @@ impl Workflows {
                             .document
                             .as_deref()
                             .is_some_and(|d| !stages::open_points(d).is_empty());
-                    let automated = row.engine == "local"
+                    // A message the person routed as an answer after the document was written:
+                    // the document is written again with it, never shown without it.
+                    // At most MAX_LATE_CHANGES times per run; after that the person sees the
+                    // document, told that a message may be missing from it.
+                    let unwritten = fresh
+                        && row.stage == APPROVE
+                        && data.answers.iter().any(|r| r.unwritten);
+                    let late_used = if unwritten {
+                        crate::inputs::kept(tx, LATE_SCOPE, run_id)?
+                            .and_then(|v| v["count"].as_u64())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let late = unwritten && late_used < u64::from(MAX_LATE_CHANGES);
+                    let automated = !unwritten
+                        && row.engine == "local"
                         && row.stage == APPROVE
                         && !on_assumptions
                         && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?.automated;
                     if fresh {
-                        event(tx, "REQUIREMENTS.RUN.WAITING", &row, json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated}))?;
-                        let note = if row.stage == ASK {
+                        event(tx, "REQUIREMENTS.RUN.WAITING", &row, json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated || late}))?;
+                        let note = if late {
+                            "Your message arrived after Tamma wrote the requirements; Tamma writes them again with it.".into()
+                        } else if unwritten {
+                            "Tamma wrote the requirements, but a message you sent while it wrote them may be missing. Check them, then approve the requirements or ask for a change.".into()
+                        } else if row.stage == ASK {
                             if questions == 1 {
                                 format!("Tamma has a question before planning (round {}).", row.round)
                             } else {
@@ -1308,6 +1363,29 @@ impl Workflows {
                             "Tamma wrote the requirements. Approve them or ask for a change.".into()
                         };
                         thread_note(tx, &row, &note, &now)?;
+                    }
+                    if unwritten {
+                        // The late messages, as the change the writer applies.
+                        let notes: Vec<String> = data
+                            .answers
+                            .iter_mut()
+                            .filter_map(|r| std::mem::take(&mut r.unwritten).then(|| r.note.clone()).flatten())
+                            .collect();
+                        if late {
+                            crate::inputs::keep(tx, LATE_SCOPE, run_id, &json!({"count": late_used + 1}))?;
+                            let change = match data.change_request.take() {
+                                Some(c) if !c.trim().is_empty() => format!("{c}\n{}", notes.join("\n")),
+                                _ => notes.join("\n"),
+                            };
+                            data.change_request = Some(clip(&change, MAX_ANSWER_CHARS));
+                            row.phase = phase::RESPOND.into();
+                            row.pending_choice = Some(policy::CHOICE_CHANGE.into());
+                            row.choice_at_ms = Some(now_ms);
+                            // Nobody clicked the approval card: no person's wait to count, and
+                            // no computer answered it.
+                            row.answered_on_device_id = None;
+                            event(tx, "REQUIREMENTS.RUN.ANSWERED", &row, json!({"waitId": wait_id, "choice": policy::CHOICE_CHANGE, "answeredBy": "late_answer", "answers": 0, "late": true}))?;
+                        }
                     }
                     if automated {
                         row.phase = phase::RESPOND.into();
@@ -1687,6 +1765,7 @@ impl Workflows {
                     round: row.round,
                     answers,
                     note,
+                    ..AnswerRound::default()
                 });
             }
             if choice == policy::CHOICE_CHANGE {
@@ -2255,65 +2334,99 @@ impl Workflows {
         principal: &str,
     ) -> Result<()> {
         let clipped = clip(text, MAX_ANSWER_CHARS);
-        let at_wait = row.status == status::ACTIVE && row.phase == phase::HUMAN;
-        if let (true, Some(wait)) = (at_wait, row.wait.as_ref()) {
-            let approve = row.stage == APPROVE;
-            let answered = self.requirements_answer(
-                &row.run_id,
-                &wait.wait_id,
-                AnswerInput {
-                    choice: if approve {
-                        policy::CHOICE_CHANGE
-                    } else {
-                        policy::CHOICE_ANSWER
+        let mut row = row.clone();
+        // The run can reach a wait between a look and the transaction: the message then
+        // answers that wait (looked at again), never joins answers the waiting document lacks.
+        for _ in 0..MAX_ROUTE_ATTEMPTS {
+            let at_wait = row.status == status::ACTIVE && row.phase == phase::HUMAN;
+            if let (true, Some(wait)) = (at_wait, row.wait.as_ref()) {
+                let approve = row.stage == APPROVE;
+                let answered = self.requirements_answer(
+                    &row.run_id,
+                    &wait.wait_id,
+                    AnswerInput {
+                        choice: if approve {
+                            policy::CHOICE_CHANGE
+                        } else {
+                            policy::CHOICE_ANSWER
+                        },
+                        answers: Vec::new(),
+                        note: (!approve).then(|| clipped.clone()),
+                        change: approve.then(|| clipped.clone()),
+                        by: "person",
+                        on_device: self.device_of(principal),
+                        command_id: Some(message_id),
+                        held: Some(message_id),
+                        receipt: None,
                     },
-                    answers: Vec::new(),
-                    note: (!approve).then(|| clipped.clone()),
-                    change: approve.then(|| clipped.clone()),
-                    by: "person",
-                    on_device: self.device_of(principal),
-                    command_id: Some(message_id),
-                    held: Some(message_id),
-                    receipt: None,
-                },
-            );
-            match answered {
-                Ok(_) => {
-                    self.kick_requirements(&row.run_id);
-                    return Ok(());
+                );
+                match answered {
+                    Ok(_) => {
+                        self.kick_requirements(&row.run_id);
+                        return Ok(());
+                    }
+                    // The run moved on meanwhile: it is no longer waiting, record it below.
+                    Err(e) if e.code == tamma_core::ErrorCode::Conflict => {}
+                    Err(e) => return Err(e),
                 }
-                // The run moved on meanwhile: it is no longer waiting, record it below.
-                Err(e) if e.code == tamma_core::ErrorCode::Conflict => {}
-                Err(e) => return Err(e),
+            }
+            #[cfg(feature = "test-fixtures")]
+            test_hooks::before_busy_route(&row.run_id);
+            let now_ms = self.now_ms();
+            let routed = self.tx(|tx| {
+                let mut row = store::load(tx, &row.run_id)?;
+                if row.status != status::ACTIVE {
+                    return Err(WorkflowError::conflict(
+                        "Tamma is no longer waiting for this answer.",
+                    ));
+                }
+                if row.phase == phase::HUMAN && row.wait.is_some() {
+                    return Ok(Some(row));
+                }
+                // The approval is on its way: the run ends with the approved document, so the
+                // message stays held for the person to send again.
+                if row.phase == phase::RESPOND
+                    && row.stage == APPROVE
+                    && row.pending_choice.as_deref() == Some(policy::CHOICE_APPROVE)
+                {
+                    return Err(WorkflowError::conflict(
+                        "The requirements are being approved. Your message is kept; send it as a change once they are.",
+                    ));
+                }
+                let mut data = store::data(tx, &row.run_id)?;
+                if !take_held(&mut data, message_id) {
+                    return Err(held_gone());
+                }
+                // The document is written and on its way to approval: it is written again
+                // with this message before the person is asked to approve it.
+                let unwritten =
+                    row.phase == phase::STEP && row.stage == WRITE && row.pending_receipt.is_some();
+                data.answers.push(AnswerRound {
+                    round: row.round,
+                    answers: Vec::new(),
+                    note: Some(clipped.clone()),
+                    busy: true,
+                    unwritten,
+                });
+                row.updated_at_ms = now_ms;
+                store::save(tx, &row)?;
+                store::save_data(tx, &row.run_id, &data)?;
+                event(
+                    tx,
+                    "REQUIREMENTS.ROUTE.RESOLVED",
+                    &row,
+                    json!({"messageId": message_id, "route": "answer"}),
+                )?;
+                Ok(None)
+            })?;
+            match routed {
+                None => return Ok(()),
+                Some(fresh) => row = fresh,
             }
         }
-        let now_ms = self.now_ms();
-        self.tx(|tx| {
-            let mut row = store::load(tx, &row.run_id)?;
-            if row.status != status::ACTIVE {
-                return Err(WorkflowError::conflict(
-                    "Tamma is no longer waiting for this answer.",
-                ));
-            }
-            let mut data = store::data(tx, &row.run_id)?;
-            if !take_held(&mut data, message_id) {
-                return Err(held_gone());
-            }
-            data.answers.push(AnswerRound {
-                round: row.round,
-                answers: Vec::new(),
-                note: Some(clipped.clone()),
-            });
-            row.updated_at_ms = now_ms;
-            store::save(tx, &row)?;
-            store::save_data(tx, &row.run_id, &data)?;
-            event(
-                tx,
-                "REQUIREMENTS.ROUTE.RESOLVED",
-                &row,
-                json!({"messageId": message_id, "route": "answer"}),
-            )
-        })
+        Err(WorkflowError::conflict(
+            "Tamma's requirements run keeps moving. Send the answer again.",
+        ))
     }
 
     /// Drops a held chat message once it was handled as a new request, or dismissed, and says
@@ -2341,6 +2454,61 @@ impl Workflows {
     }
 }
 
+/// What running the current stage here gave.
+enum StageRun {
+    /// The receipt to send.
+    Receipt(ReqReceipt),
+    /// The run moved meanwhile: look at it again.
+    Moved,
+    /// The answers grew while the document was written: write it again.
+    Again,
+}
+
+/// How often a run's approval is answered on its own with messages that arrived after the
+/// document was written, so the document is written again with them.
+const MAX_LATE_CHANGES: u32 = 1;
+
+/// How often a held answer looks at the run again when it reached a wait meanwhile.
+const MAX_ROUTE_ATTEMPTS: u32 = 3;
+
+/// How often one drive writes the document again because the person's answers grew while it
+/// was being written (a flood of late messages cannot keep the writer busy forever; what is
+/// still unwritten after that is written again before approval).
+const MAX_WRITE_RERUNS: u32 = 2;
+
+/// Hooks the tests use to reproduce races (never built into the daemon or Desktop).
+#[cfg(feature = "test-fixtures")]
+pub mod test_hooks {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    static BEFORE_BUSY_ROUTE: Mutex<Option<HashMap<String, Hook>>> = Mutex::new(None);
+
+    /// Runs `hook` once, for run `run_id`, between a held answer's look at the run and the
+    /// transaction that records it while the run works.
+    pub fn set_before_busy_route(run_id: &str, hook: impl FnOnce() + Send + 'static) {
+        let mut hooks = BEFORE_BUSY_ROUTE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hooks
+            .get_or_insert_with(HashMap::new)
+            .insert(run_id.to_owned(), Box::new(hook));
+    }
+
+    pub(crate) fn before_busy_route(run_id: &str) {
+        let hook = BEFORE_BUSY_ROUTE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|h| h.remove(run_id));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 /// Removes held message `message_id` from the run's data; false when it is not held.
 fn take_held(data: &mut store::LocalData, message_id: &str) -> bool {
     let mut list = match data.held_message.take() {
@@ -2363,6 +2531,31 @@ pub(crate) fn open_thread_run(
     Ok(store::list(conn, Some(project), Some(thread), true, 1)?
         .into_iter()
         .next())
+}
+
+/// The stable code of a start refused because the thread has an open requirements run (#529).
+pub(crate) const REQUIREMENTS_OPEN_CODE: &str = "WORKFLOW.START.REQUIREMENTS_OPEN";
+
+/// What Tamma reads when it tries to start work while the thread's requirements run is open.
+pub(crate) const REQUIREMENTS_OPEN_REASON: &str = "Work is already being set up on this thread: its requirements run is still open, so no second flow starts beside it. Tell the person the open run goes on and takes their reply; if they want separate work, they can say it is a new request.";
+
+/// Refuses a start (with [`requirements_open_error`]) while `thread` has an open requirements
+/// run. Called in the transaction that would create the run or its card (#529).
+pub(crate) fn refuse_if_requirements_open(
+    conn: &Connection,
+    project: &str,
+    thread: &str,
+) -> Result<()> {
+    match open_thread_run(conn, project, thread)? {
+        Some(open) => Err(requirements_open_error(&open.run_id)),
+        None => Ok(()),
+    }
+}
+
+/// The refusal of a start while `run_id` is open on the thread.
+pub(crate) fn requirements_open_error(run_id: &str) -> WorkflowError {
+    WorkflowError::conflict(REQUIREMENTS_OPEN_REASON)
+        .with_data(json!({"code": REQUIREMENTS_OPEN_CODE, "requirements_run_id": run_id}))
 }
 
 /// Shows the questions in this computer's wording (the server holds a scrubbed copy).

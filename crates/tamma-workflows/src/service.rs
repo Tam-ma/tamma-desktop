@@ -1210,6 +1210,65 @@ mod tests {
         .unwrap();
     }
 
+    /// #529: a Tamma turn's own start re-checks the thread inside its start transaction, so
+    /// a requirements run opened after the turn's first check still refuses it, with nothing
+    /// written: no work row, no event, no second requirements run. Another thread, or an
+    /// ended run, does not refuse it.
+    #[test]
+    fn a_tamma_start_is_refused_in_its_transaction_while_the_thread_has_an_open_run() {
+        let (_dir, wf) = open_test_workflows();
+        // A real start that gathers requirements (no dry run).
+        let start = |thread: &str| {
+            serde_json::json!({"definition_id": "adl.plan", "project_id": "proj", "brief": "x",
+                "wait": false,
+                "requirements": {"origin": "chat", "request_id": "m-1", "thread_id": thread}})
+        };
+        let rows = |wf: &Workflows| -> (i64, i64, i64) {
+            wf.read(|c| {
+                let count = |table: &str| -> Result<i64> {
+                    Ok(c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
+                };
+                Ok((
+                    count("workflows")?,
+                    count("outbox")?,
+                    count("requirements_runs")?,
+                ))
+            })
+            .unwrap()
+        };
+        insert_requirements_run(&wf, "req-open", None, "active", "step", "step", None);
+        let before = rows(&wf);
+        for refused in [
+            wf.start_unless_requirements_open(start("orc:proj"), "local:test", "orc:proj"),
+            wf.workflow_start_unless_requirements_open(start("orc:proj"), "local:test", "orc:proj"),
+        ] {
+            let e = refused.unwrap_err();
+            assert_eq!(
+                e.stable_code(),
+                Some(crate::requirements::driver::REQUIREMENTS_OPEN_CODE)
+            );
+            assert_eq!(e.data.unwrap()["requirements_run_id"], "req-open");
+            assert_eq!(rows(&wf), before, "nothing written");
+        }
+
+        // Another thread's open run does not refuse it.
+        wf.start_unless_requirements_open(start("orc:other"), "local:test", "orc:other")
+            .unwrap();
+        assert_eq!(rows(&wf).0, before.0 + 1);
+        // Once the run ended, the thread's start goes through.
+        wf.tx(|tx| {
+            tx.execute(
+                "UPDATE requirements_runs SET status = 'completed' WHERE run_id = 'req-open'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        wf.start_unless_requirements_open(start("orc:proj"), "local:test", "orc:proj")
+            .unwrap();
+        assert_eq!(rows(&wf).0, before.0 + 2);
+    }
+
     #[test]
     fn running_workflow_count_includes_active_devrun_on_waiting_workflow() {
         let (_dir, wf) = open_test_workflows();

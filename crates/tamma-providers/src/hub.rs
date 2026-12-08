@@ -522,6 +522,22 @@ pub struct TurnPlace {
     pub live_turn_id: Option<String>,
 }
 
+/// The turn a handoff preview ([`ProviderHub::plan_handoff_for`]) is for: the same switches
+/// a [`TurnSpec`] makes about what its turn is handed.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HandoffStep {
+    /// The turn starts a fresh session (as [`TurnSpec::fresh_session`]).
+    #[serde(default)]
+    pub fresh_session: bool,
+    /// The step's stage (as [`TurnSpec::stage_id`]): a fresh step is handed only its own
+    /// stopped attempts.
+    #[serde(default)]
+    pub stage_id: Option<String>,
+    /// The turn is a review: it never carries the author's conversation.
+    #[serde(default)]
+    pub review: bool,
+}
+
 /// `provider.turn.run` params.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1634,6 +1650,34 @@ fn interruption_run(
 }
 
 /// What a handoff tells the account that continues an interrupted attempt (for the event).
+/// The account this turn's routing moved the work off, when it switched: the switch's own
+/// `from`, else (a first route that passed over a used-up account) the account the work left.
+/// `None` when the route was kept: the handoff then comes from the runs it carries.
+fn switched_from(e: &Episode, to: &Selection) -> Option<String> {
+    match &e.outcome {
+        Outcome::Switched(SwitchInfo {
+            from: Some(from), ..
+        }) => Some(from.instance_id.clone()),
+        Outcome::Switched(SwitchInfo {
+            from: None,
+            reason: None,
+            ..
+        }) => HubState::work_left(e, to).map(|d| d.instance_id.clone()),
+        _ => None,
+    }
+}
+
+/// The account that ran the newest run a handoff carries: the account the work comes from.
+/// The same account as the target is a routine turn handed its own history, not a switch.
+fn handed_from(lineage: &Lineage, covered: &[u64]) -> Option<String> {
+    lineage
+        .runs
+        .iter()
+        .rev()
+        .find(|r| covered.contains(&r.ordinal))
+        .map(|r| r.instance_id.clone())
+}
+
 fn continued_run(lineage: &Lineage, covered: &[u64]) -> Value {
     lineage
         .runs
@@ -3303,6 +3347,21 @@ impl HubState {
                             .exclusions
                             .iter()
                             .any(|e| matches!(e, Exclusion::OverThreshold { .. })),
+                        // An account too small for the prompt cannot run this turn: its
+                        // remaining quota does not keep a sibling that holds it out (#589).
+                        // Unless another of its own ranked models holds the prompt and may
+                        // take the turn: then the work stays on this account.
+                        too_small: curd
+                            .exclusions
+                            .iter()
+                            .any(|e| matches!(e, Exclusion::ContextTooSmall { .. }))
+                            && !plain.iter().any(|d| {
+                                d.position != cur.position
+                                    && d.instance_id.eq_ignore_ascii_case(&cur.instance_id)
+                                    && d.eligible
+                                    && (policy.mode != SwitchMode::AutoWithinTier
+                                        || d.tier == cur.tier)
+                            }),
                     }),
                 ),
                 None => plain.clone(),
@@ -7596,11 +7655,25 @@ impl ProviderHub {
 
     // ----------------------------------------------------------------- handoff (D3-5)
 
-    /// `provider.handoff.plan`: what a switch to `target` would inject (read-only).
+    /// `provider.handoff.plan`: what a switch to `target` would inject (read-only), for a turn
+    /// that continues the route's session.
     pub fn plan_handoff(
         &self,
         workflow_id: &str,
         target: &str,
+    ) -> Result<ContextHandoff, HubError> {
+        self.plan_handoff_for(workflow_id, target, &HandoffStep::default())
+    }
+
+    /// What a switch to `target` would inject into the next turn of `workflow_id` (read-only),
+    /// carried and left out exactly as that turn's run would: a fresh-session step (a workflow
+    /// step) is handed only its own stage's attempts stopped since the last finished run and
+    /// resumes no native session; a review is handed nothing.
+    pub fn plan_handoff_for(
+        &self,
+        workflow_id: &str,
+        target: &str,
+        step: &HandoffStep,
     ) -> Result<ContextHandoff, HubError> {
         let inst = {
             let inner = self.lock();
@@ -7609,12 +7682,21 @@ impl ProviderHub {
         let ctx = self.context(&inst)?;
         let caps = self.factory.driver(&inst).capabilities(&ctx);
         let inner = self.lock();
-        let lineage = inner
-            .state
-            .lineages
-            .get(workflow_id)
-            .cloned()
-            .unwrap_or_else(|| Lineage::new(workflow_id));
+        let lineage = if step.review {
+            Lineage::new(workflow_id)
+        } else {
+            let full = inner
+                .state
+                .lineages
+                .get(workflow_id)
+                .cloned()
+                .unwrap_or_else(|| Lineage::new(workflow_id));
+            if step.fresh_session {
+                full.pending_interruptions(step.stage_id.as_deref())
+            } else {
+                full
+            }
+        };
         Ok(lineage.plan(
             uuid::Uuid::now_v7().to_string(),
             inst.instance_id.as_str(),
@@ -8190,6 +8272,8 @@ impl ProviderHub {
                                 "checkpointId": shown.checkpoint_id, "resumesNativeThread": shown.target_native_thread_id.is_some(),
                                 "summaryBytes": handoff.summary.len(), "generator": shown.generator,
                                 "continues": continues,
+                                "fromInstanceId": switched_from(&e, &selection)
+                                    .or_else(|| handed_from(&lineage, &shown.covered_runs)),
                             }),
                         )
                         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())

@@ -592,6 +592,188 @@ describe("live projection", () => {
     // The switch back is the Orchestrator's chat message now, never a banner.
     expect(fx.some((e) => e.type === "notice")).toBe(false);
   });
+
+  it("records a quota failover once from FELL_BACK, TRIGGERED and EXHAUSTED, marks its handoff, and shows no banner", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.QUOTA.UPDATED", { accountId: "claude", provider: "Claude", account: "Max", status: "active", live: { pct: 99 } }),
+        ev("PROVIDER.QUOTA.UPDATED", { accountId: "codex", provider: "OpenAI", account: "Pro", status: "standby", live: { pct: 10 } }),
+      ],
+      false,
+      fx,
+    );
+    // What the hub records for one `SwitchReason::Exhausted` switch, in its order.
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.FAILOVER.TRIGGERED", { workflowId: "w1", task: "D5-2", from: "claude", to: "codex", cause: "exhausted" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", role: "implementer", mode: "automatic", fromAccountId: "claude", fromModel: "opus", fromReason: "out_of_usage", toAccountId: "codex", toModel: "gpt", toPosition: 1, window: "session", resetsAt: null }),
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "claude", status: "exhausted", to: "codex", task: "D5-2", workflowId: "w1" }),
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", handoffId: "h1", targetInstanceId: "codex", fromInstanceId: "claude", strategy: "summary", coveredRuns: [1], throughOrdinal: 1, summaryBytes: 120, generator: "deterministic" }),
+      ],
+      false,
+      fx,
+    );
+    expect(s.failover).toHaveLength(1);
+    expect(s.failover[0]).toMatchObject({ from: "claude", to: "codex", reason: "exhausted", task: "D5-2", workflowId: "w1", carried: true });
+    expect(s.accounts.find((a) => a.id === "claude")?.status).toBe("exhausted");
+    expect(s.accounts.find((a) => a.id === "codex")?.status).toBe("active");
+    expect(s.quota.provider).toBe("OpenAI");
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+
+    // The same switch delivered again under later sequence numbers (same event ids) adds
+    // nothing: the projection itself, not the sequence check, keeps it one entry.
+    const again = live();
+    const replay = [
+      ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w2", mode: "automatic", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+      ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "claude", to: "codex", workflowId: "w2" }),
+    ];
+    applyStoredEvents(again, replay, false, fx);
+    expect(again.failover).toHaveLength(1);
+    applyStoredEvents(again, replay.map((e, i) => ({ ...e, seq: String(100 + i) })), false, fx);
+    expect(again.lastSeq).toBe("101");
+    expect(again.failover).toHaveLength(1);
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+  });
+
+  it("records a routing fallback, a nearly-used-up move and an accepted offer from FELL_BACK alone", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.QUOTA.UPDATED", { accountId: "claude", provider: "Claude", account: "Max", status: "active", live: { pct: 92 } }),
+        ev("PROVIDER.QUOTA.UPDATED", { accountId: "codex", provider: "OpenAI", account: "Pro", status: "standby", live: { pct: 10 } }),
+        // Nearly used up: the account still runs, so it is not marked out.
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", mode: "automatic", fromAccountId: "claude", fromReason: "nearly_used_up", toAccountId: "codex" }),
+      ],
+      false,
+      fx,
+    );
+    expect(s.failover.at(-1)).toMatchObject({ from: "claude", to: "codex", reason: "preemptive", workflowId: "w1" });
+    expect(s.accounts.find((a) => a.id === "claude")?.status).toBe("standby");
+    expect(s.accounts.find((a) => a.id === "codex")?.status).toBe("active");
+
+    // The person accepted the offered switch: a manual switch, one entry with its EXHAUSTED.
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w2", mode: "accepted", fromAccountId: "codex", fromReason: "out_of_usage", toAccountId: "claude" }),
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "codex", to: "claude", workflowId: "w2" }),
+      ],
+      false,
+      fx,
+    );
+    expect(s.failover).toHaveLength(2);
+    expect(s.failover.at(-1)).toMatchObject({ from: "codex", to: "claude", reason: "manual", workflowId: "w2" });
+    expect(s.accounts.find((a) => a.id === "codex")?.status).toBe("exhausted");
+
+    // Incomplete or self-referencing records are ignored; a handoff with no switch marks nothing.
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w3", fromAccountId: "claude" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w3", fromAccountId: "claude", toAccountId: "claude" }),
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w9", targetInstanceId: "gemini" }),
+      ],
+      false,
+      fx,
+    );
+    expect(s.failover).toHaveLength(2);
+    expect(s.failover.some((f) => f.carried)).toBe(false);
+    expect(fx.filter((e) => e.type === "notice")).toEqual([]);
+  });
+
+  it("keeps the specific reason when EXHAUSTED arrives before FELL_BACK", () => {
+    const s = live();
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "claude", to: "codex", workflowId: "w1" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", mode: "accepted", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "codex", to: "gemini", workflowId: "w2" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w2", mode: "automatic", fromAccountId: "codex", fromReason: "nearly_used_up", toAccountId: "gemini" }),
+        // Exhausted naming itself as where the work went is no switch.
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "gemini", to: "gemini", workflowId: "w3" }),
+      ],
+      false,
+      [],
+    );
+    expect(s.failover.map((f) => [f.workflowId, f.from, f.to, f.reason])).toEqual([
+      ["w1", "claude", "codex", "manual"],
+      ["w2", "codex", "gemini", "preemptive"],
+    ]);
+  });
+
+  it("marks a switch carried only by its own work's handoff from the account it left", () => {
+    const s = live();
+    applyStoredEvents(
+      s,
+      [
+        // An unnamed switch is not joined by a named one, nor the reverse.
+        ev("PROVIDER.QUOTA.EXHAUSTED", { accountId: "claude", to: "codex" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w2", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+        // w1: A -> B with nothing carried (a fresh step or a review).
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", fromAccountId: "a", fromReason: "out_of_usage", toAccountId: "b" }),
+        // A routine later turn on B is handed B's own history: not the switch's handoff.
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "b", fromInstanceId: "b" }),
+        // An older event without a source says nothing about the switch either.
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "b" }),
+        // A handoff naming no work never marks the switch naming none either.
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { targetInstanceId: "codex", fromInstanceId: "claude" }),
+        // Another work's handoff from A to B does not mark w1's switch.
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w9", targetInstanceId: "b", fromInstanceId: "a" }),
+      ],
+      false,
+      [],
+    );
+    expect(s.failover.map((f) => [f.workflowId ?? null, f.from, f.to])).toEqual([
+      [null, "claude", "codex"],
+      ["w2", "claude", "codex"],
+      ["w1", "a", "b"],
+    ]);
+    expect(s.failover.some((f) => f.carried)).toBe(false);
+
+    // w1 moves on, B -> C; a late handoff to B does not reach back to the superseded A -> B.
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER.FAILOVER.SWITCHED", { workflowId: "w1", from: "b", to: "c", kind: "error" }),
+        ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "b", fromInstanceId: "a" }),
+      ],
+      false,
+      [],
+    );
+    expect(s.failover.some((f) => f.carried)).toBe(false);
+
+    // The handoff of B's work to C marks only the latest switch.
+    applyStoredEvents(s, [ev("CONTEXT_HANDOFF.PREPARE.SUCCEEDED", { workflowId: "w1", targetInstanceId: "c", fromInstanceId: "b" })], false, []);
+    expect(s.failover.filter((f) => f.carried).map((f) => [f.from, f.to])).toEqual([["b", "c"]]);
+  });
+
+  it("keeps two different works' quota switches apart and a later switch of the same work", () => {
+    const s = live();
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w2", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+        ev("PROVIDER.FAILOVER.SWITCHED", { workflowId: "w1", from: "codex", to: "claude", kind: "error" }),
+        ev("PROVIDER_FAILOVER.QUOTA.FELL_BACK", { workflowId: "w1", fromAccountId: "claude", fromReason: "out_of_usage", toAccountId: "codex" }),
+      ],
+      false,
+      [],
+    );
+    expect(s.failover.map((f) => [f.workflowId, f.from, f.to])).toEqual([
+      ["w1", "claude", "codex"],
+      ["w2", "claude", "codex"],
+      ["w1", "codex", "claude"],
+      ["w1", "claude", "codex"],
+    ]);
+  });
 });
 
 it("replays a late steer mirror with its correlated acknowledgement and reply", () => {
