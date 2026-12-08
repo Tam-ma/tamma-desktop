@@ -34,6 +34,11 @@ pub struct SecretEnvRef {
     pub backend: String,
     /// The account's credential generation when the value was saved.
     pub generation: u64,
+    /// Set when the value is not in Tamma's keychain entry but where the person keeps it
+    /// (a 1Password item, or a keychain entry of their own), read through the daemon's secret
+    /// providers at launch. Carries no secret bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<tamma_secrets::SecretReference>,
 }
 
 /// The address of one saved value: account, variable and generation. Never the value.

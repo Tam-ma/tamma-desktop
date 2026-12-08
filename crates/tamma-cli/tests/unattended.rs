@@ -527,11 +527,7 @@ async fn a_fresh_marked_folder_is_set_up_without_desktop_and_leaks_nothing() {
     );
 
     // The Fast-decisions key: stored in the keychain and checked.
-    let jev = SecretRef {
-        backend: vault.backend().into(),
-        account_id: "jev".into(),
-        generation: 1,
-    };
+    let jev = SecretRef::local(vault.backend(), "jev", 1);
     wire.on(
         "GET",
         "/v1/models",
@@ -867,6 +863,7 @@ fn scripted_config(
         clock: Arc::new(tamma_providers::clock::SystemClock),
         ambient: tamma_providers::AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
         default_mcp_servers: Vec::new(),
+        secrets: Some(cfg.secrets.clone()),
         env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
         sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
     };

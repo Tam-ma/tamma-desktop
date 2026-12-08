@@ -104,7 +104,7 @@
     t.projectsRoot().then((r) => { if (t === target) root = r.path; }, () => (root = ""));
   });
 
-  function openSettings(section: "git" | "connectors", page: string) {
+  function openSettings(section: "projects" | "connectors", page: string) {
     ui.showSettings(section, page);
     ondone?.();
   }
@@ -415,7 +415,7 @@
     <p class="text-2xs text-faint" data-testid="add-project-root">
       <span class="font-mono" dir="ltr">{i18n.t("project.root.in", { path: root })}</span>
       {#if local}
-        <button type="button" class="ms-1 underline hover:text-fg" onclick={() => openSettings("git", "projects")} data-testid="add-project-root-change">{i18n.t("project.root.change")}</button>
+        <button type="button" class="ms-1 underline hover:text-fg" onclick={() => openSettings("projects", "projects")} data-testid="add-project-root-change">{i18n.t("project.root.change")}</button>
       {/if}
     </p>
   {/if}

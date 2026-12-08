@@ -66,6 +66,7 @@ OWN = [
     ("spend.over_limit", "BUDGET.RESERVE.DENIED"),
     ("deps.", "WORKTREE.SETUP.RESULT"),
     ("storage.clear.", "ACT.STORAGE.CLEARED per item + STORAGE.CLEAR.COMPLETED"),
+    ("cache.clear.", "ACT.STORAGE.CLEARED per item (category, never a path) + STORAGE.CLEAR.COMPLETED"),
 ]
 
 # What the act-event contract adds for an action reached through a tool call.

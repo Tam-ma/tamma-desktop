@@ -61,9 +61,13 @@ impl Fx {
 }
 
 async fn call(c: &mut Client, method: &str, params: Value) -> Value {
-    c.call(method, params)
-        .await
-        .unwrap_or_else(|e| panic!("{method} failed: rpc code {:?}", e.rpc().map(|r| r.code)))
+    c.call(method, params).await.unwrap_or_else(|e| {
+        panic!(
+            "{method} failed: rpc code {:?} {:?}",
+            e.rpc().map(|r| r.code),
+            e.rpc().map(|r| r.message.clone())
+        )
+    })
 }
 
 async fn call_err(c: &mut Client, method: &str, params: Value) -> tammad::ipc::rpc::RpcError {

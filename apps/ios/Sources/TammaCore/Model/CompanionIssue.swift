@@ -82,6 +82,8 @@ public struct CompanionIssue: Sendable, Codable, Equatable {
             "The last step may have changed files on your computer. Check the work on your computer before continuing."
         case "THREAD.WORKSPACE_UNAVAILABLE":
             "Tamma could not prepare this work's folder. Open Tamma on your computer to check the project."
+        case "DISK.FULL":
+            "Your computer's disk is full. Open Tamma on your computer and use Free space in Settings → Storage, then continue this work."
         case "THREAD.RESUME_BLOCKED":
             "Your project's rules changed, so this work waits for you. Open Tamma on your computer to review it."
         case "THREAD.TUTORIAL_PENDING":

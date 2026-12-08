@@ -78,6 +78,8 @@ pub struct HubConfig {
     /// per-session config (e.g. the `tamma mcp` control-plane bridge resolved by `tammad`).
     /// A per-turn server with the same name wins.
     pub default_mcp_servers: Vec<McpServerSpec>,
+    /// Secret providers for Settings credential variables (`None`: not available).
+    pub secrets: Option<Arc<tamma_secrets::SecretRegistry>>,
     /// Where accounts' secret variables are kept (the OS keychain in `tammad`).
     pub env_secrets: Arc<dyn crate::env_secrets::EnvSecretStore>,
     /// Checks that a saved sign-in exists in the system keychain, without reading it (the
@@ -93,6 +95,7 @@ impl HubConfig {
             clock: Arc::new(SystemClock),
             ambient: AmbientEnv::Process,
             default_mcp_servers: Vec::new(),
+            secrets: None,
             env_secrets: Arc::new(crate::env_secrets::NoKeychain),
             sign_in_keychain: Arc::new(crate::sign_ins::NoKeychainItems),
         }
@@ -828,6 +831,7 @@ fn pin_error_reason(err: &ProviderError) -> String {
         ErrorKind::BudgetExceeded => "budget_denied",
         ErrorKind::RateLimited | ErrorKind::Unavailable => "unavailable",
         ErrorKind::ContextOverflow => "context_overflow",
+        ErrorKind::DiskFull => "disk_full",
         ErrorKind::Unsupported => "unsupported",
         ErrorKind::Cancelled
         | ErrorKind::CannotRun
@@ -1109,7 +1113,7 @@ pub struct RoleRanking {
 
 /// No account can do the work: none is registered (or none can run).
 fn no_ready_provider() -> HubError {
-    HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → Providers.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
+    HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → AI accounts.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
 }
 
 /// `provider.roles.set` params.
@@ -2245,7 +2249,7 @@ fn suspension(
         format!(
             "The prompt needs about {needed} tokens but the largest available model in chain \
              `{chain_id}` holds {largest}: shorten the prompt or rank a larger-window model by \
-             name in Settings → Agents → Roles."
+             name in Settings → AI accounts → Roles."
         )
     } else {
         match reason {
@@ -4037,6 +4041,7 @@ pub struct ProviderHub {
     default_mcp_servers: Vec<McpServerSpec>,
     /// Registry tracking spawned provider child PIDs for this daemon instance.
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    secrets: Option<Arc<tamma_secrets::SecretRegistry>>,
     logins: LoginRegistry,
     /// Random per-install salt for stored sign-in identity hashes (`identity-salt`).
     identity_salt: [u8; 32],
@@ -4196,6 +4201,7 @@ impl ProviderHub {
             sink,
             default_mcp_servers: config.default_mcp_servers,
             agent_pids,
+            secrets: config.secrets,
             logins: LoginRegistry::default(),
             identity_salt,
             pricing,
@@ -5188,37 +5194,143 @@ impl ProviderHub {
     }
 
     /// Reads the account's secret variables for one launch. A value missing from the keychain
-    /// stops the launch with a plain message (the account never silently runs without it).
+    /// (or a reference that no longer reads) stops the launch with a plain message (the account
+    /// never silently runs without it). Every value is handed to the secret guard, so it is
+    /// scrubbed from turn events, logs and approvals.
     fn account_secrets(&self, inst: &ProviderInstance) -> Result<Vec<(String, String)>, HubError> {
         let mut out = Vec::with_capacity(inst.secret_env.len());
         for (name, reference) in &inst.secret_env {
-            let key = inst.secret_key(name, reference.generation);
-            let entry = key.entry_name();
-            let cached = self
-                .env_secret_cache
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&entry)
-                .cloned();
-            let value = match cached {
-                Some(v) => v,
-                None => {
-                    let v = self.env_secrets.get(&key)?.ok_or_else(|| {
-                        HubError::not_found(format!(
-                            "The saved value of {name} for {} is missing from the system keychain. Set it again in Settings.",
-                            inst.display_name
-                        ))
-                    })?;
-                    self.env_secret_cache
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(entry, v.clone());
-                    v
-                }
-            };
+            let value = self.account_secret(inst, name, reference)?;
+            tamma_secrets::guard::remember(&value);
+            tamma_secrets::guard::remember_secret_env_name(name);
             out.push((name.clone(), value));
         }
         Ok(out)
+    }
+
+    /// One secret variable's value: Tamma's keychain entry (cached), or the reference the
+    /// person keeps elsewhere, read through the secret providers each time.
+    fn account_secret(
+        &self,
+        inst: &ProviderInstance,
+        name: &str,
+        reference: &crate::env_secrets::SecretEnvRef,
+    ) -> Result<String, HubError> {
+        if let Some(r) = &reference.reference {
+            return self
+                .secret_registry()?
+                .resolve(r)
+                .map(|v| v.expose().to_owned())
+                .map_err(|e| {
+                    HubError::not_found(format!(
+                        "{name} for {} could not be read from where it is kept: {}",
+                        inst.display_name, e.message
+                    ))
+                });
+        }
+        let key = inst.secret_key(name, reference.generation);
+        let entry = key.entry_name();
+        let cached = self
+            .env_secret_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&entry)
+            .cloned();
+        if let Some(v) = cached {
+            return Ok(v);
+        }
+        let v = self.env_secrets.get(&key)?.ok_or_else(|| {
+            HubError::not_found(format!(
+                "The saved value of {name} for {} is missing from the system keychain. Set it again in Settings.",
+                inst.display_name
+            ))
+        })?;
+        self.env_secret_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(entry, v.clone());
+        Ok(v)
+    }
+
+    fn secret_registry(&self) -> Result<&Arc<tamma_secrets::SecretRegistry>, HubError> {
+        self.secrets
+            .as_ref()
+            .ok_or_else(|| HubError::invalid("secret references are not available here"))
+    }
+
+    /// Settings only (`provider.account.secret_env.set`): sets a secret variable for one
+    /// account. A typed value is saved like [`set_env`](Self::set_env) with `secret` (the
+    /// system keychain, under a new credential generation); a `{provider, reference}` (a
+    /// 1Password item, or a keychain entry of the person's own) is checked to read, and only
+    /// the reference is kept. Answers with the names, "set" and the last 4 characters.
+    pub fn set_secret_env(
+        &self,
+        id: &str,
+        name: &str,
+        value: &tamma_secrets::SecretInput,
+    ) -> Result<Value, HubError> {
+        let (value, external) = match value {
+            tamma_secrets::SecretInput::Plain(v) => (v.clone(), None),
+            tamma_secrets::SecretInput::Reference(r) => {
+                crate::env_secrets::check_name(name.trim(), true)?;
+                self.secret_registry()?
+                    .resolve_user_reference(r)
+                    .map_err(|e| HubError::invalid(e.message))?;
+                (String::new(), Some(r.clone()))
+            }
+        };
+        self.set_env_with(
+            EnvSetSpec {
+                instance_id: id.to_owned(),
+                expected_generation: None,
+                name: name.to_owned(),
+                value,
+                secret: true,
+            },
+            external,
+        )?;
+        self.secret_env_status(id)
+    }
+
+    /// Settings only (`provider.account.secret_env.remove`): removes a secret variable (and
+    /// Tamma's keychain entry for it; a reference's item is the person's and stays).
+    pub fn remove_secret_env(&self, id: &str, name: &str) -> Result<Value, HubError> {
+        self.remove_env(EnvRemoveSpec {
+            instance_id: id.to_owned(),
+            expected_generation: None,
+            name: name.to_owned(),
+        })?;
+        self.secret_env_status(id)
+    }
+
+    /// Settings only (`provider.account.secret_env.list`): an account's secret variables —
+    /// "set", whether the value reads, its last 4 characters and where it is kept. Never the
+    /// value.
+    pub fn secret_env_status(&self, id: &str) -> Result<Value, HubError> {
+        let inst = self.lock().state.registry.live(id)?.clone();
+        let vars: Vec<Value> = inst
+            .secret_env
+            .iter()
+            .map(|(name, r)| {
+                let read = self.account_secret(&inst, name, r).ok();
+                // Readable is whether it resolved: a short key has no last 4 to show.
+                let readable = read.is_some();
+                let last4 = read
+                    .and_then(|v| tamma_secrets::SecretValue::new(v).ok())
+                    .and_then(|v| v.last4());
+                json!({
+                    "name": name,
+                    "set": true,
+                    "readable": readable,
+                    "last4": last4,
+                    "provider": r
+                        .reference
+                        .as_ref()
+                        .map_or(tamma_secrets::keychain::ID, |r| r.provider.as_str()),
+                })
+            })
+            .collect();
+        Ok(json!({"instance_id": inst.instance_id, "vars": vars}))
     }
 
     /// Deletes keychain entries owed by removed accounts and replaced values. Failures stay
@@ -5241,6 +5353,17 @@ impl ProviderHub {
     /// the account point at it, and the value it replaces is deleted. Plain values are kept in
     /// the account settings. Answers with the account view, which never includes a secret.
     pub fn set_env(&self, spec: EnvSetSpec) -> Result<Value, HubError> {
+        self.set_env_with(spec, None)
+    }
+
+    /// [`set_env`](Self::set_env); with `external`, a secret variable points at that reference
+    /// (already checked to read) and nothing is saved in the keychain.
+    fn set_env_with(
+        &self,
+        spec: EnvSetSpec,
+        external: Option<tamma_secrets::SecretReference>,
+    ) -> Result<Value, HubError> {
+        let secret = spec.secret || external.is_some();
         let now = self.now();
         let mut inner = self.lock();
         inner
@@ -5249,13 +5372,15 @@ impl ProviderHub {
             .check_generation(&spec.instance_id, spec.expected_generation)?;
         let old = inner.state.registry.live(&spec.instance_id)?.clone();
         let name = spec.name.trim().to_owned();
-        crate::env_secrets::check_name(&name, spec.secret)?;
-        let value = if spec.secret {
+        crate::env_secrets::check_name(&name, secret)?;
+        let value = if secret {
             spec.value.trim().to_owned()
         } else {
             spec.value.clone()
         };
-        crate::env_secrets::check_value(&name, &value, spec.secret)?;
+        if external.is_none() {
+            crate::env_secrets::check_value(&name, &value, secret)?;
+        }
         let same = |k: &String| k.eq_ignore_ascii_case(&name);
         let count = old
             .env
@@ -5276,9 +5401,9 @@ impl ProviderHub {
             .filter(|(k, _)| same(k))
             .map(|(k, r)| old.secret_key(k, r.generation))
             .collect();
-        let credentials_change = spec.secret || !replaced.is_empty();
+        let credentials_change = secret || !replaced.is_empty();
         let next_gen = old.credential_generation + 1;
-        let staged = if spec.secret {
+        let staged = if spec.secret && external.is_none() {
             let key = old.secret_key(&name, next_gen);
             self.env_secrets.set(&key, &value)?;
             Some(key)
@@ -5289,17 +5414,28 @@ impl ProviderHub {
             let i = inner.state.registry.live_mut(&spec.instance_id)?;
             i.env.retain(|k, _| !same(k));
             i.secret_env.retain(|k, _| !same(k));
-            match &staged {
-                Some(_) => {
+            match (&staged, &external) {
+                (Some(_), _) => {
                     i.secret_env.insert(
                         name.clone(),
                         crate::env_secrets::SecretEnvRef {
                             backend: self.env_secrets.backend().into(),
                             generation: next_gen,
+                            reference: None,
                         },
                     );
                 }
-                None => {
+                (None, Some(r)) => {
+                    i.secret_env.insert(
+                        name.clone(),
+                        crate::env_secrets::SecretEnvRef {
+                            backend: "reference".into(),
+                            generation: next_gen,
+                            reference: Some(r.clone()),
+                        },
+                    );
+                }
+                (None, None) => {
                     i.env.insert(name.clone(), value.clone());
                 }
             }
@@ -6932,7 +7068,7 @@ impl ProviderHub {
     /// Work roles (of `only`, or all) with a step that no saved chain routes for this project.
     /// Work that needs one of them must not start: see [`crate::roles::NEEDS_RANKING`].
     /// With no account at all there is nothing to rank: the work itself reports that no
-    /// account is ready (Settings → Providers → Accounts).
+    /// account is ready (Settings → AI accounts → Accounts).
     pub fn missing_rankings(
         &self,
         project_id: Option<&str>,
@@ -7782,7 +7918,7 @@ impl ProviderHub {
             .unwrap_or_else(|| estimate_tokens(&spec.input))
             .max(1);
         // No ranking is saved for this kind of work: never pick an account on the person's
-        // behalf. The caller asks (Settings → Agents → Roles).
+        // behalf. The caller asks (Settings → AI accounts → Roles).
         let ranking_error = (!spec.strict_pin)
             .then(|| self.ranking_error(&req))
             .flatten();
@@ -9297,7 +9433,10 @@ impl ProviderHub {
                     budget_excluded.insert(entry_key(&inst, &d.selection.model));
                     true
                 }
+                // A full disk is this computer's, not the account's: another account would
+                // hit the same disk. The turn stops with the typed `disk.full` outcome.
                 ErrorKind::ContextOverflow
+                | ErrorKind::DiskFull
                 | ErrorKind::InvalidRequest
                 | ErrorKind::Unsupported
                 | ErrorKind::Cancelled
@@ -9311,6 +9450,9 @@ impl ProviderHub {
             json!({
                 "workflowId": spec.workflow_id, "accountId": inst.instance_id, "model": d.selection.model,
                 "attemptId": d.fence.attempt_id, "error": err, "failover": rotate,
+                // A full disk says what frees space: never a silent failure.
+                "diskFull": (err.kind == ErrorKind::DiskFull)
+                    .then(tamma_core::disk_full::outcome_json),
             }),
         )
         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())

@@ -263,7 +263,9 @@ mod tests {
             let jev = ActingJev {
                 engine: tamma_decide::JevEngine::gated(
                     true,
-                    Some(Secret::new("fixture").expect("fixture key")),
+                    // Distinctive: the secret guard holds it for the whole test process, and other
+                    // tests commit files that say "fixture".
+                    Some(Secret::new("review-triage-jev-key-2291").expect("fixture key")),
                     wire,
                 )
                 .expect("engine"),

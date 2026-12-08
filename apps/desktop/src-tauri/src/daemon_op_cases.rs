@@ -377,6 +377,13 @@ cases! {
     DecisionKeyClear "decision_key_clear" => "decision.key.clear", "{}";
     DecisionKeyCheck "decision_key_check" => "decision.key.check", "{}";
     DecisionKeyVerify "decision_key_verify" => "decision.key.verify", "{}";
+    DecisionKeyReference "decision_key_reference" => "decision.key.set", r#"{"provider":"one_password","reference":"op://Dev/Item/field"}"# => r#"{"key":{"provider":"one_password","reference":"op://Dev/Item/field"}}"#;
+    SecretProvidersList "secret_providers_list" => "secret.providers.list", "{}";
+    SecretRequestList "secret_request_list" => "secret.request.list", "{}";
+    SecretRequestAnswer "secret_request_answer" => "secret.request.answer", r#"{"request_id":"sr_1","provider":"keychain","reference":"slot","add_to_gitignore":true}"# => r#"{"request_id":"sr_1","value":{"provider":"keychain","reference":"slot"},"add_to_gitignore":true}"#;
+    ProviderSecretEnvList "provider_secret_env_list" => "provider.account.secret_env.list", r#"{"instance_id":"glm"}"#;
+    ProviderSecretEnvSet "provider_secret_env_set" => "provider.account.secret_env.set", r#"{"instance_id":"glm","name":"GLM_API_KEY","value":"test-only"}"#;
+    ProviderSecretEnvRemove "provider_secret_env_remove" => "provider.account.secret_env.remove", r#"{"instance_id":"glm","name":"GLM_API_KEY"}"#;
     ConnectorJuiceStatus "connector_juice_status" => "connector.juice.status", "{}";
     ConnectorJuiceSignInStart "connector_juice_sign_in_start" => "connector.juice.sign_in.start", "{}";
     ConnectorJuiceSignInCancel "connector_juice_sign_in_cancel" => "connector.juice.sign_in.cancel", "{}";

@@ -80,7 +80,7 @@ export class DemoOps {
   private generation = 4;
   private answerSeqCounter = 0;
   private localConfig = new Map<string, unknown>();
-  /** Settings → Agents → Prompts: your own prompt edits (user layer), by `role/action`. */
+  /** Settings → Automation → Prompts: your own prompt edits (user layer), by `role/action`. */
   private promptEdits = new Map<string, string>();
   /** Per-project prompt edits Tamma keeps in its own settings, by `repo\0role/action`. */
   private projectPromptEdits = new Map<string, string>();

@@ -365,6 +365,43 @@ fn a_busy_judge_or_a_withheld_call_goes_to_the_person() {
         assert_eq!(record.outcome, JudgeOutcome::Withheld, "{record:?}");
     });
     assert_eq!(judge.calls(), 0);
+    // The prompt is checked as sent, not just the call: a held value in the agent's role is
+    // withheld too.
+    let prompt_for = |req: &ApprovalRequest, asked: AskedBy| {
+        let (_, rules) = policy.decide_with_audit("p", "r", Some(&root), req);
+        let ask =
+            crate::orchestrator_route::Ask::from_rules(&policy, Some(&root), req, &rules, asked);
+        triage::prompt(&ask, crate::approvals::AskReason::OutsideCheckout)
+    };
+    let _held = tamma_secrets::SecretValue::new("plain triage role words 5531").unwrap();
+    let asked = AskedBy {
+        role: Some("plain triage role words 5531".into()),
+        ..AskedBy::default()
+    };
+    assert!(
+        prompt_for(&bash_in("role", "ls", outside.path()), asked) == Err(JudgeOutcome::Withheld),
+        "a held value around the call is withheld"
+    );
+    // A single-use handle never reaches the model: in the call it is withheld (redaction
+    // would change it), and around the call it is hidden.
+    let handle = format!("secret-ref:{}", "5eed".repeat(8));
+    assert!(
+        prompt_for(
+            &bash_in("handle", &format!("ls {handle}"), outside.path()),
+            AskedBy::default()
+        ) == Err(JudgeOutcome::Withheld),
+        "a handle in the call is withheld"
+    );
+    let asked = AskedBy {
+        stage_id: Some(format!("use {handle}")),
+        ..AskedBy::default()
+    };
+    let shown = match prompt_for(&bash_in("handle", "ls", outside.path()), asked) {
+        Ok(p) => p,
+        Err(outcome) => panic!("not shown: {outcome:?}"),
+    };
+    assert!(!shown.contains("5eed5eed"), "the handle is hidden");
+    assert!(shown.contains("secret-ref:[hidden]"));
     // And the reply it would read: only a checked deny refuses.
     assert_eq!(triage::read_reply(DENY).outcome, JudgeOutcome::Denied);
     assert_eq!(

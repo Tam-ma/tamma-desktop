@@ -255,27 +255,30 @@ describe("PR #454 audit fixes", () => {
     await fireEvent.click(screen.getByTestId("config-approvals-more"));
     expect(gate).toHaveAttribute("aria-checked", String(!original.review.humanOnBreaking));
 
-    await fireEvent.click(screen.getByTestId("config-reset-general"));
+    await fireEvent.click(screen.getByTestId("config-reset-review"));
     expect(gate).toHaveAttribute("aria-checked", String(original.review.humanOnBreaking));
-    expect(screen.getByTestId("config-autonomy")).toHaveValue("42");
+    expect(screen.getByTestId("config-approvals-fewer").nextElementSibling).toHaveTextContent(String(original.review.minApprovals));
+    // The autonomy level (42) has its own home (Automation → Autonomy) and is never reset with this page.
+    expect(daemon.state.autonomy).toBe(42);
   });
 
-  it("7b. ConfigStudio Reset on full General view restores both autonomy and review gates", async () => {
+  it("7b. ConfigStudio never shows an autonomy control: the level has one home, Automation → Autonomy", async () => {
     const original = cloneConfig(presetConfig("balanced-75"));
     daemon.state.config = cloneConfig(original);
     daemon.state.autonomy = original.autonomy;
 
-    render(ConfigStudio);
-    const dial = screen.getByTestId("config-autonomy");
+    for (const page of ["presets", "approvals", "fallback", "file", "layers"] as const) {
+      render(ConfigStudio, { page });
+      expect(screen.queryByTestId("config-autonomy"), page).toBeNull();
+      cleanup();
+    }
+    render(ConfigStudio, { page: "approvals" });
     const gate = screen.getByTestId("config-human-on-breaking");
-    await fireEvent.input(dial, { target: { value: "35" } });
     await fireEvent.click(gate);
-    expect(dial).toHaveValue("35");
     expect(gate).toHaveAttribute("aria-checked", String(!original.review.humanOnBreaking));
-
-    await fireEvent.click(screen.getByTestId("config-reset-general"));
-    expect(dial).toHaveValue(String(original.autonomy));
+    await fireEvent.click(screen.getByTestId("config-reset-review"));
     expect(gate).toHaveAttribute("aria-checked", String(original.review.humanOnBreaking));
+    expect(daemon.state.autonomy).toBe(original.autonomy);
   });
 
   it("8. relativizeProjectPath omits the absolute slash for filesystem root", () => {

@@ -28,7 +28,7 @@ function setup(roles: () => Promise<unknown>) {
   return { ops, showSettings, prompt: new RolesPrompt({ call }, { showSettings, notice: null }) };
 }
 
-const refusal = () => new TransportError(NEEDS_RANKING, "Choose which accounts do each kind of work in Settings → Agents → Roles.");
+const refusal = () => new TransportError(NEEDS_RANKING, "Choose which accounts do each kind of work in Settings → AI accounts → Roles.");
 
 beforeEach(() => i18n.setLocale("en"));
 
@@ -63,7 +63,7 @@ describe("The Roles question before work starts", () => {
     await prompt.useSuggested();
     expect(prompt.open).toBe(true);
     prompt.chooseInSettings();
-    expect(showSettings).toHaveBeenCalledWith("agents", ROLES_PAGE);
+    expect(showSettings).toHaveBeenCalledWith("ai-accounts", ROLES_PAGE);
     expect(await go).toBe(false);
   });
 
@@ -140,7 +140,7 @@ describe("The note after an upgrade set up new roles", () => {
     await prompt.announceSetup();
     expect(ui.notice).toMatchObject({ level: "info", message: "Added hamza as the last fallback in 8 roles.", action: { label: "Open Roles" } });
     (ui.notice as unknown as { action: { run: () => void } }).action.run();
-    expect(ui.showSettings).toHaveBeenCalledWith("agents", ROLES_PAGE);
+    expect(ui.showSettings).toHaveBeenCalledWith("ai-accounts", ROLES_PAGE);
     // Once per append on this computer.
     const again = announcer(appended, store);
     await again.prompt.announceSetup();

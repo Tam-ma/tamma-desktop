@@ -526,7 +526,7 @@ impl ReadPolicy {
         // The guard that puts the primary action out of scope or forces a person, set wherever
         // either flag is: what [`ask_reason_of`] names when the rules ask for that reason.
         let mut guard: Option<AskReason> = None;
-        let (entry, mut abstract_view) = match (own, req.tool_name.as_str()) {
+        let (entry, abstract_view) = match (own, req.tool_name.as_str()) {
             // A tool that is one action whatever it is given.
             (Some(Own::Fixed(id)), _) => {
                 let cls = classify_call(matrix, &match_ctx, &ToolCall::ActionId { id: id.into() });
@@ -1187,6 +1187,28 @@ impl ReadPolicy {
                     abs,
                 )
             }
+        };
+
+        // A file Tamma wrote a secret into, a credential variable Tamma injected into the agent
+        // (`printenv`, `$GLM_API_KEY`), or a secret file the matrix's rules don't name: always
+        // `fs.read.secrets`, which asks at every dial (the secret guard knows these at run time).
+        let (entry, mut abstract_view) = if !entry.is_always_human() && reads_secret_file(eff_req) {
+            let cls = classify_call(
+                matrix,
+                &match_ctx,
+                &ToolCall::ActionId {
+                    id: SECRET_FILE_READ_KEY.into(),
+                },
+            );
+            let mut abs = AbstractContext::from_classification(&cls);
+            abs.traits.insert(ActionTrait::AlwaysHuman);
+            let entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level).with_force_human(
+                true,
+                Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
+            );
+            (entry, abs)
+        } else {
+            (entry, abstract_view)
         };
 
         // B11: past the project's monthly spend limit a paid action is `spend.over_limit`.
@@ -2126,6 +2148,9 @@ impl ReadPolicy {
     }
 
     fn scope_kind(&self, root: Option<&Path>, req: &ApprovalRequest) -> ScopeKind {
+        if reads_secret_file(req) {
+            return ScopeKind::OutOfScope;
+        }
         let Some(raw_root) = root else {
             return ScopeKind::OutOfScope;
         };
@@ -6254,6 +6279,117 @@ fn candidate(answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
     })
 }
 
+/// Action id for an agent reading a secret file (`.env*`, keys, files Tamma wrote a secret
+/// into) or a credential variable Tamma injected. Always asks the user, at every automation
+/// level (`effect:secret.file.read` is its alias).
+pub const SECRET_FILE_READ_KEY: &str = "fs.read.secrets";
+
+/// Whether a tool call reads, copies or otherwise touches a secret file, or dumps the
+/// credential variables Tamma injected (the secret guard's run-time knowledge).
+///
+/// Paths are compared normalized (`./`, `\\`, `..`, case where the file system ignores it). A
+/// glob counts only when it is aimed at secret material: it can match a file Tamma wrote a
+/// secret into, or only secret file names (`.dev.var?`). General globs (`./*`, `src/*`, `.*`)
+/// are left to the matrix's own path and glob rules.
+pub fn reads_secret_file(req: &ApprovalRequest) -> bool {
+    fn concrete_secret(p: &str) -> bool {
+        if p.contains(['*', '?', '[']) {
+            tamma_secrets::guard::glob_names_secret(p)
+        } else {
+            tamma_secrets::guard::is_secret_file(p)
+        }
+    }
+    let path_fields = ["file_path", "path", "notebook_path"];
+    if path_fields
+        .iter()
+        .any(|k| req.input[*k].as_str().is_some_and(concrete_secret))
+    {
+        return true;
+    }
+    // Env dumps (`printenv`, `$GLM_API_KEY` …) read credential variables Tamma injected. A
+    // heredoc body that is only data (#353) is file content, not something the shell runs.
+    req.input["command"].as_str().is_some_and(|c| {
+        let c = without_data_heredocs(c);
+        // A `# …` comment is not run: words in it are not paths.
+        let c = without_shell_comments(c.as_ref());
+        let c = c.as_ref();
+        c.split(|ch: char| ch.is_whitespace() || "<>|;&()=$`'\",{}:".contains(ch))
+            .filter(|t| !t.is_empty())
+            .any(concrete_secret)
+            || tamma_secrets::guard::reads_secret_env(c)
+    })
+}
+
+/// `command` without its shell comments: from an unquoted `#` that starts a word (after
+/// whitespace or `;`, `|`, `&`) to the end of that line. Quotes (`'…'`, `"…"`) and `\` escapes
+/// are respected, so `echo "a #b"` and `echo a\#b` keep their text. Anything whose quoting
+/// this can't follow exactly (`$'…'`, heredocs, backquotes, `${…}`, `[[ … ]]`, `(( … ))`,
+/// `$(…)` inside `"…"`) is left whole: nothing is dropped that might run.
+fn without_shell_comments(command: &str) -> std::borrow::Cow<'_, str> {
+    if !command.contains('#')
+        || command.contains("$'")
+        || command.contains("<<")
+        || command.contains('`')
+        || command.contains("${")
+        || command.contains("[[")
+        || command.contains("((")
+    {
+        return std::borrow::Cow::Borrowed(command);
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    let (mut single, mut double) = (false, false);
+    // Whether the next character would start a word.
+    let mut word_start = true;
+    while let Some(c) = chars.next() {
+        if single {
+            single = c != '\'';
+        } else if double {
+            match c {
+                '"' => double = false,
+                '$' if matches!(chars.peek(), Some('(' | '{')) => {
+                    // Nested quoting inside the string: don't guess.
+                    return std::borrow::Cow::Borrowed(command);
+                }
+                '\\' => {
+                    out.push(c);
+                    if let Some(e) = chars.next() {
+                        out.push(e);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        } else {
+            match c {
+                '#' if word_start => {
+                    // Skip to the end of the line; the newline itself is kept.
+                    while chars.peek().is_some_and(|&n| n != '\n') {
+                        chars.next();
+                    }
+                    word_start = true;
+                    continue;
+                }
+                '\'' => single = true,
+                '"' => double = true,
+                '\\' => {
+                    out.push(c);
+                    if let Some(e) = chars.next() {
+                        out.push(e);
+                    }
+                    word_start = false;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+        // Only the shell's own blanks and separators start a word (not `\r`, form feed …).
+        word_start = !single && !double && matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&');
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// What P4 derives locally from a tool request before it asks: the baseline after a governance
 /// shell command is lifted from run to ask, the tool kind and the operation. The offline Jev
 /// eval checks its cases against this, so keep every P4 classification here.
@@ -6261,10 +6397,11 @@ pub fn p4_facts(
     req: &ApprovalRequest,
     baseline: Disposition,
 ) -> (Disposition, ToolKind, ToolOperation) {
-    let is_gov_shell = matches!(req.tool_name.as_str(), "shell" | "Bash")
+    let is_gov_shell = (matches!(req.tool_name.as_str(), "shell" | "Bash")
         && req.input["command"]
             .as_str()
-            .is_some_and(is_governance_command);
+            .is_some_and(is_governance_command))
+        || reads_secret_file(req);
     let baseline = if is_gov_shell && baseline == Disposition::Run {
         Disposition::Ask
     } else {
@@ -7790,6 +7927,147 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn reading_a_secret_file_always_asks_at_every_dial() {
+        let root = tempfile::tempdir().unwrap();
+        // What only the secret guard knows: a file Tamma wrote a secret into, and a credential
+        // variable Tamma injected into an agent.
+        tamma_secrets::guard::remember_secret_path("config/deploy-creds.txt");
+        tamma_secrets::guard::remember_secret_env_name("GLM_API_KEY");
+        let reads = [
+            ("Bash", json!({"command": "cat .env"})),
+            ("Bash", json!({"command": "grep TOKEN app/.env.local"})),
+            ("Bash", json!({"command": "source .env && npm test"})),
+            ("Read", json!({"file_path": ".env"})),
+            ("Read", json!({"file_path": "keys/deploy.pem"})),
+            ("Bash", json!({"command": "git show HEAD:.env"})),
+            ("Bash", json!({"command": "cat .e*"})),
+            ("Bash", json!({"command": "printenv"})),
+            (
+                "Bash",
+                json!({"command": "python3 -c 'import os; print(os.environ)'"}),
+            ),
+            ("Read", json!({"file_path": "android/release.keystore"})),
+            // (A `Glob` for `**/.env*` only lists names; the matrix keeps it in scope.)
+            ("Read", json!({"file_path": "config/deploy-creds.txt"})),
+            ("Bash", json!({"command": "echo $GLM_API_KEY"})),
+        ];
+        let req = |tool: &str, input: &serde_json::Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input: input.clone(),
+            tool_use_id: None,
+            suggestions: None,
+            tool_set: None,
+        };
+        for dial in [0u8, 75, 100] {
+            let policy = ReadPolicy {
+                dial,
+                worktree_edits: true,
+                ..Default::default()
+            };
+            for (tool, input) in &reads {
+                let r = req(tool, input);
+                // Globs are the matrix's to class; every concrete read is the guard's too.
+                let glob = input.to_string().contains('*');
+                assert_eq!(reads_secret_file(&r), !glob, "{input}");
+                assert!(!policy.in_scope(Some(root.path()), &r), "{input}");
+                let d = policy.classify_decision("p", "r", Some(root.path()), &r);
+                assert!(d.action.primary.is_always_human(), "{input}");
+                assert!(!policy.allows(Some(root.path()), &r), "{input} at {dial}");
+            }
+        }
+        // However the written file is spelled, and globs aimed at it or at secret names only.
+        for (tool, input) in [
+            ("Read", json!({"file_path": "./config/deploy-creds.txt"})),
+            ("Read", json!({"file_path": "config/./deploy-creds.txt"})),
+            ("Read", json!({"file_path": "config\\deploy-creds.txt"})),
+            ("Bash", json!({"command": "cat config\\deploy-creds.txt"})),
+            ("Bash", json!({"command": "cat config/deploy-creds.*"})),
+            ("Bash", json!({"command": "cat config/deploy-creds.[t]xt"})),
+            ("Bash", json!({"command": "cat .dev.var?"})),
+            // A wildcard in a folder still names the secret file outright.
+            ("Bash", json!({"command": "cat */.dev.vars"})),
+            ("Bash", json!({"command": "cat **/id_rsa"})),
+            ("Bash", json!({"command": "cat [a]pp/.dev.vars"})),
+            ("Bash", json!({"command": "cat */.vault-token"})),
+            ("Read", json!({"file_path": "*/secrets.toml"})),
+            ("Bash", json!({"command": "cat .vault-tok*"})),
+            ("Bash", json!({"command": "cat config/**/deploy-creds.txt"})),
+            // A comment never hides a real read before it.
+            ("Bash", json!({"command": "cat .env # just looking"})),
+            ("Bash", json!({"command": "echo '#' && cat .env"})),
+            // A `#` right after `)` is not a comment; nested or ANSI-C quoting is left whole.
+            ("Bash", json!({"command": "echo $(echo a)# && cat .env"})),
+            ("Bash", json!({"command": "echo $((1))# && cat .env"})),
+            (
+                "Bash",
+                json!({"command": "echo \"$(echo \" # \")\" && cat .env"}),
+            ),
+            (
+                "Bash",
+                json!({"command": "echo \"${x:-\" # \"}\" && cat .env"}),
+            ),
+            ("Bash", json!({"command": "echo $'\\'' ' # ' && cat .env"})),
+            ("Bash", json!({"command": "echo `echo #` && cat .env"})),
+            ("Bash", json!({"command": "echo ${x:- #}; cat .env"})),
+            ("Bash", json!({"command": "echo \u{000c}#; cat .env"})),
+            ("Bash", json!({"command": "[[ a =~ ( #) ]]; cat .env"})),
+            ("Bash", json!({"command": "(( 1 # )); cat .env"})),
+        ] {
+            let r = req(tool, &input);
+            assert!(reads_secret_file(&r), "{input}");
+            let policy = ReadPolicy {
+                dial: 100,
+                worktree_edits: true,
+                ..Default::default()
+            };
+            assert!(!policy.allows(Some(root.path()), &r), "{input}");
+        }
+        // General globs stay with the matrix.
+        for input in [
+            "cat ./*",
+            "ls src/*",
+            "wc -l *.md",
+            // Words in a comment are not read.
+            "git status --short # the credentials module is under review",
+            "ls\n# .env stays out of git\nls src",
+        ] {
+            assert!(
+                !reads_secret_file(&req("Bash", &json!({"command": input}))),
+                "{input}"
+            );
+        }
+        // Only an unquoted `#` that starts a word begins a comment.
+        assert_eq!(without_shell_comments("ls # x\nls"), "ls \nls");
+        assert_eq!(
+            without_shell_comments("echo \"a #b\" 'c #d'"),
+            "echo \"a #b\" 'c #d'"
+        );
+        assert_eq!(
+            without_shell_comments("echo a\\#b $# # c"),
+            "echo a\\#b $# "
+        );
+        // `${…}` is never stripped (its quoting can hide a `#`).
+        assert_eq!(without_shell_comments("echo ${#x} # c"), "echo ${#x} # c");
+        // The guard's own knowledge lifts a read the matrix would run to `fs.read.secrets`.
+        let policy = ReadPolicy {
+            dial: 100,
+            worktree_edits: true,
+            ..Default::default()
+        };
+        let creds = req("Read", &json!({"file_path": "config/deploy-creds.txt"}));
+        let d = policy.classify_decision("p", "r", Some(root.path()), &creds);
+        assert_eq!(d.action.primary.action_id, SECRET_FILE_READ_KEY);
+        for (tool, input) in [
+            ("Bash", json!({"command": "cat .env.example"})),
+            ("Read", json!({"file_path": "src/main.rs"})),
+            ("Grep", json!({"pattern": "process.env", "path": "src"})),
+        ] {
+            assert!(!reads_secret_file(&req(tool, &input)), "{input}");
         }
     }
 

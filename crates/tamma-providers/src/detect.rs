@@ -753,8 +753,15 @@ pub const REFUSED_NPM_SHIM: &str = "This tool's npm .cmd file points at a progra
 /// The error for a program [`launch_target`] refused to start, with its reason code when it
 /// has one: an argument with a line break through a `.cmd` file
 /// ([`MULTILINE_THROUGH_BATCH`]), or an npm shim whose target fails a check
-/// ([`REFUSED_NPM_SHIM`]); `None` for any other failure.
+/// ([`REFUSED_NPM_SHIM`]); a full disk, which is the typed `disk.full` outcome
+/// ([`crate::driver::ErrorKind::DiskFull`]); `None` for any other failure.
 pub fn refused_launch(e: &std::io::Error) -> Option<crate::driver::ProviderError> {
+    if tamma_core::disk_full::is_no_space(e) {
+        return Some(crate::driver::ProviderError::new(
+            crate::driver::ErrorKind::DiskFull,
+            "the disk is full: the agent could not start",
+        ));
+    }
     if e.kind() == std::io::ErrorKind::InvalidInput && e.to_string() == MULTILINE_THROUGH_BATCH {
         return Some(
             crate::driver::ProviderError::new(
@@ -1952,6 +1959,16 @@ fn turn_cli_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_launch_that_hits_a_full_disk_is_the_disk_full_kind() {
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let e = super::refused_launch(&full).unwrap();
+        assert_eq!(e.kind, crate::driver::ErrorKind::DiskFull);
+        assert!(
+            super::refused_launch(&std::io::Error::from(std::io::ErrorKind::NotFound)).is_none()
+        );
+    }
+
     use super::*;
 
     /// A temporary folder Tamma may search (never inside `~/.t3` or another app's folder).

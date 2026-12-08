@@ -1,7 +1,7 @@
 /**
  * Per-project remembered approval decisions in Desktop: the approval card's "Always allow" /
  * "Always refuse" (only for a request the daemon can remember) and the remembered decisions
- * listed under Settings → Agents → Environments, each removable.
+ * listed under Settings → Automation → Environments, each removable.
  */
 import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";

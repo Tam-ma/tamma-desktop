@@ -79,6 +79,18 @@
       "locked": false
     },
     {
+      "about": "Delete build outputs Tamma knows can be rebuilt: cargo target folders, node_modules and .next/dist/build of tracked projects and their worktrees, and shared build folders Tamma recorded as its own.",
+      "id": "cache.clear.rebuildable",
+      "level": 30,
+      "locked": false
+    },
+    {
+      "about": "Empty a package manager's global download cache (~/.cargo/registry, the pnpm store, ~/.gradle/caches) while no agent runs.",
+      "id": "cache.clear.package_global",
+      "level": 60,
+      "locked": false
+    },
+    {
       "about": "Read pull requests, checks and CI logs with the user's account.",
       "id": "forge.read",
       "level": 3,
@@ -1933,6 +1945,18 @@
       "locked": false
     },
     {
+      "about": "Add a secret file to the project's .gitignore.",
+      "id": "secret.gitignore.add",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Ask the person for a secret in a private card.",
+      "id": "secret.request",
+      "level": 101,
+      "locked": false
+    },
+    {
       "about": "Read a stored secret's value into the model's context.",
       "id": "secret.reveal",
       "level": 101,
@@ -1941,6 +1965,36 @@
     {
       "about": "An agent chooses to rotate a secret.",
       "id": "secret.rotate",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Save a secret as a Cloudflare Worker secret.",
+      "id": "secret.store.cloudflare_secret",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Save a secret into a git-ignored project file.",
+      "id": "secret.store.file",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Save a secret as a GitHub environment secret.",
+      "id": "secret.store.github_env_secret",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Save a secret as a GitHub repository or organization secret.",
+      "id": "secret.store.github_secret",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Save a secret in this computer's keychain.",
+      "id": "secret.store.keychain",
       "level": 101,
       "locked": false
     },

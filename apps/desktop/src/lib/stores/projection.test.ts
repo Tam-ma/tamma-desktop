@@ -613,7 +613,7 @@ describe("live projection", () => {
     expect(texts[0]).toBe("kimi-code is out until Fri 18 Dec 19:00; I'll use claude-msd meanwhile.");
     expect(texts.slice(1)).toEqual([
       "codex needs sign-in; I'll use claude-msd meanwhile.",
-      "Gemini Ultra isn't responding, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → Providers.",
+      "Gemini Ultra isn't responding, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → AI accounts.",
       "kimi-code is back; switching back to it.",
       "kimi-code is nearly used up, so I moved work to claude-msd.",
       "Plain text from the daemon.",

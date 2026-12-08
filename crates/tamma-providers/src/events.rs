@@ -91,7 +91,12 @@ pub struct ProviderEvent {
 }
 
 impl ProviderEvent {
-    pub fn new(event_type: &'static str, payload: Value) -> Self {
+    /// A held or saved secret value in `payload` (an agent's shell command, an approval's tool
+    /// input) is hidden and single-use secret handles removed, so the record is kept rather
+    /// than refused by the store's secret guard.
+    pub fn new(event_type: &'static str, mut payload: Value) -> Self {
+        tamma_secrets::guard::scrub_json(&mut payload);
+        tamma_secrets::guard::hide_secret_refs_json(&mut payload);
         ProviderEvent {
             event_type,
             payload,

@@ -13,6 +13,8 @@ pub const WAIT: Duration = Duration::from_secs(5);
 pub struct Home {
     pub dir: tempfile::TempDir,
     pub root: StateRoot,
+    /// Stands in for this computer's keychain; survives daemon restarts like the real one.
+    pub secrets: std::sync::Arc<tamma_secrets::SecretRegistry>,
     /// This home's stand-in keychain for the Saqr root key, kept across daemon restarts.
     pub saqr_vault: std::sync::Arc<tamma_connectors::vault::MemoryVault>,
 }
@@ -50,9 +52,11 @@ impl Home {
     pub fn new() -> Self {
         let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
+        let secrets = Self::memory_secrets();
         let home = Home {
             dir,
             root,
+            secrets,
             saqr_vault: Default::default(),
         };
         home.seed_finished_tutorial();
@@ -66,8 +70,22 @@ impl Home {
         Home {
             dir,
             root,
+            secrets: Self::memory_secrets(),
             saqr_vault: Default::default(),
         }
+    }
+
+    /// Never the developer's real keychain or 1Password.
+    pub fn memory_secrets() -> std::sync::Arc<tamma_secrets::SecretRegistry> {
+        std::sync::Arc::new(
+            tamma_secrets::SecretRegistry::new(vec![std::sync::Arc::new(
+                tamma_secrets::keychain::KeychainProvider::new(
+                    std::sync::Arc::new(tamma_secrets::keychain::MemoryKeychain::default()),
+                    "test",
+                ),
+            )])
+            .unwrap(),
+        )
     }
 
     /// Records the automation tutorial as finished, so automation follows the level the test
@@ -91,6 +109,10 @@ impl Home {
         ambient.push(("HOME".into(), home.clone()));
         ambient.push(("USERPROFILE".into(), home));
         config.providers.ambient = tamma_providers::AmbientEnv::Fixed(ambient);
+        let secrets = self.secrets.clone();
+        config.connectors.secrets = Some(secrets.clone());
+        config.providers.secrets = Some(secrets.clone());
+        config.secrets = secrets;
         // Tests never touch the real system keychain (the OS stores panic in a test binary).
         config.decision_vault = Some(std::sync::Arc::new(
             tamma_connectors::vault::MemoryVault::new(),

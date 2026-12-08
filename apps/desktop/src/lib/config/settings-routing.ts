@@ -1,5 +1,5 @@
 import { obj, type SettingsEntry } from "../ipc/daemon-ops";
-import { eligibleForRole, TASK_KINDS, TASK_ROLE, type StudioConfig, type TaskKind } from "./studio";
+import { TASK_KINDS, type StudioConfig, type TaskKind } from "./studio";
 
 import { getDriverMeta } from "../components/settings/providers/providerDriverMeta";
 import type { ModelPrice } from "../usage/costMark";
@@ -72,5 +72,14 @@ export function adaptPreset(config: StudioConfig, choices: ModelChoice[]): Studi
     config.tasks[kind] = keys.length ? keys : [...new Set(choices.map(c => c.key))];
   }
   return config;
+}
+
+/**
+ * `next` with `current`'s rankings and role rules. Which accounts and models do each kind
+ * of work is chosen on AI accounts → Roles alone; a preset never changes it.
+ */
+export function keepRankings(next: StudioConfig, current: StudioConfig): StudioConfig {
+  const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+  return { ...next, tasks: copy(current.tasks), roles: copy(current.roles) };
 }
 

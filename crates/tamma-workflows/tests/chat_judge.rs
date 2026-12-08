@@ -33,6 +33,7 @@ fn hub() -> (
     let hub = Arc::new(
         ProviderHub::open(
             HubConfig {
+                secrets: None,
                 providers_dir: dir.path().join("providers"),
                 factory: factory.clone(),
                 clock: Arc::new(SystemClock),

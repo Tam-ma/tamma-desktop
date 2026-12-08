@@ -7305,10 +7305,11 @@ fn the_orchestrator_cannot_answer_a_run_that_is_not_its_own() {
     );
 }
 
-/// The person raised the level `agent-action:implement-task` needs: the Orchestrator cannot
-/// run a stopped run again on its own.
+/// Below the built-in level `agent-action:implement-task` needs, the Orchestrator cannot run a
+/// stopped run again on its own; a saved per-action level does not change that (built-in levels
+/// only), so a saved 0 never lets it through.
 #[test]
-fn the_orchestrator_cannot_rerun_a_stopped_run_above_the_persons_level() {
+fn the_orchestrator_cannot_rerun_a_stopped_run_below_its_built_in_level() {
     let f = fx();
     let wf = f.open();
     let work = orchestrators_run(&f, &wf);
@@ -7321,15 +7322,20 @@ fn the_orchestrator_cannot_rerun_a_stopped_run_above_the_persons_level() {
         [&work],
     )
     .unwrap();
+    let level = tamma_workflows::governance::shipped_catalog()
+        .get("agent-action:implement-task")
+        .expect("implementing a task has a built-in level")
+        .shipped_min_autonomy;
+    assert!(level > 0 && level <= 100, "{level}");
     let mut policy = tamma_workflows::governance::AutonomyPolicy {
-        global_dial: 90,
+        global_dial: level - 1,
         ..Default::default()
     };
     policy
         .action_assignments
         .push(tamma_workflows::governance::ActionAssignment {
             action_key: "agent-action:implement-task".into(),
-            min_autonomy: Some(100),
+            min_autonomy: Some(0),
             enabled: None,
         });
     db.execute(
