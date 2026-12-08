@@ -7966,7 +7966,7 @@ impl Workflows {
                 state["fix_authors"] = json!(authors);
             }
         }
-        state["pending_question"] = json!({"question": crate::ports::one_line(question)});
+        state["pending_question"] = json!({"question": crate::inputs::one_line(question)});
         self.save_stage_state(&wf.workflow_id, stage_id, state)?;
         Ok(Some(
             self.implement_question(wf, stage_id, state)?

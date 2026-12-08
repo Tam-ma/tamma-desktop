@@ -128,9 +128,15 @@ fn routing_role_for(chain: &str) -> &'static str {
 }
 
 /// What materializing imported roles / prompts into the global layer would do.
-fn materialization_plan(global: Option<&Path>, v: &Verified) -> Vec<(PathBuf, String, Value)> {
+///
+/// Fails (before anything is committed or written) when an imported role cannot be rendered
+/// as TOML, rather than materializing an empty role file.
+fn materialization_plan(
+    global: Option<&Path>,
+    v: &Verified,
+) -> Result<Vec<(PathBuf, String, Value)>> {
     let Some(g) = global else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for r in v.components.get("roles").into_iter().flatten() {
@@ -169,7 +175,12 @@ fn materialization_plan(global: Option<&Path>, v: &Verified) -> Vec<(PathBuf, St
         );
         role.insert("mcp_mounts".into(), json!(["tamma-mcp"]));
         role.insert("imported".into(), json!(true));
-        let body = crate::config::to_toml(&Value::Object(role)).unwrap_or_default();
+        let body = crate::config::to_toml(&Value::Object(role)).map_err(|e| {
+            ThreadsError::invalid_coded(
+                codes::IMPORT_SCHEMA,
+                format!("role {id} cannot be written as TOML: {e}"),
+            )
+        })?;
         out.push((
             g.join("agents").join(format!("{id}.toml")),
             body,
@@ -207,7 +218,7 @@ fn materialization_plan(global: Option<&Path>, v: &Verified) -> Vec<(PathBuf, St
             json!({"kind": "prompt", "id": id}),
         ));
     }
-    out
+    Ok(out)
 }
 
 impl Threads {
@@ -263,7 +274,7 @@ impl Threads {
                 "counts": counts,
             }));
         }
-        let plan = materialization_plan(self.cfg.global_dir.as_deref(), &verified);
+        let plan = materialization_plan(self.cfg.global_dir.as_deref(), &verified)?;
         let planned: Vec<Value> = plan
             .iter()
             .map(|(path, body, what)| {
