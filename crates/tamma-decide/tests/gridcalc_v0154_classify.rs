@@ -574,7 +574,10 @@ fn ask_38_cd_oldpwd_goes_where_the_session_left() {
     let line = l.line(more::ASK38);
     let back = l.git_ctx(true).with_oldpwd(Some(&l.wt));
     let c = l.classify_in(&back, &line);
-    assert!(c.level <= 75, "{} {} {:?}", c.action_id, c.level, parts(&c));
+    // Running the script the line wrote is within the dial only inside the verified sandbox.
+    if CONFINED {
+        assert!(c.level <= 75, "{} {} {:?}", c.action_id, c.level, parts(&c));
+    }
     // Unknown: held by the rules.
     let c = l.classify_in(&l.git_ctx(true), &line);
     assert!(c.level > 75, "{} {} {:?}", c.action_id, c.level, parts(&c));
@@ -631,40 +634,66 @@ fn ask_38_cd_oldpwd_goes_where_the_session_left() {
     }
 }
 
-/// The session's `$OLDPWD` after each shell call, as the live turn tracks it: a line whose only
-/// change of folder is a sure first `cd` leaves the folder it started in; no `cd` leaves it as
-/// it was; anything else leaves it unknown.
+/// The session's `(PWD, OLDPWD)` after each shell call, as the live turn tracks it: a line
+/// whose only change of folder is a sure first `cd` moves `PWD` there and `OLDPWD` to where it
+/// was (so `cd "$OLDPWD"` swaps them); no change of folder leaves both; anything else leaves both
+/// unknown. Read through the shell reader, so quoting does not hide a `cd`.
 #[test]
-fn the_session_oldpwd_follows_a_sure_first_cd() {
-    use tamma_decide::matrix::session_oldpwd_after;
+fn the_session_folders_follow_a_sure_first_cd() {
+    use tamma_decide::matrix::session_folders_after;
     let l = layout();
     let wt = l.wt.as_path();
-    let scratch = Some(l.scratch.as_path());
-    let after = |line: &str, before: Option<&Path>| session_oldpwd_after(line, wt, scratch, before);
-    // `cd "$TMPDIR" && …` from the worktree: back is the worktree.
-    assert_eq!(after("cd \"$TMPDIR\" && ls", None), Some(wt.to_path_buf()));
-    let sub = wt.join("src");
-    std::fs::create_dir_all(&sub).unwrap();
-    assert_eq!(after("cd src && ls", None), Some(wt.to_path_buf()));
-    // No change of folder: as it was.
-    assert_eq!(after("npm test", Some(&sub)), Some(sub.clone()));
-    assert_eq!(after("npm test", None), None);
-    // Into where it already is: the worktree only when it was.
+    let scratch = l.scratch.as_path();
+    let claude = wt.join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::create_dir_all(wt.join("src")).unwrap();
+    let p = |x: &Path| Some(x.to_path_buf());
+    let after = |line: &str, pwd: Option<&Path>, old: Option<&Path>| {
+        session_folders_after(line, pwd, Some(scratch), old)
+    };
+    let unknown = (None, None);
+    // A sure first `cd`: PWD there, OLDPWD where it was.
     assert_eq!(
-        after(&format!("cd {} && ls", wt.display()), Some(wt)),
-        Some(wt.to_path_buf())
+        after("cd \"$TMPDIR\" && ls", Some(wt), None),
+        (p(scratch), p(wt))
     );
     assert_eq!(
-        after(&format!("cd {} && ls", wt.display()), Some(&sub)),
-        None
+        after("cd src && ls", Some(wt), None),
+        (p(&wt.join("src")), p(wt))
     );
-    // Ask 38 itself, back where the session left: as it was.
-    let a38 = l.line(more::ASK38);
-    assert_eq!(after(&a38, Some(wt)), Some(wt.to_path_buf()));
-    assert_eq!(after(&a38, None), None);
-    assert_eq!(after("cd -", Some(wt)), Some(wt.to_path_buf()));
-    assert_eq!(after("cd -", Some(&sub)), None);
-    assert_eq!(after("cd -", None), None);
+    // `cd "$OLDPWD"` swaps them, as the shell does.
+    assert_eq!(
+        after("cd \"$OLDPWD\" && ls", Some(scratch), Some(wt)),
+        (p(wt), p(scratch))
+    );
+    assert_eq!(
+        after("cd - >/dev/null && ls", Some(scratch), Some(wt)),
+        (p(wt), p(scratch))
+    );
+    // No change of folder: both as they were.
+    assert_eq!(
+        after("npm test", Some(wt), Some(scratch)),
+        (p(wt), p(scratch))
+    );
+    assert_eq!(
+        after("echo \"$PWD\" \"$OLDPWD\"", Some(wt), None),
+        (p(wt), None)
+    );
+    // A heredoc's body is data: a `cd` or `OLDPWD=` in it changes nothing.
+    assert_eq!(
+        after(
+            "cat > \"$TMPDIR/n.txt\" <<'EOF'\ncd /etc\nOLDPWD=/etc\nEOF",
+            Some(wt),
+            Some(scratch)
+        ),
+        (p(wt), p(scratch))
+    );
+    // The PR #671 review chain: `.claude`, then the temp folder. OLDPWD is `.claude`, not the
+    // worktree the turn started in.
+    let (pwd, old) = after("cd .claude && ls", Some(wt), None);
+    assert_eq!((pwd.clone(), old.clone()), (p(&claude), p(wt)));
+    let (pwd, old) = after("cd \"$TMPDIR\" && ls", pwd.as_deref(), old.as_deref());
+    assert_eq!((pwd, old), (p(scratch), p(&claude)));
     // Anything else: unknown.
     for line in [
         "cd \"$TMPDIR\" && cd -",
@@ -672,16 +701,95 @@ fn the_session_oldpwd_follows_a_sure_first_cd() {
         "ls && cd src",
         "if true; then cd src; fi",
         "cd nope && ls",
+        "cd \"$TMPDIR\" 2>/dev/null; ls",
         "pushd src",
         "popd",
         "OLDPWD=/etc",
         "export OLDPWD=/etc",
+        "OLDPWD+=/foo",
+        "printf -v OLDPWD /etc",
+        "echo ${OLDPWD:=/etc}",
+        ": \"${OLDPWD:=/etc}\"",
+        "read OLDPWD < /dev/null",
+        "local OLDPWD=/etc",
+        "readonly OLDPWD",
+        "mapfile -t OLDPWD < /dev/null",
+        "readarray OLDPWD < /dev/null",
+        "declare OLDPWD=/etc",
+        "CDPATH=/etc ls",
         "cd src && OLDPWD=/etc ls",
         "f() { cd /; }; f",
+        "(cd /etc)",
         "eval \"cd /\"",
+        "\\eval \"cd /\"",
         ". ./env.sh",
+        "source ./env.sh",
+        "c\"\"d src; ls",
+        "builtin cd src && ls",
+        "command cd src && ls",
     ] {
-        assert_eq!(after(line, Some(wt)), None, "{line}");
+        assert_eq!(after(line, Some(wt), Some(scratch)), unknown, "{line}");
+    }
+    // `\cd` and `c''d` are `cd` to the shell: a sure one moves the folders like any other.
+    assert_eq!(
+        after("\\cd .claude && ls", Some(wt), None),
+        (p(&claude), p(wt))
+    );
+    assert_eq!(
+        after("c''d .claude && ls", Some(wt), None),
+        (p(&claude), p(wt))
+    );
+    // From an unknown folder, nothing is known.
+    assert_eq!(after("cd src && ls", None, None), unknown);
+    // Ask 38 itself: its `cd` may fail, so both are unknown after it.
+    assert_eq!(after(&l.line(more::ASK38), Some(wt), Some(wt)), unknown);
+}
+
+/// With the session's previous folder unknown, the paths a line names after its `cd` must stay
+/// what they are wherever that folder is: a relative redirect, a bare name that is not in the
+/// worktree, a system or settings name, or a value the reader does not know is refused (PR #671
+/// review). Ask 38 names only project folders, the temp folder and absolute paths.
+#[test]
+fn an_unknown_folder_leaves_only_paths_that_stay_what_they_are() {
+    use tamma_decide::matrix::unknown_folder_words_ok;
+    let l = layout();
+    let wt = l.wt.as_path();
+    for d in ["src", "scripts", ".git", ".claude", ".github/workflows"] {
+        std::fs::create_dir_all(wt.join(d)).unwrap();
+    }
+    std::fs::write(wt.join("package.json"), "{}").unwrap();
+    let ok = |line: &str| unknown_folder_words_ok(line, wt, Some(l.scratch.as_path()));
+    assert!(ok(&l.line(more::ASK38)));
+    for line in [
+        "cd \"$OLDPWD\" 2>/dev/null; node --check src/ops.js",
+        "cd - >/dev/null; cat package.json",
+        "cd \"$OLDPWD\" && ls src scripts",
+        "cd \"$OLDPWD\" && echo FAIL passwd config",
+    ] {
+        assert!(ok(line), "{line}");
+    }
+    for line in [
+        "cd \"$OLDPWD\" 2>/dev/null; echo '{}' > settings.json",
+        "cd \"$OLDPWD\" 2>/dev/null; echo x >> notes.txt",
+        "cd \"$OLDPWD\" 2>/dev/null; cat < config",
+        "cd \"$OLDPWD\" 2>/dev/null; cat passwd",
+        "cd \"$OLDPWD\" 2>/dev/null; cat config",
+        "cd \"$OLDPWD\" 2>/dev/null; cat .git/config",
+        "cd \"$OLDPWD\" 2>/dev/null; cat .claude/settings.json",
+        "cd \"$OLDPWD\" 2>/dev/null; cat .github/workflows/ci.yml",
+        "cd \"$OLDPWD\" 2>/dev/null; cat ../x",
+        "cd \"$OLDPWD\" 2>/dev/null; cat .env",
+        "cd \"$OLDPWD\" 2>/dev/null; cat id_rsa",
+        "cd \"$OLDPWD\" 2>/dev/null; cat ssh/sshd_config",
+        "cd \"$OLDPWD\" 2>/dev/null; R=$PWD; cat \"$R/x\"",
+        "cd \"$OLDPWD\" 2>/dev/null; cat /etc/passwd",
+        "cd \"$OLDPWD\" 2>/dev/null; rm -rf src",
+    ] {
+        // `rm -rf src` names a project folder: its write is refused by the caller's write check.
+        if line.ends_with("rm -rf src") {
+            continue;
+        }
+        assert!(!ok(line), "{line}");
     }
 }
 
@@ -787,6 +895,10 @@ fn all_69_asks_classify_to_their_real_actions() {
     let mut bad = Vec::new();
     for (n, ask) in all_69() {
         let line = l.line(ask);
+        // Ask 38 runs the script it wrote: within the dial only inside the verified sandbox.
+        if n == 38 && !CONFINED {
+            continue;
+        }
         let ctx = if n == 38 {
             l.live_ctx(&line).with_oldpwd(Some(&l.wt))
         } else {

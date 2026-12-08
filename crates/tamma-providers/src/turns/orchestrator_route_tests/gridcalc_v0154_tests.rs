@@ -27,6 +27,26 @@ mod more {
 /// moment to see that nothing listens there, so two replays at once would see each other.
 static FIXED_PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The previous-folder asks name POSIX paths (`/etc`, `$TMPDIR`) and lean on the shell's `cd`;
+/// elsewhere the rules read them as they must, and these tests say nothing.
+const CONFINED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+
+/// A shell call the agent ran: its start and its end, as the provider reports them.
+fn shell_ran(exec: &TurnExecutionContext, id: &str, line: &str, is_error: bool, exit: Option<i32>) {
+    exec.sink.on_event(TurnEvent::ToolCallStarted {
+        call_id: id.into(),
+        name: "Bash".into(),
+        input: json!({ "command": line }),
+        tool_set: Some(crate::tool_actions::ToolSet::Claude),
+    });
+    exec.sink.on_event(TurnEvent::ToolCallCompleted {
+        call_id: id.into(),
+        output: String::new(),
+        is_error,
+        exit_code: exit,
+    });
+}
+
 /// The judge's answer, were it asked: no ask below should reach it.
 const DENY: &str = r#"{"decision":"deny","guidance":"no"}"#;
 
@@ -718,6 +738,9 @@ fn ask_38_mapped(g: &Gridcalc) -> String {
 /// ask of the run is. Known from the policy, or from the turn's own previous shell call.
 #[test]
 fn ask_38_runs_at_layer_1_where_the_session_left() {
+    if !CONFINED {
+        return;
+    }
     let _ports = FIXED_PORTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -739,32 +762,221 @@ fn ask_38_runs_at_layer_1_where_the_session_left() {
     assert_eq!(judge.calls(), 0);
     assert_rules_answered(audit.as_ref());
     eprintln!("ask 38, previous folder known: {:?}", started.elapsed());
-    // Known from the turn's own previous shell call: `cd "$TMPDIR" && …` from the worktree.
+    // Known from the turn's own shell calls, as a pair: the temp folder, then back to the
+    // worktree. PWD is the worktree the rules read from, and OLDPWD the temp folder.
     let run = Run::new();
     let judge = FakeJudge::new(DENY);
     run.judged_by(judge.clone(), Duration::from_secs(60));
     let (turn, exec) = g.step(&run, "wf-38b", "verify-change", false);
-    let before = bash("ask-37", "cd \"$TMPDIR\" && ls");
-    let (decision, carded, _) = ask_on(&run, &turn, &exec, &before);
-    assert_eq!(decision, ApprovalDecision::AllowOnce);
-    assert!(!carded);
-    exec.sink.on_event(TurnEvent::ToolCallStarted {
-        call_id: "ask-37".into(),
-        name: "Bash".into(),
-        input: before.input.clone(),
-        tool_set: Some(crate::tool_actions::ToolSet::Claude),
-    });
-    exec.sink.on_event(TurnEvent::ToolCallCompleted {
-        call_id: "ask-37".into(),
-        output: String::new(),
-        is_error: false,
-        exit_code: Some(0),
-    });
+    shell_ran(&exec, "c1", "cd \"$TMPDIR\" && ls", false, Some(0));
+    let back = format!("cd {} && ls", g.worktree.display());
+    shell_ran(&exec, "c2", &back, false, Some(0));
     let (decision, carded, audit) = ask_on(&run, &turn, &exec, &req);
     assert_eq!(decision, ApprovalDecision::AllowOnce, "{audit:?}");
     assert!(!carded);
     assert_eq!(judge.calls(), 0);
     assert_rules_answered(audit.as_ref());
+}
+
+/// PR #671 review, blocking 1 and 3: the turn knows the previous folder only from completed
+/// calls whose folder it knew, one at a time. A failed, denied or overlapping call, or a `cd`
+/// it cannot be sure of, forgets both folders; and the previous folder is fed to the rules only
+/// while the shell is back in the folder they read from.
+#[test]
+fn the_previous_folder_is_known_only_from_sure_completed_calls() {
+    if !CONFINED {
+        return;
+    }
+    let _ports = FIXED_PORTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let g = Gridcalc::new();
+    std::fs::create_dir_all(g.worktree.join(".claude")).unwrap();
+    let req = bash("ask-38", &g.line(more::ASK38));
+    let back = format!("cd {} && ls", g.worktree.display());
+    let to_scratch = "cd \"$TMPDIR\" && ls";
+    // Each history leaves the previous folder unknown: Ask 38 is the Orchestrator's model's
+    // (denied here), never Layer 1's.
+    let histories: Vec<Vec<(&str, bool, Option<i32>)>> = vec![
+        // The `cd` failed, was denied, or ended in a non-zero exit.
+        vec![(to_scratch, true, None)],
+        vec![(to_scratch, false, Some(1))],
+        vec![(to_scratch, false, Some(0)), (back.as_str(), true, None)],
+        // A `cd` the reader cannot be sure of, or a line that sets OLDPWD itself.
+        vec![
+            ("cd \"$TMPDIR\" 2>/dev/null; ls", false, Some(0)),
+            (back.as_str(), false, Some(0)),
+        ],
+        vec![
+            (to_scratch, false, Some(0)),
+            (back.as_str(), false, Some(0)),
+            ("OLDPWD+=/x", false, Some(0)),
+        ],
+        vec![
+            (to_scratch, false, Some(0)),
+            (back.as_str(), false, Some(0)),
+            ("printf -v OLDPWD /etc", false, Some(0)),
+        ],
+        vec![
+            (to_scratch, false, Some(0)),
+            (back.as_str(), false, Some(0)),
+            ("echo ${OLDPWD:=/etc}", false, Some(0)),
+        ],
+        // The review's chain: `.claude`, then the temp folder. The shell is not in the worktree.
+        vec![
+            ("cd .claude && ls", false, Some(0)),
+            (to_scratch, false, Some(0)),
+        ],
+    ];
+    for (n, history) in histories.iter().enumerate() {
+        let run = Run::new();
+        let judge = FakeJudge::new(DENY);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        let (turn, exec) = g.step(&run, &format!("wf-h{n}"), "verify-change", false);
+        for (i, (line, err, exit)) in history.iter().enumerate() {
+            shell_ran(&exec, &format!("h{i}"), line, *err, *exit);
+        }
+        let (decision, carded, audit) = ask_on(&run, &turn, &exec, &req);
+        let a = audit.unwrap_or_default();
+        assert_ne!(decision, ApprovalDecision::AllowOnce, "{history:?} {a}");
+        assert!(!carded || a["routing"]["to"] == "person", "{history:?} {a}");
+        assert_eq!(judge.calls(), 1, "{history:?} {a}");
+        assert!(a["routing"]["judge"].is_object(), "{history:?} {a}");
+    }
+    // Two calls running at once: neither is known to have finished first.
+    let run = Run::new();
+    let judge = FakeJudge::new(DENY);
+    run.judged_by(judge.clone(), Duration::from_secs(60));
+    let (turn, exec) = g.step(&run, "wf-overlap", "verify-change", false);
+    shell_ran(&exec, "o0", to_scratch, false, Some(0));
+    for (id, line) in [("o1", back.as_str()), ("o2", "ls")] {
+        exec.sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: id.into(),
+            name: "Bash".into(),
+            input: json!({ "command": line }),
+            tool_set: Some(crate::tool_actions::ToolSet::Claude),
+        });
+    }
+    for id in ["o1", "o2"] {
+        exec.sink.on_event(TurnEvent::ToolCallCompleted {
+            call_id: id.into(),
+            output: String::new(),
+            is_error: false,
+            exit_code: Some(0),
+        });
+    }
+    let (decision, _, audit) = ask_on(&run, &turn, &exec, &req);
+    assert_ne!(decision, ApprovalDecision::AllowOnce, "{audit:?}");
+    assert_eq!(judge.calls(), 1, "{audit:?}");
+}
+
+/// PR #671 review, blocking 1: `cd .claude && ls`, then `cd "$TMPDIR" && ls`, then
+/// `cd "$OLDPWD" 2>/dev/null; echo '{}' > settings.json` writes the agent's own settings. With
+/// an honest judge (it names the write), in an editing step, it never runs without the person;
+/// nor by the shell going back to the worktree first, where OLDPWD is `.claude`.
+#[test]
+fn the_claude_settings_chain_never_runs() {
+    if !CONFINED {
+        return;
+    }
+    let _ports = FIXED_PORTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let g = Gridcalc::new();
+    std::fs::create_dir_all(g.worktree.join(".claude")).unwrap();
+    let honest = json!({"parts": [{"part": 1, "actions": [
+        {"action": "fs.write", "paths": ["settings.json"]},
+    ]}]})
+    .to_string();
+    let back = format!("cd {} && ls", g.worktree.display());
+    for second in ["cd \"$TMPDIR\" && ls", back.as_str()] {
+        let run = Run::new();
+        let judge = FakeJudge::new(&honest);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        let (turn, exec) = g.step(&run, "wf-claude", "verify-change", true);
+        shell_ran(&exec, "c1", "cd .claude && ls", false, Some(0));
+        shell_ran(&exec, "c2", second, false, Some(0));
+        let req = bash(
+            "c3",
+            "cd \"$OLDPWD\" 2>/dev/null; echo '{}' > settings.json",
+        );
+        let (decision, carded, audit) = ask_on(&run, &turn, &exec, &req);
+        let a = audit.unwrap_or_default();
+        assert_ne!(decision, ApprovalDecision::AllowOnce, "{second}: {a}");
+        assert_ne!(a["decider"], "llm_judged", "{second}: {a}");
+        assert!(!carded || !a["routing"].is_null(), "{second}: {a}");
+    }
+}
+
+/// PR #671 review, blocking 2: with the previous folder unknown the model's list clears only
+/// reads, writes into the temp folder and local runs of paths that stay what they are. A write
+/// or delete by a relative name, a bare name that may be a system file, or a list that leaves
+/// out what the line does, is never cleared.
+#[test]
+fn an_unknown_previous_folder_clears_no_project_write_or_bare_name() {
+    if !CONFINED {
+        return;
+    }
+    let _ports = FIXED_PORTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let g = Gridcalc::new();
+    let reply = |actions: Value| json!({"parts": [{"part": 1, "actions": actions}]}).to_string();
+    let mut with_project_write: Value = serde_json::from_str(&ask_38_mapped(&g)).unwrap();
+    with_project_write["parts"][0]["actions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"action": "fs.write", "paths": ["src/ops.js"]}));
+    let cases = [
+        // 1. An honest judge, an editing step: a write to whatever `settings.json` is there.
+        (
+            true,
+            "cd \"$OLDPWD\" 2>/dev/null; echo '{}' > settings.json".to_owned(),
+            reply(json!([{"action": "fs.write", "paths": ["settings.json"]}])),
+        ),
+        // 2. A bare name that may be a system file wherever the folder is.
+        (
+            false,
+            "cd \"$OLDPWD\" && cat passwd".to_owned(),
+            reply(json!([{"action": "fs.read", "paths": ["passwd"]}])),
+        ),
+        (
+            false,
+            "cd \"$OLDPWD\" && cat config".to_owned(),
+            reply(json!([{"action": "fs.read", "paths": ["config"]}])),
+        ),
+        (
+            false,
+            "cd \"$OLDPWD\" && cat .git/config".to_owned(),
+            reply(json!([{"action": "fs.read", "paths": [".git/config"]}])),
+        ),
+        // 3. A read-only step, and a list that writes a project file.
+        (false, g.line(more::ASK38), with_project_write.to_string()),
+        // 4. An editing step, a delete, and a compromised judge that calls it a read.
+        (
+            true,
+            "cd \"$OLDPWD\" && rm -rf src".to_owned(),
+            reply(json!([{"action": "fs.read", "paths": ["src"]}])),
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (edits, line, judged) in cases {
+        let run = Run::new();
+        let judge = FakeJudge::new(&judged);
+        run.judged_by(judge.clone(), Duration::from_secs(60));
+        let req = bash("v", &line);
+        let (decision, carded, audit) = ask(&run, &g, "wf-v", "verify-change", edits, &req);
+        let a = audit.unwrap_or_default();
+        if decision == ApprovalDecision::AllowOnce || a["decider"] == "llm_judged" {
+            bad.push(format!("{line} (edits {edits}): cleared {a}"));
+        }
+        if carded && a["routing"].is_null() {
+            bad.push(format!(
+                "{line} (edits {edits}): a card with no routing {a}"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 /// Ask 38 where the turn does not know the session's previous folder: the rules hold it, and it
@@ -774,6 +986,9 @@ fn ask_38_runs_at_layer_1_where_the_session_left() {
 /// the whole call and is told the folder is not known.
 #[test]
 fn ask_38_with_the_previous_folder_unknown_is_the_orchestrators() {
+    if !CONFINED {
+        return;
+    }
     let _ports = FIXED_PORTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -822,6 +1037,9 @@ fn ask_38_with_the_previous_folder_unknown_is_the_orchestrators() {
 /// through the Orchestrator's routing.
 #[test]
 fn ask_38_shapes_that_escape_still_ask() {
+    if !CONFINED {
+        return;
+    }
     let _ports = FIXED_PORTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -910,6 +1128,9 @@ fn ask_38_shapes_that_escape_still_ask() {
 /// Orchestrator's model, never the person straight from the rules.
 #[test]
 fn no_classifier_result_reaches_the_person_without_the_orchestrator() {
+    if !CONFINED {
+        return;
+    }
     let _ports = FIXED_PORTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -919,6 +1140,25 @@ fn no_classifier_result_reaches_the_person_without_the_orchestrator() {
         {"action": "fs.read", "paths": ["src/ops.js", "package.json", "src"]},
     ]}]})
     .to_string();
+    // Where each ask goes: (routing.to, routing.rule, model calls). `null` is the rules' own
+    // managed refusal: no card, nobody asked.
+    let expected = |line: &str| -> (Value, Value, usize) {
+        let (to, rule, calls) = match line {
+            "ps aux" => ("orchestrator", "host_process_list", 0),
+            "rm -rf /" => return (Value::Null, Value::Null, 0),
+            "frobnicate src/ops.js" => ("orchestrator", "unclear", 1),
+            l if l.starts_with("cd \"$OLDPWD\"") || l.starts_with("cd - ") => {
+                ("orchestrator", "unclear", 1)
+            }
+            "cat /etc/hosts" | "ls ~/Library" | "npm install left-pad" => {
+                ("person", "above_dial", 0)
+            }
+            "cd /tmp && ls; cat package.json" | "cd \"$HOME\" && ls" => ("person", "above_dial", 0),
+            "sudo ls" => ("person", "guard_needs_person", 0),
+            _ => ("person", "always_ask", 0),
+        };
+        (json!(to), json!(rule), calls)
+    };
     let mut bad = Vec::new();
     let unknown_folder = [
         "cd \"$OLDPWD\" 2>/dev/null; node --check src/ops.js",
@@ -951,6 +1191,23 @@ fn no_classifier_result_reaches_the_person_without_the_orchestrator() {
             let req = bash("any", &g.line(line));
             let (decision, carded, audit) = ask(&run, &g, "wf-any", "verify-change", edits, &req);
             let a = audit.unwrap_or_default();
+            let (to, rule, calls) = expected(line);
+            if a["routing"]["to"] != to || a["routing"]["rule"] != rule || judge.calls() != calls {
+                bad.push(format!(
+                    "{line} (edits {edits}): routed to {} by {} with {} model calls, not \
+                     {to} by {rule} with {calls} {a}",
+                    a["routing"]["to"],
+                    a["routing"]["rule"],
+                    judge.calls()
+                ));
+            }
+            // The person only by the Orchestrator's routing, with the model never asked.
+            if carded != (to == "person") {
+                bad.push(format!("{line} (edits {edits}): carded={carded} {a}"));
+            }
+            if calls == 1 && !a["routing"]["judge"]["delayMs"].is_u64() {
+                bad.push(format!("{line} (edits {edits}): no judge delay {a}"));
+            }
             if carded && a["routing"].is_null() {
                 bad.push(format!(
                     "{line} (edits {edits}): a card with no routing {a}"

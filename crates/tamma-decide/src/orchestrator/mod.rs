@@ -52,6 +52,18 @@ pub trait AskPolicy: std::fmt::Debug {
     fn runs_back_in_start(&self) -> bool {
         false
     }
+    /// The levels of the parts the rules read in the ask's call with the session's previous
+    /// folder taken as the start folder ([`Self::runs_back_in_start`]), each with its action:
+    /// what the model's list of an unknown-folder call must cover. Empty (the default) when the
+    /// policy cannot tell.
+    fn back_in_start_parts(&self) -> Vec<(String, u8)> {
+        Vec::new()
+    }
+    /// Whether `path` is in the run's temporary folder: the one place a read-only step writes.
+    /// `false` (the default) when the policy cannot tell.
+    fn in_scratch(&self, _path: &str) -> bool {
+        false
+    }
     /// Whether the turn's shell runs inside an OS sandbox that was checked to have applied,
     /// which keeps every read inside the run's read roots and every write inside the run,
     /// whatever folder a part runs in. `false` (the default) when the policy cannot tell.
