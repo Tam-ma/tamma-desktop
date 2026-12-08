@@ -22,6 +22,12 @@ import { ui } from "../../stores/ui.svelte";
 import OrcThread from "../canvas/OrcThread.svelte";
 import VirtualStream from "../primitives/VirtualStream.svelte";
 
+// The limit notices below carry reset times relative to "now"; pin the clock in those tests
+// (Mon 30 Nov 2026, 12:00 local time) so they never depend on the day CI runs. afterEach
+// restores real timers.
+const NOW = new Date(2026, 10, 30, 12, 0);
+const pinClock = () => vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
+
 function makeMessage(index: number): MessageItem {
   return {
     kind: "message",
@@ -177,6 +183,7 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     const state = initialDaemonState();
     applyStoredEvents(state, [], true, []);
     const fx: Effect[] = [];
+    pinClock();
     const resets = new Date(2026, 11, 1, 23, 39).getTime();
     applyStoredEvents(
       state,
@@ -382,6 +389,7 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
 
   it("5 (Symptom B): suppresses replayed policy toasts on reset; provider limit events never toast, replayed or live", () => {
     const state = initialDaemonState();
+    pinClock();
     const resets = new Date(2026, 11, 1, 14, 59).getTime();
 
     // Historical replay (reset = true) must update state but NEVER emit toast effects.
@@ -860,6 +868,7 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
 
   it("10 (Finding 5): multi-page replay via applyBatch suppresses toasts on page 2+ while hydrating state cleanly", () => {
     const state = initialDaemonState();
+    pinClock();
     const resets = new Date(2026, 11, 1, 14, 59).getTime();
 
     // Page 1: reset=true, replay=true
@@ -923,6 +932,7 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
 
   it("11 (Finding 6): multiple windows (5h + weekly) and unnamed -> named limit events keep the account out without any toast", () => {
     const state = initialDaemonState();
+    pinClock();
     const resets5h = new Date(2026, 11, 1, 14, 59).getTime();
     const resetsWeekly = new Date(2026, 11, 6, 14, 59).getTime();
     const fx = applyBatch(state, [
