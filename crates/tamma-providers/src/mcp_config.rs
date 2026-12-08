@@ -132,6 +132,9 @@ pub(crate) fn private_agent_config(
     server.env.remove("TAMMA_AGENT_TOKEN");
     server.env.remove("TAMMA_TURN_TOKEN");
     server.env.remove("TAMMA_TURN_ID");
+    // The handshake nonce is read from the same owner-only file: never also in the harness's
+    // own config (OpenCode's `OPENCODE_CONFIG_CONTENT`) or process arguments.
+    server.env.remove(crate::mcp_visibility::HANDSHAKE_ENV);
     server.env.insert(
         "TAMMA_AGENT_CONFIG".into(),
         file.path().to_string_lossy().into_owned(),
@@ -245,6 +248,28 @@ mod tests {
         assert_eq!(servers[0].env["TAMMA_AGENT_CONFIG"], path.to_string_lossy());
         drop(file);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_handshake_nonce_lives_only_in_the_private_file_when_there_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let hs = crate::mcp_visibility::HANDSHAKE_ENV;
+        let mut servers = [McpServerSpec::new("tamma", "tamma")
+            .env("TAMMA_TURN_TOKEN", "fixture")
+            .env("TAMMA_TURN_ID", "t1")
+            .env(hs, "nonce-1")];
+        let file = private_agent_config(dir.path(), &mut servers)
+            .unwrap()
+            .unwrap();
+        let config: Value = serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["tamma"]["env"][hs], "nonce-1");
+        assert!(!servers[0].env.contains_key(hs));
+        // No credential, no private file: the nonce stays in the server's own env.
+        let mut plain = [McpServerSpec::new("tamma", "tamma").env(hs, "nonce-2")];
+        assert!(private_agent_config(dir.path(), &mut plain)
+            .unwrap()
+            .is_none());
+        assert_eq!(plain[0].env[hs], "nonce-2");
     }
 
     #[test]

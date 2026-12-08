@@ -488,6 +488,14 @@ pub struct UsageState {
     /// `agy_sign_in_unconfirmed`). Kept in memory only: it is checked again after a restart.
     #[serde(skip)]
     pub cannot_run: Option<String>,
+    /// The account's harness hides Tamma's own MCP tools from the model (its own plugin or
+    /// config), as its last completed turns showed ([`crate::mcp_visibility`]). Cleared by a
+    /// turn that sees them.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::mcp_visibility::ToolsHidden::is_empty"
+    )]
+    pub tools_hidden: crate::mcp_visibility::ToolsHidden,
     /// `Some(false)` once a probe reported unsupported.
     #[serde(default)]
     pub probe_supported: Option<bool>,

@@ -1025,6 +1025,10 @@ pub struct McpServer<C> {
     turn_token: Option<String>,
     agent_session: bool,
     initialized: bool,
+    /// The attempt's handshake nonce ([`tamma_providers::mcp_visibility::HANDSHAKE_ENV`]),
+    /// reported to the daemon once the harness asks for the tool list, so Tamma can tell a
+    /// harness that never offered its tools to the model (#677).
+    handshake: Option<String>,
 }
 
 impl<C> std::fmt::Debug for McpServer<C> {
@@ -1134,10 +1138,12 @@ impl<C: ControlPlane> McpServer<C> {
         let turn_id = read_cfg("TAMMA_TURN_ID");
         let turn_token = read_cfg("TAMMA_TURN_TOKEN");
         let agent_session = read_cfg_or_env(tamma_core::AGENT_SESSION_ENV).is_some();
+        let handshake = read_cfg_or_env(tamma_providers::mcp_visibility::HANDSHAKE_ENV);
         let mut server = Self::with_token(plane, policy, token);
         server.turn_id = turn_id;
         server.turn_token = turn_token;
         server.agent_session = agent_session;
+        server.handshake = handshake;
         server.recompute_policy();
         server
     }
@@ -1152,6 +1158,7 @@ impl<C: ControlPlane> McpServer<C> {
             base_policy: policy.clone(),
             policy,
             initialized: false,
+            handshake: None,
         };
         server.recompute_policy();
         server
@@ -1203,6 +1210,28 @@ impl<C: ControlPlane> McpServer<C> {
 
     pub fn initialized(&self) -> bool {
         self.initialized
+    }
+
+    /// Associates the attempt's handshake nonce (as `TAMMA_MCP_HANDSHAKE` would).
+    pub fn with_handshake(mut self, nonce: Option<String>) -> Self {
+        self.handshake = nonce.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    /// Tells the daemon the harness asked for the tool list (once; a failure only means the
+    /// daemon may later count the turn as not having listed, never a failed `tools/list`).
+    fn report_handshake(&mut self, tools: usize) {
+        let Some(nonce) = self.handshake.take() else {
+            return;
+        };
+        if let Err(e) = self.plane.call_with_timeout(
+            "provider.mcp.handshake",
+            json!({"nonce": nonce, "tools": tools}),
+            5_000,
+        ) {
+            // Never on stdout (the protocol); stderr is the harness's log.
+            eprintln!("tamma mcp: could not report the tool-list handshake: {e}");
+        }
     }
 
     /// Consumes the server, returning its control plane.
@@ -1266,6 +1295,7 @@ impl<C: ControlPlane> McpServer<C> {
             "ping" => rpc_result(id, json!({})),
             "tools/list" => {
                 let tools: Vec<Value> = self.policy.tools().map(ToolDef::descriptor).collect();
+                self.report_handshake(tools.len());
                 rpc_result(id, json!({ "tools": tools }))
             }
             "tools/call" => self.call_tool(id, &params),
@@ -1709,6 +1739,41 @@ mod tests {
         assert!(TOOLS
             .iter()
             .all(|t| !(t.route)(&Map::new()).starts_with("task.")));
+    }
+
+    #[test]
+    fn the_tool_list_reports_the_attempts_handshake_once() {
+        #[derive(Default)]
+        struct Recording(Vec<(String, Value)>);
+        impl ControlPlane for Recording {
+            fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+                self.0.push((method.to_owned(), params));
+                Ok(json!({}))
+            }
+        }
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let mut server =
+            McpServer::from_config_and_env(Recording::default(), ToolPolicy::agent(), None, |k| {
+                (k == tamma_providers::mcp_visibility::HANDSHAKE_ENV).then(|| "nonce-1".into())
+            });
+        let listed = server.handle(list.clone()).unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert!(listed > 0);
+        server.handle(list.clone());
+        let calls = server.into_plane().0;
+        assert_eq!(
+            calls,
+            vec![(
+                "provider.mcp.handshake".to_owned(),
+                json!({"nonce": "nonce-1", "tools": listed})
+            )]
+        );
+        // Without a nonce (no attempt asked for one): nothing is reported.
+        let mut quiet = McpServer::with_token(Recording::default(), ToolPolicy::agent(), None);
+        quiet.handle(list);
+        assert!(quiet.into_plane().0.is_empty());
     }
 
     #[test]

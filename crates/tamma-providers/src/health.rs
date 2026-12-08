@@ -17,15 +17,26 @@ pub enum HealthIssue {
     Unreachable,
     /// Its setup cannot run with the installed tool (not a sign-in problem).
     CannotRun,
+    /// It runs, but its harness's own plugin or config hides Tamma's tools from the model
+    /// ([`crate::mcp_visibility`]). Tamma keeps using it and never changes that config.
+    ToolsHidden,
 }
 
 impl HealthIssue {
+    /// Whether it keeps the account from taking work. [`HealthIssue::ToolsHidden`] does not:
+    /// Tamma keeps routing work to that account, so it may still be named as the account
+    /// that takes another's work, and moves away from it are still told.
+    pub fn blocks_work(self) -> bool {
+        self != HealthIssue::ToolsHidden
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             HealthIssue::Out => "out",
             HealthIssue::SignIn => "sign_in",
             HealthIssue::Unreachable => "unreachable",
             HealthIssue::CannotRun => "cannot_run",
+            HealthIssue::ToolsHidden => "tools_hidden",
         }
     }
 }
@@ -112,6 +123,7 @@ mod tests {
             (HealthIssue::SignIn, "sign_in"),
             (HealthIssue::Unreachable, "unreachable"),
             (HealthIssue::CannotRun, "cannot_run"),
+            (HealthIssue::ToolsHidden, "tools_hidden"),
         ] {
             assert_eq!(issue.as_str(), wire);
             assert_eq!(serde_json::to_value(issue).unwrap(), wire);
