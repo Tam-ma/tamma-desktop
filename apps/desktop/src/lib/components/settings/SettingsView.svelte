@@ -76,7 +76,10 @@
     "automation/fast-decisions": "max-w-3xl",
     "ai-accounts/roles": "max-w-5xl",
     "advanced/cli": "max-w-[44rem]",
+    "advanced/import": "max-w-[44rem]",
   };
+  /** Widths from narrowest to widest, so a section's header can take its widest page's width. */
+  const WIDTH_ORDER = ["max-w-2xl", "max-w-[44rem]", "max-w-3xl", "max-w-5xl"];
   const GROUPS = ["Work", "App", "Advanced"] as const;
 
   let query = $state("");
@@ -86,7 +89,36 @@
   const page = $derived(section.pages.find((p) => p.id === ui.settingsPage) ?? section.pages[0]!);
   const key = $derived(`${section.id}/${page.id}`);
   const studioPage = $derived(key in STUDIO_PAGES ? STUDIO_PAGES[key as StudioKey] : undefined);
-  const width = $derived(studioPage ? "max-w-5xl" : (PAGE_WIDTH[key] ?? WIDTH[section.id] ?? "max-w-[44rem]"));
+  function pageWidth(sectionId: SettingsSectionId, pageId: string): string {
+    const k = `${sectionId}/${pageId}`;
+    return k in STUDIO_PAGES ? "max-w-5xl" : (PAGE_WIDTH[k] ?? WIDTH[sectionId] ?? "max-w-[44rem]");
+  }
+  /**
+   * The Describe box, heading and tabs keep one width across a section's pages (its widest page),
+   * so moving between tabs never shifts or re-wraps them; each page body keeps its own width.
+   */
+  const width = $derived(
+    section.pages
+      .map((p) => pageWidth(section.id, p.id))
+      .reduce((a, b) => (WIDTH_ORDER.indexOf(b) > WIDTH_ORDER.indexOf(a) ? b : a)),
+  );
+
+  let sidebarNav = $state<HTMLElement | null>(null);
+  let tabList = $state<HTMLElement | null>(null);
+  // Keep the open page in view in the sidebar, also when it was opened by search or a link.
+  $effect(() => {
+    void ui.settingsSection;
+    void ui.settingsPage;
+    void query;
+    const el = sidebarNav?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (typeof el?.scrollIntoView === "function") el.scrollIntoView({ block: "nearest" });
+    // On a narrow window the tab row scrolls sideways; keep the open tab in it.
+    const tab = tabList?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (tab && tabList && typeof tabList.scrollTo === "function") {
+      const left = tab.offsetLeft - tabList.offsetLeft;
+      if (left < tabList.scrollLeft || left + tab.offsetWidth > tabList.scrollLeft + tabList.clientWidth) tabList.scrollTo({ left: Math.max(0, left - 16) });
+    }
+  });
   const hits = $derived(searchSettings(query, i18n.experimental));
 
   function go(target: { section: SettingsSectionId; page?: string }): void {
@@ -151,7 +183,7 @@
       />
     </div>
 
-    <nav class="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto" aria-label="Settings navigation">
+    <nav class="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto" aria-label="Settings navigation" bind:this={sidebarNav}>
       {#if query.trim()}
         <!-- Search jumps straight to a page. -->
         <div class="flex flex-col gap-px" data-testid="settings-search-results">
@@ -252,7 +284,7 @@
       {/if}
       {#if section.pages.length > 1}
         <!-- Every page of the section, as tabs at the top of the page body. -->
-        <div class="mt-3 flex flex-wrap gap-1 border-b border-line" role="tablist" aria-label="{section.label} pages" data-testid="settings-tabs">
+        <div class="mt-3 flex flex-nowrap gap-1 overflow-x-auto shadow-[inset_0_-1px_0_var(--color-line)] [scrollbar-width:none]" role="tablist" aria-label="{section.label} pages" data-testid="settings-tabs" bind:this={tabList}>
           {#each section.pages as p (p.id)}
             {@const current = p.id === page.id}
             <button
@@ -262,7 +294,7 @@
               aria-selected={current}
               aria-controls="settings-page-body"
               tabindex={current ? 0 : -1}
-              class="-mb-px border-b-2 px-2.5 pb-1.5 text-xs font-medium {current ? 'border-accent text-fg' : 'border-transparent text-muted hover:text-fg'}"
+              class="shrink-0 border-b-2 px-2.5 pb-1.5 text-xs font-medium whitespace-nowrap {current ? 'border-accent text-fg' : 'border-transparent text-muted hover:text-fg'}"
               data-testid="settings-tab-{section.id}-{p.id}"
               onclick={() => go({ section: section.id, page: p.id })}
               onkeydown={tabKey}

@@ -92,6 +92,36 @@ describe("Settings: one home, two levels", () => {
     expect(within(screen.getByTestId("settings-tabs")).getByTestId("settings-tab-automation-approvals")).toHaveAttribute("aria-selected", "true");
   });
 
+  it("a section's heading and tabs keep one width across its pages, on one row, and the open page is scrolled into the sidebar", async () => {
+    const scrolled: string[] = [];
+    const original = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolled.push(this.dataset["testid"] ?? "");
+    };
+    try {
+      await renderShell();
+      ui.openSettings("automation");
+      const header = await screen.findByTestId("settings-page-header");
+      const widths = new Set<string>();
+      for (const page of ["autonomy", "approvals", "environments", "net-hosts", "design-budget", "prompts"]) {
+        ui.setSettingsSection("automation", page);
+        await waitFor(() => expect(screen.getByTestId("settings-content")).toHaveAttribute("data-page", page));
+        widths.add([...screen.getByTestId("settings-page-header").classList].filter((c) => c.startsWith("max-w-")).join(" "));
+      }
+      expect([...widths]).toEqual(["max-w-5xl"]);
+      expect(header.isConnected).toBe(true);
+      const tabs = screen.getByTestId("settings-tabs");
+      expect(tabs.className).toContain("flex-nowrap");
+      expect(tabs.className).not.toContain("flex-wrap ");
+
+      // Opened by a link far down the list, the page is brought into view in the sidebar.
+      ui.setSettingsSection("tamma-ai", "connection");
+      await waitFor(() => expect(scrolled).toContain("settings-page-tamma-ai-connection"));
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original;
+    }
+  });
+
   it("page tabs follow the tabs pattern: one Tab stop, arrow keys, Home/End, and a labelled panel", async () => {
     await renderShell();
     ui.openSettings("automation", "autonomy");
