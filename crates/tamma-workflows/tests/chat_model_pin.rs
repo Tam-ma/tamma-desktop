@@ -205,10 +205,10 @@ fn a_fallback_reply_names_the_options_it_dropped() {
     );
 }
 
-/// The chat's account runs out: the reply is the real reason with the reset time, and it
-/// offers the next ranked account instead of moving there on its own.
+/// The chat's account runs out mid-conversation: the chat moves on its own to the next ranked
+/// account and the reply opens with why and until when. No switch is offered or waited for.
 #[test]
-fn an_out_of_usage_reply_says_why_until_when_and_offers_the_next_account() {
+fn an_out_of_usage_chat_says_why_until_when_and_continues_on_the_next_account() {
     tamma_providers::limits::set_local_offset_secs(0);
     let (factory, chat) = chat();
     let now = tamma_providers::clock::Clock::now_ms(&SystemClock);
@@ -227,23 +227,127 @@ fn an_out_of_usage_reply_says_why_until_when_and_offers_the_next_account() {
             WindowKind::Weekly,
             Some(resets),
         ));
-    let err = chat.reply(&request(None)).unwrap_err();
+    let reply = chat.reply(&request(None)).unwrap();
+    assert_eq!(reply.provider_instance_id.as_deref(), Some("second"));
     assert_eq!(
-        err.reason.as_deref(),
-        Some(tamma_workflows::ports::QUOTA_EXHAUSTED)
-    );
-    assert_eq!(
-        err.message,
+        reply.text,
         format!(
-            "Claude is out of weekly usage until {}.",
+            "Tool (first) is out until {}; continuing on Tool (second).\n\n[second:m] done: hello",
             tamma_providers::limits::local_time_label_at(resets, 0)
         )
     );
-    let data = err.data.unwrap();
-    assert_eq!(data["account_id"], "first");
-    assert_eq!(data["resets_at_ms"], resets);
-    assert_eq!(data["switch_to"]["instance_id"], "second");
-    assert!(data["switch_to"]["offer_id"].is_string(), "{data}");
-    assert_eq!(data["workflow_id"], "orc-shop");
-    assert_eq!(factory.account("second").counters().turns, 0);
+    assert_eq!(factory.account("second").counters().turns, 1);
+}
+
+/// `chat()` with the hub's events kept, to see what the status bar is told.
+fn chat_with_events() -> (
+    Arc<ScriptedFactory>,
+    HubChat,
+    Arc<std::sync::Mutex<Vec<tamma_providers::ProviderEvent>>>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    let sink: EventSink = Arc::new(move |e| kept.lock().unwrap().push(e));
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: dir.path().join("providers"),
+                factory: factory.clone(),
+                clock: Arc::new(SystemClock),
+                ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                default_mcp_servers: Vec::new(),
+                secrets: None,
+                env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+                sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+            },
+            sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    for id in ["first", "second"] {
+        hub.register(spec(json!({
+            "instance_id": id, "driver": "claude", "account": id, "account_home": "isolated",
+            "display_name": "Tool", "models": ["m"],
+        })))
+        .unwrap();
+    }
+    hub.set_chain(spec(json!({"chain": {
+        "id": "desktop-orchestrator", "scope": {"role": "orchestrator"},
+        "entries": [{"instance_id": "first", "model": "m"}, {"instance_id": "second", "model": "m"}]
+    }})))
+    .unwrap();
+    let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(Arc::new(
+        |_| {},
+    )));
+    (factory, HubChat::new(hub, turns), seen)
+}
+
+/// The chat's account runs out and another ranked account has usage left: the chat moves on
+/// its own, the reply opens with why, and the fallback is recorded for the status bar
+/// (`QUOTA.FELL_BACK`, automatic). Nothing is offered: no switch waits for the person.
+#[test]
+fn a_chat_whose_account_runs_out_continues_on_the_fallback_and_says_so() {
+    tamma_providers::limits::set_local_offset_secs(0);
+    let (factory, chat, seen) = chat_with_events();
+    let resets = 4_102_444_800_000; // 2100-01-01
+    factory
+        .account("first")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(resets),
+        ));
+    let reply = chat.reply(&request(None)).unwrap();
+    assert_eq!(reply.provider_instance_id.as_deref(), Some("second"));
+    let note = format!(
+        "Tool (first) is out until {}; continuing on Tool (second).",
+        tamma_providers::limits::local_time_label_at(resets, 0)
+    );
+    assert_eq!(reply.text, format!("{note}\n\n[second:m] done: hello"));
+    let seen = seen.lock().unwrap();
+    let fell_back: Vec<_> = seen
+        .iter()
+        .filter(|e| e.event_type == "PROVIDER_FAILOVER.QUOTA.FELL_BACK")
+        .collect();
+    assert_eq!(fell_back.len(), 1, "{fell_back:?}");
+    assert_eq!(fell_back[0].payload["mode"], "automatic");
+    assert_eq!(fell_back[0].payload["fromAccountId"], "first");
+    assert_eq!(fell_back[0].payload["toAccountId"], "second");
+    assert!(
+        !seen
+            .iter()
+            .any(|e| e.event_type == "PROVIDER_FAILOVER.QUOTA.SWITCH_OFFERED"),
+        "the chat offered a switch"
+    );
+    drop(seen);
+    // The next message stays on the fallback, with no note: the move was told once.
+    let reply = chat.reply(&request(None)).unwrap();
+    assert_eq!(reply.provider_instance_id.as_deref(), Some("second"));
+    assert_eq!(reply.text, "[second:m] done: hello");
+}
+
+/// Every ranked account is out: the chat stops with the real reason and offers no account.
+#[test]
+fn a_chat_with_no_account_left_stops_with_the_reason_and_offers_nothing() {
+    let (factory, chat, seen) = chat_with_events();
+    for id in ["first", "second"] {
+        factory.account(id).fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(4_102_444_800_000),
+        ));
+    }
+    let err = chat.reply(&request(None)).unwrap_err();
+    assert_eq!(err.reason.as_deref(), Some("quota_exhausted"), "{err:?}");
+    assert!(err.message.contains("out of weekly usage until"), "{err:?}");
+    let data = err.data.expect("the quota notice");
+    assert!(data["switch_to"].is_null(), "{data}");
+    assert!(!seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.event_type == "PROVIDER_FAILOVER.QUOTA.SWITCH_OFFERED"));
 }

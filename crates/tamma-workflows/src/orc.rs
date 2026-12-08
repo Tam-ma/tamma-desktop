@@ -863,7 +863,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "workflow.start",
         Some("platform-task:workflow.control"),
         "mutation",
-        "Start a catalog workflow. Args: definition_id; optional brief (the request in brief), title, issue_id, dry_run; optional test_command and lint_command, each a list of arguments such as [\"npm\",\"run\",\"test\"] at the top level of the arguments, never inside context; optional context with summary, conversation and work_state each as one plain-text string (an object work_state is read as text, its test and lint commands as the top-level ones), findings as a list of texts, and documents [{id?, title, content}].",
+        "Start a catalog workflow. Args: definition_id; optional brief (the request in brief), title, issue_id, dry_run; optional test_command and lint_command, each a list of arguments such as [\"npm\",\"run\",\"test\"] at the top level of the arguments, never inside context; optional checks_confirmed: true only when the person's message you are answering says yes to your question naming those exact check commands; optional context with summary, conversation and work_state each as one plain-text string (an object work_state is read as text, its test and lint commands as the top-level ones), findings as a list of texts, and documents [{id?, title, content}].",
     ),
     (
         "workflow.resume",
@@ -1164,6 +1164,7 @@ const ORC_START_FIELDS: &[&str] = &[
     "dry_run",
     "test_command",
     "lint_command",
+    "checks_confirmed",
 ];
 
 /// The keys a start proposal's `input` may carry. `original_request` is the daemon's own (it
@@ -2009,27 +2010,69 @@ impl Workflows {
         if asked().next().is_none() {
             return Ok(Vec::new());
         }
-        let shell = self.read(|c| crate::policy::decide(c, "tool:shell_execute"))?;
+        // A confirmed check runs as the project's own local tooling (`shell.run.local`), or
+        // through the shell when the person automated all of it (`tool:shell_execute`).
+        let shell = self.read(|c| {
+            let any = crate::policy::decide(c, "tool:shell_execute")?;
+            if any.decision == Decision::Automated {
+                return Ok(any);
+            }
+            crate::policy::decide(c, "shell.run.local")
+        })?;
         let resolve = crate::service::lock(&self.project_config).clone();
-        let (Decision::Automated, Some((_, path)), Some(resolve)) = (shell.decision, root, resolve)
-        else {
+        let (Some((_, path)), Some(resolve)) = (root, resolve) else {
             return Ok(asked().collect());
         };
         let config = resolve(Path::new(path))?;
+        let shell_automated = shell.decision == Decision::Automated;
         // A test command counts only as the person's own answer to the test command card,
-        // while what it runs is what it ran when confirmed (never another command's slot).
-        let confirmed = |check: &StartCheck, argv: &Value| match check {
-            StartCheck::Test => {
-                crate::test_command::confirmed_in(&config).is_some_and(|c| json!(c) == *argv)
-            }
-            StartCheck::Lint => config["confirmed_commands"]
-                .as_array()
-                .is_some_and(|confirmed| confirmed.contains(argv)),
+        // while what it runs is what it ran when confirmed (never another command's slot), and
+        // only while the person's settings let such a command run on its own.
+        let confirmed = |check: &StartCheck, argv: &Value| {
+            shell_automated
+                && match check {
+                    StartCheck::Test => crate::test_command::confirmed_in(&config)
+                        .is_some_and(|c| json!(c) == *argv),
+                    StartCheck::Lint => config["confirmed_commands"]
+                        .as_array()
+                        .is_some_and(|confirmed| confirmed.contains(argv)),
+                }
         };
-        Ok(checks
-            .iter()
-            .filter_map(|(key, argv)| argv.filter(|argv| !confirmed(key, argv)).map(|_| *key))
-            .collect())
+        // A check the project declares that runs within the dial needs nobody's OK (P0
+        // v0.1.61: running and testing the project never asks at default autonomy); it is
+        // recorded once the run uses it.
+        let under_dial = |check: &StartCheck, argv: &Value| -> Result<bool> {
+            let Ok(argv) = serde_json::from_value::<Vec<String>>(argv.clone()) else {
+                return Ok(false);
+            };
+            // Never over the person's own answer: a project with a confirmed command asks
+            // about another one.
+            let answered = match check {
+                StartCheck::Test => crate::test_command::confirmed_in(&config).is_some(),
+                StartCheck::Lint => crate::test_command::confirmed_lint_in(&config).is_some(),
+            };
+            if answered {
+                return Ok(false);
+            }
+            self.read(|c| {
+                crate::test_command::check_runs_under_dial(
+                    c,
+                    Path::new(path),
+                    &config,
+                    &argv,
+                    *check == StartCheck::Lint,
+                )
+            })
+        };
+        let mut out = Vec::new();
+        for (key, argv) in &checks {
+            if let Some(argv) = argv {
+                if !confirmed(key, argv) && !under_dial(key, argv)? {
+                    out.push(*key);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Whether the local person confirmed every one of `unconfirmed` (the start's checks that
@@ -2089,6 +2132,66 @@ impl Workflows {
         let repo = root.map(|(_, path)| Path::new(path.as_str()));
         // Only a confirmation that was recorded lets the start run.
         self.confirm_chat_checks(project, message_id, repo, &checks, &by)
+    }
+
+    /// Whether the local person's reply this turn answers (`message_id`) OKs the start's
+    /// `unconfirmed` checks, as the Orchestrator read it (`checks_confirmed` on the start): the
+    /// Orchestrator knows what it asked, so a yes in any words counts (P0 v0.1.61). The daemon
+    /// still proves the reply could be one: it is the verified local person's own message in
+    /// this request, Tamma's messages just before it asked a question naming each check
+    /// exactly as the start runs it, and the reply holds no negation, condition or refusal.
+    /// Only then are the commands recorded as the person's, as in [`Self::checks_confirmed_in_chat`].
+    fn checks_confirmed_by_reply(
+        &self,
+        project: &str,
+        message_id: &str,
+        args: &Value,
+        unconfirmed: &[StartCheck],
+        root: Option<&(String, String)>,
+    ) -> Result<bool> {
+        let argv =
+            |v: Option<&Value>| -> Option<Vec<String>> { serde_json::from_value(v?.clone()).ok() };
+        let test = argv(args.get("test_command"));
+        let lint = argv(args["input"].get("lint_command"));
+        let said = self.read(|c| person_said(c, project, message_id))?;
+        // The reply is the message this turn answers: the newest of the request.
+        let Some(reply) = said.last() else {
+            return Ok(false);
+        };
+        if !reply.person || !crate::test_command::is_local_person(&reply.author) {
+            return Ok(false);
+        }
+        let mut lines = Vec::new();
+        for check in unconfirmed {
+            let command = match check {
+                StartCheck::Test => test.as_deref(),
+                StartCheck::Lint => lint.as_deref(),
+            };
+            let Some(command) = command else {
+                return Ok(false);
+            };
+            // A command the shell classifier reads as dangerous (a shell, elevation, network,
+            // secret or path outside the folder) is approved only on the card.
+            let safe = root.is_some_and(|(_, path)| {
+                crate::test_command::safe_to_confirm_in_chat(Path::new(path), command)
+            });
+            let Some(line) = chat_confirm::command_line(command).filter(|_| safe) else {
+                return Ok(false);
+            };
+            lines.push(line);
+        }
+        if !chat_confirm::asked_permission_for(&reply.before, &lines)
+            || !chat_confirm::reads_as_yes(&reply.text, &lines)
+        {
+            return Ok(false);
+        }
+        let has = |k: StartCheck| unconfirmed.contains(&k);
+        let checks = crate::test_command::StartChecks::confirmed(
+            test.filter(|_| has(StartCheck::Test)),
+            lint.filter(|_| has(StartCheck::Lint)),
+        );
+        let repo = root.map(|(_, path)| Path::new(path.as_str()));
+        self.confirm_chat_checks(project, message_id, repo, &checks, &reply.author)
     }
 
     /// `project.jev_reasoning`: the per-project switch for the `jev.decide` tool (off by default).
@@ -2275,6 +2378,11 @@ impl Workflows {
                 .map_or_else(|| json!({"accounts": []}), |h| h.list(false))),
             "workflow.start" => match orc_start_args(&args, project, root) {
                 Ok(mut args) => {
+                    // The Orchestrator's reading of the person's reply, never a start param.
+                    let checks_confirmed = args
+                        .as_object_mut()
+                        .and_then(|a| a.remove("checks_confirmed"))
+                        == Some(json!(true));
                     let unconfirmed = match self.unconfirmed_checks(&args, root) {
                         Ok(unconfirmed) => unconfirmed,
                         Err(e) => return json!({"tool":name,"status":"failed","reason":e.message}),
@@ -2398,6 +2506,23 @@ impl Workflows {
                             Ok(confirmed) => can_start = confirmed,
                             Err(e) => {
                                 return json!({"tool":name,"status":"failed","reason":e.message})
+                            }
+                        }
+                        // The Orchestrator read the person's reply to its question about the
+                        // checks as a yes ("Yes, go ahead and do it now."): the reply decides,
+                        // once the daemon proves it could be one.
+                        if !can_start && checks_confirmed {
+                            match self.checks_confirmed_by_reply(
+                                project,
+                                &chat.message_id,
+                                &args,
+                                &unconfirmed,
+                                root,
+                            ) {
+                                Ok(confirmed) => can_start = confirmed,
+                                Err(e) => {
+                                    return json!({"tool":name,"status":"failed","reason":e.message})
+                                }
                             }
                         }
                     }
@@ -4106,7 +4231,7 @@ const START_AWAITS_PERSON: &str = "Nothing has started yet. The work starts only
 
 /// What the Orchestrator reads with a start that waits only on the person's OK for its check
 /// commands (the setting lets the start itself run).
-const START_AWAITS_CHECKS: &str = "Nothing has started yet: the person has not confirmed the check commands this start runs. They can press Approve and start on the card at the end of the chat (also listed under Decisions), or confirm in chat: ask them whether the work may use each command, written exactly as the start runs it. If they reply yes, or name those exact commands themselves, send the same start again and it starts. Tell the person this plainly. Send another start only to change what it asks for: it replaces this card.";
+const START_AWAITS_CHECKS: &str = "Nothing has started yet: the person has not confirmed the check commands this start runs. They can press Approve and start on the card at the end of the chat (also listed under Decisions), or confirm in chat: ask them whether the work may use each command, written exactly as the start runs it. If they reply yes in any words, send the same start again with checks_confirmed: true and it starts; if they name those exact commands themselves, send the same start again. Tell the person this plainly. Send another start only to change what it asks for: it replaces this card.";
 
 /// The tools whose success means work began (here or in another project).
 const STARTS_WORK: &[&str] = &[

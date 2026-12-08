@@ -2507,9 +2507,10 @@ impl ChatModel for HubChat {
         spec.model = self.pin_for(req, &spec.workflow_id);
         spec.options = req.options.clone();
         spec.strict_pin = req.strict_pin;
-        // The chat never moves to another account on its own when its account runs out: it
-        // says why and offers the next one (automatic in an unattended folder).
-        spec.quota_switch = tamma_providers::hub::QuotaSwitch::Offer;
+        // The chat moves on its own to the next ranked account that has usage left, and the
+        // reply opens with why ("… is out until …; continuing on …"); with none left it stops
+        // with the reason. It never stops to offer a switch.
+        spec.quota_switch = tamma_providers::hub::QuotaSwitch::Automatic;
         if req.allowed_tools.is_some() {
             spec.allowed_tools = req.allowed_tools.clone();
         }
@@ -2548,11 +2549,20 @@ impl ChatModel for HubChat {
                 _ => text.push(line),
             }
         }
-        // The account the person chose could not answer and another one did: the reply
-        // opens with that sentence, so it is read and kept with the message.
+        // The account the person chose could not answer, or the chat's account ran out, and
+        // another one did: the reply opens with that sentence, so it is read and kept with
+        // the message.
         let mut text = text.join("\n").trim().to_owned();
-        if let Some(note) = v["pin_fallback"]["note"].as_str().filter(|n| !n.is_empty()) {
-            text = format!("{note}\n\n{text}");
+        let note = v["pin_fallback"]["note"]
+            .as_str()
+            .or_else(|| v["quota_fallback"]["note"].as_str())
+            .filter(|n| !n.is_empty());
+        if let Some(note) = note {
+            text = if text.is_empty() {
+                note.to_owned()
+            } else {
+                format!("{note}\n\n{text}")
+            };
         }
         Ok(ChatReply {
             models: TurnModels::read(&v),
