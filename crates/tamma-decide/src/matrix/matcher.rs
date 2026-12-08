@@ -4831,13 +4831,16 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize, brackets: bool) -> Option<(S
             saw_any = true;
             saw_quotes = true;
             i += 1;
+            // The quoted text's bytes, decoded once at the closing quote: a byte of a
+            // multi-byte character pushed as a `char` would be another character.
+            let mut quoted: Vec<u8> = Vec::new();
             while i < bytes.len() && bytes[i] != b'"' {
                 let c = bytes[i];
                 // A backslash that makes `"`, `\`, `$` or `` ` `` itself is one literal
                 // character (a loop's value spliced next to an unknown one, gridcalc v0.1.54
                 // ask 42: `echo "$n $t  data-testid=\"sort-asc\""`).
                 if c == b'\\' && matches!(bytes.get(i + 1), Some(b'"' | b'\\' | b'$' | b'`')) {
-                    word.push(bytes[i + 1] as char);
+                    quoted.push(bytes[i + 1]);
                     i += 2;
                     continue;
                 }
@@ -4848,12 +4851,13 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize, brackets: bool) -> Option<(S
                 if c == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
                     return None;
                 }
-                word.push(c as char);
+                quoted.push(c);
                 i += 1;
             }
             if i >= bytes.len() {
                 return None;
             }
+            word.push_str(&rebuilt_text(quoted));
             i += 1;
             continue;
         }
@@ -7690,7 +7694,7 @@ fn try_parse_function_def<F: Fn(u8) -> bool>(
     let mut k = start;
 
     let mut has_function_kw = false;
-    if command[k..].starts_with("function")
+    if bytes[k..].starts_with(b"function")
         && bytes.get(k + 8).is_some_and(|b| b.is_ascii_whitespace())
     {
         has_function_kw = true;
@@ -7856,7 +7860,7 @@ fn extract_and_strip_case_blocks(command: &str) -> (String, Vec<String>, bool) {
             while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                 k += 1;
             }
-            if command[k..].starts_with("case")
+            if bytes[k..].starts_with(b"case")
                 && bytes.get(k + 4).is_some_and(|c| c.is_ascii_whitespace())
             {
                 match parse_case_block(command, k) {
@@ -7939,7 +7943,7 @@ fn parse_case_block(command: &str, start: usize) -> Option<(Vec<String>, usize)>
         }
         if !dq
             && word_sub_depth == 0
-            && command[i..].starts_with("in")
+            && bytes[i..].starts_with(b"in")
             && (i == word_start || bytes[i - 1].is_ascii_whitespace())
             && bytes
                 .get(i + 2)
@@ -7971,7 +7975,7 @@ fn parse_case_block(command: &str, start: usize) -> Option<(Vec<String>, usize)>
             return None;
         }
         // Check for closing `esac`.
-        if command[i..].starts_with("esac")
+        if bytes[i..].starts_with(b"esac")
             && bytes.get(i + 4).is_none_or(|n| {
                 n.is_ascii_whitespace() || matches!(*n, b';' | b'&' | b'|' | b')' | b'}')
             })
@@ -8085,7 +8089,7 @@ fn parse_case_block(command: &str, start: usize) -> Option<(Vec<String>, usize)>
                     i += 1;
                     continue;
                 }
-                if command[i..].starts_with("case")
+                if bytes[i..].starts_with(b"case")
                     && (i == body_start
                         || bytes[i - 1].is_ascii_whitespace()
                         || bytes[i - 1] == b';')
@@ -8095,7 +8099,7 @@ fn parse_case_block(command: &str, start: usize) -> Option<(Vec<String>, usize)>
                     i += 4;
                     continue;
                 }
-                if command[i..].starts_with("esac")
+                if bytes[i..].starts_with(b"esac")
                     && (i == body_start
                         || bytes[i - 1].is_ascii_whitespace()
                         || bytes[i - 1] == b';')
@@ -21446,21 +21450,23 @@ mod tests {
         let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let ctx = MatchContext::for_run(&root);
         for name in ["x", "\u{202e}x", "caf\u{e9}", "\u{6587}\u{4ef6}"] {
-            let cls = classify_call_with_map(
-                shipped_matrix(),
-                &ctx,
-                &ToolCall::Bash {
-                    command: format!("ls '{name}'"),
-                },
-                CommandMap::builtin_ref(),
-                &ShippedLevels,
-            );
-            assert_eq!(
-                (cls.action_id.as_str(), cls.level),
-                ("fs.read", 0),
-                "{name:?}: {:?}",
-                cls.part_decisions
-            );
+            for command in [format!("ls '{name}'"), format!("ls \"{name}\"")] {
+                let cls = classify_call_with_map(
+                    shipped_matrix(),
+                    &ctx,
+                    &ToolCall::Bash {
+                        command: command.clone(),
+                    },
+                    CommandMap::builtin_ref(),
+                    &ShippedLevels,
+                );
+                assert_eq!(
+                    (cls.action_id.as_str(), cls.level),
+                    ("fs.read", 0),
+                    "{command:?}: {:?}",
+                    cls.part_decisions
+                );
+            }
         }
     }
 
@@ -21475,6 +21481,32 @@ mod tests {
         let (rest, defs) = extract_and_strip_function_defs("f() { :; }; ls '\u{202e}x'");
         assert_eq!(defs.len(), 1);
         assert!(rest.ends_with("; ls '\u{202e}x'"), "{rest:?}");
+        // An escaped character that is not ASCII, in a `case` word, pattern and body: read
+        // past whole, never split (the text after it was once sliced inside the character).
+        for command in [
+            "case \\\u{e9} in a) :;; esac",
+            "case a in \\\u{e9}) :;; esac",
+            "case a in a) echo \\\u{e9};; esac",
+            "case a in a) echo \\\u{e9} in esac;; esac",
+        ] {
+            let (_, _, malformed) = extract_and_strip_case_blocks(command);
+            assert!(!malformed, "{command:?}");
+            let cls = classify_call_with_map(
+                shipped_matrix(),
+                &MatchContext::default(),
+                &ToolCall::Bash {
+                    command: command.to_owned(),
+                },
+                CommandMap::builtin_ref(),
+                &ShippedLevels,
+            );
+            assert_ne!(cls.action_id, "unknown", "{command:?}");
+        }
+        let mut at = 0;
+        assert_eq!(
+            parse_simple_word("\"caf\u{e9} \\\"\u{202e}\\\"\"".as_bytes(), &mut at, false),
+            Some(("caf\u{e9} \"\u{202e}\"".to_owned(), true))
+        );
         let (rest, bodies, malformed) =
             extract_and_strip_case_blocks("case a in a) ls '\u{202e}x';; esac; cat '\u{e9}'");
         assert!(!malformed);

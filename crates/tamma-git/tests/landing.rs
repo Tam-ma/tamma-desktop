@@ -48,8 +48,6 @@ impl Fx {
         let repo = base.join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
-        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
-        git(&repo, &["config", "core.autocrlf", "false"]);
         // The helper skips the system config and Tamma's git does not; pin line endings in the
         // repo so both read files the same way (Windows sets `core.autocrlf=true` system-wide).
         git(&repo, &["config", "core.autocrlf", "false"]);

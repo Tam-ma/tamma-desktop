@@ -62,6 +62,7 @@ jobs:
               - 'rustfmt.toml'
               - 'rust-toolchain*'
               - '.cargo/**'
+              - '.config/nextest.toml'
               - '.github/workflows/ci-and-security.yml'
 
   secret-and-instance-guard:
@@ -495,6 +496,7 @@ jobs:
           }
       # Every target that does not build on Windows, in one pass.
       - name: Build all tests
+        id: build
         run: cargo check --locked --workspace --all-targets --keep-going
       - uses: taiki-e/install-action@v2
         with:
@@ -505,9 +507,10 @@ jobs:
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
         run: cargo nextest run --locked --workspace --profile ci
-      # nextest does not run doc tests.
+      # nextest does not run doc tests. They run after failing tests too, but not when the
+      # build already failed: they would only repeat its errors.
       - name: Doc tests
-        if: success() || failure()
+        if: (success() || failure()) && steps.build.outcome == 'success'
         run: cargo test --locked --workspace --doc
 
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).

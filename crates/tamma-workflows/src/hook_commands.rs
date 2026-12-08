@@ -1152,8 +1152,10 @@ impl Resolver<'_> {
         let p = Path::new(py);
         let inside =
             |p: &Path| p.starts_with(&self.top) || self.git_dirs.iter().any(|g| p.starts_with(g));
-        // From the root (`/usr/bin/python3` is too, read by Git Bash on Windows).
-        p.has_root()
+        // A full path on this OS. On Windows `/c/…` (Git Bash's spelling) and `\\x` (the current
+        // drive's root) are not: where they lead can't be told here, so they are not a system
+        // Python (Git Bash would run `/c/<checkout>/.venv/…`, a program in the checkout).
+        p.is_absolute()
             && !p.components().any(|c| matches!(c, Component::ParentDir))
             && !inside(p)
             && tamma_core::paths::canonicalize(p).map_or(true, |c| !inside(&c))
