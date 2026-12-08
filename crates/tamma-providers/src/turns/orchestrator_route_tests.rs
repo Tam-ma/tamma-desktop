@@ -945,6 +945,7 @@ fn an_orchestrator_answer_does_not_wait_on_a_busy_orchestrator_turn() {
 
 mod gridcalc_v0154_orchestrator_tests;
 mod gridcalc_v0154_tests;
+mod gridcalc_v0160_tests;
 mod guard_triage_tests;
 mod judged_tests;
 mod mcp_proxy_tests;
@@ -1038,3 +1039,4 @@ fn f12_the_persons_answer_to_an_agent_question_carries_its_routing() {
 }
 
 mod workflow_sleep_tests;
+mod workflow_step_tests;

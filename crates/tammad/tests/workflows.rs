@@ -1066,17 +1066,12 @@ async fn ac6_schedule_at_most_once_recovery() {
 #[path = "common/fake_provider.rs"]
 mod fake_provider;
 
+/// No tool approval of a workflow step waits for the person (owner's rule, v0.1.61): a step
+/// agent's ask the Orchestrator does not allow is refused at once, with what to do instead.
+/// No turn of the run ever holds a pending approval, nothing is recorded as put to the person,
+/// and the refused step's provider stops instead of waiting.
 #[tokio::test]
-async fn workflow_completion_keeps_the_tag_from_an_approval_reply() {
-    approval_reaches_completion(false).await;
-}
-
-#[tokio::test]
-async fn an_approval_can_be_retried_after_the_completion_store_recovers() {
-    approval_reaches_completion(true).await;
-}
-
-async fn approval_reaches_completion(interrupt_store: bool) {
+async fn a_workflow_steps_ask_never_waits_for_the_person() {
     let home = Home::new();
     let repo = test_repo(&home);
     let daemon = home.start().await;
@@ -1094,44 +1089,31 @@ async fn approval_reaches_completion(interrupt_store: bool) {
         json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"wait":false}),
     )
     .await;
-    let (turn_id, request_id) = tokio::time::timeout(Duration::from_secs(30), async {
+    let finished = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let turns = call(&mut c, "provider.turn.list", json!({})).await;
-            if let Some(turn) = turns["turns"]
-                .as_array()
-                .unwrap()
+            let turns = turns["turns"].as_array().unwrap().clone();
+            assert!(
+                turns.iter().all(|t| t["pending_approvals"] == 0),
+                "a step's ask waits for the person: {turns:?}"
+            );
+            if let Some(done) = turns
                 .iter()
-                .find(|turn| turn["pending_approvals"] == 1)
+                .find(|t| t["sub_thread_id"].is_string() && t["status"] != "running")
             {
-                let turn_id = turn["turn_id"].as_str().unwrap();
-                let page = call(&mut c, "provider.turn.events", json!({"turn_id":turn_id})).await;
-                if let Some(request_id) =
-                    page["pending_approvals"][0]["request"]["request_id"].as_str()
-                {
-                    break (turn_id.to_owned(), request_id.to_owned());
-                }
+                break done.clone();
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("the workflow turn asks for tool approval");
-    let answer = json!({"turn_id":turn_id,"request_id":request_id,"decision":"allow_once"});
-    if interrupt_store {
-        let db = rusqlite::Connection::open(home.root.path().join("workflows/workflows.sqlite"))
-            .unwrap();
-        db.execute_batch("CREATE TRIGGER offline_inputs BEFORE INSERT ON completion_inputs BEGIN SELECT RAISE(FAIL, 'input store offline'); END").unwrap();
-        let err = c
-            .call("provider.turn.approval.respond", answer.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.rpc().unwrap().kind(),
-            Some(tamma_core::ErrorCode::Internal)
-        );
-        db.execute_batch("DROP TRIGGER offline_inputs").unwrap();
-    }
-    let retry = c.call("provider.turn.approval.respond", answer).await;
+    .expect("the step's turn ends");
+    assert_ne!(finished["status"], "completed", "{finished}");
+    let types = store_types(&mut c).await;
+    assert!(
+        !types.iter().any(|t| t == "DECISION.APPROVAL.REQUESTED"),
+        "{types:?}"
+    );
     call(
         &mut c,
         "workflow.cancel",
@@ -1139,26 +1121,6 @@ async fn approval_reaches_completion(interrupt_store: bool) {
     )
     .await;
     daemon.shutdown().await;
-
-    let db =
-        rusqlite::Connection::open(home.root.path().join("workflows/workflows.sqlite")).unwrap();
-    use rusqlite::OptionalExtension;
-    let input: Option<String> = db
-        .query_row(
-            "SELECT text FROM completion_inputs WHERE workflow_id = ?1 AND input_id = ?2",
-            rusqlite::params![
-                workflow["workflow_id"].as_str().unwrap(),
-                format!("{turn_id}:{request_id}")
-            ],
-            |row| row.get(0),
-        )
-        .optional()
-        .unwrap();
-    assert_eq!(
-        (retry.is_ok(), input.as_deref()),
-        (true, Some("Tool approval: allow_once")),
-        "reply after store recovery: {retry:?}"
-    );
 }
 
 #[tokio::test]
@@ -1323,8 +1285,10 @@ async fn implementation_report(scenario: &str) {
     daemon.shutdown().await;
 }
 
+/// A step's provider that hangs after its tool call (its ask refused, it never reads the
+/// answer) is killed when the run is stopped.
 #[tokio::test]
-async fn stop_kills_provider_waiting_for_approval() {
+async fn stop_kills_a_step_provider_that_hangs() {
     let home = Home::new();
     let daemon = home.start().await;
     let mut c = client(&daemon).await;
@@ -1344,15 +1308,15 @@ async fn stop_kills_provider_waiting_for_approval() {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let turns = call(&mut c, "provider.turn.list", json!({})).await;
-        if turns["turns"]
+        let live = turns["turns"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|t| t["pending_approvals"] == 1)
-        {
+            .any(|t| t["sub_thread_id"].is_string() && t["status"] == "running");
+        if live && !fake_provider::calls(home.dir.path()).is_empty() {
             break;
         }
-        assert!(Instant::now() < deadline, "no approval: {turns}");
+        assert!(Instant::now() < deadline, "no step turn: {turns}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let pid = fake_provider::calls(home.dir.path())[0]["pid"].to_string();

@@ -1007,6 +1007,15 @@ impl LiveTurn {
                 }
             }
         }
+        // No agent's tool approval reaches a person from a workflow step (owner's rule,
+        // v0.1.61): whatever would have gone to the person (above the dial, always-ask, a guard
+        // that names the person, the agent's own question, an ask the model escalated, could not
+        // see or was not there to judge) the Orchestrator refuses, with what the agent may do
+        // instead. The rule, kind and judge record stay, so the audit says why it was held.
+        if policy.workflow_step && orchestrator_disposition(&routing).is_none() {
+            routing.to = RouteTo::Orchestrator;
+            routing.answer = Some(OrchestratorAnswer::StepHeld);
+        }
         if let (RouteTo::Orchestrator, Some(answer)) = (routing.to, routing.answer) {
             let allow = answer.allows();
             audit.decider = if answer == OrchestratorAnswer::Judged {
@@ -1155,7 +1164,9 @@ impl LiveTurn {
         let (_, audit) =
             DecisionModule::with_rules(self.policy.dial).decide_with_audit(&classified.request);
         let (audit, routing) = self.route_to_orchestrator(policy, req, audit);
-        if orchestrator_disposition(&routing).is_none() {
+        if orchestrator_disposition(&routing).is_none()
+            || self.person_remembered(policy, req, classified, &routing)
+        {
             return Err(Box::new((audit, routing)));
         }
         self.emit_decision_audit(&audit, Some(&req.request_id), Some(elapsed_ms(asked_at)));
@@ -1169,6 +1180,29 @@ impl LiveTurn {
             meta,
             None,
         ))
+    }
+
+    /// Whether the person's own remembered answer for this project covers a workflow step's
+    /// ask the Orchestrator would hold ([`OrchestratorAnswer::StepHeld`]): the person decided
+    /// it already ("Always allow" or "Always deny" on an earlier card), so that answer stands,
+    /// with no card.
+    fn person_remembered(
+        &self,
+        policy: &crate::approvals::ReadPolicy,
+        req: &ApprovalRequest,
+        classified: &crate::approvals::Classified,
+        routing: &Routing,
+    ) -> bool {
+        if routing.answer != Some(OrchestratorAnswer::StepHeld) || !policy.memory.is_attached() {
+            return false;
+        }
+        let key = policy
+            .memory_key(self.cwd.as_deref(), req, &classified.request)
+            .ok();
+        matches!(
+            answer_from_memory_or_route(&policy.memory, key.as_ref(), MemorySource::Person, || ()),
+            Answer::Remembered(_)
+        )
     }
 
     /// The Orchestrator's routing of `req` again, when it allowed `req` and that allow no
@@ -1652,6 +1686,12 @@ impl LiveTurn {
         // so an answer that no longer holds at dispatch can still put a card to the person.
         if orchestrator_answer.is_some() {
             return disposition;
+        }
+        // A workflow step's ask is never put to a person, whatever path reached here: the
+        // routing above refuses each one for the Orchestrator, and this holds should any path
+        // not. Nothing is parked, recorded as requested, or shown.
+        if policy.workflow_step {
+            return Disposition::Refuse;
         }
         if slot.published {
             return disposition;
@@ -2172,6 +2212,8 @@ impl ApprovalHandler for RegistryApprovals {
                         NET_REFUSAL
                     } else if policy.sleep_refused(req) {
                         WORKFLOW_SLEEP_REFUSAL
+                    } else if policy.workflow_step {
+                        tamma_decide::decision::STEP_HELD_REFUSAL
                     } else {
                         "the request is no longer available"
                     }),

@@ -216,7 +216,12 @@ pub struct ReadPolicy {
     /// agent putting itself to sleep there is never right (supervisor's ruling): a wake-up or
     /// schedule (`schedule.create`: Claude Code's `ScheduleWakeup` and `CronCreate`, Tamma's
     /// `tamma_wake_schedule`) is refused by rule at every dial, with no person and no model
-    /// asked ([`Self::sleep_refused`]). Only Tamma sets it, where it starts a step's turn.
+    /// asked ([`Self::sleep_refused`]). No tool approval of the step's agents reaches a
+    /// person either (owner's rule, v0.1.61): an ask the Orchestrator does not allow, whatever
+    /// would have sent it to the person, the Orchestrator refuses with what the agent may do
+    /// instead (`OrchestratorAnswer::StepHeld`); the agent reports a blocker back to the
+    /// Orchestrator, which decides whether to ask the person in the main chat. Only Tamma sets
+    /// it, where it starts a step's turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workflow_step: bool,
     /// The run's own evidence folder under Tamma's data home, when present (also included in
@@ -3661,9 +3666,13 @@ fn shell_stays_in_folder(cls: &Classification) -> bool {
         && shell_part_ids(cls).into_iter().all(|id| {
             id != SHELL_OPAQUE
                 && id != "unknown"
-                && shipped_matrix().action_by_id(id).is_some_and(|a| {
-                    !a.where_.is_empty() && a.where_.iter().all(|w| *w == ActionWhere::In)
-                })
+                // A fixed toolchain location or version (`node --version`, `which -a node`,
+                // `ls ~/.nvm/versions/node`): a read outside that names nothing of the person's
+                // own ([`RUN_READS`]). It never stops a line from staying in the folder.
+                && (id == "fs.read.toolchain"
+                    || shipped_matrix().action_by_id(id).is_some_and(|a| {
+                        !a.where_.is_empty() && a.where_.iter().all(|w| *w == ActionWhere::In)
+                    }))
         })
 }
 
