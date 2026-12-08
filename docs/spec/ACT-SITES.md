@@ -60,8 +60,8 @@ acts **Tamma itself** performs outside a turn.
 | spawn | 3 | 0 |
 | fs_write | 401 | 387 |
 | network | 102 | 102 |
-| durable_state | 646 | 257 |
-| **all** | **1152** | **746** |
+| durable_state | 657 | 260 |
+| **all** | **1163** | **749** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -143,10 +143,11 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `append.rs` | `insert_event`: 2 durable_state; `pin_blobs`: 1 durable_state; `store_receipt`: 1 durable_state | none |
+| `append.rs` | `insert_event`: 2 durable_state; `link_blobs`: 1 durable_state; `pin_blobs`: 1 durable_state; `store_receipt`: 1 durable_state | none |
 | `blob.rs` | `new`: 1 fs_write; `private_create`: 1 fs_write; `remove`: 1 fs_write; `sweep_tmp`: 1 fs_write; `write`: 3 fs_write | none |
 | `migrations.rs` | `migrate_to`: 3 durable_state | none |
 | `projection.rs` | `apply`: 2 durable_state | none |
+| `shred.rs` | `commit`: 8 durable_state; `compact`: 1 durable_state; `create_key`: 1 durable_state | (event via helper) [STORE.SCOPE.SHREDDED, WORKFLOW.START.COMPLETED] |
 | `store.rs` | `backup_to`: 4 durable_state, 1 fs_write; `copy_projection`: 1 durable_state; `ensure_store_id`: 1 durable_state; `evict_expendable`: 1 durable_state; `get_blob`: 2 durable_state; `new`: 2 durable_state; `open_at`: 2 durable_state; `put_blob`: 1 durable_state; `read`: 1 durable_state; `reconcile_blobs`: 1 durable_state; `restore_before`: 2 durable_state; `restrict_permissions`: 1 fs_write | none |
 
 ## The context store (store B): segments, index, blobs, quarantine
@@ -356,7 +357,7 @@ acts **Tamma itself** performs outside a turn.
 | `ipc/gateway/mod.rs` | `<module>`: 1 network; `gateway_rpc_ws`: 1 network; `listen`: 1 network | none |
 | `ipc/gateway/peer_relay.rs` | `<module>`: 1 network; `send_peer_via_relay`: 1 network | none |
 | `ipc/gateway/relay.rs` | `<module>`: 1 network; `connect`: 1 network | none |
-| `ipc/lawh_hosted.rs` | `<module>`: 1 network; `live_once`: 1 network; `new`: 2 network; `read_capped`: 1 network; `write_private`: 1 fs_write | none [LAWH.EXPORT.WRITE_FAILED, LAWH.HOSTED.BAD_RESPONSE, LAWH.HOSTED.NOT_LINKED, LAWH.HOSTED.OFFLINE, LAWH.HOSTED.RESPONSE_TOO_LARGE, LAWH.HOSTED.TASK] |
+| `ipc/lawh_hosted.rs` | `<module>`: 1 network; `live_once`: 1 network; `new`: 2 network; `read_capped`: 1 network; `write_private`: 1 fs_write | none [LAWH.EXPORT.WRITE_FAILED, LAWH.HOSTED.BAD_RESPONSE, LAWH.HOSTED.NOT_LINKED, LAWH.HOSTED.NO_DATA, LAWH.HOSTED.OFFLINE, LAWH.HOSTED.RESPONSE_TOO_LARGE, …] |
 | `ipc/native.rs` | `mint`: 3 fs_write | none [COMPUTER_USE.EFFECT.UNCERTAIN] |
 | `ipc/transport.rs` | `accept`: 1 network; `bind`: 2 fs_write, 2 network; `cleanup`: 1 fs_write; `connect`: 2 network | none |
 | `lock.rs` | `open_private`: 1 fs_write; `publish`: 2 fs_write; `release`: 1 fs_write | none |
