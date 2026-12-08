@@ -5215,7 +5215,7 @@ mod tests {
             .cloned()
             .expect("ACT.TOOL.STARTED for own-read");
         assert_eq!(started_own["payload"]["actionId"], "fs.read");
-        assert_eq!(started_own["payload"]["level"], 1);
+        assert_eq!(started_own["payload"]["level"], 0);
         assert_eq!(started_own["payload"]["decision"], "auto");
         assert_eq!(started_own["payload"]["decidedBy"], "tamma");
     }

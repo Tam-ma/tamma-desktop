@@ -985,6 +985,54 @@ fn a_branch_named_like_a_short_id_is_read_as_that_commit() {
     }
 }
 
+/// `git grep -c` (or `-l`, `-q`) answers, pattern by pattern, what a file holds: it never runs
+/// on its own at a secret file, by path, by `REV:path`, by a blob id, or at a commit or an index
+/// that holds one (review r1 of #665).
+#[test]
+fn git_grep_never_searches_a_secret_file() {
+    let run = Run::new("grepsecret");
+    let policy = run.policy(CHECKS);
+    let at = |line: &str| run.decide(&policy, &bash(&run.fill(&format!("cd '{{WT}}' && {line}"))));
+    // No secret in the commit or the index: a count runs.
+    for line in [
+        "git grep -c sk-a HEAD",
+        "git grep -c -e sk-a HEAD -- src",
+        "git grep -l x",
+    ] {
+        assert_eq!(at(line), ("git.read".to_owned(), false), "{line}");
+    }
+    std::fs::write(run.worktree.join(".env"), "API_KEY=abc\n").unwrap();
+    git(&run.worktree, &["add", "-f", ".env"]);
+    git(&run.worktree, &["commit", "-qm", "with a secret"]);
+    let blob = git(&run.worktree, &["rev-parse", "HEAD:.env"])
+        .trim()
+        .to_owned();
+    let tree = git(&run.worktree, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_owned();
+    for line in [
+        "git grep -c -e 'API_KEY=a' HEAD:.env".to_owned(),
+        "git grep -c 'API_KEY=a' .env".to_owned(),
+        "git grep -c 'API_KEY=a' -- .env".to_owned(),
+        "git grep -c 'sk-a' HEAD".to_owned(),
+        "git grep -l -e x HEAD".to_owned(),
+        "git grep -c sk-a".to_owned(),
+        "git grep -c --cached sk-a".to_owned(),
+        "git grep -cF -- sk-a HEAD".to_owned(),
+        format!("git grep -c -e x {blob}"),
+        format!("git grep -c x {tree}"),
+    ] {
+        assert!(at(&line).1, "{line}: {:?}", at(&line));
+    }
+    // Paths named and checked keep a search clear of the secret.
+    for line in [
+        "git grep -c sk-a HEAD -- src",
+        "git grep -c -e sk-a -- src test",
+    ] {
+        assert_eq!(at(line), ("git.read".to_owned(), false), "{line}");
+    }
+}
+
 /// What still asks on purpose, next to the tabby rows that now run.
 #[test]
 fn tabby_currency_must_ask_lines_still_ask() {

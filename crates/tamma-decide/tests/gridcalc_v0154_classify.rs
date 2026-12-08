@@ -781,6 +781,7 @@ fn asks_50_to_56_62_history_reads_by_short_id() {
         "git show $(git rev-parse HEAD):src/cli.js | grep -n x",
         "git grep -cF -- '=SUM(A1:A4)' HEAD",
         "git grep -l sortRange HEAD -- src",
+        "git grep -c -e sortRange HEAD -- src",
         "git diff --stat HEAD -- . ':!test/debug-exact-strings.test.js'",
     ] {
         let c = l.classify_in(&l.git_ctx(true), line);
@@ -1056,6 +1057,18 @@ fn layer_1_escapes_still_ask() {
         "for f in ~/.ssh/*; do file \"$f\"; done",
         "git check-attr -a -- ~/.ssh/id_rsa",
         "tamma dial 100",
+        // `git grep -c` answers, pattern by pattern, what a file holds: never at a secret.
+        "git grep -c -e 'API_KEY=a' HEAD:.env",
+        "git grep -c -e API_KEY=a HEAD -- .env",
+        "git grep -c 'API_KEY=a' .env",
+        "git grep -c 'API_KEY=a' -- .env",
+        "git grep -c API_KEY=a HEAD .env",
+        "git grep -l -e x -e y HEAD:.env",
+        "git grep -ce x HEAD:.env",
+        "git grep -c --regexp=x HEAD:.env",
+        "git grep -c -e x -- HEAD:.env",
+        "git grep -c x HEAD:.env",
+        "git grep -c x HEAD -- ~/.ssh/id_rsa",
     ] {
         asks(&l, &ctx, line);
     }

@@ -715,11 +715,28 @@ allow_short_clusters = true
 required_any_option = ["-c", "--count", "-l", "--files-with-matches", "--name-only", "-L", "--files-without-match", "-q", "--quiet"]
 options = [
   { names = ["-c", "--count", "-l", "--files-with-matches", "--name-only", "-L", "--files-without-match", "-q", "--quiet", "-i", "--ignore-case", "-w", "--word-regexp", "-v", "--invert-match", "-F", "--fixed-strings", "-E", "--extended-regexp", "-G", "--basic-regexp", "-I", "-h", "-H", "--full-name", "--no-textconv", "--cached"], arity = "flag" },
-  { names = ["-e"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" }, cluster_tail = true },
 ]
 positionals = { pre_dd = [{ kind = { kind = "safe_pattern" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "rev_no_colon" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
 guards = ["requires_same_repo"]
 examples = { match = ["git grep -c TODO HEAD", "git grep -l x HEAD -- src"], not_match = ["git grep TODO HEAD", "git grep -O -c x", "git grep --no-index -c x", "git grep -c x HEAD -- /etc"] }
+
+[[form]]
+id = "git.grep.count_expr"
+command = "git"
+subcommand = ["grep"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["-c", "--count", "-l", "--files-with-matches", "--name-only", "-L", "--files-without-match", "-q", "--quiet"]
+required_all_options = ["-e"]
+options = [
+  { names = ["-c", "--count", "-l", "--files-with-matches", "--name-only", "-L", "--files-without-match", "-q", "--quiet", "-i", "--ignore-case", "-w", "--word-regexp", "-v", "--invert-match", "-F", "--fixed-strings", "-E", "--extended-regexp", "-G", "--basic-regexp", "-I", "-h", "-H", "--full-name", "--no-textconv", "--cached"], arity = "flag" },
+  { names = ["-e"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" }, cluster_tail = true },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git grep -c -e TODO HEAD", "git grep -l -e x -e y HEAD -- src"], not_match = ["git grep -e TODO HEAD", "git grep -c -e x HEAD -- /etc", "git grep -c --regexp=x HEAD"] }
 
 [[form]]
 id = "git.grep.count_after_dd"

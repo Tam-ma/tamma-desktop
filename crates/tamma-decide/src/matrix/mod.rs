@@ -1072,6 +1072,51 @@ mod tests {
             Some((101, LevelSource::Shipped))
         );
 
+        // Level 0 is only the shipped level of a plain read: an account override of 0 is held
+        // at 1, and an override of a read to 0 too, while the shipped 0 stays 0.
+        #[derive(Debug)]
+        struct ZeroResolver;
+        impl LevelResolver for ZeroResolver {
+            fn effective_level(&self, _m: &ActionMatrix, _id: &str) -> Option<(u8, LevelSource)> {
+                Some((0, LevelSource::Override))
+            }
+        }
+        assert_eq!(
+            m.effective_level_with("git.push", &ZeroResolver),
+            Some((1, LevelSource::Override))
+        );
+        assert_eq!(
+            m.effective_level_with("fs.read", &ZeroResolver),
+            Some((1, LevelSource::Override))
+        );
+        assert_eq!(
+            m.effective_level("fs.read"),
+            Some((0, LevelSource::Shipped))
+        );
+        assert_eq!(
+            m.effective_level("git.read"),
+            Some((0, LevelSource::Shipped))
+        );
+        // At dial 0, level 0 proceeds and level 1 escalates.
+        let at_dial_0 = |level: u8| {
+            use crate::decision::{
+                AbstractContext, ActionCategory, ActionRef, ChoiceSet, DecisionKind,
+                DecisionModule, DecisionRequest, LocalContext,
+            };
+            let kind = DecisionKind::ToolApproval;
+            DecisionModule::with_rules(0).decide(&DecisionRequest {
+                project_id: "p".into(),
+                run_id: "r".into(),
+                kind,
+                action: ActionRef::single("fs.read", "Read a file", level),
+                concrete: LocalContext::default(),
+                abstract_view: AbstractContext::new("fs.read", ActionCategory::CodeRead, level),
+                choices: ChoiceSet::for_kind(kind),
+            })
+        };
+        assert!(at_dial_0(0).is_proceed());
+        assert!(at_dial_0(1).escalate);
+
         // Even a custom resolver attempting to lower a locked action cannot lower it below 101.
         #[derive(Debug)]
         struct LooseResolver;
