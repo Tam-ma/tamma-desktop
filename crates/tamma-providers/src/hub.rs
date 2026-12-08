@@ -2643,6 +2643,77 @@ impl HubState {
         Ok(lineage)
     }
 
+    /// What keeps `inst` from running work, if anything ([`crate::health`]). A verified
+    /// sign-in failure comes first, then a setup that cannot run, then being out of usage,
+    /// then a service resting after repeated errors.
+    fn health_issue(
+        &self,
+        inst: &ProviderInstance,
+        now: i64,
+    ) -> Option<crate::health::HealthIssue> {
+        use crate::health::HealthIssue;
+        let u = self.usage.get(&inst.instance_id.fold_key());
+        let sign_in = inst.state == InstanceState::AuthRequired
+            || u.is_some_and(|u| {
+                matches!(u.unavailable, Some(Unavailability::AuthRequired))
+                    || u.cannot_run.as_deref()
+                        == Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE)
+            });
+        if sign_in {
+            return Some(HealthIssue::SignIn);
+        }
+        match self.account_status(inst, now) {
+            "cannot_run" => Some(HealthIssue::CannotRun),
+            "exhausted" => Some(HealthIssue::Out),
+            "cooldown" => Some(HealthIssue::Unreachable),
+            // The limits say it is used up even when no turn has hit the wall yet (what the
+            // status bar shows as out).
+            _ if u.is_some_and(|u| {
+                crate::limits::status(u, &inst.plan_limits, now).state
+                    == crate::limits::LimitState::Out
+            }) =>
+            {
+                Some(HealthIssue::Out)
+            }
+            _ => None,
+        }
+    }
+
+    /// The first ready account ranked after `inst`: chains that rank it, the Chat ranking
+    /// first, then shared rankings before project ones (or every ranking when none ranks
+    /// it). Ready means turned on, able to run and with no [`HubState::health_issue`].
+    fn ready_fallback(
+        &self,
+        inst: &ProviderInstance,
+        now: i64,
+    ) -> Option<crate::health::NamedAccount> {
+        let me = inst.instance_id.as_str();
+        let ranks_me = |c: &&crate::chains::ProviderChain| {
+            c.entries
+                .iter()
+                .any(|e| e.instance_id.eq_ignore_ascii_case(me))
+        };
+        let mut chains: Vec<&crate::chains::ProviderChain> =
+            self.chains.chains.values().filter(ranks_me).collect();
+        if chains.is_empty() {
+            chains = self.chains.chains.values().collect();
+        }
+        chains.sort_by_key(|c| {
+            (
+                crate::roles::work_role_id(c.scope.role.as_deref()) != "chat",
+                c.scope.project.is_some(),
+                c.id.clone(),
+            )
+        });
+        chains
+            .into_iter()
+            .flat_map(|c| c.entries.iter())
+            .filter(|e| !e.instance_id.eq_ignore_ascii_case(me))
+            .filter_map(|e| self.registry.live(&e.instance_id).ok())
+            .find(|other| account_can_run(self, other) && self.health_issue(other, now).is_none())
+            .map(named_account)
+    }
+
     fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
         let u = self.usage.get(&inst.instance_id.fold_key());
         if u.is_some_and(|u| u.cannot_run.is_some()) {
@@ -5435,17 +5506,22 @@ impl ProviderHub {
             "instance_id": inst.instance_id,
             "status": st.account_status(inst, now),
             "credential_generation": u.credential_generation,
+            "enabled": inst.enabled,
             "check_enabled": inst.enabled && inst.state == InstanceState::Active,
             "checked_at_ms": u.last_checked_ms.max(u.passive_observed_ms),
             "last_success_ms": u.last_success_ms,
             "stale": u.stale,
             "stale_reason": u.stale_reason,
             "renewal": u.renewal,
-            // An account that cannot run says so (and why) instead of any older reason.
-            "unavailable": u.cannot_run.as_ref().map_or_else(
-                || json!(u.unavailable),
-                |code| json!({"reason": "cannot_run", "code": code}),
-            ),
+            // An account that cannot run says so (and why) instead of any older reason; a
+            // signed-out account says it needs sign-in even before a usage check noticed.
+            "unavailable": match &u.cannot_run {
+                Some(code) => json!({"reason": "cannot_run", "code": code}),
+                None if inst.state == InstanceState::AuthRequired => {
+                    json!(Unavailability::AuthRequired)
+                }
+                None => json!(u.unavailable),
+            },
             "probe_supported": u.probe_supported,
             "windows": windows,
             "hard_block": u.hard_block,
@@ -5482,6 +5558,32 @@ impl ProviderHub {
     /// time and how sure that time is. Metadata only (no credentials, no message text).
     pub fn limits_view(&self) -> Value {
         self.limits_view_for(None)
+    }
+
+    /// One account's health for the person ([`crate::health`]): its issue, when an `out`
+    /// account comes back, and the first ready account ranked after it, which takes its work
+    /// meanwhile. `None` for an unknown or removed account. Takes the hub lock: never call it
+    /// from the event sink.
+    pub fn account_health(&self, id: &str) -> Option<crate::health::AccountHealth> {
+        let inner = self.lock();
+        let now = self.now();
+        let st = &inner.state;
+        let inst = st.registry.live(id).ok()?;
+        let issue = st.health_issue(inst, now);
+        let resets_at_ms = (issue == Some(crate::health::HealthIssue::Out))
+            .then(|| {
+                let empty = UsageState::new(inst.credential_generation);
+                let u = st.usage.get(&inst.instance_id.fold_key()).unwrap_or(&empty);
+                crate::limits::status(u, &inst.plan_limits, now).resets_at_ms
+            })
+            .flatten();
+        Some(crate::health::AccountHealth {
+            account: named_account(inst),
+            enabled: inst.enabled,
+            issue,
+            resets_at_ms,
+            fallback: issue.and_then(|_| st.ready_fallback(inst, now)),
+        })
     }
 
     /// [`ProviderHub::limits_view`] scoped to the project's own and shared rankings, plus
@@ -10540,6 +10642,14 @@ fn account_can_run(state: &HubState, inst: &ProviderInstance) -> bool {
             .usage
             .get(&inst.instance_id.fold_key())
             .is_none_or(|u| u.cannot_run.is_none())
+}
+
+fn named_account(inst: &ProviderInstance) -> crate::health::NamedAccount {
+    crate::health::NamedAccount {
+        account_id: inst.instance_id.to_string(),
+        provider: inst.driver.display_provider(),
+        account: account_label(inst),
+    }
 }
 
 fn account_label(inst: &ProviderInstance) -> String {
