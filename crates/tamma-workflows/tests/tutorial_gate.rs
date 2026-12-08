@@ -60,7 +60,14 @@ fn nothing_runs_by_itself_until_the_tutorial_is_finished() {
     assert_eq!(dial["value"], 100);
     assert_eq!(dial["effective_value"], 0);
     assert_eq!(dial["automation_paused_for_tutorial"], true);
+    // Only the plain reads (level 0, owner's rule: reads are level 0 and never ask) run.
+    let mut reads = Vec::new();
     for desc in &shipped_catalog().descriptors {
+        if desc.shipped_min_autonomy == 0 {
+            assert_eq!(decision(&wf, &desc.key), "automated", "{}", desc.key);
+            reads.push(desc.key.as_str());
+            continue;
+        }
         assert_ne!(
             decision(&wf, &desc.key),
             "automated",
@@ -68,6 +75,8 @@ fn nothing_runs_by_itself_until_the_tutorial_is_finished() {
             desc.key
         );
     }
+    reads.sort_unstable();
+    assert_eq!(reads, ["fs.read", "git.read"]);
     // Actions that can wait for a person wait (pause), rather than failing.
     assert_eq!(decision(&wf, &runs_at_75()), "human");
     let status = wf.governance_tutorial_status().unwrap();
@@ -93,7 +102,14 @@ fn stored_per_action_levels_cannot_get_around_the_gate() {
     let gated = tamma_workflows::policy::tutorial_gated(stored);
     assert_eq!(gated.global_dial, 0);
     for desc in &shipped_catalog().descriptors {
-        assert!(!resolve(&gated, &desc.key).automated, "{}", desc.key);
+        // A plain read (level 0) runs at every dial; a stored level never lowers anything
+        // else to it.
+        assert_eq!(
+            resolve(&gated, &desc.key).automated,
+            desc.shipped_min_autonomy == 0,
+            "{}",
+            desc.key
+        );
     }
 }
 
@@ -690,8 +706,11 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
         // Direct DB-backed `decide_with_resolver` path.
         let resolved =
             decide_with_resolver(&conn, &action.id, &AggressiveOverrideResolver).unwrap();
+        // A plain read is shipped at level 0 and runs at dial 0 (owner's rule: reads are level
+        // 0); the gate still keeps the resolver's override from applying to it.
+        let read = action.level == 0;
         assert!(
-            !resolved.automated && resolved.decision != Decision::Automated,
+            read || (!resolved.automated && resolved.decision != Decision::Automated),
             "v2 action `{}` ran automatically via decide_with_resolver before tutorial",
             action.id
         );
@@ -716,7 +735,7 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
             gated_resolver,
         );
         assert!(
-            !pure.automated && pure.decision != Decision::Automated,
+            read || (!pure.automated && pure.decision != Decision::Automated),
             "v2 action `{}` ran automatically via resolve_threshold_with before tutorial",
             action.id
         );
@@ -738,7 +757,9 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
     }
 
     // 2. Concrete tool calls classified by the v2 matcher through `ReadPolicy` using the
-    //    tutorial-gated `effective_value` (0) must ALL escalate before the tutorial.
+    //    tutorial-gated `effective_value` (0) must ALL escalate before the tutorial, but the
+    //    plain reads of the run folder (`Read`, `ls`), which are level 0 (owner's rule: reads
+    //    are level 0 and never ask).
     let effective_dial_before = wf.governance_dial_get().unwrap()["effective_value"]
         .as_u64()
         .unwrap() as u8;
@@ -800,8 +821,10 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
     for req in &sample_calls {
         let (dec, _) =
             gated_read_policy.decide_with_audit("proj", "run-1", Some(root.as_path()), req);
-        assert!(
-            !dec.is_proceed(),
+        let read = matches!(req.request_id.as_str(), "r1" | "r3");
+        assert_eq!(
+            dec.is_proceed(),
+            read,
             "v2-classified tool call `{}` auto-ran before tutorial: {dec:?}",
             req.tool_name
         );

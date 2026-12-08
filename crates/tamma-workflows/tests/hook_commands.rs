@@ -572,7 +572,11 @@ fn a_poisoned_local_bin_is_project_code() {
     let r = repo();
     r.husky("git diff --cached --quiet\n");
     let clean = r.report(true);
-    assert_eq!(clean.level(), r.level_of("git diff --cached --quiet", true));
+    // A report is never below 1; the read itself is level 0 (owner's rule: reads are level 0).
+    assert_eq!(
+        clean.level(),
+        r.level_of("git diff --cached --quiet", true).max(1)
+    );
     let before = clean.digest.clone();
     r.write(
         "node_modules/.bin/git",
@@ -834,7 +838,7 @@ fn lefthook_files_conditions_flags_and_roots() {
         .iter()
         .find(|c| c.command == "cat ../notes.txt")
         .unwrap();
-    assert_eq!(cat.level, 1, "{cat:?}");
+    assert_eq!(cat.level, 0, "{cat:?}");
     // A root that links out of the checkout is refused.
     #[cfg(unix)]
     {
@@ -913,7 +917,7 @@ fn lint_staged_config_flags_and_folder() {
         .iter()
         .find(|c| c.command.starts_with("cat ../notes.txt"))
         .unwrap_or_else(|| panic!("{rep:?}"));
-    assert_eq!(cat.level, 1, "run from web/, inside the checkout: {cat:?}");
+    assert_eq!(cat.level, 0, "run from web/, inside the checkout: {cat:?}");
 
     let r = repo();
     r.hook("lint-staged");
@@ -1088,7 +1092,8 @@ fn wrappers_and_the_programs_they_execute_can_be_local_bins() {
         assert!(rep.level() >= project_level(&r, true), "{command}: {rep:?}");
     }
     r.husky("command echo ok");
-    assert_eq!(r.report(true).level(), r.level_of("echo ok", true));
+    // A report is never below 1, whatever level `echo` is.
+    assert_eq!(r.report(true).level(), r.level_of("echo ok", true).max(1));
 }
 
 #[test]

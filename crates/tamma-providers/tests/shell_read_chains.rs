@@ -410,9 +410,10 @@ fn adversarial_lines_still_ask() {
             ),
             // Arithmetic over numbers is a number.
             ("echo $((1+2))", "fs.read", false),
-            // A branch other than HEAD's history is the project's own history: a read (owner's
-            // rule, gridcalc v0.1.54). A check with extra arguments still asks.
-            ("git log --oneline -5 main", "git.read", false),
+            // A ref name names whatever it points at when git runs, not the run's history: it
+            // asks, as before #665 (#609, `run_access`); the run's commits by id or from `HEAD`
+            // are reads. A check with extra arguments still asks.
+            ("git log --oneline -5 main", "git.read", true),
             ("npm run lint -- --fix", "shell.run.local", true),
             // H17: code ran, then a file is read: the code may have made it a link.
             (
@@ -979,8 +980,8 @@ fn a_branch_named_like_a_short_id_is_read_as_that_commit() {
     // not the run's history, so it is held (as #660 holds it), secret or not.
     for policy in [&edits, &run.policy(CHECKS)] {
         assert!(run.decide(policy, &bash(&line)).1, "{line}");
-        let secret = run.fill("cd '{WT}' && git diff {SHA8} -- .env");
-        assert!(run.decide(policy, &bash(&secret)).1, "{secret}");
+        let env_diff = run.fill("cd '{WT}' && git diff {SHA8} -- .env");
+        assert!(run.decide(policy, &bash(&env_diff)).1, "{env_diff}");
         let blob = run.fill("cd '{WT}' && git show {SHA8}:.env");
         assert!(run.decide(policy, &bash(&blob)).1, "{blob}");
     }

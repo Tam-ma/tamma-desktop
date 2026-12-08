@@ -2779,7 +2779,12 @@ impl ReadPolicy {
                 });
             // `git show --no-ext-diff --no-textconv` with no revision misses the count of the
             // `REV:path` form that lists those flags; `git_read` checks the whole line itself.
-            let git_count = p.reason == "map.positional_count_mismatch" && git_read;
+            // Only a part with no operand at all: one the forms refused for its operands keeps
+            // the matcher's decision.
+            let git_count = p.reason == "map.positional_count_mismatch"
+                && p.positionals.is_empty()
+                && p.subcommand.as_deref() == Some("show")
+                && git_read;
             (placed && (outside_read || git_read)) || git_count
         };
         if cls.part_decisions.is_empty() || !cls.part_decisions.iter().all(&mut lowerable) {
@@ -5141,8 +5146,8 @@ impl<'a> Readable<'a> {
     /// history is a read like any other (owner's rule: reads are level 0), whichever step made
     /// the commit (gridcalc v0.1.54 asks 50-56, a checkpoint commit named by its short id). A
     /// commit off that history (another branch) is not the run's and is held, as #660 holds
-    /// it. Each one is a plain name (no option, `@{`, `$`) that git resolves to a commit, alone
-    /// or as `a..b`/`a...b`; for `show`, `<rev>:<path>`
+    /// it. Each one is a commit id or `HEAD` with `~`/`^` steps ([`run_rev`], never a ref name)
+    /// that git resolves to a commit, alone or as `a..b`/`a...b`; for `show`, `<rev>:<path>`
     /// with a path [`git_object_path`] admits (never a secret file). Paths after `--` stay
     /// inside the root. The options themselves are the map's to judge, but for one that writes
     /// a file (`--output`) or starts a program (`--ext-diff`, `--textconv`), which is never
@@ -5167,12 +5172,19 @@ impl<'a> Readable<'a> {
         // the file.
         let resolves = |r: &str| {
             plain(r)
+                && run_rev(r)
                 && match rev_kind(cwd, r) {
                     RevKind::Commit => self.head_commit(cwd, r),
                     RevKind::NoObject => true,
                     RevKind::Other => false,
                 }
         };
+        // `git show` names files of one commit only (`<rev>:<path>`, each spelling the same
+        // commit by id or from `HEAD`, see [`run_rev`]) and then no other revision, as
+        // [`Readable::git_read`] admits one commit (gridcalc ask 58 reads three files of the
+        // base; `git show <base>:SPEC.md HEAD:SPEC.md` asks).
+        let mut object_revs: Vec<&str> = Vec::new();
+        let mut revisions = 0;
         let mut words = before.iter();
         while let Some(&w) = words.next() {
             if w.starts_with('-') {
@@ -5190,10 +5202,16 @@ impl<'a> Readable<'a> {
                 }
                 continue;
             }
-            if w == "HEAD" || cwd.join(w).exists() {
+            if w == "HEAD" {
+                revisions += 1;
                 continue;
             }
+            if cwd.join(w).exists() {
+                continue;
+            }
+            revisions += 1;
             let ok = if let Some((rev, path)) = w.split_once(':').filter(|_| sub == "show") {
+                object_revs.push(rev);
                 paths.is_empty() && resolves(rev) && git_object_path(root, cwd, path)
             } else if let Some((a, b)) = w.split_once("...").or_else(|| w.split_once("..")) {
                 resolves(a) && resolves(b)
@@ -5203,6 +5221,11 @@ impl<'a> Readable<'a> {
             if !ok {
                 return false;
             }
+        }
+        if !object_revs.is_empty()
+            && (revisions != object_revs.len() || object_revs.iter().any(|r| *r != object_revs[0]))
+        {
+            return false;
         }
         paths.iter().all(|p| {
             let p = p
@@ -5364,6 +5387,20 @@ fn in_checkpoint_history(cwd: &Path, oid: &str) -> bool {
             &[0],
         )
         .is_some_and(|(_, out)| !out.trim_ascii().is_empty())
+}
+
+/// A revision spelled as the run's history: a commit id (as the run's steps name its
+/// checkpoints) or `HEAD` with `~`/`^` steps, never a ref name such as a branch, which names
+/// whatever it points at when git runs (#609: `git show main:SPEC.md` asks; a reviewer's
+/// `git diff <base> main` is out of scope).
+fn run_rev(rev: &str) -> bool {
+    let hex = (4..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit());
+    let head = rev.strip_prefix("HEAD").is_some_and(|steps| {
+        steps
+            .bytes()
+            .all(|b| b == b'~' || b == b'^' || b.is_ascii_digit())
+    });
+    hex || head
 }
 
 /// The `<path>` of a `git show <commit>:<path>`: one file of the commit, inside the checkout.
