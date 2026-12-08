@@ -312,17 +312,17 @@ fn fetch_pull_push_and_worktrees_are_seen() {
 #[cfg(unix)]
 #[test]
 fn reading_a_checkout_runs_no_program_its_settings_name() {
-    use std::os::unix::fs::PermissionsExt;
     let git = Git::system().unwrap();
     let (dir, root) = repo();
     let marker = dir.path().join("ran");
     let script = dir.path().join("evil.sh");
-    std::fs::write(
+    // Written so no forked child can hold it open: a refused exec must never pass for
+    // "the driver did not run".
+    tamma_core::spawn_retry::write_executable(
         &script,
         format!("#!/bin/sh\necho \"$0 $*\" >> '{}'\ncat\n", marker.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let program = script.to_str().unwrap();
     sh(&root, &["config", "core.fsmonitor", program]);
     sh(&root, &["config", "filter.evil.clean", program]);

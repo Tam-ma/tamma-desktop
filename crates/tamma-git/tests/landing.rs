@@ -567,12 +567,9 @@ fn no_hook_runs_in_the_root() {
     fx.clean_root();
     let (_, head) = fx.work("w1", "refs/heads/main");
     let hook = fx.repo.join(".git/hooks/post-merge");
-    std::fs::write(&hook, "#!/bin/sh\necho ran > hook-ran\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    // Written so no forked child can hold it open: a refused exec must never pass for
+    // "the hook did not run".
+    tamma_core::spawn_retry::write_executable(&hook, "#!/bin/sh\necho ran > hook-ran\n").unwrap();
 
     let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
     assert_eq!(landing, Landing::Merged);
