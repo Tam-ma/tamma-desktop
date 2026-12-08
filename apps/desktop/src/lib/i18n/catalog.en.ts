@@ -964,6 +964,8 @@ export const en = {
   "chat.start.lintShown": "Lint: {command}",
   "chat.startNoFolder.label": "Choose a project folder to start this work",
   "chat.startNoFolder.detail": "This work runs in the project's folder, and none is chosen yet. Add the folder, then ask again.",
+  "chat.startRequirementsOpen.label": "No second flow started",
+  "chat.startRequirementsOpen.detail": "This chat's requirements run is still open, so Tamma did not start other work beside it. Your reply goes to that run. For separate work, say it is a new request.",
   "chat.noProvider": "Your message was saved. Sign in to a coding tool in Settings → Providers, then try again.",
   "chat.contextTooSmall": "Your message was saved. The conversation is longer than any available model can read, so Tamma did not send it. Start a new chat or shorten the message, or rank a model with a larger context window for chat by name in Settings → Roles.",
   "chat.weakerModelOnly": "Your message was saved. Only a much weaker model is left, so Tamma did not use it. Wait for an account's limits to reset, sign in to another account, or rank that model for chat by name in Settings → Roles.",

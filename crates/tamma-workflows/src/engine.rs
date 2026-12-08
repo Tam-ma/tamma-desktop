@@ -1967,11 +1967,34 @@ impl Workflows {
 
     /// `workflow.start`.
     pub fn workflow_start(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, false)
+        self.start_workflow(raw, principal, false, None)
     }
 
     pub(crate) fn start_with_approved_lint(&self, raw: Value, principal: &str) -> Result<Value> {
-        self.start_workflow(raw, principal, true)
+        self.start_workflow(raw, principal, true, None)
+    }
+
+    /// A start a Tamma turn makes on its own (#529): refused, in the start's own transaction,
+    /// while `thread` has an open requirements run, so a reply sent while that run works
+    /// never starts a second flow beside it. A person's "new request" never comes here.
+    pub(crate) fn start_unless_requirements_open(
+        &self,
+        raw: Value,
+        principal: &str,
+        thread: &str,
+    ) -> Result<Value> {
+        self.start_workflow(raw, principal, true, Some(thread))
+    }
+
+    /// [`Self::workflow_start`] refused the same way while `thread` has an open requirements
+    /// run: an issue a Tamma turn takes on (`issue.work`, #529).
+    pub(crate) fn workflow_start_unless_requirements_open(
+        &self,
+        raw: Value,
+        principal: &str,
+        thread: &str,
+    ) -> Result<Value> {
+        self.start_workflow(raw, principal, false, Some(thread))
     }
 
     fn start_workflow(
@@ -1979,6 +2002,7 @@ impl Workflows {
         raw: Value,
         principal: &str,
         approved_proposal: bool,
+        unless_open_on: Option<&str>,
     ) -> Result<Value> {
         let mut p: StartParams = parse(raw)?;
         p.context = p.context.map(|context| context.sanitize_and_bound());
@@ -2202,6 +2226,10 @@ impl Workflows {
                 if let (_, Some(previous)) = receipt_lookup(tx, "workflow.start", cid, &normalized)? {
                     return Ok((previous["workflow_id"].as_str().unwrap_or_default().to_owned(), Some(previous)));
                 }
+            }
+            if let Some(thread) = unless_open_on {
+                let project_id = p.project_id.as_deref().unwrap_or("default");
+                crate::requirements::driver::refuse_if_requirements_open(tx, project_id, thread)?;
             }
             let workflow_id = format!("wf-{}", new_id());
             let issue_id = p.issue_id.clone().unwrap_or_else(|| format!("local-{}", new_id()));
