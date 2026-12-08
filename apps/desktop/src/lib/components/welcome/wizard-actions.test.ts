@@ -46,7 +46,7 @@ it("resumes past a skipped step and ignores only the selected discovery row", as
   await click("welcome-next");
   expect(loadProgress(localStorage).done).toEqual(["repos"]);
   await click("welcome-sign-in");
-  expect([ui.view, ui.settingsSection, ui.settingsPage]).toEqual(["preferences", "providers", "accounts"]);
+  expect([ui.view, ui.settingsSection, ui.settingsPage]).toEqual(["preferences", "ai-accounts", "accounts"]);
 });
 
 it("promotes the selected scratch workspace into a prefilled chat", async () => {
@@ -87,7 +87,7 @@ it("keeps the dial editable after rejection, then advances on confirmation", asy
 });
 
 it.each([
-  ["dial", "agents", "autonomy"],
+  ["dial", "automation", "autonomy"],
   ["theme", "appearance", "theme"],
 ])("opens settings from the %s step", async (step, section, page) => {
   render(WelcomeView);
@@ -210,7 +210,7 @@ it("checks again on request and offers Choose the file for a tool not found", as
   await click("welcome-check-tools");
   await vi.waitFor(() => expect(screen.getByTestId("welcome-choose-cli:codex")).toBeInTheDocument());
   await click("welcome-choose-cli:codex");
-  expect([ui.view, ui.settingsSection, ui.settingsPage]).toEqual(["preferences", "providers", "accounts"]);
+  expect([ui.view, ui.settingsSection, ui.settingsPage]).toEqual(["preferences", "ai-accounts", "accounts"]);
   expect(ui.pendingProviderAdd).toBe("codex");
   ui.pendingProviderAdd = null;
 });

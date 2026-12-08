@@ -1,7 +1,8 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, expect, it, vi } from "vitest";
 import { presetConfig, toToml } from "../../config/studio";
 import { daemon } from "../../stores/daemon.svelte";
+import FailoverChain from "../usage/FailoverChain.svelte";
 import ConfigLayersPanel from "./ConfigLayersPanel.svelte";
 
 afterEach(() => {
@@ -42,11 +43,12 @@ it("validates the current editor value, gives line diagnostics and recovers afte
   await fireEvent.click(validate);
   expect(screen.getByTestId("daemon-validation")).toHaveTextContent("This configuration is valid");
 });
-it("walks the selected role's exclusion, eligible fallback and winner in both directions", async () => {
+it("shows the chosen role's exclusion, eligible fallback and winner for every step", async () => {
+  // The dry run lives in Usage → account order (the Fallback order page shows the role's next pick).
   const request = vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
-    const { op } = args as { op: { op: string } };
+    const { op } = args as { op: { op: string; role: string } };
     if (op.op !== "routing_simulate") return {};
-    return {
+    return op.role !== "reviewer" ? { decisions: [] } : {
       selected: { instance_id: "last", model: "M" },
       decisions: [
         { position: 1, instance_id: "first", exclusions: ["out of quota"] },
@@ -55,18 +57,13 @@ it("walks the selected role's exclusion, eligible fallback and winner in both di
       ],
     };
   });
-  render(ConfigLayersPanel, { toml: "" });
-  await fireEvent.change(screen.getByLabelText("Role to simulate"), { target: { value: "reviewer" } });
-  await fireEvent.click(screen.getByTestId("layers-simulate"));
+  render(FailoverChain, { now: 0 });
+  await fireEvent.click(await screen.findByRole("radio", { name: "reviewer" }));
   expect(request).toHaveBeenCalledWith("daemon_call", { op: { op: "routing_simulate", role: "reviewer" } });
-  const step = screen.getByTestId("dry-run-step");
-  expect(step).toHaveTextContent("Skipped: out of quota");
-  const next = screen.getByTestId("layers-sim-next");
-  await fireEvent.click(next);
-  expect(step).toHaveTextContent("Eligible");
-  await fireEvent.click(next);
-  expect(step).toHaveTextContent("Selected — routing stops here");
-  expect(next).toBeDisabled();
-  await fireEvent.click(screen.getByTestId("layers-sim-back"));
-  expect(step).toHaveTextContent("Step 2 of 3");
+  await waitFor(() => expect(screen.getAllByTestId("chain-step")).toHaveLength(3));
+  const [first, next, last] = screen.getAllByTestId("chain-step");
+  expect(first).toHaveTextContent("out of quota");
+  expect(next).toHaveTextContent("eligible");
+  expect(last).toHaveTextContent("selected");
+  expect(last).toHaveAttribute("data-chosen", "true");
 });

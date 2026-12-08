@@ -86,10 +86,10 @@ impl ProviderNotice {
                     }
                     (Some(fb), _) => format!("{what}; I'll use {} meanwhile.", fb.display_name()),
                     (None, Some(HealthIssue::SignIn)) => format!(
-                        "{what}, and no other ranked account is ready, so work waits until you sign in again (Settings → Providers)."
+                        "{what}, and no other ranked account is ready, so work waits until you sign in again (Settings → AI accounts)."
                     ),
                     (None, _) => format!(
-                        "{what}, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → Providers."
+                        "{what}, and no other ranked account is ready, so work waits until it's back. You can sign in to another account in Settings → AI accounts."
                     ),
                 }
             }

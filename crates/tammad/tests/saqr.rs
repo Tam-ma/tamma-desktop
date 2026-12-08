@@ -513,11 +513,7 @@ async fn an_old_root_key_file_moves_into_the_keychain_at_start() {
     daemon.shutdown().await;
 
     // As an older build left it: the key in `saqr/saqr.key`, nothing in the keychain.
-    let slot = SecretRef {
-        backend: "memory".into(),
-        account_id: "saqr".into(),
-        generation: 1,
-    };
+    let slot = SecretRef::local("memory", "saqr", 1);
     let key = home.saqr_vault.resolve("saqr", &slot).unwrap();
     let file = home.root.path().join("saqr").join("saqr.key");
     std::fs::write(&file, hex::decode(key.expose()).unwrap()).unwrap();

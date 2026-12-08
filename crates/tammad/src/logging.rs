@@ -81,7 +81,9 @@ impl Write for RedactingLine {
 /// Secrets and personal details removed from free text this process prints outside the log
 /// file: errors on stderr and panic reports.
 pub fn scrub_text(text: &str) -> String {
-    let redacted = redact::redact(text);
+    let scrubbed = tamma_secrets::guard::scrub(text);
+    // A single-use handle (`secret-ref:<32 hex>`) spends a secret: never in a log either.
+    let redacted = redact::redact(&tamma_secrets::guard::hide_secret_refs(&scrubbed));
     redact::redact_personal(&redacted).into_owned()
 }
 
@@ -113,7 +115,19 @@ pub fn sanitize_line(raw: &str, budget: usize) -> String {
     if budget < 3 {
         return String::new();
     }
-    let redacted = redact::redact(raw.trim_end_matches('\n'));
+    // Secret values Tamma holds are hidden first (last line of defence), then shape-based rules.
+    let raw = raw.trim_end_matches('\n');
+    // JSON lines: scrub the decoded strings (an escaped value is still found), then the text.
+    let decoded = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .map(|mut v| {
+            tamma_secrets::guard::scrub_json(&mut v);
+            tamma_secrets::guard::hide_secret_refs_json(&mut v);
+            v.to_string()
+        });
+    let scrubbed = tamma_secrets::guard::scrub(decoded.as_deref().unwrap_or(raw));
+    // A single-use handle (`secret-ref:<32 hex>`) spends a secret: never in a log either.
+    let redacted = redact::redact(&tamma_secrets::guard::hide_secret_refs(&scrubbed));
     let line = redact::redact_personal(&redacted).into_owned();
     if line.len() < budget {
         return line;
@@ -330,6 +344,45 @@ mod tests {
         assert!(!line.contains("xxxx-xxxx-xxxx"), "{line}");
         assert!(line.contains("[REDACTED]"));
         serde_json::from_str::<serde_json::Value>(line).expect("still valid JSON");
+    }
+
+    #[test]
+    fn held_secret_values_never_reach_the_log() {
+        let _held = tamma_secrets::SecretValue::new("plain words held as secret 77").unwrap();
+        let lines = capture_logs(DEFAULT_LOG_BUDGET, || {
+            tracing::warn!(detail = "plain words held as secret 77", "oops");
+        });
+        assert!(!lines[0].contains("held as secret"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn escaped_values_and_saved_fingerprints_never_reach_the_log() {
+        let _held = tamma_secrets::SecretValue::new("log\"quoted\nmulti-line-held-91").unwrap();
+        tamma_secrets::guard::add_fingerprint("log-fingerprint-only-92");
+        let lines = capture_logs(DEFAULT_LOG_BUDGET, || {
+            tracing::warn!(
+                detail = "log\"quoted\nmulti-line-held-91",
+                other = "x log-fingerprint-only-92 y",
+                "oops"
+            );
+        });
+        assert!(!lines[0].contains("multi-line-held"), "{}", lines[0]);
+        assert!(!lines[0].contains("log-fingerprint-only"), "{}", lines[0]);
+        serde_json::from_str::<serde_json::Value>(&lines[0]).expect("still valid JSON");
+    }
+
+    #[test]
+    fn single_use_secret_handles_never_reach_the_log() {
+        let handle = format!("secret-ref:{}", "c0ffee42".repeat(4));
+        let lines = capture_logs(DEFAULT_LOG_BUDGET, || {
+            tracing::warn!(detail = %format!("spent {handle}"), "oops");
+            tracing::warn!("message carries {handle} too");
+        });
+        for line in &lines {
+            assert!(!line.contains("c0ffee42"), "a handle reached the log");
+            assert!(line.contains("secret-ref:[hidden]"));
+        }
+        assert!(!scrub_text(&format!("panicked: {handle}")).contains("c0ffee42"));
     }
 
     #[test]

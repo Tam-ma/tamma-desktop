@@ -72,32 +72,28 @@ fn assert_design_order(run: &Value) {
     assert_eq!((design, tests, implement), (plan + 1, plan + 2, plan + 3));
 }
 
-/// Sets dial to 99 while gating `agent.design` at 100 so workflows run automatically up to
-/// `ux_design`, pause for design approval, and then complete automatically once approved.
-fn pause_at_design(h: &Harness, wf: &Workflows) {
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
+/// Starts a run that waits for the person's OK before its design step, then runs on its own.
+///
+/// Only built-in levels exist: the design step asks below `agent.design`'s level (10), but so does
+/// accepting the research, ambiguity and plan documents before it. So the run starts at dial 9, a
+/// person accepts each earlier card, and once the design approval is the card waiting, the dial is
+/// raised to 99 so everything after the design approval runs automatically.
+fn start_paused_at_design(wf: &Workflows, repo: &std::path::Path, brief: &str) -> Value {
+    wf.governance_dial_set(json!({"value": 9}), "local:test")
         .unwrap();
-    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
-    let body: String = conn
-        .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
-        .unwrap();
-    let mut policy: tamma_workflows::governance::AutonomyPolicy =
-        serde_json::from_str(&body).unwrap();
-    policy
-        .action_assignments
-        .retain(|a| a.action_key != "agent.design" && a.action_key != "agent-action:design-ux");
-    policy
-        .action_assignments
-        .push(tamma_workflows::governance::ActionAssignment {
-            action_key: "agent.design".into(),
-            min_autonomy: Some(100),
-            enabled: None,
-        });
-    conn.execute(
-        "UPDATE policy SET body = ?1 WHERE id = 1",
-        [serde_json::to_string(&policy).unwrap()],
-    )
-    .unwrap();
+    let run = start(wf, repo, brief);
+    let id = run["workflow_id"].as_str().unwrap().to_owned();
+    for _ in 0..12 {
+        let task = pending_task(wf, &id);
+        assert!(task.is_object(), "no card before the design step: {run}");
+        if task["action_key"] == "agent-action:design-ux" {
+            wf.governance_dial_set(json!({"value": 99}), "local:test")
+                .unwrap();
+            return status(wf, &id);
+        }
+        respond(wf, &task, "accept", json!({}));
+    }
+    panic!("the run never asked before its design step");
 }
 
 #[test]
@@ -105,11 +101,10 @@ fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    pause_at_design(&h, &wf);
     let brief = design_brief();
     h.agent.push_body(K::UxSpec, brief.clone());
 
-    let run = start(&wf, &repo, "Design a settings screen");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings screen");
     assert_eq!(run["status"], "waiting", "{run}");
     assert_design_order(&run);
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
@@ -242,9 +237,8 @@ fn project_checks_follow_each_stages_approval_policy() {
         &["commit", "-q", "--no-verify", "-am", "test script"],
     );
     let wf = h.open();
-    pause_at_design(&h, &wf);
     h.agent.push_body(K::UxSpec, design_brief());
-    let run = start(&wf, &repo, "Design a settings screen");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings screen");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
     common::assert_ended(&common::status(
@@ -479,7 +473,6 @@ fn ui_wording_on_a_backend_only_project_skips_the_design_step() {
 fn frontend_files_in_the_accepted_plan_insert_the_step() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    pause_at_design(&h, &wf);
     h.agent.push_body(
         K::Plan,
         json!({
@@ -493,7 +486,7 @@ fn frontend_files_in_the_accepted_plan_insert_the_step() {
             }]
         }),
     );
-    let run = start(&wf, &repo, "Implement the planned storage changes");
+    let run = start_paused_at_design(&wf, &repo, "Implement the planned storage changes");
     assert_eq!(run["status"], "waiting", "{run}");
     assert_design_order(&run);
     assert_eq!(
@@ -508,8 +501,7 @@ fn a_ui_only_project_gets_the_step_without_ui_wording() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    pause_at_design(&h, &wf);
-    let run = start(&wf, &repo, "Remember my preferences");
+    let run = start_paused_at_design(&wf, &repo, "Remember my preferences");
     assert_eq!(run["status"], "waiting", "{run}");
     assert_design_order(&run);
 }
@@ -519,12 +511,11 @@ fn incomplete_brief_keeps_repairing_past_one_retry_until_valid() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    pause_at_design(&h, &wf);
     let incomplete = examples::valid_example(K::UxSpec);
     h.agent.push_body(K::UxSpec, incomplete.clone());
     h.agent.push_body(K::UxSpec, incomplete);
     h.agent.push_body(K::UxSpec, design_brief());
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
     assert_ne!(finished["workflow"]["status"], "failed", "{finished}");
@@ -551,7 +542,6 @@ fn one_valid_repair_can_complete_the_design_step() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    pause_at_design(&h, &wf);
     h.agent
         .push_body(K::UxSpec, examples::valid_example(K::UxSpec));
     let mut repaired = design_brief();
@@ -561,7 +551,7 @@ fn one_valid_repair_can_complete_the_design_step() {
         "reason": "The repaired design needs a new summary card."
     }]);
     h.agent.push_body(K::UxSpec, repaired);
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
     common::assert_ended(&common::status(
@@ -676,14 +666,13 @@ fn schema_and_design_violations_are_combined_on_the_first_attempt() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    pause_at_design(&h, &wf);
     let mut invalid = design_brief();
     invalid.as_object_mut().unwrap().remove("flows");
     invalid.as_object_mut().unwrap().remove("avoid");
     invalid["designSystem"]["tokens"][0]["value"] = json!("#9333ea");
     h.agent.push_body(K::UxSpec, invalid);
     h.agent.push_body(K::UxSpec, design_brief());
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
     common::assert_ended(&common::status(
@@ -716,7 +705,6 @@ fn placeholder_checks_components_states_and_avoid_items_are_rejected() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    pause_at_design(&h, &wf);
     let mut invalid = design_brief();
     invalid["screens"][0]["components"] = json!([]);
     invalid["screens"][0]["states"]["empty"] =
@@ -730,7 +718,7 @@ fn placeholder_checks_components_states_and_avoid_items_are_rejected() {
     }]);
     h.agent.push_body(K::UxSpec, invalid);
     h.agent.push_body(K::UxSpec, design_brief());
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
     common::assert_ended(&common::status(
@@ -766,7 +754,6 @@ fn non_json_replies_request_plain_repairs_until_valid() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    pause_at_design(&h, &wf);
     // v0.1.46: a reply whose object closed early, then a reply with no JSON at all.
     h.agent.push(
         K::UxSpec,
@@ -778,7 +765,7 @@ fn non_json_replies_request_plain_repairs_until_valid() {
     h.agent
         .push(K::UxSpec, Scripted::Raw("The design is not JSON.".into()));
     h.agent.push_body(K::UxSpec, design_brief());
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
     common::assert_ended(&common::status(
@@ -835,7 +822,6 @@ fn a_repair_after_a_non_json_reply_does_not_tell_the_model_to_keep_a_reply_it_is
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    pause_at_design(&h, &wf);
     let middle = "MIDDLE_OF_THE_REPLY";
     let filler = "x".repeat(200);
     let early = format!(
@@ -843,7 +829,7 @@ fn a_repair_after_a_non_json_reply_does_not_tell_the_model_to_keep_a_reply_it_is
     );
     h.agent.push(K::UxSpec, Scripted::Raw(early));
     h.agent.push_body(K::UxSpec, design_brief());
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     respond(&wf, &approval, "accept", json!({}));
     let calls: Vec<_> = h
@@ -873,9 +859,12 @@ fn declining_design_approval_stops_before_a_design_turn() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    pause_at_design(&h, &wf);
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
+    // The person declines while the dial still asks for design: a gate that resumes re-reads
+    // the dial, so the decline is given before anything would let the step run by itself.
+    wf.governance_dial_set(json!({"value": 9}), "local:test")
+        .unwrap();
     let declined = respond(&wf, &approval, "reject", json!({}));
     assert_eq!(declined["workflow"]["status"], "rejected", "{declined}");
     assert!(h
@@ -1053,8 +1042,7 @@ fn non_claude_write_attempt_is_detected_in_a_disposable_snapshot() {
         }),
     )
     .unwrap();
-    pause_at_design(&h, &wf);
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
     assert_eq!(finished["workflow"]["status"], "failed", "{finished}");
@@ -1534,8 +1522,7 @@ fn leftover_snapshots_never_block_the_next_design_turn_and_startup_removes_them(
 #[test]
 fn cancelling_a_workflow_removes_its_design_snapshots() {
     let (h, repo, wf, _designer) = misbehaving(|_, _, _| {});
-    pause_at_design(&h, &wf);
-    let run = start(&wf, &repo, "Design a settings page");
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
     let id = run["workflow_id"].as_str().unwrap();
     let root = snapshot_root(&h);
     std::fs::create_dir_all(root.join(format!("{id}.left-behind/src"))).unwrap();

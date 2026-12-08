@@ -501,6 +501,18 @@ fn call(
         "provider.account.env.remove" => hub.remove_env(params::<EnvRemoveSpec>(raw)?),
         "provider.signins.detect" => hub.detect_sign_ins(&params::<SignInsParams>(raw)?.inherited),
         "provider.account.signout" => hub.sign_out(&params::<InstanceParams>(raw)?.instance_id),
+        // Settings only (Tamma Desktop session gate): credential variables in the keychain.
+        "provider.account.secret_env.list" => {
+            hub.secret_env_status(&params::<InstanceParams>(raw)?.instance_id)
+        }
+        "provider.account.secret_env.set" => {
+            let p: SecretEnvSet = params(raw)?;
+            hub.set_secret_env(&p.instance_id, &p.name, &p.value)
+        }
+        "provider.account.secret_env.remove" => {
+            let p: SecretEnvRemove = params(raw)?;
+            hub.remove_secret_env(&p.instance_id, &p.name)
+        }
         "provider.quota.snapshot" => {
             hub.quota_snapshot(params::<OptionalInstance>(raw)?.instance_id.as_deref())
         }
@@ -751,6 +763,32 @@ mod quota_probe_tests {
         drop(permits);
         assert!(probe_permit("provider.quota.probe").unwrap().is_some());
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretEnvSet {
+    instance_id: String,
+    name: String,
+    /// The value typed in Settings, or `{provider, reference}`.
+    value: tamma_secrets::SecretInput,
+}
+
+impl std::fmt::Debug for SecretEnvSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretEnvSet")
+            .field("instance_id", &self.instance_id)
+            .field("name", &self.name)
+            .field("value", &self.value)
+            .finish()
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretEnvRemove {
+    instance_id: String,
+    name: String,
 }
 
 #[cfg(test)]

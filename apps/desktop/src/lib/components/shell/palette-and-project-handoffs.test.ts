@@ -52,7 +52,7 @@ it("leaves the empty repository list for project-root settings", async () => {
   render(AddProjectPrompt, { initial: "host", ondone });
   expect(await screen.findByTestId("add-project-host-empty")).toBeVisible();
   await fireEvent.click(screen.getByTestId("add-project-root-change"));
-  expect([ui.settingsSection, ui.settingsPage]).toEqual(["git", "projects"]);
+  expect([ui.settingsSection, ui.settingsPage]).toEqual(["projects", "projects"]);
   expect(ondone).toHaveBeenCalledOnce();
 });
 

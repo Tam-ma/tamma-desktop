@@ -5,6 +5,8 @@ import { cloneConfig, fromToml, presetConfig } from "../../config/studio";
 import { initialDaemonState } from "../../stores/reducer";
 import { daemon } from "../../stores/daemon.svelte";
 import ConfigStudio from "./ConfigStudio.svelte";
+import PreferencesView from "../prefs/PreferencesView.svelte";
+import SettingsAskBox from "../settings/SettingsAskBox.svelte";
 
 afterEach(() => {
   cleanup();
@@ -52,27 +54,28 @@ it("carries approval and fallback edits across settings pages and applies and un
 });
 
 it("passes the trimmed settings question to project chat and retains its reply or transport error", async () => {
+  // The former Ask Tamma page is the "Describe a change…" box at the top of every Settings page.
   daemon.connection.phase = "idle";
   daemon.state.activeProjectId = "repo";
   const send = vi
     .spyOn(daemon, "sendOrc")
     .mockResolvedValueOnce("Use separate roles.")
     .mockRejectedValue(new Error("unavailable"));
-  render(ConfigStudio, { page: "assistant" });
-  const ask = screen.getByTestId("config-ask-submit");
+  render(SettingsAskBox);
+  const ask = screen.getByTestId("settings-ask-submit");
   expect(ask).toBeDisabled();
-  await fireEvent.input(screen.getByTestId("config-ask-input"), {
+  await fireEvent.input(screen.getByTestId("settings-ask-input"), {
     target: { value: "  How should I route reviews?  " },
   });
   await fireEvent.click(ask);
   expect(send).toHaveBeenCalledWith("Help me configure my desktop settings. How should I route reviews?");
-  expect(screen.getByText("Use separate roles.")).toBeVisible();
+  expect(await screen.findByText("Use separate roles.")).toBeVisible();
+  await fireEvent.input(screen.getByTestId("settings-ask-input"), { target: { value: "And tests?" } });
   await fireEvent.click(ask);
-  expect(screen.getByRole("alert")).toBeVisible();
+  expect(await screen.findByRole("alert")).toBeVisible();
   expect(screen.queryByText("Use separate roles.")).toBeNull();
 });
 
-// Regression guard (fixed on main): previously Reset on the Approvals page resets autonomy while leaving changed review gates in place.
 it("restores the breaking-change gate when Reset is pressed on the Approvals page", async () => {
   Object.assign(daemon.state, initialDaemonState());
   daemon.connection.phase = "idle";
@@ -83,26 +86,31 @@ it("restores the breaking-change gate when Reset is pressed on the Approvals pag
   const gate = screen.getByTestId("config-human-on-breaking");
   await fireEvent.click(gate);
   expect(gate).toHaveAttribute("aria-checked", String(!original.review.humanOnBreaking));
-  await fireEvent.click(screen.getByTestId("config-reset-general"));
+  await fireEvent.click(screen.getByTestId("config-reset-review"));
   expect(gate).toHaveAttribute("aria-checked", String(original.review.humanOnBreaking));
 });
 
-it("regenerates a malformed document from the visual draft and carries its value across editor modes", async () => {
+it("regenerates a malformed document from the visual draft and carries its value across editor pages", async () => {
+  // The configuration-file page is the text editor; Approvals is the visual one. One draft serves both.
   Object.assign(daemon.state, initialDaemonState());
   daemon.connection.phase = "idle";
-  render(ConfigStudio);
-  await fireEvent.input(screen.getByTestId("config-autonomy"), { target: { value: "38" } });
-  await fireEvent.click(screen.getByTestId("config-mode-power"));
-  const editor = screen.getByTestId<HTMLTextAreaElement>("config-toml");
-  expect(fromToml(editor.value).config?.autonomy).toBe(38);
+  const original = presetConfig("balanced-75");
+  daemon.state.config = cloneConfig(original);
+  const { rerender } = render(ConfigStudio, { page: "approvals" });
+  await fireEvent.click(screen.getByTestId("config-human-on-breaking"));
+  await rerender({ page: "file" });
+  const editor = await screen.findByTestId<HTMLTextAreaElement>("config-toml");
+  await waitFor(() => expect(fromToml(editor.value).config?.review.humanOnBreaking).toBe(!original.review.humanOnBreaking));
   await fireEvent.input(editor, { target: { value: "[broken" } });
   expect(editor).toHaveAttribute("aria-invalid", "true");
   expect(screen.getByTestId("toml-issues")).toBeVisible();
   await fireEvent.click(screen.getByTestId("config-toml-regenerate"));
   expect(editor).toHaveAttribute("aria-invalid", "false");
-  expect(fromToml(editor.value).config?.autonomy).toBe(38);
-  await fireEvent.click(screen.getByTestId("config-mode-simple"));
-  expect(screen.getByTestId("config-autonomy")).toHaveValue("38");
+  expect(fromToml(editor.value).config?.review.humanOnBreaking).toBe(!original.review.humanOnBreaking);
+  await rerender({ page: "approvals" });
+  await waitFor(() =>
+    expect(screen.getByTestId("config-human-on-breaking")).toHaveAttribute("aria-checked", String(!original.review.humanOnBreaking)),
+  );
 });
 
 it("shows the live order and updates the selected account for the simulated task", async () => {
@@ -133,12 +141,15 @@ it("shows the invalid task's name in the visual editor and persists the inspecto
   daemon.connection.phase = "idle";
   daemon.state.config = cloneConfig(presetConfig("balanced-75"));
   daemon.state.config.tasks.coding = [];
+  render(ConfigStudio, { page: "approvals" });
+  expect(screen.getByText(/coding needs at least one model/)).toBeVisible();
+  expect(screen.getByTestId("config-apply")).toBeDisabled();
+  cleanup();
+  // The side panel switch has one home: Appearance → Window & panels.
   const prior = ui.autoOpen;
   try {
-    render(ConfigStudio);
-    expect(screen.getByText(/coding needs at least one model/)).toBeVisible();
-    expect(screen.getByTestId("config-apply")).toBeDisabled();
-    const switcher = screen.getByTestId("config-auto-open");
+    render(PreferencesView, { page: "window" });
+    const switcher = screen.getByTestId("toggle-auto-open");
     await fireEvent.click(switcher);
     expect(ui.autoOpen).toBe(!prior);
     expect(switcher).toHaveAttribute("aria-checked", String(!prior));

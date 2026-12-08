@@ -1,5 +1,5 @@
 <!--
-  Settings → Providers panel modeled on T3 Code's ProviderSettingsPanel.
+  Settings → AI accounts panel modeled on T3 Code's ProviderSettingsPanel.
 
   Product rules:
   - Tamma Desktop runs agents locally through the user's own CLI subscriptions
@@ -343,13 +343,13 @@
       {#if checkedLabel}
         <span class="text-2xs text-faint" data-testid="providers-checked-at">{checkedLabel}</span>
       {/if}
-      <!-- Which account does which work lives in Agents → Roles; the accounts themselves stay here. -->
+      <!-- Which account does which work lives in AI accounts → Roles; the accounts themselves stay here. -->
       <button
         type="button"
         class="btn btn-sm btn-ghost"
         title={t("roles.openFromProvidersHint")}
         data-testid="providers-open-roles"
-        onclick={() => ui.showSettings("agents", ROLES_PAGE)}
+        onclick={() => ui.showSettings("ai-accounts", ROLES_PAGE)}
       >
         {t("roles.openFromProviders")}<Icon name="arrowRight" size={13} class="rtl:-scale-x-100" />
       </button>

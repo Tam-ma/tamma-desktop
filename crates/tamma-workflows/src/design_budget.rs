@@ -41,7 +41,7 @@ const MICROS: u64 = 1_000_000;
 /// and a stored one is unreadable (a create's estimate must fit what can be recorded).
 const MAX_PRICE_MICROS: u64 = MAX_USD * MICROS;
 /// Where the setting lives in Tamma Desktop (Settings → section/page).
-pub const SETTINGS_PAGE: &str = "agents/design-budget";
+pub const SETTINGS_PAGE: &str = "automation/design-budget";
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS design_budgets (

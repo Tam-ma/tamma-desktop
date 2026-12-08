@@ -504,8 +504,9 @@ fn is_account_read(req: &HttpRequest) -> bool {
         .is_some_and(|b| b["method"] == "tools/call" && b["params"]["name"] == "get_account")
 }
 
-/// A transport that, while Juice is answering a create's account read, turns the create action
-/// off in the project's policy: the change lands between the first decision and the record.
+/// A transport that, while Juice is answering a create's account read, changes the project's
+/// policy (the dial drops from 75 to 20, and an older Tamma's per-action "off" for the create is
+/// saved, which is ignored): the change lands between the first decision and the record.
 #[derive(Debug)]
 struct PolicyFlip {
     inner: Arc<Net>,
@@ -521,6 +522,7 @@ impl HttpTransport for PolicyFlip {
                 .unwrap();
             let mut policy: tamma_workflows::governance::AutonomyPolicy =
                 serde_json::from_str(&body).unwrap();
+            policy.global_dial = 20;
             policy
                 .action_assignments
                 .push(tamma_workflows::governance::ActionAssignment {
@@ -538,9 +540,10 @@ impl HttpTransport for PolicyFlip {
     }
 }
 
-/// The budget would answer this create, but the person turns the create action off while
-/// Juice is answering the account read. The decision recorded is the one made after that read:
-/// the create is denied, and nothing is sent or spent.
+/// The budget would answer this create, and the person changes the policy while Juice is
+/// answering the account read. The decision recorded is the one made after that read (it names
+/// the dial as it is then), and a saved per-action "off" does not refuse the create: per-action
+/// levels were removed, so the budget still answers it.
 #[test]
 fn a_policy_change_during_the_account_read_is_seen_before_the_create_is_sent() {
     let f = fx(Mode::Pass);
@@ -561,9 +564,18 @@ fn a_policy_change_during_the_account_read_is_seen_before_the_create_is_sent() {
         !flip.armed.load(std::sync::atomic::Ordering::SeqCst),
         "the account was never read"
     );
-    assert_eq!(out["status"], "denied", "{out}");
-    assert_eq!(f.fake.count("create_generation"), 0);
-    assert!(rows(&f).is_empty(), "{:?}", rows(&f));
+    assert_ne!(out["status"], "denied", "{out}");
+    let creates: Vec<Value> = f
+        .wf_events(tamma_workflows::decision::DECISION_MADE_EVENT)
+        .into_iter()
+        .filter(|d| d["actionId"] == "design.generation.create" && d["decider"] == "rules")
+        .collect();
+    // The rules' ask and the budget's answer to it, both from the policy read after the account.
+    assert_eq!(creates.len(), 2, "{creates:?}");
+    assert!(creates.iter().all(|d| d["dial"] == 20), "{creates:?}");
+    assert_eq!(creates[0]["outcome"], "escalate", "{creates:?}");
+    assert_eq!(creates[1]["reasonCode"], "budget_rule", "{creates:?}");
+    assert_eq!(f.fake.count("create_generation"), 1);
 }
 
 /// A transport that drops the policy table while Juice is answering a create's account read:

@@ -46,6 +46,7 @@ async fn start(home: &Home, factory: &Arc<ScriptedFactory>) -> RunningDaemon {
         clock: Arc::new(tamma_providers::clock::SystemClock),
         ambient: AmbientEnv::Fixed(canaries()),
         default_mcp_servers: Vec::new(),
+        secrets: None,
         env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
         sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
     };

@@ -177,8 +177,9 @@ fn the_start_up_gate_holds_reads_while_a_check_runs_and_never_hangs() {
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let (read_after, after) = std::sync::mpsc::channel();
     spawn_check(
+        // `recv` also returns if this test panics and drops `go`, so the check never hangs.
         move || {
-            let _ = wait.recv_timeout(Duration::from_secs(5));
+            let _ = wait.recv();
         },
         // What runs after the check (the key load) reads without waiting on itself.
         move || read_after.send(wait_ready(Duration::from_secs(5))).unwrap(),
@@ -189,27 +190,30 @@ fn the_start_up_gate_holds_reads_while_a_check_runs_and_never_hangs() {
     assert!(!reader.is_finished(), "the read waits for the check");
     go.send(()).unwrap();
     assert_eq!(reader.join().unwrap(), Ok(()));
-    assert_eq!(after.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+    assert_eq!(after.recv_timeout(Duration::from_secs(30)).unwrap(), Ok(()));
 
-    // Two checks: reads wait for both.
+    // Two checks: reads wait for both. Each check's `then` reports once its hold is dropped, so
+    // the steps below wait on the gate's real state, never on a sleep.
     let (go1, wait1) = std::sync::mpsc::channel::<()>();
     let (go2, wait2) = std::sync::mpsc::channel::<()>();
+    let (released1, done1) = std::sync::mpsc::channel::<()>();
+    let (released2, done2) = std::sync::mpsc::channel::<()>();
     spawn_check(
         move || {
-            let _ = wait1.recv_timeout(Duration::from_secs(5));
+            let _ = wait1.recv();
         },
-        || (),
+        move || released1.send(()).unwrap(),
     )
     .unwrap();
     spawn_check(
         move || {
-            let _ = wait2.recv_timeout(Duration::from_secs(5));
+            let _ = wait2.recv();
         },
-        || (),
+        move || released2.send(()).unwrap(),
     )
     .unwrap();
     go1.send(()).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    done1.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(wait_ready(Duration::from_millis(50)), Err(NotReady));
 
     // A prompt left open: the wait gives up at its limit, and at once on shutdown.
@@ -221,8 +225,10 @@ fn the_start_up_gate_holds_reads_while_a_check_runs_and_never_hangs() {
     release_waiters();
     assert_eq!(waiter.join().unwrap(), Err(NotReady));
 
+    // Once the last check's hold is dropped, reads go ahead (even after a shutdown released
+    // the waiters, a read with no check running is never refused).
     go2.send(()).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    done2.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(wait_ready(short), Ok(()));
 
     // A check that panics still releases its hold.
@@ -393,6 +399,22 @@ fn a_delete_removes_the_copy_first_so_a_deleted_value_never_comes_back() {
 }
 
 #[test]
+fn the_sweep_covers_only_this_state_roots_secret_provider_entries() {
+    const SECRETS: &str = tamma_secrets::keychain::TAMMA_SERVICE;
+    let store = Fake::default();
+    store.add(SECRETS, "abcd:connector.github", FAKE).unwrap();
+    store.add(SECRETS, "other:connector.github", FAKE).unwrap();
+    let plan = Plan {
+        jev: None,
+        env: None,
+        saqr: None,
+        secrets: Some((SECRETS, "abcd:", false)),
+    };
+    let swept = sweep(&store, "scope", plan, &Identity::default());
+    assert_eq!(swept, vec![(SECRETS.to_owned(), Ok(Outcome::Clean))]);
+}
+
+#[test]
 fn the_sweep_folds_copies_into_their_account_and_skips_missing_items() {
     let store = Fake::default();
     store.add(SERVICE, &staging("scope/a/n/K/1"), FAKE).unwrap();
@@ -401,6 +423,7 @@ fn the_sweep_folds_copies_into_their_account_and_skips_missing_items() {
         jev: Some((SERVICE, true)),
         env: Some((SERVICE, false)),
         saqr: None,
+        secrets: None,
     };
     let swept = sweep(&store, "scope", plan, &Identity::default());
     assert_eq!(swept, vec![(SERVICE.to_owned(), Ok(Outcome::Clean))]);
@@ -750,6 +773,7 @@ fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
         jev: Some((SERVICE, true)),
         env: Some((SERVICE, true)),
         saqr: None,
+        secrets: None,
     };
     let swept = sweep(k, "scope", plan, &own);
     let resaved = (SERVICE.to_owned(), Ok(Outcome::Resaved));
@@ -768,7 +792,7 @@ fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
 #[test]
 #[should_panic(expected = "real OS keychain")]
 fn the_login_keychain_is_refused_in_tests() {
-    sweep_login("scope", Some(true), true, true, false);
+    sweep_login("scope", Some(true), true, true, None, false);
 }
 
 #[test]
@@ -814,6 +838,7 @@ fn the_sweep_resaves_an_exposed_saqr_root_key_in_its_own_service() {
         jev: None,
         env: None,
         saqr: Some((SAQR, false)),
+        secrets: None,
     };
     let swept = sweep(&store, "scope", plan, &me());
     assert_eq!(swept, vec![(SAQR.to_owned(), Ok(Outcome::Resaved))]);
@@ -837,6 +862,7 @@ fn a_refused_quiet_check_preserves_the_value_and_reports_the_inspection_failure(
             jev: Some((SERVICE, false)),
             env: None,
             saqr: None,
+            secrets: None,
         },
         &me(),
     );

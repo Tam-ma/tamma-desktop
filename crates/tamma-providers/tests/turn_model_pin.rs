@@ -39,6 +39,7 @@ fn pinned_hub_with(
                 clock: Arc::new(SystemClock),
                 ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
                 default_mcp_servers: Vec::new(),
+                secrets: None,
                 env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
                 sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
             },
@@ -436,6 +437,7 @@ fn hub_with(
     let sink: EventSink = Arc::new(|_| {});
     let mut hub = ProviderHub::open(
         HubConfig {
+            secrets: None,
             providers_dir: dir.join("providers"),
             factory: ScriptedFactory::new(),
             clock: Arc::new(SystemClock),

@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+tamma-secrets.workspace = true
 tamma-computer-use.workspace = true
 tamma-connectors.workspace = true
 tamma-decide.workspace = true

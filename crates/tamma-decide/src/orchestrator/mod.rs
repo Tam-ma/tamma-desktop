@@ -43,6 +43,33 @@ pub trait AskPolicy: std::fmt::Debug {
     fn writes_outside_scratch(&self) -> bool {
         true
     }
+    /// Whether the rules would let the ask's own call run, at the turn's dial and step, were the
+    /// shell session's previous folder (`$OLDPWD`: `cd "$OLDPWD"`, `cd -`, `cd ~-`) the folder
+    /// the call starts in: they run it outright, or, in a read-only step, the Orchestrator's
+    /// own read-only answer allows it (a local run, a write into the temp folder). `false` (the
+    /// default) when the session's previous folder is known already, the call names it nowhere,
+    /// or the policy cannot tell: see [`route::unknown_folder_only`].
+    fn runs_back_in_start(&self) -> bool {
+        false
+    }
+    /// The levels of the parts the rules read in the ask's call with the session's previous
+    /// folder taken as the start folder ([`Self::runs_back_in_start`]), each with its action:
+    /// what the model's list of an unknown-folder call must cover. Empty (the default) when the
+    /// policy cannot tell.
+    fn back_in_start_parts(&self) -> Vec<(String, u8)> {
+        Vec::new()
+    }
+    /// Whether `path` is in the run's temporary folder: the one place a read-only step writes.
+    /// `false` (the default) when the policy cannot tell.
+    fn in_scratch(&self, _path: &str) -> bool {
+        false
+    }
+    /// Whether the turn's shell runs inside an OS sandbox that was checked to have applied,
+    /// which keeps every read inside the run's read roots and every write inside the run,
+    /// whatever folder a part runs in. `false` (the default) when the policy cannot tell.
+    fn sandbox_verified(&self) -> bool {
+        false
+    }
 }
 
 /// One agent ask, as the rules left it: an escalation.

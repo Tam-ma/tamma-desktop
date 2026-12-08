@@ -38,6 +38,7 @@ fn open_with_sink(
     Arc::new(
         ProviderHub::open(
             HubConfig {
+                secrets: None,
                 providers_dir: dir.join("providers"),
                 factory,
                 clock: Arc::new(SystemClock),

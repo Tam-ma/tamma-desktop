@@ -745,11 +745,14 @@ fn agent_session_without_token_blocks_thread_reads_and_turn_auth_unlocks_ask_onl
 /// True end-to-end stage test: runs a live in-process `tammad` daemon and a real workflow stage
 /// turn, loads the stage's generated `0600` `TAMMA_AGENT_CONFIG` file into the real `McpServer`
 /// and `DaemonControlPlane`, and invokes `tamma_ask_orchestrator` / `tamma_ask_orchestrator_reply`
-/// over MCP JSON-RPC with benign options proving the level-15 `orc.ask` floor (dial 10 escalates
-/// even when the stage itself is overridden below 15; dial 15 auto-answers).
+/// over MCP JSON-RPC with benign options proving asks follow the built-in levels: at dial 10 the
+/// ask escalates to the person (below `orc.ask`'s level-15 floor and the findings stage's
+/// built-in level 35); once the dial reaches 35 the same kind of ask auto-answers. A saved
+/// per-action level is not a lever (built-in levels only); `agent_channel.rs` covers the floor
+/// on its own.
 #[cfg(unix)]
 #[test]
-fn live_stage_turn_drives_mcp_server_from_agent_config_with_level_15_floor() {
+fn live_stage_turn_drives_mcp_server_from_agent_config_with_built_in_levels() {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -790,8 +793,8 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_level_15_floor() {
         ambiguity_output: String,
         task_tx: std::sync::mpsc::Sender<String>,
         answer_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
-        dial15_tx: std::sync::mpsc::Sender<()>,
-        dial15_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        raise_dial_tx: std::sync::mpsc::Sender<()>,
+        raise_dial_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
         observed_human: Arc<Mutex<Option<Value>>>,
         observed_auto: Arc<Mutex<Option<Value>>>,
         ran: std::sync::atomic::AtomicBool,
@@ -890,7 +893,7 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_level_15_floor() {
                 "stage turn without agent_token must not expose thread history tools"
             );
 
-            // 1. At dial 10 (< 15), benign read-only options still escalate to needs_you.
+            // 1. At dial 10 (below 15 and 35), benign read-only options still escalate to needs_you.
             let ask_resp = server
                 .handle(call_request(
                     3,
@@ -935,15 +938,15 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_level_15_floor() {
                     .unwrap();
             *self.observed_human.lock().unwrap() = Some(reply_body);
 
-            // 2. Signal Desktop to raise dial to 15, then confirm benign options auto-answer.
-            let _ = self.dial15_tx.send(());
-            self.dial15_rx
+            // 2. Signal Desktop to raise the dial to 35, then confirm benign options auto-answer.
+            let _ = self.raise_dial_tx.send(());
+            self.raise_dial_rx
                 .lock()
                 .unwrap()
                 .take()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(10))
-                .expect("desktop raised dial to 15");
+                .expect("desktop raised the dial to 35");
             let auto_resp = server
                 .handle(call_request(
                     5,
@@ -989,8 +992,8 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_level_15_floor() {
     let root = StateRoot::open(dir.path()).unwrap();
     let (task_tx, task_rx) = std::sync::mpsc::channel();
     let (answer_tx, answer_rx) = std::sync::mpsc::channel();
-    let (dial15_tx, dial15_ready_rx) = std::sync::mpsc::channel();
-    let (dial15_done_tx, dial15_rx) = std::sync::mpsc::channel();
+    let (raise_dial_tx, raise_dial_ready_rx) = std::sync::mpsc::channel();
+    let (raise_dial_done_tx, raise_dial_rx) = std::sync::mpsc::channel();
     let observed_human: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let observed_auto: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
 
@@ -1001,8 +1004,8 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_level_15_floor() {
         ambiguity_output,
         task_tx,
         answer_rx: Arc::new(Mutex::new(Some(answer_rx))),
-        dial15_tx,
-        dial15_rx: Arc::new(Mutex::new(Some(dial15_rx))),
+        raise_dial_tx,
+        raise_dial_rx: Arc::new(Mutex::new(Some(raise_dial_rx))),
         observed_human: observed_human.clone(),
         observed_auto: observed_auto.clone(),
         ran: std::sync::atomic::AtomicBool::new(false),
@@ -1085,27 +1088,8 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_level_15_floor() {
             .await
             .unwrap();
 
-        // Override `document-type:findings` to minAutonomy = 5 in policy so at dial 10 the stage
-        // itself is below 15 while `orc.ask` (level 15) forces escalation, and at dial 15 benign
-        // asks auto-answer immediately.
-        {
-            let db =
-                rusqlite::Connection::open(root.path().join("workflows/workflows.sqlite")).unwrap();
-            let raw: String = db
-                .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
-                .unwrap();
-            let mut policy_doc: Value = serde_json::from_str(&raw).unwrap();
-            policy_doc["actionAssignments"] = json!([{
-                "actionKey": "document-type:findings",
-                "minAutonomy": 5,
-                "enabled": true,
-            }]);
-            db.execute(
-                "UPDATE policy SET body = ?1 WHERE id = 1",
-                [policy_doc.to_string()],
-            )
-            .unwrap();
-        }
+        // Built-in levels only: accepting findings is level 35 and `orc.ask` has a level-15
+        // floor, so at dial 10 the ask escalates and at dial 35 a benign ask auto-answers.
         desktop
             .call("governance.dial.set", json!({"value": 10}))
             .await
@@ -1154,15 +1138,15 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_level_15_floor() {
         assert_eq!(resolved["task"]["state"], "resolved");
         let _ = answer_tx.send(());
 
-        tokio::task::spawn_blocking(move || dial15_ready_rx.recv_timeout(Duration::from_secs(10)))
+        tokio::task::spawn_blocking(move || raise_dial_ready_rx.recv_timeout(Duration::from_secs(10)))
             .await
             .unwrap()
-            .expect("MCP stage turn ready for dial 15");
+            .expect("MCP stage turn ready for the dial to be raised");
         desktop
-            .call("governance.dial.set", json!({"value": 15}))
+            .call("governance.dial.set", json!({"value": 35}))
             .await
             .unwrap();
-        let _ = dial15_done_tx.send(());
+        let _ = raise_dial_done_tx.send(());
 
         let started = wf_task.await.unwrap();
         assert!(matches!(
@@ -1184,7 +1168,7 @@ fn live_stage_turn_drives_mcp_server_from_agent_config_with_level_15_floor() {
             .lock()
             .unwrap()
             .clone()
-            .expect("MCP server received auto answer at dial 15");
+            .expect("MCP server received auto answer at dial 35");
         assert_eq!(auto["state"], "answered");
         assert_eq!(auto["answer"]["writer"], "template");
         assert_eq!(auto["answer"]["reply"], "Go with: Use the default notes.");

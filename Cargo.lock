@@ -3534,7 +3534,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-agy-usage"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "rusqlite",
  "sha2",
@@ -3543,7 +3543,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-brain-client"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3569,7 +3569,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-cli"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "clap",
  "crossterm",
@@ -3587,6 +3587,7 @@ dependencies = [
  "tamma-mcp",
  "tamma-providers",
  "tamma-saqr",
+ "tamma-secrets",
  "tamma-store",
  "tamma-workflows",
  "tammad",
@@ -3598,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-computer-use"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -3616,7 +3617,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-connectors"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -3632,6 +3633,7 @@ dependencies = [
  "tamma-connectors",
  "tamma-core",
  "tamma-git",
+ "tamma-secrets",
  "tamma-store",
  "tempfile",
  "thiserror 2.0.21",
@@ -3642,7 +3644,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-context"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "crc32fast",
  "hex",
@@ -3662,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-core"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "dunce",
  "hex",
@@ -3685,7 +3687,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-decide"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3706,6 +3708,7 @@ dependencies = [
  "tamma-core",
  "tamma-decide",
  "tamma-git",
+ "tamma-secrets",
  "tamma-sensitive-paths",
  "tempfile",
  "thiserror 2.0.21",
@@ -3717,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-git"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "flate2",
  "hex",
@@ -3727,6 +3730,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2",
  "tamma-core",
+ "tamma-secrets",
  "tamma-sensitive-paths",
  "tempfile",
  "thiserror 2.0.21",
@@ -3737,7 +3741,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-jev-eval"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "clap",
  "hex",
@@ -3758,7 +3762,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-lawh"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -3782,12 +3786,13 @@ dependencies = [
 
 [[package]]
 name = "tamma-mcp"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "rusqlite",
  "serde_json",
  "tamma-core",
  "tamma-providers",
+ "tamma-secrets",
  "tammad",
  "tempfile",
  "tokio",
@@ -3795,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-providers"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
@@ -3816,6 +3821,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-sandbox",
+ "tamma-secrets",
  "tamma-sensitive-paths",
  "tamma-store",
  "tempfile",
@@ -3832,7 +3838,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-pty"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "base64 0.22.1",
  "nix 0.28.0",
@@ -3848,7 +3854,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-sandbox"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -3867,7 +3873,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-saqr"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3891,7 +3897,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-saqr-ffi"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "serde",
  "serde_json",
@@ -3904,12 +3910,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-secrets"
+version = "0.1.60"
+dependencies = [
+ "getrandom 0.2.17",
+ "hex",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "tamma-sensitive-paths"
-version = "0.1.59"
+version = "0.1.60"
 
 [[package]]
 name = "tamma-shell-reader"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "jsonschema",
  "serde",
@@ -3919,7 +3939,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-store"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -3931,6 +3951,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tamma-core",
+ "tamma-secrets",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3941,7 +3962,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-threads"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3957,6 +3978,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-providers",
+ "tamma-secrets",
  "tamma-store",
  "tamma-workflows",
  "tar",
@@ -3969,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-workflows"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "hex",
  "nix 0.28.0",
@@ -3992,6 +4014,7 @@ dependencies = [
  "tamma-decide",
  "tamma-git",
  "tamma-providers",
+ "tamma-secrets",
  "tamma-store",
  "tamma-workflows",
  "tempfile",
@@ -4006,7 +4029,7 @@ dependencies = [
 
 [[package]]
 name = "tammad"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "bytes",
  "core-foundation 0.10.1",
@@ -4040,6 +4063,7 @@ dependencies = [
  "tamma-pty",
  "tamma-sandbox",
  "tamma-saqr",
+ "tamma-secrets",
  "tamma-store",
  "tamma-threads",
  "tamma-workflows",

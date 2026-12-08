@@ -39,7 +39,7 @@ pub fn tracked_listing(cwd: &std::path::Path) -> Option<Vec<String>> {
 }
 
 pub use git_config_secrets::{git_config_entry_holds_secret, git_config_holds_secret};
-pub use normalize::{DataHeredocs, PlainStage};
+pub use normalize::{session_folders_after, unknown_folder_words_ok, DataHeredocs, PlainStage};
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use read_meter::{measure_reads, Reads};
 
@@ -992,14 +992,17 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 332);
+        // 339: the secret request and save actions (`secret.request`, `secret.store.*`,
+        // `secret.gitignore.add`).
+        assert_eq!(m.actions.len(), 339);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
         // 61: #584's shell.invalid and shell.oversize, and #587's shell.run.elevated
-        // (supervisor's ruling).
-        assert_eq!(always_ask_count, 61);
+        // (supervisor's ruling); 68 with the seven secret request and save actions, which
+        // only the person answers.
+        assert_eq!(always_ask_count, 68);
 
         let locked: Vec<&str> = m
             .actions

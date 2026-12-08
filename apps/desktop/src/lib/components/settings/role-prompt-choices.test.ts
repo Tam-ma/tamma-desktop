@@ -27,7 +27,7 @@ it("keeps the run paused after a refused suggested ranking and allows choosing t
   expect(await screen.findByRole("alert")).toHaveTextContent("Routing revision changed");
   await fireEvent.click(screen.getByTestId("roles-prompt-choose"));
   await expect(mayStart).resolves.toBe(false);
-  expect([ui.settingsSection, ui.settingsPage]).toEqual(["agents", "roles"]);
+  expect([ui.settingsSection, ui.settingsPage]).toEqual(["ai-accounts", "roles"]);
 });
 
 it("keeps a run paused when the roles could not be read and the prompt is dismissed", async () => {

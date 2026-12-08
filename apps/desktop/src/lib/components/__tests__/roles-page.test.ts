@@ -52,7 +52,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("Settings → Roles", () => {
+describe("Settings → AI accounts → Roles", () => {
   it("asks for an order when none is saved and offers the Chat account first", async () => {
     const ops = serve(rolesView({}));
     render(RolesPanel);

@@ -22,7 +22,7 @@ commit or from the manifest.
 People change prompts without touching these files. Role prompts are agent instructions,
 so only layers Tamma owns can change them:
 
-- **Your edit:** Settings → Agents → Prompts with no project picked writes
+- **Your edit:** Settings → Automation → Prompts with no project picked writes
   `~/.tamma/templates/prompts/roles/<role>/<action>.md`.
 - **One project:** the same page with a project picked saves the edit in Tamma's own
   per-project settings (a runtime row keyed by the project, like other Desktop-only

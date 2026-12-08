@@ -480,11 +480,11 @@ describe("Settings → Devices (mobile pairing UI)", () => {
   });
 
   it("wires the `tamma://pair` deep link to open Settings → Devices and start pairing", async () => {
-    ui.settingsSection = "providers";
+    ui.settingsSection = "ai-accounts";
     const unwire = wireEffects(daemon, ui);
     try {
       render(SettingsView);
-      expect(screen.getByTestId("settings-content")).toHaveAttribute("data-section", "providers");
+      expect(screen.getByTestId("settings-content")).toHaveAttribute("data-section", "ai-accounts");
 
       transport.sink?.({
         kind: "shell.deep_link",

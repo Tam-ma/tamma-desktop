@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{pending_task, Harness};
+use common::Harness;
 use serde_json::json;
 use tamma_workflows::ports::{ChatReply, ToolCall};
 
@@ -601,7 +601,7 @@ fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
 }
 
 #[test]
-fn dial_bounds_floor_at_100_and_document_overrides() {
+fn dial_bounds_floor_at_100_and_built_in_levels_only() {
     let h = Harness::new();
     let wf = h.open();
     for bad in [-1, 101] {
@@ -614,6 +614,19 @@ fn dial_bounds_floor_at_100_and_document_overrides() {
     assert_eq!(got["value"], 75);
     assert_eq!(got["min"], 0);
     assert_eq!(got["max"], 100);
+    // The built-in levels, read-only, for Settings → Automation → Autonomy.
+    let levels = got["built_in_levels"].as_array().unwrap();
+    let push = levels.iter().find(|l| l["key"] == "git.push").unwrap();
+    assert_eq!(push["level"], 60);
+    let force = levels
+        .iter()
+        .find(|l| l["key"] == "git.push.force.shared")
+        .unwrap();
+    assert!(force["level"].is_null(), "always asks a person");
+    assert!(
+        got["levels"].as_array().is_some_and(|l| !l.is_empty()),
+        "the dial's own level list stays"
+    );
     let zero = wf
         .governance_dial_set(json!({"value": 0, "expected_generation": 0}), "local:test")
         .unwrap();
@@ -673,23 +686,26 @@ fn dial_bounds_floor_at_100_and_document_overrides() {
     assert_eq!(at70["decision"], "automated");
     assert_eq!(wf.governance_dial_get().unwrap()["value"], 100);
 
-    // Per-document override: plans always go to a human, even at 100; findings (v2 level 35)
-    // asks when its override dial is 30.
-    wf.governance_dial_set(json!({"document_overrides": [{"documentType": "plan", "acceptor": "human"}, {"documentType": "findings", "autonomy": 30}]}), "local:test").unwrap();
-    assert_eq!(check("document-type:plan")["decision"], "human");
-    assert_eq!(
-        check("document-type:findings")["decision"],
-        "human",
-        "override dial 30 < findings threshold 35, even with a global dial of 100"
-    );
-    let s = wf
-        .workflow_start(
-            json!({"definition_id": "adl.plan", "project_id": "proj"}),
-            "local:test",
-        )
-        .unwrap();
-    let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
-    assert_eq!(task["action_key"], "document-type:findings");
+    // Per-action custom levels were removed: the IPC refuses them.
+    for params in [
+        json!({"document_overrides": [{"documentType": "plan", "acceptor": "human"}]}),
+        json!({"value": 90, "document_type": "plan"}),
+    ] {
+        assert!(
+            wf.governance_dial_set(params.clone(), "local:test")
+                .is_err(),
+            "{params}"
+        );
+        assert!(
+            wf.governance_dial_request(params.clone(), "cli:test", true)
+                .is_err(),
+            "{params}"
+        );
+    }
+    assert_eq!(check("document-type:plan")["decision"], "automated");
+    assert!(check("document-type:plan")
+        .get("document_override")
+        .is_none());
     let dial_events = h.events_of("POLICY.AUTONOMY.CHANGED");
     assert_eq!(dial_events.last().unwrap()["value"], 100);
 }
@@ -713,6 +729,204 @@ fn an_agent_first_used_before_recovery_counts_its_boot_once() {
         wf.orc_status(json!({"project_id": "proj"})).unwrap()["boots"],
         2
     );
+}
+
+#[test]
+fn saved_custom_levels_are_dropped_at_load_and_noted_once() {
+    let h = Harness::new();
+    {
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 90}), "local:test")
+            .unwrap();
+        let got = wf.governance_dial_get().unwrap();
+        assert_eq!(got["custom_levels_removed_at"], serde_json::Value::Null);
+    }
+    // An older Tamma saved per-action custom levels straight into the policy row.
+    let db = h
+        .base
+        .join("state")
+        .join("workflows")
+        .join("workflows.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let body: String = conn
+        .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    let mut policy: serde_json::Value = serde_json::from_str(&body).unwrap();
+    policy["documentOverrides"] = json!([{"documentType": "plan", "acceptor": "human"}]);
+    policy["actionAssignments"] = json!([{"actionKey": "effect:git.push", "minAutonomy": 10}]);
+    policy["groupAssignments"] = json!([{"group": "source-control-write", "enabled": false}]);
+    conn.execute(
+        "UPDATE policy SET body = ?1 WHERE id = 1",
+        [serde_json::to_string(&policy).unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let wf = h.open();
+    wf.flush();
+    // Audited, with counts only (never the dropped values).
+    let dropped = h.events_of("POLICY.CUSTOM_LEVELS.DROPPED");
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(dropped[0]["documentOverrides"], 1);
+    assert_eq!(dropped[0]["actionAssignments"], 1);
+    assert_eq!(dropped[0]["groupAssignments"], 1);
+    assert_eq!(dropped[0]["value"], 90);
+    assert!(!dropped[0].to_string().contains("source-control-write"));
+    let got = wf.governance_dial_get().unwrap();
+    assert_eq!(got["value"], 90, "the dial is kept");
+    assert!(got["custom_levels_removed_at"].is_string(), "{got}");
+    assert_eq!(got["policy"]["documentOverrides"], json!([]));
+    assert_eq!(got["policy"]["actionAssignments"], json!([]));
+    assert_eq!(got["policy"]["groupAssignments"], json!([]));
+    assert_eq!(
+        wf.governance_policy_check(json!({"action_key": "document-type:plan"}))
+            .unwrap()["decision"],
+        "automated",
+        "built-in levels apply again"
+    );
+    let first = got["custom_levels_removed_at"].clone();
+    drop(wf);
+    // Reopening keeps the same marker: nothing new was dropped, and no second event.
+    let wf = h.open();
+    wf.flush();
+    assert_eq!(
+        wf.governance_dial_get().unwrap()["custom_levels_removed_at"],
+        first
+    );
+    assert_eq!(h.events_of("POLICY.CUSTOM_LEVELS.DROPPED").len(), 1);
+}
+
+#[test]
+fn stranded_per_document_level_requests_are_closed_with_a_plain_note() {
+    let h = Harness::new();
+    let (custom, plain) = {
+        let wf = h.open();
+        let custom = wf
+            .governance_dial_request(
+                json!({"value": 80, "command_id": "req-custom"}),
+                "cli:test",
+                true,
+            )
+            .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Opening a second request supersedes the first, so make the plain one now and
+        // un-cancel the first directly below.
+        let plain = wf
+            .governance_dial_request(
+                json!({"value": 70, "command_id": "req-plain"}),
+                "cli:test",
+                true,
+            )
+            .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (custom, plain)
+    };
+    // An older Tamma stored a per-document level request on the first card.
+    let db = h
+        .base
+        .join("state")
+        .join("workflows")
+        .join("workflows.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let subject: String = conn
+        .query_row(
+            "SELECT subject FROM tasks WHERE task_id = ?1",
+            [&custom],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut subject: serde_json::Value = serde_json::from_str(&subject).unwrap();
+    subject["requested"]["document_type"] = json!("plan");
+    conn.execute(
+        "UPDATE tasks SET subject = ?2, state = 'pending' WHERE task_id = ?1",
+        rusqlite::params![custom, serde_json::to_string(&subject).unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE bookmarks SET closed_at = NULL, consumed_by = NULL, response = NULL
+         WHERE bookmark_id = (SELECT bookmark_id FROM tasks WHERE task_id = ?1)",
+        [&custom],
+    )
+    .unwrap();
+    drop(conn);
+
+    let wf = h.open();
+    wf.flush();
+    let state = |id: &str| -> String {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row("SELECT state FROM tasks WHERE task_id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        state(&custom),
+        "cancelled",
+        "the per-document request is closed"
+    );
+    assert_eq!(
+        state(&plain),
+        "pending",
+        "a plain dial request is left alone"
+    );
+    let cancelled = h.events_of("TASK.GATE.CANCELLED");
+    let note = cancelled
+        .iter()
+        .rev()
+        .find(|e| e["task_id"] == custom.as_str())
+        .expect("cancel event for the stranded card");
+    assert_eq!(
+        note["reason"],
+        "Per-action custom levels were removed; Tamma now uses its built-in levels."
+    );
+}
+
+#[test]
+fn a_plain_row_with_older_floor_wording_is_not_a_removal() {
+    let h = Harness::new();
+    {
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 85}), "local:test")
+            .unwrap();
+    }
+    // A row saved by an older build: same floors, older wording and order, nothing custom.
+    let db = h
+        .base
+        .join("state")
+        .join("workflows")
+        .join("workflows.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let body: String = conn
+        .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    let mut policy: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let floors = policy["alwaysEscalate"].as_array_mut().unwrap();
+    for f in floors.iter_mut() {
+        f["reason"] = json!("Invoke a dynamic MCP tool (coarse key).");
+    }
+    floors.reverse();
+    conn.execute(
+        "UPDATE policy SET body = ?1 WHERE id = 1",
+        [serde_json::to_string(&policy).unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let wf = h.open();
+    wf.flush();
+    let got = wf.governance_dial_get().unwrap();
+    assert_eq!(got["value"], 85);
+    assert_eq!(got["policy_generation"], 1, "no migration write");
+    assert_eq!(
+        got["custom_levels_removed_at"],
+        serde_json::Value::Null,
+        "no removal notice"
+    );
+    assert!(h.events_of("POLICY.CUSTOM_LEVELS.DROPPED").is_empty());
 }
 
 #[test]

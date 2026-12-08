@@ -91,7 +91,7 @@ pub async fn status(ctx: &Ctx, workflow: Option<&str>) -> Result<Outcome, CliErr
     let mut s = ctx.session().await?;
     let daemon = s.client.call("daemon.status", json!({})).await?;
     let m = model::load(&mut s.client).await?;
-    let dial = model::read_dial(&mut s.client, None).await?;
+    let dial = model::read_dial(&mut s.client).await?;
     let pending = m.pending_decisions().len();
     let threads = m.threads();
     let active = threads.iter().filter(|r| is_active(&r.status)).count();
@@ -382,18 +382,16 @@ pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
 // ── dial ────────────────────────────────────────────────────────────────────────────────────
 
 pub async fn dial(ctx: &Ctx, args: &DialArgs) -> Result<Outcome, CliError> {
-    let dt = args.document_type.as_deref();
-    let scope = dt.map_or_else(|| "global".to_owned(), |d| format!("document `{d}`"));
     if let Some(value) = args.value {
         crate::governance::ensure_interactive_request()?;
         let mut s = ctx.session().await?;
-        let req = model::request_dial_change(&mut s.client, value, dt).await?;
-        let dial = model::read_dial(&mut s.client, dt).await?;
+        let req = model::request_dial_change(&mut s.client, value).await?;
+        let dial = model::read_dial(&mut s.client).await?;
         let task_id = req["task_id"].as_str().unwrap_or("pending");
         let desktop_connected = req["desktop_connected"].as_bool().unwrap_or(false);
         let human = if desktop_connected {
             format!(
-                "Requested automation level change to {value} ({scope}) — confirm Allow or Deny in Tamma Desktop (request {task_id})."
+                "Requested automation level change to {value} — confirm Allow or Deny in Tamma Desktop (request {task_id})."
             )
         } else {
             format!(
@@ -412,7 +410,6 @@ pub async fn dial(ctx: &Ctx, args: &DialArgs) -> Result<Outcome, CliError> {
                 "autonomy": dial,
                 "requested": {
                     "value": value,
-                    "documentType": dt,
                 },
                 "message": human,
             }),
@@ -420,8 +417,8 @@ pub async fn dial(ctx: &Ctx, args: &DialArgs) -> Result<Outcome, CliError> {
         ));
     }
     let mut s = ctx.session().await?;
-    let dial = model::read_dial(&mut s.client, dt).await?;
-    let mut human = format!("dial {} ({scope}, source: {})", dial.value, dial.source);
+    let dial = model::read_dial(&mut s.client).await?;
+    let mut human = format!("dial {} (global, source: {})", dial.value, dial.source);
     let floors = governance_floors(&mut s).await;
     if let Some(f) = floors.as_array().filter(|f| !f.is_empty()) {
         let _ = write!(
