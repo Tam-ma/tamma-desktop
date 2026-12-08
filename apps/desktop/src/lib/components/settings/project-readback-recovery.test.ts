@@ -109,7 +109,7 @@ it("keeps a confirmed project model through status updates and a failed later re
   const [select] = await screen.findAllByTestId("project-tamma-model");
   await waitFor(() => expect(select).toHaveValue("work\0one"));
   const reads = vi.mocked(daemon.projectTammaModel).mock.calls.length;
-  daemon.state.projects[0]!.status = "working";
+  daemon.state.projects[0]!.status = "running";
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(daemon.projectTammaModel).toHaveBeenCalledTimes(reads);
   state.modelReadRefused = true;
