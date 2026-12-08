@@ -729,3 +729,48 @@ async fn the_triage_size_fork_lets_jev_split_from_abstract_facts_only() {
     assert_eq!(fork["fork"]["split_proposed"], false);
     assert_eq!(fork["option_count"], 4);
 }
+
+/// #204: a triage run restarted after it filed sub-issues still keeps the split cap: the size
+/// fork no longer offers `split` (Jev naming it changes nothing), and nothing is filed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_triage_run_keeps_the_split_cap_of_the_size_fork() {
+    let jev = Arc::new(SplitJev::default());
+    let w = world_with(Some(jev.clone())).await;
+    w.issues.add(issue("acme/ledger#31", &["bug"]));
+    let children = reply(
+        json!({"children": [{"title": "Part 0", "body": "a"}, {"title": "Part 1", "body": "b"}]})
+            .to_string(),
+    );
+    w.account.next_turn_from(move |_| children.clone());
+    let first = w.executor("acme/ledger#31");
+    step(&first, "triage-run-31", "split.decompose", Role::Planner);
+    step(&first, "triage-run-31", "split.create", Role::Orchestrator);
+    assert_eq!(w.issues.creates().len(), 2);
+    drop(first);
+
+    // The daemon restarts: a fresh executor with no in-memory triage state.
+    let resumed = w.executor("acme/ledger#31");
+    w.account.next_turn_from(answer);
+    let draft = step(&resumed, "triage-run-31", "decision.draft", Role::Planner);
+    assert_eq!(
+        draft.triage.as_ref().and_then(|t| t.split),
+        Some(false),
+        "{draft:?}"
+    );
+    let states = jev.states.lock().unwrap().clone();
+    let fork: Vec<serde_json::Value> = states
+        .iter()
+        .filter(|s| s.contains("\"triage_size\""))
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(fork.len(), 1, "{states:?}");
+    assert_eq!(fork[0]["option_count"], 3, "split is not offered");
+    let created = step(
+        &resumed,
+        "triage-run-31",
+        "split.create",
+        Role::Orchestrator,
+    );
+    assert_eq!(created.triage.as_ref().and_then(|t| t.child_count), Some(2));
+    assert_eq!(w.issues.creates().len(), 2, "nothing filed twice");
+}

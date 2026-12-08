@@ -69,17 +69,23 @@ pub(super) async fn dispatch(
         }
     };
     let summary = summary(&event.payload, class);
+    // The run and project the event belongs to, by id: its payload, else its tags.
+    let id_of = |payload_key: &str, tag: &str| {
+        event.payload[payload_key]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| event.tag(tag))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let ids = (
+        id_of("project_id", "projectId"),
+        id_of("workflow_id", "workflowId"),
+    );
     let (action, level) = *cell
         .get_or_init(|| async move {
             tokio::task::spawn_blocking(move || {
-                // The notification fork (#204) first; when Jev does not settle it, the P7
-                // point and Desktop's own rule decide as before.
-                notification_fork(&wf, event.event_id, class, &event.payload).unwrap_or_else(|| {
-                    (
-                        evaluate(engine.as_ref(), event.event_id, class, &summary),
-                        None,
-                    )
-                })
+                decide_notice(&wf, engine.as_ref(), event.event_id, class, &ids, &summary)
             })
             .await
             .unwrap_or(("baseline", None))
@@ -91,15 +97,30 @@ pub(super) async fn dispatch(
     })
 }
 
+/// The notification fork (#204) first; only when Jev does not settle it do the P7 point and
+/// Desktop's own rule decide, as before. `ids` is the event's project and run.
+fn decide_notice(
+    wf: &tamma_workflows::Workflows,
+    engine: &dyn DecisionEngine,
+    event_id: uuid::Uuid,
+    class: NotificationClass,
+    ids: &(String, String),
+    summary: &str,
+) -> NoticeAction {
+    notification_fork(wf, event_id, class, &ids.0, &ids.1)
+        .unwrap_or_else(|| (evaluate(engine, event_id, class, summary), None))
+}
+
 /// The notification fork (#204): whether to notify, and at what level. Hard caps: a failure or
 /// a pending approval always notifies (`normal` or `urgent`); a finished turn may be `quiet`.
 /// The rule is `normal`. Jev sees the event's class only; the fork is recorded under the
-/// event's run by id. `None` when the rule's level was taken.
+/// event's run by id. `None` when Jev did not settle it, so P7 and Desktop's rule decide.
 fn notification_fork(
     wf: &tamma_workflows::Workflows,
     event_id: uuid::Uuid,
     class: NotificationClass,
-    payload: &Value,
+    project_id: &str,
+    run_id: &str,
 ) -> Option<NoticeAction> {
     use tamma_workflows::decision::{
         ForkAsk, ForkFacts, WorkflowFork, CHOICE_NORMAL, CHOICE_QUIET, CHOICE_URGENT,
@@ -113,9 +134,6 @@ fn notification_fork(
             notification_class: Some(class),
             ..ForkFacts::new(WorkflowFork::Notification)
         });
-    let id = |key: &str| payload[key].as_str().unwrap_or_default();
-    let run_id = id("workflow_id");
-    let project_id = id("project_id");
     let step = wf
         .workflow_fork(project_id, run_id, &format!("notify:{event_id}"), &ask)
         .ok()?;
@@ -372,11 +390,55 @@ mod tests {
         (dir, wf)
     }
 
+    /// #204: when Jev settles the fork, even on the rule's own `normal`, the P7 point is never
+    /// asked (no second call, and the event's summary is never sent).
+    #[test]
+    fn a_settled_notification_fork_never_asks_p7() {
+        #[derive(Debug, Default)]
+        struct Counting(std::sync::Mutex<Vec<String>>);
+        impl DecisionEngine for Counting {
+            fn decision_module_act_enabled(&self) -> bool {
+                true
+            }
+            fn configure(&self, point: &mut DecisionPoint) {
+                point.mode = DecisionMode::Act;
+            }
+            fn evaluate(
+                &self,
+                point: &DecisionPoint,
+                state: &DecisionState,
+            ) -> tamma_decide::Evaluation {
+                self.0.lock().unwrap().push(point.id.clone());
+                Picks("normal").evaluate(point, state)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
+        let mut cfg = crate::DaemonConfig::new(root);
+        let engine = Arc::new(Counting::default());
+        cfg.workflows.ports.decisions = engine.clone();
+        let wf =
+            tamma_workflows::Workflows::open(cfg.workflows, tamma_workflows::null_sink()).unwrap();
+        let ids = ("p1".to_owned(), "wf-1".to_owned());
+        let notice = decide_notice(
+            &wf,
+            engine.as_ref(),
+            uuid::Uuid::now_v7(),
+            NotificationClass::Failure,
+            &ids,
+            "implement failed (test_failed): secret summary",
+        );
+        assert_eq!(notice, ("notify", Some("normal")));
+        assert_eq!(
+            *engine.0.lock().unwrap(),
+            [tamma_decide::DECISION_MODULE_POINT_ID]
+        );
+    }
+
     /// #204: the notification fork offers only the levels its class allows. A failure or an
     /// approval always notifies; only a finished turn may be quiet.
     #[test]
     fn the_notification_fork_keeps_failures_and_approvals_loud() {
-        let payload = json!({"workflow_id": "wf-1", "project_id": "p1"});
         let cases = [
             (
                 "quiet",
@@ -391,12 +453,17 @@ mod tests {
                 Some(("notify", Some("urgent"))),
             ),
             ("urgent", NotificationClass::Finished, None),
-            ("normal", NotificationClass::Failure, None),
+            // Jev settling on the rule's own level is still Jev's answer: P7 is not asked.
+            (
+                "normal",
+                NotificationClass::Failure,
+                Some(("notify", Some("normal"))),
+            ),
         ];
         for (pick, class, expected) in cases {
             let (_dir, wf) = workflows(pick);
             assert_eq!(
-                notification_fork(&wf, uuid::Uuid::now_v7(), class, &payload),
+                notification_fork(&wf, uuid::Uuid::now_v7(), class, "p1", "wf-1"),
                 expected,
                 "{pick} for {class:?}"
             );

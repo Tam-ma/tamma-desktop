@@ -378,6 +378,9 @@ pub enum ForkSource {
     Jev,
     /// Jev said none of the steps fits: a person is asked.
     JevAskedPerson,
+    /// Jev said none of the steps fits, and no allowed step asks a person: the rule's step
+    /// stands, and no older path asks again.
+    JevKeptRule,
 }
 
 impl ForkSource {
@@ -386,6 +389,7 @@ impl ForkSource {
             Self::Rule => "rule",
             Self::Jev => "jev",
             Self::JevAskedPerson => "jev_asked_person",
+            Self::JevKeptRule => "jev_kept_rule",
         }
     }
 }
@@ -439,24 +443,41 @@ pub fn decide_fork(
     } else {
         decider
     };
-    let (decision, audit) =
+    let (mut decision, mut audit) =
         DecisionModule::new(dial, decider, Arc::new(NoopAuditSink)).decide_with_audit(&req);
     let allowed = |id: &str| ask.allowed.iter().copied().find(|c| *c == id);
+    // Jev settled the fork whenever the fast-decisions decider produced the outcome, even
+    // when its step is the rule's own: the caller must then not ask again on an older path.
     let (choice, source) = match (&decision.outcome, &decision.choice, decision.decider) {
         (DecisionOutcome::Proceed, Some(choice), DeciderKind::FastDecisions) => {
             match allowed(choice.as_str()) {
-                Some(c) if c != ask.rule => (c, ForkSource::Jev),
-                _ => (ask.rule, ForkSource::Rule),
+                Some(c) => (c, ForkSource::Jev),
+                None => (ask.rule, ForkSource::Rule),
             }
         }
         (DecisionOutcome::Escalate, _, DeciderKind::FastDecisions) => {
             match ask.allowed.iter().copied().find(|c| asks_person(c)) {
-                Some(c) if c != ask.rule => (c, ForkSource::JevAskedPerson),
-                _ => (ask.rule, ForkSource::Rule),
+                Some(c) => (c, ForkSource::JevAskedPerson),
+                // None of the steps fits and none asks a person: the rule's step stands.
+                None => (ask.rule, ForkSource::JevKeptRule),
             }
         }
         _ => (ask.rule, ForkSource::Rule),
     };
+    // The decision and its audit say the step the fork took, so they never contradict the
+    // receipt: asking a person escalates; every other step proceeds.
+    let outcome = if asks_person(choice) {
+        DecisionOutcome::Escalate
+    } else {
+        DecisionOutcome::Proceed
+    };
+    let choice_id = ChoiceId::new(choice);
+    decision.outcome = outcome;
+    decision.escalate = outcome == DecisionOutcome::Escalate;
+    decision.choice = Some(choice_id.clone());
+    audit.outcome = outcome;
+    audit.escalate = decision.escalate;
+    audit.choice = Some(choice_id);
     ForkOutcome {
         fork: ask.fork,
         choice,

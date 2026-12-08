@@ -537,3 +537,143 @@ fn simulated_merge_without_a_landed_commit_cannot_finish() {
         .iter()
         .any(|c| c["id"] == "landed" && c["ok"] == false));
 }
+
+/// Acting Jev for the review result fork (#204): it answers that fork with `pick`, defers
+/// every other decision, and records each P5 call.
+#[derive(Debug)]
+struct ReviewJev {
+    pick: &'static str,
+    p5_calls: std::sync::Mutex<usize>,
+}
+
+impl tamma_decide::DecisionEngine for ReviewJev {
+    fn decision_module_act_enabled(&self) -> bool {
+        true
+    }
+    fn configure(&self, point: &mut tamma_decide::DecisionPoint) {
+        if point.id == "P5" {
+            point.mode = tamma_decide::DecisionMode::Act;
+        }
+    }
+    fn evaluate(
+        &self,
+        point: &tamma_decide::DecisionPoint,
+        state: &tamma_decide::DecisionState,
+    ) -> tamma_decide::Evaluation {
+        use std::collections::BTreeMap;
+        use tamma_decide::decision::DecisionKind;
+        use tamma_decide::{Answer, DecisionState};
+        if point.id == "P5" {
+            *self.p5_calls.lock().unwrap() += 1;
+        }
+        let mut e = tamma_decide::RulesEngine.evaluate(point, state);
+        let review_fork = matches!(state, DecisionState::Module(m)
+            if m.decision_kind == DecisionKind::ReviewResult);
+        if review_fork {
+            let choice = |c: &str| Answer::Choice {
+                choice: c.into(),
+                confidence: 1.0,
+                probabilities: BTreeMap::from([(c.to_owned(), 1.0)]),
+            };
+            e.engine = "jev".into();
+            e.fallback_reason = None;
+            e.chosen_action = self.pick.into();
+            e.answers = BTreeMap::from([
+                ("escalate".to_owned(), choice("proceed")),
+                ("choice".to_owned(), choice(self.pick)),
+            ]);
+        }
+        e
+    }
+}
+
+fn open_with_review_jev(
+    h: &Harness,
+    pick: &'static str,
+) -> (tamma_workflows::Workflows, Arc<ReviewJev>) {
+    let jev = Arc::new(ReviewJev {
+        pick,
+        p5_calls: std::sync::Mutex::new(0),
+    });
+    let mut cfg = h.config();
+    cfg.ports.decisions = jev.clone();
+    let wf = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    (wf, jev)
+}
+
+/// #204: Jev asks a person about a review before the round budget is spent. The question is
+/// its own (not "rounds exhausted"); approving goes on without another fix round, and P5 is
+/// never asked once the fork is settled.
+#[test]
+fn a_review_fork_question_approved_goes_on_without_a_fix_round() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, jev) = open_with_review_jev(&h, "ask_person");
+    push_reviews(&h, &["request_changes", "approve"]);
+    let run = adl(&wf, &repo, false);
+    let id = run["workflow_id"].as_str().unwrap();
+    assert_eq!(run["status"], "waiting", "{run}");
+    let task = pending_task(&wf, id);
+    assert_eq!(task["kind"], "escalation", "{task}");
+    assert_eq!(task["title"], "A review needs your call", "{task}");
+    assert_eq!(task["reason"], "review_result", "{task}");
+    respond(&wf, &task, "accept", json!({}));
+    assert!(fixes(&h).is_empty(), "approved: no fix round");
+    assert_ne!(
+        pending_task(&wf, id)["title"],
+        "A review needs your call",
+        "the question is not asked twice"
+    );
+    assert_eq!(*jev.p5_calls.lock().unwrap(), 0);
+}
+
+/// #204: requesting changes on the review fork's question runs one fix round with the
+/// person's words; rejecting stops the run.
+#[test]
+fn a_review_fork_question_answered_with_changes_runs_one_fix_round_and_reject_stops() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, jev) = open_with_review_jev(&h, "ask_person");
+    push_reviews(&h, &["request_changes", "approve"]);
+    let run = adl(&wf, &repo, false);
+    let id = run["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Keep the invoice output unchanged."}),
+    );
+    let run = status(&wf, id);
+    common::assert_ended(&run);
+    let done = fixes(&h);
+    assert_eq!(done.len(), 1);
+    let review = done[0].diagnosis.as_ref().unwrap();
+    assert_eq!(
+        review["personFeedback"],
+        "Keep the invoice output unchanged."
+    );
+    assert_eq!(*jev.p5_calls.lock().unwrap(), 0);
+
+    let (h, repo) = Harness::new().with_git();
+    let (wf, _) = open_with_review_jev(&h, "ask_person");
+    push_reviews(&h, &["request_changes", "approve"]);
+    let run = adl(&wf, &repo, false);
+    let id = run["workflow_id"].as_str().unwrap();
+    respond(&wf, &pending_task(&wf, id), "reject", json!({}));
+    assert_eq!(status(&wf, id)["status"], "rejected");
+    assert!(fixes(&h).is_empty());
+}
+
+/// #204: Jev settling the review fork on the rule's own `fix` still settles it: P5 is not
+/// asked as well.
+#[test]
+fn a_review_fork_settled_on_fix_never_asks_p5() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, jev) = open_with_review_jev(&h, "fix");
+    push_reviews(&h, &["request_changes", "approve"]);
+    let run = adl(&wf, &repo, false);
+    common::assert_ended(&run);
+    assert_eq!(fixes(&h).len(), 1);
+    assert_eq!(*jev.p5_calls.lock().unwrap(), 0);
+}

@@ -42,14 +42,22 @@ impl ForkStep {
     }
 }
 
+/// The step a stored receipt names. A step that is no longer allowed fails closed to the
+/// rule's step, settled by the rule.
 fn stored_step(ask: &ForkAsk, receipt: &Value) -> ForkStep {
-    let choice = receipt["choice"]
+    let Some(choice) = receipt["choice"]
         .as_str()
         .and_then(|c| ask.allowed.iter().copied().find(|a| *a == c))
-        .unwrap_or(ask.rule);
+    else {
+        return ForkStep {
+            choice: ask.rule,
+            source: ForkSource::Rule,
+        };
+    };
     let source = match receipt["source"].as_str() {
         Some("jev") => ForkSource::Jev,
         Some("jev_asked_person") => ForkSource::JevAskedPerson,
+        Some("jev_kept_rule") => ForkSource::JevKeptRule,
         _ => ForkSource::Rule,
     };
     ForkStep { choice, source }

@@ -787,6 +787,16 @@ pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> 
     .ok_or_else(|| WorkflowError::not_found(format!("workflow {id} not found")))
 }
 
+/// A person's answer to the review result fork's question (#204).
+enum ReviewForkAnswer {
+    /// Still waiting, stale, or rejected: the stage returns this step.
+    Wait(Step),
+    /// Approved: go on without another fix round.
+    Proceed,
+    /// Changes requested: one more fix round.
+    Revise,
+}
+
 /// Result of one engine step.
 pub(crate) enum Step {
     RevisitImplementation,
@@ -5037,35 +5047,43 @@ impl Workflows {
     ) -> Result<Step> {
         let review_doc = self.read(|c| require_document(c, &document_id))?;
         let mut review = review_doc.envelope.body.clone();
-        let mut needs_changes = crate::lifecycle::review_triage::needs_round(
-            self.cfg.ports.decisions.as_ref(),
-            || document_id.parse().ok(),
-            &mut review,
-            wf.outputs[src].get("previous_review"),
-        );
         // A reject is a review that wants changes, like request_changes: it goes back to
         // implementation with its findings. Once the round budget is spent, the stage's
         // declared settler decides (or a person, for legacy runs without a settler); the run
         // never ends on the reviewer's word alone.
         let review_budget_from = wf.outputs[src]["review_budget_from"].as_u64().unwrap_or(0);
         let review_rounds = round.saturating_sub(review_budget_from);
-        // The review result fork (#204), while fix rounds remain: fix (another round), decline
-        // (go on: only for a review with no blocking issue), or ask a person. Once the round
-        // budget is spent the settler or a person decides, as before.
-        if review_rounds < u64::from(self.cfg.limits.max_rounds) {
-            match self.review_result_fork(wf, src, round, &review, needs_changes)? {
-                Some(crate::decision::CHOICE_FIX) => needs_changes = true,
-                Some(crate::decision::CHOICE_DECLINE) => needs_changes = false,
-                Some(crate::decision::CHOICE_ASK_PERSON) => {
-                    if let Some(step) = self.review_escalation(wf, src, round, &mut review, None)? {
-                        return Ok(step);
-                    }
-                    // The person asked for another round (or approved one).
-                    needs_changes = true;
+        // The review result fork (#204) first, while fix rounds remain: fix (another round),
+        // decline (go on: only for a review with no blocking issue), or ask a person. Its rule
+        // is the deterministic one (changes are needed unless the review approves with no
+        // blocking issue). Only when Jev does not settle it does the P5 point run, as before.
+        // Once the round budget is spent the settler or a person decides, as before.
+        let forked = if review_rounds < u64::from(self.cfg.limits.max_rounds) {
+            let rule_needs = review["verdict"] != "approve"
+                || review["issues"]
+                    .as_array()
+                    .is_none_or(|issues| issues.iter().any(|i| i["severity"] == "blocking"));
+            self.review_result_fork(wf, src, stage_id, round, review_rounds, &review, rule_needs)?
+        } else {
+            None
+        };
+        let needs_changes = match forked {
+            Some(crate::decision::CHOICE_FIX) => true,
+            Some(crate::decision::CHOICE_DECLINE) => false,
+            Some(crate::decision::CHOICE_ASK_PERSON) => {
+                match self.review_fork_ask(wf, src, stage_id, round, &mut review)? {
+                    ReviewForkAnswer::Wait(step) => return Ok(step),
+                    ReviewForkAnswer::Proceed => false,
+                    ReviewForkAnswer::Revise => true,
                 }
-                _ => {}
             }
-        }
+            _ => crate::lifecycle::review_triage::needs_round(
+                self.cfg.ports.decisions.as_ref(),
+                || document_id.parse().ok(),
+                &mut review,
+                wf.outputs[src].get("previous_review"),
+            ),
+        };
         let mut next_settle_rounds: Option<u32> = None;
         let mut next_budget_from: Option<u64> = None;
         let mut settled_accept = None;
@@ -8227,16 +8245,131 @@ impl Workflows {
         ))
     }
 
+    /// The review result fork's `ask_person` (#204), before the round budget is spent: the
+    /// person approves (go on without another fix round), requests changes (one more fix
+    /// round, with their words), or rejects (the run stops). Its own task and outcome
+    /// (`NeedsPerson`), never the rounds-exhausted escalation.
+    fn review_fork_ask(
+        &self,
+        wf: &WorkflowRow,
+        src: &str,
+        stage_id: &str,
+        round: u64,
+        review: &mut Value,
+    ) -> Result<ReviewForkAnswer> {
+        let now = self.now();
+        let revision = format!("g{}", wf.generation);
+        let subject_id = format!("{stage_id}:{src}:review_result");
+        let gate = Gate {
+            workflow_id: &wf.workflow_id,
+            generation: wf.generation,
+            gate: "escalation",
+            subject_id: &subject_id,
+            subject_revision: &revision,
+            attempt: i64::try_from(round).unwrap_or(i64::MAX),
+        };
+        let outcome = LifecycleOutcome::NeedsPerson.as_str();
+        let verdict = review["verdict"]
+            .as_str()
+            .unwrap_or("request_changes")
+            .to_owned();
+        let summary = review["summary"].as_str().unwrap_or_default();
+        let task_summary = format!(
+            "Review: {}. Approve to go on without another fix round, request changes to run one, or reject to stop this work.",
+            summary.chars().take(600).collect::<String>()
+        );
+        let request = json!({
+            "outcome": outcome,
+            "stage_id": src,
+            "review_rounds": round,
+            "verdict": verdict,
+            "reason": "review_result",
+        });
+        let subject = json!({
+            "kind": "stage",
+            "id": src,
+            "review_rounds": round,
+            "verdict": verdict,
+            "issues": review["issues"],
+        });
+        let bm = self.tx(|tx| {
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            if cur.generation != wf.generation
+                || cur.stage_index != wf.stage_index
+                || cur.status != "running"
+            {
+                return Ok(None);
+            }
+            let (bm, fresh) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", &now)?;
+            if fresh {
+                create_task(
+                    tx,
+                    &bm.bookmark_id,
+                    &NewTask {
+                        kind: "escalation",
+                        workflow_id: wf.workflow_id.clone(),
+                        issue_id: wf.issue_id.clone(),
+                        project_id: wf.project_id.clone(),
+                        title: "A review needs your call".into(),
+                        summary: task_summary.clone(),
+                        subject: subject.clone(),
+                        action_key: "agent-action:implement-task".into(),
+                        reason: "review_result".into(),
+                        always_escalate: false,
+                    },
+                    &now,
+                )?;
+                wf_event(
+                    tx,
+                    "WORKFLOW.LIFECYCLE.ESCALATED",
+                    wf,
+                    "escalated",
+                    json!({"stage_id": src, "outcome": outcome, "review_rounds": round, "verdict": verdict}),
+                )?;
+            }
+            Ok(Some(bm))
+        })?;
+        let Some(bm) = bm else {
+            return Ok(ReviewForkAnswer::Wait(Step::Stale));
+        };
+        if bm.is_open() {
+            return Ok(ReviewForkAnswer::Wait(Step::Waiting {
+                bookmark_id: bm.bookmark_id,
+                kind: "escalation".into(),
+            }));
+        }
+        let response = bm.response.unwrap_or_default();
+        match response["decision"].as_str() {
+            Some("accept") => Ok(ReviewForkAnswer::Proceed),
+            Some("request_revision") => {
+                if let Some(feedback) = response["feedback"]
+                    .as_str()
+                    .filter(|f| !f.trim().is_empty())
+                {
+                    review[crate::ports::PERSON_FEEDBACK] =
+                        json!(crate::ports::person_feedback(feedback));
+                }
+                Ok(ReviewForkAnswer::Revise)
+            }
+            _ => Ok(ReviewForkAnswer::Wait(Step::Rejected {
+                reason: format!("Diff review: {summary}"),
+            })),
+        }
+    }
+
     /// The review result fork (#204) for one diff review. The rule is `fix` when the review
     /// needs changes and `decline` (go on) when it does not; `decline` is allowed only for a
     /// review with no blocking issue, so Jev can never wave a blocker through. `answer` is not
     /// an allowed step here: inside a run there is no reviewer to reply to. `None` when there
     /// is nothing to decide (no issues) or the rule's step was taken.
+    #[allow(clippy::too_many_arguments)]
     fn review_result_fork(
         &self,
         wf: &WorkflowRow,
         src: &str,
+        stage_id: &str,
         round: u64,
+        review_rounds: u64,
         review: &Value,
         needs_changes: bool,
     ) -> Result<Option<&'static str>> {
@@ -8270,7 +8403,7 @@ impl Workflows {
         let ask = ask
             .with_stage(Some(tamma_decide::StageKind::classify(src)))
             .with_facts(ForkFacts {
-                used: clamp(round),
+                used: clamp(review_rounds),
                 cap: clamp(u64::from(self.cfg.limits.max_rounds)),
                 review_verdict: Some(tamma_decide::ReviewVerdict::classify(
                     review["verdict"].as_str(),
@@ -8284,7 +8417,7 @@ impl Workflows {
                 ..Default::default()
             });
         let key = format!(
-            "{}:g{}:{src}:review_result:{round}",
+            "{}:g{}:{stage_id}:{src}:review_result:{round}",
             wf.workflow_id, wf.generation
         );
         let step = self.workflow_fork(&wf.project_id, &wf.workflow_id, &key, &ask)?;

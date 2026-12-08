@@ -243,3 +243,29 @@ fn a_spent_cap_leaves_one_step_and_jev_is_not_called() {
     assert_eq!(step.choice, "stop_and_ask");
     assert_eq!(jev.calls(), 0);
 }
+
+#[test]
+fn a_stored_step_no_longer_allowed_fails_closed_to_the_rule() {
+    let h = Harness::new();
+    let jev = Jev::new(true, Some("retry"));
+    let wf = open_with(&h, jev.clone());
+    let key = "wf-1:g1:implement:failure_recovery:op-9";
+    assert_eq!(
+        wf.workflow_fork("proj-1", "wf-1", key, &recovery())
+            .unwrap()
+            .choice,
+        "retry"
+    );
+    // The retry cap is now spent: the stored `retry` is not an allowed step any more.
+    let capped = ForkAsk::new(
+        WorkflowFork::FailureRecovery,
+        &["repair", "ask_person"],
+        "repair",
+    )
+    .unwrap();
+    let again = wf.workflow_fork("proj-1", "wf-1", key, &capped).unwrap();
+    assert_eq!(again.choice, "repair");
+    assert_eq!(again.source, ForkSource::Rule);
+    assert!(!again.by_jev());
+    assert_eq!(jev.calls(), 1);
+}

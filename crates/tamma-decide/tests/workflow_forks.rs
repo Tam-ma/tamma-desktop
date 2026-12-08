@@ -280,6 +280,9 @@ fn none_fits_asks_a_person_only_where_that_is_an_allowed_step() {
     );
     assert_eq!(out.choice, "stop_and_ask");
     assert_eq!(out.source, ForkSource::JevAskedPerson);
+    let payload = out.audit.to_payload();
+    assert_eq!(payload["outcome"], "escalate");
+    assert_eq!(payload["choice"], "stop_and_ask");
 
     // Notifications have no "ask a person" step: the rule's level stays.
     let mut quiet = none_fits;
@@ -293,7 +296,30 @@ fn none_fits_asks_a_person_only_where_that_is_an_allowed_step() {
         });
     let out = decide_fork(&ask, PROJECT, RUN, 50, jev(wire_with(Some(quiet)), true));
     assert_eq!(out.choice, "normal");
-    assert_eq!(out.source, ForkSource::Rule);
+    // Jev settled it (no older path asks again), and the audit says the step taken.
+    assert_eq!(out.source, ForkSource::JevKeptRule);
+    let payload = out.audit.to_payload();
+    assert_eq!(payload["outcome"], "proceed");
+    assert_eq!(payload["escalate"], false);
+    assert_eq!(payload["choice"], "normal");
+    assert_eq!(out.receipt()["source"], "jev_kept_rule");
+}
+
+#[test]
+fn jev_choosing_the_rules_own_step_still_settles_the_fork() {
+    let wire = wire_with(Some(response(
+        "repair",
+        json!({"retry": 0.05, "repair": 0.9, "ask_person": 0.05}),
+        0.9,
+        false,
+    )));
+    let ask = recovery(&["retry", "repair", "ask_person"], "repair");
+    let out = decide_fork(&ask, PROJECT, RUN, 50, jev(wire, true));
+    assert_eq!(out.choice, "repair");
+    assert_eq!(out.source, ForkSource::Jev);
+    assert!(!out.changed());
+    assert_eq!(out.decision.decider, DeciderKind::FastDecisions);
+    assert_eq!(out.receipt()["source"], "jev");
 }
 
 #[test]

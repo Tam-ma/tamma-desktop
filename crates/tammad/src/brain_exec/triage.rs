@@ -67,8 +67,6 @@ pub(crate) struct TriageLocal {
     /// Which `split.decompose` answer `children` holds (part of each sub-issue's command id).
     round: u32,
     filed: Option<u32>,
-    /// How many `decision.draft` turns ran: each draft is its own size fork (#204).
-    drafts: u32,
 }
 
 impl TriageLocal {
@@ -320,6 +318,11 @@ impl DaemonExecutor {
         if let Some(n) = self.triage_state().filed {
             return filed(n);
         }
+        // Filed before a restart: report it and file nothing new.
+        if let Ok(Some(n)) = w.triage_split_filed(ctx.run_id) {
+            self.triage_state().filed = Some(n);
+            return filed(n);
+        }
         if !self.allowed_all(
             ctx,
             &[
@@ -400,17 +403,17 @@ impl DaemonExecutor {
         use tamma_workflows::decision::{
             ForkAsk, ForkFacts, WorkflowFork, CHOICE_LARGE, CHOICE_MEDIUM, CHOICE_SMALL,
         };
-        let (split_proposed, needs_person, ambiguous, filed, draft_no) = {
-            let mut state = self.triage_state();
-            state.drafts += 1;
+        let (split_proposed, needs_person, ambiguous, filed_here) = {
+            let state = self.triage_state();
             (
                 draft.split == Some(true),
                 draft.automation.as_deref() == Some("needs-human"),
                 state.decision.clarity.as_deref() == Some("ambiguous"),
                 state.filed.is_some(),
-                state.drafts,
             )
         };
+        // Sub-issues this run filed before a restart count too: the split cap is on record.
+        let filed = filed_here || matches!(w.triage_split_filed(ctx.run_id), Ok(Some(_)));
         let mut allowed = vec![CHOICE_SMALL, CHOICE_MEDIUM, CHOICE_LARGE];
         if !filed {
             allowed.push(CHOICE_SPLIT);
@@ -434,7 +437,12 @@ impl DaemonExecutor {
             .workflow
             .as_ref()
             .map_or(ctx.run_id, |wf| wf.workflow_id.as_str());
-        let key = format!("triage:{}:triage_size:{draft_no}", ctx.run_id);
+        // Each Brain-issued `decision.draft` step is its own fork: a retry of the same step
+        // replays its stored step, and a restart never reuses another draft's.
+        let key = format!(
+            "triage:{}:triage_size:{}",
+            ctx.run_id, ctx.directive.step_id
+        );
         match w.workflow_fork(&target.project_id, run_id, &key, &ask) {
             Ok(step) if step.by_jev() => Some(step.choice),
             Ok(_) => None,
@@ -532,7 +540,10 @@ impl DaemonExecutor {
                 let mut state = self.triage_state();
                 // Sub-issues are filed once per run: a decomposition after they were filed
                 // reports what was filed and files nothing new.
-                let count = match state.filed {
+                let persisted = state
+                    .filed
+                    .or_else(|| w.triage_split_filed(ctx.run_id).ok().flatten());
+                let count = match persisted {
                     Some(n) => n,
                     None => {
                         let count = children.len() as u32;
