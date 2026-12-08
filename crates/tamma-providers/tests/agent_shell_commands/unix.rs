@@ -42,6 +42,7 @@ pub fn main() {
         rev580r4_what_a_command_can_read_of_another_programs_arguments(&servers);
         a_background_child_never_holds_up_its_command(&servers);
     }
+    a_fifo_in_a_hidden_folder_as_stderr_or_stdin_is_relayed(&turn);
     review_tamma_own_ports_stay_out_of_reach();
     if std::env::var_os("TAMMA_E2E_CLAUDE").is_some() {
         a_real_claude_turn_runs_a_shell_command(&turn);
@@ -394,6 +395,128 @@ fn a_background_child_never_holds_up_its_command(turn: &Turn) {
             "the child's stderr was lost"
         );
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A named FIFO opened for reading, and one end for writing, in `dir`.
+fn fifo(dir: &Path, name: &str) -> (PathBuf, std::fs::File, std::fs::File) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(name);
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    // Opened for reading without waiting for a writer, then made blocking again.
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    nix::fcntl::fcntl(
+        std::os::fd::AsRawFd::as_raw_fd(&reader),
+        nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::empty()),
+    )
+    .unwrap();
+    (path, reader, writer)
+}
+
+/// v0.1.60 gridcalc: Claude Code hands each command a named FIFO in its private temp folder as
+/// stderr. Passed through as is, the sandbox denied the command `fstat(2)` on it, and node,
+/// which checks its standard descriptors as it starts, aborted (exit 134). The launcher relays
+/// stderr (and such a stdin) through pipes of its own: `fstat` succeeds, every byte written
+/// reaches the reader, and a stdin whose writer never closes holds nothing up.
+fn a_fifo_in_a_hidden_folder_as_stderr_or_stdin_is_relayed(turn: &Turn) {
+    use std::io::{Read, Write};
+    if !cfg!(target_os = "macos") {
+        // Only Seatbelt checks `fstat` against the descriptor's path.
+        return;
+    }
+    let hidden = turn.outside.join("claude-private");
+    std::fs::create_dir_all(&hidden).unwrap();
+    let run = |command: &str, stdin: Stdio, stderr: Stdio| {
+        let started = std::time::Instant::now();
+        let out = Command::new(turn.launcher.script_path())
+            .arg(command)
+            .current_dir(&turn.run)
+            .env("SHELL", "/bin/zsh")
+            .stdin(stdin)
+            .stderr(stderr)
+            .output()
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{command}: held up"
+        );
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let fstat = |fd: u8| {
+        format!("zmodload zsh/stat && zstat +mode -f {fd} >/dev/null && echo fstat-{fd}-ok")
+    };
+
+    // stderr: a FIFO in a folder the command may not read.
+    let (_, mut reader, writer) = fifo(&hidden, "stderr.fifo");
+    let read = std::thread::spawn(move || {
+        let mut got = String::new();
+        reader.read_to_string(&mut got).unwrap();
+        got
+    });
+    let big = "e".repeat(200_000);
+    let (code, out) = run(
+        &format!("{}; printf '%s' {big} >&2; echo to-stderr >&2", fstat(2)),
+        Stdio::null(),
+        Stdio::from(writer),
+    );
+    let got = read.join().unwrap();
+    assert_eq!((code, out.as_str()), (0, "fstat-2-ok\n"));
+    assert_eq!(got, format!("{big}to-stderr\n"), "stderr lost bytes");
+
+    // stdin: a FIFO in the same folder, its data relayed; then one whose writer never closes.
+    let (_, reader, mut writer) = fifo(&hidden, "stdin.fifo");
+    writer.write_all(b"hello\n").unwrap();
+    drop(writer);
+    let (code, out) = run(
+        &format!("{}; cat", fstat(0)),
+        Stdio::from(reader),
+        Stdio::null(),
+    );
+    assert_eq!((code, out.as_str()), (0, "fstat-0-ok\nhello\n"));
+    let (_, reader, held_open) = fifo(&hidden, "stdin-held.fifo");
+    let (code, out) = run("echo ran", Stdio::from(reader), Stdio::null());
+    assert_eq!((code, out.as_str()), (0, "ran\n"));
+    drop(held_open);
+    // A writer that writes and closes only after the command started: the command reads it
+    // and sees its end (neither it nor anything it starts holds the relay's write end).
+    let (_, reader, mut late) = fifo(&hidden, "stdin-late.fifo");
+    let writes_late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        late.write_all(b"late\n").unwrap();
+    });
+    let (code, out) = run(
+        "sleep 30 </dev/null >/dev/null 2>&1 & cat; kill $! 2>/dev/null; true",
+        Stdio::from(reader),
+        Stdio::null(),
+    );
+    writes_late.join().unwrap();
+    assert_eq!((code, out.as_str()), (0, "late\n"));
+
+    // node starts with that stderr, where it aborted before.
+    let node = "node --version >/dev/null && echo node-ok";
+    let plain = std::fs::File::create(turn.run.join("node.err")).unwrap();
+    if run(node, Stdio::null(), Stdio::from(plain)).0 != 0 {
+        eprintln!("agent_shell_commands: node is not runnable in the sandbox here; skipped");
+        return;
+    }
+    for i in 0..5 {
+        let (_, mut reader, writer) = fifo(&hidden, &format!("node-{i}.fifo"));
+        let read = std::thread::spawn(move || {
+            let mut got = String::new();
+            let _ = reader.read_to_string(&mut got);
+            got
+        });
+        let (code, out) = run(node, Stdio::null(), Stdio::from(writer));
+        let err = read.join().unwrap();
+        assert_eq!((code, out.as_str()), (0, "node-ok\n"), "run {i}: {err}");
     }
 }
 

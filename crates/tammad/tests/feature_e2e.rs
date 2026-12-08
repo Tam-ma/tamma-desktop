@@ -309,15 +309,14 @@ async fn writing_and_deleting_pipelines_in_a_read_only_step_are_refused_by_the_o
     }
 }
 
-/// Above the dial, or always-ask, the Orchestrator passes the ask to the person: one card,
-/// which names the rule.
+/// Above the dial, or always-ask: from a workflow step no ask reaches the person (owner's rule,
+/// v0.1.61). The Orchestrator refuses it, telling the agent to stay within the step's scope or
+/// report the blocker back, and no card is shown.
 #[tokio::test]
-async fn above_dial_and_always_ask_pipelines_raise_an_approval_card_at_dial_75() {
-    for (command, rule) in [
-        ("cat /etc/hosts", "above_dial"),
-        ("git push origin main", "always_ask"),
-    ] {
-        pipeline(command, Outcome::Card(rule)).await;
+async fn above_dial_and_always_ask_pipelines_are_refused_by_the_orchestrator_with_no_card_at_dial_75(
+) {
+    for command in ["cat /etc/hosts", "git push origin main"] {
+        pipeline(command, Outcome::Refused).await;
     }
 }
 
@@ -325,15 +324,12 @@ async fn above_dial_and_always_ask_pipelines_raise_an_approval_card_at_dial_75()
 enum Outcome {
     /// The rules run it unasked.
     Runs,
-    /// The person is asked under this routing rule: one card, and the provider waits.
-    Card(&'static str),
     /// The Orchestrator refuses it with no card. The fixture provider stops on any refusal.
     Refused,
 }
 
 /// One run whose research turn asks to run `command`, and what the daemon must do with it.
 async fn pipeline(command: &'static str, outcome: Outcome) {
-    let card = matches!(outcome, Outcome::Card(_));
     let home = Home::new();
     let repo = project(
         &home,
@@ -373,35 +369,24 @@ async fn pipeline(command: &'static str, outcome: Outcome) {
             && (t["status"] != "running" || t["pending_approvals"].as_u64() > Some(0))
     })
     .await;
+    // No step's ask ever waits for the person.
     assert_eq!(
-        turn["pending_approvals"],
-        if card { 1 } else { 0 },
+        turn["pending_approvals"], 0,
         "{command}: wrong approval count for {turn}"
     );
     let status = match outcome {
         Outcome::Runs => "completed",
-        Outcome::Card(_) => "running",
         Outcome::Refused => "failed",
     };
     assert_eq!(turn["status"], status, "{command}");
-    // The card is published before the provider is left parked; read the whole buffer.
-    let mut page = call(
+    // The whole buffer: no card was announced.
+    let page = call(
         &mut c,
         "provider.turn.events",
         json!({"turn_id": turn["turn_id"]}),
     )
     .await;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while announced(&page).len() != usize::from(card) {
-        assert!(Instant::now() < deadline, "{command}: {page}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        page = call(
-            &mut c,
-            "provider.turn.events",
-            json!({"turn_id": turn["turn_id"]}),
-        )
-        .await;
-    }
+    assert!(announced(&page).is_empty(), "{command}: {page}");
     // The research turn runs in the run's own worktree, never in the person's checkout.
     let turn_cwd = std::path::PathBuf::from(
         fake_provider::calls(home.dir.path())[0]["cwd"]
@@ -411,29 +396,7 @@ async fn pipeline(command: &'static str, outcome: Outcome) {
     assert_ne!(turn_cwd, repo.canonicalize().unwrap(), "{command}");
     assert!(turn_cwd.components().any(|c| c.as_os_str() == "worktrees"));
     let marker = std::fs::read_to_string(turn_cwd.join("approved.txt")).ok();
-    if card {
-        let cards = announced(&page);
-        assert_eq!(cards.len(), 1, "{command}: {page}");
-        assert_eq!(cards[0]["tool_name"], "Bash", "{command}");
-        assert_eq!(cards[0]["input"]["command"], command, "{command}");
-        assert_eq!(
-            page["pending_approvals"][0]["request"]["input"]["command"],
-            command
-        );
-        let routing = &page["pending_approvals"][0]["routing"];
-        assert_eq!(routing["to"], "person", "{command}: {page}");
-        if let Outcome::Card(rule) = outcome {
-            assert_eq!(routing["rule"], rule, "{command}: {page}");
-        }
-        assert_eq!(
-            routing["askedBy"]["role"], "researcher",
-            "{command}: {page}"
-        );
-        assert_eq!(
-            marker, None,
-            "{command}: the provider must wait for the operator"
-        );
-    } else if outcome == Outcome::Runs {
+    if outcome == Outcome::Runs {
         assert_eq!(page["status"], "completed", "{command}: {page}");
         assert_eq!(
             marker.as_deref(),

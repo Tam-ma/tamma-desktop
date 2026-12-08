@@ -1,7 +1,12 @@
 //! The Orchestrator's routing of an agent's ask.
 //!
 //! An agent never asks the person directly. Every tool approval the rules do not run outright
-//! comes here, and [`route`] decides, bound by rules, who answers:
+//! comes here, and [`route`] decides, bound by rules, who answers. Below, "the person answers"
+//! holds for a turn that is not a workflow step's (the main chat's own agent). From a workflow
+//! step no ask reaches the person (owner's rule, v0.1.61): whatever would go to the person the
+//! Orchestrator refuses instead, with what the agent may do (stay within the step's scope, or
+//! report the blocker back to the Orchestrator, which decides whether to ask in the main chat:
+//! `OrchestratorAnswer::StepHeld`, applied by the live turn after this routing).
 //!
 //! - **At or below the dial**, a read-only step's guard: the Orchestrator answers at once. It
 //!   allows a write into the run's temp folder or a local run, and refuses a change to project

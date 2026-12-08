@@ -582,6 +582,8 @@ fn new_state(scratch: Option<&Path>, cwd: Option<&Path>, listings_off: bool) -> 
         out_len: 0,
         cond: 0,
         chain: 0,
+        loop_top: None,
+        loop_numbers: Vec::new(),
         next_and: false,
         cd_chain: false,
         sure_cd: false,
@@ -646,6 +648,29 @@ impl State {
 /// environment variable (checked case-insensitively for exact names and loader/shell prefixes),
 /// nor one already set in this process's environment (it may be exported to the agent's shell).
 pub fn assignment_is_local(name: &str) -> bool {
+    // Allowlist first: a script's own names are lowercase (`f`, `out_dir`) or short uppercase
+    // (`B`, `OUT`, `PORT`). Longer uppercase names are left to the environment.
+    let lower = name
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let short_upper = (1..=4).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_uppercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if !(lower || short_upper) {
+        return false;
+    }
+    !names_a_setting(name) && super::host_disk::var_os(name).is_none()
+}
+
+/// Whether `name` is a variable a shell, the loader, a runtime, a package manager or a common
+/// tool reads (`PATH`, `IFS`, `NODE_OPTIONS`, `GIT_DIR`, `HTTPS_PROXY`, ...), in any case.
+pub(crate) fn names_a_setting(name: &str) -> bool {
     // Checked case-insensitively so lowercase zsh tied/special parameters (`path`, `fpath`,
     // `cdpath`, `manpath`, `mailpath`, `module_path`, `infopath`, `psvar`, `watch`, `signals`,
     // `status`, `pipestatus`, `argv`, `reply`, `prompt`, `nullcmd`, `*_functions`, etc.) are
@@ -930,28 +955,10 @@ pub fn assignment_is_local(name: &str) -> bool {
         "LC_",
         "LANG",
     ];
-    // Allowlist first: a script's own names are lowercase (`f`, `out_dir`) or short uppercase
-    // (`B`, `OUT`, `PORT`). Longer uppercase names are left to the environment.
-    let lower = name
-        .bytes()
-        .next()
-        .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    let short_upper = (1..=4).contains(&name.len())
-        && name.as_bytes()[0].is_ascii_uppercase()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-    if !(lower || short_upper) {
-        return false;
-    }
     let upper = name.to_ascii_uppercase();
-    !EXACT_CI.contains(&upper.as_str())
-        && !PREFIX_CI.iter().any(|p| upper.starts_with(p))
-        && !PREFIX.iter().any(|p| name.starts_with(p))
-        && super::host_disk::var_os(name).is_none()
+    EXACT_CI.contains(&upper.as_str())
+        || PREFIX_CI.iter().any(|p| upper.starts_with(p))
+        || PREFIX.iter().any(|p| name.starts_with(p))
 }
 
 fn is_op_byte(b: u8) -> bool {
@@ -3487,6 +3494,12 @@ struct State {
     cond: usize,
     /// How much of `cond` comes from `&&`/`||`/`|` chains alone.
     chain: usize,
+    /// The `cond` a `for` loop's body runs its own parts at, while one pass of the body is read
+    /// for real: an assignment there, not in a branch, chain or group, surely ran before every
+    /// later part of that pass.
+    loop_top: Option<usize>,
+    /// The names a number was bound to at `loop_top` in this pass ([`Self::for_loop`]).
+    loop_numbers: Vec<String>,
     /// Whether the part being flattened is followed by `&&`.
     next_and: bool,
     /// Set after a literal `cd`: `cwd` holds only while the `&&` chain after it lasts.
@@ -4543,7 +4556,16 @@ impl State {
                     self.push(parts, ";", format!("{name}={value}"), false)?;
                 }
             }
-            self.seq(body, depth + 1, parts)?;
+            let outer = (
+                self.loop_top.replace(self.cond),
+                std::mem::take(&mut self.loop_numbers),
+            );
+            let read = self.seq(body, depth + 1, parts);
+            self.loop_top = outer.0;
+            for bound in std::mem::replace(&mut self.loop_numbers, outer.1) {
+                self.vars.remove(&bound);
+            }
+            read?;
             if parts.len() > MAX_PARTS {
                 if let Some((saved, at)) = snapshot.take() {
                     *self = saved;
@@ -4972,11 +4994,13 @@ impl State {
                     for w in ws {
                         text.push(' ');
                         let e = self.expand(w);
-                        // A word left dynamic (`^(a|b)$`, where `$` anchors) whose operator
-                        // bytes would read as shell is only a value the test compares: unread.
+                        // A word left dynamic (`^(a|b)$`, `^[0-9]+$`, where `$` anchors) whose
+                        // operator or pattern bytes would read as shell is only a value the test
+                        // compares (`[[ … ]]` neither splits nor globs its words): unread.
                         let word = if e.contains(['$', '`'])
-                            && e.contains(['(', ')', '|', '&', ';', '<', '>', ' ', '\t'])
-                        {
+                            && e.contains([
+                                '(', ')', '|', '&', ';', '<', '>', ' ', '\t', '[', ']', '*', '?',
+                            ]) {
                             format!("\"{UNREAD_VALUE}\"")
                         } else if e.contains(['$', '`']) {
                             self.one_line(&e)
@@ -5037,9 +5061,34 @@ impl State {
                     continue;
                 }
                 if assignment_is_local(name) {
+                    let holds_number = matches!(
+                        self.vars.get(name.as_str()),
+                        Some(Value::Literal(o)) if !o.is_empty() && plain_integer(o)
+                    );
                     match (literal(&v), self.cond) {
                         (Some(l), 0) => {
                             self.vars.insert(name.clone(), Value::Literal(l));
+                        }
+                        // A number assigned under a branch or in a loop to a name that holds a
+                        // number (`n=0; for …; do n=$((n+1)); c=$?; done`): whether or not it
+                        // runs, the name holds a number, so arithmetic over it stays known.
+                        (Some(l), _) if holds_number && plain_integer(&l) && !l.is_empty() => {
+                            let number = Value::Literal(NUMBER_SENTINEL.to_owned());
+                            self.vars.insert(name.clone(), number);
+                        }
+                        // A number assigned in a loop's body, at the body's own level
+                        // (`for …; do node x; c=$?; [ $c -ne 0 ] && …; done`): every later
+                        // part of the same pass reads a number. Not the parts before it, nor
+                        // the next pass, nor after the loop: there the name is unknown again.
+                        (Some(l), _)
+                            if !self.dry
+                                && self.loop_top == Some(self.cond)
+                                && plain_integer(&l)
+                                && !l.is_empty() =>
+                        {
+                            let number = Value::Literal(NUMBER_SENTINEL.to_owned());
+                            self.vars.insert(name.clone(), number);
+                            self.loop_numbers.push(name.clone());
                         }
                         _ => {
                             self.vars.remove(name);
@@ -7876,6 +7925,48 @@ mod tests {
         ));
     }
 
+    /// gridcalc v0.1.60 card 82: a number assigned at a `for` body's own level (`c=$?`) is a
+    /// number in every later part of that pass. Not before it, not in the next pass, not after
+    /// the loop, and not when assigned in a branch, a chain or a group, nor when not a number.
+    #[test]
+    fn a_number_assigned_in_a_loop_body_is_a_number_for_the_rest_of_the_pass() {
+        let joined = |cmd: &str| match split(cmd, None, None) {
+            Split::Parts(p) => p.joined(),
+            Split::Unread(why) => panic!("{cmd}: unread: {why:?}"),
+        };
+        let known = "for i in $(seq 1 3); do node --version; c=$?; [ $c -ne 0 ] && echo $c; done";
+        let got = joined(known);
+        assert!(got.contains("test /tamma-number -ne 0"), "{got}");
+        assert!(!got.contains("$c"), "{got}");
+        for (cmd, still_unknown) in [
+            (
+                "for i in $(seq 1 2); do [ $c -ne 0 ]; c=$?; done",
+                "test $c",
+            ),
+            ("for i in 1 2; do echo $c; c=$?; done", "echo $c"),
+            ("for i in $(seq 1 2); do c=$?; done; rm -rf ~/$c", "~/$c"),
+            (
+                "for i in $(seq 1 2); do if true; then c=$?; fi; [ $c -ne 0 ]; done",
+                "test $c",
+            ),
+            (
+                "for i in $(seq 1 2); do true && c=$?; [ $c -ne 0 ]; done",
+                "test $c",
+            ),
+            (
+                "for i in $(seq 1 2); do ( c=$? ); [ $c -ne 0 ]; done",
+                "test $c",
+            ),
+            (
+                "for i in $(seq 1 2); do c=$(cat x); [ $c -ne 0 ]; done",
+                "test $c",
+            ),
+        ] {
+            let got = joined(cmd);
+            assert!(got.contains(still_unknown), "{cmd}: {got}");
+        }
+    }
+
     /// Valid bash (`bash -n` accepts each) the reader once called invalid: `time` before a
     /// subshell or group, a regex with `|` and parentheses after `=~`, a comment holding `)` in a
     /// substitution, and a `}` quoted or nested inside `${…}`.
@@ -7886,6 +7977,10 @@ mod tests {
             ("time -p { echo a; }", "echo a"),
             ("! time ( ls )", "ls"),
             ("[[ $x =~ (a|b)+ ]]", "test $x '=~' '(a|b)+'"),
+            (
+                "[[ $a =~ ^[0-9]+$ ]] && echo num",
+                "test $a '=~' \"$tamma_unread_value\" && echo num",
+            ),
             (
                 "[[ $x =~ ^(a|b)$ && -n x ]]",
                 "test $x '=~' \"$tamma_unread_value\" '&&' -n x",
