@@ -227,3 +227,21 @@ person.
   so a server in a `case` branch stays conditional.
 - **`pkill -P`** keeps its sandbox exemption only when no value in it stands outside quotes
   (an unquoted unknown value may split into `-F file` or `-l`); a `$!` the line set is a number.
+
+### Review round 3
+
+- **`printf`** is a read only with a text format, whatever its operands: zsh evaluates a number
+  directive's operand and assigns through `%n` even when the operand is typed
+  (`printf '%d' 'psvar[$(id)]'`, `printf '%n' PATH`). A format with a glob outside quotes
+  (`printf a* x`) or that starts with `-` is not a text format either. Each asks.
+- **A tracked listing** after a folder change asks however the `cd` is wrapped (`builtin cd`,
+  `command cd`, `time cd`, `! cd`). A part beside the listing is read with its unknown values
+  as they are (`cat $(git ls-files) & sort $(cat args)` may be `sort -o file`), and what runs
+  beside it is looked for inside command, process and heredoc substitutions too
+  (`echo $(cat $(git ls-files) & git add .env)`, `cat <(…) >(git add .env)`).
+- **`.git` through an expansion** is read with the quotes of the whole part, across `/` and `=`
+  (`touch "a/'$D/index"` expands `$D`); `$(git ls-files)` is known only as a whole component.
+- **The floor's flat reading** writes a process substitution's pipe as `/dev/null`: on Linux
+  `/dev/fd` is a link to `/proc/self/fd`, so the pipe's name read as a path went through `/proc`
+  and asked (`diff <(cat a) <(cat b)`). A descriptor path the line spells (`/dev/fd/63`,
+  `/proc/self/fd/63`) still asks.

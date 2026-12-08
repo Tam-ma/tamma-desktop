@@ -6039,11 +6039,22 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
 /// the floor's reading (`shell_reach`): it keeps every folder a command may be in, and a `cd`
 /// adds a folder without dropping the one before, so a later path is still checked from the
 /// folder the shell really runs it in.
+///
+/// A process substitution's pipe ([`super::normalize::PROCESS_PIPE`]) is written as
+/// `/dev/null`: it is no file (the commands inside are parts of their own), and its `/dev/fd`
+/// spelling would read as a path through `/proc` on Linux, where `/dev/fd` is a link to
+/// `/proc/self/fd`. A line that spells the pipe's name itself keeps it, as it keeps
+/// `/dev/fd/63` or `/proc/self/fd/63` written out.
 pub fn shell_flat_text(command: &str) -> Option<String> {
     if command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
-    Some(super::normalize::flatten(command, None, None)?.joined())
+    let joined = super::normalize::flatten(command, None, None)?.joined();
+    Some(if super::normalize::spells_process_pipe(command) {
+        joined
+    } else {
+        joined.replace(super::normalize::PROCESS_PIPE, "/dev/null")
+    })
 }
 
 /// Result of stripping transparent and elevating shell wrappers from one command argv using the
@@ -13195,20 +13206,17 @@ fn command_allows_double_dash_paths(cmd0: &str, argv: &[String]) -> bool {
 fn args_may_inject_option(
     cmd0: &str,
     argv: &[String],
-    dynamic: &[bool],
-    starts_with_var: &[bool],
+    words: &WordFlags<'_>,
     starts_with_glob: &[bool],
     ctx: &MatchContext,
 ) -> bool {
+    let starts_with_var = words.starts_with_var;
     if matches!(cmd0, "" | "echo" | "true" | "false" | ":") {
         return false;
     }
     // `printf` takes options only before its format: after a typed format that only prints
     // text, every word is data it prints (`printf '%s' "$d"`).
-    if cmd0 == "printf"
-        && printf_format_is_typed_text(argv, dynamic)
-        && !starts_with_glob.get(1).copied().unwrap_or(true)
-    {
+    if cmd0 == "printf" && printf_format_is_typed_text(argv, words) {
         return false;
     }
     let allow_dd = command_allows_double_dash_paths(cmd0, argv);
@@ -13242,13 +13250,18 @@ fn args_may_inject_option(
 /// `printf`'s format (`argv[1]`) is typed whole, is not an option, and each of its `%`
 /// directives prints its operand as text: `%%`, or `%s`/`%b`/`%q`/`%c` with plain flags and a
 /// typed width and precision. A number directive (`%d`, `%x`, `%f`, …), a `*` width, a
-/// positional `%1$s` or zsh's `%(…)T` is refused: zsh reads those operands as arithmetic,
-/// which runs `$(…)` inside a subscript (`X='x[$(id)]'; printf '%d' "$X"`).
-fn printf_format_is_typed_text(argv: &[String], dynamic: &[bool]) -> bool {
+/// positional `%1$s`, zsh's `%(…)T` or `%n` is refused: zsh reads those operands as
+/// arithmetic or names it assigns, which runs `$(…)` inside a subscript (`printf '%d'
+/// 'psvar[$(id)]'`) or sets a variable (`printf '%n' PATH`), even when the operand is typed.
+/// So is a format with a glob outside quotes (`printf a* x` may expand to `a%d`).
+fn printf_format_is_typed_text(argv: &[String], words: &WordFlags<'_>) -> bool {
     let Some(format) = argv.get(1) else {
         return false;
     };
-    if dynamic.get(1).copied().unwrap_or(true) || format.starts_with('-') {
+    if words.dynamic.get(1).copied().unwrap_or(true)
+        || words.unquoted.get(1).is_none_or(|u| u.0 || u.1)
+        || format.starts_with('-')
+    {
         return false;
     }
     let mut bytes = format.bytes().peekable();
@@ -13392,7 +13405,7 @@ fn unknown_value_picks_action(
         return Unknown::Nothing;
     }
     // `printf` takes no option after its format: past a typed format every word is data.
-    let data_from = if cmd0 == "printf" && printf_format_is_typed_text(argv, words.dynamic) {
+    let data_from = if cmd0 == "printf" && printf_format_is_typed_text(argv, words) {
         2
     } else {
         argv.len()
@@ -14392,6 +14405,11 @@ fn classify_bash_segment_inner(
     });
     // Any option a value could make `kill` take still only sends a signal, which a sandbox that
     // confines signals keeps to this command's own processes.
+    let stripped_words = WordFlags {
+        dynamic: stripped_dynamic,
+        starts_with_var: stripped_starts_var,
+        unquoted: stripped_unquoted,
+    };
     let opt_inject = !is_confirmed_project_command
         && !(matches!(raw_cmd0, "kill" | "pkill")
             && pkill_values_whole
@@ -14399,12 +14417,17 @@ fn classify_bash_segment_inner(
         && args_may_inject_option(
             raw_cmd0,
             &stripped.argv,
-            stripped_dynamic,
-            stripped_starts_var,
+            &stripped_words,
             stripped_starts_glob,
             eff_ctx,
         );
+    // zsh's `printf` evaluates the operand of a number directive as arithmetic and assigns
+    // through `%n`, typed operands included (`printf '%d' 'psvar[$(id)]'`): only a format that
+    // prints text is a read ([`printf_format_is_typed_text`]).
+    let printf_not_text =
+        raw_cmd0 == "printf" && !printf_format_is_typed_text(&stripped.argv, &stripped_words);
     let structural_disqualified = shadowed_by_def
+        || printf_not_text
         || has_non_harmless_env
         || stripped.elevated
         || stripped.opaque
@@ -20486,6 +20509,21 @@ fn path_segs_match(p: &[&str], t: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A process substitution's pipe is no path in the flat text; one the line spells is kept.
+    #[test]
+    fn shell_flat_text_writes_a_process_pipe_as_no_file() {
+        let flat = super::shell_flat_text("diff <(cat a) <(cat b)").unwrap();
+        assert!(!flat.contains("/dev/fd"), "{flat}");
+        assert!(flat.contains("cat a") && flat.contains("cat b"), "{flat}");
+        for line in [
+            "diff <(cat a) /dev/fd/tamma-process-pipe",
+            "cat /dev/fd/63; diff <(cat a) <(cat b)",
+        ] {
+            let flat = super::shell_flat_text(line).unwrap();
+            assert!(flat.contains("/dev/fd/"), "{line}: {flat}");
+        }
+    }
+
     #[test]
     fn shell_flat_text_refuses_text_over_the_size_limit() {
         // A data heredoc's body is dropped from the flat text, so only the size check keeps

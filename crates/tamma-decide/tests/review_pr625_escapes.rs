@@ -455,3 +455,31 @@ fn a_quoted_target_starting_with_an_ampersand_is_a_file() {
     let c = l.classify("echo x 2>&1", true);
     assert!(c.level <= 1, "{:?}", parts(&c));
 }
+
+// ---- PR #625 review r3 ---------------------------------------------------------------------------
+
+/// Blocking 1: zsh's `printf` evaluates a number directive's operand as arithmetic and assigns
+/// through `%n` even when the operand is typed, and an unquoted glob may make the format one.
+/// Only a typed text format is a read.
+#[test]
+fn printf_with_typed_operands_still_needs_a_text_format() {
+    let l = layout();
+    for line in [
+        "printf '%n' 'a[$(id)]'",
+        "printf '%d' 'psvar[$(id)]'",
+        "printf '%*s' 'psvar[$(id)]' a",
+        "printf '%n' PATH",
+        "printf '%d' 'PATH=0'",
+        "printf '%(%F)T' 'psvar[$(id)]'",
+        "printf '%d\n' 5",
+        "printf a* \"$X\"",
+        "printf a* x",
+        "printf -- '%s' x",
+    ] {
+        asks_everywhere(&l, line);
+    }
+    for line in ["printf '%s\n' 'a b'", "printf 'done\n'", "printf '%%'"] {
+        let c = l.classify(line, true);
+        assert!(c.level <= 1, "{line}: {:?}", parts(&c));
+    }
+}

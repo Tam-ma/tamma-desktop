@@ -186,6 +186,23 @@ fn table(run: &Run, policy: &ReadPolicy, rows: &[(&str, &str, bool)]) {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// A process substitution's pipe is no path on any platform (on Linux `/dev/fd` is a link into
+/// `/proc`), while a descriptor path the line spells itself is still a read outside the run.
+#[test]
+fn a_spelled_descriptor_path_asks_beside_a_process_substitution() {
+    let run = &*RUN;
+    let policy = run.policy(CHECKS);
+    for line in [
+        "diff <(cat package.json) /dev/fd/63",
+        "diff <(cat package.json) /proc/self/fd/63",
+        "cat /dev/fd/63",
+        "diff <(cat package.json) /dev/fd/tamma-process-pipe",
+    ] {
+        let (action, asks) = run.decide(&policy, &bash(&run.fill(line)));
+        assert!(asks, "{line}: {action}");
+    }
+}
+
 /// Read-only chains from the benchmark runs: none asks at 75.
 #[test]
 fn benchmark_read_chains_run_without_asking() {

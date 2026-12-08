@@ -2381,31 +2381,67 @@ pub(crate) fn listing_unchanged_before(command: &str, cwd: Option<&Path>) -> boo
     let Some(last) = flat.parts.iter().rposition(|p| p.text == "git ls-files") else {
         return false;
     };
-    let moves = |text: &str| {
-        let program = text.split(' ').next().unwrap_or("");
-        let program = program.trim_matches(['\'', '"']);
-        matches!(program, "cd" | "pushd" | "popd") || program.ends_with("/cd")
+    // Read past the wrappers that run a builtin (`builtin cd`, `command cd`, `time cd`,
+    // `! cd`); a part this cannot read may be one.
+    let moves = |text: &str| match part_of(text).map(|p| p.program) {
+        Some(Program::Named(p, _)) => {
+            matches!(p.as_str(), "cd" | "pushd" | "popd") || p.ends_with("/cd")
+        }
+        Some(Program::None) => false,
+        Some(Program::Unknown) | None => true,
     };
     let unchanged =
         |text: &str| !may_change_git(text) && !may_change_fs(text) && !may_redefine_programs(text);
-    // A part after the listing runs while it does only where the line puts something in the
-    // background or in a pipeline (`cat $(git ls-files) & git add .env`); the flattened parts
-    // no longer show which, so any `&` or `|` in the line counts.
-    let side_by_side = lex_checked(&join_continuations(command)).map_or(true, |toks| {
-        toks.iter()
-            .any(|t| matches!(t, Tok::Op(op) if matches!(*op, "&" | "|" | "|&")))
-    });
+    // A part after the listing runs while it does only where the line, or a substitution in
+    // it, puts something in the background, in a pipeline or in a process substitution
+    // (`cat $(git ls-files) & git add .env`, `echo $(cat $(git ls-files) & git add .env)`,
+    // `cat <(cat $(git ls-files)) >(git add .env)`): the flattened parts no longer show which.
+    let side_by_side =
+        runs_side_by_side(command, 0) || flat.parts.iter().any(|p| p.text.contains(PROCESS_PIPE));
     // After the listing, a value a substitution gave (the listing itself, in its consumer:
-    // `cat $(git ls-files)`) is not taken as a name of `.git`: such a part that may change
-    // files is still caught as one, and one that changes neither files nor git can't change
-    // the index.
+    // `cat $(git ls-files)`) is not taken as a name of `.git`; whether the part may change
+    // files or programs is read from its own text, values unknown included
+    // (`sort $(cat args)` may be `sort -o file`).
+    let unchanged_after = |text: &str| {
+        !may_change_git(&text.replace(UNREAD_VALUE, "_"))
+            && !may_change_fs(text)
+            && !may_redefine_programs(text)
+    };
     !inherited_programs_changed()
         && !flat.parts[..last].iter().any(|p| moves(&p.text))
         && flat.parts[..last].iter().all(|p| unchanged(&p.text))
-        && (!side_by_side
-            || flat.parts[last..]
-                .iter()
-                .all(|p| unchanged(&p.text.replace(UNREAD_VALUE, "_"))))
+        && (!side_by_side || flat.parts[last..].iter().all(|p| unchanged_after(&p.text)))
+}
+
+/// Whether `command` may run two of its commands at once: an `&`, `|` or `|&` in it or in any
+/// command or process substitution it holds (heredoc bodies included), or any process
+/// substitution at all. A line this cannot read, or nested past 8 levels, may.
+fn runs_side_by_side(command: &str, depth: usize) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    let Ok(toks) = lex_checked(&join_continuations(command)) else {
+        return true;
+    };
+    let inner = |bodies: Option<Vec<String>>| {
+        bodies.is_none_or(|b| b.iter().any(|body| runs_side_by_side(body, depth + 1)))
+    };
+    toks.iter().any(|t| match t {
+        Tok::Op(op) => matches!(*op, "&" | "|" | "|&"),
+        Tok::Word(w) | Tok::HereString(w) => {
+            w.contains("<(") || w.contains(">(") || inner(substitutions(w))
+        }
+        Tok::Cond(words) => words
+            .iter()
+            .any(|w| w.contains("<(") || w.contains(">(") || inner(substitutions(w))),
+        Tok::Arith(expr) => inner(body_substitutions(expr)),
+        Tok::Heredoc {
+            quoted: false,
+            body,
+            ..
+        } => inner(body_substitutions(body)),
+        _ => false,
+    })
 }
 
 /// The ports a project server this line surely starts in the background listens on, before any
@@ -2640,21 +2676,16 @@ fn assignment_name(name: &str) -> bool {
 /// Two expansions are known not to: the run's scratch folder (`$TMPDIR`, which a line that
 /// sets it has written out) and the tracked files a whole `$(git ls-files)` lists.
 fn names_git_dir(text: &str) -> bool {
-    let text = text.replace("$(git ls-files)", "_");
-    text.split(|c: char| {
-        c.is_whitespace() || matches!(c, '/' | '=' | ':' | ';' | '<' | '>' | '(' | ')' | '|' | '&')
-    })
-    .any(|component| {
+    if expands_unknown(text) {
+        return true;
+    }
+    // Its braces are no brace expansion.
+    let text = text.replace("${TMPDIR}", "$TMPDIR");
+    text.split(is_component_end).any(|component| {
         let c: String = component
             .chars()
             .filter(|c| !matches!(c, '\'' | '"'))
             .collect();
-        if matches!(c.as_str(), "$TMPDIR" | "${TMPDIR}") {
-            return false;
-        }
-        if expands(component) {
-            return true;
-        }
         let lower = c.to_ascii_lowercase();
         lower == ".git"
             || c.contains('{')
@@ -2662,12 +2693,35 @@ fn names_git_dir(text: &str) -> bool {
     })
 }
 
-/// Whether `word` holds an expansion the shell makes: a backquote, or a `$` that starts one
-/// (`$x`, `${…}`, `$(…)`, `$1`, `$@`, …), outside single quotes. A `$` in single quotes or one
-/// that starts nothing (`grep -E 'js$'`, `a$`) stays itself.
-fn expands(word: &str) -> bool {
-    let b = word.as_bytes();
+/// What ends a path component in a part's text, for [`names_git_dir`].
+fn is_component_end(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '/' | '=' | ':' | ';' | '<' | '>' | '(' | ')' | '|' | '&')
+}
+
+/// Whether `text` holds an expansion the shell makes that may become any name: a backquote, or
+/// a `$` that starts one (`$x`, `${…}`, `$(…)`, `$1`, `$@`, …), outside single quotes, with
+/// the quotes read across the whole text (`touch "a/'$D/index"` expands `$D`). A `$` in single
+/// quotes or one that starts nothing (`grep -E 'js$'`, `a$`) stays itself. Two are known: the
+/// run's scratch folder (`$TMPDIR`, `${TMPDIR}`), and `$(git ls-files)` standing as a whole
+/// component, which names only tracked files (`.g$(git ls-files)it` is not one).
+fn expands_unknown(text: &str) -> bool {
+    const LISTING: &str = "$(git ls-files)";
+    let b = text.as_bytes();
     let (mut in_single, mut in_double) = (false, false);
+    let ends_component = |at: usize| {
+        let mut k = at;
+        while b.get(k).is_some_and(|c| matches!(c, b'"' | b'\'')) {
+            k += 1;
+        }
+        text[k..].chars().next().is_none_or(is_component_end)
+    };
+    let starts_component = |at: usize| {
+        let mut k = at;
+        while k > 0 && matches!(b[k - 1], b'"' | b'\'') {
+            k -= 1;
+        }
+        text[..k].chars().next_back().is_none_or(is_component_end)
+    };
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -2675,8 +2729,28 @@ fn expands(word: &str) -> bool {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
             b'`' if !in_single => return true,
-            b'$' if !in_single
-                && b.get(i + 1).is_some_and(|n| {
+            b'$' if !in_single => {
+                let rest = &text[i..];
+                let tmpdir = ["${TMPDIR}", "$TMPDIR"].into_iter().find(|v| {
+                    rest.starts_with(v)
+                        && (v.ends_with('}')
+                            || !rest[v.len()..]
+                                .bytes()
+                                .next()
+                                .is_some_and(|n| n.is_ascii_alphanumeric() || n == b'_'))
+                });
+                if let Some(v) = tmpdir {
+                    i += v.len();
+                    continue;
+                }
+                if rest.starts_with(LISTING)
+                    && starts_component(i)
+                    && ends_component(i + LISTING.len())
+                {
+                    i += LISTING.len();
+                    continue;
+                }
+                if b.get(i + 1).is_some_and(|n| {
                     n.is_ascii_alphanumeric()
                         || matches!(
                             n,
@@ -2693,9 +2767,9 @@ fn expands(word: &str) -> bool {
                                 | b'\''
                                 | b'"'
                         )
-                }) =>
-            {
-                return true;
+                }) {
+                    return true;
+                }
             }
             _ => {}
         }
@@ -5882,6 +5956,11 @@ mod tests {
             "touch $x\".\"g\"\"i\"\"t/index.lock",
             "touch `p`/index.lock",
             "touch \"'\"$x/index.lock",
+            // PR #625 review r3: quotes read across `/` and `=`, and a listing inside a name.
+            "touch \"a/'$D/index\"",
+            "echo \"a='$D\"",
+            "touch .g$(git ls-files)it/index.lock",
+            "touch $(git ls-files)x",
         ] {
             assert!(names_git_dir(text), "{text}");
         }
@@ -5895,7 +5974,10 @@ mod tests {
             "grep -E 'js$'",
             "grep 'a$b'",
             "cat \"$TMPDIR/x\"",
+            "cat ${TMPDIR}/x",
             "wc -l $(git ls-files)",
+            "wc -l \"$(git ls-files)\"",
+            "echo 'a/$D'",
         ] {
             assert!(!names_git_dir(text), "{text}");
         }
@@ -7096,6 +7178,16 @@ mod tests {
             "cat $(git ls-files) & touch x",
             "(cat $(git ls-files) &); git add .env",
             "wc $(git ls-files) && touch x &",
+            // PR #625 review r3.
+            "builtin cd /other/repo && cat $(git ls-files)",
+            "command cd /other/repo && cat $(git ls-files)",
+            "time cd /other/repo; cat $(git ls-files)",
+            "! cd /other/repo; cat $(git ls-files)",
+            "cat $(git ls-files) & sort $(cat src/arg.txt)",
+            "cat $(git ls-files) & uniq $(cat src/arg.txt)",
+            "echo $(cat $(git ls-files) & git add .env)",
+            "cat <(sleep 1; cat $(git ls-files)) >(git add .env)",
+            "cat $(git ls-files) <<E\n$(git add .env & true)\nE",
             "git add -A && cat $(git ls-files)",
         ] {
             assert!(!listing_unchanged_before(line, wt), "{line}");
