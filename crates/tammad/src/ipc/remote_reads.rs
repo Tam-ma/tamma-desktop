@@ -149,8 +149,8 @@ impl LocalPaths {
     ///
     /// Each word is also read through every escape `tamma_core::homes` decodes (percent, JSON
     /// `\uXXXX` and `\/`, `\xHH`, shell and quote escapes, several layers deep). `Homes::scrub`
-    /// itself still finds another user's home in its usual location only as written; reading
-    /// it in every decoded layer there is a separate change to `tamma_core`.
+    /// reads another user's home in its usual location through the same layers, replacing only
+    /// the encoded bytes of the home; this pass still rewrites the other absolute paths it shows.
     pub(crate) fn scrub(&self, text: &str) -> String {
         // First as written, so every path a reading shows as written is rewritten before a
         // decoding can break it (a backslash reading halves the `\\` of `\\server\<name>`).
@@ -158,7 +158,7 @@ impl LocalPaths {
         // readings, and finding it here would rewrite only part of an encoded project path.
         let as_written = LocalPaths {
             roots: self.roots.clone(),
-            homes: Homes::default(),
+            homes: Homes::as_written(),
         };
         let written = as_written.scrub_plain(text);
         // Then each escaped word (`%2FUsers%2F<name>…`, `%252F…`, `\u002fUsers…`, `\/Users\/…`,
@@ -2546,7 +2546,9 @@ mod tests {
     #[test]
     fn the_run_on_stops_after_six_words() {
         let paths = LocalPaths::new(Vec::new(), &[]);
-        let tail = ["Disk", "Users", "probeuser", "x"].join("/");
+        // `home` after a folder (not `/Volumes/<disk>/Users`, which `tamma_core::homes` knows
+        // itself), so only the run-on can find it.
+        let tail = ["Disk", "home", "probeuser", "x"].join("/");
         let six = format!("/Volumes/My w w w w w {tail}");
         assert_eq!(paths.scrub(&six), OUTSIDE_PROJECT);
         let seven = format!("/Volumes/My w w w w w w {tail}");
@@ -2623,7 +2625,11 @@ mod tests {
         for case in cases {
             let out = paths.scrub(&format!("opened {case} today"));
             assert!(!out.contains("probeuser"), "{case} -> {out}");
-            assert!(out.ends_with(&format!("{OUTSIDE_PROJECT} today")), "{out}");
+            // `tamma_core::homes` shortens `/Volumes/<disk>/Users/<name>` to `~` itself.
+            assert!(
+                out.ends_with(&format!("{OUTSIDE_PROJECT} today")) || out.ends_with(" ~/x today"),
+                "{out}"
+            );
         }
         // A relative path into a `users` folder after an absolute path cannot be told from the
         // rest of a folder name, so it goes with it (see `continues_the_path`).
