@@ -245,3 +245,12 @@ person.
   `/dev/fd` is a link to `/proc/self/fd`, so the pipe's name read as a path went through `/proc`
   and asked (`diff <(cat a) <(cat b)`). A descriptor path the line spells (`/dev/fd/63`,
   `/proc/self/fd/63`) still asks.
+
+### Review round 4
+
+- **A `printf` format the shell expands** is no text format: a `{` or `~` outside quotes, or a
+  `=` starting the word (`printf ~+ x` is `$PWD`, which may hold `%d`; `printf {-v,PATH} …`
+  is `printf -v PATH …`). Quoted, braces are text (`printf '{"type":"module"}'`).
+- **A tracked listing** beside a `printf` that does not only print (`printf -v PATH …`,
+  `%n`, `%d`, a format built from a value) is unknown: such a `printf` may change files and
+  redefine programs as far as the listing is concerned.

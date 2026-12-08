@@ -483,3 +483,42 @@ fn printf_with_typed_operands_still_needs_a_text_format() {
         assert!(c.level <= 1, "{line}: {:?}", parts(&c));
     }
 }
+
+// ---- PR #625 review r4 ---------------------------------------------------------------------------
+
+/// Blocking 1: a format the shell expands, by tilde (`~+` is `$PWD`, which may hold `%d`),
+/// braces (`{-v,PATH}` is `-v PATH`) or zsh's `=cmd`, is no typed text format.
+#[test]
+fn printf_with_a_format_the_shell_expands_asks() {
+    let l = layout();
+    for line in [
+        "printf ~+ 'psvar[$(id)]'",
+        "printf ~ 'psvar[$(id)]'",
+        "printf ~- PATH",
+        "printf {-v,PATH} '%s' /tmp/evil",
+        "printf a{%d,} 'psvar[$(id)]'",
+    ] {
+        asks_everywhere(&l, line);
+    }
+    // Quoted, they are text: braces in a typed JSON format still print (gridcalc ask 7).
+    for line in ["printf '{\"type\":\"module\"}'", "printf 'a~+%s' x"] {
+        let c = l.classify(line, true);
+        assert!(c.level <= 1, "{line}: {:?}", parts(&c));
+    }
+}
+
+/// Should-fix 2: a `printf` that assigns or evaluates before or beside a tracked listing leaves
+/// the listing unknown.
+#[test]
+fn a_listing_beside_a_printf_that_assigns_is_unknown() {
+    let l = layout();
+    for line in [
+        "printf -v PATH /tmp/evil && cat $(git ls-files)",
+        "printf '%n' PATH && cat $(git ls-files)",
+        "printf '%d' 'psvar[$(git add .env)]' && cat $(git ls-files)",
+    ] {
+        asks_everywhere(&l, line);
+    }
+    let c = l.classify("printf '%s\\n' done; wc -l $(git ls-files)", true);
+    assert!(c.level <= 1, "{:?}", parts(&c));
+}

@@ -5262,6 +5262,8 @@ struct ParsedSegment {
     argv_dynamic: Vec<bool>,
     /// Per word: an expansion outside quotes, a glob character outside quotes.
     argv_unquoted: Vec<(bool, bool)>,
+    /// Per word: a `{`, `~` or `=` outside quotes ([`RawShellToken::unquoted_expands`]).
+    argv_unquoted_expands: Vec<bool>,
     argv_starts_with_var: Vec<bool>,
     argv_starts_with_glob: Vec<bool>,
     output_targets: Vec<String>,
@@ -5282,6 +5284,9 @@ struct RawShellToken {
     unquoted_dynamic: bool,
     /// A glob character outside quotes anywhere in the word.
     unquoted_glob: bool,
+    /// A `{` or `~` outside quotes anywhere in the word, or a `=` starting it: brace, tilde or
+    /// (zsh) `=cmd` expansion may make it another text (`~+` is `$PWD`).
+    unquoted_expands: bool,
 }
 
 /// Matches an unquoted redirection operator at the start of `rest`, including fd-prefixed forms
@@ -5355,7 +5360,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
     let mut tok_dynamic = false;
     let mut tok_starts_var = false;
     let mut tok_starts_glob = false;
-    let mut tok_unquoted = (false, false);
+    let mut tok_unquoted = (false, false, false);
     // The character at byte `i` and its length. `i` only ever moves by whole characters, so
     // it stays on a character boundary: a multi-byte character is pushed whole, never as
     // its bytes, and slicing at `i` cannot panic.
@@ -5372,7 +5377,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                  tok_dynamic: &mut bool,
                  tok_starts_var: &mut bool,
                  tok_starts_glob: &mut bool,
-                 tok_unquoted: &mut (bool, bool)| {
+                 tok_unquoted: &mut (bool, bool, bool)| {
         if *has_token {
             out.push(RawShellToken {
                 text: std::mem::take(cur),
@@ -5382,12 +5387,13 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 starts_with_glob: *tok_starts_glob,
                 unquoted_dynamic: tok_unquoted.0,
                 unquoted_glob: tok_unquoted.1,
+                unquoted_expands: tok_unquoted.2,
             });
             *has_token = false;
             *tok_dynamic = false;
             *tok_starts_var = false;
             *tok_starts_glob = false;
-            *tok_unquoted = (false, false);
+            *tok_unquoted = (false, false, false);
         }
     };
 
@@ -5526,6 +5532,7 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                 starts_with_glob: false,
                 unquoted_dynamic: false,
                 unquoted_glob: false,
+                unquoted_expands: false,
             });
             i += op.len();
             continue;
@@ -5546,6 +5553,10 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
         }
         if matches!(b, b'*' | b'?' | b'[') {
             tok_unquoted.1 = true;
+        }
+        // zsh expands `=cmd` only at the start of a word.
+        if matches!(b, b'{' | b'~') || (b == b'=' && cur.is_empty()) {
+            tok_unquoted.2 = true;
         }
         has_token = true;
         let (c, n) = at(i);
@@ -5571,6 +5582,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
     let mut argv = Vec::new();
     let mut argv_dynamic = Vec::new();
     let mut argv_unquoted = Vec::new();
+    let mut argv_unquoted_expands = Vec::new();
     let mut argv_starts_with_var = Vec::new();
     let mut argv_starts_with_glob = Vec::new();
     let mut output_targets = Vec::new();
@@ -5641,6 +5653,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
         argv.push(tok.text.clone());
         argv_dynamic.push(tok.has_dynamic_syntax);
         argv_unquoted.push((tok.unquoted_dynamic, tok.unquoted_glob));
+        argv_unquoted_expands.push(tok.unquoted_expands);
         argv_starts_with_var.push(tok.starts_with_var);
         argv_starts_with_glob.push(tok.starts_with_glob);
         i += 1;
@@ -5657,6 +5670,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
         argv,
         argv_dynamic,
         argv_unquoted,
+        argv_unquoted_expands,
         argv_starts_with_var,
         argv_starts_with_glob,
         output_targets,
@@ -13253,17 +13267,27 @@ fn args_may_inject_option(
 /// positional `%1$s`, zsh's `%(…)T` or `%n` is refused: zsh reads those operands as
 /// arithmetic or names it assigns, which runs `$(…)` inside a subscript (`printf '%d'
 /// 'psvar[$(id)]'`) or sets a variable (`printf '%n' PATH`), even when the operand is typed.
-/// So is a format with a glob outside quotes (`printf a* x` may expand to `a%d`).
+/// So is a format with a glob, brace, `~` or `=` outside quotes, which the shell may expand
+/// into a format (`printf a* x` to `a%d`, `printf ~+ x` to a `$PWD` holding `%d`,
+/// `printf {-v,PATH} …` to `-v PATH`).
 fn printf_format_is_typed_text(argv: &[String], words: &WordFlags<'_>) -> bool {
     let Some(format) = argv.get(1) else {
         return false;
     };
     if words.dynamic.get(1).copied().unwrap_or(true)
         || words.unquoted.get(1).is_none_or(|u| u.0 || u.1)
-        || format.starts_with('-')
+        || words.unquoted_expands.get(1).copied().unwrap_or(true)
+        || format.starts_with(['-', '~'])
     {
         return false;
     }
+    printf_format_prints_text(format)
+}
+
+/// Whether each `%` directive of a `printf` format, as the shell hands it over, prints its
+/// operand as text: `%%`, or `%s`/`%b`/`%q`/`%c` with plain flags and a typed width and
+/// precision ([`printf_format_is_typed_text`]).
+pub(crate) fn printf_format_prints_text(format: &str) -> bool {
     let mut bytes = format.bytes().peekable();
     while let Some(b) = bytes.next() {
         if b != b'%' {
@@ -13303,6 +13327,8 @@ struct WordFlags<'a> {
     starts_with_var: &'a [bool],
     /// An expansion outside quotes, a glob character outside quotes.
     unquoted: &'a [(bool, bool)],
+    /// A `{`, `~` or `=` outside quotes: brace, tilde or `=cmd` expansion.
+    unquoted_expands: &'a [bool],
 }
 
 /// Programs whose operands are code they run or evaluate (a sed script, an awk program, a find
@@ -13968,6 +13994,7 @@ fn classify_bash_segment_inner(
     let parsed_starts_with_var = parsed.argv_starts_with_var;
     let parsed_dynamic = parsed.argv_dynamic.clone();
     let parsed_unquoted = parsed.argv_unquoted.clone();
+    let parsed_unquoted_expands = parsed.argv_unquoted_expands.clone();
     let parsed_starts_with_glob = parsed.argv_starts_with_glob;
     let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
     let arg_offset = parsed_argv_len.saturating_sub(stripped.argv.len());
@@ -14044,6 +14071,7 @@ fn classify_bash_segment_inner(
         .forms_for(raw_cmd0)
         .is_none_or(|forms| forms.iter().any(|f| !f.subcommand.is_empty()));
     let stripped_unquoted = parsed_unquoted.get(arg_offset..).unwrap_or(&[]);
+    let stripped_unquoted_expands = parsed_unquoted_expands.get(arg_offset..).unwrap_or(&[]);
     *unknown = unknown_value_picks_action(
         raw_cmd0,
         &stripped.argv,
@@ -14051,6 +14079,7 @@ fn classify_bash_segment_inner(
             dynamic: stripped_dynamic,
             starts_with_var: stripped_starts_var,
             unquoted: stripped_unquoted,
+            unquoted_expands: stripped_unquoted_expands,
         },
         has_subcommands,
     );
@@ -14409,6 +14438,7 @@ fn classify_bash_segment_inner(
         dynamic: stripped_dynamic,
         starts_with_var: stripped_starts_var,
         unquoted: stripped_unquoted,
+        unquoted_expands: stripped_unquoted_expands,
     };
     let opt_inject = !is_confirmed_project_command
         && !(matches!(raw_cmd0, "kill" | "pkill")

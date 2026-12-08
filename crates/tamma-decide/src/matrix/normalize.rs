@@ -2100,6 +2100,8 @@ fn may_redefine_programs(text: &str) -> bool {
     match part.program {
         Program::None => false,
         Program::Unknown => true,
+        // `printf -v PATH …` and `%n` assign names; a number directive evaluates arithmetic.
+        Program::Named(p, args) if p == "printf" => !printf_prints_only(text, &args),
         Program::Named(p, _) => matches!(
             p.as_str(),
             "alias"
@@ -2114,6 +2116,20 @@ fn may_redefine_programs(text: &str) -> bool {
                 | "eval"
         ),
     }
+}
+
+/// Whether a `printf` part only prints: its format (`args[0]`) is typed whole, starts with none
+/// of `-`, `~`, `=`, and each directive prints text
+/// ([`super::matcher::printf_format_prints_text`]); and the part holds no `{` or `~` the shell
+/// may expand into another format or an option (`printf {-v,PATH} …`, `printf ~+ …`).
+fn printf_prints_only(text: &str, args: &[Option<String>]) -> bool {
+    let Some(Some(format)) = args.first() else {
+        return false;
+    };
+    !text.contains(['{', '~'])
+        && !format.starts_with(['-', '~', '='])
+        && !format.contains(UNREAD_VALUE)
+        && super::matcher::printf_format_prints_text(format)
 }
 
 /// The program a part runs, read from its text as the shell reads it.
@@ -2255,6 +2271,11 @@ fn may_change_fs(text: &str) -> bool {
         Program::Unknown => return true,
         Program::Named(p, args) => (p, args),
     };
+    // `printf` assigns (`-v`, `%n`) or evaluates arithmetic (`%d` on `a[$(…)]`) unless its
+    // format only prints text; its operands are then only printed.
+    if p == "printf" {
+        return !printf_prints_only(text, &args);
+    }
     if !part.assigned.is_empty() {
         return true;
     }
@@ -2262,7 +2283,6 @@ fn may_change_fs(text: &str) -> bool {
         return !matches!(
             p.as_str(),
             "cd" | "echo"
-                | "printf"
                 | "true"
                 | "false"
                 | ":"
@@ -2290,10 +2310,10 @@ fn may_change_fs(text: &str) -> bool {
         );
     };
     match p.as_str() {
-        "cd" | "pwd" | "echo" | "printf" | "true" | "false" | ":" | "test" | "[" | "cat" | "ls"
-        | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep" | "stat" | "du" | "basename"
-        | "dirname" | "realpath" | "readlink" | "shasum" | "sha1sum" | "sha256sum" | "md5sum"
-        | "cksum" | "which" | "type" => false,
+        "cd" | "pwd" | "echo" | "true" | "false" | ":" | "test" | "[" | "cat" | "ls" | "head"
+        | "tail" | "wc" | "grep" | "egrep" | "fgrep" | "stat" | "du" | "basename" | "dirname"
+        | "realpath" | "readlink" | "shasum" | "sha1sum" | "sha256sum" | "md5sum" | "cksum"
+        | "which" | "type" => false,
         "sort" => args.iter().any(|a| {
             // Any unique prefix of `--output`, `--compress-program` or
             // `--temporary-directory` (`--co`, `--t`).
@@ -7166,6 +7186,7 @@ mod tests {
             // After the listing has run.
             "wc -l $(git ls-files); touch x",
             "wc -l $(git ls-files | grep -E 'js$') | sort",
+            "printf '%s\\n' done; wc -l $(git ls-files)",
         ] {
             assert!(listing_unchanged_before(line, wt), "{line}");
         }
@@ -7188,6 +7209,13 @@ mod tests {
             "echo $(cat $(git ls-files) & git add .env)",
             "cat <(sleep 1; cat $(git ls-files)) >(git add .env)",
             "cat $(git ls-files) <<E\n$(git add .env & true)\nE",
+            // PR #625 review r4: `printf` that assigns or evaluates.
+            "printf -v PATH /tmp/evil && cat $(git ls-files)",
+            "printf '%n' PATH && cat $(git ls-files)",
+            "printf '%d' 'psvar[$(git add .env)]' && cat $(git ls-files)",
+            "cat $(git ls-files) & printf \"$(cat src/arg.txt)\" x",
+            "printf {-v,PATH} '%s' /tmp/evil; cat $(git ls-files)",
+            "printf ~+ x; cat $(git ls-files)",
             "git add -A && cat $(git ls-files)",
         ] {
             assert!(!listing_unchanged_before(line, wt), "{line}");
