@@ -177,7 +177,7 @@ fn h7_failed_or_skipped_cd_evaluates_both_old_and_new_cwd() {
         &[
             // In the run folder itself only (#320, fourth review H5).
             ("cd crates && cd .. && cargo test", "test.run", 30),
-            ("cd src && ls", "fs.read", 1),
+            ("cd src && ls", "fs.read", 0),
         ],
     );
 }
@@ -230,8 +230,8 @@ fn h8_empty_quote_prefix_before_expansion_and_bracket_globs() {
         &c,
         "H8 quoted literals stay low",
         &[
-            (r#"cd src/g && rg foo "*""#, "fs.read", 1),
-            ("echo $PATH", "fs.read", 1),
+            (r#"cd src/g && rg foo "*""#, "fs.read", 0),
+            ("echo $PATH", "fs.read", 0),
         ],
     );
 }
@@ -475,12 +475,12 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
         &c,
         "H10 clean subtrees and safe git commands stay low (tar/zip deferred -> 85)",
         &[
-            ("grep -rn foo src", "fs.read", 1),
-            ("rg KEY clean", "fs.read", 1),
+            ("grep -rn foo src", "fs.read", 0),
+            ("rg KEY clean", "fs.read", 0),
             ("tar -czf out.tgz src", "shell.run", 85),
             ("zip -r out.zip clean", "shell.run", 85),
             ("cp -r clean cp_clean", "fs.write", 25),
-            ("git show HEAD~1 --stat", "git.read", 1),
+            ("git show HEAD~1 --stat", "git.read", 0),
             ("git stash list", "git.stash", 25),
         ],
     );
@@ -540,7 +540,7 @@ fn low_walk_memoization_keeps_repeated_rg_fast() {
 
     // Memoization means the same `rg` repeated in one command walks the tree once: count the
     // directories listed rather than time them, which a loaded runner cannot change.
-    for (one, want) in [("rg foo wide", 1), ("rg -L foo wide", 90)] {
+    for (one, want) in [("rg foo wide", 0), ("rg -L foo wide", 90)] {
         let ((_, lv_once), walk_once) = measure_reads(|| bash_with(&c, one));
         assert_eq!(lv_once, want, "`{one}`");
         assert!(

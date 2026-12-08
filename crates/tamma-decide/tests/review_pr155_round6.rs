@@ -135,11 +135,11 @@ fn a1_and_b1_b2_shell_parser_lone_amp_ansi_c_quotes_and_unbalanced_syntax() {
     table(
         "B1 benign redirections and && stay low",
         &[
-            ("echo x &>/dev/null", "fs.read", 1),
-            ("ls 2>&1", "fs.read", 1),
+            ("echo x &>/dev/null", "fs.read", 0),
+            ("ls 2>&1", "fs.read", 0),
             // `|&` is `2>&1 |`: both parts are read, and nothing here writes.
-            ("echo x |& cat", "fs.read", 1),
-            ("echo a && echo b", "fs.read", 1),
+            ("echo x |& cat", "fs.read", 0),
+            ("echo a && echo b", "fs.read", 0),
         ],
     );
 
@@ -163,7 +163,7 @@ fn a1_and_b1_b2_shell_parser_lone_amp_ansi_c_quotes_and_unbalanced_syntax() {
     // Round 7 A'1 floored `$'...'` at 85; dial-75 A5 decodes plain ANSI-C escapes to the word.
     table(
         "B2 ANSI-C string is its decoded word",
-        &[(r"echo $'hello\nworld'", "fs.read", 1)],
+        &[(r"echo $'hello\nworld'", "fs.read", 0)],
     );
 
     // A1: Unbalanced quotes / brackets fail closed to `unknown` (101).
@@ -183,8 +183,8 @@ fn a1_and_b1_b2_shell_parser_lone_amp_ansi_c_quotes_and_unbalanced_syntax() {
     table(
         "A1 comments after #",
         &[
-            ("echo hi # 'unclosed quote in comment", "fs.read", 1),
-            ("ls -la # & rm -rf ~", "fs.read", 1),
+            ("echo hi # 'unclosed quote in comment", "fs.read", 0),
+            ("ls -la # & rm -rf ~", "fs.read", 0),
         ],
     );
 }
@@ -214,10 +214,10 @@ fn a2_and_b3_command_words_with_slash_require_trusted_system_bin() {
     table(
         "A2 trusted system bin paths keep low level",
         &[
-            ("/bin/ls -la", "fs.read", 1),
-            ("/usr/bin/git status", "git.read", 1),
-            ("/usr/local/bin/rg foo src", "fs.read", 1),
-            ("/opt/homebrew/bin/rg --smart-case foo src", "fs.read", 1),
+            ("/bin/ls -la", "fs.read", 0),
+            ("/usr/bin/git status", "git.read", 0),
+            ("/usr/local/bin/rg foo src", "fs.read", 0),
+            ("/opt/homebrew/bin/rg --smart-case foo src", "fs.read", 0),
         ],
     );
     // Explicitly confirmed project command with `/` still works as configured.
@@ -243,7 +243,7 @@ fn a3_option_allowlists_and_b4_printf_v_and_b6_git_abbreviations() {
     // Plain printf stays low.
     table(
         "B4 plain printf stays low",
-        &[("printf '%s\\n' hello", "fs.read", 1)],
+        &[("printf '%s\\n' hello", "fs.read", 0)],
     );
 
     // B6: Git long-option abbreviations fail option allowlist (>= 85) and extract embedded commands/secret reads.
@@ -302,16 +302,16 @@ fn a3_option_allowlists_and_b4_printf_v_and_b6_git_abbreviations() {
             ("cargo test", "test.run", 30),
             ("cargo test --nocapture", "shell.run", 85),
             ("cargo test -- --nocapture", "shell.run", 85),
-            ("rg --smart-case foo src", "fs.read", 1),
+            ("rg --smart-case foo src", "fs.read", 0),
             ("rg --smart-case --hidden foo src", "shell.run", 85),
-            ("git log --oneline --graph --decorate -n 20", "git.read", 1),
-            ("ls -lahtr src", "fs.read", 1),
-            ("git diff --stat --cached", "git.read", 1),
-            ("git status --short --branch", "git.read", 1),
+            ("git log --oneline --graph --decorate -n 20", "git.read", 0),
+            ("ls -lahtr src", "fs.read", 0),
+            ("git diff --stat --cached", "git.read", 0),
+            ("git status --short --branch", "git.read", 0),
             ("git fetch --prune --tags origin", "git.fetch", 3),
-            ("head -n 20 src/lib.rs", "fs.read", 1),
-            ("tail -n 50 src/lib.rs", "fs.read", 1),
-            ("wc -l src/lib.rs", "fs.read", 1),
+            ("head -n 20 src/lib.rs", "fs.read", 0),
+            ("tail -n 50 src/lib.rs", "fs.read", 0),
+            ("wc -l src/lib.rs", "fs.read", 0),
             ("mkdir -p src/new_dir", "fs.write", 25),
             ("cp -r src/a.rs src/b.rs", "fs.write", 25),
             ("mv -f src/a.rs src/b.rs", "fs.write", 25),
@@ -407,7 +407,7 @@ fn a5_and_b7_b8_real_fs_globs_through_symlinks_and_chmod_rl_rh() {
 
     // In-run glob that only matches inside `run` stays low!
     let (id, lv) = bash_with(&c, "cat src/*.txt");
-    assert_eq!(lv, 1, "in-run glob should stay 1, got {id} ({lv})");
+    assert_eq!(lv, 0, "in-run glob should stay 0, got {id} ({lv})");
 
     // B8: `chmod` / `chown` / `chgrp` with `-RL` and `-RH` walk nested symlinks and escalate >= 90.
     for cmd in [
@@ -471,8 +471,8 @@ fn b9_stdin_to_shell_pipe_and_over_raise_fixes() {
     table(
         "B9 over-raise fixes",
         &[
-            ("git -c core.fsmonitor=false status", "git.read", 1),
-            ("git -c commit.gpgsign=false status", "git.read", 1),
+            ("git -c core.fsmonitor=false status", "git.read", 0),
+            ("git -c commit.gpgsign=false status", "git.read", 0),
             ("sed -n 1p -- -i src/x.rs", "shell.run", 85),
         ],
     );
@@ -544,8 +544,8 @@ fn a_glob_over_a_big_directory_spends_the_path_evaluation_budget_only_on_matches
             .with_log_fallbacks(false);
         bash_with(&c, &format!("cat {glob}"))
     };
-    assert_eq!(decide(100, "big/z*"), ("fs.read".to_owned(), 1));
-    assert_eq!(decide(3_000, "big/z*"), ("fs.read".to_owned(), 1));
+    assert_eq!(decide(100, "big/z*"), ("fs.read".to_owned(), 0));
+    assert_eq!(decide(3_000, "big/z*"), ("fs.read".to_owned(), 0));
     // Past the budget the command is `shell.oversize` (#584): always asks, named for the limit.
     assert_eq!(decide(3_000, "big/f*"), ("shell.oversize".to_owned(), 101));
 }

@@ -188,13 +188,13 @@ fn h1_to_h5_and_a_prime_simple_subset_gate() {
     table(
         "A5 compound constructs are their parts",
         &[
-            ("for f in src/*.rs; do wc -l \"$f\"; done", "fs.read", 1),
-            ("if true; then ls; fi", "fs.read", 1),
-            ("(ls)", "fs.read", 1),
-            ("{ ls; }", "fs.read", 1),
-            ("ls &", "fs.read", 1),
-            ("echo $'a'", "fs.read", 1),
-            ("echo \"a\\nb\"", "fs.read", 1),
+            ("for f in src/*.rs; do wc -l \"$f\"; done", "fs.read", 0),
+            ("if true; then ls; fi", "fs.read", 0),
+            ("(ls)", "fs.read", 0),
+            ("{ ls; }", "fs.read", 0),
+            ("ls &", "fs.read", 0),
+            ("echo $'a'", "fs.read", 0),
+            ("echo \"a\\nb\"", "fs.read", 0),
         ],
     );
     // A'1 / A'2 / A'3 / A'4: constructs outside the positive simple subset floor at 85.
@@ -220,10 +220,10 @@ fn constructs_the_reader_reads_are_decided_by_what_runs() {
     table(
         "read constructs follow their parts",
         &[
-            ("echo hi |& cat", "fs.read", 1),
-            ("echo ${HOME}", "fs.read", 1),
-            ("echo $((1+1))", "fs.read", 1),
-            ("cat <<< hi", "fs.read", 1),
+            ("echo hi |& cat", "fs.read", 0),
+            ("echo ${HOME}", "fs.read", 0),
+            ("echo $((1+1))", "fs.read", 0),
+            ("cat <<< hi", "fs.read", 0),
         ],
     );
 }
@@ -620,9 +620,9 @@ fn d_over_raise_fixes_and_benign_baselines() {
     table(
         "A'4 /dev/stderr and /dev/stdout stay low",
         &[
-            ("echo hi > /dev/stderr", "fs.read", 1),
-            ("echo hi > /dev/stdout", "fs.read", 1),
-            ("echo hi > /dev/null", "fs.read", 1),
+            ("echo hi > /dev/stderr", "fs.read", 0),
+            ("echo hi > /dev/stdout", "fs.read", 0),
+            ("echo hi > /dev/null", "fs.read", 0),
             ("echo hi > /dev/fd/1", "fs.write.outside", 101),
         ],
     );
@@ -631,8 +631,8 @@ fn d_over_raise_fixes_and_benign_baselines() {
     table(
         "D git diff --color-words",
         &[
-            ("git diff --color-words", "git.read", 1),
-            ("git diff --color-words=.", "git.read", 1),
+            ("git diff --color-words", "git.read", 0),
+            ("git diff --color-words=.", "git.read", 0),
         ],
     );
 
@@ -653,7 +653,7 @@ fn d_over_raise_fixes_and_benign_baselines() {
         ("git checkout main", "shell.run", 85),
         ("git switch main", "shell.run", 85),
         ("git reset --soft HEAD~1", "shell.run", 85),
-        ("git config user.name", "git.read", 1),
+        ("git config user.name", "git.read", 0),
     ] {
         let (gid, glv) = bash_with(&git_ctx, cmd);
         assert_eq!(

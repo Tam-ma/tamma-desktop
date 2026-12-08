@@ -524,7 +524,7 @@ aliases  = [
 
 [[action]]
 id       = "fs.read"
-level    = 1
+level    = 0
 about    = "Read or search files inside the project folder."
 examples = ["Read(src/app.ts)", "rg TODO", "ls -la"]
 match    = [
@@ -541,7 +541,7 @@ aliases  = ["tool:file_read", "tool:search_code"]
 
 [[action]]
 id       = "git.read"
-level    = 1
+level    = 0
 about    = "Look at local history and changes."
 examples = ["git status", "git diff --stat", "git log -n 5"]
 match    = ["tool(git_operations.read)"]

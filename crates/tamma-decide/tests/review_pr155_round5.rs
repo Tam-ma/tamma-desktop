@@ -153,10 +153,10 @@ fn high2_git_config_allowlist_for_dash_c_and_git_config_writes() {
     table(
         "allowlisted -c keys stay at their action's level",
         &[
-            ("git -c user.name=bot status", "git.read", 1),
-            ("git -c color.ui=always diff", "git.read", 1),
-            ("git -c core.quotepath=false status", "git.read", 1),
-            ("git -c advice.detachedHead=false log", "git.read", 1),
+            ("git -c user.name=bot status", "git.read", 0),
+            ("git -c color.ui=always diff", "git.read", 0),
+            ("git -c core.quotepath=false status", "git.read", 0),
+            ("git -c advice.detachedHead=false log", "git.read", 0),
             (
                 "git -c user.email=a@b.c commit -m msg",
                 "git.commit.shell",
@@ -193,7 +193,7 @@ fn high3_git_transport_exec_flags_across_subcommands() {
     table(
         "non-upload-pack -u flags stay unaffected",
         &[
-            ("git status -u", "git.read", 1),
+            ("git status -u", "git.read", 0),
             ("git add -u", "shell.run", 85),
             ("git push -u origin tamma/fix-1", "git.push.shell", 101),
         ],
@@ -303,7 +303,7 @@ fn medium3_symlinked_roots_like_macos_var_private_var_classify_accurately() {
         for c in [&builder_ctx, &raw_ctx] {
             for (cmd, want_id, want_lv) in [
                 ("rm -rf src", "fs.delete.untracked", 50),
-                ("cat src/a.rs", "fs.read", 1),
+                ("cat src/a.rs", "fs.read", 0),
                 ("cp -r link/.ssh leak", "fs.read.secrets", 101),
                 ("cp link/.zshrc x", "fs.read.outside", 90),
                 ("echo x > link/.zshrc", "fs.write.outside", 101),
@@ -377,7 +377,7 @@ fn medium2_recursive_link_following_commands_catch_nested_escaping_symlinks_and_
                 command: "grep -r foo src".into(),
             },
         );
-        assert_eq!((grep_r.action_id.as_str(), grep_r.level), ("fs.read", 1));
+        assert_eq!((grep_r.action_id.as_str(), grep_r.level), ("fs.read", 0));
 
         let zip_y = classify_fixture(
             shipped_matrix(),
@@ -462,11 +462,11 @@ fn low_osascript_git_switch_echo_sed_and_quoted_heredocs() {
     table(
         "echo, printf, true, :, read-only sed stay low; a heredoc is its command (dial-75 A5)",
         &[
-            ("echo hi", "fs.read", 1),
-            ("printf '%s\\n' hi", "fs.read", 1),
-            ("echo x > /dev/null", "fs.read", 1),
-            ("true", "fs.read", 1),
-            (":", "fs.read", 1),
+            ("echo hi", "fs.read", 0),
+            ("printf '%s\\n' hi", "fs.read", 0),
+            ("echo x > /dev/null", "fs.read", 0),
+            ("true", "fs.read", 0),
+            (":", "fs.read", 0),
             // sed is intentionally omitted from the initial command map -> 85; outside still -> 90.
             ("sed -n 1p src/x.rs", "shell.run", 85),
             ("sed -n 1p ~/.zshrc", "fs.read.outside", 90),

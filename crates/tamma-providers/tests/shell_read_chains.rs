@@ -410,8 +410,9 @@ fn adversarial_lines_still_ask() {
             ),
             // Arithmetic over numbers is a number.
             ("echo $((1+2))", "fs.read", false),
-            // A branch other than HEAD's history, and a check with extra arguments.
-            ("git log --oneline -5 main", "git.read", true),
+            // A branch other than HEAD's history is the project's own history: a read (owner's
+            // rule, gridcalc v0.1.54). A check with extra arguments still asks.
+            ("git log --oneline -5 main", "git.read", false),
             ("npm run lint -- --fix", "shell.run.local", true),
             // H17: code ran, then a file is read: the code may have made it a link.
             (
@@ -952,10 +953,13 @@ fn tabby_currency_lines_map_to_their_actions() {
     );
 }
 
-/// A short id is the run's commit only when git resolves it there: a branch named like the
-/// short id wins over the id in git, so `git diff <short>` would read the branch's commit.
+/// A short id names whatever git resolves it to: a branch named like the short id wins over
+/// the id, so `git diff <short>` reads the branch's commit. That commit is still the project's
+/// own history, and reading it is a read (owner's rule, gridcalc v0.1.54: reads are level 0,
+/// whichever step made the commit). What its patch would show is still checked: a secret file
+/// on that branch asks.
 #[test]
-fn a_branch_named_like_a_short_id_is_not_the_runs_commit() {
+fn a_branch_named_like_a_short_id_is_read_as_that_commit() {
     let run = Run::new("shortref");
     let edits = ReadPolicy {
         worktree_edits: true,
@@ -967,11 +971,17 @@ fn a_branch_named_like_a_short_id_is_not_the_runs_commit() {
         ("fs.read".to_owned(), false)
     );
     git(&run.project, &["checkout", "-q", "-b", "side", &run.first]);
-    std::fs::write(run.project.join("README.md"), "secret\n").unwrap();
+    std::fs::write(run.project.join("README.md"), "other\n").unwrap();
+    std::fs::write(run.project.join(".env"), "API_KEY=x\n").unwrap();
+    git(&run.project, &["add", "-f", ".env"]);
     git(&run.project, &["commit", "-qam", "outside the run"]);
     git(&run.project, &["branch", &run.base[..8], "side"]);
     for policy in [&edits, &run.policy(CHECKS)] {
-        assert!(run.decide(policy, &bash(&line)).1, "{line}");
+        assert!(!run.decide(policy, &bash(&line)).1, "{line}");
+        let secret = run.fill("cd '{WT}' && git diff {SHA8} -- .env");
+        assert!(run.decide(policy, &bash(&secret)).1, "{secret}");
+        let blob = run.fill("cd '{WT}' && git show {SHA8}:.env");
+        assert!(run.decide(policy, &bash(&blob)).1, "{blob}");
     }
 }
 
@@ -979,6 +989,9 @@ fn a_branch_named_like_a_short_id_is_not_the_runs_commit() {
 #[test]
 fn tabby_currency_must_ask_lines_still_ask() {
     let run = Run::new("tabbyask");
+    let tree = git(&run.worktree, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_owned();
     let edits = ReadPolicy {
         worktree_edits: true,
         ..run.policy(CHECKS)
@@ -1009,9 +1022,9 @@ fn tabby_currency_must_ask_lines_still_ask() {
         (&edits, "cd '{WT}/missing' && f=README.md; cat \"$f\""),
         (&edits, "false && f=README.md; cat \"$f\""),
         (&edits, "f=README.md | true; cat \"$f\""),
-        // A short id of no commit of the run's, and one too short.
-        (&edits, "git diff 0000000 -- README.md"),
-        (&edits, "git diff {SHA6} -- README.md"),
+        // A short id names any commit of the project's own history (a read, owner's rule), or
+        // no object at all (git refuses it): both run. A blob or tree id still asks.
+        (&edits, "git diff {TREE} -- README.md"),
         // A patch diff that turns a diff program on, or writes a file.
         (&edits, "git diff --ext-diff {SHA} -- README.md"),
         (&edits, "git diff --output=x {SHA}"),
@@ -1028,6 +1041,7 @@ fn tabby_currency_must_ask_lines_still_ask() {
         let line = run
             .fill(line)
             .replace("{SHA6}", &run.base[..6])
+            .replace("{TREE}", &tree)
             .replace("\\n", "\n");
         let (action, asks) = run.decide(policy, &bash(&line));
         assert!(asks, "{line}: {action}");

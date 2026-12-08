@@ -650,6 +650,142 @@ positionals = { pre_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { typ
 guards = ["requires_same_repo"]
 examples = { match = ["git check-ignore -v .run-output", "git check-ignore -q -- dist"], not_match = ["git check-ignore -v /etc/hosts"] }
 
+# The names, modes and object ids of a tree: no file content is printed (gridcalc v0.1.54 asks
+# 51 and 52, `git ls-tree -r --name-only <commit> -- test`).
+[[form]]
+id = "git.ls_tree"
+command = "git"
+subcommand = ["ls-tree"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-r", "-t", "-d", "-l", "-z", "--long", "--name-only", "--name-status", "--object-only", "--full-name", "--full-tree"], arity = "flag" },
+  { names = ["--abbrev"], arity = "optional_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git ls-tree -r --name-only HEAD", "git ls-tree -r --name-only HEAD -- test", "git ls-tree HEAD src"], not_match = ["git ls-tree -r HEAD /etc", "git ls-tree --name-only"] }
+
+# Which attributes apply to a path: reads `.gitattributes` and the attribute settings only
+# (gridcalc v0.1.54 ask 57). `--source` (another tree) and `--stdin` are not listed.
+[[form]]
+id = "git.check_attr.all"
+command = "git"
+subcommand = ["check-attr"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_any_option = ["-a", "--all"]
+options = [
+  { names = ["-a", "--all", "--cached", "-z"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git check-attr -a -- test/app.test.js", "git check-attr -a src/app.js"], not_match = ["git check-attr -a -- /etc/hosts", "git check-attr --stdin -a"] }
+
+[[form]]
+id = "git.check_attr.named"
+command = "git"
+subcommand = ["check-attr"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "required"
+options = [
+  { names = ["--cached", "-z"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "bare_name" }, repeat = { type = "one_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git check-attr diff text -- src/app.js"], not_match = ["git check-attr diff -- /etc/hosts"] }
+
+# Which files at a revision hold a pattern, or how many lines do: counts and names only, never
+# a line of a file (gridcalc v0.1.54 ask 62). Git treats the first `--` as the end of its
+# options, so the pattern may follow it; paths then need a second `--`, which no form lists.
+[[form]]
+id = "git.grep.count"
+command = "git"
+subcommand = ["grep"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["-c", "--count", "-l", "--files-with-matches", "--name-only", "-L", "--files-without-match", "-q", "--quiet"]
+options = [
+  { names = ["-c", "--count", "-l", "--files-with-matches", "--name-only", "-L", "--files-without-match", "-q", "--quiet", "-i", "--ignore-case", "-w", "--word-regexp", "-v", "--invert-match", "-F", "--fixed-strings", "-E", "--extended-regexp", "-G", "--basic-regexp", "-I", "-h", "-H", "--full-name", "--no-textconv", "--cached"], arity = "flag" },
+  { names = ["-e"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" }, cluster_tail = true },
+]
+positionals = { pre_dd = [{ kind = { kind = "safe_pattern" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "rev_no_colon" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git grep -c TODO HEAD", "git grep -l x HEAD -- src"], not_match = ["git grep TODO HEAD", "git grep -O -c x", "git grep --no-index -c x", "git grep -c x HEAD -- /etc"] }
+
+[[form]]
+id = "git.grep.count_after_dd"
+command = "git"
+subcommand = ["grep"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+double_dash = "required"
+required_any_option = ["-c", "--count", "-l", "--files-with-matches", "--name-only", "-L", "--files-without-match", "-q", "--quiet"]
+options = [
+  { names = ["-c", "--count", "-l", "--files-with-matches", "--name-only", "-L", "--files-without-match", "-q", "--quiet", "-i", "--ignore-case", "-w", "--word-regexp", "-v", "--invert-match", "-F", "--fixed-strings", "-E", "--extended-regexp", "-G", "--basic-regexp", "-I", "-h", "-H", "--full-name", "--no-textconv", "--cached"], arity = "flag" },
+]
+positionals = { post_dd = [{ kind = { kind = "safe_pattern" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "rev_no_colon" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git grep -cF -- '=SUM(A1:A4)' HEAD"], not_match = ["git grep -F -- x HEAD", "git grep -c --no-index -- x"] }
+
+# Every git setting and the file it comes from (gridcalc v0.1.54 ask 57). Global and system
+# settings can hold a token (an `http.extraHeader`, a URL with a password, a credential
+# helper's secret): the caller reads them first, and the form holds only when none does.
+[[form]]
+id = "git.config.list_all"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_any_option = ["-l", "--list"]
+double_dash = "forbidden"
+options = [
+  { names = ["-l", "--list", "--show-origin", "--show-scope", "--name-only", "-z", "--null"], arity = "flag" },
+]
+guards = ["requires_same_repo", "requires_git_config_clean"]
+examples = { match = ["git config --list --show-origin", "git config -l"], not_match = ["git config core.fsmonitor evil", "git config --list core.fsmonitor evil", "git config --list --file /etc/x", "git config --list --blob HEAD:x"] }
+
+[[form]]
+id = "git.config.list_all_sub"
+command = "git"
+subcommand = ["config", "list"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--show-origin", "--show-scope", "--name-only", "-z", "--null"], arity = "flag" },
+]
+guards = ["requires_same_repo", "requires_git_config_clean"]
+examples = { match = ["git config list --show-origin"], not_match = ["git config list --file /etc/x"] }
+
+[[form]]
+id = "git.config.get_any"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_any_option = ["--get", "--get-all"]
+double_dash = "forbidden"
+options = [
+  { names = ["--get", "--get-all", "--show-origin", "--show-scope", "-z", "--null", "--bool", "--int", "--path"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo", "requires_git_config_clean"]
+examples = { match = ["git config --get core.autocrlf", "git config --show-origin --get-all remote.origin.url"], not_match = ["git config --get core.x y z", "git config core.fsmonitor evil"] }
+
 # The refs and the commits they name, as a format prints them: no program runs, nothing is
 # written (gridcalc v0.1.54 asks 50 and 51). `git log --all` already reads as much.
 [[form]]
@@ -2305,7 +2441,7 @@ verb = ["read"]
 where = ["in"]
 double_dash = "forbidden"
 options = [
-  { names = ["--no-textconv"], arity = "flag" },
+  { names = ["--no-textconv", "--no-ext-diff"], arity = "flag" },
 ]
 positionals = { pre_dd = [{ kind = { kind = "rev_colon_path" }, repeat = { type = "one_or_more" } }] }
 guards = ["requires_same_repo"]

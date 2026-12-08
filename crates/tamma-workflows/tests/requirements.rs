@@ -2894,7 +2894,7 @@ fn requirements_turns_record_the_product_owner_who_does_them() {
 // `"dial": 0, "reason": "level 1 exceeds dial 0"`:
 // - seq 4392/4393, step assess-4 (score-ambiguity), role product_owner: Bash
 //   `grep -n<arg> <arg> <arg> | sort -u -t<arg> -k<arg> | head ; grep -n<arg> <arg> <arg> | head`
-//   (fs.read 1 in every part).
+//   (fs.read 0 in every part).
 // - seq 4728/4729, step write-5 (define-acceptance-criteria), role product_owner:
 //   `mcp__tamma__tamma_workflow_status` (data.read 1).
 // Owner rule: a known under-dial action is never delayed and never asks.

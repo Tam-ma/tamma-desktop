@@ -217,6 +217,12 @@ pub struct MatchContext {
     /// `--no-ext-diff --no-textconv` leave on (a clean filter an attributes file names, an
     /// fsmonitor hook). Defaults to `false`.
     pub git_no_other_program: bool,
+    /// The caller read every git setting the run's repository sees (system, global, local,
+    /// worktree and the files they include) and none looks like a credential: no
+    /// `credential.*` or `*.extraheader` key, no password or token key, and no URL with a user
+    /// or password in it ([`crate::matrix::git_config_holds_secret`]). The
+    /// `requires_git_config_clean` form guard: `git config --list` prints them all.
+    pub git_config_clean: bool,
     /// The run's own commits, as full ids (the run's base and the change under review): a
     /// commit a form may name besides `HEAD` ([`ArgKind::RunCommit`]). Set by the caller.
     pub run_commits: Vec<String>,
@@ -285,6 +291,7 @@ impl Default for MatchContext {
             private_tmp_mounted: false,
             git_no_diff_program: false,
             git_no_other_program: false,
+            git_config_clean: false,
             run_commits: Vec::new(),
             sure_first_cd: None,
             pipe_name_spelled: false,
@@ -566,6 +573,13 @@ impl MatchContext {
     pub fn with_git_programs_off(mut self, no_diff: bool, no_other: bool) -> Self {
         self.git_no_diff_program = no_diff;
         self.git_no_other_program = no_other;
+        self
+    }
+
+    /// Whether every git setting the run's repository sees is free of credentials (the
+    /// `requires_git_config_clean` form guard).
+    pub fn with_git_config_clean(mut self, clean: bool) -> Self {
+        self.git_config_clean = clean;
         self
     }
 
@@ -4496,6 +4510,25 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize, brackets: bool) -> Option<(S
                 }
                 i = j + 1;
                 continue;
+            }
+        }
+        // A git object peel `REV^{tree}` (`^{commit}`, `^{blob}`, `^{tag}`, `^{object}`, `^{}`)
+        // after a revision: no comma or `..` inside the braces, so no shell expands it, and a
+        // `^` straight before `{` is no zsh `EXTENDED_GLOB` negation of a name.
+        if b == b'^' && saw_any && bytes.get(i + 1) == Some(&b'{') {
+            let close = bytes[i + 2..].iter().position(|&c| c == b'}');
+            if let Some(len) = close {
+                let inner = &bytes[i + 2..i + 2 + len];
+                if matches!(
+                    inner,
+                    b"" | b"tree" | b"commit" | b"blob" | b"tag" | b"object"
+                ) {
+                    for &ch in &bytes[i..i + 3 + len] {
+                        word.push(ch as char);
+                    }
+                    i += 3 + len;
+                    continue;
+                }
             }
         }
         if b.is_ascii_alphanumeric()
@@ -13905,6 +13938,22 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 !own && run.git_dir != run.common_dir
             }
             FormGuard::RequiresSignalConfined => signals_confined(self.eff_ctx),
+            FormGuard::RequiresGitConfigClean => {
+                // The settings were read for the run's own repository: another one (a `-C`
+                // into another checkout) has settings nobody read.
+                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
+                    return false;
+                };
+                let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
+                let same = match (
+                    resolve_git_repo_for_dir(run_root, self.eff_ctx),
+                    resolve_git_repo_for_dir(eff_dir, self.eff_ctx),
+                ) {
+                    (Some(r), Some(e)) => r.git_dir == e.git_dir,
+                    _ => false,
+                };
+                same && self.eff_ctx.git_config_clean
+            }
         }
     }
 
@@ -21010,7 +21059,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "git.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -21021,7 +21070,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "git.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -21032,7 +21081,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "git.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -21468,7 +21517,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "fs.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -21479,7 +21528,7 @@ mod tests {
                 },
                 ctx: test_ctx(),
                 expected_id: "fs.read",
-                expected_level: 1,
+                expected_level: 0,
                 expect_elevated: false,
                 expect_fallback: false,
             },

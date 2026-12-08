@@ -1040,9 +1040,9 @@ pub struct DecisionCounts {
 pub struct AbstractContext {
     pub action_id: String,
     pub category: ActionCategory,
-    /// Effective level (`1..=101`): account override if present, else shipped level.
+    /// Effective level (`0..=101`): account override if present, else shipped level.
     pub level: u8,
-    /// Shipped level from `action-matrix-v2.toml` (`1..=101`).
+    /// Shipped level from `action-matrix-v2.toml` (`0..=101`).
     #[serde(default)]
     pub shipped_level: u8,
     /// Whether `level` came from the shipped matrix or an account override.

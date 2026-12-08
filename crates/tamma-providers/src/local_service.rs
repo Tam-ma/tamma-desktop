@@ -230,6 +230,16 @@ fn classify_loopback_url(
         if own_server {
             return (LocalServiceClass::Run, None, lookup.backend, lookup.result);
         }
+        // Nothing listens on the port, checked live: the request is refused and reaches no
+        // service (gridcalc v0.1.54 ask 25, `curl localhost:3187` after the run's own server
+        // stopped). Same live check, same Tamma, control and risky exceptions as above.
+        let nothing_there = matches!(lookup.result, IdentResult::Ok | IdentResult::NoListener)
+            && lookup.listeners.is_empty()
+            && svc == LocalServiceClass::Unidentified
+            && port_unbound_now(port);
+        if nothing_there {
+            return (LocalServiceClass::Run, None, lookup.backend, lookup.result);
+        }
         return (svc, kind, lookup.backend, lookup.result);
     }
 

@@ -851,7 +851,7 @@ fn arithmetic_over_an_unknown_value_always_asks() {
         "a=(1 2 3); echo ${a[0]} ${#a[@]} ${a[@]}",
     ];
     let got = decisions(&run, &read);
-    let bad: Vec<&String> = got.iter().filter(|d| !d.ends_with("fs.read 1")).collect();
+    let bad: Vec<&String> = got.iter().filter(|d| !d.ends_with("fs.read 0")).collect();
     assert!(bad.is_empty(), "{bad:#?}");
 }
 

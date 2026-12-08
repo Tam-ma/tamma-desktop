@@ -2274,6 +2274,11 @@ impl ReadPolicy {
         if command.contains("git") {
             let programs = git_programs(cwd);
             ctx = ctx.with_git_programs_off(!programs.diff, !programs.other);
+            // `git config --list` prints every setting: read them first, and the map's list
+            // form holds only when none is a credential. Read only where a line may list them.
+            if command.contains("config") {
+                ctx = ctx.with_git_config_clean(git_config_clean(cwd));
+            }
         }
         if let Some(s) = raw_scratch {
             ctx = ctx.with_scratch_root(s);
@@ -2671,6 +2676,7 @@ impl ReadPolicy {
             matches!(sub, "diff" | "log" | "show")
                 && names_revision(&args, &eff_cwd)
                 && !extra.git_read(sub, &args, eff_root, &eff_cwd)
+                && !extra.repo_revisions(sub, &args, eff_root, &eff_cwd)
         })
     }
 
@@ -4411,6 +4417,15 @@ fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)
     codes.contains(&code).then_some((code, out.stdout))
 }
 
+/// Whether every setting git in `cwd` sees (system, global, local, worktree, the files they
+/// include, and `GIT_CONFIG_*` from this environment, which the agent's shell inherits) is
+/// free of credentials ([`tamma_decide::matrix::git_config_holds_secret`]). `false` when git
+/// can't list them.
+fn git_config_clean(cwd: &Path) -> bool {
+    git_output(cwd, &["config", "--list", "--includes", "-z"], &[0])
+        .is_some_and(|(_, out)| !tamma_decide::matrix::git_config_holds_secret(&out))
+}
+
 /// The programs git would start in `cwd`. When git can't tell, both kinds count.
 fn git_programs(cwd: &Path) -> GitPrograms {
     let unknown = GitPrograms {
@@ -4780,6 +4795,70 @@ impl<'a> Readable<'a> {
                 .revisions
                 .iter()
                 .any(|k| k.eq_ignore_ascii_case(resolved))
+    }
+
+    /// Whether every revision `git diff`, `log` or `show` names here is a commit of this
+    /// repository (or names no object at all, which git refuses): reading the project's own history is a read like any other (owner's rule:
+    /// reads are level 0), whichever step made the commit (gridcalc v0.1.54 asks 50-56, a
+    /// checkpoint commit named by its short id). Each one is a plain name (no option, `@{`,
+    /// `$`) that git resolves to a commit, alone or as `a..b`/`a...b`; for `show`, `<rev>:<path>`
+    /// with a path [`git_object_path`] admits (never a secret file). Paths after `--` stay
+    /// inside the root. The options themselves are the map's to judge, and what a patch shows
+    /// is the secret check's ([`git_command_patch_secret_status`]).
+    fn repo_revisions(&self, sub: &str, args: &[&str], root: &Path, cwd: &Path) -> bool {
+        let (before, paths) = match args.iter().position(|a| *a == "--") {
+            Some(at) => (&args[..at], &args[at + 1..]),
+            None => (args, &[][..]),
+        };
+        let plain = |r: &str| {
+            !r.is_empty()
+                && !r.starts_with(['-', '.', '/'])
+                && !r.contains("@{")
+                && r.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'-' | b'.' | b'/' | b'~' | b'^')
+                })
+        };
+        // A commit, or a name git resolves to no object at all (git then fails and reads
+        // nothing). A tree, blob or tag id is neither: `git show <blob>` prints the file.
+        let verify = |spec: &str| {
+            git_output(
+                cwd,
+                &["rev-parse", "--verify", "--quiet", "--end-of-options", spec],
+                &[0],
+            )
+            .is_some()
+        };
+        let resolves = |r: &str| plain(r) && (verify(&format!("{r}^{{commit}}")) || !verify(r));
+        let mut words = before.iter();
+        while let Some(&w) = words.next() {
+            if w.starts_with('-') {
+                if GIT_VALUE_OPTIONS.contains(&w) {
+                    words.next();
+                }
+                continue;
+            }
+            if w == "HEAD" || cwd.join(w).exists() {
+                continue;
+            }
+            let ok = if let Some((rev, path)) = w.split_once(':').filter(|_| sub == "show") {
+                paths.is_empty() && resolves(rev) && git_object_path(root, cwd, path)
+            } else if let Some((a, b)) = w.split_once("...").or_else(|| w.split_once("..")) {
+                resolves(a) && resolves(b)
+            } else {
+                resolves(w)
+            };
+            if !ok {
+                return false;
+            }
+        }
+        paths.iter().all(|p| {
+            let p = p
+                .strip_prefix(":!")
+                .or_else(|| p.strip_prefix(":^"))
+                .unwrap_or(p);
+            !p.starts_with('-') && !p.starts_with(':') && contained(root, cwd, p)
+        })
     }
 
     /// A range of the run's commits: `a..b` or `a...b`.
@@ -8004,7 +8083,7 @@ fn v2_shell_decides_live_part_by_part() {
     let d = decide(50, "ls -la");
     assert_eq!(
         (d.outcome, d.action_id.as_str(), d.level),
-        (DecisionOutcome::Proceed, "fs.read", 1)
+        (DecisionOutcome::Proceed, "fs.read", 0)
     );
     let d = decide(75, "mkdir sub");
     assert_eq!(

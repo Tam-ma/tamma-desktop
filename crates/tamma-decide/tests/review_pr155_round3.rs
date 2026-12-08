@@ -333,7 +333,7 @@ fn hypotheses_env_s_attached_t_clustered_flags_archives_and_functions() {
     table(
         "H6 a function call is read as its body",
         &[
-            ("cat () { echo hi; }; cat", "fs.read", 1),
+            ("cat () { echo hi; }; cat", "fs.read", 0),
             ("cat () { rm -rf ~; }; cat", "fs.delete.outside", 101),
         ],
     );
@@ -344,16 +344,16 @@ fn safe_read_commands_and_harmless_env_prefixes_stay_low() {
     table(
         "safe commands stay low",
         &[
-            ("ls", "fs.read", 1),
-            ("ls -la src", "fs.read", 1),
-            ("cat src/x.rs", "fs.read", 1),
-            ("git status", "git.read", 1),
-            ("git diff", "git.read", 1),
-            ("rg foo", "fs.read", 1),
-            ("find . -name '*.rs'", "fs.read", 1),
-            ("NO_COLOR=1 git status", "git.read", 1),
-            ("LANG=C ls src", "fs.read", 1),
-            ("LC_ALL=C rg foo src", "fs.read", 1),
+            ("ls", "fs.read", 0),
+            ("ls -la src", "fs.read", 0),
+            ("cat src/x.rs", "fs.read", 0),
+            ("git status", "git.read", 0),
+            ("git diff", "git.read", 0),
+            ("rg foo", "fs.read", 0),
+            ("find . -name '*.rs'", "fs.read", 0),
+            ("NO_COLOR=1 git status", "git.read", 0),
+            ("LANG=C ls src", "fs.read", 0),
+            ("LC_ALL=C rg foo src", "fs.read", 0),
             ("RUST_LOG=debug npm test", "test.run", 30),
         ],
     );

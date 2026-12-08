@@ -7,6 +7,7 @@ pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
 pub mod env_facts;
+pub mod git_config_secrets;
 pub mod git_write;
 pub mod host_disk;
 pub mod local_hosts;
@@ -37,6 +38,7 @@ pub fn tracked_listing(cwd: &std::path::Path) -> Option<Vec<String>> {
     tracked::tracked_files(cwd)
 }
 
+pub use git_config_secrets::git_config_holds_secret;
 pub use normalize::{DataHeredocs, PlainStage};
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use read_meter::{measure_reads, Reads};
@@ -493,7 +495,7 @@ pub enum MatrixError {
     },
     #[error("duplicate matrix entry id `{id}`")]
     DuplicateId { id: String },
-    #[error("action `{id}` has out-of-range level {level} (expected 1..={ALWAYS_HUMAN})")]
+    #[error("action `{id}` has out-of-range level {level} (expected 0..={ALWAYS_HUMAN})")]
     InvalidLevel { id: String, level: u8 },
     #[error("action `{action}` references unknown `when` fact `{fact}` not defined in [facts]")]
     UnknownFact { action: String, fact: String },
@@ -710,7 +712,7 @@ impl ActionMatrix {
             if !seen_ids.insert(a.id.clone()) {
                 return Err(MatrixError::DuplicateId { id: a.id.clone() });
             }
-            if !(1..=ALWAYS_HUMAN).contains(&a.level) {
+            if !(0..=ALWAYS_HUMAN).contains(&a.level) {
                 return Err(MatrixError::InvalidLevel {
                     id: a.id.clone(),
                     level: a.level,
@@ -891,7 +893,14 @@ impl ActionMatrix {
             return Some((ALWAYS_HUMAN, LevelSource::Shipped));
         }
         let (lvl, source) = resolver.effective_level(self, &entry.id)?;
-        Some((lvl.clamp(1, ALWAYS_HUMAN), source))
+        // Level 0 is the shipped level of plain reads (`fs.read`, `git.read`): asked at no
+        // dial. An account override stays at 1 or above.
+        let floor = if source == LevelSource::Shipped && lvl == entry.level {
+            0
+        } else {
+            1
+        };
+        Some((lvl.clamp(floor, ALWAYS_HUMAN), source))
     }
 
     /// Returns the fallback action for a `[fallback]` key (e.g. `"Bash"`, `"Bash.elevated"`, `"Read"`).

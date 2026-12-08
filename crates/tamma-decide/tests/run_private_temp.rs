@@ -100,7 +100,7 @@ fn run_temp_reads_and_writes_are_inside_run_without_expanding_vars_in_direct_too
 
     // Direct Read / Edit tools allow literal resolved scratch_root paths.
     let literal = format!("{scratch}/log.txt");
-    assert_eq!(classify_read(&ctx, &literal), ("fs.read".into(), 1));
+    assert_eq!(classify_read(&ctx, &literal), ("fs.read".into(), 0));
     assert_eq!(classify_edit(&ctx, &literal), ("fs.write".into(), 25));
 
     // Direct non-shell tools NEVER expand $TMPDIR/$TEMP/$TMP (the OS opens them literally as a
@@ -486,7 +486,7 @@ fn literal_tmp_requires_both_sandbox_verified_and_private_tmp_mounted() {
             let (id, level) = classify_read(&sandboxed_mounted, path);
             assert_eq!(
                 (id.as_str(), level),
-                ("fs.read", 1),
+                ("fs.read", 0),
                 "sandboxed_mounted Read {path}"
             );
             let (id, level) = classify_edit(&sandboxed_mounted, path);
@@ -507,7 +507,7 @@ fn literal_tmp_requires_both_sandbox_verified_and_private_tmp_mounted() {
             &sandboxed_mounted,
             "wc -lc /tmp/tabby-red3.txt; grep -n 'failing tests:' /private/tmp/tabby-red3.txt",
         );
-        assert_eq!((id.as_str(), level), ("fs.read", 1));
+        assert_eq!((id.as_str(), level), ("fs.read", 0));
         let (id, level) = classify_bash(&sandboxed_mounted, "rm -rf /tmp/tabby-red3.txt");
         assert_eq!((id.as_str(), level), ("fs.delete.untracked", 50));
 
@@ -576,7 +576,7 @@ fn tmp_traversal_escapes_and_secrets_stay_blocked_even_when_private_tmp_mounted(
     let scratch = f.scratch.display();
     assert_eq!(
         classify_read(&sandboxed, &format!("{scratch}/.env.example")),
-        ("fs.read".into(), 1),
+        ("fs.read".into(), 0),
         "literal .env.example stays ordinary read"
     );
     for pat in [
@@ -741,22 +741,22 @@ fn state_root_carveout_accepts_managed_worktree_only() {
         .with_log_fallbacks(false);
     assert_eq!(
         classify_read(&ev_ctx, ev_file.to_str().unwrap()),
-        ("fs.read".into(), 1),
+        ("fs.read".into(), 0),
         "direct ToolCall::Read on valid managed evidence folder should be fs.read (1)"
     );
     assert_eq!(
         classify_read(&ev_ctx, ev_file_simplified.to_str().unwrap()),
-        ("fs.read".into(), 1),
+        ("fs.read".into(), 0),
         "direct ToolCall::Read via simplified non-verbatim path should match canonicalized evidence read_root"
     );
     assert_eq!(
         classify_bash(&ev_ctx, &format!("cat '{}'", ev_file.display())),
-        ("fs.read".into(), 1),
+        ("fs.read".into(), 0),
         "shell read on valid managed evidence folder should be fs.read (1)"
     );
     assert_eq!(
         classify_bash(&ev_ctx, &format!("cat '{}'", ev_file_simplified.display())),
-        ("fs.read".into(), 1),
+        ("fs.read".into(), 0),
         "shell read via simplified non-verbatim path should match canonicalized evidence read_root"
     );
     assert_eq!(
