@@ -28,6 +28,15 @@
 //!   wrappers in front taken off (`env`, `nohup`, `xargs`, `bash -c`, ...): one the engine
 //!   reads above the dial itself (`ssh host ls` inside a `case`, behind `env`) is a known
 //!   escalation, and goes to the person as always-ask, with no model call.
+//! - An ask the rules hold only because a `cd` in it goes back to the shell session's previous
+//!   folder, which the turn does not know (`cd "$OLDPWD"`, `cd -`; gridcalc v0.1.54 ask 38),
+//!   and which they would run were that folder the one the call starts in: whatever the rules
+//!   alone would do with it (above the dial, always-ask, a guard), it goes to the
+//!   Orchestrator's model ([`RouteRule::Unclear`], [`RouteTo::Judge`]), never straight to the
+//!   person [`tamma_decide::orchestrator::route::unknown_folder_only`]. The model sees the whole call and is told the folder is
+//!   unknown; the engine allows its list only inside a verified sandbox. Where the turn knows
+//!   the folder (the session's previous command left it with a sure `cd`), the rules place the
+//!   `cd` themselves and no model is asked.
 //! - **Always-ask** actions (level 101) go to the person ([`RouteRule::AlwaysAsk`]).
 //! - A shell call that changes the user or the privileges anywhere (`sudo`, `doas`, `su`,
 //!   `pkexec`, `runas`, `run0`, `chroot`, ...; supervisor's ruling) is held by the rules at
@@ -197,6 +206,43 @@ impl AskPolicy for Port<'_> {
 
     fn writes_outside_scratch(&self) -> bool {
         self.policy.writes_outside_scratch(self.root, self.req)
+    }
+
+    fn runs_back_in_start(&self) -> bool {
+        // Only while the session's previous folder is unknown, for a shell call that names it.
+        if self.policy.shell_oldpwd.is_some() || !is_shell(self.req) {
+            return false;
+        }
+        let Some(command) = self.req.input.get("command").and_then(|c| c.as_str()) else {
+            return false;
+        };
+        let Some(start) = self.root else {
+            return false;
+        };
+        if !tamma_decide::orchestrator::shell::names_previous_folder(command) {
+            return false;
+        }
+        let back = ReadPolicy {
+            shell_oldpwd: Some(start.to_path_buf()),
+            ..self.policy.clone()
+        };
+        let (_, audit) = back.decide_with_audit("", "", self.root, self.req);
+        if audit.level > audit.dial || audit.level >= tamma_decide::decision::ALWAYS_HUMAN {
+            return false;
+        }
+        if !audit.escalate && audit.outcome == tamma_decide::decision::DecisionOutcome::Proceed {
+            return true;
+        }
+        // A read-only step's guard the Orchestrator answers itself with an allow.
+        !self.policy.worktree_edits
+            && audit.reason.code() == ReasonCode::OutOfScope
+            && back
+                .read_only_step_answer(self.root, self.req)
+                .is_some_and(OrchestratorAnswer::allows)
+    }
+
+    fn sandbox_verified(&self) -> bool {
+        self.policy.sandbox_verified
     }
 }
 

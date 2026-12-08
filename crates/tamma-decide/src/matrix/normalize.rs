@@ -150,6 +150,18 @@ pub(crate) enum Split {
 
 /// Lexes `command` once: refuses a list with a missing command, then flattens it.
 pub(crate) fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Split {
+    split_from(command, scratch, cwd, None)
+}
+
+/// [`split`], with the shell session's known `$OLDPWD` when the caller knows it
+/// ([`super::MatchContext::oldpwd`]): `$OLDPWD` and `cd -` read as that folder until the line
+/// itself may change directory or set `OLDPWD`.
+pub(crate) fn split_from(
+    command: &str,
+    scratch: Option<&Path>,
+    cwd: Option<&Path>,
+    oldpwd: Option<&Path>,
+) -> Split {
     let command = join_continuations(command);
     if nesting_depth(&command) > MAX_NESTING {
         return Split::Unread(Why::Limit("nesting deeper than 64"));
@@ -164,7 +176,7 @@ pub(crate) fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -
     if let Err(why) = well_formed_checked(&toks) {
         return Split::Unread(why);
     }
-    match flatten_checked(&toks, scratch, cwd) {
+    match flatten_checked(&toks, scratch, cwd, oldpwd) {
         Ok(f) => Split::Parts(f),
         Err(why) => Split::Unread(why),
     }
@@ -214,6 +226,89 @@ pub(crate) fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>)
     }
 }
 
+/// [`flatten`], with the shell session's known `$OLDPWD` ([`split_from`]).
+pub(crate) fn flatten_from(
+    command: &str,
+    scratch: Option<&Path>,
+    cwd: Option<&Path>,
+    oldpwd: Option<&Path>,
+) -> Option<Flat> {
+    match split_from(command, scratch, cwd, oldpwd) {
+        Split::Parts(f) => Some(f),
+        Split::Unread(_) => None,
+    }
+}
+
+/// The shell session's `$OLDPWD` after `command` ran from `start`, given what it was before
+/// (`before`; `None` when unknown), as far as the line itself shows it:
+///
+/// - a line with no change of folder and no assignment to `OLDPWD` or `PWD` leaves it as it was;
+/// - a line whose only change of folder is a `cd` that is its first part, outside any branch,
+///   into a folder that is there and can be entered ([`Flat::sure_cd`]), sets it to `start`, as
+///   the shell does (into `start` itself, it stays `start` only when it was `start`);
+/// - anything else (a `cd` that may not run or may fail, `cd -`, `pushd`, `popd`, a `cd` behind a
+///   wrapper or in a function, a second `cd`, an assignment) leaves it unknown.
+///
+/// What the next command starts with depends on the agent's shell keeping its folder and
+/// variables between calls, which the caller weighs ([`super::MatchContext::oldpwd`]).
+pub fn session_oldpwd_after(
+    command: &str,
+    start: &Path,
+    scratch: Option<&Path>,
+    before: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    let words = command
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '`')
+        })
+        .map(|w| w.trim_matches(['\'', '"']))
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
+    let changes = words
+        .iter()
+        .filter(|w| matches!(w.rsplit('/').next(), Some("cd" | "pushd" | "popd")))
+        .count();
+    let assigns = command.contains("OLDPWD=")
+        || command.contains("PWD=")
+        || command.contains("CDPATH")
+        || words.iter().any(|w| {
+            matches!(
+                *w,
+                "." | "eval" | "source" | "read" | "export" | "declare" | "typeset" | "unset"
+            )
+        });
+    if changes == 0 && !assigns {
+        return before.map(Path::to_path_buf);
+    }
+    if changes != 1 || assigns {
+        return None;
+    }
+    let flat = flatten_from(command, scratch, Some(start), before)?;
+    let same =
+        |a: &Path, b: &Path| tamma_core::paths::simplified(a) == tamma_core::paths::simplified(b);
+    // Into the folder it already is in (`cd "$OLDPWD"` when that is here): whether it runs or
+    // not, `$OLDPWD` stays only when it already named this folder.
+    let first = flat.parts.first().map(|p| p.text.as_str()).unwrap_or("");
+    let mut words = first.split(' ').filter(|w| !w.is_empty());
+    let into_start = words.next() == Some("cd")
+        && words
+            .next()
+            .and_then(literal)
+            .is_some_and(|d| same(Path::new(&d), start))
+        && words.all(|w| matches!(w, ">/dev/null" | "1>/dev/null" | "2>/dev/null" | "2>&1"));
+    if into_start {
+        return before.filter(|b| same(b, start)).map(Path::to_path_buf);
+    }
+    let entered = flat.sure_cd.as_deref().map(Path::new)?;
+    if !entered.is_absolute() {
+        return None;
+    }
+    if same(entered, start) {
+        return before.filter(|b| same(b, start)).map(Path::to_path_buf);
+    }
+    Some(start.to_path_buf())
+}
+
 /// A folder as a shell word may hold it. On Windows `\` becomes `/` (the same path there,
 /// and one the shell reads the same way in every quoting); elsewhere it is unchanged.
 fn shell_spelling(p: &Path) -> String {
@@ -226,16 +321,21 @@ fn shell_spelling(p: &Path) -> String {
 }
 
 fn flatten_toks(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
-    flatten_checked(toks, scratch, cwd).ok()
+    flatten_checked(toks, scratch, cwd, None).ok()
 }
 
-fn flatten_checked(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Result<Flat, Why> {
+fn flatten_checked(
+    toks: &[Tok],
+    scratch: Option<&Path>,
+    cwd: Option<&Path>,
+    oldpwd: Option<&Path>,
+) -> Result<Flat, Why> {
     // A listing (`$(ls …)`, `$(git ls-files …)`) is known only when no part of the script
     // may change what it lists, before it or beside it (a pipeline, a background job): a part
     // read after it that may is found only then, and the script is read again without
     // listings.
-    match flatten_pass(toks, scratch, cwd, false) {
-        (_, true) => flatten_pass(toks, scratch, cwd, true).0,
+    match flatten_pass(toks, scratch, cwd, oldpwd, false) {
+        (_, true) => flatten_pass(toks, scratch, cwd, oldpwd, true).0,
         (first, false) => first,
     }
 }
@@ -246,9 +346,12 @@ fn flatten_pass(
     toks: &[Tok],
     scratch: Option<&Path>,
     cwd: Option<&Path>,
+    oldpwd: Option<&Path>,
     listings_off: bool,
 ) -> (Result<Flat, Why>, bool) {
     let mut st = new_state(scratch, cwd, listings_off);
+    // The session's `$OLDPWD`, when the caller knows it: an absolute folder only.
+    st.oldpwd = oldpwd.filter(|p| p.is_absolute()).map(shell_spelling);
     let r = st.read_all(toks);
     (r, st.listing_invalidated)
 }
@@ -1957,7 +2060,7 @@ fn ansi_c(word: &str, start: usize) -> Option<(String, usize)> {
 fn back_to_oldpwd(text: &str) -> bool {
     let mut words = text.split(' ').filter(|w| !w.is_empty());
     words.next() == Some("cd")
-        && words.next() == Some("-")
+        && matches!(words.next(), Some("-" | "~-"))
         && words.all(|w| matches!(w, ">/dev/null" | "1>/dev/null" | "2>/dev/null" | "2>&1"))
 }
 
@@ -3271,7 +3374,32 @@ impl State {
         // change directory makes it unknown.
         let words: Vec<&str> = text.split(' ').collect();
         let plain_chain = self.cond == self.chain && self.next_and && matches!(sep, ";" | "&&");
-        if let (true, ["cd", dir]) = (plain_chain, words.as_slice()) {
+        // A `cd` into the folder the line is already in (`cd "$OLDPWD" 2>/dev/null` when the
+        // session's previous folder is this one) leaves `$PWD` where it was whether it runs,
+        // succeeds or fails, whatever separates it from the next part. `$OLDPWD` holds only
+        // when it already named this folder.
+        let plain_cd = plain_chain && matches!(words.as_slice(), ["cd", _]);
+        let same_folder = !plain_cd
+            && match words.as_slice() {
+                ["cd", dir, rest @ ..]
+                    if rest.iter().all(|w| {
+                        matches!(*w, ">/dev/null" | "1>/dev/null" | "2>/dev/null" | "2>&1")
+                    }) =>
+                {
+                    let here = self.cwd.as_deref().map(|c| c.trim_end_matches('/'));
+                    literal(dir).is_some_and(|d| {
+                        d.starts_with('/') && here.is_some_and(|h| d.trim_end_matches('/') == h)
+                    })
+                }
+                _ => false,
+            };
+        if same_folder {
+            if self.oldpwd.as_deref().map(|o| o.trim_end_matches('/'))
+                != self.cwd.as_deref().map(|c| c.trim_end_matches('/'))
+            {
+                self.oldpwd = None;
+            }
+        } else if let (true, ["cd", dir]) = (plain_chain, words.as_slice()) {
             let dir = literal(dir).filter(|d| !d.starts_with(['-', '~']) && !d.is_empty());
             let left = self.cwd.clone();
             // With `CDPATH` set a relative name may be found on it (`cd src` enters

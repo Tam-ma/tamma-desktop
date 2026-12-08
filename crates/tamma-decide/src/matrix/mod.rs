@@ -39,7 +39,7 @@ pub fn tracked_listing(cwd: &std::path::Path) -> Option<Vec<String>> {
 }
 
 pub use git_config_secrets::{git_config_entry_holds_secret, git_config_holds_secret};
-pub use normalize::{DataHeredocs, PlainStage};
+pub use normalize::{session_oldpwd_after, DataHeredocs, PlainStage};
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use read_meter::{measure_reads, Reads};
 

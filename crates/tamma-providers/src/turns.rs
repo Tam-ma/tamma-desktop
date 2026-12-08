@@ -547,6 +547,12 @@ struct LiveTurn {
     /// Dropped once the turn finishes, releasing whatever the notifier holds (e.g. the
     /// starting connection's outbound queue).
     notify: Mutex<Option<TurnNotifier>>,
+    /// The agent shell session's `$OLDPWD` as the turn's own shell calls leave it
+    /// ([`tamma_decide::matrix::session_oldpwd_after`]): `None` until the first shell call
+    /// starts (the policy's own `shell_oldpwd` stands until then), then the folder that call's
+    /// sure `cd` left, or `Some(None)` when it is not known. Its own lock, never held with
+    /// `state`.
+    shell_oldpwd: Mutex<Option<Option<std::path::PathBuf>>>,
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`.
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// Effective `CLAUDE_CONFIG_DIR` passed to the child process via `LaunchEnv`.
@@ -993,9 +999,11 @@ impl LiveTurn {
                 .iter()
                 .map(|a| a.action.clone())
                 .collect::<Vec<_>>();
+            // An allow that rests on a folder the turn did not know is this call's alone.
+            let folder_unknown = crate::orchestrator_judge::unknown_folder(ask);
             if let Some(key) = shape
                 .as_ref()
-                .filter(|_| !kept)
+                .filter(|_| !kept && !folder_unknown)
                 .and_then(|s| s.key_for(&named))
             {
                 policy.memory.remember(&NewMemory {
@@ -1203,12 +1211,23 @@ impl LiveTurn {
             claude_dir.is_some() && claude_dir != self.policy.claude_config_dir;
         let session_changed = harness_session_id.is_some()
             && harness_session_id != self.policy.harness_session_id.as_deref();
+        // The shell session's `$OLDPWD`, as the turn's shell calls left it. Taken only inside a
+        // verified sandbox: which folder the agent's shell keeps between calls is the harness's,
+        // and the sandbox keeps every read and write in the run were it another.
+        let shell_oldpwd = self
+            .shell_oldpwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| self.policy.shell_oldpwd.clone())
+            .filter(|_| sandbox_verified);
         if confirmed_checks.is_none()
             && agent_anchor.is_none()
             && !xdg_changed
             && !claude_dir_changed
             && !session_changed
             && sandbox_verified == self.policy.sandbox_verified
+            && shell_oldpwd == self.policy.shell_oldpwd
         {
             std::borrow::Cow::Borrowed(&self.policy)
         } else {
@@ -1223,9 +1242,39 @@ impl LiveTurn {
                     .map(str::to_owned)
                     .or_else(|| self.policy.harness_session_id.clone()),
                 sandbox_verified,
+                shell_oldpwd,
                 ..self.policy.clone()
             })
         }
+    }
+
+    /// A tool call started: when it is a shell command, the session's `$OLDPWD` after it
+    /// ([`tamma_decide::matrix::session_oldpwd_after`]), from where the turn's shell calls start.
+    fn track_shell_folder(&self, name: &str, input: &Value) {
+        if !crate::env_access::SHELL_TOOLS.contains(&name.to_ascii_lowercase().as_str()) {
+            return;
+        }
+        let command = input.get("command").and_then(Value::as_str);
+        let before = self
+            .shell_oldpwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| self.policy.shell_oldpwd.clone());
+        let after = match (command, self.cwd.as_deref()) {
+            (Some(command), Some(start)) => tamma_decide::matrix::session_oldpwd_after(
+                command,
+                start,
+                self.policy.scratch_dir.as_deref(),
+                before.as_deref(),
+            ),
+            // A command Tamma cannot read as text (an argv list) or a turn with no folder.
+            _ => None,
+        };
+        *self
+            .shell_oldpwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(after);
     }
 
     /// The event sink and handler may arrive in either order. Evaluate once outside the
@@ -1774,6 +1823,7 @@ impl TurnEventSink for RegistrySink {
                 tool_set,
             } => {
                 self.turn.policy.checkout_memo.tool_started(call_id, name);
+                self.turn.track_shell_folder(name, input);
                 self.turn.lock().shell.started(call_id, name, input);
                 self.turn.net_watch_start(call_id, name, input);
                 self.turn.act_tool_started(call_id, name, input, *tool_set);
@@ -2661,6 +2711,7 @@ impl ActiveTurnRegistry {
             answering: Mutex::new(()),
             changed: Condvar::new(),
             notify: Mutex::new(notify),
+            shell_oldpwd: Mutex::new(None),
             xdg_config_home: xdg_slot.clone(),
             claude_config_dir: claude_dir_slot.clone(),
             cli: cli_slot.clone(),

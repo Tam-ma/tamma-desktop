@@ -151,6 +151,13 @@ fn cannot_place(ask: &Ask<'_>) -> bool {
     ask.with_shared(tamma_decide::orchestrator::judge::cannot_place)
 }
 
+/// Whether `ask` is held only because a `cd` in it goes back to the shell session's previous
+/// folder, which the turn does not know
+/// ([`tamma_decide::orchestrator::route::unknown_folder_only`]).
+pub(crate) fn unknown_folder(ask: &Ask<'_>) -> bool {
+    ask.with_shared(tamma_decide::orchestrator::route::unknown_folder_only)
+}
+
 /// The call the engine classifies for `host` ([`tamma_decide::orchestrator::judge::host_call`]).
 #[cfg(test)]
 fn host_call(host: &str, sends: bool) -> Option<tamma_decide::orchestrator::judge::Synthetic> {
@@ -199,7 +206,19 @@ pub fn run(
             );
         }
     };
-    if cannot_place(ask) {
+    // Held only because its `cd` goes back to a folder the turn does not know: the rules read
+    // every other word of it, so the model maps it as a whole. Only the verified sandbox, which
+    // keeps every read and write in the run wherever that `cd` lands, lets its list clear it.
+    let folder_unknown = unknown_folder(ask);
+    if folder_unknown && !ask.policy.sandbox_verified {
+        return record(
+            JudgeOutcome::Escalated,
+            None,
+            "the folder the call's `cd` goes back to is not known, and no verified sandbox \
+             confines the call",
+        );
+    }
+    if !folder_unknown && cannot_place(ask) {
         return record(
             JudgeOutcome::UnseeableValue,
             None,
