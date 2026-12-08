@@ -89,6 +89,10 @@ struct World {
 }
 
 async fn world() -> World {
+    world_with(None).await
+}
+
+async fn world_with(decisions: Option<Arc<dyn tamma_decide::DecisionEngine>>) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
     let mut cfg = crate::DaemonConfig::new(root);
@@ -99,6 +103,9 @@ async fn world() -> World {
     cfg.providers.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
     cfg.providers.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
     cfg.workflows.requirements.gate_work = false;
+    if let Some(decisions) = decisions {
+        cfg.workflows.ports.decisions = decisions;
+    }
     tamma_workflows::tutorial::testing::seed_finished(&cfg.workflows.dir).unwrap();
     let hub = Arc::new(
         ProviderHub::open(
@@ -642,4 +649,128 @@ async fn sub_issues_are_filed_once_per_run() {
             "triage-split:triage-run-1:1:1"
         ]
     );
+}
+
+/// An acting Jev that answers the triage size fork with `split`, keeping every state it saw.
+#[derive(Debug, Default)]
+struct SplitJev {
+    states: StdMutex<Vec<String>>,
+}
+
+impl tamma_decide::DecisionEngine for SplitJev {
+    fn decision_module_act_enabled(&self) -> bool {
+        true
+    }
+    fn evaluate(
+        &self,
+        point: &tamma_decide::DecisionPoint,
+        state: &tamma_decide::DecisionState,
+    ) -> tamma_decide::Evaluation {
+        self.states
+            .lock()
+            .unwrap()
+            .push(serde_json::to_string(state).unwrap());
+        let mut e = tamma_decide::RulesEngine.evaluate(point, state);
+        if point.id != tamma_decide::DECISION_MODULE_POINT_ID {
+            return e;
+        }
+        let choice = |c: &str| tamma_decide::Answer::Choice {
+            choice: c.into(),
+            confidence: 0.9,
+            probabilities: std::collections::BTreeMap::from([(c.to_owned(), 0.95)]),
+        };
+        e.engine = "jev".into();
+        e.fallback_reason = None;
+        e.chosen_action = "split".into();
+        e.answers = std::collections::BTreeMap::from([
+            ("escalate".to_owned(), choice("proceed")),
+            ("choice".to_owned(), choice("split")),
+        ]);
+        e
+    }
+}
+
+/// #204: the triage size fork lets Jev choose among small / medium / large / split from
+/// closed facts only; its `split` reaches the draft's receipt and the labels, and nothing the
+/// issue holds is sent to Jev.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_triage_size_fork_lets_jev_split_from_abstract_facts_only() {
+    let jev = Arc::new(SplitJev::default());
+    let w = world_with(Some(jev.clone())).await;
+    w.issues.add(issue("acme/ledger#9", &["bug", HUMAN_LABEL]));
+    for _ in 0..4 {
+        w.account.next_turn_from(answer);
+    }
+    let result = w.run(w.executor("acme/ledger#9")).await;
+    assert_eq!(result["status"], "completed", "{result}");
+
+    let draft = &w.mock.receipts()[3];
+    assert_eq!(draft["triage"]["split"], true, "{draft}");
+    let after = w.issues.issue("acme/ledger#9").unwrap();
+    assert!(
+        after.labels.iter().any(|l| l == "tamma:split"),
+        "{:?}",
+        after.labels
+    );
+    w.assert_nothing_leaked();
+
+    let states = jev.states.lock().unwrap().clone();
+    let fork: Vec<_> = states
+        .iter()
+        .filter(|s| s.contains("\"triage_size\""))
+        .collect();
+    assert_eq!(fork.len(), 1, "{states:?}");
+    for state in &states {
+        for canary in [TITLE_CANARY, BODY_CANARY, "ledger", HUMAN_LABEL, PROJECT] {
+            assert!(!state.contains(canary), "{canary} reached Jev: {state}");
+        }
+    }
+    let fork: serde_json::Value = serde_json::from_str(fork[0]).unwrap();
+    assert_eq!(fork["fork"]["split_proposed"], false);
+    assert_eq!(fork["option_count"], 4);
+}
+
+/// #204: a triage run restarted after it filed sub-issues still keeps the split cap: the size
+/// fork no longer offers `split` (Jev naming it changes nothing), and nothing is filed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_triage_run_keeps_the_split_cap_of_the_size_fork() {
+    let jev = Arc::new(SplitJev::default());
+    let w = world_with(Some(jev.clone())).await;
+    w.issues.add(issue("acme/ledger#31", &["bug"]));
+    let children = reply(
+        json!({"children": [{"title": "Part 0", "body": "a"}, {"title": "Part 1", "body": "b"}]})
+            .to_string(),
+    );
+    w.account.next_turn_from(move |_| children.clone());
+    let first = w.executor("acme/ledger#31");
+    step(&first, "triage-run-31", "split.decompose", Role::Planner);
+    step(&first, "triage-run-31", "split.create", Role::Orchestrator);
+    assert_eq!(w.issues.creates().len(), 2);
+    drop(first);
+
+    // The daemon restarts: a fresh executor with no in-memory triage state.
+    let resumed = w.executor("acme/ledger#31");
+    w.account.next_turn_from(answer);
+    let draft = step(&resumed, "triage-run-31", "decision.draft", Role::Planner);
+    assert_eq!(
+        draft.triage.as_ref().and_then(|t| t.split),
+        Some(false),
+        "{draft:?}"
+    );
+    let states = jev.states.lock().unwrap().clone();
+    let fork: Vec<serde_json::Value> = states
+        .iter()
+        .filter(|s| s.contains("\"triage_size\""))
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(fork.len(), 1, "{states:?}");
+    assert_eq!(fork[0]["option_count"], 3, "split is not offered");
+    let created = step(
+        &resumed,
+        "triage-run-31",
+        "split.create",
+        Role::Orchestrator,
+    );
+    assert_eq!(created.triage.as_ref().and_then(|t| t.child_count), Some(2));
+    assert_eq!(w.issues.creates().len(), 2, "nothing filed twice");
 }

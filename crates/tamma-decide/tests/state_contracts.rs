@@ -110,6 +110,10 @@ fn each_decision_kind_offers_the_documented_choices_in_restrictiveness_order() {
             HelpRequest => &[],
             Completion => &["done", "not_finished"],
             PeerRequest => &["accept", "deny"],
+            // The workflow forks (#204) rank alike; see `tests/workflow_forks.rs`.
+            TriageSize | FailureRecovery | ReviewResult | VerifyRepair | NotificationLevel => {
+                unreachable!("not listed above")
+            }
         };
         let choices = ChoiceSet::for_kind(kind);
         assert_eq!(choices.kind, kind);

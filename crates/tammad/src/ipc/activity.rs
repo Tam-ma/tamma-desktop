@@ -723,7 +723,10 @@ fn safe_action_label(action_id: Option<&str>) -> String {
         id if id.starts_with("doc.accept.") || id.starts_with("document-type:") => {
             "Accept a document".into()
         }
-        _ => "An action".into(),
+        other => tamma_decide::decision::WorkflowFork::ALL
+            .into_iter()
+            .find(|f| f.action_id() == other)
+            .map_or_else(|| "An action".into(), |f| f.label().into()),
     }
 }
 
@@ -796,7 +799,10 @@ fn choice_label(choice: Option<&str>) -> Option<String> {
         "done" => "Done",
         "not_finished" => "Not finished",
         "escalate" => "Ask you",
-        _ => "Chosen option",
+        other => match tamma_decide::decision::fork_choice_label(other) {
+            "Option" => "Chosen option",
+            label => label,
+        },
     };
     Some(label.into())
 }
@@ -874,6 +880,7 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
             "Tamma's rules allowed it for the agent once its model named what the command does"
                 .into()
         }
+        Some(ReasonCode::ForkRule) => "the run took the step its normal rule takes".into(),
         None => "the reason was not recorded.".into(),
     }
 }

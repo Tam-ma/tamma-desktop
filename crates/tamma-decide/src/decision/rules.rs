@@ -50,6 +50,17 @@ impl Decider for RulesDecider {
                 DecisionReason::new(ReasonCode::CompletionNeedsVerification),
             ),
             DecisionKind::PeerRequest => (ChoiceId::accept(), DecisionReason::within_dial(dial)),
+            // A workflow fork always names its rule's step as the baseline hint; without one
+            // there is no step to take automatically.
+            DecisionKind::TriageSize
+            | DecisionKind::FailureRecovery
+            | DecisionKind::ReviewResult
+            | DecisionKind::VerifyRepair
+            | DecisionKind::NotificationLevel => {
+                return DeciderOutcome::Escalate {
+                    reason: DecisionReason::new(ReasonCode::NoLegalChoice),
+                };
+            }
         };
 
         if req.choices.contains(&choice) {
