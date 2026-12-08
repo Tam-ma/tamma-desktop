@@ -551,10 +551,12 @@ impl CommandExecutor for StoreExecutor {
 struct PendingPeerPair {
     keys: tamma_saqr::keys::DeviceKeys,
     remote_host_id: String,
-    remote_noise_public: [u8; 32],
+    /// The other computer's host keys, verified against the pairing link's pins.
+    remote_host_keys: tamma_saqr::keys::VerifiedHostKeys,
     route: String,
-    /// The other computer's relay mailbox handle (thumbprint of its verified signing key).
-    relay_handle: String,
+    /// This computer's half of the two-way completion exchange (public data only), sent in the
+    /// first session (issue #288).
+    offer: Value,
     sas: String,
     expires_at: u64,
 }
@@ -1191,7 +1193,7 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
     let route = pick_peer_route(&qr, explicit_route.as_deref())?;
 
     let host_for_owner = host.clone();
-    let (local_host_id, local_owner) = pairing_task(move || {
+    let (local_host_id, local_owner, offer) = pairing_task(move || {
         let rt = host_for_owner.runtime()?;
         let owner = host_for_owner.sync_owner(&rt);
         let Some(owner) = owner else {
@@ -1200,7 +1202,7 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
                 "Sign in before pairing another computer.",
             ));
         };
-        Ok((rt.host_id()?, owner))
+        Ok((rt.host_id()?, owner, rt.peer_pairing_offer()?))
     })
     .await?;
 
@@ -1307,9 +1309,9 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
             PendingPeerPair {
                 keys: peer_keys,
                 remote_host_id: remote_host_id.clone(),
-                remote_noise_public: verified_keys.noise,
+                remote_host_keys: verified_keys,
                 route: route.clone(),
-                relay_handle: tamma_saqr::dpop::jwk_thumbprint(&verified_keys.signing),
+                offer,
                 sas: sas.clone(),
                 expires_at,
             },
@@ -1351,18 +1353,7 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
         .map(str::to_owned);
     let now = tamma_saqr::util::now_ms();
 
-    let (
-        m1,
-        pending_sess,
-        route,
-        device_id,
-        jkt,
-        signing_pub,
-        noise_pub,
-        remote_host_id,
-        relay_handle,
-        relay_seed,
-    ) = {
+    let (m1, pending_sess, route) = {
         let mut map = host
             .pending_peer_pairs
             .lock()
@@ -1389,26 +1380,17 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
             )
             .with_data(json!({"code": tamma_saqr::codes::SAS_MISMATCH})));
         }
-        let (m1, pending_sess) = tamma_saqr::client::open_session(
+        // The first session carries this computer's half of the two-way exchange; the other
+        // computer answers with its half in the grant.
+        let (m1, pending_sess) = tamma_saqr::client::open_pairing_session(
             &p.keys,
             &p.remote_host_id,
-            p.remote_noise_public,
+            p.remote_host_keys.noise,
             now,
-            None,
+            &p.offer,
         )
         .map_err(rpc_error)?;
-        (
-            m1,
-            pending_sess,
-            p.route.clone(),
-            p.keys.device_id.clone(),
-            p.keys.jkt(),
-            tamma_saqr::util::b64url(&p.keys.signing_public()),
-            tamma_saqr::util::b64url(&p.keys.noise_public()),
-            p.remote_host_id.clone(),
-            p.relay_handle.clone(),
-            p.keys.signing_seed(),
-        )
+        (m1, pending_sess, p.route.clone())
     };
 
     let m2 = match gateway_rpc_ws(&route, 3, &m1, PEER_ACK_TIMEOUT)
@@ -1443,37 +1425,48 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
     };
 
     let session = pending_sess.finish(&m2).map_err(rpc_error)?;
-    let secret = *session.envelope_secret();
-    let generation = session.generation;
-    let envelope_epoch = u64::from(session.envelope_epoch);
+    // Taken out while this computer writes its row; put back if that fails, so finishing
+    // again opens a new session (the other computer answers a repeated offer the same way).
+    let pending = host
+        .pending_peer_pairs
+        .lock()
+        .map_err(|_| RpcError::new(ErrorCode::Internal, "saqr lock poisoned"))?
+        .remove(&pairing_id)
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                "This pairing attempt was not found or already finished.",
+            )
+            .with_data(json!({"code": tamma_saqr::codes::REQUEST_UNKNOWN}))
+        })?;
     let label = custom_label.unwrap_or_else(|| "Paired computer".to_owned());
 
     let host_for_reg = host.clone();
-    let registered = pairing_task(move || {
-        let rt = host_for_reg.runtime()?;
-        let _ = host_for_reg.sync_owner(&rt);
-        rt.register_outbound_desktop_peer(&tamma_saqr::OutboundDesktopPeer {
-            device_id: &device_id,
-            label: &label,
-            platform: current_platform(),
-            jkt: &jkt,
-            signing_public: &signing_pub,
-            noise_public: &noise_pub,
-            remote_host_id: &remote_host_id,
-            peer_route: &route,
-            generation,
-            envelope_epoch,
-            envelope_secret: &secret,
-            relay_handle: Some(&relay_handle),
-            relay_signing_seed: Some(&relay_seed),
-        })
+    let (pending, registered) = tokio::task::spawn_blocking(move || {
+        let registered = host_for_reg.runtime().and_then(|rt| {
+            let _ = host_for_reg.sync_owner(&rt);
+            rt.register_outbound_desktop_peer(&tamma_saqr::OutboundDesktopPeer {
+                local_keys: &pending.keys,
+                label: &label,
+                platform: current_platform(),
+                remote_host_keys: pending.remote_host_keys,
+                peer_route: &pending.route,
+                session: &session,
+            })
+        });
+        (pending, registered)
     })
-    .await?;
-
-    if let Ok(mut map) = host.pending_peer_pairs.lock() {
-        map.remove(&pairing_id);
+    .await
+    .map_err(|_| RpcError::new(ErrorCode::Internal, "saqr task failed"))?;
+    match registered {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if let Ok(mut map) = host.pending_peer_pairs.lock() {
+                map.insert(pairing_id, pending);
+            }
+            Err(rpc_error(e))
+        }
     }
-    Ok(registered)
 }
 
 pub(crate) async fn dispatch(

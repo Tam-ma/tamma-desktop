@@ -208,50 +208,6 @@ pub struct VerifiedPeerDevice {
     pub online: bool,
 }
 
-/// Parameters for registering a remote desktop computer after this computer completes
-/// SAS-verified pairing and receives a Noise IK session grant from that computer.
-#[derive(Clone, Copy)]
-pub struct OutboundDesktopPeer<'a> {
-    pub device_id: &'a str,
-    pub label: &'a str,
-    pub platform: &'a str,
-    pub jkt: &'a str,
-    pub signing_public: &'a str,
-    pub noise_public: &'a str,
-    pub remote_host_id: &'a str,
-    pub peer_route: &'a str,
-    pub generation: u64,
-    pub envelope_epoch: u64,
-    pub envelope_secret: &'a [u8; 32],
-    /// The remote computer's relay mailbox handle (RFC 7638 thumbprint of its verified signing
-    /// key), used to reach it through the relay as this paired device.
-    pub relay_handle: Option<&'a str>,
-    /// This computer's DPoP signing seed for the paired device identity; stored wrapped so the
-    /// relay can authenticate this computer as that device.
-    pub relay_signing_seed: Option<&'a [u8; 32]>,
-}
-
-impl std::fmt::Debug for OutboundDesktopPeer<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OutboundDesktopPeer")
-            .field("device_id", &self.device_id)
-            .field("label", &self.label)
-            .field("platform", &self.platform)
-            .field("jkt", &self.jkt)
-            .field("remote_host_id", &self.remote_host_id)
-            .field("peer_route", &self.peer_route)
-            .field("generation", &self.generation)
-            .field("envelope_epoch", &self.envelope_epoch)
-            .field("envelope_secret", &"<redacted>")
-            .field("relay_handle", &self.relay_handle)
-            .field(
-                "relay_signing_seed",
-                &self.relay_signing_seed.map(|_| "<redacted>"),
-            )
-            .finish()
-    }
-}
-
 /// What a sender needs to reach a paired desktop peer through the relay as its paired device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRelayTarget {
@@ -755,127 +711,6 @@ impl Saqr {
     /// The currently set signed-in account subject digest, if any.
     pub fn owner_subject(&self) -> Option<String> {
         self.owner_subject.read().ok().and_then(|s| s.clone())
-    }
-
-    /// Registers a remote desktop peer on the initiating computer after SAS-confirmed pairing
-    /// and a Noise IK session grant returned `(generation, envelope_epoch, envelope_secret)`.
-    ///
-    /// Trust comes from the signed-in host account (`owner_subject`), the 4-character SAS code
-    /// confirmed on both screens, and Desktop-session gating in `tammad`.
-    pub fn register_outbound_desktop_peer(&self, peer: &OutboundDesktopPeer<'_>) -> Result<Value> {
-        let Some(local_owner) = self.owner_subject() else {
-            return Err(SaqrError::unauthenticated(
-                codes::SIGN_IN_REQUIRED,
-                "sign in before pairing another computer",
-            ));
-        };
-        if !is_handle(peer.device_id, 8, 128) || !is_handle(peer.remote_host_id, 4, 128) {
-            return Err(bad_params("desktop peer identifiers are malformed"));
-        }
-        let label = clean_label(peer.label)?;
-        let platform = clean_platform(peer.platform)?;
-        let route = validate_peer_route(peer.peer_route)?;
-        let now = self.now();
-        let mut conn = self.db()?;
-        let tx = conn.transaction()?;
-        tx.execute(
-            &format!(
-                "INSERT INTO devices ({DEVICE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, NULL, ?8, ?9, 1, 0, 'desktop', ?10, ?11, ?12)
-                 ON CONFLICT (device_id) DO UPDATE SET label = excluded.label, platform = excluded.platform, jkt = excluded.jkt,
-                   signing_public = excluded.signing_public, noise_public = excluded.noise_public, generation = excluded.generation,
-                   status = 'active', approved_at = excluded.approved_at, revoked_at = NULL, last_seen_at = excluded.last_seen_at,
-                   envelope_epoch = excluded.envelope_epoch, push_enabled = 1, repair_required = 0, device_kind = 'desktop',
-                   remote_host_id = excluded.remote_host_id, account_subject = excluded.account_subject,
-                   peer_route = excluded.peer_route"
-            ),
-            params![
-                peer.device_id,
-                label,
-                platform,
-                peer.jkt,
-                peer.signing_public,
-                peer.noise_public,
-                i64_of(peer.generation),
-                i64_of(now),
-                i64_of(peer.envelope_epoch),
-                peer.remote_host_id,
-                local_owner,
-                route,
-            ],
-        )?;
-        tx.execute(
-            "UPDATE envelope_keys SET retire_after = ?2 WHERE device_id = ?1 AND epoch != ?3 AND retire_after IS NULL",
-            params![
-                peer.device_id,
-                i64_of(now + sealed::MAX_ENVELOPE_TTL_MS),
-                i64_of(peer.envelope_epoch)
-            ],
-        )?;
-        let wrapped = self.root.wrap(
-            &ctx_envelope(peer.device_id, peer.envelope_epoch),
-            peer.envelope_secret.as_slice(),
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO envelope_keys (device_id, epoch, wrapped_secret, created_at, retire_after) VALUES (?1, ?2, ?3, ?4, NULL)",
-            params![
-                peer.device_id,
-                i64_of(peer.envelope_epoch),
-                wrapped,
-                i64_of(now)
-            ],
-        )?;
-        let relay_handle = peer
-            .relay_handle
-            .filter(|h| is_handle(h, 16, 128))
-            .map(str::to_owned);
-        let relay_key = match (relay_handle.as_ref(), peer.relay_signing_seed) {
-            (Some(_), Some(seed)) => Some(
-                self.root
-                    .wrap(&ctx_peer_relay(peer.device_id), seed.as_slice())?,
-            ),
-            _ => None,
-        };
-        tx.execute(
-            "UPDATE devices SET peer_relay_handle = ?2, peer_relay_key = ?3 WHERE device_id = ?1",
-            params![
-                peer.device_id,
-                relay_key.as_ref().and(relay_handle.as_deref()),
-                relay_key
-            ],
-        )?;
-        let noise_fp = b64url_decode(peer.noise_public)
-            .map(|k| fingerprint(&k))
-            .unwrap_or_default();
-        emit(
-            &tx,
-            "DEVICE.PAIRING.APPROVED",
-            json!({
-                "device_id": peer.device_id,
-                "status": "active",
-                "label": label,
-                "platform": platform,
-                "deviceKind": "desktop",
-                "jkt": peer.jkt,
-                "noiseFingerprint": noise_fp,
-                "generation": peer.generation,
-                "approvedAt": now,
-            }),
-            Some(peer.device_id),
-        )?;
-        tx.commit()?;
-        drop(conn);
-        let _ = self.flush();
-        Ok(json!({
-            "deviceId": peer.device_id,
-            "label": label,
-            "platform": platform,
-            "deviceKind": "desktop",
-            "remoteHostId": peer.remote_host_id,
-            "peerRoute": route,
-            "generation": peer.generation,
-            "envelopeEpoch": peer.envelope_epoch,
-            "status": "active",
-        }))
     }
 
     /// The relay mailbox of a paired same-user desktop peer, when this computer saved the keys
@@ -1993,7 +1828,8 @@ impl Saqr {
                    status = 'active', approved_at = excluded.approved_at, revoked_at = NULL, envelope_epoch = excluded.envelope_epoch,
                    push_enabled = 1, repair_required = 0, device_kind = excluded.device_kind,
                    remote_host_id = excluded.remote_host_id, account_subject = excluded.account_subject,
-                   peer_route = excluded.peer_route"
+                   peer_route = excluded.peer_route, remote_signing_public = NULL, remote_noise_public = NULL,
+                   brain_device_id = NULL, peer_relay_handle = NULL, peer_relay_key = NULL, local_noise_key = NULL"
             ),
             params![device_id, label, platform, jkt, signing_public, noise_public, i64_of(generation), i64_of(now), i64_of(epoch), device_kind, remote_host_id, approved_subject, peer_route],
         )?;
@@ -2273,6 +2109,12 @@ impl Saqr {
                     "the device generation changed; reconnect",
                 ));
             }
+            // Issue #288: the first session of a computer pairing carries the two-way
+            // completion exchange. Authenticated by the SAS-approved device key above.
+            let reciprocal = match v.get("reciprocal") {
+                Some(offer) => Some(self.accept_reciprocal(&conn, &current, offer, now)?),
+                None => None,
+            };
             let secret = self.envelope_secret(&conn, device_id, current.envelope_epoch, now)?;
             conn.execute(
                 "UPDATE devices SET last_seen_at = ?2 WHERE device_id = ?1",
@@ -2284,12 +2126,13 @@ impl Saqr {
                 json!({"device_id": device_id, "status": "active", "generation": device.generation, "lastSessionAt": now}),
                 Some(device_id),
             )?;
-            secret
+            (secret, reciprocal)
         };
+        let (secret, reciprocal) = secret;
         let session_id = random_id::<16>();
         let binding_nonce = random_id::<16>();
         let route_generation = self.mem()?.routes.generation();
-        let grant = json!({
+        let mut grant = json!({
             "t": "session.ok",
             "sessionId": session_id,
             "generation": device.generation,
@@ -2298,6 +2141,9 @@ impl Saqr {
             "envelope": {"epoch": device.envelope_epoch, "secret": b64url(secret.as_slice())},
             "resume": resume,
         });
+        if let Some(reciprocal) = reciprocal {
+            grant["reciprocal"] = reciprocal;
+        }
         let grant_bytes = Zeroizing::new(serde_json::to_vec(&grant).unwrap_or_default());
         let (m2, transport) = responder.write_message2(&grant_bytes)?;
         let ath = ath_for(&transport.handshake_hash());
@@ -2880,7 +2726,7 @@ impl Saqr {
             [device_id],
         )?;
         tx.execute(
-            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL WHERE device_id = ?1",
+            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL, local_noise_key = NULL WHERE device_id = ?1",
             [device_id],
         )?;
         tx.execute(
@@ -3072,7 +2918,7 @@ impl Saqr {
         // Relay device keys were wrapped with the old root and paired against the old keys;
         // every peer must be paired again to use the relay.
         tx.execute(
-            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL",
+            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL, local_noise_key = NULL",
             [],
         )?;
         let in_registry = |d: &DeviceRow| {
@@ -3351,6 +3197,9 @@ mod digest_tests {
         );
     }
 }
+
+mod two_way;
+pub use two_way::OutboundDesktopPeer;
 
 #[cfg(test)]
 mod storage_failure_tests;
