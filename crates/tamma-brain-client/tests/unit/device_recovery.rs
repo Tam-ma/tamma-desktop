@@ -3,7 +3,10 @@ use super::*;
 #[test]
 fn session_generation_still_prevents_a_stale_write_after_an_interruption() -> BrainResult<()> {
     let dir = tempfile::tempdir()?;
-    let store = SessionStore::new(dir.path());
+    let store = SessionStore::new(
+        dir.path(),
+        Arc::new(crate::seat_vault::MemorySeatVault::new()),
+    );
     let old = store.generation();
     store.save("https://fixture.invalid", "h.fixture.s")?;
     crate::interrupt_lock_owner(|| {

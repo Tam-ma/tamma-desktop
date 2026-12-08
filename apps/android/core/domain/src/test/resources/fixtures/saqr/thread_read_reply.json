@@ -66,6 +66,7 @@
     "generation": 1,
     "kind": "interactive",
     "last_error": null,
+    "last_error_code": null,
     "model_id": "<model_id>",
     "panel_id": null,
     "parent_thread_id": null,

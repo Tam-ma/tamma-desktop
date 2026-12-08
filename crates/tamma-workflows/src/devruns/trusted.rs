@@ -6,14 +6,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use super::runner_report::{self, Status};
 use super::store::RunCounts;
 use crate::ports::CommandOutcome;
 use crate::requirements::stages::sha256_hex;
 
-/// Reads a test runner's summary. Knows cargo/libtest, jest, vitest, pytest, mocha, dotnet
-/// test, JUnit-style, go test and `node --test` (spec and TAP) summaries; `total`/`failed`
-/// stay `None` when none matches. Node's summary is read last, so it never outranks another
-/// runner's.
+/// A run's counts. From the runner's own report when the run has one
+/// ([`runner_report::usable_report`]): every test it names, and the failed ones. Otherwise
+/// (the heuristic) from the runner's printed summary: cargo/libtest, jest, vitest, pytest,
+/// mocha, dotnet test, JUnit-style, go test and `node --test` (spec and TAP) summaries;
+/// `total`/`failed` stay `None` when none matches. Node's summary is read last, so it never
+/// outranks another runner's. `source` says which one was read.
 pub fn parse_counts(outcome: &CommandOutcome) -> RunCounts {
     let text = outcome.full_text();
     let mut counts = RunCounts {
@@ -22,7 +25,13 @@ pub fn parse_counts(outcome: &CommandOutcome) -> RunCounts {
         failed: None,
         compile_error: compile_error(text),
         missing_code: missing_code(text),
+        source: Some(runner_report::source_of(outcome).0.to_owned()),
     };
+    if let Some(r) = runner_report::usable_report(outcome) {
+        counts.total = Some(r.total());
+        counts.failed = Some(r.count(Status::Failed));
+        return counts;
+    }
     match summary_of(text) {
         Summary::Other { total, failed } => {
             counts.total = total;
@@ -341,9 +350,13 @@ fn node_summary(text: &str) -> Option<NodeSummary> {
     })
 }
 
-/// Every test a run names, passing or failing, for the runners that print each test they ran
-/// (`node --test`, `cargo test`). Empty for the others.
+/// Every test a run names, passing, failing or skipped: from the runner's report when the run
+/// has one, else for the runners that print each test they ran (`node --test`, `cargo test`).
+/// Empty for the others.
 pub fn ran_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
+    if let Some(r) = runner_report::usable_report(outcome) {
+        return r.names(None);
+    }
     let text = outcome.full_text();
     if let Summary::Node(summary) = summary_of(text) {
         return node_results(text, &summary).ran;
@@ -359,9 +372,12 @@ pub fn ran_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
         .collect()
 }
 
-/// The tests a run names as skipped, ignored or to do (`node --test`, `cargo test`): they ran
-/// nothing, so they never pass or fail.
+/// The tests a run names as skipped, ignored or to do (the runner's report, else `node --test`
+/// and `cargo test` output): they ran nothing, so they never pass or fail.
 pub fn skipped_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
+    if let Some(r) = runner_report::usable_report(outcome) {
+        return r.names(Some(Status::Skipped));
+    }
     let text = outcome.full_text();
     if let Summary::Node(summary) = summary_of(text) {
         return node_results(text, &summary).skipped;
@@ -593,10 +609,14 @@ fn number_in_parens(line: &str) -> Option<u32> {
     line[open + 1..close].trim().parse().ok()
 }
 
-/// The failing tests a run names (cargo/libtest, go, pytest, jest, vitest, node, dotnet).
+/// The failing tests a run names: the runner's report's when the run has one, else read from
+/// the output (cargo/libtest, go, pytest, jest, vitest, node, dotnet).
 /// Empty when it names none; compare the size with the run's failed count to know the list
 /// is complete.
 pub fn failing_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
+    if let Some(r) = runner_report::usable_report(outcome) {
+        return r.names(Some(Status::Failed));
+    }
     let text = outcome.full_text();
     if let Summary::Node(summary) = summary_of(text) {
         return node_results(text, &summary).failing;
@@ -1106,18 +1126,20 @@ pub const MAX_MEASURED_NAMES: usize = 200;
 pub const MAX_MEASURED_TAIL_BYTES: usize = 8 * 1024;
 
 /// What Tamma read from one of its own test runs, as the run's data keeps it: the failing and
-/// passing tests by name and count, where the names came from (`runner_report`: the
-/// runner's own summary and per-test results; `parsed_output`: lines read from its output),
-/// and the end of the output, redacted for secrets, with paths under `root` made relative.
+/// passing tests by name and count, where they came from (`source`: `report`, the runner's
+/// machine-readable report, with `runner` naming it; `heuristic`, lines read from its output),
+/// the skipped tests, and the end of the output, redacted for secrets, with paths under `root`
+/// made relative.
 pub fn measured_inputs(outcome: &CommandOutcome, root: &Path) -> serde_json::Value {
     let counts = parse_counts(outcome);
     let failing = failing_tests(outcome);
     let ran = ran_tests(outcome);
-    let passing: Vec<&String> = ran.iter().filter(|n| !failing.contains(*n)).collect();
-    let source = match summary_of(outcome.full_text()) {
-        Summary::Node(_) => "runner_report",
-        _ => "parsed_output",
-    };
+    let skipped = skipped_tests(outcome);
+    let passing: Vec<&String> = ran
+        .iter()
+        .filter(|n| !failing.contains(*n) && !skipped.contains(*n))
+        .collect();
+    let (source, runner) = runner_report::source_of(outcome);
     let first = |names: Vec<&String>| -> Vec<String> {
         names
             .into_iter()
@@ -1127,12 +1149,15 @@ pub fn measured_inputs(outcome: &CommandOutcome, root: &Path) -> serde_json::Val
     };
     serde_json::json!({
         "source": source,
+        "runner": runner,
         "total": counts.total,
         "failedCount": counts.failed,
         "failing": first(failing.iter().collect()),
         "failingNamed": failing.len(),
         "passing": first(passing.clone()),
         "passingNamed": passing.len(),
+        "skipped": first(skipped.iter().collect()),
+        "skippedNamed": skipped.len(),
         "exitCode": outcome.exit_code,
         "timedOut": outcome.timed_out,
         "tail": measured_tail(outcome.full_text(), root),
@@ -1145,10 +1170,12 @@ pub fn measured_counts(inputs: &serde_json::Value) -> serde_json::Value {
     let mut counts = serde_json::Map::new();
     for key in [
         "source",
+        "runner",
         "total",
         "failedCount",
         "failingNamed",
         "passingNamed",
+        "skippedNamed",
         "exitCode",
         "timedOut",
     ] {
@@ -1429,11 +1456,23 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
         let existing = declared_tests(inp.before_text);
         let ran_before =
             |n: &str| inp.baseline_ran.is_some_and(|r| r.contains(n)) || named_in(n, &existing);
-        let undeclared: Vec<String> = new
+        // Both runs read from the runner's report: it lists every test each run had, so a
+        // newly failing test is an old one exactly when the run before red reported it.
+        let from_reports = [inp.baseline, inp.after]
             .iter()
-            .filter(|n| !(named_in(n, &declared) && !ran_before(n)))
-            .map(|n| (*n).clone())
-            .collect();
+            .all(|c| c.source.as_deref() == Some(runner_report::REPORT));
+        let undeclared: Vec<String> = match inp.baseline_ran.filter(|_| from_reports) {
+            Some(ran) => new
+                .iter()
+                .filter(|n| ran.contains(n.as_str()))
+                .map(|n| (*n).clone())
+                .collect(),
+            None => new
+                .iter()
+                .filter(|n| !(named_in(n, &declared) && !ran_before(n)))
+                .map(|n| (*n).clone())
+                .collect(),
+        };
         // Old tests that fail at baseline too: the environment's, not red's.
         let mut environment: BTreeSet<&str> = BTreeSet::new();
         if !undeclared.is_empty() {
@@ -1540,6 +1579,34 @@ fn declared_on_a_live_line(text: &str, name: &str) -> bool {
             .any(|c| t.starts_with(c) && !t.starts_with("#["));
         !comment && declared_tests(line).names.contains(name)
     })
+}
+
+/// The new tests that already pass after red, by the runner's reports: every test red's run
+/// reports passing (not failing, not skipped) that the run before red did not report, guards
+/// the plan marks left out. `None` unless both runs were read from a report (then
+/// [`passing_new_tests`] reads red's added lines instead).
+pub fn report_passing_new(
+    after: &CommandOutcome,
+    baseline: &RunCounts,
+    baseline_ran: Option<&BTreeSet<String>>,
+    guards: &BTreeSet<String>,
+) -> Option<Vec<String>> {
+    let report = runner_report::usable_report(after)?;
+    if baseline.source.as_deref() != Some(runner_report::REPORT) {
+        return None;
+    }
+    let before = baseline_ran?;
+    let marked = Declared {
+        names: guards.clone(),
+        templates: BTreeSet::new(),
+    };
+    Some(
+        report
+            .names(Some(Status::Passed))
+            .into_iter()
+            .filter(|n| !before.contains(n) && !marked.exact(n))
+            .collect(),
+    )
 }
 
 pub fn passing_new_tests(inp: &RedInput) -> Vec<String> {
@@ -4163,6 +4230,7 @@ mod tests {
             timed_out: false,
             output_tail: text.into(),
             full_output: None,
+            report: None,
         }
     }
 
@@ -4493,6 +4561,7 @@ mod tests {
             failed,
             compile_error,
             missing_code: false,
+            source: None,
         }
     }
 

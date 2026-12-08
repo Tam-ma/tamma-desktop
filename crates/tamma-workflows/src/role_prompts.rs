@@ -288,6 +288,7 @@ mod tests {
             checks: None,
             open_review: None,
             env_facts: None,
+            person_notes: Vec::new(),
         }
         .render_prompt()
     }

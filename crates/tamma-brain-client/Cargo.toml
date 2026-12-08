@@ -31,6 +31,10 @@ tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# `O_NOFOLLOW` for reading and wiping the legacy secret files.
+libc = "0.2"
+
 [dev-dependencies]
 # Integration tests use the loopback mock Brain.
 tamma-brain-client = { path = ".", features = ["mock"] }

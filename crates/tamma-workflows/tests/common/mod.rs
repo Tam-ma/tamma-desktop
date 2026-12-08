@@ -406,10 +406,24 @@ pub fn scripted_hub(
     Arc<tamma_providers::ProviderHub>,
     Arc<Mutex<Vec<tamma_providers::ProviderEvent>>>,
 ) {
+    let (hub, events, _) = scripted_hub_with_factory(dir);
+    (hub, events)
+}
+
+/// [`scripted_hub`], with the scripted factory behind account `a` (to script its turns).
+#[allow(dead_code)]
+pub fn scripted_hub_with_factory(
+    dir: &Path,
+) -> (
+    Arc<tamma_providers::ProviderHub>,
+    Arc<Mutex<Vec<tamma_providers::ProviderEvent>>>,
+    Arc<tamma_providers::drivers::ScriptedFactory>,
+) {
     let events: Arc<Mutex<Vec<tamma_providers::ProviderEvent>>> = Arc::default();
     let sink = events.clone();
+    let factory = tamma_providers::drivers::ScriptedFactory::new();
     let mut config = tamma_providers::HubConfig::new(dir.join("providers"));
-    config.factory = tamma_providers::drivers::ScriptedFactory::new();
+    config.factory = factory.clone();
     config.clock = Arc::new(tamma_providers::clock::SystemClock);
     config.ambient =
         tamma_providers::AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
@@ -436,7 +450,7 @@ pub fn scripted_hub(
         }})))
         .unwrap();
     }
-    (hub, events)
+    (hub, events, factory)
 }
 
 /// The roles and steps the hub recorded turns for, in order.

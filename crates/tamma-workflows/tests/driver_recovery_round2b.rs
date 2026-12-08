@@ -651,6 +651,7 @@ fn a_coding_step_keeps_the_measured_test_report_and_counts_only_new_tests_in_an_
                 timed_out: false,
                 output_tail: self.output.into(),
                 full_output: None,
+                report: None,
             }
         }
     }
@@ -803,6 +804,7 @@ fn a_pre_upgrade_run_that_red_measures_again_records_the_current_hash() {
                     "error[E0425]: cannot find function `cents` in this scope\n --> src/lib.rs:4:18"
                         .into(),
                 full_output: None,
+                report: None,
             }
         }
     }

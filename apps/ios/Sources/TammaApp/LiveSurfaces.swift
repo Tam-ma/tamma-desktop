@@ -42,6 +42,7 @@ extension CompanionConnection {
                         thread.workflowId = row["root_workflow_id"] as? String
                         thread.branch = row["branch"] as? String
                         thread.workState = row["work_state"] as? String
+                        thread.lastErrorCode = row["last_error_code"] as? String
                         return thread
                     })
                 case "workflow.list":
@@ -130,14 +131,18 @@ extension CompanionConnection {
                 return message
             }
             var transcript = messages + replies
-            if let threadRow = detail["thread"] as? Row, threadRow["work_state"] as? String == "failed" {
+            if let threadRow = detail["thread"] as? Row,
+               let issue = CompanionIssue.threadIssue(
+                   workState: threadRow["work_state"] as? String,
+                   code: threadRow["last_error_code"] as? String ?? (threadRow["last_error_code"] as? Int).map(String.init),
+                   reason: threadRow["last_error"] as? String) {
                 let attempt = (detail["attempts"] as? [Row])?.last
                 let start = date(["created_at": attempt?["started_at"] as Any])
                 let end = date(["created_at": attempt?["finished_at"] as Any])
                 let attemptID = attempt?["attempt_id"] as? String ?? id
                 var message = ThreadMessage(id: "failed-" + attemptID, author: .system, text: "",
                                             at: end == .distantPast ? date(["created_at": threadRow["updated_at"] as Any]) : end)
-                message.issue = .threadFailure(code: threadRow["last_error_code"] as? String ?? (threadRow["last_error_code"] as? Int).map(String.init), reason: threadRow["last_error"] as? String ?? "")
+                message.issue = issue
                 if start != .distantPast && end >= start { message.durationSeconds = end.timeIntervalSince(start) }
                 transcript.append(message)
             }

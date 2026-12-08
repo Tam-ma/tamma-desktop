@@ -551,6 +551,7 @@ mod tests {
                 format!("test {failing} ... FAILED\ntest result: FAILED. 0 passed; 1 failed")
             },
             full_output: None,
+            report: None,
         }
     }
 
@@ -877,6 +878,7 @@ mod tests {
             timed_out: false,
             output_tail: text.to_owned(),
             full_output: None,
+            report: None,
         };
         assert!(caught(&outcome(false, "t"), PASSED));
         assert!(!caught(&outcome(true, "t"), PASSED));
@@ -920,6 +922,7 @@ mod tests {
             timed_out: false,
             output_tail: "✘ [ERROR] Transform failed with 1 error".into(),
             full_output: None,
+            report: None,
         };
         let p = prove_in(&given(), &diff, dir.path(), PASSED, &[], &mut run).unwrap();
         assert_eq!(p[0].verdict, Verdict::NotProven, "{p:?}");
@@ -1290,3 +1293,8 @@ mod tests {
         assert!(!is_prose("src/app.js") && !is_prose("public/index.html"));
     }
 }
+
+/// The gridcalc-sort v0.1.54 benchmark run's asked strings, replayed on its change.
+#[cfg(test)]
+#[path = "exact_strings_gridcalc_v0154_tests.rs"]
+mod gridcalc_v0154_tests;

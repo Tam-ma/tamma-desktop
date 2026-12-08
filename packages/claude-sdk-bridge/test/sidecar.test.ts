@@ -26,12 +26,12 @@ it("writes the ready, SDK result and done frames on stdout of the packaged sidec
       "}",
     ].join("\n"));
     const cli = spawnSync(process.execPath, [join(dir, "main.js")], {
-      input: JSON.stringify({ type: "start", protocol: 1, prompt: "hello", model: "scripted" }) + "\n",
+      input: JSON.stringify({ type: "start", protocol: 2, prompt: "hello", model: "scripted" }) + "\n",
       encoding: "utf8", timeout: 5000,
     });
     expect(cli.status, cli.stderr).toBe(0);
     expect(cli.stdout.trimEnd().split("\n").map(line => JSON.parse(line))).toEqual([
-      { type: "ready", protocol: 1, sdkVersion: "1.0.0" },
+      { type: "ready", protocol: 2, sdkVersion: "1.0.0" },
       { type: "sdk_message", message: { type: "result", text: "hello" } },
       { type: "done" },
     ]);
