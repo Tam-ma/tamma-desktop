@@ -38,6 +38,9 @@ pub enum FailureCode {
     ReconcileRequired,
     /// The thread's worktree could not be checked out.
     WorkspaceUnavailable,
+    /// The disk ran out of space (`disk.full`): free space (the rebuildable-cache cleanup) and
+    /// resume. The work never moves to another disk by itself.
+    DiskFull,
     /// The rules changed and the thread may no longer resume on its own.
     ResumeBlocked,
     /// Automation waits for the automation tutorial.
@@ -49,7 +52,7 @@ pub enum FailureCode {
 }
 
 impl FailureCode {
-    pub const ALL: [FailureCode; 17] = [
+    pub const ALL: [FailureCode; 18] = [
         FailureCode::ProviderNotConfigured,
         FailureCode::RolesNeedRanking,
         FailureCode::ChainExhausted,
@@ -63,6 +66,7 @@ impl FailureCode {
         FailureCode::ReviewRejected,
         FailureCode::ReconcileRequired,
         FailureCode::WorkspaceUnavailable,
+        FailureCode::DiskFull,
         FailureCode::ResumeBlocked,
         FailureCode::TutorialPending,
         FailureCode::Suspended,
@@ -84,6 +88,7 @@ impl FailureCode {
             FailureCode::ReviewRejected => "THREAD.REVIEW_REJECTED",
             FailureCode::ReconcileRequired => "THREAD.RECONCILE_REQUIRED",
             FailureCode::WorkspaceUnavailable => codes::WORKSPACE,
+            FailureCode::DiskFull => "DISK.FULL",
             FailureCode::ResumeBlocked => "THREAD.RESUME_BLOCKED",
             FailureCode::TutorialPending => "THREAD.TUTORIAL_PENDING",
             FailureCode::Suspended => "THREAD.SUSPENDED",
@@ -117,6 +122,10 @@ impl FailureCode {
     /// [`crate::providers::TurnResult`] reason: a specific suspension reason first, then the
     /// failed turn's error kind, then what ruled every candidate out.
     pub fn of_suspension(reason: &Value) -> Self {
+        // A full disk wins over everything else: no account or model change gets past it.
+        if reason["error_kind"].as_str() == Some("disk_full") {
+            return FailureCode::DiskFull;
+        }
         let specific = match reason["reason"].as_str() {
             Some("switch_offered") => Some(FailureCode::QuotaExhausted),
             Some("context_too_small") => Some(FailureCode::ContextTooSmall),
@@ -224,6 +233,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_full_disk_is_its_own_code_whatever_else_the_turn_says() {
+        for reason in [
+            json!({"error_kind": "disk_full"}),
+            json!({"reason": "switch_offered", "error_kind": "disk_full"}),
+            json!({"reason": "all_candidates_unavailable", "error_kind": "disk_full",
+                   "exclusions": [["quota_exhausted"]]}),
+        ] {
+            assert_eq!(
+                FailureCode::of_suspension(&reason),
+                FailureCode::DiskFull,
+                "{reason}"
+            );
+        }
+        assert_eq!(FailureCode::DiskFull.as_str(), "DISK.FULL");
     }
 
     #[test]

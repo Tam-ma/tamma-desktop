@@ -664,6 +664,32 @@ verb     = ["delete"]
 where    = ["tamma"]
 
 [[action]]
+id       = "cache.clear.rebuildable"
+level    = 30
+about    = "Delete build outputs Tamma knows can be rebuilt: cargo target folders, node_modules and .next/dist/build of tracked projects and their worktrees, and shared build folders Tamma recorded as its own."
+examples = ["Settings → Storage → Build caches → Clear", "Free space"]
+match    = []
+judged   = true                 # picked by the Storage page's, the Free space flow's or `tamma storage clear`'s target
+traits   = { group = "platform-automation", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["in"]
+note     = "Undo is a rebuild. Only folders on the known cache list, only under tracked projects, their worktrees or folders Tamma recorded as its own, only when git ignores them and tracks nothing in them. A shared folder other tools use is never cleared by its name. The receipt carries category, bytes and counts, never a path."
+
+[[action]]
+id       = "cache.clear.package_global"
+level    = 60
+about    = "Empty a package manager's global download cache (~/.cargo/registry, the pnpm store, ~/.gradle/caches) while no agent runs."
+examples = ["Settings → Storage → Build caches → Package caches → Clear"]
+match    = []
+judged   = true                 # picked by the Storage page's or `tamma storage clear`'s target
+traits   = { group = "platform-automation", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "network"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["out"]
+note     = "Every project on this computer shares these caches, and refilling them downloads again: a higher level than cache.clear.rebuildable."
+
+[[action]]
 id       = "forge.read"
 level    = 3
 about    = "Read pull requests, checks and CI logs with the user's account."

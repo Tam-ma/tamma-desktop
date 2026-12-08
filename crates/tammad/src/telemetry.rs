@@ -140,6 +140,10 @@ pub struct Finding {
     pub detail: String,
     /// Whether a healing pass can fix it.
     pub healable: bool,
+    /// What the person or an agent can do about it (low free space: the Free space flow).
+    /// Never a path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<serde_json::Value>,
 }
 
 /// A requested healing pass.
@@ -198,12 +202,14 @@ impl HealthEngine {
                 code: "WAL_OVER_TRUNCATE_THRESHOLD",
                 detail: format!("WAL is {wal} bytes"),
                 healable: true,
+                action: None,
             });
         } else if wal > self.config.wal_passive_bytes {
             findings.push(Finding {
                 code: "WAL_OVER_PASSIVE_THRESHOLD",
                 detail: format!("WAL is {wal} bytes"),
                 healable: true,
+                action: None,
             });
         }
         if let Some(native) = inputs.native {
@@ -213,6 +219,7 @@ impl HealthEngine {
                     code: "STALE_LEASES",
                     detail: format!("{expired} grants / leases are past their deadline"),
                     healable: true,
+                    action: None,
                 });
             }
             let backlog = native.outbox_len();
@@ -221,6 +228,7 @@ impl HealthEngine {
                     code: "OUTBOX_BACKLOG",
                     detail: format!("{backlog} audit events wait for redelivery"),
                     healable: true,
+                    action: None,
                 });
             }
             let uncertain = native.counts().uncertain_effects;
@@ -229,6 +237,7 @@ impl HealthEngine {
                     code: "UNCERTAIN_GUI_EFFECTS",
                     detail: format!("{uncertain} GUI effects need a person to reconcile them"),
                     healable: false,
+                    action: None,
                 });
             }
         }
@@ -237,6 +246,7 @@ impl HealthEngine {
                 code: "CONTEXT_STORE_UNAVAILABLE",
                 detail: format!("context store did not open: {warning}"),
                 healable: false,
+                action: None,
             });
         }
         if deep && !inputs.store.quick_check().map_err(|e| e.to_string())? {
@@ -244,6 +254,7 @@ impl HealthEngine {
                 code: "INTEGRITY_CHECK_FAILED",
                 detail: "PRAGMA quick_check reported problems".to_owned(),
                 healable: false,
+                action: None,
             });
         }
         Ok(findings)

@@ -2066,7 +2066,14 @@ impl Threads {
                     set_state(tx, &mut row, "idle")?;
                     ev(
                         "THREAD.ATTEMPT.SUSPENDED",
-                        json!({"threadId": row.thread_id, "attemptId": intent.attempt_id, "reason": reason["reason"], "nextEligibleAtMs": reason["next_eligible_at_ms"]}),
+                        json!({
+                            "threadId": row.thread_id, "attemptId": intent.attempt_id, "reason": reason["reason"],
+                            "nextEligibleAtMs": reason["next_eligible_at_ms"],
+                            // A full disk stops the thread with the typed outcome and the cleanup
+                            // that frees space: never a silent failure.
+                            "diskFull": (code == crate::failure::FailureCode::DiskFull)
+                                .then(tamma_core::disk_full::outcome_json),
+                        }),
                     )
                     .tag("threadId", &row.thread_id)
                     .emit(tx)?;
