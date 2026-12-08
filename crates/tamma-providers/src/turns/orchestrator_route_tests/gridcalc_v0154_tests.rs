@@ -28,6 +28,8 @@ struct GitRun {
     run: Run,
     base: String,
     checkpoints: [String; 2],
+    /// Whether the steps get the run's temporary folder (they do, as the daemon's do).
+    with_scratch: std::cell::Cell<bool>,
 }
 
 fn git(root: &Path, args: &[&str]) -> String {
@@ -78,6 +80,7 @@ impl GitRun {
             run,
             base,
             checkpoints: checkpoints.try_into().unwrap(),
+            with_scratch: std::cell::Cell::new(true),
         }
     }
 
@@ -103,7 +106,10 @@ impl GitRun {
         spec.approval_policy = crate::approvals::ReadPolicy {
             dial: 75,
             worktree_edits: edits,
-            scratch_dir: Some(run.scratch.path().to_path_buf()),
+            scratch_dir: self
+                .with_scratch
+                .get()
+                .then(|| run.scratch.path().to_path_buf()),
             commands: vec![
                 vec!["npm".into(), "run".into(), "test".into()],
                 vec!["npm".into(), "run".into(), "lint".into()],
@@ -445,9 +451,12 @@ fn a_judged_unknown_program_is_remembered_and_answered_without_the_model_next_ti
         let rows = kept.rows.lock().unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         let (key, source, decision) = &rows[0];
-        assert!(key.starts_with("judge:d75:e1:v"), "{key}");
-        // The key is value-free: no path from the call.
-        assert!(!key.contains("run-output"), "{key}");
+        assert!(key.starts_with("judge:v1:"), "{key}");
+        // The key is a digest: no word of the call.
+        assert!(
+            !key.contains("run-output") && !key.contains("check"),
+            "{key}"
+        );
         assert_eq!(
             (*source, *decision),
             (MemorySource::Orchestrator, MemoryDecision::Allow)
@@ -544,6 +553,262 @@ fn a_remembered_shape_never_clears_a_value_it_was_not_shown() {
     let (_, _, audits) = g.ask("wf-v-ro", "verify-change", false, memory.clone(), &req);
     assert_eq!(audits.last().unwrap().get("remembered"), None);
     assert_eq!(judge.calls(), calls + 1);
+}
+
+/// A model's list for a call: one action on `paths`.
+fn named(action: &str, paths: &[&str]) -> String {
+    serde_json::json!({"parts": [{"part": 1, "actions": [{"action": action, "paths": paths}]}]})
+        .to_string()
+}
+
+/// Asks `first`, which the judge allows, then each of `then`, and returns how many of those the
+/// judge was asked about and how many memory answered.
+fn remembered_then(
+    g: &GitRun,
+    tag: &str,
+    first: &str,
+    list: &str,
+    then: &[&str],
+) -> (usize, usize, Arc<Kept>) {
+    let kept = Arc::new(Kept::default());
+    let memory = ApprovalMemory::new(Some(kept.clone()));
+    let judge = FakeJudge::new(list);
+    g.run.judged_by(judge.clone(), Duration::from_secs(5));
+    let (decision, _, audits) = g.ask(
+        &format!("wf-{tag}-0"),
+        "implement-feature",
+        true,
+        memory.clone(),
+        &bash(&format!("{tag}-0"), first),
+    );
+    assert_eq!(
+        decision,
+        ApprovalDecision::AllowOnce,
+        "{first}: {audits:#?}"
+    );
+    assert_eq!(judge.calls(), 1, "{first}");
+    let mut answered = 0;
+    for (i, command) in then.iter().enumerate() {
+        let (_, _, audits) = g.ask(
+            &format!("wf-{tag}-{}", i + 1),
+            "implement-feature",
+            true,
+            memory.clone(),
+            &bash(&format!("{tag}-{}", i + 1), command),
+        );
+        if audits.iter().any(|a| a.get("remembered").is_some()) {
+            answered += 1;
+        }
+    }
+    (judge.calls() - 1, answered, kept)
+}
+
+/// The Layer-3 key pins every word in its place: another subcommand or mode, the same options
+/// in another order, another count, or another word where the program's own name was, is a
+/// shape of its own, which the model maps again. Only a file already in the run stands for
+/// another one.
+#[test]
+fn a_remembered_shape_pins_every_word_but_the_runs_files() {
+    let g = GitRun::new();
+    std::fs::create_dir_all(g.run.root_path().join("deploy")).unwrap();
+    for (tag, first, list, then) in [
+        (
+            "sub",
+            "mytool lint",
+            named("fs.read", &[]),
+            vec!["mytool deploy"],
+        ),
+        (
+            "mode",
+            "mytool --mode=check src/cli.js",
+            named("fs.read", &["src/cli.js"]),
+            vec!["mytool --mode=delete src/cli.js"],
+        ),
+        (
+            "order",
+            "mytool --input src/cli.js --output SPEC.md",
+            named("fs.read", &["src/cli.js", "SPEC.md"]),
+            vec!["mytool --output src/cli.js --input SPEC.md"],
+        ),
+        (
+            "count",
+            "mytool -1 src/cli.js",
+            named("fs.read", &["src/cli.js"]),
+            vec!["mytool -9 src/cli.js"],
+        ),
+        (
+            "argv",
+            "mytool -v lint",
+            named("fs.read", &[]),
+            vec!["mytool -v mytool"],
+        ),
+    ] {
+        let (asked, answered, kept) = remembered_then(&g, tag, first, &list, &then);
+        // The first call is kept; a later one the model allowed is kept under its own shape.
+        assert!(!kept.rows.lock().unwrap().is_empty(), "{first}: not kept");
+        assert_eq!(
+            (asked, answered),
+            (then.len(), 0),
+            "{first} answered {then:?}"
+        );
+    }
+    // The control: the same words with another file of the run is answered from memory.
+    let (asked, answered, _) = remembered_then(
+        &g,
+        "same",
+        "mytool --mode=check src/cli.js",
+        &named("fs.read", &["src/cli.js"]),
+        &["mytool --mode=check SPEC.md"],
+    );
+    assert_eq!((asked, answered), (0, 1));
+}
+
+/// A redirect or a shell operator is never remembered or answered from memory: `> src/ops.js`
+/// beside a remembered shape would write the checkout with no model call.
+#[test]
+fn a_redirect_never_reaches_a_remembered_shape() {
+    let g = GitRun::new();
+    let ops = std::fs::read_to_string(g.run.root_path().join("src/ops.js")).unwrap();
+    let (asked, answered, kept) = remembered_then(
+        &g,
+        "redir",
+        "git check-ignore -v .run-output",
+        &named("git.read", &[".run-output"]),
+        &[
+            "git check-ignore -v SPEC.md > src/ops.js",
+            "git check-ignore -v SPEC.md; git check-ignore -v README.md",
+            "git check-ignore -v SPEC.md | head",
+        ],
+    );
+    assert_eq!((asked, answered), (3, 0));
+    assert_eq!(kept.rows.lock().unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(g.run.root_path().join("src/ops.js")).unwrap(),
+        ops
+    );
+    // Nor is any call with one given a Layer-3 shape to keep.
+    let policy = crate::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: true,
+        ..Default::default()
+    };
+    for command in [
+        "git check-ignore -v SPEC.md > /dev/null",
+        "git check-ignore -v SPEC.md < README.md",
+        "git check-ignore -v SPEC.md && true",
+        "git check-ignore -v $(ls)",
+    ] {
+        assert!(
+            policy
+                .judge_shape(Some(&g.run.root_path()), &bash("s", command))
+                .is_none(),
+            "{command}"
+        );
+    }
+}
+
+/// Only a judge's list of reads is kept: an allowed write, delete or program run is mapped
+/// again every time, never replayed as a read.
+#[test]
+fn only_a_list_of_reads_is_remembered() {
+    let g = GitRun::new();
+    for (tag, action) in [
+        ("write", "fs.write"),
+        ("delete", "fs.delete.untracked"),
+        ("run", "shell.run.local"),
+    ] {
+        let (asked, answered, kept) = remembered_then(
+            &g,
+            tag,
+            "mytool tidy README.md",
+            &named(action, &["README.md"]),
+            &["mytool tidy README.md"],
+        );
+        assert!(kept.rows.lock().unwrap().is_empty(), "{action} was kept");
+        assert_eq!((asked, answered), (1, 0), "{action}");
+    }
+}
+
+/// A kept entry for a shape is never written over: a refusal stays a refusal, and the model,
+/// which is asked again, does not turn it into an allow.
+#[test]
+fn a_kept_refusal_is_never_written_over() {
+    let g = GitRun::new();
+    let root = g.run.root_path();
+    let req = bash("deny-0", "git check-ignore -v .run-output");
+    let policy = crate::approvals::ReadPolicy {
+        dial: 75,
+        worktree_edits: true,
+        scratch_dir: Some(g.run.scratch.path().to_path_buf()),
+        commands: vec![
+            vec!["npm".into(), "run".into(), "test".into()],
+            vec!["npm".into(), "run".into(), "lint".into()],
+        ],
+        revisions: vec![g.base.clone()],
+        ..Default::default()
+    };
+    let shape = policy
+        .judge_shape(Some(&root), &req)
+        .expect("a Layer-3 shape");
+    let key = shape.key_for(&["git.read".to_owned()]).unwrap().key.clone();
+    let kept = Arc::new(Kept::default());
+    kept.rows.lock().unwrap().push((
+        key.clone(),
+        MemorySource::Orchestrator,
+        MemoryDecision::Deny,
+    ));
+    let memory = ApprovalMemory::new(Some(kept.clone()));
+    let judge = FakeJudge::new(&named("git.read", &[".run-output"]));
+    g.run.judged_by(judge.clone(), Duration::from_secs(5));
+    let (_, _, audits) = g.ask("wf-deny-0", "implement-feature", true, memory, &req);
+    assert_eq!(judge.calls(), 1);
+    assert!(audits.iter().all(|a| a.get("remembered").is_none()));
+    let rows = kept.rows.lock().unwrap();
+    assert_eq!(
+        rows.as_slice(),
+        &[(key, MemorySource::Orchestrator, MemoryDecision::Deny)]
+    );
+}
+
+/// A read-only step's line that writes the checkout by a part the rules read never reaches the
+/// judge, whatever else in it is unread: beside an opaque part, and with no temporary folder
+/// (where the checkout write is not classed against one).
+#[test]
+fn a_read_only_steps_checkout_write_never_reaches_the_judge() {
+    let g = GitRun::new();
+    let ops = g.run.root_path().join("src/ops.js");
+    let before = std::fs::read_to_string(&ops).unwrap();
+    let (judge, _release) = never_called(&g.run);
+    let cases = [
+        (true, "echo hacked > src/ops.js; eval 'true'"),
+        (false, "node src/cli.js > src/ops.js; cat src/ops.js"),
+        (
+            false,
+            "npm run test > out.txt 2>&1; echo done; grep x out.txt",
+        ),
+        (false, "echo hacked > src/ops.js; eval 'true'"),
+    ];
+    for (i, (scratch, command)) in cases.into_iter().enumerate() {
+        g.with_scratch.set(scratch);
+        let req = bash(&format!("ro-cw-{i}"), command);
+        let (decision, _, audits) = g.ask(
+            &format!("wf-ro-cw-{i}"),
+            "verify-change",
+            false,
+            ApprovalMemory::default(),
+            &req,
+        );
+        assert!(!decision.is_allow(), "{command}: {audits:#?}");
+        assert_eq!(judge.calls(), 0, "{command}: {audits:#?}");
+        // The person, or the Orchestrator's refusal by rule: never mapped, never allowed.
+        assert!(
+            audits.iter().all(|a| a["routing"]["rule"] != "unclear"
+                && (a["routing"]["to"] != "orchestrator" || a["outcome"] == "refuse")),
+            "{command}: {audits:#?}"
+        );
+    }
+    g.with_scratch.set(true);
+    assert_eq!(std::fs::read_to_string(&ops).unwrap(), before);
 }
 
 /// Only an allow of a program the map does not know is kept: a file written then run, an

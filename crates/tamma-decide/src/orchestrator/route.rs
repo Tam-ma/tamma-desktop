@@ -113,9 +113,10 @@ pub fn route(ask: &Ask<'_>) -> Routing {
     let unclear = || {
         if known_escalation(ask) {
             routing(RouteTo::Person, RouteRule::AlwaysAsk, None)
-        } else if ask.policy.held_beyond_reading() {
-            // A policy or scope guard holds it too: the model's list could only say what the
-            // call does, so the person answers.
+        } else if ask.policy.held_beyond_reading() || read_only_write(ask) {
+            // A policy or scope guard holds it too, or a read-only step's line writes the
+            // checkout by a part the rules read: the model's list could only say what the
+            // unread parts do, so the person answers.
             routing(RouteTo::Person, RouteRule::GuardNeedsPerson, None)
         } else {
             routing(RouteTo::Judge, RouteRule::Unclear, None)
@@ -179,9 +180,17 @@ pub fn route(ask: &Ask<'_>) -> Routing {
 fn read_only_step_guard(ask: &Ask<'_>) -> bool {
     ask.guard == ReasonCode::OutOfScope
         && !ask.policy.worktree_edits()
-        && !ask.policy.held_beyond_reading()
         && ask.shell
-        && !ask.policy.writes_outside_scratch()
+        && !ask.policy.held_beyond_reading()
+        && !read_only_write(ask)
+}
+
+/// Whether a read-only step's ask writes outside the run's temporary folder by a part the
+/// rules read themselves (a redirect into the checkout beside an unread part): the judge maps
+/// only the unread parts, so that write would never be classed. Another tool has no parts the
+/// rules read: the judge classes all it does in the step's scope.
+fn read_only_write(ask: &Ask<'_>) -> bool {
+    !ask.policy.worktree_edits() && ask.shell && ask.policy.writes_outside_scratch()
 }
 
 /// The program that lists every process on the machine.

@@ -18,12 +18,14 @@
 //! that leaves out a part, path or host of the call, a reply that is not the list, a failed
 //! turn, or no reply by the deadline.
 //!
-//! Layer 3: the model's allow of a call whose unread parts are only programs the command map
-//! does not know is remembered for the project as the Orchestrator's, by the call's shape
-//! alone (no value: [`crate::approvals::ReadPolicy::judge_memory_key`]). The next call of that
-//! shape is answered with no model call ([`replay`]): the engine classes that call's own paths
-//! as it classes the model's list. A refusal, an escalation, an always-ask, secret, elevated,
-//! out-of-scope or unseeable call is never remembered.
+//! Layer 3: the model's allow of one command whose one part is a program the command map does
+//! not know, and which only reads (`fs.read`, `git.read`), is remembered for the project as the
+//! Orchestrator's, by the call's exact words with only the run's files left as `<path>`
+//! ([`crate::approvals::ReadPolicy::judge_shape`]). The next call of that shape is answered with
+//! no model call ([`replay`]): the engine classes the same read actions on that call's own
+//! paths. A write, delete, run or paid action, a refusal, an escalation, an always-ask, secret,
+//! elevated, out-of-scope or unseeable call, a redirect or a shell operator is never remembered,
+//! and a remembered entry is never overwritten.
 //!
 //! The prompt and the reading of the reply live in [`tamma_decide::orchestrator::judge`],
 //! shared with `tamma-shell-reader`; this module runs the model turn.
@@ -226,10 +228,17 @@ pub fn run(
 /// `None`, and the model is asked as before, when the call holds a secret or hidden characters
 /// or is too large to show the model ([`prompt`]), names a value the engine cannot class
 /// without the model, or its paths do not all run at the turn's dial and step.
-pub fn replay(ask: &Ask<'_>, entry_id: &str) -> Option<JudgeRecord> {
+pub fn replay(
+    ask: &Ask<'_>,
+    entry_id: &str,
+    actions: &[&str],
+    paths: &[String],
+) -> Option<JudgeRecord> {
     let started = Instant::now();
     prompt(ask).ok()?;
-    let list = ask.with_shared(tamma_decide::orchestrator::judge::remembered_list)?;
+    let list = ask.with_shared(|shared| {
+        tamma_decide::orchestrator::judge::remembered_list(shared, actions, paths)
+    })?;
     let mapped = map_reply(ask, &list);
     (mapped.outcome == JudgeOutcome::Allowed).then(|| JudgeRecord {
         outcome: JudgeOutcome::Allowed,

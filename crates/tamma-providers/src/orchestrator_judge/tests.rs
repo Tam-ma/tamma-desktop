@@ -1836,15 +1836,18 @@ fn a_program_run_in_a_read_only_step_goes_to_the_person() {
     let mut f = Fixture::new();
     let local = list(&[&[("shell.run.local", &[], &[])]]);
     let server = list(&[&[("process.server", &[], &[])]]);
-    for run in [&local, &server] {
+    let build = list(&[&[("xcode.build", &[], &[])]]);
+    for run in [&local, &server, &build] {
         let mapped = f.map(&bash(UNKNOWN_PROGRAM), run);
         assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
     }
     f.policy.worktree_edits = false;
     let mapped = f.map(&bash(UNKNOWN_PROGRAM), &local);
     assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
-    let mapped = f.map(&bash(UNKNOWN_PROGRAM), &server);
-    assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
+    for run in [&server, &build] {
+        let mapped = f.map(&bash(UNKNOWN_PROGRAM), run);
+        assert_eq!(mapped.outcome, JudgeOutcome::Escalated, "{mapped:?}");
+    }
 }
 
 /// Finding 2. Past the project's spend limit, an action that costs money goes to the person,

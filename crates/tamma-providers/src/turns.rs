@@ -930,12 +930,13 @@ impl LiveTurn {
     /// engine decides by the levels of the actions it names. `routing` says who answers and how
     /// the model judged it.
     ///
-    /// Layer 3: when the model's allow of a call of this shape was remembered for the project
-    /// ([`crate::approvals::ReadPolicy::judge_memory_key`]), the call is answered from it with
-    /// no model call, the engine classing this call's own paths
+    /// Layer 3: when the model's allow of a call of this exact shape was remembered for the
+    /// project ([`crate::approvals::ReadPolicy::judge_shape`]), the call is answered from it with
+    /// no model call, the engine classing the same read actions on this call's own paths
     /// ([`crate::orchestrator_judge::replay`]); the entry that answered it comes back. When the
-    /// model is asked and allows a call that may be remembered, its allow is kept for the shape.
-    /// Nothing but an allow is remembered.
+    /// model is asked and allows a call that may be remembered, with a list of reads only, its
+    /// allow is kept for the shape, unless an entry for the shape is kept already (a refusal is
+    /// never written over). Nothing but an allow of reads is remembered.
     #[allow(clippy::too_many_arguments)]
     fn judged(
         &self,
@@ -947,22 +948,31 @@ impl LiveTurn {
         project_id: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<Remembered> {
-        let key = policy
+        let shape = policy
             .memory
             .is_attached()
-            .then(|| policy.judge_memory_key(self.cwd.as_deref(), req))
+            .then(|| policy.judge_shape(self.cwd.as_deref(), req))
             .flatten();
-        if let Answer::Remembered(r) = answer_from_memory_or_route(
-            &policy.memory,
-            key.as_ref(),
-            MemorySource::Orchestrator,
-            || (),
-        ) {
-            let replayed = (r.decision == MemoryDecision::Allow
-                && r.source == MemorySource::Orchestrator)
-                .then(|| crate::orchestrator_judge::replay(ask, &r.entry_id))
-                .flatten();
-            if let Some(record) = replayed {
+        // Any entry for this shape, an allow that no longer clears this call or anything else,
+        // is never written over.
+        let mut kept = false;
+        for (actions, key) in shape.iter().flat_map(|s| s.keys()) {
+            let Answer::Remembered(r) = answer_from_memory_or_route(
+                &policy.memory,
+                Some(key),
+                MemorySource::Orchestrator,
+                || (),
+            ) else {
+                continue;
+            };
+            kept = true;
+            if r.decision != MemoryDecision::Allow || r.source != MemorySource::Orchestrator {
+                continue;
+            }
+            let paths = shape.as_ref().map_or(&[][..], |s| s.paths.as_slice());
+            if let Some(record) =
+                crate::orchestrator_judge::replay(ask, &r.entry_id, actions, paths)
+            {
                 routing.to = RouteTo::Orchestrator;
                 routing.answer = Some(OrchestratorAnswer::Judged);
                 routing.judge = Some(record);
@@ -970,8 +980,14 @@ impl LiveTurn {
             }
         }
         let record = crate::orchestrator_judge::run(judge, ask, project_id, cancelled);
-        if record.outcome == JudgeOutcome::Allowed {
-            if let Some(key) = &key {
+        if record.outcome == JudgeOutcome::Allowed && !kept {
+            // Only a list of reads is kept ([`crate::approvals::JUDGE_MEMORY_ACTIONS`]).
+            let named = record
+                .actions
+                .iter()
+                .map(|a| a.action.clone())
+                .collect::<Vec<_>>();
+            if let Some(key) = shape.as_ref().and_then(|s| s.key_for(&named)) {
                 policy.memory.remember(&NewMemory {
                     key,
                     decision: MemoryDecision::Allow,

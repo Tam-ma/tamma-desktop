@@ -1038,60 +1038,40 @@ pub fn cannot_place(ask: &Ask<'_>) -> bool {
 const READ_ONLY_LOCAL_RUNS: &[&str] = &["test.run", "shell.run.local", "shell.run.sandboxed"];
 
 /// The list the engine stands in for the model's when the Orchestrator remembered a judge's
-/// allow for the call's shape (the shape alone: programs, subcommands, option names, argument
-/// kinds; never a value). Every part the rules could not read is named as a read of every path
-/// and file name the call names, and [`map_reply`] classes each one as it classes any list: as
-/// a read and as a write, at the turn's dial and step. So a remembered shape never clears a
-/// value it was not shown: a secret, a path out of the run, a protected file is held as it
-/// would be for the model's own list.
+/// allow for the call's exact shape (Layer 3): the read actions that judge's list named
+/// (`actions`), each with the run's files the call names (`paths`, the words the shape left as
+/// `<path>`). [`map_reply`] classes it as it classes any list: every named action at its own
+/// level, every path as a read and as a write, at the turn's dial and step, so a remembered
+/// shape never clears a value it was not shown (a secret, a protected file).
 ///
-/// `None`, so the model is asked, for a call whose values the engine cannot class without it:
-/// one that names a host or a substitution, a word the engine cannot place, or a word that is
-/// not a file or folder in the run (`frob example.com`: a host the model would have named).
-pub fn remembered_list(ask: &Ask<'_>) -> Option<String> {
-    if cannot_place(ask) {
+/// `None`, so the model is asked, for an action that is not a read, or a call whose values the
+/// engine cannot class without the model: one that names a host or a substitution, or a word
+/// the engine cannot place. A path or file name the call names that is not in `paths` leaves
+/// the list short, and [`map_reply`] does not allow it.
+pub fn remembered_list(ask: &Ask<'_>, actions: &[&str], paths: &[String]) -> Option<String> {
+    let reads = actions.iter().all(|id| {
+        shipped_matrix().action_by_id(id).is_some_and(|a| {
+            a.verb.iter().all(|v| *v == ActionVerb::Read)
+                && a.where_.iter().all(|w| *w == ActionWhere::In)
+                && matches!(a.traits.cost, ActionCost::None)
+        })
+    });
+    if actions.is_empty() || !reads || paths.len() > MAX_TARGETS || cannot_place(ask) {
         return None;
     }
     let words = targets_in(ask.input, ask.shell);
-    if words.unresolvable || !words.inner.is_empty() {
+    if words.unresolvable
+        || !words.inner.is_empty()
+        || words.targets.iter().any(|t| matches!(t, Target::Host(_)))
+    {
         return None;
     }
-    let root = ask.root?;
-    // The programs and subcommands the rules read are names, not values.
-    let programs = ask
-        .rules
-        .shape
+    let named = actions
         .iter()
-        .flat_map(|s| s.parts.iter())
-        .flat_map(|p| std::iter::once(p.command.as_str()).chain(p.subcommand.as_deref()))
-        .collect::<BTreeSet<_>>();
-    let mut paths = Vec::new();
-    for target in &words.targets {
-        let word = match target {
-            Target::Host(_) => return None,
-            Target::Bare(w) if programs.contains(w.as_str()) => continue,
-            Target::Path(w) | Target::Either(w) | Target::Bare(w) => w,
-        };
-        let placed = !word.starts_with(['/', '~'])
-            && !word.split('/').any(|c| c == "..")
-            && host_disk::symlink_metadata(root.join(word)).is_ok();
-        if !placed {
-            return None;
-        }
-        if !paths.contains(word) {
-            paths.push(word.clone());
-        }
-    }
-    if paths.len() > MAX_TARGETS {
-        return None;
-    }
+        .map(|a| serde_json::json!({"action": a, "paths": paths}))
+        .collect::<Vec<_>>();
     let parts = (1..=unread_parts(ask).len())
-        .map(|part| {
-            serde_json::json!({
-                "part": part,
-                "actions": [{"action": "fs.read", "paths": paths}],
-            })
-        })
+        .map(|part| serde_json::json!({"part": part, "actions": named}))
         .collect::<Vec<_>>();
     Some(serde_json::json!({ "parts": parts }).to_string())
 }
