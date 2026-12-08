@@ -1052,7 +1052,9 @@ mod tests {
         };
         assert_eq!(validate_policy(&policy), Vec::<Violation>::new());
         // Every action asks at dial 0 but the plain reads, which are level 0 (owner's rule:
-        // reads are level 0 and never ask).
+        // reads are level 0 and never ask), and Tamma's own wrappers for the MCP servers the
+        // person added (list, call, start): those are level 0 because the tool call they carry
+        // is decided on its own, as `mcp__<server>__<tool>`.
         let mut reads = Vec::new();
         for desc in &cat.descriptors {
             let r = resolve_threshold(cat, &policy, &desc.key, 0);
@@ -1065,7 +1067,16 @@ mod tests {
             assert_eq!(r.decision, Decision::Human, "{}", desc.key);
         }
         reads.sort_unstable();
-        assert_eq!(reads, ["fs.read", "git.read"]);
+        assert_eq!(
+            reads,
+            [
+                "fs.read",
+                "git.read",
+                "mcp.server.start",
+                "mcp.servers.call",
+                "mcp.servers.read"
+            ]
+        );
         // Off-the-dial plumbing runs even at dial 0.
         for pl in [
             "automation:trigger.ingest",

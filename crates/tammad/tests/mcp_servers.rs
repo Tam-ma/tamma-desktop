@@ -528,12 +528,25 @@ async fn a_running_turn_reaches_added_stdio_and_http_servers_only_through_tamma(
     assert_eq!(replies[0]["content"][0]["text"], "echo:hi", "{calls}");
     assert_eq!(replies[1]["content"][0]["text"], "echo:hi");
     assert_eq!(replies[2]["content"][0]["text"], "echo:again");
-    let secret_reply = replies[3]["content"][0]["text"].as_str().unwrap();
-    assert!(secret_reply.starts_with("the secret is "), "{secret_reply}");
-    assert!(!secret_reply.contains(STDIO_SECRET), "{secret_reply}");
+    // The replies are checked, never printed: a failure must not show what they hold.
+    let scrubbed_reply = replies[3]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        scrubbed_reply.starts_with("the secret is "),
+        "the stub's reply changed shape"
+    );
+    assert!(
+        !scrubbed_reply.contains(STDIO_SECRET),
+        "the stdio server's value reached the reply"
+    );
     let web_reply = replies[4]["content"][0]["text"].as_str().unwrap();
-    assert!(web_reply.starts_with("found tamma"), "{web_reply}");
-    assert!(!web_reply.contains(HTTP_SECRET), "{web_reply}");
+    assert!(
+        web_reply.starts_with("found tamma"),
+        "the web stub's reply changed shape"
+    );
+    assert!(
+        !web_reply.contains(HTTP_SECRET),
+        "the web server's value reached the reply"
+    );
     assert_eq!(calls["forged"], true, "a made-up token is refused");
     for (method, refused) in calls["refused"].as_object().unwrap() {
         assert_eq!(refused, &json!(true), "{method} with a turn's credential");
