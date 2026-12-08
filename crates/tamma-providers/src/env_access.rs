@@ -2136,6 +2136,8 @@ mod tests {
             format!("git diff {g} {base}...{head}"),
             format!("git diff {g} --cached"),
             format!("git log {g} --oneline {base}..{head}"),
+            // The history of one of the run's commits (gridcalc v0.1.54: `git log -1 <id>`).
+            format!("git log {g} --oneline {head}"),
             format!("git diff {g} {base} {head} -- src/lib.rs x"),
             // With no diff program configured, the flags change nothing.
             format!("git diff {base} {head}"),
@@ -2164,8 +2166,6 @@ mod tests {
             // Paths only after `--`, inside the worktree.
             format!("git diff {g} {base} {head} -- ../x"),
             format!("git diff {g} {base} {head} -- :/"),
-            // A log names only one range of the run's commits.
-            format!("git log {g} --oneline {head}"),
             // Options that run or write.
             format!("git diff {g} --ext-diff {base}"),
             format!("git diff {g} --textconv {base}"),

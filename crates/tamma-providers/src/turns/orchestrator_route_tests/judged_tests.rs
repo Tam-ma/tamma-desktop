@@ -501,7 +501,10 @@ fn an_unclear_ask_that_is_also_out_of_scope_goes_to_the_person() {
         assert!(!decision.is_allow(), "{a}");
         assert_eq!(a["guard"], "out_of_scope", "{a}");
         assert_eq!(a["routing"]["to"], "person", "{a}");
-        assert_eq!(a["routing"]["rule"], "above_dial", "{a}");
+        // The Orchestrator sees it (#660), but no one can see what `$(ls src)` names before it
+        // runs, so the person answers with no model call.
+        assert_eq!(a["routing"]["rule"], "unclear", "{a}");
+        assert_eq!(a["routing"]["kind"], "unseeable_value", "{a}");
     }
     assert_eq!(judge.calls(), 0);
 }
