@@ -52,6 +52,10 @@
   let choices = $state<ModelChoice[]>([]);
   let chosen = $state<Record<string, string>>({});
   const keyOf = (e: {instance_id: string; model: string}) => `${e.instance_id}\u0000${e.model}`;
+  // A per-project generation: a readback or a confirmed change bumps it, and a readback that
+  // comes back after a newer one started is dropped, so a slow read can't undo a confirmed choice.
+  const modelGeneration: Record<string, number> = {};
+  const nextModelGeneration = (id: string) => (modelGeneration[id] = (modelGeneration[id] ?? 0) + 1);
   $effect(() => {
     if (daemon.connection.phase !== "connected") return;
     const ids = projects.filter((p) => p.registered).map((p) => p.id);
@@ -60,8 +64,9 @@
       try {
         choices = modelChoices(await daemon.call({op: "provider_account_list"}));
         for (const id of ids) {
+          const generation = nextModelGeneration(id);
           const own = await daemon.projectTammaModel(id).catch(() => null);
-          chosen[id] = own ? keyOf(own) : "";
+          if (modelGeneration[id] === generation) chosen[id] = own ? keyOf(own) : "";
         }
       } catch { choices = []; }
     })();
@@ -222,6 +227,7 @@
     const choice = choices.find((c) => keyOf(c) === key);
     try {
       await daemon.setProjectTammaModel(projectId, choice ? {instance_id: choice.instance_id, model: choice.model} : null);
+      nextModelGeneration(projectId);
       chosen[projectId] = key;
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);

@@ -86,3 +86,18 @@ it("shows the numbers of ignore rules added and files untracked after a complete
   await waitFor(() => expect(row).toHaveAttribute("data-outcome", "fixed"));
   expect(row).toHaveTextContent("3 rules added to .gitignore, 8 files no longer tracked. Nothing was committed.");
 });
+
+it("keeps a confirmed project model when the first model readback arrives later", async () => {
+  const state = host();
+  state.modelWriteRefused = false;
+  let finishRead!: (value: { instance_id: string; model: string }) => void;
+  vi.mocked(daemon.projectTammaModel).mockImplementation(() => new Promise(resolve => { finishRead = resolve; }));
+  render(ProjectsSection, { show: "projects" });
+  const select = await screen.findByTestId("project-tamma-model");
+  await waitFor(() => expect(finishRead).toBeTypeOf("function"));
+  await fireEvent.change(select, { target: { value: "work\0two" } });
+  await waitFor(() => expect(state.savedModel).toBe("two"));
+  finishRead({ instance_id: "work", model: "one" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(select).toHaveValue("work\0two");
+});

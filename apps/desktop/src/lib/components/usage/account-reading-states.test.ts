@@ -87,3 +87,15 @@ it.each([["unsupported", "limits.unsupported"], ["auth_required", "limits.auth"]
     expect(screen.getByTestId("account-check-work")).toBeVisible();
   },
 );
+
+it("drops a reset error once the drawer is closed from code, so the same account reopens without it", async () => {
+  const work = account({ reset_credits: [{ id: "credit", label: "Work credit" }] });
+  vi.spyOn(usage, "redeem").mockRejectedValue(new Error("Credit expired"));
+  const view = render(AccountDrawer, { account: work, now, onClose: () => {} });
+  await fireEvent.click(screen.getByRole("button", { name: "Use reset" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Credit expired");
+  await view.rerender({ account: null, now, onClose: () => {} });
+  await view.rerender({ account: work, now, onClose: () => {} });
+  expect(screen.getByText("Work credit")).toBeVisible();
+  expect(screen.queryByText("Credit expired")).toBeNull();
+});
