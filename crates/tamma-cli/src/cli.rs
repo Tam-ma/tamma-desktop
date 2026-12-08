@@ -91,6 +91,9 @@ pub enum Command {
     Start(StartArgs),
     /// Start a workflow headlessly (scripting parity with the TUI workflow selector).
     Run(RunArgs),
+    /// Message a project's Orchestrator, read chat history, or inspect/dismiss start proposals.
+    #[command(after_help = CHAT_EXAMPLES)]
+    Chat(ChatArgs),
     /// Cancel a running workflow (asks for confirmation unless `--yes`).
     Stop(StopArgs),
     /// Committed event log, optionally following live events.
@@ -333,8 +336,12 @@ pub enum UnattendedAction {
         /// The project the proposal belongs to.
         #[arg(long, value_name = "ID")]
         project: String,
-        /// The proposal's id.
-        proposal: String,
+        /// The proposal's id (positional form).
+        #[arg(value_name = "PROPOSAL")]
+        proposal: Option<String>,
+        /// The proposal's id (flag form of PROPOSAL).
+        #[arg(long = "proposal", value_name = "ID", conflicts_with = "proposal")]
+        proposal_flag: Option<String>,
     },
 }
 
@@ -743,6 +750,94 @@ pub struct RunArgs {
     /// it ends not done (exit 8) instead of waiting on the person's card.
     #[arg(long)]
     pub no_person: bool,
+}
+
+/// Usage examples shown at the bottom of `tamma chat --help`.
+pub const CHAT_EXAMPLES: &str = "\
+Examples:
+  # Send a message to a project's Orchestrator
+  tamma chat --project default \"Fix the failing unit test\"
+
+  # Send a message and read machine-readable JSON (reply, proposal_id, workflow_id)
+  tamma chat --project default --json \"Fix the failing unit test\"
+
+  # Approve a start proposal returned by chat (unattended data folder)
+  tamma unattended approve-start --project default --proposal <proposal_id>
+
+  # Confirm check commands directly in chat
+  tamma chat --project default \"yes\" --json
+
+  # Read recent chat history or check Orchestrator status
+  tamma chat --project default --history --limit 20
+  tamma chat --project default --status";
+
+#[derive(Debug, Args)]
+pub struct ChatArgs {
+    /// Project id (default: the sole registered project, a unique cwd match, or `default` when none are registered).
+    #[arg(long, short = 'p', value_name = "ID")]
+    pub project: Option<String>,
+
+    /// Message text to send to the project's Orchestrator.
+    #[arg(value_name = "TEXT")]
+    pub text: Option<String>,
+
+    /// Message text to send (alternative to the positional TEXT argument).
+    #[arg(long, short = 'm', value_name = "TEXT", conflicts_with = "text")]
+    pub message: Option<String>,
+
+    /// Read the message text from stdin.
+    #[arg(long, conflicts_with_all = ["text", "message"])]
+    pub stdin: bool,
+
+    /// Idempotency key for `orc.chat` (retrying with the same id replays the previous answer).
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["history", "status", "proposal", "dismiss_proposal"]
+    )]
+    pub command_id: Option<String>,
+
+    /// Run id this turn's usage counts toward (e.g. a benchmark run spanning several turns).
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with_all = ["history", "status", "proposal", "dismiss_proposal"]
+    )]
+    pub run_id: Option<String>,
+
+    /// Show recent Orchestrator chat history for the project instead of sending a message.
+    #[arg(
+        long,
+        conflicts_with_all = ["text", "message", "stdin", "status", "proposal", "dismiss_proposal"]
+    )]
+    pub history: bool,
+
+    /// Maximum number of history entries to return with `--history`.
+    #[arg(long, default_value_t = 50, value_name = "N")]
+    pub limit: usize,
+
+    /// Show the Orchestrator's status for the project (or all projects when `--project` is omitted).
+    #[arg(
+        long,
+        conflicts_with_all = ["text", "message", "stdin", "history", "proposal", "dismiss_proposal"]
+    )]
+    pub status: bool,
+
+    /// Inspect a pending start proposal by id (`orc.start_proposal`).
+    #[arg(
+        long,
+        value_name = "PROPOSAL_ID",
+        conflicts_with_all = ["text", "message", "stdin", "history", "status", "dismiss_proposal"]
+    )]
+    pub proposal: Option<String>,
+
+    /// Dismiss a pending start proposal by id (`orc.dismiss_start`).
+    #[arg(
+        long,
+        value_name = "PROPOSAL_ID",
+        conflicts_with_all = ["text", "message", "stdin", "history", "status", "proposal"]
+    )]
+    pub dismiss_proposal: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1349,6 +1444,145 @@ mod tests {
         assert!(!parse(&["attach", "wf-1", "--no-tui"])
             .unwrap()
             .is_interactive());
+    }
+
+    #[test]
+    fn chat_messages_and_parity_flags_parse_without_collision() {
+        // Normal chat messages whose words match flag names must NEVER be misparsed.
+        for word in ["yes", "status", "history", "proposal", "dismiss"] {
+            let cli = parse(&["chat", "--project", "p1", word]).unwrap();
+            assert!(!cli.is_interactive());
+            match cli.command {
+                Some(Command::Chat(args)) => {
+                    assert_eq!(args.project.as_deref(), Some("p1"));
+                    assert_eq!(args.text.as_deref(), Some(word));
+                    assert!(!args.history);
+                    assert!(!args.status);
+                    assert!(args.proposal.is_none());
+                    assert!(args.dismiss_proposal.is_none());
+                }
+                other => panic!("expected Chat for `{word}`, got {other:?}"),
+            }
+        }
+
+        // Global `--json` works before or after `chat` and its arguments.
+        let before = parse(&["--json", "chat", "-p", "p1", "Fix the bug"]).unwrap();
+        let after = parse(&["chat", "--project", "p1", "Fix the bug", "--json"]).unwrap();
+        assert!(before.json && after.json);
+
+        // Alternative message sources: `--message` / `-m` and `--stdin`.
+        match parse(&[
+            "chat",
+            "--project",
+            "p1",
+            "-m",
+            "hello",
+            "--command-id",
+            "c1",
+            "--run-id",
+            "r1",
+        ])
+        .unwrap()
+        .command
+        {
+            Some(Command::Chat(args)) => {
+                assert_eq!(args.message.as_deref(), Some("hello"));
+                assert_eq!(args.command_id.as_deref(), Some("c1"));
+                assert_eq!(args.run_id.as_deref(), Some("r1"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            parse(&["chat", "--project", "p1", "--stdin"])
+                .unwrap()
+                .command,
+            Some(Command::Chat(ChatArgs { stdin: true, .. }))
+        ));
+
+        // Parity flags: `--history`, `--status`, `--proposal`, `--dismiss-proposal`.
+        match parse(&["chat", "--project", "p1", "--history", "--limit", "10"])
+            .unwrap()
+            .command
+        {
+            Some(Command::Chat(args)) => {
+                assert!(args.history);
+                assert_eq!(args.limit, 10);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            parse(&["chat", "--status"]).unwrap().command,
+            Some(Command::Chat(ChatArgs {
+                status: true,
+                project: None,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parse(&["chat", "--project", "p1", "--proposal", "prop-1"]).unwrap().command,
+            Some(Command::Chat(ChatArgs { proposal: Some(ref id), .. })) if id == "prop-1"
+        ));
+        assert!(matches!(
+            parse(&["chat", "--project", "p1", "--dismiss-proposal", "prop-1"]).unwrap().command,
+            Some(Command::Chat(ChatArgs { dismiss_proposal: Some(ref id), .. })) if id == "prop-1"
+        ));
+
+        // Conflicting modes and send-only flags fail with exit 2.
+        for bad in [
+            &["chat", "hi", "--message", "bye"][..],
+            &["chat", "hi", "--stdin"][..],
+            &["chat", "hi", "--history"][..],
+            &["chat", "hi", "--status"][..],
+            &["chat", "--history", "--status"][..],
+            &["chat", "--proposal", "p", "--dismiss-proposal", "p"][..],
+            &["chat", "--command-id", "c1", "--history"][..],
+            &["chat", "--command-id", "c1", "--status"][..],
+            &["chat", "--command-id", "c1", "--proposal", "p1"][..],
+            &["chat", "--command-id", "c1", "--dismiss-proposal", "p1"][..],
+            &["chat", "--run-id", "r1", "--history"][..],
+            &["chat", "--run-id", "r1", "--status"][..],
+            &["chat", "--run-id", "r1", "--proposal", "p1"][..],
+            &["chat", "--run-id", "r1", "--dismiss-proposal", "p1"][..],
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{bad:?}");
+        }
+
+        // `tamma unattended approve-start` accepts both positional and `--proposal` forms.
+        assert!(matches!(
+            parse(&["unattended", "approve-start", "--project", "p1", "prop-1"])
+                .unwrap()
+                .command,
+            Some(Command::Unattended {
+                action: UnattendedAction::ApproveStart {
+                    ref project,
+                    proposal: Some(ref p),
+                    proposal_flag: None,
+                }
+            }) if project == "p1" && p == "prop-1"
+        ));
+        assert!(matches!(
+            parse(&["unattended", "approve-start", "--project", "p1", "--proposal", "prop-1"])
+                .unwrap()
+                .command,
+            Some(Command::Unattended {
+                action: UnattendedAction::ApproveStart {
+                    ref project,
+                    proposal: None,
+                    proposal_flag: Some(ref p),
+                }
+            }) if project == "p1" && p == "prop-1"
+        ));
+        assert!(parse(&[
+            "unattended",
+            "approve-start",
+            "--project",
+            "p1",
+            "prop-1",
+            "--proposal",
+            "prop-2"
+        ])
+        .is_err());
     }
 
     #[test]
