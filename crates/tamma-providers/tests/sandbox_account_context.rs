@@ -14,7 +14,26 @@ fn main() {
     if mode.as_deref() == Some(std::ffi::OsStr::new(probe::MARKER)) {
         std::process::exit(probe::main());
     }
+    // The sandbox's own entry points come first: their arguments are never a list request.
+    if answered_a_list_request("sandbox_context_reaches_the_next_account_attempt") {
+        return;
+    }
     sandbox_context_reaches_the_next_account_attempt();
+}
+
+/// cargo-nextest asks a test binary for its tests with `--list` before running them, then runs
+/// each by name. This binary holds one test, so it answers the way libtest would and runs the
+/// test only when not listing (a list request that ran the test would print free text, which
+/// nextest refuses).
+fn answered_a_list_request(name: &str) -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|a| a == "--list") {
+        return false;
+    }
+    if !args.iter().any(|a| a == "--ignored") {
+        println!("{name}: test");
+    }
+    true
 }
 
 fn sandbox_context_reaches_the_next_account_attempt() {

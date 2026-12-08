@@ -456,15 +456,22 @@ impl Journal {
     /// record there).
     fn tidy_with(&self, meanwhile: impl FnOnce()) -> std::io::Result<()> {
         let (lines, mark, path) = {
+            #[cfg_attr(windows, allow(unused_mut))]
             let mut j = self.lock();
             if j.open.is_empty() {
-                if j.dead > 0 {
+                if j.dead == 0 {
+                    return Ok(());
+                }
+                // Nothing open: the file is truncated in place. Windows refuses to change the
+                // length through an append-only handle, so there it is rewritten empty the
+                // same way it is compacted.
+                #[cfg(not(windows))]
+                {
                     j.file.set_len(0)?;
                     j.dead = 0;
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            if j.dead < COMPACT_AT || j.dead <= j.live {
+            } else if j.dead < COMPACT_AT || j.dead <= j.live {
                 return Ok(());
             }
             let lines: Vec<Vec<u8>> = j.open.values().cloned().collect();

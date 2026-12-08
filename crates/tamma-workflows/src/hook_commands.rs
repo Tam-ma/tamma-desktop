@@ -1152,6 +1152,9 @@ impl Resolver<'_> {
         let p = Path::new(py);
         let inside =
             |p: &Path| p.starts_with(&self.top) || self.git_dirs.iter().any(|g| p.starts_with(g));
+        // A full path on this OS. On Windows `/c/…` (Git Bash's spelling) and `\\x` (the current
+        // drive's root) are not: where they lead can't be told here, so they are not a system
+        // Python (Git Bash would run `/c/<checkout>/.venv/…`, a program in the checkout).
         p.is_absolute()
             && !p.components().any(|c| matches!(c, Component::ParentDir))
             && !inside(p)
@@ -2819,7 +2822,8 @@ impl HandOff {
             "source" | "." if words.len() > 1 => Self::ScriptFile(1),
             c if SHELLS.contains(&c) || trusted_shell(c) => Self::shell_file(words),
             // A path: a script in the repository (a program elsewhere is the command map's).
-            c if c.contains('/') && !Path::new(c).is_absolute() => Self::ScriptFile(0),
+            // `/x` is from the root under Git Bash on Windows too, where it has no drive.
+            c if c.contains('/') && !Path::new(c).has_root() => Self::ScriptFile(0),
             _ => Self::None,
         }
     }

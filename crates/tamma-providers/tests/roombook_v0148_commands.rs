@@ -36,13 +36,35 @@ use tamma_decide::env_floor;
 use tamma_providers::approvals::ReadPolicy;
 use tamma_providers::driver::ApprovalRequest;
 
+/// This process's own folder under `<cargo tmp>/<binary>/`. cargo-nextest runs each test in
+/// its own process, all at once, so one shared folder would be emptied under a test still
+/// using it. Folders an earlier run left more than an hour ago are removed, so nothing piles up.
+fn process_folder(binary: &str) -> PathBuf {
+    let parent = Path::new(env!("CARGO_TARGET_TMPDIR")).join(binary);
+    if let Ok(entries) = std::fs::read_dir(&parent) {
+        for entry in entries.flatten() {
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+            if stale {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let dir = parent.join(std::process::id().to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 /// This binary's folder: the state root and the project checkout. Both live as long as the
 /// process (`env_floor::set_state_root` is set once per process), and a static is never dropped,
-/// so a temporary folder would outlive every run. One fixed folder in cargo's own temporary
-/// folder is emptied when a run starts instead: nothing piles up, and `cargo clean` removes it.
+/// so a temporary folder would outlive every run. A folder per process in cargo's own temporary
+/// folder is used instead ([`process_folder`]): nothing piles up, and `cargo clean` removes it.
 static HOME: LazyLock<PathBuf> = LazyLock::new(|| {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("roombook_v0148_commands");
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = process_folder("roombook_v0148_commands");
     std::fs::create_dir_all(dir.join("state")).unwrap();
     std::fs::create_dir_all(dir.join("project")).unwrap();
     tamma_core::paths::canonicalize(&dir).unwrap()
@@ -62,6 +84,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .args(["-c", "user.email=t@e", "-c", "user.name=t"])
         .args(args)
         .current_dir(dir)
+        // A fixture folder that is not a repository yet never finds the checkout around it.
+        .env("GIT_CEILING_DIRECTORIES", HOME.as_path())
         .output()
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
@@ -152,9 +176,12 @@ impl Run {
         }
     }
 
+    /// Paths are written with `/`, as Git Bash takes them on Windows too: the lines leave them
+    /// unquoted, where bash reads a `\` as an escape.
     fn fill(&self, line: &str) -> String {
-        line.replace("{TMP}", self.scratch.to_str().unwrap())
-            .replace("{STATE}", STATE.to_str().unwrap())
+        let sh = |p: &Path| p.to_str().unwrap().replace('\\', "/");
+        line.replace("{TMP}", &sh(&self.scratch))
+            .replace("{STATE}", &sh(&STATE))
     }
 
     fn decide(&self, edits: bool, line: &str) -> Verdict {
@@ -432,7 +459,11 @@ fn the_recorded_flagged_npm_test_commands_are_the_command_they_carry() {
             (plain.action.as_str(), plain.level, plain.asks),
             "{line}"
         );
-        assert!(!flagged.asks && flagged.level < 101, "{line}: {flagged:?}");
+        // The redirect then read is spared the write-then-read floor only where the sandbox is
+        // proven to contain the check (macOS and Linux, the matcher's `check_in_run`).
+        let floored = line.contains("grep") && !cfg!(any(target_os = "macos", target_os = "linux"));
+        assert_eq!(flagged.asks, floored, "{line}: {flagged:?}");
+        assert!(flagged.level < 101, "{line}: {flagged:?}");
         assert_ne!(flagged.action, "shell.run.unsandboxed", "{line}");
     }
 }

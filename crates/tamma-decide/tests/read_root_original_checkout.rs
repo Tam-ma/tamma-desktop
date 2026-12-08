@@ -47,7 +47,7 @@ struct WorktreeFixture {
 impl WorktreeFixture {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let orig = base.join("orig-project");
         let state_root = base.join("state");
         let wt = state_root.join("worktrees/run-1");

@@ -18,7 +18,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let state_root = base.join("state");
         let wt = state_root.join("worktrees/wt-1");
         let scratch = state_root.join("worktrees/scratch/wt-1");
@@ -64,6 +64,30 @@ fn classify_bash(ctx: &MatchContext, command: &str) -> (String, u8) {
         &ShippedLevels,
     );
     (cls.action_id, cls.level)
+}
+
+/// Each part's action, level, reason and what raised it: what a failure shows.
+fn parts(ctx: &MatchContext, command: &str) -> String {
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        ctx,
+        &ToolCall::Bash {
+            command: command.to_owned(),
+        },
+        CommandMap::builtin_ref(),
+        &ShippedLevels,
+    );
+    let parts: Vec<String> = cls
+        .part_decisions
+        .iter()
+        .map(|p| {
+            format!(
+                "{} {} {} ({}, raised by {:?})",
+                p.command, p.action_id, p.level, p.reason, p.raised_by
+            )
+        })
+        .collect();
+    format!("{parts:?}")
 }
 
 fn classify_read(ctx: &MatchContext, path: &str) -> (String, u8) {
@@ -138,7 +162,8 @@ fn run_temp_reads_and_writes_are_inside_run_without_expanding_vars_in_direct_too
         let (id, level) = classify_bash(&ctx, &cmd);
         assert!(
             level <= 75,
-            "expected in-run <= 75 for `{cmd}`, got {id} ({level})"
+            "expected in-run <= 75 for `{cmd}`, got {id} ({level}): {}",
+            parts(&ctx, &cmd)
         );
     }
 
@@ -252,11 +277,12 @@ fn a_check_that_runs_what_the_line_writes_after_it_still_floors_the_read() {
     }
 }
 
-/// Recorded on Windows CI (PR #579): the scratch path joined with `/`. On Windows that path is
-/// verbatim (`\\?\C:\…\scratch\wt-1/test.log`), where `/` is part of the name, so the write
-/// can't be placed and is judged as outside the run. It was locked as a write to Tamma's own
-/// state (`fs.write.agent_permissions`, 101) because a spelling rebuilt by `PathBuf::push` put it
-/// in the state root. On macOS and Linux the same text is a plain file in the scratch folder.
+/// Recorded on Windows CI (PR #579): the scratch path joined with `/`. It was locked as a write
+/// to Tamma's own state (`fs.write.agent_permissions`, 101) because a spelling rebuilt by
+/// `PathBuf::push` put it in the state root. Written plainly (`C:\…\scratch\wt-1/test.log` on
+/// Windows) it is a file in the scratch folder on every platform: Windows takes `/` and `\`
+/// alike. Written verbatim (`\\?\C:\…\scratch\wt-1/test.log`), Windows takes the `/` as part
+/// of the name, so the write can't be placed and is judged as outside the run.
 #[test]
 fn a_check_redirect_typed_with_a_slash_after_the_scratch_path_is_not_tammas_state() {
     let f = Fixture::new();
@@ -266,10 +292,22 @@ fn a_check_redirect_typed_with_a_slash_after_the_scratch_path_is_not_tammas_stat
         let cmd = format!("npm test > '{scratch}/test.log' 2>&1");
         let (id, level) = classify_bash(&ctx, &cmd);
         assert_ne!(id, "fs.write.agent_permissions", "`{cmd}` ({level})");
+        assert_eq!(
+            (id.as_str(), level),
+            ("test.run", 30),
+            "`{cmd}`: {}",
+            parts(&ctx, &cmd)
+        );
         if cfg!(windows) {
-            assert_eq!((id.as_str(), level), ("fs.write.outside", 101), "`{cmd}`");
-        } else {
-            assert_eq!((id.as_str(), level), ("test.run", 30), "`{cmd}`");
+            let verbatim = std::fs::canonicalize(&f.scratch).unwrap();
+            let cmd = format!("npm test > '{}/test.log' 2>&1", verbatim.display());
+            let (id, level) = classify_bash(&ctx, &cmd);
+            assert_eq!(
+                (id.as_str(), level),
+                ("fs.write.outside", 101),
+                "`{cmd}`: {}",
+                parts(&ctx, &cmd)
+            );
         }
     }
 }
@@ -287,7 +325,7 @@ fn only_this_runs_own_scratch_counts_for_the_check_redirect() {
     let other = f.state_root.join("worktrees/scratch/wt-2");
     std::fs::create_dir_all(&other).unwrap();
     let other = other.display();
-    let shared = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let shared = tamma_core::paths::canonicalize(std::env::temp_dir()).unwrap();
     let shared = shared.display();
     for mounted in [false, true] {
         let ctx = f.ctx(true, mounted);
@@ -567,7 +605,15 @@ fn tmp_traversal_escapes_and_secrets_stay_blocked_even_when_private_tmp_mounted(
             "Read {path}"
         );
         let (id, level) = classify_edit(&sandboxed, path);
-        assert_eq!((id.as_str(), level), ("fs.write.env", 85), "Edit {path}");
+        // Windows has no private `/tmp` mount, and a rooted path with no drive (`/tmp/.env`)
+        // has no one place there (Git Bash and Windows put it in different folders), so the
+        // edit is outside the run: refused, stricter than the env write it is elsewhere.
+        let want = if cfg!(windows) && path.starts_with('/') {
+            ("fs.write.outside", 101)
+        } else {
+            ("fs.write.env", 85)
+        };
+        assert_eq!((id.as_str(), level), want, "Edit {path}");
     }
 
     // Explicit sensitive glob patterns (`.env*`, `**/.env*`, `*.pem`) MUST keep level 101 even

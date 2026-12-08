@@ -66,6 +66,8 @@ pub fn ports_the_line_serves(command: &str) -> Vec<u16> {
 /// from the cached listener snapshot): a socket of this process binds the IPv4 and IPv6
 /// wildcard addresses without `SO_REUSEADDR`, which fails while any socket holds the port, a
 /// listener of another user or of root included (which a process listing may not see).
+/// Windows lets a wildcard bind share the port with a socket bound to one address
+/// (`127.0.0.1:port`), so the loopback addresses a local request reaches are bound too.
 /// `false` whenever that cannot be shown; an IPv6 stack that is not there holds nothing.
 fn port_unbound_now(port: u16) -> bool {
     use socket2::{Domain, Socket, Type};
@@ -92,15 +94,13 @@ fn port_unbound_now(port: u16) -> bool {
             Err(_) => Some(false),
         }
     };
-    let v4 = free(
-        Domain::IPV4,
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-    );
-    let v6 = free(
-        Domain::IPV6,
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
-    );
-    v4 == Some(true) && v6 != Some(false)
+    let v4 = [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST]
+        .into_iter()
+        .all(|ip| free(Domain::IPV4, SocketAddr::from((ip, port))) == Some(true));
+    let v6 = [Ipv6Addr::UNSPECIFIED, Ipv6Addr::LOCALHOST]
+        .into_iter()
+        .all(|ip| free(Domain::IPV6, SocketAddr::from((ip, port))) != Some(false));
+    v4 && v6
 }
 
 /// Output of inspecting one or more `curl`/`wget` parts in a shell command.

@@ -150,7 +150,11 @@ fn a_shell_line_that_only_writes_into_the_temp_folder_is_a_temp_folder_write() {
         Some(OrchestratorAnswer::ScratchWrite)
     );
     assert_eq!(
-        answer(&format!("mkdir -p {}/out", scratch.display())),
+        // Unquoted, so written with `/`: bash reads a `\` there as an escape.
+        answer(&format!(
+            "mkdir -p {}/out",
+            scratch.display().to_string().replace('\\', "/")
+        )),
         Some(OrchestratorAnswer::ScratchWrite)
     );
     assert_eq!(

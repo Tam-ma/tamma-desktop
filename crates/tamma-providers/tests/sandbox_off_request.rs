@@ -229,7 +229,9 @@ fn the_recorded_flagged_npm_test_commands_are_classified_as_the_command_they_car
         sandbox_verified: true,
         ..Default::default()
     };
-    let tmp_str = tmp.to_string_lossy();
+    // Written with `/`, as Git Bash takes it on Windows too: the line leaves it unquoted, where
+    // bash reads a `\` as an escape.
+    let tmp_str = tmp.to_string_lossy().replace('\\', "/");
     for template in [
         "npm test > {TMP}/out.txt 2>&1 ; echo $? ; grep -E 'fail' {TMP}/out.txt ; grep -c 'ok' {TMP}/out.txt",
         "npm test 2>&1 | tail -10",
@@ -253,8 +255,12 @@ fn the_recorded_flagged_npm_test_commands_are_classified_as_the_command_they_car
             "{template}"
         );
         assert_ne!(flagged_dec.action_id, SANDBOX_OFF_ACTION, "{template}");
-        assert!(flagged_dec.level <= 75, "{template}: {flagged_dec:?}");
-        assert!(!flagged_dec.escalate, "{template}: {flagged_dec:?}");
-        assert!(p.allows(Some(&worktree), &flagged), "{template}");
+        // The redirect then read is spared the write-then-read floor only where the sandbox is
+        // proven to contain the check (macOS and Linux, the matcher's `check_in_run`).
+        let floored =
+            template.contains("grep") && !cfg!(any(target_os = "macos", target_os = "linux"));
+        assert_eq!(flagged_dec.level <= 75, !floored, "{template}: {flagged_dec:?}");
+        assert_eq!(flagged_dec.escalate, floored, "{template}: {flagged_dec:?}");
+        assert_eq!(p.allows(Some(&worktree), &flagged), !floored, "{template}");
     }
 }

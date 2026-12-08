@@ -88,7 +88,11 @@ fn temporary_workspace_paths_are_private_to_each_checkout_lifetime() {
     let fx = Fx::new();
     let root = tamma_core::StateRoot::open(&fx.base.join("state")).unwrap();
     let ws = Workspace::open(WorkspaceConfig::for_state_root(&root)).unwrap();
-    assert_eq!(ws.config().root, root.path().join("worktrees"));
+    // Plain, never `\\?\C:\…` on Windows: git can't use a verbatim path.
+    assert_eq!(
+        ws.config().root,
+        tamma_core::paths::simplified(root.path()).join("worktrees")
+    );
     let rec = fx.create(&ws, "scratch", "main");
     let scratch = ws.scratch_dir(&rec.worktree_id).unwrap();
     assert!(scratch.starts_with(ws.root()));

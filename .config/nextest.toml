@@ -1,0 +1,23 @@
+# cargo-nextest settings. The Windows full-workspace CI job runs the suite with the `ci`
+# profile so a test that hangs fails on its own after a few minutes instead of stopping the
+# whole job at its time limit, and every other test still runs and reports.
+
+[profile.ci]
+fail-fast = false
+# Slow after 60 s; ended and counted as a failure after four such periods.
+slow-timeout = { period = "60s", terminate-after = 4 }
+failure-output = "immediate-final"
+
+# The 75-dial corpus replays every recorded command through the whole classifier: about
+# 80 s in a debug build on macOS, several times that on a Windows runner. It gets ten periods.
+[[profile.ci.overrides]]
+filter = 'binary(dial75_corpus) & test(corpus_replays_with_no_action_missing_and_in_folder_work_runs_at_75)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+# The store's performance gates time appends, replay and queries against fixed bounds. Run
+# beside the whole workspace's other test processes on a shared runner, the timings measure
+# the load, not the store (append p95 over its 500 ms bound on a Windows runner). They run
+# alone: the bounds stay as they are.
+[[profile.ci.overrides]]
+filter = 'package(tamma-store) & binary(perf_gates)'
+threads-required = "num-test-threads"

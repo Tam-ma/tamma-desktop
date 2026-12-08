@@ -395,7 +395,7 @@ fn claude_watermarks_skip_review_and_ephemeral_turns_and_clear_on_auth_changes()
     assert!(fx.watermarks().is_null());
     fx.claude_cost_turn("wf", "s4", None, Some(300_000));
     let home = tempfile::tempdir().unwrap();
-    let home_path = home.path().canonicalize().unwrap();
+    let home_path = tamma_core::paths::canonicalize(home.path()).unwrap();
     fx.hub
         .update(spec(
             json!({"instance_id": "claude-work", "account_home": {"custom": home_path}}),
