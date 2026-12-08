@@ -1420,6 +1420,114 @@ fn a_reply_to_tamma_reaches_tamma_while_requirements_are_gathered() {
     assert_eq!(r["requirements"]["route"], "approve", "{r}");
 }
 
+fn runs_started(h: &Harness) -> usize {
+    events(h, "WORKFLOW.RUN.STARTED").len()
+}
+
+/// #529: Tamma asks with `chat.ask` and starts the work; the run works; the person confirms in
+/// chat and Tamma calls `workflow.start` again. That start is refused (a tool result Tamma can
+/// explain) and no second flow or requirements run starts beside the open one.
+#[test]
+fn a_reply_to_tamma_never_starts_a_second_flow_beside_the_open_requirements_run() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    let run = start_from_chat(
+        &h,
+        &wf,
+        "The fix workflow has started.",
+        vec![ask(
+            "Please confirm the checks: npm run test and npm run lint.",
+        )],
+    );
+    assert_eq!(runs_started(&h), 1);
+    brain.offline.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Only that meeting moves");
+    assert_eq!(get(&wf, &run)["phase"], "respond");
+
+    tamma_says(&h, "Starting it with those checks.", vec![start_work()]);
+    let r = person_says(&wf, "Confirmed: npm run test and npm run lint.");
+    assert!(r["requirements"].is_null(), "a Tamma turn took it: {r}");
+    let refused = r["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool"] == "workflow.start")
+        .cloned()
+        .unwrap_or_else(|| panic!("no workflow.start result: {r}"));
+    assert_eq!(refused["status"], "denied", "{refused}");
+    assert_eq!(refused["code"], "WORKFLOW.START.REQUIREMENTS_OPEN");
+    assert_eq!(refused["requirements_run_id"], run.as_str());
+    assert!(refused["reason"]
+        .as_str()
+        .unwrap()
+        .contains("requirements run is still open"));
+    // Tamma read the refusal as the call's result.
+    assert!(h
+        .chat
+        .calls()
+        .last()
+        .unwrap()
+        .prompt
+        .contains("requirements run is still open"));
+    assert_eq!(runs_started(&h), 1, "no second flow");
+    let open_runs = wf.requirements_list(json!({"open_only": true})).unwrap();
+    assert_eq!(
+        open_runs["runs"].as_array().unwrap().len(),
+        1,
+        "{open_runs}"
+    );
+    assert_eq!(get(&wf, &run)["status"], "active");
+}
+
+/// #529: the person says a held message is a new request. Its Tamma turn may start that work
+/// while the thread's requirements run is still open: it is separate work.
+#[test]
+fn a_new_request_the_person_routes_starts_its_work_beside_the_open_run() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    tamma_says(&h, "", vec![]);
+    person_says(&wf, "Let people export invoices");
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+    assert_eq!(runs_started(&h), 1);
+
+    let r = person_says(&wf, "work on issue #12");
+    assert_eq!(r["requirements"]["route"], "ask", "{r}");
+    let message_id = held_of(&wf, &run)[0]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Automated starts, so the start runs at once rather than waiting on a card.
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    tamma_says(&h, "Starting issue #12.", vec![start_work()]);
+    let routed = wf
+        .requirements_route(
+            json!({"run_id": run, "message_id": message_id, "route": "new_request"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(routed["route"], "new_request");
+    let started = routed["turn"]["tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool"] == "workflow.start")
+        .cloned()
+        .unwrap_or_else(|| panic!("no workflow.start result: {routed}"));
+    assert_eq!(started["status"], "completed", "{started}");
+    assert_eq!(runs_started(&h), 2, "the new request's work started");
+    // The first run is still open beside it.
+    assert_eq!(get(&wf, &run)["status"], "active");
+}
+
 /// Review probe 1: a start turn that ends "let me know…" asks nothing. Without `chat.ask` the
 /// person's reply during the questionnaire is its answer, as before.
 #[test]

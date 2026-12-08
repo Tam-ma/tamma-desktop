@@ -1210,6 +1210,46 @@ mod tests {
         .unwrap();
     }
 
+    /// #529: a Tamma turn's own start re-checks the thread inside its start transaction, so
+    /// a requirements run opened after the turn's first check still refuses it, with nothing
+    /// written. Another thread, or an ended run, does not.
+    #[test]
+    fn a_tamma_start_is_refused_in_its_transaction_while_the_thread_has_an_open_run() {
+        let (_dir, wf) = open_test_workflows();
+        let start = || serde_json::json!({"definition_id": "adl.plan", "project_id": "proj", "brief": "x", "dry_run": true});
+        let workflows = |wf: &Workflows| -> i64 {
+            wf.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM workflows", [], |r| r.get(0))?))
+                .unwrap()
+        };
+        insert_requirements_run(&wf, "req-open", None, "active", "step", "step", None);
+        let e = wf
+            .start_unless_requirements_open(start(), "local:test", "orc:proj")
+            .unwrap_err();
+        assert_eq!(
+            e.stable_code(),
+            Some(crate::requirements::driver::REQUIREMENTS_OPEN_CODE)
+        );
+        assert_eq!(e.data.unwrap()["requirements_run_id"], "req-open");
+        assert_eq!(workflows(&wf), 0, "nothing written");
+
+        // Another thread's open run does not refuse it.
+        wf.start_unless_requirements_open(start(), "local:test", "orc:other")
+            .unwrap();
+        assert_eq!(workflows(&wf), 1);
+        // Once the run ended, the thread's start goes through.
+        wf.tx(|tx| {
+            tx.execute(
+                "UPDATE requirements_runs SET status = 'completed' WHERE run_id = 'req-open'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        wf.start_unless_requirements_open(start(), "local:test", "orc:proj")
+            .unwrap();
+        assert_eq!(workflows(&wf), 2);
+    }
+
     #[test]
     fn running_workflow_count_includes_active_devrun_on_waiting_workflow() {
         let (_dir, wf) = open_test_workflows();

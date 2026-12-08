@@ -2365,6 +2365,18 @@ pub(crate) fn open_thread_run(
         .next())
 }
 
+/// The stable code of a start refused because the thread has an open requirements run (#529).
+pub(crate) const REQUIREMENTS_OPEN_CODE: &str = "WORKFLOW.START.REQUIREMENTS_OPEN";
+
+/// What Tamma reads when it tries to start work while the thread's requirements run is open.
+pub(crate) const REQUIREMENTS_OPEN_REASON: &str = "Work is already being set up on this thread: its requirements run is still open, so no second flow starts beside it. Tell the person the open run goes on and takes their reply; if they want separate work, they can say it is a new request.";
+
+/// The refusal of a start while `run_id` is open on the thread.
+pub(crate) fn requirements_open_error(run_id: &str) -> WorkflowError {
+    WorkflowError::conflict(REQUIREMENTS_OPEN_REASON)
+        .with_data(json!({"code": REQUIREMENTS_OPEN_CODE, "requirements_run_id": run_id}))
+}
+
 /// Shows the questions in this computer's wording (the server holds a scrubbed copy).
 fn overlay_local_wording(questions: &mut [ReqQuestion], local: &[ReqQuestion]) {
     for q in questions {

@@ -2000,6 +2000,7 @@ impl Workflows {
             cloud_enabled,
             original_request,
             asked_from,
+            new_request,
         } = start;
         if call.tool == JEV_DECIDE {
             return self.orc_jev_decide(project, call, chat, root);
@@ -2035,6 +2036,18 @@ impl Workflows {
         } else {
             json!({})
         };
+        // A Tamma turn never starts a second flow beside the thread's open requirements run;
+        // the reply goes to that run. Only the person's "new request" starts separate work
+        // (#529). A dry run lands nothing, so it may still preview.
+        let busy_thread = (*name == "workflow.start" && !new_request && args["dry_run"] != true)
+            .then(|| crate::requirements::driver::project_thread(project));
+        if let Some(thread) = &busy_thread {
+            match self.read(|c| crate::requirements::driver::open_thread_run(c, project, thread)) {
+                Ok(Some(open)) => return requirements_open_refusal(name, &open.run_id),
+                Ok(None) => {}
+                Err(e) => return json!({"tool": name, "status": "failed", "reason": e.message}),
+            }
+        }
         // A local-only workflow (the repository check) always runs on this computer: it is
         // never rewritten into a Tamma AI playbook.
         let local_only = args["definition_id"]
@@ -2156,7 +2169,12 @@ impl Workflows {
                                 planned
                             })
                     } else if decision == Decision::Automated && can_start {
-                        self.start_replacing_cards(project, args, &principal)
+                        self.start_replacing_cards(
+                            project,
+                            args,
+                            &principal,
+                            busy_thread.as_deref(),
+                        )
                     } else {
                         let Some(definition) = args["definition_id"]
                             .as_str()
@@ -2243,6 +2261,16 @@ impl Workflows {
                     done["dry_run"] = json!(true);
                 }
                 done
+            }
+            Err(e)
+                if e.stable_code() == Some(crate::requirements::driver::REQUIREMENTS_OPEN_CODE) =>
+            {
+                let run_id = e
+                    .data
+                    .as_ref()
+                    .and_then(|d| d["requirements_run_id"].as_str())
+                    .unwrap_or_default();
+                requirements_open_refusal(name, run_id)
             }
             Err(e) => json!({"tool": name, "status": "failed", "reason": e.message}),
         }
@@ -2433,7 +2461,15 @@ impl Workflows {
     /// `project` so an older card cannot start the work a second time. The cards are replaced
     /// before the start (an approval racing it then finds them replaced), and given back if
     /// the start fails. The start runs its own transactions, so it cannot share one with this.
-    fn start_replacing_cards(&self, project: &str, args: Value, principal: &str) -> Result<Value> {
+    /// With `unless_open_on`, the start is refused in its own transaction while that thread
+    /// has an open requirements run (a Tamma turn's own start, #529).
+    fn start_replacing_cards(
+        &self,
+        project: &str,
+        args: Value,
+        principal: &str,
+        unless_open_on: Option<&str>,
+    ) -> Result<Value> {
         let replaced: Vec<String> = self.tx(|tx| {
             let ids = tx
                 .prepare(
@@ -2449,13 +2485,16 @@ impl Workflows {
             )?;
             Ok(ids)
         })?;
-        self.start_with_approved_lint(args, principal)
-            .inspect_err(|_| {
-                // Nothing started: the cards wait again, unless a newer proposal came since.
-                let _ = self.tx(|tx| {
-                    for id in &replaced {
-                        tx.execute(
-                            "UPDATE orc_messages SET state = 'recorded'
+        match unless_open_on {
+            Some(thread) => self.start_unless_requirements_open(args, principal, thread),
+            None => self.start_with_approved_lint(args, principal),
+        }
+        .inspect_err(|_| {
+            // Nothing started: the cards wait again, unless a newer proposal came since.
+            let _ = self.tx(|tx| {
+                for id in &replaced {
+                    tx.execute(
+                        "UPDATE orc_messages SET state = 'recorded'
                              WHERE message_id = ?1 AND project_id = ?2 AND state = 'superseded'
                                AND NOT EXISTS (
                                  SELECT 1 FROM orc_messages newer
@@ -2463,12 +2502,12 @@ impl Workflows {
                                    AND newer.kind = 'start.proposal'
                                    AND newer.seq > orc_messages.seq
                                )",
-                            [id.as_str(), project],
-                        )?;
-                    }
-                    Ok(())
-                });
-            })
+                        [id.as_str(), project],
+                    )?;
+                }
+                Ok(())
+            });
+        })
     }
 
     /// `orc.dismiss_start {project_id, proposal_id}`: the person turns down a start proposal
@@ -2632,7 +2671,11 @@ impl Workflows {
             run_id: None,
             root: root.as_ref(),
             allow_cloud: true,
-            wake: WakeRules::default(),
+            // The person said it is separate work: it may start beside the open run.
+            wake: WakeRules {
+                new_request: true,
+                ..WakeRules::default()
+            },
             turn_key: None,
             suppress_unavailable_message: false,
         })?;
@@ -3306,6 +3349,7 @@ impl Workflows {
                             cloud_enabled,
                             original_request: t_wake.original_request.as_deref(),
                             asked_from: t_wake.asked_from.as_deref(),
+                            new_request: t_wake.new_request,
                         },
                         root.as_ref(),
                     )
@@ -3505,6 +3549,7 @@ impl Workflows {
                     .is_string()
                     .then(|| body["workflow_id"].as_str().map(str::to_owned))
                     .flatten(),
+                new_request: false,
             };
             Ok(Some((
                 orc_id,
@@ -3668,6 +3713,21 @@ struct StartFrom<'a> {
     original_request: Option<&'a str>,
     /// The failed run this wake-up starts again: the run started takes its asked items.
     asked_from: Option<&'a str>,
+    /// The person said this message is a new request: an open requirements run on the
+    /// thread does not refuse the start (#529).
+    new_request: bool,
+}
+
+/// The tool result of a Tamma turn's start refused while the thread's requirements run
+/// `run_id` is open (#529): denied, with a reason the model can tell the person.
+fn requirements_open_refusal(tool: &str, run_id: &str) -> Value {
+    json!({
+        "tool": tool,
+        "status": "denied",
+        "code": crate::requirements::driver::REQUIREMENTS_OPEN_CODE,
+        "reason": crate::requirements::driver::REQUIREMENTS_OPEN_REASON,
+        "requirements_run_id": run_id,
+    })
 }
 
 /// What a wake-up turn may do (#255).
@@ -3682,6 +3742,9 @@ struct WakeRules {
     original_request: Option<String>,
     /// The failed run, whose asked items the run started again takes.
     asked_from: Option<String>,
+    /// The person chose "new request" for a held message (`requirements.route`): the turn may
+    /// start work while the thread's requirements run is open, as separate work (#529).
+    new_request: bool,
 }
 /// Strips any legacy `proposal` body (folder paths, proposed commands, free text) from
 /// `orc.chat` `tool_results` (e.g. replayed receipts persisted before #360).
