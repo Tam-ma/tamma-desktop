@@ -21430,8 +21430,8 @@ mod tests {
 
     /// A name with a hidden direction mark (U+202E) is a plain name in the run, on every OS:
     /// `ls '\u{202e}x'` is the read `ls x` is. The model is not shown such a call (the
-    /// Orchestrator withholds it), but the rules read it as written. On failure each step of
-    /// the path check is shown.
+    /// Orchestrator withholds it), but the rules read it as written. On failure each layer of
+    /// the classifier is run on the context it prepares, to show where the name is refused.
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_name_with_a_direction_mark_is_a_plain_name_in_the_run() {
@@ -21439,60 +21439,81 @@ mod tests {
         let root = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let ctx = MatchContext::for_run(&root);
         let map = CommandMap::builtin_ref();
+        let matrix = shipped_matrix();
         for name in ["x", "\u{202e}x"] {
+            let command = format!("ls '{name}'");
             let cls = classify_call_with_map(
-                shipped_matrix(),
+                matrix,
                 &ctx,
                 &ToolCall::Bash {
-                    command: format!("ls '{name}'"),
+                    command: command.clone(),
                 },
                 map,
                 &ShippedLevels,
             );
-            let steps = || {
-                let ctx = MatchContext::for_run(&root);
-                let cwd = ctx.cwd.clone();
-                resolve_logical_paths_ctx(name, cwd.as_deref(), &ctx)
-                    .iter()
-                    .map(|rp| {
-                        format!(
-                            "path {:?} raw {:?} unplaceable {} scope {:?} canon {:?} state {} \
-                             read {}",
-                            rp.path,
-                            rp.raw_joined,
-                            rp.unplaceable,
-                            infer_path_scope(rp, &ctx),
-                            canonicalize_with_suffix(&rp.raw_joined, &ctx),
-                            path_is_inside_state_root(rp, None, &ctx),
-                            classify_read(shipped_matrix(), &ctx, name, &ShippedLevels).level,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            };
-            // The form's own check, as the `ls` part runs it: with the folder as given, and
-            // spelled with `/` as the shell reader passes a folder on Windows.
-            let host_checks = || {
+            let layers = || {
+                let shown = |c: &Classification| {
+                    format!(
+                        "{} {} {:?}",
+                        c.action_id,
+                        c.level,
+                        c.command_shape.as_ref().map(|s| s.rejection_reason)
+                    )
+                };
+                let budget = |c: &MatchContext| {
+                    c.eval_state
+                        .lock()
+                        .map(|s| (s.total_path_evals, s.budget_exceeded))
+                        .ok()
+                };
                 let facts = FactSet::default();
-                let slash = root.to_string_lossy().replace('\\', "/");
-                [ctx.clone(), ctx.clone().with_cwd(PathBuf::from(&slash))]
-                    .iter()
-                    .map(|c| {
-                        let host = MatcherFormHost {
-                            matrix: shipped_matrix(),
-                            eff_ctx: c,
-                            facts: &facts,
-                            cmd_env: &[],
-                            is_pipe_rhs: false,
-                            has_redirections: false,
-                            is_push: false,
-                        };
-                        (
-                            c.cwd.clone(),
-                            host.validate_path_in_project(name, false, false, true),
-                            host.validate_path_in_project(name, false, false, false),
-                        )
-                    })
-                    .collect::<Vec<_>>()
+                let p = ctx.prepare_for_classification();
+                let host = MatcherFormHost {
+                    matrix,
+                    eff_ctx: &p,
+                    facts: &facts,
+                    cmd_env: &[],
+                    is_pipe_rhs: false,
+                    has_redirections: false,
+                    is_push: false,
+                };
+                let argv = vec!["ls".to_owned(), name.to_owned()];
+                let mut out = vec![
+                    format!("prepared cwd {:?} run {:?}", p.cwd, p.run_root),
+                    format!(
+                        "check {} read {}",
+                        host.validate_path_in_project(name, false, false, true),
+                        classify_read(matrix, &p, name, &ShippedLevels).level
+                    ),
+                    format!("map {:?}", map.match_segment("ls", &argv, &host)),
+                ];
+                let (segments, _) = split_shell_segments(&command);
+                for seg in &segments {
+                    out.push(format!(
+                        "segment {:?} argv {:?}",
+                        seg.text,
+                        parse_segment_redirects(&seg.text).argv
+                    ));
+                }
+                let p = ctx.prepare_for_classification();
+                let c = classify_bash_segment(
+                    matrix,
+                    &p,
+                    &command,
+                    false,
+                    &BTreeSet::new(),
+                    map,
+                    &ShippedLevels,
+                    0,
+                );
+                out.push(format!("segment {} budget {:?}", shown(&c), budget(&p)));
+                let p = ctx.prepare_for_classification();
+                let c = classify_bash_depth(matrix, &p, &command, map, &ShippedLevels, 0);
+                out.push(format!("within {} budget {:?}", shown(&c), budget(&p)));
+                let p = ctx.prepare_for_classification();
+                let c = classify_bash(matrix, &p, &command, map, &ShippedLevels);
+                out.push(format!("bash {} budget {:?}", shown(&c), budget(&p)));
+                out
             };
             let words: Vec<_> = cls
                 .part_decisions
@@ -21502,10 +21523,8 @@ mod tests {
             assert_eq!(
                 (cls.action_id.as_str(), cls.level),
                 ("fs.read", 0),
-                "{name:?} in {root:?} (cwd {:?}): parts {words:?}, form check {:?}, steps {:?}",
-                ctx.cwd,
-                host_checks(),
-                steps()
+                "{name:?} in {root:?}: parts {words:?}, layers {:#?}",
+                layers()
             );
         }
     }
