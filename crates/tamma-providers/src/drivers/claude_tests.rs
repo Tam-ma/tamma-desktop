@@ -580,13 +580,23 @@ fn bridge_interrupt_deny_and_errors() {
 
     // A future version, and a v1 bridge (which would accept a freeform `updatedInput`), are
     // both refused at the handshake, before any tool can be asked for (#478).
+    // A real v1 bridge follows its `ready` with its own `error` and `done` once it reads the
+    // v2 `start`; the handshake error is the one reported, and nothing after it is acted on.
     for proto in [99, 1] {
         let (peer, _) = mock(move |m| {
             m.recv();
             m.emit(json!({"type": "ready", "protocol": proto}));
+            if proto == 1 {
+                m.emit(json!({"type": "error", "message": "unsupported protocol version 2"}));
+                m.emit(
+                    json!({"type": "approval_request", "requestId": "a1", "toolName": "Bash",
+                    "input": {"command": "ls"}, "toolUseId": null, "suggestions": null}),
+                );
+                m.emit(json!({"type": "done"}));
+            }
             m.wait_eof();
         });
-        let (_, exec) = collecting();
+        let (sink, exec) = collecting();
         let e = drive_session(
             peer,
             &BridgeWire,
@@ -595,7 +605,14 @@ fn bridge_interrupt_deny_and_errors() {
             limits(),
         )
         .unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Unsupported, "protocol {proto}");
+        assert_eq!(e.kind, ErrorKind::Unsupported, "protocol {proto}: {e:?}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, TurnEvent::ApprovalRequested(_))),
+            "protocol {proto}"
+        );
     }
 }
 

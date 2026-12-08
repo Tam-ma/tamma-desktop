@@ -8,7 +8,7 @@
 //! | `config.transport` | Peer | Wire |
 //! |---|---|---|
 //! | `stream_json` (default) | `claude -p --input-format stream-json --output-format stream-json …` | Claude's bidirectional JSONL (`user`, `stream_event`, `assistant`, `result`, `control_request` / `control_response`) |
-//! | `agent_sdk` | `node <config.bridge_command>` (`@tamma/claude-sdk-bridge`, wrapping `@anthropic-ai/claude-agent-sdk`, which in turn runs the same `claude` binary) | Tamma bridge NDJSON v1: `start` / `user` / `approval` / `interrupt` in, `ready` / `sdk_message` / `approval_request` / `error` / `done` out |
+//! | `agent_sdk` | `node <config.bridge_command>` (`@tamma/claude-sdk-bridge`, wrapping `@anthropic-ai/claude-agent-sdk`, which in turn runs the same `claude` binary) | Tamma bridge NDJSON v2: `start` / `user` / `approval` / `interrupt` in, `ready` / `sdk_message` / `approval_request` / `error` / `done` out |
 //!
 //! Both feed one session loop: live text and thinking deltas, tool calls and results, rate-limit
 //! observations and the final `result` usage go to the [`TurnEventSink`]; tool permission
@@ -967,7 +967,7 @@ fn drive_inner(
     // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
     let mut rejection: Option<LimitRejection> = None;
 
-    loop {
+    'frames: loop {
         let now = Instant::now();
         if exec.cancel.is_cancelled() && interrupted_at.is_none() {
             interrupt_seq += 1;
@@ -1049,8 +1049,12 @@ fn drive_inner(
                 }
                 Inbound::Legacy(v) => legacy = Some(v),
                 Inbound::Fatal(e) => {
+                    // Stop reading: a later frame (a v1 bridge's own `error` after an
+                    // incompatible `ready`, or an `approval_request`) must neither replace this
+                    // error nor be acted on. Teardown below is bounded by `exit_grace`.
                     outcome = Some(Err(e));
                     peer.close_stdin();
+                    break 'frames;
                 }
             }
         }
