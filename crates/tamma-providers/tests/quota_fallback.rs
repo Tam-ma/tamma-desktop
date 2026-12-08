@@ -15,6 +15,7 @@ use tamma_providers::driver::{
     ProviderError, TurnEvent, TurnExecutionContext, TurnOutcome,
 };
 use tamma_providers::drivers::{InteractiveTurn, ScriptedFactory};
+use tamma_providers::hub::HandoffStep;
 use tamma_providers::usage::WindowKind;
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
 
@@ -1020,6 +1021,96 @@ fn r9_a_fresh_step_of_another_stage_is_handed_nothing_and_resumes_no_thread() {
     let requests = rig.factory.account("b").requests();
     let last = requests.last().unwrap();
     assert!(last.input.ends_with("Test step 2."), "{}", last.input);
+    assert!(last.handoff.is_none(), "{:?}", last.handoff);
+    assert_eq!(last.native_thread_id, None);
+}
+
+#[test]
+fn the_switch_preview_carries_what_a_fresh_step_would_be_handed() {
+    let rig = Rig::new();
+    let (_dir, root) = checkout();
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    // An earlier, finished turn of the same work: it has a session to resume.
+    rig.hub
+        .run_turn(coder_turn("wf-preview", &root, "Write the plan."))
+        .unwrap();
+    let step = |stage: &str, input: &str| {
+        let mut s = coder_turn("wf-preview", &root, input);
+        s.fresh_session = true;
+        s.stage_id = Some(stage.into());
+        s
+    };
+    // The implement step stops on a after its tools ran, and fails on b too: it stays
+    // interrupted.
+    work_then_stop(&rig, &root, &exec, weekly_out(T0 + 5 * HOUR));
+    rig.factory
+        .account("b")
+        .fail_next_turn(ProviderError::new(ErrorKind::Unknown, "boom"));
+    let _ = rig
+        .hub
+        .run_turn_streaming(step("implement", "Implement step 2."), &exec);
+    let fresh = |stage: &str| HandoffStep {
+        fresh_session: true,
+        stage_id: Some(stage.into()),
+        review: false,
+    };
+
+    // A turn that continues the session is handed the whole lineage.
+    let whole = rig.hub.plan_handoff("wf-preview", "b").unwrap();
+    assert!(
+        whole.summary.contains("Write the plan."),
+        "{}",
+        whole.summary
+    );
+
+    // The implement step again: only its own stopped attempt, no earlier step, no session.
+    let implement = rig
+        .hub
+        .plan_handoff_for("wf-preview", "b", &fresh("implement"))
+        .unwrap();
+    assert!(!implement.covered_runs.is_empty());
+    assert!(implement.covered_runs.len() < whole.covered_runs.len());
+    assert!(
+        !implement.summary.contains("Write the plan."),
+        "{}",
+        implement.summary
+    );
+    assert!(
+        implement.summary.contains("cargo test"),
+        "{}",
+        implement.summary
+    );
+    assert_eq!(implement.target_native_thread_id, None);
+
+    // Another stage's fresh step and a review are handed nothing, as their turns are.
+    for preview in [
+        rig.hub
+            .plan_handoff_for("wf-preview", "b", &fresh("test"))
+            .unwrap(),
+        rig.hub
+            .plan_handoff_for(
+                "wf-preview",
+                "b",
+                &HandoffStep {
+                    review: true,
+                    ..HandoffStep::default()
+                },
+            )
+            .unwrap(),
+    ] {
+        assert!(!preview.has_prompt(), "{}", preview.summary);
+        assert!(preview.covered_runs.is_empty());
+        assert_eq!(preview.target_native_thread_id, None);
+    }
+
+    // What the preview said is what the test step's turn is then handed: nothing.
+    let r = rig
+        .hub
+        .run_turn_streaming(step("test", "Test step 2."), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    let requests = rig.factory.account("b").requests();
+    let last = requests.last().unwrap();
     assert!(last.handoff.is_none(), "{:?}", last.handoff);
     assert_eq!(last.native_thread_id, None);
 }

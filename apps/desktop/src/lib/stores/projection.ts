@@ -27,6 +27,7 @@ import {
   type CompletionVerdict,
   type ReadyToMerge,
   type DecisionOption,
+  type FailoverEntry,
   type FailoverReason,
   type LawhDecision,
   type OrcItem,
@@ -122,6 +123,8 @@ export const PROJECTED_TYPES = [
   "PROVIDER.QUOTA.UPDATED",
   "PROVIDER.QUOTA.EXHAUSTED",
   "PROVIDER.FAILOVER.SWITCHED",
+  "PROVIDER_FAILOVER.QUOTA.FELL_BACK",
+  "CONTEXT_HANDOFF.PREPARE.SUCCEEDED",
   "PROVIDER.QUOTA.RECOVERED",
   "PROVIDER.LIMIT.NOTICE",
   "LAWH.DECISION.PUBLISHED",
@@ -1031,9 +1034,37 @@ function setStatus(state: DaemonState, id: string, status: AccountStatus): void 
   if (a) a.status = status;
 }
 
-function failover(state: DaemonState, ev: StoredEvent, from: string, to: string, reason: FailoverReason, task: string): void {
+/** Events recorded for one switch land within this of each other. */
+const SAME_SWITCH_MS = 60_000;
+
+/** The newest recorded switch that `match` accepts. */
+function latestFailover(state: DaemonState, match: (f: FailoverEntry) => boolean): FailoverEntry | undefined {
+  for (let i = state.failover.length - 1; i >= 0; i -= 1) {
+    const f = state.failover[i]!;
+    if (match(f)) return f;
+  }
+  return undefined;
+}
+
+/**
+ * Records one account switch. `quota` marks the two records of one quota switch
+ * (`PROVIDER_FAILOVER.QUOTA.FELL_BACK`, then `PROVIDER.QUOTA.EXHAUSTED` with `to`): the
+ * second joins the first, so one switch is one entry.
+ */
+function failover(state: DaemonState, ev: StoredEvent, from: string, to: string, reason: FailoverReason, task: string, quota = false): void {
   if (state.failover.some((f) => f.id === ev.event_id)) return;
-  state.failover.push({ id: ev.event_id, at: at(ev), from, to, reason, task });
+  const when = at(ev);
+  const workflowId = (ev.payload ? str(ev.payload, "workflowId") : null) ?? tag(ev, "workflowId") ?? undefined;
+  if (quota) {
+    // The latest switch of the same work (any work when either side does not name it).
+    const last = latestFailover(state, (f) => f.workflowId === undefined || workflowId === undefined || f.workflowId === workflowId);
+    if (last && last.from === from && last.to === to && Math.abs(last.at - when) <= SAME_SWITCH_MS) {
+      if (!last.task && task) last.task = task;
+      if (last.workflowId === undefined && workflowId !== undefined) last.workflowId = workflowId;
+      return;
+    }
+  }
+  state.failover.push({ id: ev.event_id, at: when, from, to, reason, task, ...(workflowId ? { workflowId } : {}) });
   if (state.failover.length > 200) state.failover.splice(0, state.failover.length - 200);
 }
 
@@ -1595,7 +1626,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const to = str(p, "to");
       if (to) {
         setStatus(state, to, "active");
-        failover(state, ev, id, to, "exhausted", str(p, "task") ?? "");
+        failover(state, ev, id, to, "exhausted", str(p, "task") ?? "", true);
       }
       syncQuotaPill(state);
       return;
@@ -1608,6 +1639,36 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       setStatus(state, to, "active");
       failover(state, ev, from, to, oneOf(p["kind"] ?? p["reason"], ["preemptive", "exhausted", "recovered", "manual", "error"] as const) ?? "manual", str(p, "task") ?? "");
       syncQuotaPill(state);
+      return;
+    }
+    case "PROVIDER_FAILOVER.QUOTA.FELL_BACK": {
+      // Work moved off a used-up (or nearly used-up) account. A quota switch has no
+      // `PROVIDER.FAILOVER.SWITCHED`, so this is its record in the recent switches. The person
+      // hears about it from the Orchestrator in the chat, never as a banner.
+      const from = str(p, "fromAccountId");
+      const to = str(p, "toAccountId");
+      if (!from || !to || from === to) return;
+      const out = p["fromReason"] !== "nearly_used_up";
+      if (out) setStatus(state, from, "exhausted");
+      else if (state.accounts.find((a) => a.id === from)?.status === "active") setStatus(state, from, "standby");
+      setStatus(state, to, "active");
+      const reason: FailoverReason = p["mode"] === "accepted" ? "manual" : out ? "exhausted" : "preemptive";
+      failover(state, ev, from, to, reason, str(p, "task") ?? "", true);
+      syncQuotaPill(state);
+      return;
+    }
+    case "CONTEXT_HANDOFF.PREPARE.SUCCEEDED": {
+      // The task's context was handed to the account the work moved to: marks that switch.
+      // A handoff for a turn that did not switch accounts changes nothing.
+      const target = str(p, "targetInstanceId") ?? tag(ev, "providerInstanceId");
+      const workflowId = str(p, "workflowId") ?? tag(ev, "workflowId");
+      if (!target) return;
+      const when = at(ev);
+      const entry = latestFailover(
+        state,
+        (f) => f.to === target && Math.abs(when - f.at) <= SAME_SWITCH_MS && (!workflowId || !f.workflowId || f.workflowId === workflowId),
+      );
+      if (entry) entry.carried = true;
       return;
     }
     case "PROVIDER.QUOTA.RECOVERED": {

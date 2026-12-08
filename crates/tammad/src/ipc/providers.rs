@@ -216,6 +216,15 @@ struct CredentialParams {
 struct HandoffParams {
     workflow_id: String,
     target_instance_id: String,
+    /// The next turn starts a fresh session (a workflow step): preview what it is handed.
+    #[serde(default)]
+    fresh_session: bool,
+    /// That step's stage: a fresh step is handed only its own stopped attempts.
+    #[serde(default)]
+    stage_id: Option<String>,
+    /// The next turn is a review: it is handed nothing.
+    #[serde(default)]
+    review: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -531,7 +540,12 @@ fn call(
         "provider.turn.run" => hub.run_turn(params::<TurnSpec>(raw)?),
         "provider.handoff.plan" => {
             let p: HandoffParams = params(raw)?;
-            hub.plan_handoff(&p.workflow_id, &p.target_instance_id)
+            let step = tamma_providers::hub::HandoffStep {
+                fresh_session: p.fresh_session,
+                stage_id: p.stage_id,
+                review: p.review,
+            };
+            hub.plan_handoff_for(&p.workflow_id, &p.target_instance_id, &step)
                 .map(|h| serde_json::to_value(h).expect("a context hand-off serializes"))
         }
         "provider.budget.status" => {
