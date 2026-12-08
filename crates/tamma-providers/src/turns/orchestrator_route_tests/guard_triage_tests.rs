@@ -327,8 +327,9 @@ fn a_busy_judge_or_a_withheld_call_goes_to_the_person() {
         assert_eq!(
             crate::orchestrator_route::route(&ask).rule,
             RouteRule::GuardTriage,
-            "{}",
-            req.input
+            "{}: {:?}",
+            req.input,
+            policy.classify_decision("p", "r", Some(&root), req).action
         );
         f(&ask);
     };

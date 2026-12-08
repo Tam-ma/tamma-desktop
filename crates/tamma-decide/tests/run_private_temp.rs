@@ -66,6 +66,30 @@ fn classify_bash(ctx: &MatchContext, command: &str) -> (String, u8) {
     (cls.action_id, cls.level)
 }
 
+/// Each part's action, level, reason and what raised it: what a failure shows.
+fn parts(ctx: &MatchContext, command: &str) -> String {
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        ctx,
+        &ToolCall::Bash {
+            command: command.to_owned(),
+        },
+        CommandMap::builtin_ref(),
+        &ShippedLevels,
+    );
+    let parts: Vec<String> = cls
+        .part_decisions
+        .iter()
+        .map(|p| {
+            format!(
+                "{} {} {} ({}, raised by {:?})",
+                p.command, p.action_id, p.level, p.reason, p.raised_by
+            )
+        })
+        .collect();
+    format!("{parts:?}")
+}
+
 fn classify_read(ctx: &MatchContext, path: &str) -> (String, u8) {
     let cls = classify_call_with_map(
         shipped_matrix(),
@@ -138,7 +162,8 @@ fn run_temp_reads_and_writes_are_inside_run_without_expanding_vars_in_direct_too
         let (id, level) = classify_bash(&ctx, &cmd);
         assert!(
             level <= 75,
-            "expected in-run <= 75 for `{cmd}`, got {id} ({level})"
+            "expected in-run <= 75 for `{cmd}`, got {id} ({level}): {}",
+            parts(&ctx, &cmd)
         );
     }
 
@@ -257,7 +282,12 @@ fn a_check_redirect_typed_with_a_slash_after_the_scratch_path_is_not_tammas_stat
         let (id, level) = classify_bash(&ctx, &cmd);
         assert_ne!(id, "fs.write.agent_permissions", "`{cmd}` ({level})");
         if cfg!(windows) {
-            assert_eq!((id.as_str(), level), ("fs.write.outside", 101), "`{cmd}`");
+            assert_eq!(
+                (id.as_str(), level),
+                ("fs.write.outside", 101),
+                "`{cmd}`: {}",
+                parts(&ctx, &cmd)
+            );
         } else {
             assert_eq!((id.as_str(), level), ("test.run", 30), "`{cmd}`");
         }

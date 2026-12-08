@@ -545,12 +545,25 @@ pub fn targets_in(input: &serde_json::Value, shell: bool) -> Words {
                         .as_str()
                         .filter(|_| top && FOLDER_KEYS.contains(&k.as_str()))
                     {
-                        let dir = if cfg!(windows) {
-                            std::borrow::Cow::Owned(dir.replace('\\', "/"))
+                        if cfg!(windows) {
+                            let dir = dir.trim();
+                            let b = dir.as_bytes();
+                            let drive = b.len() >= 3
+                                && b[0].is_ascii_alphabetic()
+                                && b[1] == b':'
+                                && matches!(b[2], b'/' | b'\\');
+                            // A plain drive path is named as written, the way the model lists it.
+                            if drive
+                                && !dir.contains(['$', '`', '%', '\'', '"', '\n'])
+                                && !dir.split(['/', '\\']).any(|c| c == "..")
+                            {
+                                out.targets.push(Target::Path(dir.to_owned()));
+                            } else {
+                                words(&dir.replace('\\', "/"), shell, out);
+                            }
                         } else {
-                            std::borrow::Cow::Borrowed(dir)
-                        };
-                        words(&dir, shell, out);
+                            words(dir, shell, out);
+                        }
                         continue;
                     }
                     // An environment object (`"env": {"LD_PRELOAD": …}`) assigns its keys.
@@ -855,7 +868,17 @@ pub fn place(w: &str, words: &mut Words) {
     if w.is_empty() {
         return;
     }
-    if let Some((_, rest)) = w.split_once("://") {
+    // On Windows a letter, a colon and a separator is a drive's path (`C:/x`), not `host:path`
+    // (scp there reads it as a local path too).
+    let b = w.as_bytes();
+    if cfg!(windows)
+        && b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'/' | b'\\')
+    {
+        words.targets.push(Target::Path(w.to_owned()));
+    } else if let Some((_, rest)) = w.split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         let host = authority.rsplit('@').next().unwrap_or("");
         words.targets.push(Target::Host(host_name(host)));

@@ -964,6 +964,13 @@ fn roombook_888_shape_is_answered_without_a_person() {
         root.display()
     );
     let decision = exec.decide(&bash("rb-888", &command));
+    // The check's redirect into the scratch folder is spared the write-then-read floor only
+    // where the sandbox is proven to contain the check (macOS and Linux, the matcher's
+    // `check_in_run`): elsewhere the line asks a person.
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        assert_ne!(decision, ApprovalDecision::AllowOnce);
+        return;
+    }
     let a = run.audits().pop().unwrap();
     assert!(!carded(&turn, "rb-888"), "a person card: {a}");
     assert_eq!(decision, ApprovalDecision::AllowOnce, "{a}");
