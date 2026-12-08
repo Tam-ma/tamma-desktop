@@ -20,7 +20,6 @@
   import AgentMessageRow from "./AgentMessageRow.svelte";
   import InterventionCard from "./InterventionCard.svelte";
   import PeerMessageRow from "./PeerMessageRow.svelte";
-  import QuotaSwitchOffer from "./QuotaSwitchOffer.svelte";
   import RunCompletionCard from "./RunCompletionCard.svelte";
   import StartProposalCard from "./StartProposalCard.svelte";
 
@@ -124,9 +123,9 @@
   <!-- The reply: plain prose, no bubble and no author gutter. -->
   <article class="group thread-col pt-2" aria-label="{item.author === "orc" ? i18n.t("chat.assistant") : item.author} message" data-role={item.role}>
     {#if item.failure === "quota_exhausted"}
-      <!-- Out of usage: the real reason and reset time, and the offered account. -->
+      <!-- Out of usage with no other account left: the real reason and reset time. The chat
+           moves to another ranked account on its own when one has usage, so nothing is offered. -->
       <p class="thread-measure text-prose break-words whitespace-pre-wrap text-warn" data-testid="quota-reason">{item.text}</p>
-      {#if item.quota}<QuotaSwitchOffer offer={item.quota} />{/if}
     {:else if item.failure}
       <p class="thread-measure text-prose break-words whitespace-pre-wrap text-muted">{i18n.t(item.failure === "provider_turn.no_ready_provider" ? "chat.noProvider" : item.failure === "weaker_model_only" ? "chat.weakerModelOnly" : item.failure === "context_too_small" ? "chat.contextTooSmall" : item.failure === "cancelled" ? "chat.stopped" : "chat.unavailable")}{#if item.streaming}<span class="ml-0.5 inline-block h-4 w-0.5 animate-pulse rounded-full bg-accent align-middle"></span>{/if}</p>
     {:else}

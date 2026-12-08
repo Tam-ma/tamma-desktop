@@ -111,18 +111,19 @@ afterEach(() => {
 });
 
 describe("a start waiting on the person", () => {
-  it("stays where it arrived, above Tamma's later reply, and the chat brings it into view", () => {
+  it("sits below Tamma's reply about it (P0 v0.1.61), and the chat brings it into view", () => {
     const state = initialDaemonState();
     const effects: Effect[] = [];
     applyStoredEvents(state, benchmark(), false, effects);
     const shown = placeCards(state.threads["default"]!, []);
-    // In time order: nothing is moved to the end to stay the newest thing.
     expect(shown.map((i) => i.id)).toEqual(state.threads["default"]!.map((i) => i.id));
     const waiting = shown.find((i) => i.id === LAST_PROPOSAL)!;
     expect(waiting).toMatchObject({ kind: "activity", proposalId: LAST_PROPOSAL, label: "Ready to start" });
     expect(rowAwaitsPerson(waiting)).toBe(true);
-    // Tamma's reply that arrived after it sits below it, as it happened.
-    expect(shown.at(-1)).toMatchObject({ kind: "message", text: expect.stringContaining("I'll tell you as soon as") });
+    // The card is recorded before Tamma's reply about it, yet it sits below that reply: the
+    // waiting card is the last row, below the latest message.
+    expect(shown.at(-1)).toBe(waiting);
+    expect(shown.at(-2)).toMatchObject({ kind: "message", text: expect.stringContaining("I'll tell you as soon as") });
     // The chat scrolls to the waiting card, not to the tail.
     expect(newestWaiting(shown)).toBe(LAST_PROPOSAL);
     // The older proposals were replaced: they no longer wait.
