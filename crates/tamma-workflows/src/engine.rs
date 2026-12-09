@@ -1682,8 +1682,14 @@ fn split_work_brief(
             crate::ux_design::STAGE_ID.into(),
             crate::ux_design::artifact(&ux_doc_id, ux),
         );
-    } else if let Some(skip) = crate::ux_design::DesignStep::NotApplicable.skip_record() {
-        outputs.insert(crate::ux_design::STAGE_ID.into(), skip);
+    } else {
+        outputs.insert(
+            crate::ux_design::STAGE_ID.into(),
+            json!({
+                "not_applicable": true,
+                "reason": "The accepted work brief touches no interface files, so no design brief is needed.",
+            }),
+        );
     }
 
     Ok(())
@@ -5077,6 +5083,15 @@ impl Workflows {
                         if let Some(note) = snapshot_note.take() {
                             ctx.brief_extra.push(note);
                         }
+                    } else if spec.document_type == DocumentTypeKey::WorkBrief
+                        && ctx
+                            .cwd
+                            .as_deref()
+                            .is_some_and(crate::ux_design::project_has_ui)
+                    {
+                        let evidence = crate::ux_design::project_context(ctx.cwd.as_deref());
+                        ctx.brief_extra.push(evidence);
+                        ctx.brief_extra.extend(self.design_context(&ctx.project_id));
                     }
                     let outcome = self.run_stage(&ctx, &spec)?;
                     match (review_of, outcome) {

@@ -235,7 +235,7 @@ fn manifest_ui_and_backend(root: &Path) -> (bool, bool) {
 
 /// Whether the project has anything a design brief can stand on: an interface framework in
 /// its manifest, or a file the design discovery would offer as evidence.
-fn project_has_ui(root: &Path) -> bool {
+pub(crate) fn project_has_ui(root: &Path) -> bool {
     if manifest_ui_and_backend(root).0 {
         return true;
     }

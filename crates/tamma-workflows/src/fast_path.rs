@@ -85,16 +85,29 @@ pub fn mentions_excluded_work(text: &str) -> bool {
     MIGRATION.is_match(text) || SECURITY.is_match(text) || MULTI_SERVICE.is_match(text)
 }
 
-/// Counts git-tracked files under `root` via `tamma-git` (`git ls-files -z`). Returns `None`
-/// when git is unavailable or `root` is not a git repository (failing closed).
+/// Maximum stdout buffered from `git ls-files -z` before failing closed (256 KiB easily
+/// covers <= 300 tracked paths without buffering massive monorepos).
+const MAX_LS_FILES_BYTES: usize = 256 * 1024;
+/// Hard timeout for the `git ls-files -z` repo-size probe.
+const LS_FILES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Counts git-tracked files under `root` via `tamma-git` (`git ls-files -z`) with
+/// `SAFE_OPTIONS` (disabling `core.fsmonitor`, replace refs, ext protocol, etc.), a short
+/// timeout, and bounded stdout. Returns `None` when git is unavailable, `root` is not a git
+/// repository, the command fails/times out, or stdout is truncated (failing closed).
 fn tracked_file_count(root: &Path) -> Option<usize> {
-    let git = tamma_git::Git::system().ok()?;
-    let out = git
+    let git = tamma_git::Git::system()
+        .ok()?
+        .with_defaults(tamma_git::repo_guard::SAFE_OPTIONS);
+    let (out, truncated) = git
         .cmd(root)
         .args(["ls-files", "-z"])
-        .run_allow_fail()
-        .ok()
-        .filter(|o| o.success())?;
+        .timeout(LS_FILES_TIMEOUT)
+        .run_allow_fail_bounded(MAX_LS_FILES_BYTES)
+        .ok()?;
+    if truncated || !out.success() {
+        return None;
+    }
     Some(
         out.stdout
             .split(|b| *b == 0)

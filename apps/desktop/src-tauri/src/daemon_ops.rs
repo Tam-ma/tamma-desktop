@@ -2293,7 +2293,7 @@ fn document_type(v: &str) -> Result<String, CommandError> {
     let t = v.trim();
     if !DOCUMENT_TYPES.contains(&t) {
         return Err(bad(
-            "document_type must be one of the 17 typed document kinds",
+            "document_type must be one of the 18 typed document kinds",
         ));
     }
     Ok(t.to_owned())

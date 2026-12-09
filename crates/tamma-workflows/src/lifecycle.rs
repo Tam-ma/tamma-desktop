@@ -1022,33 +1022,53 @@ fn team_routes(
     Ok(TeamRoutes { author, reviewers })
 }
 
-/// The policy an acceptance gate routes on: the document's acceptance action, and for a
-/// settle's accept also the settle's action, each read fresh. The stricter governs: the
-/// one that is not automated (a denial first), else the higher level. Both must be
-/// automated to accept without the person. A person reviewer never self-accepts.
+/// The policy an acceptance gate routes on: the document's acceptance action (for a
+/// [`DocumentTypeKey::WorkBrief`], the strictest across all nested documents being accepted,
+/// including [`DocumentTypeKey::UxSpec`] when `body.ux` is present), and for a settle's accept
+/// also the settle's action, each read fresh. The stricter governs: the one that is not
+/// automated (a denial first), else the higher level. All must be automated to accept without
+/// the person. A person reviewer never self-accepts.
 fn acceptance_policy(
     conn: &Connection,
     bm: &crate::tasks::Bookmark,
     key: DocumentTypeKey,
+    body: &Value,
 ) -> Result<(String, crate::governance::ResolvedThreshold, bool)> {
-    let doc_key = key.action_key();
-    let doc = crate::policy::decide(conn, &doc_key)?;
-    let (action_key, mut resolved) = match bm.request["settle_action"].as_str() {
-        Some(settle_key) => {
-            let settle = crate::policy::decide(conn, settle_key)?;
-            let rank = |r: &crate::governance::ResolvedThreshold| match r.decision {
-                Decision::Denied => 2,
-                Decision::Human => 1,
-                Decision::Automated => 0,
-            };
-            if (rank(&settle), settle.min_autonomy) >= (rank(&doc), doc.min_autonomy) {
-                (settle_key.to_owned(), settle)
-            } else {
-                (doc_key, doc)
+    let rank = |r: &crate::governance::ResolvedThreshold| match r.decision {
+        Decision::Denied => 2,
+        Decision::Human => 1,
+        Decision::Automated => 0,
+    };
+    let mut action_key = key.action_key();
+    let mut resolved = crate::policy::decide(conn, &action_key)?;
+    if key == DocumentTypeKey::WorkBrief {
+        let mut nested = vec![
+            DocumentTypeKey::Plan,
+            DocumentTypeKey::TestSpec,
+            DocumentTypeKey::Findings,
+            DocumentTypeKey::AmbiguityAssessment,
+        ];
+        if body.get("ux").is_some_and(Value::is_object) {
+            nested.push(DocumentTypeKey::UxSpec);
+        }
+        for subkey in nested {
+            let sub_key = subkey.action_key();
+            let sub_resolved = crate::policy::decide(conn, &sub_key)?;
+            if (rank(&sub_resolved), sub_resolved.min_autonomy)
+                > (rank(&resolved), resolved.min_autonomy)
+            {
+                action_key = sub_key;
+                resolved = sub_resolved;
             }
         }
-        None => (doc_key, doc),
-    };
+    }
+    if let Some(settle_key) = bm.request["settle_action"].as_str() {
+        let settle = crate::policy::decide(conn, settle_key)?;
+        if (rank(&settle), settle.min_autonomy) >= (rank(&resolved), resolved.min_autonomy) {
+            action_key = settle_key.to_owned();
+            resolved = settle;
+        }
+    }
     let user_review = bm.request["user_review"] == true;
     if user_review {
         resolved.decision = Decision::Human;
@@ -2144,12 +2164,18 @@ impl Workflows {
                     }),
                 )?;
                 run.repair_attempt += 1;
-                // Keep only the single latest invalid draft (bounded at 64 KiB; a reply that is
-                // not JSON as text) and at most 25 violations so repeated repair attempts never
-                // accumulate unbounded state.
+                // Keep only the single latest invalid draft (bounded at 64 KiB, or
+                // `MAX_WORK_BRIEF_BYTES` for a combined work brief; a reply that is not JSON as
+                // text) and at most 25 violations so repeated repair attempts never accumulate
+                // unbounded state.
+                let max_previous = if spec.document_type == DocumentTypeKey::WorkBrief {
+                    crate::documents::MAX_WORK_BRIEF_BYTES
+                } else {
+                    MAX_PREVIOUS_REPLY
+                };
                 let previous = match &body {
                     Some(b) => Some(b.clone()).filter(|b| {
-                        serde_json::to_string(b).is_ok_and(|s| s.len() <= MAX_PREVIOUS_REPLY)
+                        serde_json::to_string(b).is_ok_and(|s| s.len() <= max_previous)
                     }),
                     None => output["not_json_reply"]
                         .as_str()
@@ -3440,7 +3466,8 @@ impl Workflows {
                 }
                 let doc = require_document(c, &bm.subject_id)?;
                 let key = doc.envelope.document_type;
-                let (action_key, resolved, user_review) = acceptance_policy(c, &bm, key)?;
+                let (action_key, resolved, user_review) =
+                    acceptance_policy(c, &bm, key, &doc.envelope.body)?;
                 let project_id = bm.request["project_id"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -3500,7 +3527,8 @@ impl Workflows {
             }
             let doc = require_document(tx, &bm.subject_id)?;
             let key = doc.envelope.document_type;
-            let (action_key, resolved, user_review) = acceptance_policy(tx, &bm, key)?;
+            let (action_key, resolved, user_review) =
+                acceptance_policy(tx, &bm, key, &doc.envelope.body)?;
             // The settle's accept governs (it is the stricter of the two).
             let settle_action = bm.request["settle_action"]
                 .as_str()
@@ -3836,7 +3864,7 @@ impl Workflows {
                         .filter(|old| !answers.iter().any(|new| same(old, new)))
                         .cloned()
                         .collect();
-                    merged.extend(answers);
+                    merged.extend(answers.iter().cloned());
                     let replies = earlier["replies"].clone();
                     run.context.clarifications = Some(json!({
                         "answers": merged,
@@ -3847,11 +3875,41 @@ impl Workflows {
                         },
                         "replies": replies,
                     }));
-                    run.phase = if spec.reviewers > 0 {
-                        Phase::Review
+                    if spec.document_type == DocumentTypeKey::WorkBrief {
+                        // A WorkBrief combines ambiguity assessment with plan/testSpec/ux, so
+                        // answering a clarification card must re-run `brief` with the person's
+                        // answers instead of accepting the stale pre-clarification draft.
+                        for a in &answers {
+                            let ans = a["answer"].as_str().map(str::trim).unwrap_or_default();
+                            if !ans.is_empty() {
+                                let q = a["question"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|q| !q.is_empty());
+                                run.context.record_decision(q, ans);
+                            }
+                        }
+                        if let Some(clarified) = response["clarified_requirement"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                        {
+                            run.context.record_decision(None, clarified);
+                        }
+                        if let Some(doc) = &doc {
+                            run.context.show_document(Some(doc.envelope.body.clone()));
+                        }
+                        run.round += 1;
+                        run.repair_attempt = 0;
+                        run.context.violations.clear();
+                        run.phase = Phase::Produce;
                     } else {
-                        Phase::Accept
-                    };
+                        run.phase = if spec.reviewers > 0 {
+                            Phase::Review
+                        } else {
+                            Phase::Accept
+                        };
+                    }
                 }
                 ("accept", "request_revision")
                     if user_code_review_spec(spec) && run.context.user_review =>
@@ -4023,14 +4081,39 @@ impl Workflows {
             subject_revision: &revision,
             attempt: 0,
         };
-        let settled = crate::open_points::settled(tx, &ctx.workflow_id)?;
+        let mut settled = crate::open_points::settled(tx, &ctx.workflow_id)?;
+        // Also treat questions already answered on an earlier clarification round of this
+        // stage as settled so re-running `brief` never loops on repeated ambiguities.
+        if let Some(answers) = run
+            .context
+            .clarifications
+            .as_ref()
+            .and_then(|c| c["answers"].as_array())
+        {
+            for a in answers {
+                let point = a["question"].as_str().map(str::trim).unwrap_or_default();
+                let answer = a["answer"].as_str().map(str::trim).unwrap_or_default();
+                if !point.is_empty() && !answer.is_empty() {
+                    settled.push(crate::open_points::Settled {
+                        point: point.to_owned(),
+                        answer: answer.to_owned(),
+                    });
+                }
+            }
+        }
         let questions: Vec<Value> = body["ambiguities"]
             .as_array()
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter(|a| a["description"].as_str().is_some_and(|point| !crate::open_points::is_settled(point, &settled)))
-            .map(|a| json!({"questionId": a["id"], "question": a["description"], "impact": a["impact"]}))
+            .filter(|a| {
+                a["description"]
+                    .as_str()
+                    .is_some_and(|point| !crate::open_points::is_settled(point, &settled))
+            })
+            .map(|a| {
+                json!({"questionId": a["id"], "question": a["description"], "impact": a["impact"]})
+            })
             .collect();
         if questions.is_empty() {
             run.phase = if spec.reviewers > 0 {
@@ -4247,7 +4330,9 @@ fn validate_work_brief(
     refs: &ReferenceSets,
     cwd: Option<&std::path::Path>,
 ) -> ValidationReport {
+    use crate::documents::schemas::body_shape;
     use crate::documents::semantic::prefix_violations;
+    use crate::documents::shape::{check, Pointer};
     use crate::documents::DocumentTypeKey as K;
 
     let Some(map) = body.as_object() else {
@@ -4262,28 +4347,41 @@ fn validate_work_brief(
         )]);
     }
 
-    const REQUIRED: &[&str] = &["findings", "ambiguity", "plan", "testSpec"];
+    const REQUIRED: &[(&str, K)] = &[
+        ("findings", K::Findings),
+        ("ambiguity", K::AmbiguityAssessment),
+        ("plan", K::Plan),
+        ("testSpec", K::TestSpec),
+    ];
     const ALLOWED: &[&str] = &["findings", "ambiguity", "plan", "testSpec", "ux"];
 
     let mut violations = Vec::new();
-    for key in map.keys() {
-        if !ALLOWED.contains(&key.as_str()) {
-            violations.push(Violation::new(
-                "SHAPE.UNKNOWN_KEY",
-                format!("/{key}"),
-                format!("unexpected key '{key}'"),
-                true,
-            ));
-        }
+    let mut unknown: Vec<&str> = map
+        .keys()
+        .filter(|k| !ALLOWED.contains(&k.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        violations.push(Violation::new(
+            "SHAPE.UNRECOGNIZED_KEYS",
+            String::new(),
+            format!(
+                "unrecognized keys: {} (allowed keys: {})",
+                unknown.join(", "),
+                ALLOWED.join(", ")
+            ),
+            true,
+        ));
     }
-    for req_key in REQUIRED {
-        if !map.contains_key(*req_key) {
-            violations.push(Violation::new(
-                "SHAPE.MISSING_REQUIRED",
-                format!("/{req_key}"),
-                format!("missing required key '{req_key}'"),
-                true,
-            ));
+    for &(req_key, subkey) in REQUIRED {
+        if !map.contains_key(req_key) {
+            check(
+                body_shape(subkey),
+                None,
+                &Pointer::root().key(req_key),
+                &mut violations,
+            );
         }
     }
 
@@ -4294,7 +4392,6 @@ fn validate_work_brief(
     ] {
         if let Some(part) = map.get(field) {
             let report = validate_body(subkey, part, refs);
-            let report = crate::documents::with_prompt_budget(report, subkey, part);
             violations.extend(prefix_violations(field, report.violations));
         }
     }
@@ -4312,12 +4409,9 @@ fn validate_work_brief(
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
                 .collect();
-            if !ids.is_empty() {
-                part_refs.tasks = Some(ids);
-            }
+            part_refs.tasks = Some(ids);
         }
         let report = validate_body(K::TestSpec, test_spec, &part_refs);
-        let report = crate::documents::with_prompt_budget(report, K::TestSpec, test_spec);
         violations.extend(prefix_violations("testSpec", report.violations));
     }
 
@@ -4340,7 +4434,8 @@ fn validate_work_brief(
         ));
     }
 
-    ValidationReport::from_violations(violations)
+    let report = ValidationReport::from_violations(violations);
+    crate::documents::with_prompt_budget(report, K::WorkBrief, body)
 }
 
 fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
@@ -4534,7 +4629,7 @@ fn acceptance_title(tx: &Connection, bm: &crate::tasks::Bookmark, doc: &StoredDo
 /// The agent-channel decision a document acceptance becomes: a plan decision for a Plan, a
 /// review decision for every other document (its `documentType` is kept alongside).
 fn decision_subject(key: DocumentTypeKey) -> &'static str {
-    if key == DocumentTypeKey::Plan {
+    if matches!(key, DocumentTypeKey::Plan | DocumentTypeKey::WorkBrief) {
         "plan"
     } else {
         "review"
