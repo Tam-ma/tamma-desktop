@@ -3608,3 +3608,141 @@ fn a_new_failed_check_after_person_sent_back_still_gets_one_automatic_fix_round(
     assert_eq!(push_fixes[0]["failed_checks"], json!(["test_count"]));
     assert_eq!(push_fixes[1]["failed_checks"], json!(["tests_on_head"]));
 }
+
+/// Regression (PR #695 Round 2): overriding a cheap check (`review`) on a landed
+/// `StageDef::Cloud` workflow must unblock `cheap_checks_ok` so downstream checks (`tasks`,
+/// `ask_completed`, `tests_on_base`, done gates) ACTUALLY RUN instead of staying `SKIPPED`
+/// and being auto-cleared.
+#[test]
+fn cloud_workflow_overriding_review_unblocks_cheap_checks_and_runs_downstream_gates() {
+    let (h, repo) = Harness::new().with_git();
+    let branch = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+    let base_oid = git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/cloud_feature.rs"), "pub fn cloud() {}\n").unwrap();
+    git(&repo, &["add", "src/cloud_feature.rs"]);
+    git(&repo, &["commit", "-qm", "Land cloud change"]);
+    let landed_oid = git(&repo, &["rev-parse", "HEAD"]);
+
+    let wf = open_with_local_forge(&h, None, Some(Arc::new(NeverFinished)));
+    wf.set_kicker(Arc::new(|_| {}));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.runner.outcomes(&[false, false]);
+
+    let run = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "shop",
+                "issue_id": "cloud-1",
+                "repo_path": repo.to_string_lossy(),
+                "input": "Add cloud export.",
+                "test_command": ["cargo", "test"],
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = run["workflow_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let outputs = json!({
+        "cloud_plan": {"tasks": [{"id": "cloud-export", "title": "Add cloud export"}]},
+        "cloud_review": {"verdict": "request_changes", "open_comments": 1},
+        "implement": {
+            "head": landed_oid,
+            "base_oid": base_oid,
+            "base_branch": format!("refs/heads/{branch}"),
+        },
+        "merge": {"mode": "local", "merged": true, "head": landed_oid, "base": branch},
+        "done_evidence": {"base": "stale-base-oid"},
+    });
+    db.execute(
+        "UPDATE workflows SET definition_id = 'tamma-ai.issue-to-pr', graph = ?3, stage_index = 1, outputs = ?2 WHERE workflow_id = ?1",
+        rusqlite::params![
+            id,
+            outputs.to_string(),
+            json!([tamma_workflows::engine::StageDef::Cloud { playbook: "delivery".into() }]).to_string(),
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM outbox WHERE event_type IN ('SUBTHREAD.SPAWN.RECORDED', 'SUBTHREAD.STATUS.CHANGED') AND json_extract(payload, '$.workflowId') = ?1",
+        rusqlite::params![id],
+    )
+    .unwrap();
+
+    // First drive: `review` fails -> cheap_checks_ok is false -> downstream checks are SKIPPED
+    // and tests do not run yet.
+    wf.drive(&id).unwrap();
+    let held = common::status(&wf, &id);
+    assert_eq!(held["status"], "escalated", "{held}");
+    assert_eq!(held["escalation"]["failed_checks"], json!(["review"]));
+    assert!(
+        h.runner.calls().is_empty(),
+        "tests should not run before cheap checks pass or are overridden"
+    );
+
+    // Defensive check: completion-stage bookmark must NOT inherit stale `base` from done_evidence.
+    let bm_req: String = db
+        .query_row(
+            "SELECT request FROM bookmarks WHERE workflow_id = ?1 AND closed_at IS NULL",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let bm_req: Value = serde_json::from_str(&bm_req).unwrap();
+    assert!(
+        bm_req.get("base").is_none(),
+        "completion bookmark must not inherit stale base: {bm_req}"
+    );
+
+    // Person accepts `review` as is -> re-drive must unblock `cheap_checks_ok` and ACTUALLY
+    // run `tests_on_base`, `tasks`, and `ask_completed` (never auto-clearing them as SKIPPED!).
+    let card = common::pending_task(&wf, &id);
+    wf.task_respond(
+        json!({
+            "task_id": card["task_id"],
+            "expected_revision": card["revision"],
+            "command_id": "override-cloud-review",
+            "response": "accept",
+            "feedback": "Reviewed manually; proceed to full checks.",
+        }),
+        "local-uid:501",
+    )
+    .unwrap();
+
+    let after = common::status(&wf, &id);
+    assert_eq!(
+        after["status"], "escalated",
+        "overriding `review` must NOT complete without passing tests/tasks/ask: {after}"
+    );
+    assert!(
+        !h.runner.calls().is_empty(),
+        "overriding `review` must unblock cheap_checks_ok and run tests_on_base"
+    );
+    let checks = after["completion_check"]["checks"].as_array().unwrap();
+    let check_by_id = |cid: &str| checks.iter().find(|c| c["id"] == cid).unwrap();
+    assert_eq!(check_by_id("review")["ok"], true, "{after}");
+    assert_eq!(
+        check_by_id("tests_on_base")["ok"],
+        false,
+        "tests_on_base must fail after running, never auto-pass: {after}"
+    );
+    assert_eq!(
+        check_by_id("tasks")["ok"],
+        false,
+        "tasks must run and fail, never auto-pass: {after}"
+    );
+    assert_eq!(
+        check_by_id("ask_completed")["ok"],
+        false,
+        "ask_completed must run and fail, never auto-pass: {after}"
+    );
+    assert!(
+        after["completion_check"]
+            .get("skipped_due_to_override")
+            .is_none(),
+        "overriding `review` must not record skipped_due_to_override: {after}"
+    );
+}

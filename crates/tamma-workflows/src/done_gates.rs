@@ -1149,6 +1149,7 @@ fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
             crate::engine::StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),
             _ => None,
         })
+        .or_else(|| wf.outputs.get("implement"))
         .and_then(|o| o["head"].as_str())
         .filter(|h| !h.is_empty())
 }
@@ -1202,11 +1203,6 @@ pub(crate) fn active_overrides_for(
             true
         })
         .collect()
-}
-
-/// Active person-authorized overrides when no specific commit revision or moved base applies.
-pub(crate) fn active_overrides(wf: &WorkflowRow) -> Vec<CompletionOverride> {
-    active_overrides_for(wf, None, None)
 }
 
 /// The override covering `check_id`, if any. Overriding `tests_on_head` before merge also
@@ -1898,11 +1894,19 @@ pub(crate) fn hold_advised(
         params![wf.workflow_id, GATE, NOT_DONE],
         |r| r.get(0),
     )?;
-    let revision = local["revision"].as_str().unwrap_or_default().to_owned();
-    let base = local["base"]
+    let stage = check["stage"]
         .as_str()
-        .filter(|b| !b.is_empty())
-        .map(str::to_owned);
+        .filter(|s| !s.is_empty())
+        .unwrap_or("completion");
+    let revision = local["revision"].as_str().unwrap_or_default().to_owned();
+    let base = (stage == "before_merge")
+        .then(|| {
+            local["base"]
+                .as_str()
+                .filter(|b| !b.is_empty())
+                .map(str::to_owned)
+        })
+        .flatten();
     let audit = check["audit_id"].as_str().unwrap_or("check").to_owned();
     let gate = Gate {
         workflow_id: &wf.workflow_id,
@@ -1914,10 +1918,6 @@ pub(crate) fn hold_advised(
     };
     let confirm_completion = failed == [DoneGate::DecisionGate.id()];
     let accept_as_is = !confirm_completion && needs_confirmation.is_empty();
-    let stage = check["stage"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("completion");
     let failed_again = failed_the_same_before(tx, &wf.workflow_id, &failed)?;
     let retry_recommended = advice.retry_recommended != Some(false) && !failed_again;
     let diagnosis = advice
@@ -3537,7 +3537,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        let active = active_overrides(&wf);
+        let active = active_overrides_for(&wf, None, None);
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].bookmark_id, "bm-valid");
         assert!(override_for(&active, "exact_strings").is_some());
