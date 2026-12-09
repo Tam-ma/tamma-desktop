@@ -1280,10 +1280,35 @@ fn about(clause: &str, item: &Item) -> Option<(bool, usize, usize)> {
     for phrase in LEAVES_OUT {
         clause = clause.replace(phrase, " ");
     }
+    // "Currencies other than USD, EUR and GBP" leaves out everything except what it names,
+    // so the words after "other than" are what is kept, not what it is about.
+    let clause = without_kept(&clause);
     let c = terms(&clause);
     let own = terms(&item.quote);
     let shared = c.intersection(&own).count();
     (shared >= 2 && shared * 5 >= c.len() * 3).then(|| (false, shared, shared * 1000 / own.len()))
+}
+
+/// Words that introduce what a left-out clause keeps: "anything other than X", "all
+/// formats except X". The rest of the clause, up to the end of its sentence, is cut.
+const KEEPS: &[&str] = &[
+    "other than ",
+    "except for ",
+    "except ",
+    "apart from ",
+    "besides ",
+    "beyond ",
+    "aside from ",
+];
+
+/// `clause` without what it says is kept (see [`KEEPS`]).
+fn without_kept(clause: &str) -> String {
+    let Some(at) = KEEPS.iter().filter_map(|k| clause.find(k)).min() else {
+        return clause.to_owned();
+    };
+    let rest = &clause[at..];
+    let end = rest.find(['.', ';', '\n']).map_or(clause.len(), |e| at + e);
+    format!("{} {}", &clause[..at], &clause[end..])
 }
 
 /// Each live item a clause of `text` (or a line of `scope_lines`, the document's own out of
@@ -2857,6 +2882,23 @@ mod tests {
         assert!(changed_form("Grand total", "Grand\u{00A0}total"));
         assert!(changed_form("room 12 → 14", "room 12 → 1 4"));
         assert!(changed_form("1300", "a 1 300-cell chain"));
+    }
+
+    #[test]
+    fn leaving_out_everything_other_than_the_asked_choices_does_not_drop_them() {
+        // tabby-currency, local run i11t: the requirements put "Currencies other than USD,
+        // EUR and GBP" out of scope, and Tamma asked the person to drop the currency choice.
+        let l = build(&[message(
+            "m1",
+            "## Goals\n- `currency`: `\"USD\"`, `\"EUR\"` or `\"GBP\"`. The default is `\"USD\"`.\n",
+        )]);
+        let kept = vec!["Currencies other than USD, EUR and GBP".to_owned()];
+        assert!(contradictions(&l, "", &kept).is_empty());
+        let except = vec!["Any currency except USD, EUR or GBP.".to_owned()];
+        assert!(contradictions(&l, "", &except).is_empty());
+        // Leaving the named choices out is still caught.
+        let dropped = vec!["The EUR and GBP currency choices are out of scope.".to_owned()];
+        assert_eq!(contradictions(&l, "", &dropped).len(), 1);
     }
 
     #[test]
