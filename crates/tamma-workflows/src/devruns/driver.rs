@@ -1100,6 +1100,7 @@ impl Workflows {
                             labels: data.labels,
                             answered_tools: data.facts.answered_tools,
                             handoff: kind == Kind::Debug && row.parent_run_id.is_some(),
+                            single_session: false,
                         },
                         now_ms,
                     )

@@ -346,7 +346,10 @@ pub fn edits(kind: Kind, stage: &str) -> bool {
             stage,
             debug::INSTRUMENT | debug::REPRODUCE | debug::EXPERIMENT | debug::FIX
         ),
-        Kind::Coding => matches!(stage, coding::RED | coding::GREEN | coding::REFACTOR),
+        Kind::Coding => matches!(
+            stage,
+            coding::SESSION | coding::RED | coding::GREEN | coding::REFACTOR
+        ),
     }
 }
 
@@ -506,7 +509,7 @@ pub fn stage_documents(
             (debug::VERIFY, "Verification", StageResult),
             (debug::REVIEW, "Your last review", ReviewHistory),
         ],
-        (Kind::Coding, coding::DESIGN) => &[],
+        (Kind::Coding, coding::DESIGN | coding::SESSION) => &[],
         (Kind::Coding, coding::RED_REVIEW) => {
             &[DESIGN_NOTES, (coding::RED, "Red tests report", Checks)]
         }
@@ -544,7 +547,7 @@ pub fn reads_lint(kind: Kind, stage: &str) -> bool {
     kind != Kind::Coding
         || matches!(
             stage,
-            coding::GREEN | coding::RED_REVIEW | coding::SELF_REVIEW
+            coding::SESSION | coding::GREEN | coding::RED_REVIEW | coding::SELF_REVIEW
         )
 }
 
@@ -576,6 +579,7 @@ fn reply_contract(kind: Kind, stage: &str) -> String {
         (Kind::Debug, debug::ROOT_CAUSE_REVIEW | debug::REVIEW) => ", \"review_approved\": true | false",
         (Kind::Debug, debug::FIX) => ", \"repro_passed\": true | false, \"instrumentation\": \"removed\" | \"kept\", \"checks\": [{\"check\": \"error_handling\", \"status\": \"done\" | \"not_applicable\", \"commands\": [\"...\"]}]",
         (Kind::Debug, debug::VERIFY) => ", \"repro_passed\": true | false, \"matches_root_cause\": true | false, \"masking\": [\"catch_all\" | \"disabled_feature\" | \"skipped_test\" | \"weakened_test\" | \"symptom_suppressed\"], \"checks\": [{\"check\": \"repro\", \"status\": \"done\" | \"failed\", \"commands\": [\"...\"]}]",
+        (Kind::Coding, coding::SESSION) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"red_change_reason\": \"only when you had to change a red test after commit A: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
         (Kind::Coding, coding::GREEN | coding::REFACTOR) => ", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
@@ -714,7 +718,9 @@ pub fn prompt(
     if kind == Kind::Coding {
         // Each step starts a fresh session, so the steps after red are told which files red
         // froze: they never saw red write them.
-        if matches!(stage, coding::GREEN | coding::REFACTOR) && !f.red_files.is_empty() {
+        if matches!(stage, coding::SESSION | coding::GREEN | coding::REFACTOR)
+            && !f.red_files.is_empty()
+        {
             context.push_str(&format!(
                 "\n### The red tests (frozen)\nThe failing tests written first are in these files. Leave them unchanged: Tamma hashes them itself after this step, so do not compute or report a hash. Test files the project already tracks are kept unchanged too; a new test file you add is not frozen.\n{}\n",
                 fence("tamma-red-files", &f.red_files.join("\n"))
@@ -754,7 +760,7 @@ pub fn prompt(
     }
     if let Some(out) = &inp.lint_output {
         // Green reads the lint run of the verify that sent it back, not of its own change.
-        let when = if stage == coding::GREEN {
+        let when = if matches!(stage, coding::SESSION | coding::GREEN) {
             " (from the last verify, before your changes)"
         } else {
             ""
@@ -777,8 +783,13 @@ pub fn prompt(
         p.push_str("\n## What this run has so far\n");
         p.push_str(&context);
     }
+    let commit_rule = if kind == Kind::Coding && stage == coding::SESSION {
+        "Commit the failing tests alone first (commit A), then implement and refactor the change; do not push."
+    } else {
+        "Leave committing to Tamma."
+    };
     p.push_str(&format!(
-        "\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. {MISSING_PROGRAM} Reply with ONLY one JSON object:\n{}\n",
+        "\n## Reply\n\nWork in the current folder. {commit_rule} Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. {MISSING_PROGRAM} Reply with ONLY one JSON object:\n{}\n",
         reply_contract(kind, stage)
     ));
     if role_prompt.is_some_and(|r| !r.trim().is_empty()) {

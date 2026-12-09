@@ -95,6 +95,7 @@ pub(crate) fn wire_receipt(r: &StepReceipt) -> WireReceipt {
             .clone()
             .map(|c| tamma_workflows::devruns::receipt::CodingReceipt {
                 already_passing: None,
+                head_red_tests_sha256: None,
                 ..c
             }),
         ..r.clone()
@@ -462,6 +463,7 @@ mod tests {
             tests_failed: Some(0),
             fail_reason: Some("none".into()),
             red_tests_sha256: Some("b".repeat(64)),
+            head_red_tests_sha256: Some("c".repeat(64)),
             red_change_reason: Some("spec_changed".into()),
             already_passing: Some(vec!["test/sort.test.js > ac3 sorts".into()]),
         };
@@ -509,6 +511,7 @@ mod tests {
             // The names of new tests that already pass stay on this computer.
             let wire_json = serde_json::to_value(&wire).unwrap().to_string();
             assert!(!wire_json.contains("already_passing"), "{wire_json}");
+            assert!(!wire_json.contains("head_red_tests_sha256"), "{wire_json}");
             assert!(!wire_json.contains("ac3 sorts"), "{wire_json}");
             assert_eq!(wire.documents.len(), kinds.len());
             assert_eq!(wire.debug.as_ref().unwrap().sections, debug.sections);

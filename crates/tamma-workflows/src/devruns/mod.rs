@@ -224,6 +224,10 @@ pub struct StartSpec {
     /// report): its intake never asks the person. Local only.
     #[serde(default, skip_serializing)]
     pub handoff: bool,
+    /// Start a coding run in one-session mode (`SESSION = "tdd"`). Local only: never sent to
+    /// the server.
+    #[serde(default, skip_serializing)]
+    pub single_session: bool,
 }
 
 /// Where a flow's policy runs: here ([`LocalBackend`]) or on the server (the daemon's Brain
@@ -343,7 +347,11 @@ impl DevBackend for LocalBackend {
                 Self::advance_debug(&s)
             }
             Kind::Coding => {
-                let mut s = coding::State::initial(&spec.labels, self.wait_secs);
+                let mut s = if spec.single_session {
+                    coding::State::initial_session(&spec.labels, self.wait_secs)
+                } else {
+                    coding::State::initial(&spec.labels, self.wait_secs)
+                };
                 s.tools = spec.answered_tools.clone();
                 Self::advance_coding(&s)
             }

@@ -48,6 +48,9 @@ pub const RED_REVIEW: &str = "red_review";
 pub const REFACTOR: &str = "refactor";
 pub const VERIFY: &str = "verify";
 pub const SELF_REVIEW: &str = "self_review";
+/// One-session TDD stage: design, red tests, green implementation, refactor, and
+/// docs/config self-review checks in one agent session (local only).
+pub const SESSION: &str = "tdd";
 /// Every stage of the flow.
 pub const STAGE_IDS: [&str; 7] = [
     DESIGN,
@@ -108,6 +111,23 @@ pub const RED_HASH_MISSING_NOTE: &str = "Tamma could not hash the red test files
 /// The checklist items each stage's receipt must cover, with evidence.
 pub fn required_checks(stage: &str) -> &'static [&'static str] {
     match stage {
+        SESSION => &[
+            "conventions",
+            "error_handling",
+            "logging",
+            "observability",
+            "data",
+            "acceptance",
+            "edge_cases",
+            "invalid_input",
+            "failure_paths",
+            "logs_traces",
+            "red_tests_pass",
+            "design_followed",
+            "behaviour_kept",
+            "docs",
+            "config",
+        ],
         DESIGN => &[
             "conventions",
             "error_handling",
@@ -142,7 +162,8 @@ pub fn required_checks(stage: &str) -> &'static [&'static str] {
 pub fn must_be_done(stage: &str, id: &str) -> bool {
     matches!(
         (stage, id),
-        (RED, "acceptance")
+        (SESSION, "acceptance" | "red_tests_pass" | "behaviour_kept")
+            | (RED, "acceptance")
             | (GREEN, "red_tests_pass")
             | (REFACTOR, "behaviour_kept")
             | (VERIFY, "tests")
@@ -200,19 +221,19 @@ pub struct NaClaim {
 /// What each checklist item asks for (shown in the step brief).
 pub fn check_text(stage: &str, id: &str) -> &'static str {
     match (stage, id) {
-        (DESIGN, "conventions") => "read the code around the change and the project's conventions; name the patterns this change follows",
-        (DESIGN, "error_handling") => "error handling, in the new code and in the existing code the change edits or relies on (each function it changes or directly calls, and the paths its acceptance criteria run through, such as saving and reloading): which failures are expected, what is retried, what fails closed, what the user sees; name each swallowed error on those paths (a catch that drops the error or returns a default without telling anyone) and put its fix in these design notes for green to make, or say why not",
-        (DESIGN, "logging") => "logging: what is logged at which level, with structured fields, no secrets or personal data, through the project's existing logger; where the project has no logger, where each failure on the existing paths the change edits or relies on is reported instead (stderr, a message on the page). \"The project has no logger\" alone is no reason to report nothing",
-        (DESIGN, "observability") => "observability: the traces, spans or metrics the new path adds (or why none)",
-        (DESIGN, "data") => "data: inputs, edge cases, invalid data, migrations or data-shape changes, backward compatibility; state changes only after the write succeeds: a write that fails leaves no change visible (nothing in memory or a cache is updated before the write is done)",
-        (RED, "acceptance") => "a test for each acceptance criterion of the task, named with the criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it); Tamma counts a criterion as tested only by a test that carries its id",
-        (RED, "edge_cases") => "tests for the edge cases named in the design notes, and for items changed by the same operation conflicting with each other: when one operation changes several items at once, a test where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other)",
-        (RED, "invalid_input") => "tests for invalid input",
-        (RED, "failure_paths") => "tests that the error handling works: each expected failure gives the designed result",
-        (RED, "logs_traces") => "tests for the logs and traces emitted, where the project tests them (or why not)",
-        (GREEN, "red_tests_pass") => "the red tests pass, with the run that shows it",
-        (GREEN, "design_followed") => "the change follows the design notes: error handling, logging, observability, data",
-        (REFACTOR, "behaviour_kept") => "behaviour unchanged: the full test run is green after the refactor",
+        (DESIGN | SESSION, "conventions") => "read the code around the change and the project's conventions; name the patterns this change follows",
+        (DESIGN | SESSION, "error_handling") => "error handling, in the new code and in the existing code the change edits or relies on (each function it changes or directly calls, and the paths its acceptance criteria run through, such as saving and reloading): which failures are expected, what is retried, what fails closed, what the user sees; name each swallowed error on those paths (a catch that drops the error or returns a default without telling anyone) and put its fix in these design notes for green to make, or say why not",
+        (DESIGN | SESSION, "logging") => "logging: what is logged at which level, with structured fields, no secrets or personal data, through the project's existing logger; where the project has no logger, where each failure on the existing paths the change edits or relies on is reported instead (stderr, a message on the page). \"The project has no logger\" alone is no reason to report nothing",
+        (DESIGN | SESSION, "observability") => "observability: the traces, spans or metrics the new path adds (or why none)",
+        (DESIGN | SESSION, "data") => "data: inputs, edge cases, invalid data, migrations or data-shape changes, backward compatibility; state changes only after the write succeeds: a write that fails leaves no change visible (nothing in memory or a cache is updated before the write is done)",
+        (RED | SESSION, "acceptance") => "a test for each acceptance criterion of the task, named with the criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it); Tamma counts a criterion as tested only by a test that carries its id",
+        (RED | SESSION, "edge_cases") => "tests for the edge cases named in the design notes, and for items changed by the same operation conflicting with each other: when one operation changes several items at once, a test where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other)",
+        (RED | SESSION, "invalid_input") => "tests for invalid input",
+        (RED | SESSION, "failure_paths") => "tests that the error handling works: each expected failure gives the designed result",
+        (RED | SESSION, "logs_traces") => "tests for the logs and traces emitted, where the project tests them (or why not)",
+        (GREEN | SESSION, "red_tests_pass") => "the red tests pass, with the run that shows it",
+        (GREEN | SESSION, "design_followed") => "the change follows the design notes: error handling, logging, observability, data",
+        (REFACTOR | SESSION, "behaviour_kept") => "behaviour unchanged: the full test run is green after the refactor",
         (VERIFY, "build") => "the project's build passes",
         (VERIFY, "tests") => "the full test suite passes",
         (VERIFY, "lint") => "the project's linter passes",
@@ -225,8 +246,8 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
         (SELF_REVIEW, "traces") => "traces and metrics match the design notes",
         (SELF_REVIEW, "data") => "data handling, migrations and compatibility match the design notes; state changes only after the write succeeds: a write that fails leaves no change visible (nothing in memory or a cache is updated before the write is done)",
         (SELF_REVIEW, "tests") => "tests cover the acceptance criteria, edge cases, invalid input and failure paths",
-        (SELF_REVIEW, "docs") => "docs and comments are updated where behaviour or usage changed",
-        (SELF_REVIEW, "config") => "config and environment changes are documented and have safe defaults",
+        (SELF_REVIEW | SESSION, "docs") => "docs and comments are updated where behaviour or usage changed",
+        (SELF_REVIEW | SESSION, "config") => "config and environment changes are documented and have safe defaults",
         _ => "",
     }
 }
@@ -234,6 +255,7 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
 /// The prompt-store cell `(role, action)` of a stage.
 pub fn stage_prompt(stage: &str, is_bug: bool) -> Option<(&'static str, &'static str)> {
     Some(match stage {
+        SESSION => ("developer", "implement-tdd"),
         DESIGN => ("developer", "plan-implementation"),
         RED => ("tester", "write-tests"),
         GREEN if is_bug => ("developer", "implement-fix"),
@@ -329,6 +351,10 @@ pub struct State {
     pub is_bug: bool,
     #[serde(default)]
     pub is_revision_run: bool,
+    /// One-session coding run: starts at `SESSION` (`"tdd"`), deterministic `VERIFY` ends the
+    /// run without `SELF_REVIEW`. Local only.
+    #[serde(default)]
+    pub single_session: bool,
     pub steps: u32,
     #[serde(default)]
     pub attempts: BTreeMap<String, u32>,
@@ -583,6 +609,7 @@ pub fn receipt_valid(receipt: &StepReceipt) -> bool {
             .as_deref()
             .is_none_or(|r| FAIL_REASONS.contains(&r))
         && c.red_tests_sha256.as_deref().is_none_or(is_sha256)
+        && c.head_red_tests_sha256.as_deref().is_none_or(is_sha256)
         && c.red_change_reason
             .as_deref()
             .is_none_or(|r| r.chars().count() <= MAX_REASON_CHARS)
@@ -602,6 +629,7 @@ impl State {
             is_revision_run: labels
                 .iter()
                 .any(|l| l.trim().eq_ignore_ascii_case(REVISION_LABEL)),
+            single_session: false,
             steps: 0,
             attempts: BTreeMap::new(),
             failures: BTreeMap::new(),
@@ -639,6 +667,14 @@ impl State {
             tools: missing_tool::Answered::default(),
             now_ms: 0,
         }
+    }
+
+    /// A new root run in one-session mode, starting at `tdd` (`SESSION`).
+    pub fn initial_session(labels: &[String], wait_secs: u64) -> Self {
+        let mut s = Self::initial(labels, wait_secs);
+        s.stage = SESSION.into();
+        s.single_session = true;
+        s
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -762,24 +798,33 @@ impl State {
         next.now_ms = now_ms;
         let outcome = receipt.map_or(Outcome::Failed, StepReceipt::outcome);
         let stage = self.stage.clone();
-        // A green attempt that changed the red tests and said why keeps that reason, whatever
-        // its result: a flaky run that sends green back does not lose it (the next attempt
+        // A green or session attempt that changed the red tests and said why keeps that reason,
+        // whatever its result: a flaky run that sends it back does not lose it (the next attempt
         // that passes with the same tests goes to the reviewer with it).
-        if stage == GREEN {
+        if matches!(stage.as_str(), GREEN | SESSION) {
             if let Some(c) = receipt.and_then(|r| r.coding.as_ref()) {
                 let reason = c
                     .red_change_reason
                     .as_deref()
                     .map(str::trim)
                     .filter(|r| !r.is_empty());
-                if let (Some(sha), Some(reason)) = (&c.red_tests_sha256, reason) {
-                    if self.red_tests_sha256.as_ref() != Some(sha) {
+                let candidate = c
+                    .head_red_tests_sha256
+                    .as_ref()
+                    .or(c.red_tests_sha256.as_ref());
+                let accepted = self
+                    .red_tests_sha256
+                    .as_ref()
+                    .or(c.red_tests_sha256.as_ref());
+                if let (Some(sha), Some(reason)) = (candidate, reason) {
+                    if accepted != Some(sha) {
                         next.proposed_red_tests_sha256 = Some(sha.clone());
                         next.proposed_red_change_reason = Some(truncate(reason, MAX_REASON_CHARS));
                     }
                 }
             }
         }
+        let fix_stage = if self.single_session { SESSION } else { GREEN };
         match outcome {
             Outcome::Blocked => {
                 if let Some(t) = receipt.and_then(|r| r.missing_tool.as_ref()) {
@@ -802,6 +847,14 @@ impl State {
                 return next.terminal(ESCALATE, "action_denied", &m);
             }
             Outcome::Succeeded => {}
+            // In SESSION, when the agent succeeded and Tamma saw tests fail at HEAD, judge red
+            // first so a refused red falls back to RED instead of looping on tests_not_passing.
+            Outcome::NeedsRevision
+                if stage == SESSION
+                    && receipt.is_some_and(|r| {
+                        r.status == super::receipt::Status::Succeeded
+                            && r.tests_passed == Some(false)
+                    }) => {}
             Outcome::Failed | Outcome::NeedsRevision => {
                 let code = match (receipt, outcome) {
                     (None, _) => "receipt_unreadable",
@@ -815,10 +868,11 @@ impl State {
                 };
                 return match stage.as_str() {
                     GREEN => next.revise(GREEN, GREEN, None, true, code),
-                    VERIFY => next.revise(VERIFY, GREEN, Some(VERIFY_FAILED_NOTE), true, code),
+                    SESSION => next.revise(SESSION, SESSION, None, true, code),
+                    VERIFY => next.revise(VERIFY, fix_stage, Some(VERIFY_FAILED_NOTE), true, code),
                     RED_REVIEW => next.revise(
                         RED_REVIEW,
-                        GREEN,
+                        fix_stage,
                         Some(RED_CHANGE_REJECTED_NOTE),
                         false,
                         code,
@@ -831,16 +885,163 @@ impl State {
         let Some(receipt) = receipt else {
             return next.revise(&stage, &stage, None, true, "receipt_unreadable");
         };
-        let gaps = evidence_gaps(&stage, receipt.coding.as_ref());
-        if !gaps.is_empty() {
-            next.last_gaps.clone_from(&gaps);
-            let note = format!("The receipt is missing evidence for: {}. Report each checklist item with the commands run and a summary of their output.", gaps.join(", "));
-            return next.revise(&stage, &stage, Some(&note), true, "evidence_missing");
+        // In SESSION with tests failing at HEAD, judge red before evidence_gaps so a refused red
+        // falls back to RED and a red-accepted failure revises SESSION with tests_not_passing
+        // (matching GREEN's order rather than reporting red_tests_pass as evidence_missing).
+        if !(stage == SESSION && receipt.tests_passed == Some(false)) {
+            let gaps = evidence_gaps(&stage, receipt.coding.as_ref());
+            if !gaps.is_empty() {
+                next.last_gaps.clone_from(&gaps);
+                let note = format!("The receipt is missing evidence for: {}. Report each checklist item with the commands run and a summary of their output.", gaps.join(", "));
+                return next.revise(&stage, &stage, Some(&note), true, "evidence_missing");
+            }
         }
         next.merge_checks(&stage, receipt.coding.as_ref());
         next.merge_documents(receipt);
         let c = receipt.coding.clone().unwrap_or_default();
         match stage.as_str() {
+            SESSION => {
+                // 1. Judge red with the same verdict rules as RED. If red is refused, fall back
+                //    cleanly to the separate RED step with the refusal reason.
+                let verdict = judge_red(receipt);
+                let red_accepted = match (self.is_revision_run, verdict) {
+                    (true, RedVerdict::Counted(CountedVerdict::NoNewTests)) => {
+                        if c.red_tests_sha256.is_none() {
+                            next.last_notes = Some(NO_TESTS_TO_KEEP_NOTE.into());
+                            let mut s = next.go(RED);
+                            s.is_revision = true;
+                            s.rerun = Some(Rerun {
+                                reason: "no_tests_to_keep".into(),
+                                of: Some(SESSION.into()),
+                                attempt: 1,
+                            });
+                            return s;
+                        }
+                        if next.red_tests_sha256.is_none() {
+                            next.red_tests_sha256.clone_from(&c.red_tests_sha256);
+                        }
+                        true
+                    }
+                    (
+                        true,
+                        RedVerdict::Counted(CountedVerdict::AlreadyPassing { written, failed }),
+                    ) => {
+                        if next.red_tests_sha256.is_none() {
+                            next.red_tests_sha256.clone_from(&c.red_tests_sha256);
+                        }
+                        next.tests_written = written;
+                        next.red_tests_failed = failed;
+                        true
+                    }
+                    (_, RedVerdict::Counted(CountedVerdict::Accepted { written, failed })) => {
+                        if next.red_tests_sha256.is_none() {
+                            next.red_tests_sha256.clone_from(&c.red_tests_sha256);
+                        }
+                        next.tests_written = written;
+                        next.red_tests_failed = failed;
+                        true
+                    }
+                    _ => false,
+                };
+                if !red_accepted {
+                    let note = red_revise_note(&verdict, &c);
+                    let code = match verdict {
+                        RedVerdict::Counted(CountedVerdict::AlreadyPassing { .. }) => {
+                            next.red_rewrites += 1;
+                            "tests_already_pass"
+                        }
+                        RedVerdict::WrongReason => {
+                            next.red_rewrites += 1;
+                            "wrong_fail_reason"
+                        }
+                        RedVerdict::Counted(CountedVerdict::NoNewTests) => "no_new_tests",
+                        RedVerdict::NoRunEvidence => "no_run_evidence",
+                        RedVerdict::Counted(CountedVerdict::Unchecked) => "no_evidence",
+                        RedVerdict::Counted(CountedVerdict::Accepted { .. }) => unreachable!(),
+                    };
+                    if let Some(n) = note {
+                        next.last_notes = Some(n);
+                    }
+                    let mut s = next.go(RED);
+                    s.is_revision = true;
+                    s.rerun = Some(Rerun {
+                        reason: code.into(),
+                        of: Some(SESSION.into()),
+                        attempt: 1,
+                    });
+                    return s;
+                }
+                // 2. Red is accepted: apply the same green and red-test-hash checks as GREEN,
+                //    then transition straight to VERIFY (refactor is part of SESSION).
+                if receipt.tests_passed.is_none() {
+                    return next.revise(
+                        SESSION,
+                        SESSION,
+                        Some(TESTS_NOT_RUN_NOTE),
+                        true,
+                        TESTS_NOT_RUN,
+                    );
+                }
+                if receipt.tests_passed != Some(true) {
+                    return next.revise(
+                        SESSION,
+                        SESSION,
+                        Some("The red tests do not pass yet."),
+                        true,
+                        "tests_not_passing",
+                    );
+                }
+                next.refactor_done = true;
+                let Some(accepted) = next.red_tests_sha256.clone() else {
+                    return next.after_green();
+                };
+                let head_sha = c
+                    .head_red_tests_sha256
+                    .clone()
+                    .or_else(|| c.red_tests_sha256.clone());
+                let Some(sha) = head_sha else {
+                    return next.revise(
+                        SESSION,
+                        SESSION,
+                        Some(RED_HASH_MISSING_NOTE),
+                        true,
+                        "red_hash_missing",
+                    );
+                };
+                if sha == accepted {
+                    return next.after_green();
+                }
+                let reason = c
+                    .red_change_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(|r| truncate(r, MAX_REASON_CHARS))
+                    .or_else(|| {
+                        (self.proposed_red_tests_sha256.as_deref() == Some(sha.as_str()))
+                            .then(|| self.proposed_red_change_reason.clone())
+                            .flatten()
+                    });
+                match reason {
+                    None => {
+                        next.proposed_red_tests_sha256 = None;
+                        next.proposed_red_change_reason = None;
+                        next.revise(
+                            SESSION,
+                            SESSION,
+                            Some(RED_TESTS_EDITED_NOTE),
+                            true,
+                            "red_tests_edited",
+                        )
+                    }
+                    Some(reason) => {
+                        next.proposed_red_tests_sha256 = Some(sha);
+                        next.proposed_red_change_reason = Some(reason);
+                        next.is_revision = false;
+                        next.go(RED_REVIEW)
+                    }
+                }
+            }
             // The notes every later step builds on: without them the step runs again.
             DESIGN
                 if !receipt
@@ -991,7 +1192,7 @@ impl State {
                 if receipt.review_approved != Some(true) {
                     return next.revise(
                         RED_REVIEW,
-                        GREEN,
+                        fix_stage,
                         Some(RED_CHANGE_REJECTED_NOTE),
                         false,
                         "red_change_rejected",
@@ -1032,32 +1233,39 @@ impl State {
                 if self.red_tests_sha256.is_some()
                     && c.red_tests_sha256 != self.red_tests_sha256 =>
             {
+                let to = if stage == VERIFY && self.single_session {
+                    SESSION
+                } else {
+                    GREEN
+                };
                 next.revise(
                     &stage,
-                    GREEN,
+                    to,
                     Some(RED_TESTS_CHANGED_LATE_NOTE),
                     true,
                     "red_tests_edited",
                 )
             }
             VERIFY => {
+                let to = if self.single_session { SESSION } else { GREEN };
                 // Tamma could not run the tests: the attempt says so, never that they failed.
                 if receipt.tests_passed.is_none() {
-                    return next.revise(
-                        VERIFY,
-                        GREEN,
-                        Some(TESTS_NOT_RUN_NOTE),
-                        true,
-                        TESTS_NOT_RUN,
-                    );
+                    return next.revise(VERIFY, to, Some(TESTS_NOT_RUN_NOTE), true, TESTS_NOT_RUN);
                 }
                 if receipt.tests_passed != Some(true) {
                     return next.revise(
                         VERIFY,
-                        GREEN,
+                        to,
                         Some(VERIFY_FAILED_NOTE),
                         true,
                         "tests_not_passing",
+                    );
+                }
+                if self.single_session {
+                    return next.terminal(
+                        COMPLETE,
+                        "completed",
+                        "The change is tested and verified.",
                     );
                 }
                 next.go(SELF_REVIEW)
@@ -1244,7 +1452,7 @@ impl State {
 
     fn budget_key(stage: &str) -> &str {
         match stage {
-            VERIFY | RED_REVIEW => GREEN,
+            SESSION | VERIFY | RED_REVIEW => GREEN,
             s => s,
         }
     }
@@ -1393,7 +1601,7 @@ impl State {
 
     fn needs_debug_wait(mut self, prefix: &str) -> State {
         self.wait_seq += 1;
-        self.stage = GREEN.into();
+        self.stage = if self.single_session { SESSION } else { GREEN }.into();
         // `0` means no deadline (consistent with server `await_human` contract).
         let expires_at_ms = 0;
         self.pending = Some(PendingWait {
@@ -1480,6 +1688,7 @@ impl State {
     fn failure_text(&self, code: &str) -> String {
         let (stage, code) = code.split_once(':').unwrap_or((GREEN, code));
         let place = match stage {
+            SESSION => "the coding session",
             VERIFY => "verification",
             SELF_REVIEW => "the self-review",
             RED_REVIEW => "the review of the test change",
@@ -1574,7 +1783,7 @@ impl State {
             of: None,
             attempt: self.attempts.get(GREEN).copied().unwrap_or(0),
         });
-        self.stage = GREEN.into();
+        self.stage = if self.single_session { SESSION } else { GREEN }.into();
         self.is_revision = true;
         self.last_notes = Some(note);
         self.debug_rounds += 1;
@@ -1659,6 +1868,13 @@ impl State {
 
     fn goal(&self) -> String {
         match self.stage.as_str() {
+            SESSION => {
+                let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write failing tests covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces, run them to confirm every new test fails for the missing behaviour, and commit the tests alone first (commit A); (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Tamma measures the red tests itself on commit A (or base plus the test files) and measures green on HEAD, so do not compute hashes or report test counts.");
+                if self.is_revision_run {
+                    g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
+                }
+                g
+            }
             DESIGN => "Write the design notes for this task before any code: read the surrounding code and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Run no tests here: the red step runs them. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
             RED => {
                 let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. A test the plan's acceptanceTests marks `\"constraint\": true` is a guard: it checks what must not change, so it passes now and must still pass after the change; it is not one of the failing tests. Report coding.fail_reason (assertion | missing_code) and the run output as a test_report document; when Tamma runs the project's test command itself, its own run decides both. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
@@ -1685,6 +1901,7 @@ pub fn stage_label(stage: &str, waiting_for_human: bool) -> &'static str {
         return "Waiting for your guidance";
     }
     match stage {
+        SESSION => "Writing tests and implementing the change",
         DESIGN => "Writing the design notes",
         RED => "Writing failing tests",
         GREEN => "Making the tests pass",
@@ -2847,5 +3064,181 @@ mod tests {
         assert!(is_bug_task(&l(&["tamma:backend-bug"])));
         assert!(is_bug_task(&l(&["bug"])));
         assert!(!is_bug_task(&l(&["tamma:feature"])));
+    }
+
+    fn session_receipt(
+        written: u32,
+        failed: u32,
+        reason: &str,
+        red_sha: &str,
+        head_sha: Option<&str>,
+        passed: bool,
+        change_reason: Option<&str>,
+    ) -> StepReceipt {
+        let mut r = StepReceipt {
+            tests_passed: Some(passed),
+            ..ok(
+                SESSION,
+                CodingReceipt {
+                    tests_written: Some(written),
+                    tests_failed: Some(failed),
+                    fail_reason: Some(reason.into()),
+                    red_tests_sha256: Some(red_sha.into()),
+                    head_red_tests_sha256: head_sha.map(str::to_owned),
+                    red_change_reason: change_reason.map(str::to_owned),
+                    ..CodingReceipt::default()
+                },
+            )
+        };
+        r.documents
+            .push(DocSummary::of(DocKind::TestReport, "test result: FAILED"));
+        r
+    }
+
+    #[test]
+    fn single_session_transitions_session_verify_complete() {
+        let s = State::initial_session(&[], 0);
+        assert_eq!(s.stage, SESSION);
+        assert!(s.single_session);
+        assert_eq!(
+            stage_prompt(SESSION, false),
+            Some(("developer", "implement-tdd"))
+        );
+        assert_eq!(
+            stage_prompt(SESSION, true),
+            Some(("developer", "implement-tdd"))
+        );
+        assert_eq!(State::budget_key(SESSION), GREEN);
+        assert!(s.brief().contains("implement-tdd"));
+        assert!(s.brief().contains(NA_RULE));
+
+        let verify = s.advance(
+            Some(&session_receipt(
+                3,
+                3,
+                "assertion",
+                SHA,
+                Some(SHA),
+                true,
+                None,
+            )),
+            0,
+        );
+        assert_eq!(verify.stage, VERIFY);
+        assert_eq!(verify.tests_written, 3);
+        assert_eq!(verify.red_tests_failed, 3);
+        assert_eq!(verify.red_tests_sha256.as_deref(), Some(SHA));
+        assert!(verify.refactor_done);
+
+        let done = verify.advance(
+            Some(&StepReceipt {
+                tests_passed: Some(true),
+                lint_passed: Some(true),
+                ..ok(VERIFY, hashed())
+            }),
+            0,
+        );
+        assert!(matches!(done.decision(), DevDecision::Complete { .. }));
+        assert_eq!(done.stage, COMPLETE);
+    }
+
+    #[test]
+    fn single_session_red_refused_falls_back_to_red() {
+        let s = State::initial_session(&[], 0);
+        let mut refused = session_receipt(3, 1, "assertion", SHA, Some(SHA), true, None);
+        if let Some(c) = refused.coding.as_mut() {
+            c.already_passing = Some(vec!["ac1_already_passes".into()]);
+        }
+        let next = s.advance(Some(&refused), 0);
+        assert_eq!(next.stage, RED);
+        assert_eq!(next.red_rewrites, 1);
+        assert!(next.is_revision);
+        assert!(
+            next.last_notes
+                .as_deref()
+                .is_some_and(|n| n.contains("ac1_already_passes") && n.contains(RED_MUST_FAIL_RULE)),
+            "{:?}",
+            next.last_notes
+        );
+        assert_eq!(rerun(&next), (Some("tests_already_pass"), Some(SESSION), 1));
+    }
+
+    #[test]
+    fn single_session_red_test_changed_with_reason_goes_to_red_review() {
+        let s = State::initial_session(&[], 0);
+        let review = s.advance(
+            Some(&session_receipt(
+                2,
+                2,
+                "assertion",
+                SHA,
+                Some(SHA2),
+                true,
+                Some("the test asserted an outdated error code"),
+            )),
+            0,
+        );
+        assert_eq!(review.stage, RED_REVIEW);
+        assert_eq!(review.red_tests_sha256.as_deref(), Some(SHA));
+        assert_eq!(review.proposed_red_tests_sha256.as_deref(), Some(SHA2));
+        assert_eq!(
+            review.proposed_red_change_reason.as_deref(),
+            Some("the test asserted an outdated error code")
+        );
+
+        // Accepting the review advances straight to VERIFY (refactor was part of SESSION).
+        let verify = review.advance(
+            Some(&StepReceipt {
+                review_approved: Some(true),
+                ..ok(RED_REVIEW, CodingReceipt::default())
+            }),
+            0,
+        );
+        assert_eq!(verify.stage, VERIFY);
+        assert_eq!(verify.red_tests_sha256.as_deref(), Some(SHA2));
+        assert!(verify.red_tests_changed);
+
+        // Rejecting the review sends single-session work back to SESSION.
+        let rejected = review.advance(
+            Some(&StepReceipt {
+                review_approved: Some(false),
+                ..ok(RED_REVIEW, CodingReceipt::default())
+            }),
+            0,
+        );
+        assert_eq!(rejected.stage, SESSION);
+        assert_eq!(
+            rerun(&rejected),
+            (Some("needs_revision"), Some(RED_REVIEW), 1)
+        );
+    }
+
+    #[test]
+    fn single_session_shares_green_budget_for_debug_handoff() {
+        let mut s = State::initial_session(&[], 0);
+        for _ in 0..s.max_green_attempts {
+            s = s.advance(
+                Some(&session_receipt(
+                    2,
+                    2,
+                    "assertion",
+                    SHA,
+                    Some(SHA),
+                    false,
+                    None,
+                )),
+                0,
+            );
+        }
+        assert!(
+            s.pending
+                .as_ref()
+                .is_some_and(|w| w.reason_code == NEEDS_DEBUG),
+            "{:?}",
+            s.pending
+        );
+        let retried = s.apply_human(Some(CHOICE_RETRY), Some("null pointer in parser"), 0);
+        assert_eq!(retried.stage, SESSION);
+        assert_eq!(rerun(&retried).0, Some("root_cause_given"));
     }
 }
