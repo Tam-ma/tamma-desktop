@@ -664,8 +664,12 @@ fn cancelling_turn_during_step_triage_fails_closed() {
     run.judged_by(judge.clone(), Duration::from_secs(5));
     let (turn, exec) = run.workflow_step("wf-cancel", "implement", true, true);
     let control = turn.control.clone();
+    let judge_watcher = judge.clone();
     let cancel_thread = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while judge_watcher.calls() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         control.cancel();
     });
     let install = bash(
