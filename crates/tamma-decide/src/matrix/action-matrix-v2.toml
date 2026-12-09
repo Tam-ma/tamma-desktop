@@ -2137,7 +2137,7 @@ traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", af
 app      = "tamma"
 verb     = ["write"]
 where    = ["tamma"]
-aliases  = ["document-type:plan"]
+aliases  = ["document-type:plan", "document-type:work-brief"]
 
 [[action]]
 id       = "doc.accept.review"

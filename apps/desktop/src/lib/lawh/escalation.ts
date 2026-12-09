@@ -82,6 +82,10 @@ const legacyTitle = /^Escalated:\s*(.+?)(?:\s+\(([A-Za-z][A-Za-z0-9_]*)\))?$/i;
 const text = (value: unknown): string | null => sOrNull(value)?.trim() || null;
 
 const PLAIN_STAGE_SUBJECTS: Record<string, string> = {
+  brief: "work brief",
+  "work-brief": "work brief",
+  work_brief: "work brief",
+  workbrief: "work brief",
   plan: "plan",
   review: "change",
   diff_review: "change",

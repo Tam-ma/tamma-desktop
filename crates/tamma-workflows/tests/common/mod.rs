@@ -150,6 +150,8 @@ impl Harness {
         cfg.faults = self.faults.clone();
         // Most tests are about what runs after requirements; tests/requirements.rs turns it on.
         cfg.requirements.gate_work = false;
+        // Most tests exercise the full planning stages; tests/fast_path_brief.rs turns it on.
+        cfg.fast_path = false;
         cfg
     }
 

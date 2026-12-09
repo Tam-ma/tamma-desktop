@@ -129,7 +129,11 @@ pub(crate) fn answers_text(settled: &[Settled]) -> Option<String> {
 pub(crate) fn gates(stage: &StageDef) -> bool {
     match stage {
         StageDef::Lifecycle { spec, review_of } => {
-            review_of.is_none() && spec.document_type == DocumentTypeKey::Plan
+            review_of.is_none()
+                && matches!(
+                    spec.document_type,
+                    DocumentTypeKey::Plan | DocumentTypeKey::WorkBrief
+                )
         }
         StageDef::Implement { .. } | StageDef::Cloud { .. } => true,
         _ => false,

@@ -223,7 +223,7 @@ async fn ac1_seventeen_document_contracts_persist_across_restart() {
     .await;
     assert_eq!(
         list["documents"].as_array().unwrap().len(),
-        17,
+        tamma_workflows::documents::DOCUMENT_TYPE_COUNT,
         "documents survive restart"
     );
     let types = store_types(&mut c).await;
@@ -232,7 +232,7 @@ async fn ac1_seventeen_document_contracts_persist_across_restart() {
             .iter()
             .filter(|t| *t == "DOCUMENT.REGISTER.RECORDED")
             .count(),
-        17,
+        tamma_workflows::documents::DOCUMENT_TYPE_COUNT,
         "events reached the store"
     );
     daemon.shutdown().await;

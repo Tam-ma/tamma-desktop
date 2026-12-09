@@ -1,4 +1,4 @@
-//! D4-1 — the closed vocabulary of 17 Typed Work Documents, the immutable envelope, the
+//! D4-1 — the closed vocabulary of 18 Typed Work Documents, the immutable envelope, the
 //! deterministic two-layer validator and the lifecycle state/outcome vocabulary.
 //!
 //! The wire contract is `@tamma/document-contracts` (read-only, shared with Tamma SaaS):
@@ -30,7 +30,7 @@ pub const ENVELOPE_VERSION: u32 = 1;
 
 macro_rules! document_types {
     ($($variant:ident => $wire:literal),+ $(,)?) => {
-        /// The closed 17-member vocabulary. Order is part of the contract.
+        /// The closed 18-member vocabulary. Order is part of the contract.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum DocumentTypeKey { $($variant),+ }
 
@@ -69,10 +69,11 @@ document_types! {
     ThreatModel => "threat-model",
     UxSpec => "ux-spec",
     Prose => "prose",
+    WorkBrief => "work-brief",
 }
 
 /// Pinned registry size; changing it requires a conscious contract update.
-pub const DOCUMENT_TYPE_COUNT: usize = 17;
+pub const DOCUMENT_TYPE_COUNT: usize = 18;
 
 impl DocumentTypeKey {
     /// Case-sensitive parse; unknown keys fail with `DOCUMENT.TYPE.UNKNOWN`.
@@ -170,6 +171,11 @@ impl ValidationReport {
 /// it; [`with_prompt_budget`] does.
 pub const MAX_PROMPT_DOCUMENT_BYTES: usize = 48 * 1024;
 
+/// Largest combined `WorkBrief` body Tamma accepts, in bytes of compact JSON (covering the
+/// bounded plan and test spec at 48 KiB each, optional 32 KiB design brief, plus findings and
+/// ambiguity assessment).
+pub const MAX_WORK_BRIEF_BYTES: usize = 192 * 1024;
+
 /// The violation for a plan or test spec over [`MAX_PROMPT_DOCUMENT_BYTES`], saying what is too
 /// big; `None` for every other document and for one within the bound.
 fn prompt_budget_violation(key: DocumentTypeKey, body: &Value) -> Option<Violation> {
@@ -193,17 +199,56 @@ fn prompt_budget_violation(key: DocumentTypeKey, body: &Value) -> Option<Violati
     })
 }
 
-/// `report` with the prompt budget applied: a valid plan or test spec over
-/// [`MAX_PROMPT_DOCUMENT_BYTES`] becomes invalid. Everything that accepts or validates one goes
-/// through this, so validating and registering agree.
+/// Prompt-budget violations for `key` and `body`: per-document 48 KiB cap for `Plan` and
+/// `TestSpec`, and both per-part 48 KiB caps (`/plan`, `/testSpec`) and the whole-document
+/// [`MAX_WORK_BRIEF_BYTES`] cap for `WorkBrief`.
+fn prompt_budget_violations(key: DocumentTypeKey, body: &Value) -> Vec<Violation> {
+    if key == DocumentTypeKey::WorkBrief {
+        let mut out = Vec::new();
+        for (field, subkey) in [
+            ("plan", DocumentTypeKey::Plan),
+            ("testSpec", DocumentTypeKey::TestSpec),
+        ] {
+            if let Some(part) = body.get(field) {
+                if let Some(v) = prompt_budget_violation(subkey, part) {
+                    out.extend(semantic::prefix_violations(field, vec![v]));
+                }
+            }
+        }
+        let size = body.to_string().len();
+        if size > MAX_WORK_BRIEF_BYTES {
+            out.push(Violation::new(
+                "WORK_BRIEF.TOO_LARGE",
+                String::new(),
+                format!(
+                    "The work brief is {} KiB; a work brief may be at most {} KiB of JSON. Shorten findings, summaries, and descriptions.",
+                    size.div_ceil(1024),
+                    MAX_WORK_BRIEF_BYTES / 1024
+                ),
+                true,
+            ));
+        }
+        return out;
+    }
+    prompt_budget_violation(key, body).into_iter().collect()
+}
+
+/// `report` with the prompt budget applied: a valid plan, test spec, or work brief over its
+/// byte budget becomes invalid. Everything that accepts or validates one goes through this, so
+/// validating and registering agree.
 pub fn with_prompt_budget(
     report: ValidationReport,
     key: DocumentTypeKey,
     body: &Value,
 ) -> ValidationReport {
-    match prompt_budget_violation(key, body).filter(|_| report.ok) {
-        Some(too_large) => ValidationReport::from_violations(vec![too_large]),
-        None => report,
+    if !report.ok {
+        return report;
+    }
+    let too_large = prompt_budget_violations(key, body);
+    if too_large.is_empty() {
+        report
+    } else {
+        ValidationReport::from_violations(too_large)
     }
 }
 
@@ -274,7 +319,7 @@ pub fn validate_envelope(input: &Value, refs: &ReferenceSets) -> ValidationRepor
                 return ValidationReport::from_violations(vec![Violation::new(
                     "SHAPE.INVALID_UNION",
                     "/documentType".into(),
-                    "documentType must be one of the 17 wire keys",
+                    "documentType must be one of the 18 wire keys",
                     true,
                 )])
             }
@@ -283,7 +328,7 @@ pub fn validate_envelope(input: &Value, refs: &ReferenceSets) -> ValidationRepor
             return ValidationReport::from_violations(vec![Violation::new(
                 "SHAPE.INVALID_UNION",
                 "/documentType".into(),
-                "documentType must be one of the 17 wire keys",
+                "documentType must be one of the 18 wire keys",
                 true,
             )])
         }
@@ -831,6 +876,14 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
             "Copy every exact/quoted string from the person's request or acceptance criteria character for character (the exact same spaces, quotes, arrows, and symbols) without reformatting (ASKED.EXACT_STRING_CHANGED).",
         ],
         K::Prose => &["body has text, not only whitespace (PROSE.BODY_BLANK)."],
+        K::WorkBrief => &[
+            "findings, ambiguity, plan and testSpec are required objects; ux is required whenever plan.tasks[].files touches frontend files (WORK_BRIEF.UX_MISSING).",
+            "Each part follows the same rules as its standalone document (findings, ambiguity-assessment, plan, test-spec and ux-spec), with pointers prefixed (/findings/..., /ambiguity/..., /plan/..., /testSpec/..., /ux/...).",
+            "Every testSpec.cases[].taskId names a task id in plan.tasks (TEST_SPEC.UNKNOWN_TASK).",
+            "When approved requirements have acceptance criteria, plan.acceptanceTests names a test carrying each criterion id (PLAN.ACCEPTANCE_TEST_MISSING, PLAN.ACCEPTANCE_TEST_UNNAMED, PLAN.UNKNOWN_CRITERION).",
+            "plan delivers every asked item; testSpec and ux keep every asked exact string byte for byte; none calls an asked item out of scope or not supported.",
+            "If ambiguity.recommendation is \"clarify\" or \"escalate\", Tamma opens a clarification card for the person before continuing.",
+        ],
         K::Decomposition | K::Plan => &[],
     };
     let mut rules: Vec<String> = fixed.iter().map(|rule| (*rule).to_owned()).collect();
@@ -847,19 +900,28 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
             ]);
         }
         K::TestSpec => rules.push(size_rule("test spec", "TEST_SPEC.TOO_LARGE")),
+        K::WorkBrief => {
+            rules.push(size_rule("plan", "PLAN.TOO_LARGE"));
+            rules.push(size_rule("test spec", "TEST_SPEC.TOO_LARGE"));
+            rules.push(format!(
+                "The whole work brief is at most {} KiB of JSON (WORK_BRIEF.TOO_LARGE).",
+                MAX_WORK_BRIEF_BYTES / 1024
+            ));
+        }
         _ => {}
     }
     rules
 }
+
+const TEST_SPEC_EDGE_ADVICE: &str = "Cover each task's edge cases, including items changed by the same operation conflicting with each other: when one operation changes several items at once, add a case where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other).";
 
 /// Guidance for a better document that no check enforces, kept apart from the rules.
 fn type_advice(key: DocumentTypeKey) -> &'static [&'static str] {
     match key {
         // Nothing checks the mark, so it is advice; red and green read it.
         DocumentTypeKey::Plan => &[PLAN_CONSTRAINT_RULE],
-        DocumentTypeKey::TestSpec => &[
-            "Cover each task's edge cases, including items changed by the same operation conflicting with each other: when one operation changes several items at once, add a case where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other).",
-        ],
+        DocumentTypeKey::TestSpec => &[TEST_SPEC_EDGE_ADVICE],
+        DocumentTypeKey::WorkBrief => &[PLAN_CONSTRAINT_RULE, TEST_SPEC_EDGE_ADVICE],
         _ => &[],
     }
 }
@@ -1440,9 +1502,11 @@ mod tests {
         let plan = prompt_contract(DocumentTypeKey::Plan);
         assert!(plan.contains(PLAN_CONSTRAINT_RULE), "{plan}");
         assert!(plan.contains("    constraint?: literal "), "{plan}");
+        let work_brief = prompt_contract(DocumentTypeKey::WorkBrief);
+        assert!(work_brief.contains(PLAN_CONSTRAINT_RULE), "{work_brief}");
         for k in DocumentTypeKey::ALL
             .iter()
-            .filter(|k| **k != DocumentTypeKey::Plan)
+            .filter(|k| !matches!(**k, DocumentTypeKey::Plan | DocumentTypeKey::WorkBrief))
         {
             assert!(!prompt_contract(*k).contains(PLAN_CONSTRAINT_RULE), "{k:?}");
         }

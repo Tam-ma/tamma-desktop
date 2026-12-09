@@ -1451,7 +1451,7 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
                 out.push(Diagnostic::error(
                     "CONFIG.UNKNOWN_DOCUMENT_TYPE",
                     format!("{p}.produces_documents"),
-                    format!("`{d}` is not one of the 17 canonical document types"),
+                    format!("`{d}` is not one of the 18 canonical document types"),
                 ));
             }
         }

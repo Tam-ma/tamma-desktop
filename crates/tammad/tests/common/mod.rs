@@ -128,6 +128,9 @@ impl Home {
         // Implement stages run their own loop here; debug and coding runs have their own tests
         // (`tamma-workflows/tests/devruns.rs`, `devruns_ipc`).
         config.workflows.devruns.enabled = false;
+        // Full multi-stage planning is exercised here; the fast path has its own tests
+        // (`tamma-workflows/tests/fast_path_brief.rs`).
+        config.workflows.fast_path = false;
         config
     }
 
