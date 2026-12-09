@@ -454,6 +454,9 @@ fn history_entry(e: &StoredEvent, pending_proposal: &mut Option<String>) -> Valu
             if let Some(failure) = non_empty_str(&payload, "failure") {
                 item["failure"] = json!(failure);
             }
+            if payload.get("asks") == Some(&Value::Bool(true)) {
+                item["asks"] = json!(true);
+            }
         }
         "ORC.TOOL.APPROVAL_REQUIRED" => {
             let pid = non_empty_str(&payload, "proposalId").map(str::to_owned);
@@ -500,6 +503,62 @@ fn history_entry(e: &StoredEvent, pending_proposal: &mut Option<String>) -> Valu
         }
     }
     item
+}
+
+/// The Orchestrator's open questions to the person, one per project at most: the project's
+/// last chat question (an Orchestrator message with `asks`) that the person has not written
+/// after. Other Orchestrator messages (progress notes) neither open nor close a question.
+/// `tamma inbox` lists each as a pending item, so a client polling the inbox sees that a
+/// question waits on the person (Tabby i16t: a requirements question sat in chat for 5 minutes
+/// while the inbox showed nothing pending).
+pub(crate) fn open_questions(events: &[StoredEvent]) -> Vec<model::InboxItem> {
+    let mut last: std::collections::BTreeMap<&str, Option<&StoredEvent>> =
+        std::collections::BTreeMap::new();
+    for e in events {
+        let Some(project) = e.payload.get("projectId").and_then(Value::as_str) else {
+            continue;
+        };
+        match e.event_type.as_str() {
+            "ORC.MESSAGE.SUBMITTED" => {
+                last.insert(project, None);
+            }
+            "ORC.MESSAGE.APPENDED" if e.payload.get("asks") == Some(&Value::Bool(true)) => {
+                last.insert(project, Some(e));
+            }
+            _ => {}
+        }
+    }
+    last.into_values()
+        .flatten()
+        .map(|e| {
+            let text = e.payload.get("text").and_then(Value::as_str).unwrap_or("");
+            let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            let title: String = first.chars().take(160).collect();
+            model::InboxItem {
+                id: non_empty_str(&e.payload, "messageId")
+                    .map_or_else(|| format!("chat-{}", e.seq), str::to_owned),
+                kind: "question",
+                state: "pending".to_owned(),
+                pill: "pending",
+                title: format!("Orchestrator asks in chat: {}", format::clean(&title)),
+                workflow_id: non_empty_str(&e.payload, "workflowId").map(str::to_owned),
+                created_seq: e.seq,
+                last_seq: e.seq,
+                updated_at: e.recorded_at.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The events [`open_questions`] reads.
+pub(crate) fn question_filter() -> Result<EventFilter, CliError> {
+    Ok(EventFilter {
+        types: vec![
+            EventType::parse("ORC.MESSAGE.SUBMITTED")?,
+            EventType::parse("ORC.MESSAGE.APPENDED")?,
+        ],
+        tags: Vec::new(),
+    })
 }
 
 fn copy_history_tool_fields(payload: &Value, dst: &mut Value) {
@@ -783,6 +842,67 @@ async fn dismiss_proposal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stored(seq: u64, ty: &str, payload: Value) -> StoredEvent {
+        serde_json::from_value(json!({
+            "seq": seq.to_string(),
+            "event_id": uuid_for(seq),
+            "type": ty,
+            "schema_version": 1,
+            "recorded_at": format!("2026-12-09T20:0{seq}:00.000Z"),
+            "correlation_id": uuid_for(seq),
+            "tags": [],
+            "payload": payload,
+        }))
+        .unwrap()
+    }
+
+    fn uuid_for(seq: u64) -> String {
+        format!("00000000-0000-7000-8000-{seq:012}")
+    }
+
+    #[test]
+    fn an_unanswered_chat_question_is_an_open_question() {
+        let asked = |seq, project: &str| {
+            stored(
+                seq,
+                "ORC.MESSAGE.APPENDED",
+                json!({"projectId": project, "asks": true,
+                "messageId": format!("m{seq}"), "text": "Before the run goes on, I need your call.\n1. Rate?"}),
+            )
+        };
+        let note = |seq, project: &str| {
+            stored(
+                seq,
+                "ORC.MESSAGE.APPENDED",
+                json!({"projectId": project, "text": "Working on it."}),
+            )
+        };
+        let reply = |seq, project: &str| {
+            stored(
+                seq,
+                "ORC.MESSAGE.SUBMITTED",
+                json!({"projectId": project, "text": "Use 1.085."}),
+            )
+        };
+        // Asked, then a progress note: still open.
+        let open = open_questions(&[asked(1, "p"), note(2, "p")]);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, "m1");
+        assert_eq!(open[0].pill, "pending");
+        assert_eq!(
+            open[0].title,
+            "Orchestrator asks in chat: Before the run goes on, I need your call."
+        );
+        // The person answered: closed. Another project's question stays open.
+        let open = open_questions(&[asked(1, "p"), asked(2, "q"), reply(3, "p")]);
+        assert_eq!(
+            open.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["m2"]
+        );
+        // A note that is not a question opens nothing.
+        assert!(open_questions(&[reply(1, "p"), note(2, "p")]).is_empty());
+    }
 
     #[test]
     fn extract_proposal_reads_tool_results_and_top_level() {
