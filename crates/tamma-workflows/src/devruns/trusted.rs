@@ -1610,6 +1610,23 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
                 _ => return refuse(Refusal::OldTestBroke { undeclared }),
             }
         }
+        // A new file the runner names as a passing test is a file under the test folder with
+        // no tests of its own (`node --test` runs every file there): a helper red added, not a
+        // test it wrote that already passes.
+        let helpers = inp
+            .after_ran
+            .map(|ran| {
+                ran.iter()
+                    .filter(|n| {
+                        is_test_file_path(n)
+                            && !now.contains(*n)
+                            && !ran_before(n)
+                            && !named_in(n, &declared)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let written = written.saturating_sub(u32::try_from(helpers).unwrap_or(u32::MAX));
         // Guards red wrote are written, but they are not tests red makes fail.
         let marked = Declared {
             names: inp.guards.clone(),
@@ -4803,6 +4820,101 @@ mod tests {
         assert!(is_test_file_path("tests\\sort_test.py"));
         assert!(!is_test_file_path("sort rows by key"));
         assert!(!is_test_file_path("ops.test.js"));
+    }
+
+    /// Gridcalc run 9: red added `test/helpers.js`; `node --test` ran it and named it as one
+    /// passing test, so red was refused as "1 new test already passes" and the run took a
+    /// second turn. Real node 25 output.
+    #[test]
+    fn a_helper_file_the_runner_names_as_a_passing_test_is_not_a_new_test() {
+        let text = "\u{2716} ac1_new_fails (0.643ms)\n\
+            \u{2714} old_passes (0.085333ms)\n\
+            \u{2714} test/helpers.js (32.874167ms)\n\
+            \u{2139} tests 3\n\
+            \u{2139} suites 0\n\
+            \u{2139} pass 2\n\
+            \u{2139} fail 1\n\
+            \n\
+            \u{2716} failing tests:\n\
+            \n\
+            test at test/a.test.js:4:1\n\
+            \u{2716} ac1_new_fails (0.643ms)\n\
+            \x20 AssertionError [ERR_ASSERTION]: 1 == 2\n";
+        let run = out(1, text);
+        let after = parse_counts(&run);
+        let failing = failing_tests(&run);
+        assert_eq!(failing, names(&["ac1_new_fails"]));
+        let ran = ran_tests(&run);
+        assert!(ran.contains("test/helpers.js"), "{ran:?}");
+        let base = counts(Some(1), Some(0), false);
+        let before_ran = names(&["old_passes"]);
+        let added = "test('ac1_new_fails', () => assert.equal(one(), 2));\n";
+        let rc = red_counts(&RedInput {
+            added_text: added,
+            added_markers: 1,
+            baseline_ran: Some(&before_ran),
+            after_ran: Some(&ran),
+            ..input(&base, &after, Some(&BTreeSet::new()), &failing)
+        });
+        assert_eq!(
+            (rc.reason(), rc.tests_written(), rc.tests_failed()),
+            ("assertion", Some(1), Some(1)),
+            "{rc:?}"
+        );
+        // A real new test that passes is still counted as written.
+        let text = text.replace("test/helpers.js", "ac2_new_passes");
+        let run = out(1, &text);
+        let ran = ran_tests(&run);
+        let rc = red_counts(&RedInput {
+            added_text: "test('ac1_new_fails', () => {});\ntest('ac2_new_passes', () => {});\n",
+            added_markers: 2,
+            baseline_ran: Some(&before_ran),
+            after_ran: Some(&ran),
+            ..input(
+                &base,
+                &parse_counts(&run),
+                Some(&BTreeSet::new()),
+                &failing_tests(&run),
+            )
+        });
+        assert_eq!(
+            (rc.tests_written(), rc.tests_failed()),
+            (Some(2), Some(1)),
+            "{rc:?}"
+        );
+        // A real declared test whose title happens to look like a file path is NOT a helper.
+        let path_named_text = "\u{2716} ac1_new_fails (0.643ms)\n\
+            \u{2714} old_passes (0.085333ms)\n\
+            \u{2714} test/helpers.js (0.5ms)\n\
+            \u{2139} tests 3\n\
+            \u{2139} suites 0\n\
+            \u{2139} pass 2\n\
+            \u{2139} fail 1\n\
+            \n\
+            \u{2716} failing tests:\n\
+            \n\
+            test at test/a.test.js:4:1\n\
+            \u{2716} ac1_new_fails (0.643ms)\n\
+            \x20 AssertionError [ERR_ASSERTION]: 1 == 2\n";
+        let run = out(1, path_named_text);
+        let ran = ran_tests(&run);
+        let rc = red_counts(&RedInput {
+            added_text: "test('ac1_new_fails', () => {});\ntest('test/helpers.js', () => {});\n",
+            added_markers: 2,
+            baseline_ran: Some(&before_ran),
+            after_ran: Some(&ran),
+            ..input(
+                &base,
+                &parse_counts(&run),
+                Some(&BTreeSet::new()),
+                &failing_tests(&run),
+            )
+        });
+        assert_eq!(
+            (rc.tests_written(), rc.tests_failed()),
+            (Some(2), Some(1)),
+            "{rc:?}"
+        );
     }
 
     #[test]
