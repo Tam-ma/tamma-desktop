@@ -276,7 +276,7 @@ pub(crate) fn test_name(dir: &Path, name: &str) -> String {
 
 /// Output that shows the tests did not build, load or get collected, beyond
 /// [`trusted::compile_error`]: bundler transforms, Python parse errors, pytest collection and
-/// Jest suites that failed to run, shell syntax errors.
+/// Jest suites that failed to run, shell and parser syntax errors.
 const BROKEN_RUN: &[&str] = &[
     "Transform failed",
     "ParseError",
@@ -284,26 +284,40 @@ const BROKEN_RUN: &[&str] = &[
     "TabError",
     "ERROR collecting",
     "Test suite failed to run",
-    "syntax error",
+    "syntax error:",
+    "syntax error,",
+    "syntax error near",
+    "syntax error at",
+    "syntax error in",
+    "Syntax error:",
 ];
 
 /// Whether a run with a changed literal shows a test noticed it: the test command exited on
 /// its own with a failure, not timed out or killed, and not broken in its build, parsing or
 /// collection. When the unchanged commit's runner summary was read (`baseline.counted`), a
 /// test must have failed by count or by name: a non-zero exit with no failed test is not one.
+///
+/// Build, parse and collection markers are read only in ANSI-stripped lines that do not
+/// report a passing test ([`trusted::without_passes`]) and as whole words at their start
+/// ([`trusted::contains_marker`]), so neither a passing test's name nor a program's own
+/// error class (`FormulaSyntaxError`, `FormulaParseError`) looks like a broken build.
 fn caught(outcome: &CommandOutcome, baseline: Baseline) -> bool {
-    let text = outcome.full_text();
-    if outcome.passed()
-        || outcome.timed_out
-        || outcome.exit_code.is_none()
-        || trusted::compile_error(text)
-        || BROKEN_RUN.iter().any(|s| text.contains(s))
+    if outcome.passed() || outcome.timed_out || outcome.exit_code.is_none() {
+        return false;
+    }
+    let text = trusted::without_passes(outcome.full_text());
+    if trusted::has_compile_error(&text)
+        || BROKEN_RUN
+            .iter()
+            .any(|s| trusted::contains_marker(&text, s))
     {
         return false;
     }
-    !baseline.counted
-        || trusted::parse_counts(outcome).failed.is_some_and(|f| f > 0)
-        || !trusted::failing_tests(outcome).is_empty()
+    if !baseline.counted {
+        return true;
+    }
+    let counts = trusted::parse_counts(outcome);
+    counts.failed.is_some_and(|f| f > 0) || !trusted::failing_tests(outcome).is_empty()
 }
 
 /// The file at `path` in the checkout `dir`, when it is a regular file inside it: a path of
@@ -359,8 +373,8 @@ fn mutate(text: &str, start: usize, c: char) -> String {
 /// ([`checkout_file`]). A test line that holds it more than once is skipped: changing one of
 /// two copies an assertion compares with each other fails it whatever the program shows.
 fn places(dir: &Path, added: &[Added], exact: &str) -> Vec<(String, usize)> {
-    use crate::expected_literal::{code_places, expected_places, Lang};
-    let mut out = Vec::new();
+    use crate::expected_literal::{code_places, expected_places, is_whole_literal, Lang};
+    let mut out: Vec<(bool, String, usize)> = Vec::new();
     for Added { path, lines, test } in added {
         if *test && is_test_data_or_helper(path) {
             continue;
@@ -382,10 +396,16 @@ fn places(dir: &Path, added: &[Added], exact: &str) -> Vec<(String, usize)> {
             offsets
                 .into_iter()
                 .filter(|&at| lines.contains(&(line_starts.partition_point(|&s| s <= at) - 1)))
-                .map(|at| (path.clone(), at)),
+                .map(|at| {
+                    // The whole literal or markup text, across all files, is tried first.
+                    let whole = is_whole_literal(&text, at, exact.len());
+                    (!whole, path.clone(), at)
+                }),
         );
     }
-    out
+    // Stable: file order holds within each kind.
+    out.sort_by_key(|(rest, _, _)| *rest);
+    out.into_iter().map(|(_, path, at)| (path, at)).collect()
 }
 
 /// Whether a test path is a fixture, mock, test data or a helper rather than a test: a
@@ -911,6 +931,104 @@ mod tests {
         let none_failed = run(Some(1), "test result: ok. 1 passed; 0 failed");
         assert!(!caught(&none_failed, PASSED));
         assert!(caught(&none_failed, unread));
+    }
+
+    /// Gridcalc on v0.1.61: a passing test named "a formula reading a syntax error gets the
+    /// error" made every one of 375 runs look broken, so no asked string could ever be proven
+    /// and the run looped on the check for two hours. A passing test's line is not a build
+    /// error, a failing test whose title mentions "syntax error" is not a shell/parser syntax
+    /// error, and a program's own `FormulaSyntaxError` / `FormulaParseError` is not a build
+    /// error — while genuine build/collection errors always reject the run even in 1-test
+    /// files where `total == fail == 1`.
+    #[test]
+    fn a_passing_test_named_after_an_error_does_not_hide_a_failing_test() {
+        let node = |body: &str, tests: u64, fail: u64| CommandOutcome {
+            exit_code: Some(1),
+            timed_out: false,
+            output_tail: format!(
+                "{body}\n\u{2139} tests {tests}\n\u{2139} suites 0\n\u{2139} pass {}\n\
+                 \u{2139} fail {fail}\n\u{2139} cancelled 0\n\u{2139} skipped 0\n\
+                 \u{2139} todo 0\n\u{2139} duration_ms 590.07",
+                tests - fail
+            ),
+            full_output: None,
+            report: None,
+        };
+        // Passing test named "a formula reading a syntax error gets the error" alongside a
+        // real assertion failure on another test -> caught.
+        let gridcalc = node(
+            "\u{2714} a formula reading a syntax error gets the error, whatever the order (0.29ms)\n\
+             \u{2714} ac19_delete_last_row_shrinks_range (2.06ms)\n\
+             \u{2716} ac1_sort_buttons_present (1.07ms)\n\
+             \u{2716} the served page includes the sort buttons (17.46ms)",
+            117,
+            2,
+        );
+        assert!(caught(&gridcalc, PASSED));
+        // Failing test whose own title mentions "syntax error" with an assertion failure ->
+        // caught (not treated as a shell syntax error).
+        let failing_syntax_title = node(
+            "\u{2716} a formula reading a syntax error gets the error (0.29ms)\n\
+             \x20 AssertionError [ERR_ASSERTION]: Expected '#ERROR!' to equal '#ZRROR!'",
+            117,
+            1,
+        );
+        assert!(caught(&failing_syntax_title, PASSED));
+        // Program's own error classes ending in `SyntaxError` or `ParseError` -> caught.
+        let own_syntax_error = node(
+            "\u{2716} ac22_bad_formula_message (0.4ms)\n  FormulaSyntaxError: unexpected \"Z\"",
+            117,
+            1,
+        );
+        assert!(caught(&own_syntax_error, PASSED));
+        let own_parse_error = node(
+            "\u{2716} ac22_bad_formula_message (0.4ms)\n  FormulaParseError: unexpected \"Z\"",
+            117,
+            1,
+        );
+        assert!(caught(&own_parse_error, PASSED));
+        // Passing test named "a formula reading a syntax error gets the error" alongside a
+        // real `SyntaxError:` later in output -> broken build (NOT caught).
+        let pass_then_syntax_error = node(
+            "\u{2714} a formula reading a syntax error gets the error (0.29ms)\n\
+             \u{2716} test/sort.test.js (3.1ms)\n  SyntaxError: Unexpected token '}'",
+            117,
+            1,
+        );
+        assert!(!caught(&pass_then_syntax_error, PASSED));
+        // 1-test `node --test` file failing with `SyntaxError: Unexpected token` (total == 1,
+        // failed == 1) -> broken build (NOT caught).
+        let one_test_node_syntax = node(
+            "\u{2716} test/row.test.js (2.1ms)\n  SyntaxError: Unexpected token '}'",
+            1,
+            1,
+        );
+        let node_counts = trusted::parse_counts(&one_test_node_syntax);
+        assert_eq!((node_counts.total, node_counts.failed), (Some(1), Some(1)));
+        assert!(!caught(&one_test_node_syntax, PASSED));
+        // 1-test `pytest` file with `ERROR collecting` / `SyntaxError` (total == 1, failed == 1)
+        // -> broken build (NOT caught).
+        let one_test_pytest = CommandOutcome {
+            exit_code: Some(2),
+            timed_out: false,
+            output_tail: "==== ERRORS ====\n\
+                          ____ ERROR collecting tests/test_row.py ____\n\
+                          SyntaxError: invalid syntax\n\
+                          ==== 1 error in 0.12s ===="
+                .to_owned(),
+            full_output: None,
+            report: None,
+        };
+        let py_counts = trusted::parse_counts(&one_test_pytest);
+        assert_eq!((py_counts.total, py_counts.failed), (Some(1), Some(1)));
+        assert!(!caught(&one_test_pytest, PASSED));
+        // ANSI-colored SyntaxError in a 1-test file -> broken build (NOT caught).
+        let ansi_broken = node(
+            "\u{2716} test/row.test.js (2.1ms)\n  \x1b[31mSyntaxError\x1b[0m: Unexpected token '}'",
+            1,
+            1,
+        );
+        assert!(!caught(&ansi_broken, PASSED));
     }
 
     /// A change that breaks the build at every point proves nothing: the string is not proven.
