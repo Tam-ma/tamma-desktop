@@ -20,7 +20,7 @@ use crate::lifecycle::{Settle, StageSpec};
 pub const STAGE_ID: &str = "brief";
 
 /// Maximum request/brief length (in Unicode scalar values) eligible for the automatic heuristic.
-pub const MAX_BRIEF_CHARS: usize = 2_000;
+pub const MAX_BRIEF_CHARS: usize = 4_000;
 
 /// Maximum tracked file count in the repository eligible for the automatic heuristic.
 pub const MAX_TRACKED_FILES: usize = 300;
@@ -150,7 +150,7 @@ fn is_small_by_heuristic(p: &StartParams, repo_path: Option<&Path>) -> bool {
 /// - If `input.size` is explicitly set to `"small"`, the fast path activates.
 /// - If `input.size` is explicitly set to any other non-empty value (e.g. `"large"`), the full
 ///   stage list is kept.
-/// - Otherwise, the fixed heuristic checks: brief <= 2,000 chars, <= 300 tracked files, and no
+/// - Otherwise, the fixed heuristic checks: brief <= 4,000 chars, <= 300 tracked files, and no
 ///   migration, security, or multi-service work.
 ///
 /// When activated, replaces `research`, `ambiguity`, `plan`, `test_spec` (and any inserted

@@ -783,10 +783,10 @@ fn small_run_has_brief_stage_and_records_fast_path_param() {
 /// work, or explicit `input.size = "large"`) keeps the full 4-stage planning list.
 #[test]
 fn large_run_keeps_full_stage_list() {
-    // 1. Brief over 2,000 characters.
+    // 1. Brief over the length limit.
     let (h, repo) = Harness::new().with_git();
     let wf = open_with_fast_path(&h);
-    let long_brief = "a".repeat(2_001);
+    let long_brief = "a".repeat(tamma_workflows::fast_path::MAX_BRIEF_CHARS + 1);
     let s = wf
         .workflow_start(
             json!({
@@ -951,8 +951,11 @@ fn orchestrator_size_small_passes_through_and_activates_fast_path() {
     wf.set_project_folder(Arc::new(move |_| Ok(Some(project_repo.clone()))));
 
     // Script the Orchestrator to start a dry-run workflow with `input.size = "small"` even
-    // though the brief is > 2,000 chars, proving `input.size` is preserved and honored.
-    let long_brief = format!("Add greeting helper. {}", "x".repeat(2_100));
+    // though the brief is over the length limit, proving `input.size` is preserved and honored.
+    let long_brief = format!(
+        "Add greeting helper. {}",
+        "x".repeat(tamma_workflows::fast_path::MAX_BRIEF_CHARS + 100)
+    );
     h.chat.push(ChatReply {
         models: Default::default(),
         text: String::new(),
