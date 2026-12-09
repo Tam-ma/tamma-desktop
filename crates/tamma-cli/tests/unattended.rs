@@ -1264,6 +1264,7 @@ async fn the_kit_grants_another_fix_round_on_a_review_escalation_card() {
     cfg.workflow_ports_injected = true;
     cfg.workflows.requirements.gate_work = false;
     cfg.workflows.devruns.enabled = false;
+    cfg.workflows.fast_path = false;
     cfg.decision_vault = Some(Arc::new(MemoryVault::new()));
     let daemon = tammad::start(cfg).await.unwrap();
     let mut desktop = client(&daemon).await;

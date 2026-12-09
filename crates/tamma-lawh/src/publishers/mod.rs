@@ -338,6 +338,18 @@ const REGISTRY: &[DocType] = &[
             s("body", "Content", Long, true),
         ],
     },
+    DocType {
+        wire: "work-brief",
+        name: "WorkBrief",
+        surface: "Combined findings, clarity check, plan, test specification and optional UX brief",
+        sections: &[
+            s("findings", "Findings", Object, true),
+            s("ambiguity", "Clarity check", Object, true),
+            s("plan", "Plan", Object, true),
+            s("testSpec", "Test specification", Object, true),
+            s("ux", "UX design brief", Object, false),
+        ],
+    },
 ];
 
 /// Every supported wire key (contract order).
@@ -838,9 +850,9 @@ mod tests {
         assert!(matches!(descriptor.kind, Items("id", &["source"])));
         assert!(!descriptor.required);
         let types = document_types();
-        assert_eq!(types.len(), 17);
+        assert_eq!(types.len(), 18);
         let set: std::collections::BTreeSet<_> = types.iter().collect();
-        assert_eq!(set.len(), 17);
+        assert_eq!(set.len(), 18);
     }
 
     #[test]

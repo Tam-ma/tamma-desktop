@@ -342,7 +342,7 @@ fn each_document_acceptance_routes_its_catalog_action_and_carries_the_reviewed_r
         assert_eq!(request.action.primary.level, Some(threshold.min_autonomy));
         assert_eq!(request.abstract_view.counts.revisions, u16::MAX);
         assert_eq!(request.concrete.subject_id.as_deref(), Some("doc"));
-        let expected = if document == DocumentTypeKey::Plan {
+        let expected = if matches!(document, DocumentTypeKey::Plan | DocumentTypeKey::WorkBrief) {
             DecisionKind::PlanAcceptance
         } else {
             DecisionKind::ReviewAcceptance
