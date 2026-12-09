@@ -1229,8 +1229,10 @@ pub enum NoMatchReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharePlan {
     pub ecosystem: Ecosystem,
-    pub lockfile_rel: String,
-    pub lockfile_sha256: String,
+    /// The lockfile both checkouts share; `None` for a `package.json` with no lockfile whose
+    /// checkout already holds a complete install ([`evaluate_match`]).
+    pub lockfile_rel: Option<String>,
+    pub lockfile_sha256: Option<String>,
     pub inputs_sha256: String,
     pub dep_entries: Vec<String>,
     pub project_root: PathBuf,
@@ -1270,12 +1272,14 @@ pub fn evaluate_match(
         };
     }
     let Some(wt_lock_rel) = wt.lockfile_rel.clone() else {
-        return MatchEvaluation::NoMatch {
-            ecosystem: wt.ecosystem,
-            reason: NoMatchReason::NotNeeded,
-            lockfile_rel: None,
-            lockfile_sha256: None,
-        };
+        return evaluate_lockless_match(
+            git,
+            project_root,
+            worktree_path,
+            base_oid,
+            runtime_probe,
+            &wt,
+        );
     };
     let wt_lock_sha = sha256_file(worktree_path, &wt_lock_rel);
 
@@ -1351,8 +1355,78 @@ pub fn evaluate_match(
     let canonical_project = canonical_project_path(project_root);
     MatchEvaluation::Matched(SharePlan {
         ecosystem: wt.ecosystem,
-        lockfile_rel: wt_lock_rel,
-        lockfile_sha256: wt_sha,
+        lockfile_rel: Some(wt_lock_rel),
+        lockfile_sha256: Some(wt_sha),
+        inputs_sha256,
+        dep_entries,
+        project_root: canonical_project,
+    })
+}
+
+/// A `package.json` with no lockfile. Tamma installs nothing for it, but when the project
+/// checkout already holds a complete install (the person ran `npm install`, so `node_modules`
+/// has its marker), the worktree shares that install the way a lockfile project's does: the
+/// run then has the same tools the project has (Tabby's `wrangler`, which `npm run
+/// deploy:local` needs and `package.json` does not list). It shares only when the manifest and
+/// its config inputs are byte-identical in both checkouts and unchanged in the worktree, both
+/// checkouts have no lockfile, the install holds no escaping symlink, and the runtime matches.
+/// Anything else is [`NoMatchReason::NotNeeded`], which records the lockless outcome as before.
+fn evaluate_lockless_match(
+    git: &Git,
+    project_root: &Path,
+    worktree_path: &Path,
+    base_oid: Option<&str>,
+    runtime_probe: &dyn RuntimeProbe,
+    wt: &DetectedProject,
+) -> MatchEvaluation {
+    let not_needed = MatchEvaluation::NoMatch {
+        ecosystem: wt.ecosystem,
+        reason: NoMatchReason::NotNeeded,
+        lockfile_rel: None,
+        lockfile_sha256: None,
+    };
+    let Some(manifest) = wt.manifest_rel.as_deref() else {
+        return not_needed;
+    };
+    if worktree_has_manifest_or_lockfile_diff(git, worktree_path, base_oid, Some(manifest), None) {
+        return not_needed;
+    }
+    let proj = detect_ecosystem(project_root);
+    if proj.ecosystem != wt.ecosystem || proj.lockfile_rel.is_some() {
+        return not_needed;
+    }
+    let Some(inputs_sha256) = compute_inputs_sha256(worktree_path, wt.ecosystem, None) else {
+        return not_needed;
+    };
+    if compute_inputs_sha256(project_root, wt.ecosystem, None).as_deref()
+        != Some(inputs_sha256.as_str())
+    {
+        return not_needed;
+    }
+    let Some(dep_entries) = complete_install_entries(project_root, wt.ecosystem) else {
+        return not_needed;
+    };
+    let Ok(canonical_project) = tamma_core::paths::canonicalize(project_root) else {
+        return not_needed;
+    };
+    for rel in &dep_entries {
+        let Ok(Some(entry_path)) = resolve_contained_path_no_follow(&canonical_project, rel) else {
+            return not_needed;
+        };
+        if !tree_has_no_escaping_symlinks(&canonical_project, &entry_path, rel) {
+            return not_needed;
+        }
+    }
+    let current_rt = runtime_probe.current_runtime(wt.ecosystem);
+    if current_rt.is_none()
+        || current_rt != runtime_probe.checkout_runtime(project_root, wt.ecosystem)
+    {
+        return not_needed;
+    }
+    MatchEvaluation::Matched(SharePlan {
+        ecosystem: wt.ecosystem,
+        lockfile_rel: None,
+        lockfile_sha256: None,
         inputs_sha256,
         dep_entries,
         project_root: canonical_project,
@@ -3512,8 +3586,8 @@ pub fn execute_share(
             action_level: Some(DepsAction::Share.level()),
             script_packages: 0,
             project_config_escalation: false,
-            lockfile_rel: Some(plan.lockfile_rel.clone()),
-            lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+            lockfile_rel: plan.lockfile_rel.clone(),
+            lockfile_sha256: plan.lockfile_sha256.clone(),
             inputs_sha256: Some(plan.inputs_sha256.clone()),
             plan_digest: None,
             planned_argv: Vec::new(),
@@ -3586,8 +3660,8 @@ pub fn execute_share(
             action_level: Some(DepsAction::Share.level()),
             script_packages: 0,
             project_config_escalation: false,
-            lockfile_rel: Some(plan.lockfile_rel.clone()),
-            lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+            lockfile_rel: plan.lockfile_rel.clone(),
+            lockfile_sha256: plan.lockfile_sha256.clone(),
             inputs_sha256: Some(plan.inputs_sha256.clone()),
             plan_digest: None,
             planned_argv: Vec::new(),
@@ -3631,8 +3705,8 @@ pub fn execute_share(
         action_level: Some(DepsAction::Share.level()),
         script_packages: 0,
         project_config_escalation: false,
-        lockfile_rel: Some(plan.lockfile_rel.clone()),
-        lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+        lockfile_rel: plan.lockfile_rel.clone(),
+        lockfile_sha256: plan.lockfile_sha256.clone(),
         inputs_sha256: Some(plan.inputs_sha256.clone()),
         plan_digest: None,
         planned_argv: Vec::new(),

@@ -338,8 +338,8 @@ fn a_missing_nested_install_source_leaves_existing_dependencies_intact() {
     write(&worktree, "tracked/file", "tracked");
     let plan = SharePlan {
         ecosystem: Ecosystem::Bundler,
-        lockfile_rel: "Gemfile.lock".into(),
-        lockfile_sha256: String::new(),
+        lockfile_rel: Some("Gemfile.lock".into()),
+        lockfile_sha256: Some(String::new()),
         inputs_sha256: String::new(),
         dep_entries: vec!["tracked".into(), "modules".into(), "vendor/bundle".into()],
         project_root: project.clone(),
