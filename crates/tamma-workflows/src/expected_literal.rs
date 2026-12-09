@@ -239,17 +239,40 @@ fn lex(text: &str, lang: Lang) -> Lexed {
 }
 
 /// The byte offsets where `text` (a file of the program, in `lang`) writes `exact` outside a
-/// comment.
+/// comment, as a whole word: a short asked word ("move", "one") inside a longer one
+/// (`removeRow`, `someone`) is not where the program shows it. The places where `exact` is a
+/// whole string literal or a whole markup text (`"move"`, `>Move<`) come first, in file order,
+/// then the rest: those are tried first ([`crate::exact_proof`] tries only a few places).
 pub(crate) fn code_places(text: &str, lang: Lang, exact: &str) -> Vec<usize> {
     let lx = lex(text, lang);
-    text.match_indices(exact)
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let first_word = exact.as_bytes().first().copied().is_some_and(word);
+    let last_word = exact.as_bytes().last().copied().is_some_and(word);
+    let mut places: Vec<(bool, usize)> = text
+        .match_indices(exact)
         .map(|(at, _)| at)
         .filter(|&at| {
             lx.class[at..at + exact.len()]
                 .iter()
                 .all(|c| *c != Class::Comment)
         })
-        .collect()
+        .filter(|&at| {
+            let end = at + exact.len();
+            !(first_word && at > 0 && word(b[at - 1]))
+                && !(last_word && end < b.len() && word(b[end]))
+        })
+        .map(|at| {
+            let end = at + exact.len();
+            let before = at.checked_sub(1).map(|i| b[i]);
+            let after = b.get(end).copied();
+            let whole = matches!(before, Some(b'"' | b'\'' | b'`' | b'>'))
+                && matches!(after, Some(b'"' | b'\'' | b'`' | b'<'));
+            (!whole, at)
+        })
+        .collect();
+    places.sort();
+    places.into_iter().map(|(_, at)| at).collect()
 }
 
 /// A bracket pair over code bytes: `(open, close, kind)`.
@@ -778,6 +801,37 @@ mod tests {
 
     fn js(body: &str) -> usize {
         expected_places(body, Lang::Js, F).len()
+    }
+
+    /// Roombook on v0.1.61: the asked words "move" and "one" were changed inside `removeRow`
+    /// and `someone`, no test noticed, and the check failed for an hour and a half. A word
+    /// inside a longer word is not a place; a whole literal or markup text is tried first.
+    #[test]
+    fn a_short_word_is_found_as_a_whole_word_whole_literals_first() {
+        let js = "const removeRow = 1; const label = `Move ${n}`; el.id = 'move';\n\
+                  const a = moveBooking; const scope = { one: 1 }; const s = \"one\";\n\
+                  const msg = 'someone'; const t = 'move it';";
+        let at = code_places(js, Lang::Js, "move");
+        assert_eq!(
+            at,
+            [js.find("'move'").unwrap() + 1, js.find("move it").unwrap()]
+        );
+        let at = code_places(js, Lang::Js, "one");
+        assert_eq!(
+            at,
+            [js.find("\"one\"").unwrap() + 1, js.find("one:").unwrap()]
+        );
+        let html = "<button data-testid=\"remove\">Move</button><option>one</option>";
+        assert_eq!(
+            code_places(html, Lang::Markup, "Move"),
+            [html.find(">Move<").unwrap() + 1]
+        );
+        assert_eq!(
+            code_places(html, Lang::Markup, "one"),
+            [html.find(">one<").unwrap() + 1]
+        );
+        // A literal that does not start or end with a word character keeps every place.
+        assert_eq!(code_places("x='=SUM(A1:A4)'", Lang::Js, F).len(), 1);
     }
 
     #[test]

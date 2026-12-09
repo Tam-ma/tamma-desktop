@@ -375,7 +375,7 @@ fn mutate(text: &str, start: usize, c: char) -> String {
 /// two copies an assertion compares with each other fails it whatever the program shows.
 fn places(dir: &Path, added: &[Added], exact: &str) -> Vec<(String, usize)> {
     use crate::expected_literal::{code_places, expected_places, Lang};
-    let mut out = Vec::new();
+    let mut out: Vec<(bool, String, usize)> = Vec::new();
     for Added { path, lines, test } in added {
         if *test && is_test_data_or_helper(path) {
             continue;
@@ -393,14 +393,24 @@ fn places(dir: &Path, added: &[Added], exact: &str) -> Vec<(String, usize)> {
         let line_starts: Vec<usize> = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
+        let b = text.as_bytes();
         out.extend(
             offsets
                 .into_iter()
                 .filter(|&at| lines.contains(&(line_starts.partition_point(|&s| s <= at) - 1)))
-                .map(|at| (path.clone(), at)),
+                .map(|at| {
+                    // The whole literal or markup text, across all files, is tried first.
+                    let before = at.checked_sub(1).map(|i| b[i]);
+                    let after = b.get(at + exact.len()).copied();
+                    let whole = matches!(before, Some(b'"' | b'\'' | b'`' | b'>'))
+                        && matches!(after, Some(b'"' | b'\'' | b'`' | b'<'));
+                    (!whole, path.clone(), at)
+                }),
         );
     }
-    out
+    // Stable: file order holds within each kind.
+    out.sort_by_key(|(rest, _, _)| *rest);
+    out.into_iter().map(|(_, path, at)| (path, at)).collect()
 }
 
 /// Whether a test path is a fixture, mock, test data or a helper rather than a test: a
