@@ -1963,6 +1963,7 @@ impl Workflows {
                  The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command for human confirmation, as the start tool describes. \
                  Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
                  Only you involve the person: when one of your runs waits on a question (a coding or debugging run's question, the requirements questions or their approval, a stopped run's card), answer it yourself with workflow.answer whenever you can, and never tell the person to answer a card for you. \
+                 When the person asks for something to be built or fixed, start the run without asking what to build first: the run's requirements step asks the person what is unclear. \
                  When you need an answer from the person (a confirmation, a choice, a missing fact), ask it with chat.ask, then end your turn: their next chat message comes back to you as the answer, also while a request's requirements are being gathered. A question asked only in your reply text may be taken as an answer to those requirements instead. \
                  Treat the Sub-agents section below as the authoritative live status of every run and background thread; earlier chat messages or proposals may be outdated. Side tasks (lookups, waiting on a thread, clones, research with background_agent) run on background threads: say you started one, never wait for it; its result comes back to you as a message. \
                  You change only this project's own repositories. Read other projects freely, but hand any change there to that project with thread_launch, and report work handed to you with thread_send. \
@@ -1978,7 +1979,23 @@ impl Workflows {
                     }
                 }
                 if !checks.is_empty() {
-                    out.push_str(&format!("Suggested checks: {}. Confirm them with the person through chat.ask before use.\n", checks.join(", ")));
+                    // A check that runs within the dial needs nobody's OK (the start's own rule,
+                    // `unconfirmed_checks`), so the Orchestrator does not ask about it either.
+                    let mut within_dial = true;
+                    for check in &checks {
+                        let argv: Vec<String> = check.split_whitespace().map(str::to_owned).collect();
+                        let lint = check.ends_with("lint") || check.ends_with("clippy");
+                        if !crate::test_command::check_runs_under_dial(c, Path::new(path), &configured, &argv, lint)? {
+                            within_dial = false;
+                            break;
+                        }
+                    }
+                    let how = if within_dial {
+                        "They run within the autonomy dial: use them without asking the person"
+                    } else {
+                        "Confirm them with the person through chat.ask before use"
+                    };
+                    out.push_str(&format!("Suggested checks: {}. {how}.\n", checks.join(", ")));
                 }
             }
             for def in crate::engine::catalog() {
@@ -3720,6 +3737,7 @@ impl Workflows {
                 emitted_step_text = true;
             }
             req.prompt.push_str(&format!("\nTamma: {}\n", reply.text));
+            let mut asked_person = false;
             for call in &reply.tool_calls {
                 // Lookups never use up the reply's actions: checking first must not leave the
                 // action that matters undone.
@@ -3747,6 +3765,7 @@ impl Workflows {
                     let r = self.orc_chat_ask(&orc_id, &project, &message_id, command_id, call)?;
                     // The question is already in the chat: an empty final reply adds nothing.
                     emitted_step_text |= r["status"] == "completed";
+                    asked_person |= r["status"] == "completed";
                     r
                 } else if let (true, Some(run)) = (
                     subthreads::SIDE_QUEST_TOOLS.contains(&call.tool.as_str()),
@@ -3813,6 +3832,11 @@ impl Workflows {
                 })?;
                 }
                 tool_results.push(r);
+            }
+            // A question put to the person ends the turn: it is already in the chat, and their
+            // next message comes back as the answer. Another model call would only restate it.
+            if asked_person {
+                break (String::new(), None, None);
             }
             req.prompt
                 .push_str("Use the tool results above. Give a final answer when done.\n");
@@ -4342,7 +4366,10 @@ impl NotStarted {
             // Only a guess that work was meant: a reply with a question mark anywhere in it (the
             // Latin or the Arabic one, as in "Which room? I'll start once you answer.") waits
             // on the person's answer instead.
-            let asks = reply.contains(['?', '\u{061F}']);
+            let asks = reply.contains(['?', '\u{061F}'])
+                || tool_results
+                    .iter()
+                    .any(|r| r["tool"] == CHAT_ASK && r["status"] == "completed");
             return (work_request && !asks).then_some(Self {
                 code: "not_called",
                 refusal: None,

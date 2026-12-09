@@ -50,11 +50,14 @@ impl Forge for LocalMergeForge {
 #[derive(Debug, Default)]
 struct ClaimsDone {
     queued: Mutex<Vec<ChatReply>>,
+    /// The prompt of every chat turn (not the completion checks), in order.
+    turns: Mutex<Vec<String>>,
 }
 
 impl ChatModel for ClaimsDone {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let Some((_, raw)) = req.prompt.split_once("Evidence:\n") else {
+            self.turns.lock().unwrap().push(req.prompt.clone());
             if let Some(next) = self.queued.lock().unwrap().pop() {
                 return Ok(next);
             }
@@ -2665,4 +2668,75 @@ fn checks_confirmed_never_confirms_a_dangerous_command() {
         "{out}"
     );
     assert!(project.stored().is_empty());
+}
+
+/// Tabby i13t intake: Tamma asked its question with `chat.ask` and the turn then called the
+/// model again, which only restated "I've asked three questions above" (4 s). A question put to
+/// the person ends the turn: one model call, and no reply besides the question.
+#[test]
+fn a_question_to_the_person_ends_the_turn_without_another_model_call() {
+    let (h, repo) = Harness::new().with_git();
+    gridcalc_package(&repo);
+    let project = Project::new();
+    let (wf, chat) = at_dial_75(&h, &project, &repo);
+    let out = say(
+        &chat,
+        &wf,
+        PERSON,
+        "Please build GRID-112.",
+        "",
+        vec![ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({"question": "Should Sort Z→A keep blanks last?"}),
+        }],
+    );
+    assert_eq!(chat.turns.lock().unwrap().len(), 1, "{out}");
+    let replies: Vec<_> = h
+        .events_of("ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|e| e["author"] == "orc")
+        .collect();
+    assert_eq!(replies.len(), 1, "only the question: {replies:?}");
+    assert_eq!(replies[0]["asks"], true, "{replies:?}");
+}
+
+/// Tabby i13t intake: at the default dial (75) the Orchestrator's prompt said to confirm the
+/// project's own checks with the person, so it asked, though they run within the dial and the
+/// start would not ask. The prompt now says to use them without asking; below the dial it
+/// still says to confirm them.
+#[test]
+fn the_orchestrator_asks_about_suggested_checks_only_above_the_dial() {
+    let first_prompt = |dial: u32| {
+        let (h, repo) = Harness::new().with_git();
+        gridcalc_package(&repo);
+        let project = Project::new().lint_found(json!(GRIDCALC_LINT));
+        let (wf, chat) = open_with_folder(&h, &project, &repo);
+        wf.governance_dial_set(json!({"value": dial}), "local:test")
+            .unwrap();
+        say(
+            &chat,
+            &wf,
+            PERSON,
+            "Please build GRID-112.",
+            "On it.",
+            vec![],
+        );
+        let prompt = chat.turns.lock().unwrap()[0].clone();
+        prompt
+    };
+    let at_75 = first_prompt(75);
+    assert!(
+        at_75.contains("Suggested checks: npm run test, npm run lint."),
+        "{at_75}"
+    );
+    assert!(
+        at_75.contains("use them without asking the person"),
+        "{at_75}"
+    );
+    assert!(!at_75.contains("Confirm them with the person"), "{at_75}");
+    let at_20 = first_prompt(20);
+    assert!(
+        at_20.contains("Confirm them with the person through chat.ask"),
+        "{at_20}"
+    );
 }
