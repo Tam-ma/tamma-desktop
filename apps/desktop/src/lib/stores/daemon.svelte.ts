@@ -1399,6 +1399,8 @@ export class DaemonStore {
     const subject = obj(o["subject"]);
     const subjectKind = sOrNull(subject["kind"]) ?? existing?.subjectKind;
     const notDone = subjectKind === "not_done" || existing?.notDone === true;
+    const notDoneAcceptAsIs =
+      (subjectKind === "not_done" && subject["accept_as_is"] === true) || existing?.notDoneAcceptAsIs === true;
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : sOrNull(subject["document_id"]);
     const isEscalated = taskKind === "escalation" || sOrNull(subject["escalated_from"]) !== null || existing?.escalated === true;
     const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
@@ -1510,6 +1512,7 @@ export class DaemonStore {
       ...(taskKind ? { taskKind } : {}),
       ...(subjectKind ? { subjectKind } : {}),
       ...(notDone ? { notDone } : {}),
+      ...(notDoneAcceptAsIs ? { notDoneAcceptAsIs } : {}),
       ...(subject["kind"] === "not_done" ? { notDoneOpen: readNotDoneOpenWork(subject) } : {}),
       taskRevision: revision,
       ...(isEscalated ? { escalated: true } : {}),

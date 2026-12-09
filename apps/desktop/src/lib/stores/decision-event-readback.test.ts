@@ -67,6 +67,19 @@ it("requires explicit confirmation for an unfinished task and keeps only valid o
   expect(store.pendingDecisions[0]?.options.map(o => o.id)).toEqual(["retry"]);
   publish("task-1", { subject: { kind: "not_done", needs_confirmation: true }, options });
   expect(store.pendingDecisions[0]?.options).toMatchObject([{ id: "accept", label: "Accept", detail: "Ship as-is" }, { id: "retry", recommended: true }]);
+  publish("task-2", {
+    subject: { kind: "not_done", accept_as_is: true },
+    options: [
+      { id: "request_revision", label: "Check again", recommended: false },
+      { id: "accept", label: "Accept as is", recommended: false },
+      { id: "reject", label: "Stop run", recommended: false },
+    ],
+  });
+  expect(store.pendingDecisions.find((d) => d.id === "task-2")?.options.map((o) => o.label)).toEqual([
+    "Check again",
+    "Accept as is",
+    "Stop run",
+  ]);
 });
 
 it("preserves the withdrawal and pending count if a cancelled gate is published again", () => {

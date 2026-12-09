@@ -918,6 +918,7 @@ fn re_running_the_tests_from_the_card_checks_again_and_can_finish_the_run() {
         task["options"],
         json!([
             {"id": "request_revision", "label": "Check again", "votes": 0, "recommended": true},
+            {"id": "accept", "label": "Accept as is", "votes": 0, "recommended": false},
             {"id": "reject", "label": "Stop run", "votes": 0, "recommended": false},
         ])
     );
@@ -936,16 +937,30 @@ fn re_running_the_tests_from_the_card_checks_again_and_can_finish_the_run() {
         rusqlite::params![id_of(&s), cached.to_string()],
     ).unwrap();
     let calls_before = h.runner.calls().len();
-    let error = wf
-        .task_respond(
-            json!({
-                "task_id": task["task_id"], "expected_revision": task["revision"],
-                "command_id": "legacy-accept", "response": "accept",
-            }),
-            "local:test",
-        )
-        .unwrap_err();
-    assert!(error.to_string().contains("No commands need confirmation"));
+    // Only a person may accept a not-done run as is: Orchestrator, agents, schedules and
+    // automation are refused with COMPLETION.OVERRIDE.PERSON_ONLY and leave the card open.
+    for non_person in [
+        "orc:shop:1",
+        "agent:implementer",
+        "schedule:daily",
+        "automation",
+        "system:internal",
+    ] {
+        let error = wf
+            .task_respond(
+                json!({
+                    "task_id": task["task_id"], "expected_revision": task["revision"],
+                    "command_id": format!("non-person-accept-{non_person}"), "response": "accept",
+                }),
+                non_person,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.stable_code(),
+            Some(tamma_workflows::completion::OVERRIDE_PERSON_ONLY),
+            "{non_person}: {error:?}"
+        );
+    }
     assert_eq!(not_done_task(&wf, &id_of(&s))["task_id"], task["task_id"]);
     let after = answer(&wf, &id_of(&s), "request_revision", "");
     all_done(&after);

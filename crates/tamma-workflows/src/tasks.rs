@@ -373,19 +373,23 @@ pub const REVIEWER_TASK: &str = "reviewer";
 fn options_for(kind: &str, escalated: bool, subject: &Value, summary: &str, reason: &str) -> Value {
     if subject["kind"] == crate::done_gates::NOT_DONE {
         let confirm = subject["needs_confirmation"] == true;
+        let confirm_completion = subject["confirm_completion"] == true;
         // Not recommended when checking again cannot pass (the Orchestrator said so, or the
         // same checks already failed again): recommending it would only loop.
         let retry = subject["retry_recommended"] != false;
         let mut options = vec![
-            json!({"id": "request_revision", "label": "Check again", "votes": 0, "recommended": !confirm && retry}),
+            json!({"id": "request_revision", "label": "Check again", "votes": 0, "recommended": !confirm && !confirm_completion && retry}),
             json!({"id": "reject", "label": "Stop run", "votes": 0, "recommended": false}),
         ];
-        if confirm {
-            options.insert(0, json!({"id": "accept", "label": "Confirm and re-check", "votes": 0, "recommended": true}));
-        }
-        if subject["confirm_completion"] == true {
-            options[0]["recommended"] = json!(false);
+        if confirm_completion {
             options.insert(0, json!({"id": "accept", "label": "Confirm completion", "votes": 0, "recommended": true}));
+        } else if confirm {
+            options.insert(0, json!({"id": "accept", "label": "Confirm and re-check", "votes": 0, "recommended": true}));
+        } else {
+            options.insert(
+                1,
+                json!({"id": "accept", "label": "Accept as is", "votes": 0, "recommended": false}),
+            );
         }
         return json!(options);
     }
@@ -911,17 +915,34 @@ impl Workflows {
                 bm.gate == "user_escalation" && bm.subject_id == crate::done_gates::NOT_DONE
             });
             let confirm_completion = not_done.is_some_and(|bm| bm.request["confirm_completion"] == true);
-            let confirm_commands = not_done.is_some() && p.response == TaskResponse::Accept && !confirm_completion;
-            if confirm_completion && p.response == TaskResponse::Accept && !crate::done_gates::by_person(principal) {
-                return Err(WorkflowError::invalid("Only a person can confirm completion."));
+            let confirm_commands = !confirm_completion
+                && p.response == TaskResponse::Accept
+                && not_done.is_some_and(|bm| crate::done_gates::needs_command_confirmation(&bm.request));
+            let accept_as_is =
+                not_done.is_some() && p.response == TaskResponse::Accept && !confirm_completion && !confirm_commands;
+            if confirm_completion
+                && p.response == TaskResponse::Accept
+                && !crate::done_gates::is_person_override_principal(principal)
+            {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    crate::done_gates::OVERRIDE_PERSON_ONLY,
+                    "Only a person can confirm completion.",
+                ));
             }
-            if confirm_commands {
-                if !not_done.is_some_and(|bm| crate::done_gates::needs_command_confirmation(&bm.request)) {
-                    return Err(WorkflowError::invalid("No commands need confirmation. Choose Check again or Stop run."));
-                }
-                if !crate::done_gates::by_person(principal) {
-                    return Err(WorkflowError::invalid("Only a person can confirm commands."));
-                }
+            if confirm_commands && !crate::done_gates::is_person_override_principal(principal) {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    crate::done_gates::OVERRIDE_PERSON_ONLY,
+                    "Only a person can confirm commands.",
+                ));
+            }
+            if accept_as_is && !crate::done_gates::is_person_override_principal(principal) {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    crate::done_gates::OVERRIDE_PERSON_ONLY,
+                    "Only a person can accept a not-done run as is.",
+                ));
             }
             match p.response {
                 TaskResponse::RequestRevision if task.kind == "governance_change" => {
@@ -1149,6 +1170,9 @@ impl Workflows {
             }
             if confirm_commands {
                 decision["confirm_commands"] = json!(true);
+            }
+            if accept_as_is {
+                decision["override_checks"] = json!(true);
             }
             let changed = tx.execute(
                 "UPDATE tasks SET state = 'resolved', revision = revision + 1, response = ?3,
@@ -1420,6 +1444,18 @@ mod decision_option_regression {
             ["Check again"]
         );
         assert!(recommended(not_done(json!({"retry_recommended": false}))).is_empty());
+        let labels = |subject: Value| -> Vec<String> {
+            options_for("escalation", true, &subject, "", "")
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["label"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            labels(not_done(json!({"retry_recommended": false}))),
+            ["Check again", "Accept as is", "Stop run"]
+        );
         for retry in [true, false] {
             assert_eq!(
                 recommended(not_done(
