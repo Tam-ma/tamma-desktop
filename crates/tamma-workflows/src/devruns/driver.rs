@@ -1738,44 +1738,42 @@ impl Workflows {
         guards
     }
 
-    /// The old tests' run once more at baseline: in a scratch checkout of `base` in the run's
-    /// private temp folder, never in the run worktree, with the worktree's dependency folders
-    /// cloned (APFS `cp -c`) or linked in. Any step that fails skips the re-run, with why.
-    /// The scratch checkout is removed after the run.
-    fn baseline_rerun(
+    /// Runs `cmd` in a scratch checkout of `rev` in the run's private temp folder, never in
+    /// the run worktree, with the worktree's dependency folders cloned (APFS `cp -c`) or
+    /// linked in. When `overlay` is given, only safe, confined test files from `root` are
+    /// overlaid onto the scratch checkout before running `cmd` (non-test files are ignored;
+    /// unsafe paths or symlinks are refused). `inspect` runs on the prepared scratch checkout
+    /// before it is removed.
+    #[allow(clippy::too_many_arguments)]
+    fn run_at<T>(
         &self,
         root: &Path,
         run_id: &str,
         step_seq: u32,
         git: Option<&tamma_git::Git>,
-        base: &str,
+        rev: &str,
+        overlay: Option<&[String]>,
         cmd: Option<&Vec<String>>,
-    ) -> trusted::BaselineRerun {
-        let skipped = |reason: &'static str, detail: String| trusted::BaselineRerun::Skipped {
-            reason,
-            detail,
-        };
+        inspect: impl FnOnce(&Path, &[String]) -> T,
+    ) -> std::result::Result<(crate::ports::CommandOutcome, Vec<String>, T), (&'static str, String)>
+    {
         let Some(cmd) = cmd.filter(|c| !c.is_empty()) else {
-            return skipped("no_test_command", "no test command".into());
+            return Err(("no_test_command", "no test command".into()));
         };
         let Some(git) = git else {
-            return skipped("no_git", "no git to check out the base commit".into());
+            return Err(("no_git", "no git to check out the commit".into()));
         };
         // A folder of Tamma's, outside the agent's scratch folder; the checkout is a fresh
         // directory made there exclusively, removed when it goes out of scope (a return or a
         // panic alike).
-        let parent = match self.run_baseline_dir(run_id) {
-            Ok(p) => p,
-            Err(e) => return skipped("no_scratch_folder", format!("no scratch folder: {e}")),
-        };
-        let scratch = match tempfile::Builder::new()
+        let parent = self
+            .run_baseline_dir(run_id)
+            .map_err(|e| ("no_scratch_folder", format!("no scratch folder: {e}")))?;
+        let scratch = tempfile::Builder::new()
             .prefix(&format!("baseline-{step_seq}-"))
             .tempdir_in(&parent)
-        {
-            Ok(t) => t,
-            Err(e) => return skipped("no_scratch_folder", format!("no scratch folder: {e}")),
-        };
-        let rerun = (|| {
+            .map_err(|e| ("no_scratch_folder", format!("no scratch folder: {e}")))?;
+        let result = (|| {
             let target = scratch.path().to_string_lossy().into_owned();
             git.cmd(root)
                 .args([
@@ -1794,16 +1792,22 @@ impl Workflows {
                     )
                 })?;
             git.cmd(scratch.path())
-                .args(["checkout", "--quiet", "--detach", base])
+                .args(["checkout", "--quiet", "--detach", rev])
                 .run()
                 .map_err(|e| {
                     (
                         "base_checkout_failed",
-                        format!("the base commit could not be checked out: {e}"),
+                        format!("the commit could not be checked out: {e}"),
                     )
                 })?;
+            let overlaid = match overlay {
+                Some(paths) => apply_test_overlay(root, scratch.path(), paths)
+                    .map_err(|e| ("overlay_failed", e))?,
+                None => Vec::new(),
+            };
             link_dependency_folders(root, scratch.path())
                 .map_err(|e| ("dependencies_not_linked", e))?;
+            let inspected = inspect(scratch.path(), &overlaid);
             let out = runner_report::run_with_report(
                 self.cfg.ports.runner.as_ref(),
                 scratch.path(),
@@ -1813,17 +1817,36 @@ impl Workflows {
             if !ran(&out) {
                 return Err((
                     "did_not_start",
-                    "the test command did not start at baseline".to_owned(),
+                    "the test command did not start in the scratch checkout".to_owned(),
                 ));
             }
-            Ok(trusted::BaselineRerun::from_outcome(&out))
+            Ok((out, overlaid, inspected))
         })();
         // Remove the checkout (a linked dependency folder is removed as a link, not followed).
         if let Err(e) = scratch.close() {
-            tracing::warn!(run_id, error = %e, "the baseline checkout could not be removed");
+            tracing::warn!(run_id, error = %e, "the scratch checkout could not be removed");
         }
         self.remove_run_baseline_dir(run_id);
-        rerun.unwrap_or_else(|(reason, detail)| skipped(reason, detail))
+        result
+    }
+
+    /// The old tests' run once more at baseline: in a scratch checkout of `base` in the run's
+    /// private temp folder, never in the run worktree, with the worktree's dependency folders
+    /// cloned (APFS `cp -c`) or linked in. Any step that fails skips the re-run, with why.
+    /// The scratch checkout is removed after the run.
+    fn baseline_rerun(
+        &self,
+        root: &Path,
+        run_id: &str,
+        step_seq: u32,
+        git: Option<&tamma_git::Git>,
+        base: &str,
+        cmd: Option<&Vec<String>>,
+    ) -> trusted::BaselineRerun {
+        match self.run_at(root, run_id, step_seq, git, base, None, cmd, |_, _| ()) {
+            Ok((out, _, ())) => trusted::BaselineRerun::from_outcome(&out),
+            Err((reason, detail)) => trusted::BaselineRerun::Skipped { reason, detail },
+        }
     }
 
     /// Keeps what Tamma read from one of its own test runs in the run's data, with `local` (what
@@ -4419,6 +4442,84 @@ fn with_restored_note(brief: String, stage: &str, restore: &store::RedRestore) -
     out
 }
 
+/// Copies only safe, confined test files from `root` into `scratch`.
+///
+/// Non-test paths are ignored so implementation files are never overlaid onto a red tree.
+/// Unsafe paths (`..`, absolute paths, backslash traversal, symlinks, or paths escaping
+/// `root` or `scratch`) are refused. Returns the sorted, deduplicated relative paths overlaid.
+fn apply_test_overlay(
+    root: &Path,
+    scratch: &Path,
+    paths: &[String],
+) -> std::result::Result<Vec<String>, String> {
+    let mut applied = Vec::new();
+    for rel in paths {
+        if rel.is_empty()
+            || rel.contains('\0')
+            || rel.contains('\\')
+            || !Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("refused unsafe overlay path: {rel}"));
+        }
+        if !trusted::is_test_path(rel) {
+            continue;
+        }
+        let src = trusted::contained_file(root, rel)
+            .ok_or_else(|| format!("refused overlay path outside worktree: {rel}"))?;
+        if trusted::is_symlink(&src) {
+            return Err(format!("refused symlink in overlay: {rel}"));
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&src)
+            .map_err(|e| format!("could not read overlay test file {rel}: {e}"))?;
+        let dst = trusted::contained_file(scratch, rel)
+            .ok_or_else(|| format!("refused overlay target outside scratch checkout: {rel}"))?;
+        if trusted::is_symlink(&dst) {
+            return Err(format!("refused symlink target in scratch checkout: {rel}"));
+        }
+        if let Some(dir) = dst.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("could not create directory for overlay {rel}: {e}"))?;
+        }
+        let dst = trusted::contained_file(scratch, rel)
+            .ok_or_else(|| format!("refused overlay target outside scratch checkout: {rel}"))?;
+        if trusted::is_symlink(&dst) {
+            return Err(format!("refused symlink target in scratch checkout: {rel}"));
+        }
+        std::fs::write(&dst, &bytes)
+            .map_err(|e| format!("could not write overlay test file {rel}: {e}"))?;
+        applied.push(rel.clone());
+    }
+    applied.sort();
+    applied.dedup();
+    if !applied.is_empty() {
+        let mut body = serde_json::Map::new();
+        let files: Vec<Value> = applied
+            .iter()
+            .map(|p| json!({"path": p, "kind": "modified"}))
+            .collect();
+        body.insert("files".into(), Value::Array(files));
+        body.insert("count".into(), json!(applied.len()));
+        body.insert("more".into(), json!(0));
+        body.insert("truncated".into(), json!(false));
+        tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+            event_type: tamma_core::act_events::FILES_CHANGED,
+            action_id: "fs.write",
+            key: format!("overlay:{}", scratch.display()),
+            body,
+            fold: true,
+        });
+    }
+    Ok(applied)
+}
+
 /// The guarded tests' hash as the run checks it: over the guarded files (a run recorded before
 /// they were kept is loaded with its red files as them), and the way its red hash was recorded
 /// (`Facts::whole_file_red_hash`).
@@ -4741,5 +4842,182 @@ mod tests {
             out.push(c);
         }
         out
+    }
+
+    #[test]
+    fn overlay_keeps_only_safe_confined_test_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        let scratch = tmp.path().join("scratch");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests/nested")).unwrap();
+        std::fs::create_dir_all(scratch.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(root.join("src/lib.rs"), "pub fn impl_code() {}").unwrap();
+        std::fs::write(
+            root.join("tests/nested/feature_test.rs"),
+            "#[test] fn t() {}",
+        )
+        .unwrap();
+        std::fs::write(scratch.join("src/lib.rs"), "// base impl").unwrap();
+        std::fs::write(outside.join("secret_test.rs"), "secret").unwrap();
+
+        // Non-test implementation paths are ignored; confined test paths are overlaid.
+        let paths = vec![
+            "src/lib.rs".to_owned(),
+            "tests/nested/feature_test.rs".to_owned(),
+        ];
+        let applied = apply_test_overlay(&root, &scratch, &paths).unwrap();
+        assert_eq!(applied, vec!["tests/nested/feature_test.rs"]);
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("tests/nested/feature_test.rs")).unwrap(),
+            "#[test] fn t() {}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("src/lib.rs")).unwrap(),
+            "// base impl",
+            "non-test implementation files must not be overlaid"
+        );
+
+        // Unsafe paths (`..`, absolute, backslash) are refused.
+        for unsafe_path in [
+            "../outside/secret_test.rs",
+            "/etc/passwd",
+            "tests\\..\\escape_test.rs",
+            "",
+        ] {
+            let err = apply_test_overlay(&root, &scratch, &[unsafe_path.to_owned()]).unwrap_err();
+            assert!(err.contains("refused"), "{unsafe_path}: {err}");
+        }
+
+        // Symlinked test files and symlinked parent directories are refused.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.join("secret_test.rs"),
+                root.join("tests/link_test.rs"),
+            )
+            .unwrap();
+            let err = apply_test_overlay(&root, &scratch, &["tests/link_test.rs".to_owned()])
+                .unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+
+            std::os::unix::fs::symlink(&outside, root.join("tests/linked_dir")).unwrap();
+            let err = apply_test_overlay(
+                &root,
+                &scratch,
+                &["tests/linked_dir/secret_test.rs".to_owned()],
+            )
+            .unwrap_err();
+            assert!(err.contains("refused"), "{err}");
+
+            std::os::unix::fs::symlink(
+                outside.join("secret_test.rs"),
+                scratch.join("tests/target_link_test.rs"),
+            )
+            .unwrap();
+            std::fs::write(root.join("tests/target_link_test.rs"), "new test").unwrap();
+            let err =
+                apply_test_overlay(&root, &scratch, &["tests/target_link_test.rs".to_owned()])
+                    .unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(outside.join("secret_test.rs")).unwrap(),
+                "secret",
+                "symlink target outside scratch must remain untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn run_at_checks_out_rev_and_overlays_only_test_files() {
+        #[derive(Debug)]
+        struct CaptureRunner {
+            seen: std::sync::Mutex<Option<(String, Option<String>)>>,
+        }
+        impl crate::ports::CommandRunner for CaptureRunner {
+            fn run(
+                &self,
+                cwd: &Path,
+                _argv: &[String],
+                _timeout: std::time::Duration,
+            ) -> crate::ports::CommandOutcome {
+                let impl_text = std::fs::read_to_string(cwd.join("src/lib.rs")).unwrap_or_default();
+                let test_text = std::fs::read_to_string(cwd.join("tests/feat_test.rs")).ok();
+                *self.seen.lock().unwrap() = Some((impl_text, test_text));
+                crate::ports::CommandOutcome {
+                    exit_code: Some(1),
+                    timed_out: false,
+                    output_tail: "test result: FAILED. 0 passed; 1 failed".into(),
+                    full_output: None,
+                    report: None,
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let workspace = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                tmp.path().join("worktrees"),
+            ))
+            .unwrap(),
+        );
+        let git = workspace.git();
+        let run_git = |args: &[&str]| git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("src/lib.rs"), "// base\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "base",
+        ]);
+        let base_oid = run_git(&["rev-parse", "HEAD"]).text();
+
+        // Worktree adds both an implementation change and a new test file.
+        std::fs::write(repo.join("src/lib.rs"), "// implemented\n").unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(repo.join("tests/feat_test.rs"), "#[test] fn feat() {}\n").unwrap();
+
+        let runner = Arc::new(CaptureRunner {
+            seen: std::sync::Mutex::new(None),
+        });
+        let mut config = crate::WorkflowsConfig::new(
+            tmp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        config.ports.workspace = Some(workspace.clone());
+        config.ports.runner = runner.clone();
+        let service = Workflows::open(config, Arc::new(|_| Ok(()))).unwrap();
+
+        let cmd = vec!["cargo".to_owned(), "test".to_owned()];
+        let overlay = vec!["src/lib.rs".to_owned(), "tests/feat_test.rs".to_owned()];
+        let (out, applied, ()) = service
+            .run_at(
+                &repo,
+                "cod-overlay-test",
+                1,
+                Some(git),
+                &base_oid,
+                Some(&overlay),
+                Some(&cmd),
+                |_, _| (),
+            )
+            .unwrap();
+        assert_eq!(out.exit_code, Some(1));
+        assert_eq!(applied, vec!["tests/feat_test.rs"]);
+        let (seen_impl, seen_test) = runner.seen.lock().unwrap().clone().unwrap();
+        assert_eq!(seen_impl, "// base\n");
+        assert_eq!(seen_test.as_deref(), Some("#[test] fn feat() {}\n"));
     }
 }
