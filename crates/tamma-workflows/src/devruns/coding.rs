@@ -2093,7 +2093,7 @@ impl State {
         match self.stage.as_str() {
             SESSION if self.direct_fix_reason.is_some() => "This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, add or change tests as needed to cover the findings without breaking existing tests, refactor for clarity, and check docs/config. Report tests_passed from the full run.".into(),
             SESSION => {
-                let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write failing tests covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces, run them to confirm every new test fails for the missing behaviour, and commit the tests alone first (commit A); (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Tamma measures the red tests itself on commit A (or base plus the test files) and measures green on HEAD, so do not compute hashes or report test counts.");
+                let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write failing tests covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces, run them to confirm every new test fails for the missing behaviour (a test the plan's acceptanceTests marks `\"constraint\": true` is a guard: name it exactly as the plan lists it; it passes now and must still pass after the change; any other new test that already passes before the change gets red sent back, so add no extra regression tests that pass now), and commit the tests alone first (commit A); (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Tamma measures the red tests itself on commit A (or base plus the test files) and measures green on HEAD, so do not compute hashes or report test counts.");
                 if self.is_revision_run {
                     g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
                 }
@@ -3319,6 +3319,27 @@ mod tests {
         r.documents
             .push(DocSummary::of(DocKind::TestReport, "test result: FAILED"));
         r
+    }
+
+    /// Gridcalc run 7: the one-session agent added regression tests that pass before the
+    /// change, believing any guard may pass; red was sent back as "already pass" and the
+    /// retry cost two minutes. The session brief carries the same guard rule as red's.
+    #[test]
+    fn the_session_brief_says_only_plan_guards_may_pass_before_the_change() {
+        let s = State::initial_session(&[], 0);
+        let brief = s.brief();
+        assert!(
+            brief.contains(
+                "`\"constraint\": true` is a guard: name it exactly as the plan lists it"
+            ),
+            "{brief}"
+        );
+        assert!(
+            brief.contains(
+                "any other new test that already passes before the change gets red sent back"
+            ),
+            "{brief}"
+        );
     }
 
     #[test]
