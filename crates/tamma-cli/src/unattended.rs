@@ -561,6 +561,11 @@ async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError
             row["card"] = json!(REVIEW_ESCALATION_CARD);
         }
         row["answers"] = answer_names(&task_answers(&t));
+        // A drop card quotes what the person asked and why it would be left out: the person
+        // cannot choose Keep or Drop from the title alone.
+        if kind == tamma_workflows::asked::TASK_KIND {
+            row["summary"] = t["summary"].clone();
+        }
         // A test command card: the commands found in the project, as text to answer with
         // (`answer <id> allow -m "<command>"`). Shown on this computer only.
         if kind == tamma_workflows::test_command::KIND {

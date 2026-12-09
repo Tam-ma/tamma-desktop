@@ -752,19 +752,29 @@ fn only_the_person_drops_the_room_on_a_card_and_then_it_is_no_longer_required() 
             ));
             run.h.agent.push_body(K::Plan, plan);
         }
-        common::respond(
-            &run.wf,
-            &task,
-            if drop { "reject" } else { "accept" },
-            json!({}),
-        );
+        // Dropping is answered from Desktop; keeping by the benchmark kit's plain local
+        // client, without Desktop's session (tabby-currency i11t waited on this card).
+        let by = if drop {
+            common::respond(&run.wf, &task, "reject", json!({}));
+            "local:test"
+        } else {
+            run.wf
+                .task_respond_from(
+                    json!({"task_id": task["task_id"], "expected_revision": task["revision"],
+                        "command_id": "cmd-kit-keep", "response": "accept"}),
+                    "local-uid:501",
+                    false,
+                )
+                .unwrap();
+            "local-uid:501"
+        };
         let s = run.status(&work);
         assert_eq!(s["status"], "completed", "{s}");
         let decided = run.h.events_of("REQUIREMENTS.ASKED.DECIDED");
         assert_eq!(decided.len(), 1);
         assert_eq!(decided[0]["itemId"], room_id.as_str());
         assert_eq!(decided[0]["outcome"], if drop { "dropped" } else { "kept" });
-        assert_eq!(decided[0]["decidedBy"], "local:test");
+        assert_eq!(decided[0]["decidedBy"], by);
         let room = room_item(&run.ledger(&work));
         assert_eq!(
             room["decision"]["outcome"],
