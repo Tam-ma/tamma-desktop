@@ -7,13 +7,13 @@ mod common;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use common::{pending_task, Harness};
+use common::{design_brief, git, pending_task, Harness};
 use serde_json::{json, Value};
 use tamma_workflows::asked::{self, Source, SourceKind};
 use tamma_workflows::documents::{examples, DocumentTypeKey as K, ReferenceSets};
 use tamma_workflows::engine::StageDef;
 use tamma_workflows::lifecycle::{Settle, StageSpec};
-use tamma_workflows::ports::PortError;
+use tamma_workflows::ports::{ImplementPhase, PortError};
 use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
 use tamma_workflows::{WorkflowEvent, Workflows};
 
@@ -464,4 +464,211 @@ fn brief_ambiguity_clarify_opens_clarification_card() {
         task["subject"]["questions"][0]["question"],
         "Should empty input return an error or default text?"
     );
+}
+
+/// Replaces the four planning stages of `adl.issue-to-pr` with `brief` in SQLite.
+fn install_brief_issue_to_pr_graph(h: &Harness, workflow_id: &str) {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let mut graph = tamma_workflows::engine::definition("adl.issue-to-pr")
+        .unwrap()
+        .stages;
+    graph.retain(|s| !matches!(s.id(), "research" | "ambiguity" | "plan" | "test_spec" | "ux_design"));
+    graph.insert(0, brief_stage());
+    db.execute(
+        "UPDATE workflows SET graph = ?2 WHERE workflow_id = ?1",
+        rusqlite::params![workflow_id, serde_json::to_string(&graph).unwrap()],
+    )
+    .unwrap();
+}
+
+/// Commit 3: accepting `brief` splits it into separate accepted documents (`research`,
+/// `ambiguity`, `plan`, `test_spec`) and sets the `ux_design` skip record when there is no UI,
+/// so `implement` runs unchanged and passes `InputSet::enforce`.
+#[test]
+fn brief_splits_into_separate_documents_and_implement_passes_input_enforce() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    wf.set_kicker(Arc::new(|_| {}));
+
+    let body = examples::valid_example(K::WorkBrief);
+    h.agent.push_body(K::WorkBrief, body.clone());
+    h.implementer.on(
+        ImplementPhase::Red,
+        &[("tests/greeting.rs", "#[test] fn greets() {}\n")],
+    );
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[("src/greeting.rs", "pub fn greet() {}\n")],
+    );
+    h.runner.outcomes(&[false, true, true]);
+
+    let run = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-SPLIT-1",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "brief": "Add a greeting helper.",
+                "title": "Add greeting",
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = run["workflow_id"].as_str().unwrap().to_owned();
+    install_brief_issue_to_pr_graph(&h, &id);
+    wf.drive(&id).unwrap();
+
+    let st = common::status(&wf, &id);
+    common::assert_ended(&st);
+
+    // Every split part is recorded as its own accepted document with matching type and body.
+    for (stage_key, expected_wire, field) in [
+        ("research", "findings", "findings"),
+        ("ambiguity", "ambiguity-assessment", "ambiguity"),
+        ("plan", "plan", "plan"),
+        ("test_spec", "test-spec", "testSpec"),
+    ] {
+        let doc_id = st["accepted"][stage_key]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing accepted[{stage_key}]: {st}"));
+        let doc = wf.document_get(json!({"document_id": doc_id})).unwrap();
+        assert_eq!(doc["state"], "accepted", "{stage_key}: {doc}");
+        assert_eq!(doc["envelope"]["documentType"], expected_wire, "{stage_key}");
+        assert_eq!(doc["envelope"]["body"], body[field], "{stage_key}");
+    }
+    assert!(st["accepted"].get("ux_design").is_none());
+    assert_eq!(st["outputs"]["ux_design"]["not_applicable"], true);
+
+    // Implement ran cleanly and passed InputSet::enforce with the split plan and test spec.
+    let impl_calls = h.implementer.calls();
+    assert!(!impl_calls.is_empty(), "implement stage must run after split");
+    for call in &impl_calls {
+        assert_eq!(call.plan, body["plan"]);
+        assert_eq!(call.test_spec.as_ref(), Some(&body["testSpec"]));
+        assert!(call.design_brief.is_none());
+    }
+    let recorded = h.events_of("WORKFLOW.INPUTS.RECORDED");
+    for stage_key in ["implement:red", "implement:green"] {
+        let turn = recorded
+            .iter()
+            .find(|e| e["stage_key"] == stage_key)
+            .unwrap_or_else(|| panic!("no {stage_key} input record: {recorded:?}"));
+        let kinds: Vec<&str> = turn["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["kind"].as_str())
+            .collect();
+        assert!(kinds.contains(&"plan"), "{stage_key} missing plan: {turn}");
+        assert!(
+            kinds.contains(&"test_spec"),
+            "{stage_key} missing test_spec: {turn}"
+        );
+    }
+}
+
+/// Commit 3 (UI variant): when `WorkBrief.ux` is present, splitting records
+/// `accepted["ux_design"]`, sets `outputs["ux_design"]` to `ux_design::artifact(..)`, and
+/// passes the design brief to `implement` with `InputSet::enforce` passing.
+#[test]
+fn brief_with_ux_splits_ux_design_artifact_and_feeds_implement() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::create_dir(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"dependencies":{"svelte":"^5.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("index.html"), "<main>Fixture</main>\n").unwrap();
+    std::fs::write(
+        repo.join("src/theme.css"),
+        ":root { --fixture-accent: #315b7d; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/FixtureButton.svelte"),
+        "<button class=\"fixture-button\"><slot /></button>\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "ui fixture"]);
+
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    wf.set_kicker(Arc::new(|_| {}));
+
+    let ux = design_brief();
+    let mut body = examples::valid_example(K::WorkBrief);
+    body["plan"]["tasks"][0]["files"] = json!(["src/FixtureButton.svelte"]);
+    body["ux"] = ux.clone();
+    h.agent.push_body(K::WorkBrief, body.clone());
+    h.implementer.on(
+        ImplementPhase::Red,
+        &[("tests/ui.rs", "#[test] fn renders() {}\n")],
+    );
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[("src/FixtureButton.svelte", "<button>Save</button>\n")],
+    );
+    h.runner.outcomes(&[false, true, true]);
+
+    let run = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-SPLIT-UX",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "brief": "Update settings screen button.",
+                "title": "Update settings button",
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = run["workflow_id"].as_str().unwrap().to_owned();
+    install_brief_issue_to_pr_graph(&h, &id);
+    wf.drive(&id).unwrap();
+
+    let st = common::status(&wf, &id);
+    common::assert_ended(&st);
+
+    let ux_doc_id = st["accepted"]["ux_design"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing accepted[ux_design]: {st}"));
+    let ux_doc = wf.document_get(json!({"document_id": ux_doc_id})).unwrap();
+    assert_eq!(ux_doc["state"], "accepted");
+    assert_eq!(ux_doc["envelope"]["documentType"], "ux-spec");
+    assert_eq!(ux_doc["envelope"]["body"], ux);
+    assert_eq!(st["outputs"]["ux_design"]["artifact_id"], ux_doc_id);
+    assert_eq!(st["outputs"]["ux_design"]["brief"], ux);
+    assert_eq!(
+        st["outputs"]["ux_design"]["checkable_items"],
+        ux["checkableItems"]
+    );
+
+    let impl_calls = h.implementer.calls();
+    assert!(!impl_calls.is_empty());
+    for call in &impl_calls {
+        assert_eq!(call.design_brief.as_ref(), Some(&ux));
+    }
+    let recorded = h.events_of("WORKFLOW.INPUTS.RECORDED");
+    let red = recorded
+        .iter()
+        .find(|e| e["stage_key"] == "implement:red")
+        .unwrap();
+    let kinds: Vec<&str> = red["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"design"), "implement:red missing design: {red}");
 }
