@@ -204,6 +204,9 @@ pub struct WorkflowsConfig {
     pub requirements: crate::requirements::RequirementsConfig,
     /// Debug and coding runs behind implement stages.
     pub devruns: crate::devruns::DevRunsConfig,
+    /// Automatically collapse small `adl.issue-to-pr` tasks onto the single-brief fast path.
+    /// Enabled by default in production (`WorkflowsConfig::new` / `for_state_root`).
+    pub fast_path: bool,
     /// This computer's secret and identity HMACs for the curl/wget secret scan (set by
     /// `tammad` from the keychain; `None` in tests and without a keychain).
     pub net_digests: Option<Arc<tamma_decide::netscan::Digests>>,
@@ -221,6 +224,7 @@ impl WorkflowsConfig {
             resume_on_recover: true,
             requirements: crate::requirements::RequirementsConfig::default(),
             devruns: crate::devruns::DevRunsConfig::default(),
+            fast_path: true,
             net_digests: None,
         }
     }

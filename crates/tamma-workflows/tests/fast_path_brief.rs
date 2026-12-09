@@ -13,7 +13,7 @@ use tamma_workflows::asked::{self, Source, SourceKind};
 use tamma_workflows::documents::{examples, DocumentTypeKey as K, ReferenceSets};
 use tamma_workflows::engine::StageDef;
 use tamma_workflows::lifecycle::{Settle, StageSpec};
-use tamma_workflows::ports::{ImplementPhase, PortError};
+use tamma_workflows::ports::{ChatReply, ImplementPhase, PortError, ToolCall};
 use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
 use tamma_workflows::{WorkflowEvent, Workflows};
 
@@ -671,4 +671,284 @@ fn brief_with_ux_splits_ux_design_artifact_and_feeds_implement() {
         .filter_map(|i| i["kind"].as_str())
         .collect();
     assert!(kinds.contains(&"design"), "implement:red missing design: {red}");
+}
+
+fn open_with_fast_path(h: &Harness) -> Workflows {
+    let mut cfg = h.config();
+    cfg.fast_path = true;
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.confirm_caller_test_commands_for_tests();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    wf
+}
+
+fn stage_ids(status: &Value) -> Vec<String> {
+    status["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["stage_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn workflow_params(h: &Harness, workflow_id: &str) -> Value {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id = ?1",
+            [workflow_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+/// Commit 4 (a): a small run replaces `research`, `ambiguity`, `plan`, and `test_spec` with
+/// one `brief` stage and sets `params.fast_path = true`.
+#[test]
+fn small_run_has_brief_stage_and_records_fast_path_param() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_fast_path(&h);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-FP-1",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "brief": "Add a greeting helper.",
+                "title": "Add greeting",
+                "dry_run": true,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let ids = stage_ids(&s);
+    assert_eq!(ids[0], "brief", "stages: {ids:?}");
+    for old in ["research", "ambiguity", "plan", "test_spec"] {
+        assert!(!ids.contains(&old.to_owned()), "unexpected {old} in {ids:?}");
+    }
+    assert!(ids.contains(&"implement".to_owned()), "{ids:?}");
+
+    let id = s["workflow_id"].as_str().unwrap();
+    let params = workflow_params(&h, id);
+    assert_eq!(params["fast_path"], json!(true), "{params}");
+}
+
+/// Commit 4 (b): a large run (long brief, > 300 tracked files, migration/security/multi-service
+/// work, or explicit `input.size = "large"`) keeps the full 4-stage planning list.
+#[test]
+fn large_run_keeps_full_stage_list() {
+    // 1. Brief over 2,000 characters.
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_fast_path(&h);
+    let long_brief = "a".repeat(2_001);
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-LRG-1",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "brief": long_brief,
+                "dry_run": true,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let ids = stage_ids(&s);
+    assert!(!ids.contains(&"brief".to_owned()), "long brief got fast path: {ids:?}");
+    for full in ["research", "ambiguity", "plan", "test_spec"] {
+        assert!(ids.contains(&full.to_owned()), "missing {full} in {ids:?}");
+    }
+    assert!(workflow_params(&h, s["workflow_id"].as_str().unwrap())
+        .get("fast_path")
+        .is_none());
+
+    // 2. Migration, security, and multi-service briefs stay on the full path.
+    for (idx, excluded_brief) in [
+        "Run a SQLite schema migration for orders.",
+        "Fix XSS security vulnerability in markdown preview.",
+        "Coordinate multi-service checkout between billing and inventory.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let s = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": format!("ISSUE-EXC-{idx}"),
+                    "project_id": "proj",
+                    "repo_path": repo.to_string_lossy(),
+                    "brief": excluded_brief,
+                    "dry_run": true,
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let ids = stage_ids(&s);
+        assert!(
+            !ids.contains(&"brief".to_owned()),
+            "excluded brief `{excluded_brief}` got fast path: {ids:?}"
+        );
+        assert!(ids.contains(&"research".to_owned()));
+    }
+
+    // 3. Explicit `input.size = "large"` overrides even on a tiny repo + short brief.
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-LRG-OVERRIDE",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Add a greeting helper.",
+                "input": {"size": "large"},
+                "dry_run": true,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let ids = stage_ids(&s);
+    assert!(!ids.contains(&"brief".to_owned()), "size=large got fast path: {ids:?}");
+    assert!(ids.contains(&"plan".to_owned()));
+
+    // 4. Repository with > 300 tracked files stays on the full path.
+    let (h_big, big_repo) = Harness::new().with_git();
+    let dir = big_repo.join("files");
+    std::fs::create_dir(&dir).unwrap();
+    for i in 0..301 {
+        std::fs::write(dir.join(format!("f{i:03}.txt")), "x\n").unwrap();
+    }
+    git(&big_repo, &["add", "-A"]);
+    git(&big_repo, &["commit", "-q", "--no-verify", "-m", "301 files"]);
+    let wf_big = open_with_fast_path(&h_big);
+    let s = wf_big
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-BIG-REPO",
+                "project_id": "proj",
+                "repo_path": big_repo.to_string_lossy(),
+                "brief": "Add a greeting helper.",
+                "dry_run": true,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let ids = stage_ids(&s);
+    assert!(
+        !ids.contains(&"brief".to_owned()),
+        "301+ file repo got fast path: {ids:?}"
+    );
+    assert!(ids.contains(&"plan".to_owned()));
+}
+
+/// Commit 4 (c): the `ux_design` stage is not inserted on the fast path, even when the
+/// request mentions UI and the repo is a frontend project.
+#[test]
+fn ux_design_stage_is_not_inserted_on_fast_path() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::create_dir(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"dependencies":{"svelte":"^5.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/Settings.svelte"), "<main>Settings</main>\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "ui repo"]);
+
+    let wf = open_with_fast_path(&h);
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-UX-FP",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Redesign the settings screen button.",
+                "dry_run": true,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let ids = stage_ids(&s);
+    assert_eq!(ids[0], "brief", "stages: {ids:?}");
+    assert!(
+        !ids.contains(&"ux_design".to_owned()),
+        "ux_design should not be inserted on fast path: {ids:?}"
+    );
+    for old in ["research", "ambiguity", "plan", "test_spec"] {
+        assert!(!ids.contains(&old.to_owned()), "unexpected {old} in {ids:?}");
+    }
+}
+
+/// Commit 4 (Orchestrator `input.size`): the Orchestrator can pass `input.size = "small"` on
+/// `workflow.start` without it being rejected or stripped, activating the fast path.
+#[test]
+fn orchestrator_size_small_passes_through_and_activates_fast_path() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_fast_path(&h);
+    let project_repo = repo.clone();
+    wf.set_project_folder(Arc::new(move |_| Ok(Some(project_repo.clone()))));
+
+    // Script the Orchestrator to start a dry-run workflow with `input.size = "small"` even
+    // though the brief is > 2,000 chars, proving `input.size` is preserved and honored.
+    let long_brief = format!("Add greeting helper. {}", "x".repeat(2_100));
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: String::new(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({
+                "definition_id": "adl.issue-to-pr",
+                "brief": long_brief,
+                "dry_run": true,
+                "input": {"size": "small"},
+            }),
+        }],
+        provider_instance_id: Some("test-chat".into()),
+        output_tokens: 10,
+    });
+    h.chat.push(ChatReply {
+        models: Default::default(),
+        text: "Started dry run.".into(),
+        tool_calls: vec![],
+        provider_instance_id: Some("test-chat".into()),
+        output_tokens: 5,
+    });
+
+    let reply = wf
+        .orc_chat(
+            json!({
+                "project_id": "proj",
+                "text": "Start a small task dry run.",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let tool_result = &reply["tool_results"][0];
+    assert_eq!(tool_result["status"], "completed", "{reply}");
+    let wf_id = tool_result["result"]["workflow_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing workflow_id: {tool_result}"));
+    let st = common::status(&wf, wf_id);
+    let ids = stage_ids(&st);
+    assert_eq!(ids[0], "brief", "orchestrator size=small did not activate fast path: {ids:?}");
+    let params = workflow_params(&h, wf_id);
+    assert_eq!(params["fast_path"], json!(true), "{params}");
+    assert_eq!(params["input"]["size"], json!("small"), "{params}");
 }

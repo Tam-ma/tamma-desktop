@@ -1,0 +1,200 @@
+//! Small-task fast path: combines `research`, `ambiguity`, `plan`, `test_spec` (and optional
+//! `ux_design`) into a single `brief` stage producing a [`DocumentTypeKey::WorkBrief`].
+//!
+//! All validators, done gates, asked-item checks, UX grounding checks and ambiguity
+//! clarification cards run at full strength on each nested part; on acceptance the `WorkBrief`
+//! splits into the standard per-stage accepted documents so every downstream stage works
+//! unchanged.
+
+use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::Value;
+
+use crate::documents::{DocumentTypeKey, ReferenceSets};
+use crate::engine::{StageDef, StartParams};
+use crate::lifecycle::{Settle, StageSpec};
+
+/// Stage id of the combined small-task planning stage.
+pub const STAGE_ID: &str = "brief";
+
+/// Maximum request/brief length (in Unicode scalar values) eligible for the automatic heuristic.
+pub const MAX_BRIEF_CHARS: usize = 2_000;
+
+/// Maximum tracked file count in the repository eligible for the automatic heuristic.
+pub const MAX_TRACKED_FILES: usize = 300;
+
+const BRIEF_PROMPT: &str = "Produce one combined `work-brief` JSON document with `findings`, `ambiguity`, `plan`, `testSpec`, and (whenever `plan.tasks[].files` touches frontend/UI files) a grounded `ux` design brief. Score `ambiguity` from 0.0 to 1.0 against the internal threshold 0.5 (never ask the person for a threshold); set `recommendation` to `clarify` or `escalate` if genuine ambiguities block implementation. Bind every `testSpec.cases[].taskId` to a task id in `plan.tasks`. When approved requirements have acceptance criteria, cover every criterion in `plan.acceptanceTests` and deliver every asked item, keeping asked exact strings byte for byte. Do not edit project files.";
+
+/// Builds the single `brief` stage replacing `research`, `ambiguity`, `plan`, and `test_spec`.
+pub fn stage() -> StageDef {
+    StageDef::Lifecycle {
+        spec: Box::new(StageSpec {
+            stage_id: STAGE_ID.into(),
+            document_type: DocumentTypeKey::WorkBrief,
+            role: "planner".into(),
+            action: "plan-work".into(),
+            brief: BRIEF_PROMPT.into(),
+            input_stages: Vec::new(),
+            reviewers: 0,
+            subject: None,
+            refs: ReferenceSets::default(),
+            settle: Some(Settle::Team),
+        }),
+        review_of: None,
+    }
+}
+
+/// Reads the explicit `input.size` hint, if provided as a non-empty string.
+fn input_size(p: &StartParams) -> Option<&str> {
+    p.input
+        .as_ref()
+        .and_then(|i| i.get("size"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// True when the caller explicitly requested `input.size = "small"`.
+pub(crate) fn explicit_small(p: &StartParams) -> bool {
+    input_size(p).is_some_and(|s| s.eq_ignore_ascii_case("small"))
+}
+
+/// True when the request mentions migration, security, or multi-service work that must stay
+/// on the full multi-stage planning path.
+pub fn mentions_excluded_work(text: &str) -> bool {
+    static MIGRATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(migrat(?:e|es|ed|ing|ion|ions)|schema\s+(?:change|migration|upgrade|alter)|alembic|flyway|liquibase|prisma\s+migrate|diesel\s+migration|sqlx\s+migrate|data\s+backfill)\b",
+        )
+        .expect("migration regex compiles")
+    });
+    static SECURITY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(security|vulnerabilit(?:y|ies)|cve-\d+|auth(?:entication|orization)?|oauth|oidc|jwt|saml|rbac|abac|acl|encrypt(?:ion|ed|ing)?|decrypt(?:ion|ed|ing)?|cryptograph(?:y|ic)|hmac|tls|ssl|xss|csrf|ssrf|sqli|sql\s+injection|sandbox(?:ing)?|secret(?:s)?\s+(?:rotation|storage|keychain|leak|scan)|keychain|privilege\s+escalation|threat\s+model)\b",
+        )
+        .expect("security regex compiles")
+    });
+    static MULTI_SERVICE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(multi[- ]?service|microservices?|cross[- ]?service|cross[- ]?repo|multi[- ]?repo|distributed\s+(?:lock|transaction|trace|tracing|consensus)|message\s+(?:broker|queue)|kafka|rabbitmq|nats|grpc|service\s+mesh|federat(?:ed|ion)|event\s+bus)\b",
+        )
+        .expect("multi-service regex compiles")
+    });
+    MIGRATION.is_match(text) || SECURITY.is_match(text) || MULTI_SERVICE.is_match(text)
+}
+
+/// Counts git-tracked files under `root` via `tamma-git` (`git ls-files -z`). Returns `None`
+/// when git is unavailable or `root` is not a git repository (failing closed).
+fn tracked_file_count(root: &Path) -> Option<usize> {
+    let git = tamma_git::Git::system().ok()?;
+    let out = git
+        .cmd(root)
+        .args(["ls-files", "-z"])
+        .run_allow_fail()
+        .ok()
+        .filter(|o| o.success())?;
+    Some(
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|entry| !entry.is_empty())
+            .count(),
+    )
+}
+
+fn is_small_by_heuristic(p: &StartParams, repo_path: Option<&Path>) -> bool {
+    let brief_len = p.brief.as_deref().map_or(0, |s| s.chars().count());
+    let original_req = p
+        .input
+        .as_ref()
+        .and_then(|i| i.get("original_request"))
+        .and_then(Value::as_str);
+    let req_len = original_req.map_or(0, |s| s.chars().count());
+    if brief_len.max(req_len) > MAX_BRIEF_CHARS {
+        return false;
+    }
+
+    let combined = [p.title.as_deref(), p.brief.as_deref(), original_req]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+    if mentions_excluded_work(&combined) {
+        return false;
+    }
+
+    let Some(root) = repo_path else {
+        return false;
+    };
+    tracked_file_count(root).is_some_and(|n| n <= MAX_TRACKED_FILES)
+}
+
+/// Applies the small-task fast path to `stages` when eligible.
+///
+/// Eligibility:
+/// - `stages` must contain all four planning stages (`research`, `ambiguity`, `plan`, `test_spec`).
+/// - If `input.size` is explicitly set to `"small"`, the fast path activates.
+/// - If `input.size` is explicitly set to any other non-empty value (e.g. `"large"`), the full
+///   stage list is kept.
+/// - Otherwise, the fixed heuristic checks: brief <= 2,000 chars, <= 300 tracked files, and no
+///   migration, security, or multi-service work.
+///
+/// When activated, replaces `research`, `ambiguity`, `plan`, `test_spec` (and any inserted
+/// `ux_design` stage) with a single `brief` stage and returns `true`.
+pub(crate) fn apply(stages: &mut Vec<StageDef>, p: &StartParams, repo_path: Option<&Path>) -> bool {
+    const REPLACED: &[&str] = &["research", "ambiguity", "plan", "test_spec"];
+    if !REPLACED
+        .iter()
+        .all(|id| stages.iter().any(|s| s.id() == *id))
+    {
+        return false;
+    }
+
+    let eligible = match input_size(p) {
+        Some(s) if s.eq_ignore_ascii_case("small") => true,
+        Some(_) => false,
+        None => is_small_by_heuristic(p, repo_path),
+    };
+    if !eligible {
+        return false;
+    }
+
+    let insert_at = stages
+        .iter()
+        .position(|s| s.id() == "research")
+        .unwrap_or(0);
+    stages.retain(|s| !REPLACED.contains(&s.id()) && s.id() != crate::ux_design::STAGE_ID);
+    stages.insert(insert_at.min(stages.len()), stage());
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excluded_work_detector_catches_migration_security_and_multiservice() {
+        for excluded in [
+            "Add database migration for invoices",
+            "Run schema migration to add user_id",
+            "Fix XSS vulnerability in comments",
+            "Add JWT authentication to API",
+            "Coordinate multi-service checkout flow",
+            "Publish events to Kafka message broker",
+        ] {
+            assert!(
+                mentions_excluded_work(excluded),
+                "should exclude: {excluded}"
+            );
+        }
+        for small in [
+            "Add a sort button to gridcalc",
+            "Fix greeting formatting in src/greet.rs",
+            "Add dark mode toggle to settings screen",
+            "Format currency rows with arrow separator",
+        ] {
+            assert!(!mentions_excluded_work(small), "should allow: {small}");
+        }
+    }
+}

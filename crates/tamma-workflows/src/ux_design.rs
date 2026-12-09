@@ -340,7 +340,10 @@ pub(crate) fn ensure_stage(
     request: &str,
     repo_path: Option<&Path>,
 ) -> DesignStep {
-    if graph.iter().any(|stage| stage.id() == STAGE_ID) {
+    if graph
+        .iter()
+        .any(|stage| stage.id() == STAGE_ID || stage.id() == crate::fast_path::STAGE_ID)
+    {
         return DesignStep::Unchanged;
     }
     // A flow with no implementation (triage, planning) never designs, so it records nothing.

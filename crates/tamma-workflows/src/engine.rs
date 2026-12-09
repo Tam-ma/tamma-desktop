@@ -2034,7 +2034,7 @@ pub(crate) fn emit_resumed_event(
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StartParams {
+pub(crate) struct StartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context: Option<tamma_providers::handoff::SuppliedContext>,
     definition_id: String,
@@ -2061,13 +2061,13 @@ struct StartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     visual_verify: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    brief: Option<String>,
+    pub(crate) brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dry_run: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    input: Option<Value>,
+    pub(crate) input: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2284,6 +2284,12 @@ impl Workflows {
             repo_path.as_deref(),
         )
         .skip_record();
+        let fast_path_active = if self.cfg.fast_path || crate::fast_path::explicit_small(&p) {
+            crate::fast_path::apply(&mut stages, &p, repo_path.as_deref())
+        } else {
+            false
+        };
+        let design_skip = if fast_path_active { None } else { design_skip };
         // Every stage with a review cap says who settles it; a run never starts without.
         for stage in &stages {
             require_stage_settle_declared(stage)?;
@@ -2441,6 +2447,9 @@ impl Workflows {
             });
             if let Some(context) = &p.context {
                 params["supplied_context"] = json!(context);
+            }
+            if fast_path_active {
+                params["fast_path"] = json!(true);
             }
             let initial_status = if requirements_run.is_some() { "waiting" } else { "running" };
             tx.execute(
