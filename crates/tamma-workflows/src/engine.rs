@@ -1691,6 +1691,7 @@ fn split_work_brief(
 
 pub(crate) fn stage_title(stage_id: &str) -> &str {
     match stage_id {
+        "brief" => "Work brief",
         "research" => "Research",
         "ambiguity" => "Clarity check",
         "plan" => "Plan",

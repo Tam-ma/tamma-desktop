@@ -293,6 +293,10 @@ fn guidance_mapping(key: DocumentTypeKey, guidance: &str) -> Option<&'static str
             &["`kind`", "`testing`"],
             "The guidance above gives field rules for a reply shape of its own; map them onto this body: a task's `description` → `title`; its `testing` → `testIntent`; its `kind` (code, test, docs, infra, design, investigation, chore) has no member here but still decides the work: start `testIntent` with it, and a code task's testIntent names the failing test written first; `files` and `dependsOn` keep their names and rules; the root `files` list is not given.\n",
         ),
+        K::WorkBrief => (
+            &["`kind`", "`testing`"],
+            "The guidance above gives field rules for a standalone plan reply; wrap your entire reply in the `work-brief` object `{findings, ambiguity, plan, testSpec, ux?}` and apply those task rules inside `plan.tasks`: a task's `description` → `title`; its `testing` → `testIntent`; its `kind` has no member here (start `testIntent` with it, and a code task's testIntent names the failing test written first); `files` and `dependsOn` keep their names and rules; the root `files` list is not given. Bind every `testSpec.cases[].taskId` to a task id in `plan.tasks`, and include `ux` whenever `plan.tasks[].files` touches frontend files.\n",
+        ),
         K::TestSpec => (
             &["testCases", "testCode"],
             "The guidance above gives field rules for a reply shape of its own; map them onto this body: `testCases` → `cases`; `id`, `taskId` and `behavior` keep their names and rules; `type`, `file` and `testCode` have no member here: state each case as `given`, `when` and `expected`, and leave the test code to the implementation step.\n",

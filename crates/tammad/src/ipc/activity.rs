@@ -608,6 +608,7 @@ fn stage_label(stage: &str) -> String {
         .filter(|(_, suffix)| suffix.bytes().all(|b| b.is_ascii_digit()))
         .map_or(stage, |(base, _)| base);
     match base {
+        "brief" => "Work brief".into(),
         "research" => "Research".into(),
         "ambiguity" => "Clarity check".into(),
         "plan" => "Plan".into(),
@@ -624,6 +625,7 @@ fn stage_label(stage: &str) -> String {
 
 fn agent_id_for_stage(stage: &str) -> &'static str {
     match stage {
+        "brief" => "planner",
         "research" => "researcher",
         "ambiguity" => "analyst",
         "plan" => "planner",

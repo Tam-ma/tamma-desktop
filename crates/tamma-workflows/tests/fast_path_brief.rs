@@ -171,9 +171,7 @@ fn start_brief_with_requirements(
     let work_id = started["workflow_id"].as_str().unwrap().to_owned();
     install_brief_stage(h, &work_id);
 
-    let runs = wf
-        .requirements_list(json!({"open_only": false}))
-        .unwrap();
+    let runs = wf.requirements_list(json!({"open_only": false})).unwrap();
     let req_run_id = runs["runs"]
         .as_array()
         .unwrap()
@@ -183,9 +181,7 @@ fn start_brief_with_requirements(
         .as_str()
         .unwrap()
         .to_owned();
-    let req = wf
-        .requirements_get(json!({"run_id": req_run_id}))
-        .unwrap();
+    let req = wf.requirements_get(json!({"run_id": req_run_id})).unwrap();
     assert_eq!(req["stage"], "approve", "{req}");
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
@@ -472,7 +468,12 @@ fn install_brief_issue_to_pr_graph(h: &Harness, workflow_id: &str) {
     let mut graph = tamma_workflows::engine::definition("adl.issue-to-pr")
         .unwrap()
         .stages;
-    graph.retain(|s| !matches!(s.id(), "research" | "ambiguity" | "plan" | "test_spec" | "ux_design"));
+    graph.retain(|s| {
+        !matches!(
+            s.id(),
+            "research" | "ambiguity" | "plan" | "test_spec" | "ux_design"
+        )
+    });
     graph.insert(0, brief_stage());
     db.execute(
         "UPDATE workflows SET graph = ?2 WHERE workflow_id = ?1",
@@ -538,7 +539,10 @@ fn brief_splits_into_separate_documents_and_implement_passes_input_enforce() {
             .unwrap_or_else(|| panic!("missing accepted[{stage_key}]: {st}"));
         let doc = wf.document_get(json!({"document_id": doc_id})).unwrap();
         assert_eq!(doc["state"], "accepted", "{stage_key}: {doc}");
-        assert_eq!(doc["envelope"]["documentType"], expected_wire, "{stage_key}");
+        assert_eq!(
+            doc["envelope"]["documentType"], expected_wire,
+            "{stage_key}"
+        );
         assert_eq!(doc["envelope"]["body"], body[field], "{stage_key}");
     }
     assert!(st["accepted"].get("ux_design").is_none());
@@ -546,7 +550,10 @@ fn brief_splits_into_separate_documents_and_implement_passes_input_enforce() {
 
     // Implement ran cleanly and passed InputSet::enforce with the split plan and test spec.
     let impl_calls = h.implementer.calls();
-    assert!(!impl_calls.is_empty(), "implement stage must run after split");
+    assert!(
+        !impl_calls.is_empty(),
+        "implement stage must run after split"
+    );
     for call in &impl_calls {
         assert_eq!(call.plan, body["plan"]);
         assert_eq!(call.test_spec.as_ref(), Some(&body["testSpec"]));
@@ -670,7 +677,10 @@ fn brief_with_ux_splits_ux_design_artifact_and_feeds_implement() {
         .iter()
         .filter_map(|i| i["kind"].as_str())
         .collect();
-    assert!(kinds.contains(&"design"), "implement:red missing design: {red}");
+    assert!(
+        kinds.contains(&"design"),
+        "implement:red missing design: {red}"
+    );
 }
 
 fn open_with_fast_path(h: &Harness) -> Workflows {
@@ -737,7 +747,10 @@ fn small_run_has_brief_stage_and_records_fast_path_param() {
     let ids = stage_ids(&s);
     assert_eq!(ids[0], "brief", "stages: {ids:?}");
     for old in ["research", "ambiguity", "plan", "test_spec"] {
-        assert!(!ids.contains(&old.to_owned()), "unexpected {old} in {ids:?}");
+        assert!(
+            !ids.contains(&old.to_owned()),
+            "unexpected {old} in {ids:?}"
+        );
     }
     assert!(ids.contains(&"implement".to_owned()), "{ids:?}");
 
@@ -768,7 +781,10 @@ fn large_run_keeps_full_stage_list() {
         )
         .unwrap();
     let ids = stage_ids(&s);
-    assert!(!ids.contains(&"brief".to_owned()), "long brief got fast path: {ids:?}");
+    assert!(
+        !ids.contains(&"brief".to_owned()),
+        "long brief got fast path: {ids:?}"
+    );
     for full in ["research", "ambiguity", "plan", "test_spec"] {
         assert!(ids.contains(&full.to_owned()), "missing {full} in {ids:?}");
     }
@@ -822,7 +838,10 @@ fn large_run_keeps_full_stage_list() {
         )
         .unwrap();
     let ids = stage_ids(&s);
-    assert!(!ids.contains(&"brief".to_owned()), "size=large got fast path: {ids:?}");
+    assert!(
+        !ids.contains(&"brief".to_owned()),
+        "size=large got fast path: {ids:?}"
+    );
     assert!(ids.contains(&"plan".to_owned()));
 
     // 4. Repository with > 300 tracked files stays on the full path.
@@ -833,7 +852,10 @@ fn large_run_keeps_full_stage_list() {
         std::fs::write(dir.join(format!("f{i:03}.txt")), "x\n").unwrap();
     }
     git(&big_repo, &["add", "-A"]);
-    git(&big_repo, &["commit", "-q", "--no-verify", "-m", "301 files"]);
+    git(
+        &big_repo,
+        &["commit", "-q", "--no-verify", "-m", "301 files"],
+    );
     let wf_big = open_with_fast_path(&h_big);
     let s = wf_big
         .workflow_start(
@@ -892,7 +914,10 @@ fn ux_design_stage_is_not_inserted_on_fast_path() {
         "ux_design should not be inserted on fast path: {ids:?}"
     );
     for old in ["research", "ambiguity", "plan", "test_spec"] {
-        assert!(!ids.contains(&old.to_owned()), "unexpected {old} in {ids:?}");
+        assert!(
+            !ids.contains(&old.to_owned()),
+            "unexpected {old} in {ids:?}"
+        );
     }
 }
 
@@ -947,8 +972,136 @@ fn orchestrator_size_small_passes_through_and_activates_fast_path() {
         .unwrap_or_else(|| panic!("missing workflow_id: {tool_result}"));
     let st = common::status(&wf, wf_id);
     let ids = stage_ids(&st);
-    assert_eq!(ids[0], "brief", "orchestrator size=small did not activate fast path: {ids:?}");
+    assert_eq!(
+        ids[0], "brief",
+        "orchestrator size=small did not activate fast path: {ids:?}"
+    );
     let params = workflow_params(&h, wf_id);
     assert_eq!(params["fast_path"], json!(true), "{params}");
     assert_eq!(params["input"]["size"], json!("small"), "{params}");
+}
+
+/// Commit 5: `inputs`, `role_prompts`, stage label, and `open_points` gate all cover `brief`.
+#[test]
+fn brief_inputs_prompt_label_and_open_points_gate() {
+    use tamma_workflows::inputs::{needs, of_stage, InputKind};
+
+    assert_eq!(
+        needs("adl.issue-to-pr", "brief"),
+        &[
+            InputKind::Request,
+            InputKind::Answers,
+            InputKind::Requirements
+        ]
+    );
+    assert_eq!(of_stage("brief"), Some(InputKind::Plan));
+
+    let prompt = tamma_workflows::role_prompts::stage_prompt("brief", false)
+        .expect("brief stage must map to a role prompt");
+    assert_eq!(
+        (prompt.role, prompt.action),
+        ("architect", "plan-system-design")
+    );
+
+    // Open points in approved requirements must gate the `brief` stage before calling the agent.
+    let (h, repo) = Harness::new().with_git();
+    let model = Arc::new(ReqModel::default());
+    let mut cfg = h.config();
+    cfg.requirements.gate_work = true;
+    cfg.fast_path = true;
+    cfg.ports.requirements = model.clone();
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.confirm_caller_test_commands_for_tests();
+
+    let ledger = asked::build(&[Source {
+        id: "msg-op".into(),
+        kind: SourceKind::Message,
+        text: "Add greeting helper.".into(),
+    }]);
+    let asks: Vec<String> = ledger.items.iter().map(|i| i.id.clone()).collect();
+    model.push(
+        "write",
+        json!({
+            "issueId": "local",
+            "criteria": [
+                {"id": "AC-1", "form": "checklist", "statement": "Greets caller.", "asks": asks}
+            ],
+            "summary": "Add greeting helper.",
+            "outOfScope": [],
+            "assumptions": ["Greeting locale is still open, must not be guessed."]
+        }),
+    );
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "title": "Add greeting",
+                "brief": "Add greeting helper.",
+                "input": {
+                    "original_request": "Add greeting helper.",
+                    "request_messages": [{"id": "msg-op", "text": "Add greeting helper."}],
+                },
+                "requirements": {"origin": "chat", "request_id": "msg-op"},
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let work_id = started["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(stage_ids(&started)[0], "brief");
+
+    let runs = wf.requirements_list(json!({"open_only": false})).unwrap();
+    let req_run_id = runs["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["work_workflow_id"] == work_id.as_str())
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let req = wf.requirements_get(json!({"run_id": req_run_id})).unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    wf.requirements_respond(
+        json!({
+            "run_id": req_run_id,
+            "wait_id": req["wait"]["wait_id"],
+            "choice": "approve",
+        }),
+        "local:test",
+    )
+    .unwrap();
+
+    // The run must wait on the open-points card BEFORE running the `brief` agent turn.
+    let st = common::status(&wf, &work_id);
+    assert_eq!(st["status"], "waiting", "{st}");
+    assert!(
+        work_brief_calls(&h).is_empty(),
+        "open_points must block `brief` before agent turn"
+    );
+    let task = pending_task(&wf, &work_id);
+    assert_eq!(task["kind"], "clarification", "{task}");
+    assert_eq!(task["title"], "Open points in the requirements", "{task}");
+
+    // And the subthread spawn recorded the human-readable "Work brief" stage label.
+    let spawns = h.events_of("SUBTHREAD.SPAWN.RECORDED");
+    assert!(
+        spawns
+            .iter()
+            .any(|e| e["subThreadId"] == format!("{work_id}:brief") && e["title"] == "Work brief"),
+        "expected Work brief subthread title in {spawns:?}"
+    );
 }
