@@ -580,7 +580,7 @@ fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
         (Kind::Debug, debug::FIX) => ", \"repro_passed\": true | false, \"instrumentation\": \"removed\" | \"kept\", \"checks\": [{\"check\": \"error_handling\", \"status\": \"done\" | \"not_applicable\", \"commands\": [\"...\"]}]",
         (Kind::Debug, debug::VERIFY) => ", \"repro_passed\": true | false, \"matches_root_cause\": true | false, \"masking\": [\"catch_all\" | \"disabled_feature\" | \"skipped_test\" | \"weakened_test\" | \"symptom_suppressed\"], \"checks\": [{\"check\": \"repro\", \"status\": \"done\" | \"failed\", \"commands\": [\"...\"]}]",
         (Kind::Coding, coding::SESSION) if direct_fix => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
-        (Kind::Coding, coding::SESSION) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"red_change_reason\": \"only when you had to change a red test after commit A: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
+        (Kind::Coding, coding::SESSION) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
         (Kind::Coding, coding::GREEN | coding::REFACTOR) => ", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
@@ -784,16 +784,8 @@ pub fn prompt(
         p.push_str("\n## What this run has so far\n");
         p.push_str(&context);
     }
-    let commit_rule = if kind == Kind::Coding
-        && stage == coding::SESSION
-        && f.direct_fix_reason.is_none()
-    {
-        "Commit the failing tests alone first (commit A), then implement and refactor the change; do not push."
-    } else {
-        "Leave committing to Tamma."
-    };
     p.push_str(&format!(
-        "\n## Reply\n\nWork in the current folder. {commit_rule} Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. {MISSING_PROGRAM} Reply with ONLY one JSON object:\n{}\n",
+        "\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. {MISSING_PROGRAM} Reply with ONLY one JSON object:\n{}\n",
         reply_contract(kind, stage, f.direct_fix_reason.is_some())
     ));
     if role_prompt.is_some_and(|r| !r.trim().is_empty()) {

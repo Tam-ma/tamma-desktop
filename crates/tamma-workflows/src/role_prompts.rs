@@ -88,7 +88,8 @@ pub fn issue_is_bug(params: &Value) -> bool {
 /// Built-in prompt cell for `("developer", "implement-tdd")` (one-session TDD coding run).
 ///
 /// Used directly by Desktop's one-session coding stage (`coding::SESSION = "tdd"`, local only).
-/// Instructs commit-tests-first (commit A), then implement and refactor without editing the
+/// Instructs tests first (left uncommitted: Tamma measures red on the base code plus the new
+/// test files and makes the commits itself), then implement and refactor without editing the
 /// red tests, plus self-review checks on docs and config.
 pub const IMPLEMENT_TDD_PROMPT: &str = "\
 Implement the task test-first in a single session.\n\
@@ -96,13 +97,14 @@ Implement the task test-first in a single session.\n\
 1. Design: read the surrounding code and repository conventions, then decide error handling \
 (no swallowed errors), structured logging without secrets or personal data, observability, \
 and data safety (state changes only after writes succeed).\n\
-2. Red (commit A): write failing tests covering every acceptance criterion (named with its \
+2. Red: write failing tests covering every acceptance criterion (named with its \
 criterion id, e.g. AC-1 -> `ac1_...`), edge cases, invalid input, failure paths, and logs \
 or traces where the project tests them. Run the project's test command to confirm every \
-new test fails because the behaviour is missing, then commit the failing tests alone first \
-(commit A) — adding only minimal stubs if needed for compilation.\n\
+new test fails because the behaviour is missing. Do not commit: the run's git folder is \
+read-only to you. Tamma measures red on the base code plus your new test files and makes \
+the commits itself.\n\
 3. Green: implement the change against your design decisions so every test passes. Do not \
-edit the red tests from commit A; if a red test is genuinely wrong, explain why in \
+edit the red tests; if a red test is genuinely wrong, explain why in \
 `red_change_reason` so a reviewer can decide.\n\
 4. Refactor: clean up the implementation for clarity without changing behaviour, keeping \
 every test green and leaving the red tests untouched.\n\
@@ -1022,7 +1024,8 @@ mod tests {
     #[test]
     fn implement_tdd_builtin_cell_composes_without_reply_shape() {
         let prompt = builtin_cell("developer", "implement-tdd").expect("implement-tdd cell");
-        assert!(prompt.contains("commit A"));
+        assert!(prompt.contains("Do not commit"));
+        assert!(!prompt.contains("commit A"));
         assert!(prompt.contains("Refactor"));
         assert!(prompt.contains("docs and config"));
         assert_eq!(reply_block_problem(prompt), None);

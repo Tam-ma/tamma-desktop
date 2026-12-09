@@ -2371,7 +2371,11 @@ impl Workflows {
         let source = lock(&self.role_prompts).clone();
         let role_prompt = match (crate::role_prompts::builtin_cell(&role, &action), source) {
             (Some(builtin), Some(src)) => match src(repo.as_deref(), &role, &action) {
-                Ok(resolved) if resolved.contains("commit A") => Some(resolved),
+                Ok(resolved)
+                    if resolved.contains("Implement the task test-first in a single session") =>
+                {
+                    Some(resolved)
+                }
                 Ok(resolved) => Some(format!("{resolved}\n\n{builtin}")),
                 Err(_) => Some(builtin.to_owned()),
             },

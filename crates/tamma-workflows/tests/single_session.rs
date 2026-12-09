@@ -291,8 +291,9 @@ fn red_is_measured_on_the_tests_only_commit_a() {
     agent.push(|turn| {
         assert_eq!(turn.stage, coding::SESSION);
         assert!(
-            turn.prompt.contains("commit A"),
-            "session prompt must instruct commit A"
+            turn.prompt.contains("do not commit them") && !turn.prompt.contains("commit A"),
+            "session prompt must tell agent to leave committing to Tamma: {}",
+            turn.prompt
         );
         let root = turn.cwd.as_ref().unwrap();
         std::fs::create_dir_all(root.join("tests")).unwrap();
@@ -1345,7 +1346,11 @@ fn fast_path_diff_review_sendback_runs_direct_fix_session_and_zero_agent_verify(
     // Round 0 (first run, fast_path): single SESSION turn (commit A + commit B) + zero-agent VERIFY.
     agent.push(|turn| {
         assert_eq!(turn.stage, coding::SESSION);
-        assert!(turn.prompt.contains("commit A"));
+        assert!(
+            turn.prompt.contains("do not commit them") && !turn.prompt.contains("commit A"),
+            "round-0 SESSION prompt must not instruct commit A:\n{}",
+            turn.prompt
+        );
         let root = turn.cwd.as_ref().unwrap();
         std::fs::create_dir_all(root.join("tests")).unwrap();
         std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
