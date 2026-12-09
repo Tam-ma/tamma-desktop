@@ -809,6 +809,47 @@ fn agent_history_reads_enforce_strict_project_scoping_and_scrub_secrets() {
     assert_eq!(no_pred["found"], false);
     assert_eq!(no_pred["messages"], json!([]));
 
+    // Workflow-scoped Orchestrator lookup without thread_id succeeds cleanly instead of failing
+    // with "thread_id is required when not calling from an agent thread", while keeping strict
+    // project isolation and still rejecting calls that pass neither thread_id nor workflow_id.
+    let wf_none = h
+        .t
+        .thread_history_for_workflow("p", None, None, Some("wf-no-threads-yet"), false, None, 50)
+        .unwrap();
+    assert_eq!(wf_none["found"], false);
+    assert_eq!(wf_none["messages"], json!([]));
+
+    let linked = h.root("p");
+    let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET root_workflow_id=?1 WHERE thread_id=?2",
+        ["wf-linked-1", &linked],
+    )
+    .unwrap();
+    let wf_found =
+        h.t.thread_history_for_workflow("p", None, None, Some("wf-linked-1"), false, None, 50)
+            .unwrap();
+    assert_eq!(wf_found["found"], true, "{wf_found}");
+    assert_eq!(wf_found["thread"]["thread_id"], linked);
+
+    // Cross-project workflow lookup sees nothing from project "p".
+    let wf_other_project = h
+        .t
+        .thread_history_for_workflow("other-p", None, None, Some("wf-linked-1"), false, None, 50)
+        .unwrap();
+    assert_eq!(wf_other_project["found"], false, "{wf_other_project}");
+
+    // Without thread_id or workflow_id outside an agent thread, the error still triggers.
+    let missing_ids =
+        h.t.thread_history_for_workflow("p", None, None, None, false, None, 50)
+            .unwrap_err();
+    assert!(
+        missing_ids
+            .message
+            .contains("thread_id is required when not calling from an agent thread"),
+        "{missing_ids:?}"
+    );
+
     // Invalid token is rejected on history reads.
     let bad =
         h.t.call(

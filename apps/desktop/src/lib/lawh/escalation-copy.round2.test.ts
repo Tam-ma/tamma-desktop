@@ -53,3 +53,53 @@ it("preserves a human-readable task reason when structured evidence is absent", 
   const context = readEscalation("Review", {}, "BudgetExhausted while checking examples");
   expect(escalationReason(context)).toBe(reasons.BudgetExhausted + " while checking examples");
 });
+it("humanizes #690 raw validator messages, PascalCase titles, and raw stage_ids while keeping diagnostics for Details", () => {
+  expect(escalationTitle("TestSpec needs your input")).toBe("Test plan needs your input");
+  expect(escalationTitle("AmbiguityAssessment needs your decision")).toBe("Clarity check needs your decision");
+  const rawViolation = {
+    code: "ASKED.EXACT_STRING_CHANGED",
+    pointer: "",
+    repairable: true,
+    message:
+      'AC-23 gives the exact string "test/", character for character, but the document says "The cells go through toSheetFile...". Write it exactly as given (the same spaces, quotes and symbols), and compare it exactly in tests: no normalising, trimming or loose matching.',
+  };
+  const tooBigViolation = {
+    code: "SHAPE.TOO_BIG",
+    pointer: "/tasks/2/testIntent",
+    repairable: true,
+    message: "expected at most 2000 characters (got 2118)",
+  };
+  const context = readEscalation(
+    "TestSpec needs your input",
+    {
+      id: "wf-1:test_spec:g1",
+      kind: "lifecycle",
+      evidence: {
+        can_accept: true,
+        violations: [rawViolation, tooBigViolation],
+      },
+    },
+    "ValidationExhausted",
+  );
+  expect(
+    escalationSummary(
+      "Stage test_spec could not produce a test plan that passes every check. Approve its latest draft as it is, request a revision or reject.",
+      context,
+    ),
+  ).toBe(
+    "The test plan stage could not produce a test plan that passes every check. Approve its latest draft as it is, request a revision or reject.",
+  );
+  expect(context.issues).toEqual([
+    'The draft does not match the exact wording "test/" required by AC-23.',
+    "A section of the draft exceeded the maximum allowed length and needs to be shortened.",
+  ]);
+  for (const issue of context.issues) {
+    expect(issue).not.toContain("character for character");
+    expect(issue).not.toContain("Write it exactly as given");
+    expect(issue).not.toContain("/tasks/2/testIntent");
+  }
+  expect(context.technicalDetails).toEqual([
+    `ASKED.EXACT_STRING_CHANGED: ${rawViolation.message}`,
+    "SHAPE.TOO_BIG (/tasks/2/testIntent): expected at most 2000 characters (got 2118)",
+  ]);
+});

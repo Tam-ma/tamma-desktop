@@ -272,8 +272,9 @@ fn reply_shape_reminder(key: DocumentTypeKey) -> String {
     // A JSON value (string keys, no custom serializer) serialized into memory cannot fail.
     let example =
         serde_json::to_string(examples::prompt_example(key)).expect("a JSON value serializes");
+    let limits = crate::documents::shape_rules_summary(key);
     format!(
-        "\n## Reply shape\nThe reply is one `{}` body with the members and values the contract at the top lists. Any other reply format named in the role guidance does not apply to this step. Shape (write your own content; a copy of this example is sent back):\n{example}\n",
+        "\n## Reply shape\nThe reply is one `{}` body with the members and values the contract at the top lists. Any other reply format named in the role guidance does not apply to this step. Shape (write your own content; a copy of this example is sent back):\n{example}\n{limits}",
         key.wire()
     )
 }
@@ -480,15 +481,23 @@ impl AgentRequest {
                 Some(_) => out.push_str(&format!("\n{KEEP_WHAT_PASSED}")),
                 None => {}
             }
+            out.push_str(
+                "While applying these fixes, keep every field within its exact schema limits (allowed keys, required types, and character/item caps) so fixing one violation does not introduce another.\n",
+            );
             out.push_str(&format!("\n## {REPAIR_HEADING}\n"));
             // A violation can quote the reply (its member names, its text), so each is kept on
             // its own line.
             for v in &self.violations {
+                let hint =
+                    crate::documents::repair_pointer_hint(self.document_type, &v.code, &v.pointer)
+                        .map(|h| format!(" (Schema rule: {})", one_line(&h)))
+                        .unwrap_or_default();
                 out.push_str(&format!(
-                    "Violation {} at {}: {}\n",
+                    "Violation {} at {}: {}{}\n",
                     crate::inputs::escape_closing_tags(&one_line(&v.code)),
                     crate::inputs::escape_closing_tags(&one_line(&v.pointer)),
-                    fenced_inline("tamma-violation-message", &v.message, usize::MAX)
+                    fenced_inline("tamma-violation-message", &v.message, usize::MAX),
+                    hint
                 ));
             }
         }

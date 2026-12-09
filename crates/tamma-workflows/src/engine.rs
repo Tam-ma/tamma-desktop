@@ -2499,9 +2499,50 @@ impl Workflows {
             let open: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let tasks = pending_tasks(c, &wf)?;
             let coding = coding_view(c, &wf, &live)?;
+            let requirements = match crate::requirements::store::by_work(c, &wf.workflow_id)? {
+                Some(req_row) => {
+                    let data = crate::requirements::store::data(c, &req_row.run_id).ok();
+                    let raw_doc = data.as_ref().and_then(|d| d.document.clone());
+                    let document = match raw_doc {
+                        Some(doc) if req_row.status == "completed" => {
+                            match crate::asked::load(c, &wf.workflow_id)? {
+                                Some(ledger) => Some(crate::asked::amend(&doc, &ledger)),
+                                None => Some(doc),
+                            }
+                        }
+                        other => other,
+                    };
+                    let document_state = if document.is_some() {
+                        if req_row.status == "completed" {
+                            "approved"
+                        } else {
+                            "draft"
+                        }
+                    } else {
+                        "none"
+                    };
+                    Some(json!({
+                        "run_id": req_row.run_id,
+                        "status": req_row.status,
+                        "phase": req_row.phase,
+                        "stage": req_row.stage,
+                        "round": req_row.round,
+                        "waiting_for": req_row.waiting_for,
+                        "assumed": req_row.assumed,
+                        "document_state": document_state,
+                        "document_sha256": req_row.document_sha256,
+                        "document": document,
+                        "wait": req_row.wait,
+                    }))
+                }
+                None => None,
+            };
             let mut v = serde_json::to_value(&wf)?;
             v["waiting_on"] = json!(waiting_on(&wf, !tasks.is_empty(), coding.as_ref()));
             v["coding"] = json!(coding);
+            if let Some(req) = requirements {
+                v["requirements"] = req;
+            }
             v["completion_check"] = v["outputs"]["completion_check"].clone();
             v["review_history"] = crate::review_history::read(c, &wf)?;
             v["step_titles"] = json!(crate::review_history::workflow_step_titles(c, &wf.workflow_id)?);
@@ -8848,6 +8889,7 @@ impl Workflows {
                             options: vec!["request_revision".into(), "reject".into()],
                             note: &note,
                             task,
+                            draft_document: None,
                         },
                         &now,
                     )?;

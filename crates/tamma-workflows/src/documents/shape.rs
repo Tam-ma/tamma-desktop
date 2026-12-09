@@ -237,6 +237,102 @@ pub fn obj(fields: Vec<Field>) -> Shape {
     Shape::Obj(fields)
 }
 
+/// Short JSON type name for a received value.
+fn value_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Concise human/LLM-readable summary of what `shape` expects (used in missing-field
+/// violations and repair hints).
+pub fn expected_summary(shape: &Shape) -> String {
+    match shape {
+        Shape::Str {
+            min,
+            max,
+            pattern,
+            format,
+        } => {
+            if format.is_some() {
+                "RFC 3339 UTC timestamp string ending in Z".into()
+            } else if let Some(re) = pattern {
+                if *max == usize::MAX {
+                    format!("string matching /{}/", re.as_str())
+                } else {
+                    format!("string (len {min}..={max}) matching /{}/", re.as_str())
+                }
+            } else if *max == usize::MAX {
+                format!("string (len >= {min})")
+            } else {
+                format!("string (len {min}..={max} characters)")
+            }
+        }
+        Shape::Num { min, max, int } => {
+            let kind = if *int { "integer" } else { "number" };
+            let lo = min.map(|(m, inc)| format!("{} {m}", if inc { ">=" } else { ">" }));
+            let hi = max.map(|(m, inc)| format!("{} {m}", if inc { "<=" } else { "<" }));
+            match (lo, hi) {
+                (Some(l), Some(h)) => format!("{kind} ({l} and {h})"),
+                (Some(l), None) => format!("{kind} ({l})"),
+                (None, Some(h)) => format!("{kind} ({h})"),
+                (None, None) => kind.into(),
+            }
+        }
+        Shape::Bool => "boolean".into(),
+        Shape::Enum(opts) => format!("one of {}", opts.join(" | ")),
+        Shape::Lit(lit) => format!("literal {}", lit.json()),
+        Shape::Arr { item, min, max } => {
+            format!("array ({min}..={max} items) of {}", expected_summary(item))
+        }
+        Shape::Obj(fields) => {
+            let keys: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    if f.required {
+                        f.name.to_owned()
+                    } else {
+                        format!("{}?", f.name)
+                    }
+                })
+                .collect();
+            format!("object with allowed keys: {}", keys.join(", "))
+        }
+        Shape::Union(opts) => {
+            let forms: Vec<String> = opts.iter().map(form).collect();
+            format!("one of {}", forms.join(" or "))
+        }
+    }
+}
+
+/// Resolves an RFC 6901 JSON Pointer against `root`, traversing array indices and object fields.
+pub fn shape_at<'a>(root: &'a Shape, pointer: &str) -> Option<&'a Shape> {
+    if pointer.is_empty() {
+        return Some(root);
+    }
+    let rest = pointer.strip_prefix('/')?;
+    let mut cur = root;
+    for raw_seg in rest.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        match cur {
+            Shape::Obj(fields) => {
+                cur = &fields.iter().find(|f| f.name == seg)?.shape;
+            }
+            Shape::Arr { item, .. } => {
+                seg.parse::<usize>().ok()?;
+                cur = item;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
 /// Validates `value` against `shape`, appending violations.
 pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<Violation>) {
     let at = || ptr.render();
@@ -246,7 +342,15 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
             Shape::Union(_) => "SHAPE.INVALID_UNION",
             _ => "SHAPE.INVALID_TYPE",
         };
-        out.push(Violation::new(code, at(), "required", true));
+        out.push(Violation::new(
+            code,
+            at(),
+            format!(
+                "missing required field (expected {})",
+                expected_summary(shape)
+            ),
+            true,
+        ));
         return;
     };
     match shape {
@@ -260,7 +364,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.INVALID_TYPE",
                     at(),
-                    "expected string",
+                    format!("expected string (got {})", value_kind(value)),
                     true,
                 ));
                 return;
@@ -287,7 +391,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                     out.push(Violation::new(
                         "SHAPE.INVALID_FORMAT",
                         at(),
-                        "does not match the required format",
+                        format!("does not match the required format /{}/", re.as_str()),
                         true,
                     ));
                 }
@@ -308,7 +412,11 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.INVALID_TYPE",
                     at(),
-                    "expected number",
+                    format!(
+                        "expected {} (got {})",
+                        if *int { "integer" } else { "number" },
+                        value_kind(value)
+                    ),
                     true,
                 ));
                 return;
@@ -317,7 +425,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.INVALID_TYPE",
                     at(),
-                    "expected integer",
+                    format!("expected integer (got {n})"),
                     true,
                 ));
             }
@@ -327,7 +435,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                         "SHAPE.TOO_SMALL",
                         at(),
                         format!(
-                            "expected a number {} {m}",
+                            "expected a number {} {m} (got {n})",
                             if *inclusive { ">=" } else { ">" }
                         ),
                         true,
@@ -340,7 +448,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                         "SHAPE.TOO_BIG",
                         at(),
                         format!(
-                            "expected a number {} {m}",
+                            "expected a number {} {m} (got {n})",
                             if *inclusive { "<=" } else { "<" }
                         ),
                         true,
@@ -353,7 +461,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.INVALID_TYPE",
                     at(),
-                    "expected boolean",
+                    format!("expected boolean (got {})", value_kind(value)),
                     true,
                 ));
             }
@@ -384,7 +492,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.INVALID_TYPE",
                     at(),
-                    "expected array",
+                    format!("expected array (got {})", value_kind(value)),
                     true,
                 ));
                 return;
@@ -414,7 +522,7 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 out.push(Violation::new(
                     "SHAPE.INVALID_TYPE",
                     at(),
-                    "expected object",
+                    format!("expected object (got {})", value_kind(value)),
                     true,
                 ));
                 return;
@@ -432,10 +540,15 @@ pub fn check(shape: &Shape, value: Option<&Value>, ptr: &Pointer, out: &mut Vec<
                 .collect();
             if !unknown.is_empty() {
                 unknown.sort_unstable();
+                let allowed: Vec<&str> = fields.iter().map(|f| f.name).collect();
                 out.push(Violation::new(
                     "SHAPE.UNRECOGNIZED_KEYS",
                     at(),
-                    format!("unrecognized keys: {}", unknown.join(", ")),
+                    format!(
+                        "unrecognized keys: {} (allowed keys: {})",
+                        unknown.join(", "),
+                        allowed.join(", ")
+                    ),
                     true,
                 ));
             }

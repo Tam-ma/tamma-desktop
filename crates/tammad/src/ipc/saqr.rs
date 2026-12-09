@@ -451,6 +451,13 @@ fn without_local_run_details(status: &mut Value) {
         }
     }
     without_open(status.get_mut("completion_check"));
+    if let Some(req) = status
+        .get_mut("requirements")
+        .and_then(Value::as_object_mut)
+    {
+        req.remove("document");
+        req.remove("wait");
+    }
     let Some(outputs) = status.get_mut("outputs").and_then(Value::as_object_mut) else {
         return;
     };

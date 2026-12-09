@@ -2368,3 +2368,74 @@ fn provider_lineage_in_thread_history_enforces_project_ownership_and_withholds_l
         .unwrap();
     assert!(legacy["result"]["provider_lineage"].is_null());
 }
+
+#[test]
+fn thread_history_from_orchestrator_with_workflow_id_passes_workflow_and_enforces_project_scope() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.seed_finished_tutorial();
+    dial(&wf, 75);
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": "proj-a",
+                "title": "Check history",
+                "dry_run": true,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+
+    #[derive(Debug)]
+    struct CapturingHistory;
+    impl tamma_workflows::tools::ThreadHistorySource for CapturingHistory {
+        fn thread_history(
+            &self,
+            query: &tamma_workflows::tools::ThreadHistoryQuery,
+        ) -> tamma_workflows::Result<Value> {
+            assert_eq!(query.project_id, "proj-a");
+            assert!(query.caller_thread_id.is_none());
+            assert!(query.thread_id.is_none());
+            assert!(query.workflow_id.is_some());
+            Ok(json!({
+                "project_id": query.project_id,
+                "found": false,
+                "reason": "no thread found for this workflow",
+                "thread": Value::Null,
+                "messages": [],
+                "next_before_ordinal": Value::Null,
+            }))
+        }
+    }
+    wf.set_thread_history_source(Arc::new(CapturingHistory));
+
+    // Orchestrator calling thread.history with workflow_id in its own project succeeds cleanly.
+    let ok_call = wf
+        .builtin_tool_call(
+            &ToolCaller::Tamma {
+                project_id: "proj-a".into(),
+                orc_id: "orc-1".into(),
+            },
+            "thread.history",
+            json!({"workflow_id": wf_id, "limit": 50}),
+        )
+        .unwrap();
+    assert_eq!(ok_call["status"], "completed", "{ok_call}");
+    assert_eq!(ok_call["result"]["found"], false, "{ok_call}");
+
+    // Another project's Orchestrator cannot read proj-a's workflow history.
+    let cross_project = wf.builtin_tool_call(
+        &ToolCaller::Tamma {
+            project_id: "proj-b".into(),
+            orc_id: "orc-2".into(),
+        },
+        "thread.history",
+        json!({"workflow_id": wf_id, "limit": 50}),
+    );
+    assert!(
+        cross_project.is_err(),
+        "cross-project workflow_id must be rejected: {cross_project:?}"
+    );
+}

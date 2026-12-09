@@ -17,6 +17,8 @@ export interface EscalationContext {
   reason: string | null;
   question: string | null;
   issues: string[];
+  /** Raw technical validator diagnostics, kept collapsed under Details. */
+  technicalDetails?: string[];
   reviews: { valid: number; expected: number } | null;
   reviewKind: ReviewKind | null;
   reviewId: string | null;
@@ -79,12 +81,145 @@ function readDesignCreate(evidence: Record<string, unknown>): DesignCreate | nul
 const legacyTitle = /^Escalated:\s*(.+?)(?:\s+\(([A-Za-z][A-Za-z0-9_]*)\))?$/i;
 const text = (value: unknown): string | null => sOrNull(value)?.trim() || null;
 
+const PLAIN_STAGE_SUBJECTS: Record<string, string> = {
+  plan: "plan",
+  review: "change",
+  diff_review: "change",
+  testspec: "test plan",
+  test_spec: "test plan",
+  "test-spec": "test plan",
+  testplan: "test plan",
+  test_plan: "test plan",
+  "test-plan": "test plan",
+  findings: "research",
+  research: "research",
+  ambiguity: "clarity check",
+  ambiguityassessment: "clarity check",
+  "ambiguity-assessment": "clarity check",
+  triagedecision: "triage",
+  "triage-decision": "triage",
+  triage: "triage",
+  acceptancecriteria: "acceptance criteria",
+  "acceptance-criteria": "acceptance criteria",
+  backlogordering: "backlog order",
+  "backlog-ordering": "backlog order",
+  sprintplan: "sprint plan",
+  "sprint-plan": "sprint plan",
+  threatmodel: "threat model",
+  "threat-model": "threat model",
+  uxspec: "design brief",
+  ux_design: "design brief",
+  "ux-spec": "design brief",
+  clarification: "clarification",
+  decomposition: "task breakdown",
+  design: "design",
+  diagnosis: "diagnosis",
+  prose: "document",
+};
+
+function plainStageSubject(raw: string): string | null {
+  return PLAIN_STAGE_SUBJECTS[raw.trim().toLowerCase()] ?? null;
+}
+
+function capitalize(value: string): string {
+  return value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
+}
+
+function clipPlain(value: string, max: number): string {
+  const trimmed = value.trim();
+  return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max)}…`;
+}
+
+function extractAskedQuote(message: string): string | null {
+  const marker = message.indexOf("): \"");
+  if (marker < 0) return null;
+  const rest = message.slice(marker + 4);
+  const endDot = rest.indexOf("\". ");
+  const end = endDot > 0 ? endDot : rest.lastIndexOf("\"");
+  return end > 0 ? clipPlain(rest.slice(0, end), 140) : null;
+}
+
+/** Translates a raw validator violation into a concise plain-language human sentence. */
+function plainViolationIssue(violation: Record<string, unknown>, stageSubject?: string | null): string {
+  const code = text(violation["code"]) ?? "";
+  const message = text(violation["message"]) ?? text(violation["description"]) ?? text(violation["summary"]) ?? "";
+  const subject = stageSubject ?? "document";
+  if (code === "ASKED.EXACT_STRING_CHANGED") {
+    const m = /^(.+?)\s+gives the exact string "([^"]+)", character for character/i.exec(message);
+    if (m) {
+      return `The draft does not match the exact wording "${clipPlain(m[2]!, 100)}" required by ${m[1]!.trim()}.`;
+    }
+    return "The draft does not match an exact phrase required by your request.";
+  }
+  if (code === "ASKED.ITEM_CONTRADICTED") {
+    const quote = extractAskedQuote(message);
+    return quote
+      ? `The draft marks something you asked for as out of scope or unsupported: "${quote}".`
+      : "The draft marks something you asked for as out of scope or unsupported.";
+  }
+  if (code === "ASKED.ITEM_MISSING") {
+    const quote = extractAskedQuote(message);
+    return quote
+      ? `The draft leaves out something you asked for: "${quote}".`
+      : "The draft leaves out something you asked for.";
+  }
+  if (code === "SHAPE.TOO_BIG") {
+    return "A section of the draft exceeded the maximum allowed length and needs to be shortened.";
+  }
+  if (code === "PLAN.TOO_LARGE" || code === "TEST_SPEC.TOO_LARGE") {
+    return `The draft ${subject} exceeded the maximum size limit and needs to be shortened.`;
+  }
+  if (
+    code.startsWith("SHAPE.") ||
+    code === "DOCUMENT.NOT_JSON" ||
+    code === "DOCUMENT.EXAMPLE_COPIED"
+  ) {
+    return `The draft did not match the expected structure for a ${subject}.`;
+  }
+  if (
+    code === "PLAN.ACCEPTANCE_TEST_MISSING" ||
+    code === "PLAN.ACCEPTANCE_TEST_UNNAMED" ||
+    code === "PLAN.UNKNOWN_CRITERION"
+  ) {
+    return "The plan's acceptance test list does not match every acceptance criterion in the requirements.";
+  }
+  if (code === "PLAN.REVIEW_ISSUE_UNADDRESSED") {
+    return "The updated plan did not address every blocking or major review comment.";
+  }
+  if (code) {
+    return `The draft ${subject} did not pass an automatic check.`;
+  }
+  return message;
+}
+
+function formatTechnicalViolation(violation: unknown): string | null {
+  const direct = text(violation);
+  if (direct) return direct;
+  const v = obj(violation);
+  const code = text(v["code"]);
+  const pointer = text(v["pointer"]);
+  const message = text(v["message"]) ?? text(v["description"]) ?? text(v["summary"]);
+  if (!code && !message) return null;
+  const loc = pointer ? ` (${pointer})` : "";
+  if (code && message) return `${code}${loc}: ${message}`;
+  return code ? `${code}${loc}` : message;
+}
+
 export function escalationTitle(title: string): string {
-  const match = legacyTitle.exec(title.trim());
-  if (!match) return title;
-  const stage = match[1]!;
-  if (match[2] || /^Plan$/i.test(stage)) return i18n.t("decision.escalation.title", { stage });
-  return stage.charAt(0).toUpperCase() + stage.slice(1);
+  const trimmed = title.trim();
+  const match = legacyTitle.exec(trimmed);
+  if (match) {
+    const rawStage = match[1]!;
+    const stage = capitalize(plainStageSubject(rawStage) ?? rawStage);
+    if (match[2] || /^Plan$/i.test(rawStage)) return i18n.t("decision.escalation.title", { stage });
+    return stage;
+  }
+  const typed = /^([A-Z][A-Za-z0-9_-]+)(\s+(?:review\s+)?needs your (?:input|decision|answer))$/i.exec(trimmed);
+  if (typed) {
+    const plain = plainStageSubject(typed[1]!);
+    if (plain) return `${capitalize(plain)}${typed[2]!}`;
+  }
+  return title;
 }
 
 export function readEscalation(title: string, subject: unknown, reason?: unknown, previous?: EscalationContext): EscalationContext {
@@ -93,18 +228,38 @@ export function readEscalation(title: string, subject: unknown, reason?: unknown
   const settle = obj(fields["settle"] ?? evidence["settle"]);
   const match = legacyTitle.exec(title.trim());
   const stage = text(fields["stage_id"]) ?? match?.[1] ?? text(fields["id"]);
+  const stageSubject =
+    (stage && plainStageSubject(stage)) ??
+    (stage && plainStageSubject(stage.split(":")[1] ?? "")) ??
+    null;
   const taskReason = text(reason);
   const reasonCode = text(evidence["outcome"]) ?? match?.[2] ?? taskReason ?? previous?.reasonCode ?? null;
-  const details = [
-    ...arr(fields["issues"]), ...arr(evidence["issues"]), ...arr(evidence["violations"]),
+  const reviewDetails = [
+    ...arr(fields["issues"]),
+    ...arr(evidence["issues"]),
     ...[fields["open_disagreement"], evidence["open_disagreement"]].flatMap((value) => Array.isArray(value) ? value : [value]),
   ];
-  const issues = details.flatMap((value) => {
+  const reviewIssues = reviewDetails.flatMap((value) => {
     const issue = obj(value);
     const description = text(value) ?? text(issue["description"]) ?? text(issue["message"]) ?? text(issue["summary"]);
     const action = text(issue["proposedAction"]) ?? text(issue["proposed_action"]);
     return description ? [action && action !== description ? `${description}\n${action}` : description] : [];
   });
+  const violations = arr(evidence["violations"]);
+  const plainIssuesFromDaemon = strings(evidence["plain_issues"]);
+  const violationIssues = plainIssuesFromDaemon.length
+    ? plainIssuesFromDaemon
+    : violations.flatMap((value) => {
+        const direct = text(value);
+        if (direct) return [direct];
+        const rendered = plainViolationIssue(obj(value), stageSubject);
+        return rendered ? [rendered] : [];
+      });
+  const technicalDetails = violations.flatMap((value) => {
+    const formatted = formatTechnicalViolation(value);
+    return formatted ? [formatted] : [];
+  });
+  const issues = [...reviewIssues, ...violationIssues];
   const valid = evidence["valid_reviews"];
   const expected = evidence["reviewers"];
   const reviews = typeof valid === "number" && typeof expected === "number" && valid >= 0 && expected > 0 && valid <= expected
@@ -116,6 +271,7 @@ export function readEscalation(title: string, subject: unknown, reason?: unknown
       (taskReason && /\s/.test(taskReason) ? taskReason : previous?.reason ?? null),
     question: text(evidence["question"]) ?? text(fields["question"]) ?? previous?.question ?? null,
     issues: issues.length ? [...new Set(issues)] : previous?.issues ?? [],
+    technicalDetails: technicalDetails.length ? [...new Set(technicalDetails)] : previous?.technicalDetails ?? [],
     reviews,
     reviewKind: stage?.toLowerCase() === "plan" ? "plan"
       : fields["review_rounds"] !== undefined || stage?.toLowerCase() === "review" ? "diff" : previous?.reviewKind ?? null,
@@ -141,9 +297,15 @@ export function escalationText(value: string): string {
 }
 
 export function escalationSummary(summary: string, context: EscalationContext): string {
-  if (context.question && (!summary.trim() || /^Stage .+? asks:/i.test(summary))) return escalationText(context.question);
+  if (context.question && (!summary.trim() || /^(?:Stage .+? asks:|The .+? stage asks:)/i.test(summary))) {
+    return escalationText(context.question);
+  }
   if (!summary.trim() || /^Stage .+? stopped with \w+; request a revision or reject\.$/i.test(summary.trim())) {
     return escalationReason(context) || i18n.t("decision.escalation.needsPerson");
   }
-  return escalationText(summary.replace(/Answer it to run the stage again, or reject\./i, ""));
+  const normalizedStage = summary.replace(/^Stage\s+([A-Za-z0-9_-]+)\s+/i, (whole, stageId: string) => {
+    const plain = plainStageSubject(stageId);
+    return plain ? `The ${plain} stage ` : whole;
+  });
+  return escalationText(normalizedStage.replace(/Answer it to run the stage again, or reject\./i, ""));
 }

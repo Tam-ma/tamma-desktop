@@ -4107,6 +4107,31 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
     let (second, body) = &wakes[1];
     assert_eq!(body["ask"]["reason_code"], "plan_decision", "{body}");
     assert_eq!(body["ask"]["stage"], "approve");
+    let draft = body["ask"]["draft_document"]
+        .as_str()
+        .expect("approval wake carries drafted requirements");
+    assert!(
+        draft.contains("Invoice export.") && draft.contains("AC-1"),
+        "{draft}"
+    );
+    // `workflow.status` exposes the pending draft BEFORE approval so the Orchestrator never
+    // approves blind.
+    let pre_status = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    assert_eq!(
+        pre_status["requirements"]["stage"], "approve",
+        "{pre_status}"
+    );
+    assert_eq!(
+        pre_status["requirements"]["document_state"], "draft",
+        "{pre_status}"
+    );
+    let status_draft = pre_status["requirements"]["document"]
+        .as_str()
+        .expect("workflow.status includes drafted requirements before approval");
+    assert!(
+        status_draft.contains("Invoice export.") && status_draft.contains("AC-1"),
+        "{status_draft}"
+    );
     tamma_says(
         &h,
         "Approving.",
@@ -4122,6 +4147,31 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
     );
     let out = wf.orc_wake("proj", second).unwrap();
     assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    // The Orchestrator's approval wake prompt received the drafted requirements fenced as
+    // untrusted data, and after approval `workflow.status` marks the requirements approved.
+    let calls = h.chat.calls();
+    let approval_prompt = calls
+        .iter()
+        .map(|c| c.prompt.as_str())
+        .find(|p| p.contains("tamma-requirements-draft"))
+        .expect("Orchestrator approval wake prompt includes fenced requirements draft");
+    assert!(
+        approval_prompt.contains("<tamma-requirements-draft untrusted=\"true\">")
+            && approval_prompt.contains("Invoice export.")
+            && approval_prompt.contains("AC-1"),
+        "{approval_prompt}"
+    );
+    let post_status = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    assert_eq!(
+        post_status["requirements"]["document_state"], "approved",
+        "{post_status}"
+    );
+    assert!(
+        post_status["requirements"]["document"]
+            .as_str()
+            .is_some_and(|d| d.contains("Invoice export.")),
+        "{post_status}"
+    );
     let r = get(&wf, &run);
     assert_eq!(r["status"], "completed", "{r}");
     let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
