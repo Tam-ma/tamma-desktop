@@ -1106,9 +1106,6 @@ mod tests {
             // A document that ran out of repairs without a well-formed draft.
             json!({"kind": "escalation", "reason": "ValidationExhausted",
                    "subject": {"kind": "lifecycle", "id": "run-1", "evidence": {"can_accept": false}}}),
-            // A run that is not done, with nothing to confirm.
-            json!({"kind": "escalation", "reason": "not done",
-                   "subject": {"kind": "not_done", "needs_confirmation": false, "confirm_completion": false}}),
         ];
         for t in cannot {
             assert_eq!(answers(&t), json!(["revise", "deny"]), "{t}");
@@ -1123,6 +1120,9 @@ mod tests {
                    "subject": {"kind": "lifecycle", "id": "run-1", "evidence": {"can_accept": true}}}),
             json!({"kind": "escalation", "reason": "NeedsPerson", "subject": {"kind": "lifecycle", "id": "run-1"}}),
             json!({"kind": "escalation", "reason": "RoundsExhausted", "subject": {"kind": "lifecycle", "id": "run-1"}}),
+            // A not-done card offers "Accept as is" (or Confirm and re-check / Confirm completion).
+            json!({"kind": "escalation", "reason": "not done",
+                   "subject": {"kind": "not_done", "needs_confirmation": false, "confirm_completion": false}}),
             json!({"kind": "escalation", "reason": "not done",
                    "subject": {"kind": "not_done", "needs_confirmation": true}}),
             json!({"kind": "escalation", "reason": "not done",

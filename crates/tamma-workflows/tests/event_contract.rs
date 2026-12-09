@@ -221,10 +221,11 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     wf.workflow_cancel(json!({"workflow_id": s["workflow_id"]}), "local:test")
         .unwrap();
 
-    // A check failing before merge starts the run's one automatic fix round.
+    // A check failing before merge starts the run's one automatic fix round, then holds for
+    // the person; accepting as is emits WORKFLOW.COMPLETION.OVERRIDDEN and lets it finish.
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
-    h.runner.outcomes(&[false, true, false]);
+    h.runner.outcomes(&[false, true, false, true, false]);
     let fixed = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-FIX", "project_id": "proj", "repo_path": repo_s, "test_command": ["make", "test"]}), "local:test").unwrap();
     assert!(
         h.events
@@ -233,6 +234,22 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
             .iter()
             .any(|e| e.event_type == "WORKFLOW.RUN.FIXING"),
         "{fixed}"
+    );
+    let not_done_card = pending_task(&wf, fixed["workflow_id"].as_str().unwrap());
+    assert_eq!(not_done_card["subject"]["kind"], "not_done");
+    respond(
+        &wf,
+        &not_done_card,
+        "accept",
+        json!({"feedback": "Accepted in contract exercise."}),
+    );
+    assert!(
+        h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == tamma_workflows::completion::OVERRIDE_EVENT),
+        "WORKFLOW.COMPLETION.OVERRIDDEN must be emitted"
     );
 
     // Failure + resume.
