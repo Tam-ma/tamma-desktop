@@ -2172,11 +2172,22 @@ impl Workflows {
                 .cloned()
                 .unwrap_or_else(|| stages::default_brief(kind, &stage, &data.labels))
         };
-        let Some((role, action)) = stages::prompt_cell(kind, &stage, &brief, facts.is_bug) else {
-            return Err(WorkflowError::internal(format!(
-                "no {} stage {stage}",
-                kind.as_str()
-            )));
+        let (role, action) = match stages::prompt_cell(kind, &stage, &brief, facts.is_bug) {
+            Some((_, act))
+                if kind == Kind::Coding
+                    && stage == coding::SESSION
+                    && facts.direct_fix_reason.is_some()
+                    && act == "implement-tdd" =>
+            {
+                ("developer".to_owned(), "implement-fix".to_owned())
+            }
+            Some(cell) => cell,
+            None => {
+                return Err(WorkflowError::internal(format!(
+                    "no {} stage {stage}",
+                    kind.as_str()
+                )));
+            }
         };
         let repo = work
             .as_ref()
@@ -5434,7 +5445,19 @@ fn strip_stub_comments(lines: &[&str]) -> Option<Vec<String>> {
             }
             if bytes[i] == b'#' {
                 let rest = &raw[i..];
-                if !rest.starts_with("#[") && !rest.starts_with("#![") {
+                let is_rust_attr = rest.starts_with("#[") || rest.starts_with("#![");
+                let preceded_by_dot = buf.trim_end().ends_with('.');
+                let is_private_ident = rest
+                    .as_bytes()
+                    .get(1)
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'$');
+                let looks_like_private_member = preceded_by_dot
+                    || (is_private_ident
+                        && (rest.contains('=')
+                            || rest.contains('(')
+                            || rest.contains('{')
+                            || rest.contains(';')));
+                if !is_rust_attr && !looks_like_private_member {
                     break;
                 }
             }
@@ -5515,19 +5538,33 @@ fn is_pure_stub_stmt(line: &str) -> bool {
 }
 
 fn is_wiring_line(l: &str) -> bool {
-    (l.starts_with("pub mod ")
-        || l.starts_with("mod ")
-        || l.starts_with("pub use ")
-        || l.starts_with("use ")
-        || l.starts_with("import ")
-        || l.starts_with("from ")
-        || l.starts_with("export * from ")
-        || l.starts_with("export {")
-        || l.starts_with("export type {")
-        || l.starts_with("package ")
-        || l.starts_with("extern crate "))
-        && !l.contains("=>")
-        && !l.contains('=')
+    // Strip at most one optional trailing `;` and reject any remaining `;` or `(` so
+    // multi-statement smuggling (`use x; fn f() {}`, `import "./x"; export function f() {}`,
+    // `from math import pi; def f(): ...`) always fails closed.
+    let s = l.trim();
+    let core = s.strip_suffix(';').map_or(s, str::trim_end);
+    if core.is_empty()
+        || core.contains(';')
+        || core.contains('(')
+        || core.contains("=>")
+        || core.contains('=')
+    {
+        return false;
+    }
+    // Inline `mod foo { ... }` / `pub mod foo { ... }` may contain real bodies; only
+    // out-of-line module declarations qualify as wiring.
+    if core.starts_with("pub mod ") || core.starts_with("mod ") {
+        return !core.contains('{') && !core.contains('}');
+    }
+    core.starts_with("pub use ")
+        || core.starts_with("use ")
+        || core.starts_with("import ")
+        || core.starts_with("from ")
+        || core.starts_with("export * from ")
+        || core.starts_with("export {")
+        || core.starts_with("export type {")
+        || core.starts_with("package ")
+        || core.starts_with("extern crate ")
 }
 
 fn strip_decl_modifiers(mut s: &str) -> &str {
@@ -5723,8 +5760,11 @@ fn is_stub_diff_text(diff: &str) -> bool {
                 } else if !decl.ends_with('{') {
                     return false;
                 }
-            } else if decl.contains('=') {
-                return false;
+            } else {
+                let core = decl.strip_suffix(';').map_or(decl, str::trim_end);
+                if core.contains(';') || core.contains('=') {
+                    return false;
+                }
             }
             continue;
         }
@@ -5754,7 +5794,8 @@ fn is_stub_diff_text(diff: &str) -> bool {
             return false;
         }
         if decl.starts_with("type ") {
-            if !decl.contains("=>") && !decl.contains('(') {
+            let core = decl.strip_suffix(';').map_or(decl, str::trim_end);
+            if !core.contains(';') && !core.contains("=>") && !core.contains('(') {
                 continue;
             }
             return false;
@@ -5771,6 +5812,10 @@ fn is_stub_diff_text(diff: &str) -> bool {
                     if close < open {
                         return false;
                     }
+                    let trailing = decl[close + 1..].trim();
+                    if !matches!(trailing, "" | ";" | ",") {
+                        return false;
+                    }
                     let inside = decl[open + 1..close].trim();
                     if inside.contains('=') || inside.contains('(') || inside.contains("=>") {
                         return false;
@@ -5778,8 +5823,11 @@ fn is_stub_diff_text(diff: &str) -> bool {
                 } else if !decl.ends_with('{') {
                     return false;
                 }
-            } else if decl.contains('=') {
-                return false;
+            } else {
+                let core = decl.strip_suffix(';').map_or(decl, str::trim_end);
+                if core.contains(';') || core.contains('=') {
+                    return false;
+                }
             }
             continue;
         }
@@ -6565,5 +6613,60 @@ diff --git a/src/greet.rs b/src/greet.rs
 +}
 ";
         assert!(!is_stub_diff_text(smuggled));
+
+        // Round 2 smuggling payloads: inline `mod { ... }`, multi-statement wiring, trailing
+        // tokens after `struct {}` / `class {}`, embedded `;` on no-`{` `function`, and JS/TS
+        // private `#field = ...` initializers MUST all fail closed.
+        for (label, diff) in [
+            (
+                "inline pub mod body",
+                "@@ -0,0 +1 @@\n+pub mod greet { pub fn greet() -> &'static str { \"hi\" } }\n",
+            ),
+            (
+                "use + fn on one line",
+                "@@ -0,0 +1 @@\n+use std::fmt; pub fn greet() -> &'static str { \"hi\" }\n",
+            ),
+            (
+                "import + export function on one line",
+                "@@ -0,0 +1 @@\n+import \"./x\"; export function greet() { return \"hi\"; }\n",
+            ),
+            (
+                "export {} + export function on one line",
+                "@@ -0,0 +1 @@\n+export { greet }; export function greet() { return \"hi\"; }\n",
+            ),
+            (
+                "from import + def on one line",
+                "@@ -0,0 +1 @@\n+from math import pi; def greet(): return \"hi\"\n",
+            ),
+            (
+                "struct {} + pub const trailing",
+                "@@ -0,0 +1,2 @@\n+struct Foo {} pub const ANSWER: i32 = 42;\n+pub fn f() { todo!() }\n",
+            ),
+            (
+                "class {} + export const trailing",
+                "@@ -0,0 +1,2 @@\n+class Foo {} export const ANSWER = 42;\n+export function f() { throw new Error(\"not implemented\"); }\n",
+            ),
+            (
+                "no-brace function + realCall",
+                "@@ -0,0 +1,2 @@\n+function f(); realCall()\n+export function g() { throw new Error(\"not implemented\"); }\n",
+            ),
+            (
+                "JS/TS private field initializer",
+                "@@ -0,0 +1,4 @@\n+export class Counter {\n+  #state = computeRealValue();\n+  run() { throw new Error(\"not implemented\"); }\n+}\n",
+            ),
+            (
+                "JS/TS private method",
+                "@@ -0,0 +1,4 @@\n+export class Counter {\n+  #helper() { return 42; }\n+  run() { throw new Error(\"not implemented\"); }\n+}\n",
+            ),
+            (
+                "type + trailing const",
+                "@@ -0,0 +1,2 @@\n+export type Id = string; export const ANSWER = 42;\n+export function f() { throw new Error(\"not implemented\"); }\n",
+            ),
+        ] {
+            assert!(
+                !is_stub_diff_text(diff),
+                "smuggling payload `{label}` must fail closed"
+            );
+        }
     }
 }

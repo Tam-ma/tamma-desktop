@@ -303,7 +303,18 @@ pub fn check_text(stage: &str, id: &str) -> &'static str {
 
 /// The prompt-store cell `(role, action)` of a stage.
 pub fn stage_prompt(stage: &str, is_bug: bool) -> Option<(&'static str, &'static str)> {
+    stage_prompt_for(stage, is_bug, false)
+}
+
+/// The prompt-store cell `(role, action)` of a stage, accounting for direct-fix send-back mode
+/// where `SESSION` skips `design` + `red` and uses `implement-fix` instead of `implement-tdd`.
+pub fn stage_prompt_for(
+    stage: &str,
+    is_bug: bool,
+    direct_fix: bool,
+) -> Option<(&'static str, &'static str)> {
     Some(match stage {
+        SESSION if direct_fix => ("developer", "implement-fix"),
         SESSION => ("developer", "implement-tdd"),
         DESIGN => ("developer", "plan-implementation"),
         RED => ("tester", "write-tests"),
@@ -1989,7 +2000,9 @@ impl State {
     /// The step brief: the prompt, the goal, the checklist and any revision notes. The task's
     /// text is not in it (the stage runner adds it on this computer).
     pub fn brief(&self) -> String {
-        let Some((role, action)) = stage_prompt(&self.stage, self.is_bug) else {
+        let Some((role, action)) =
+            stage_prompt_for(&self.stage, self.is_bug, self.direct_fix_reason.is_some())
+        else {
             return String::new();
         };
         let mut b = format!("# Coding: {}\n\nUse the {role} `{action}` prompt. {}\n\nUse the project's own tools and commands (its test runner, logger, tracer, build and linter); this step says what must be true, not which tool to use.\n\n", self.stage, self.goal());
@@ -3625,6 +3638,16 @@ mod tests {
             assert!(s.red_tests_sha256.is_none());
 
             let brief = s.brief();
+            assert_eq!(
+                stage_prompt_for(SESSION, false, true),
+                Some(("developer", "implement-fix"))
+            );
+            assert!(
+                brief.contains("Use the developer `implement-fix` prompt."),
+                "{brief}"
+            );
+            assert!(!brief.contains("implement-tdd"), "{brief}");
+            assert!(!brief.contains("commit A"), "{brief}");
             assert!(
                 brief.contains("direct fix round (skipping `design` and `red`)"),
                 "{brief}"

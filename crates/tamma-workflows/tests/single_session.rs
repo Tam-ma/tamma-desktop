@@ -1349,6 +1349,22 @@ fn fast_path_diff_review_sendback_runs_direct_fix_session_and_zero_agent_verify(
     // trigger old_test_broke.
     agent.push(|turn| {
         assert_eq!(turn.stage, coding::SESSION);
+        assert_eq!(turn.role, "developer");
+        assert_eq!(
+            turn.action, "implement-fix",
+            "direct-fix SESSION must use implement-fix, not implement-tdd"
+        );
+        assert!(
+            turn.prompt
+                .contains("Use the developer `implement-fix` prompt."),
+            "direct-fix SESSION brief must name implement-fix:\n{}",
+            turn.prompt
+        );
+        assert!(
+            !turn.prompt.contains("implement-tdd") && !turn.prompt.contains("commit A"),
+            "direct-fix SESSION prompt must not inject implement-tdd / commit A instructions:\n{}",
+            turn.prompt
+        );
         assert!(
             turn.prompt
                 .contains("direct fix round (skipping `design` and `red`)"),
