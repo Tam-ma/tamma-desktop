@@ -180,6 +180,9 @@ pub struct DevStart {
     pub test_command: Option<Vec<String>>,
     pub lint_command: Option<Vec<String>>,
     pub base_oid: Option<String>,
+    /// Start a local coding run in one-session mode (`SESSION = "tdd"`). Ignored on
+    /// non-local engines (fail-closed).
+    pub single_session: bool,
 }
 
 /// A run waiting on the person that the server no longer lists, as it was when its cancel was
@@ -896,6 +899,7 @@ impl Workflows {
         let facts = Facts {
             test_command: start.test_command.clone(),
             lint_command: start.lint_command.clone(),
+            single_session: kind == Kind::Coding && start.single_session,
             is_bug: kind == Kind::Debug || coding::is_bug_task(&start.labels),
             base_oid: start.base_oid.clone(),
             ..Facts::default()
@@ -1100,7 +1104,7 @@ impl Workflows {
                             labels: data.labels,
                             answered_tools: data.facts.answered_tools,
                             handoff: kind == Kind::Debug && row.parent_run_id.is_some(),
-                            single_session: false,
+                            single_session: row.engine == "local" && data.facts.single_session,
                         },
                         now_ms,
                     )
@@ -1342,6 +1346,7 @@ impl Workflows {
                 test_command: data.facts.test_command.clone(),
                 lint_command: data.facts.lint_command.clone(),
                 base_oid: data.facts.base_oid.clone(),
+                single_session: false,
             };
             // What the person answered about missing programs holds in the debug run too.
             let answered = self
@@ -1930,8 +1935,22 @@ impl Workflows {
                 .and_then(|s| s.red_tests_sha256);
         }
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
-        // Red counts against the tests before red: measured once, before the first red turn.
-        if kind == Kind::Coding && stage == coding::RED && facts.baseline.is_none() {
+        // Red counts against the tests before red (or the one-session run): measured once,
+        // before the first red or session turn.
+        if kind == Kind::Coding
+            && matches!(stage.as_str(), coding::RED | coding::SESSION)
+            && facts.baseline.is_none()
+        {
+            if stage == coding::SESSION && facts.base_oid.is_none() {
+                facts.base_oid = git.as_ref().and_then(|g| {
+                    g.cmd(&root)
+                        .args(["rev-parse", "HEAD"])
+                        .run()
+                        .ok()
+                        .map(|o| o.text())
+                        .filter(|s| !s.is_empty())
+                });
+            }
             let before = self.run_test_command(work.as_ref(), &root, &mut facts)?;
             facts.baseline = Some(
                 before
@@ -1952,10 +1971,15 @@ impl Workflows {
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
         }
-        // Green or refactor about to run with the red tests changed in a way nobody may accept
-        // (no reason, or a reason the reviewer rejected): Tamma puts them back first, so the
-        // step can match red's hash again instead of guessing what red wrote.
-        if kind == Kind::Coding && matches!(stage.as_str(), coding::GREEN | coding::REFACTOR) {
+        // Session, green or refactor about to run with the red tests changed in a way nobody may
+        // accept (no reason, or a reason the reviewer rejected): Tamma puts them back first, so
+        // the step can match red's hash again instead of guessing what red wrote.
+        if kind == Kind::Coding
+            && matches!(
+                stage.as_str(),
+                coding::SESSION | coding::GREEN | coding::REFACTOR
+            )
+        {
             if let Some(restore) = self.restore_red_tests(row, &root, git.as_ref(), &facts) {
                 facts.red_restored = Some(restore);
                 let saved = facts.clone();
@@ -2005,8 +2029,12 @@ impl Workflows {
         let mut available = std::collections::BTreeSet::from([InputKind::Request]);
         set.add(InputKind::Request, &format!("request-{}", row.run_id));
         // Every coding step after design builds on the design notes: a step that needs them
-        // never runs without them.
-        if kind == Kind::Coding && stage != coding::DESIGN {
+        // never runs without them. In one-session mode, design did not run as its own step.
+        let single_session = local_coding_state(row).is_some_and(|s| s.single_session);
+        if kind == Kind::Coding
+            && !matches!(stage.as_str(), coding::DESIGN | coding::SESSION)
+            && !single_session
+        {
             available.insert(InputKind::DesignNotes);
         }
         // The newest document of each earlier stage this stage reads (see
@@ -2591,6 +2619,11 @@ impl Workflows {
             }
         };
         match stage {
+            coding::SESSION => {
+                self.measure_session(
+                    work, revision, run_id, step_seq, stage, root, git, facts, receipt, docs,
+                )?;
+            }
             coding::RED => {
                 let after = self.run_test_command(work, root, facts)?;
                 let dirty = git
@@ -3025,6 +3058,501 @@ impl Workflows {
         Ok(())
     }
 
+    /// Measures a one-session TDD turn (`coding::SESSION`):
+    /// 1. Picks the red tree: commit A when `git diff base..A` touches only test or stub files,
+    ///    otherwise `base` with the run's test files overlaid via [`Self::run_at`].
+    /// 2. Runs the confirmed test command on that red tree in a scratch checkout and feeds the
+    ///    output through the existing [`trusted::RedInput`] / [`trusted::red_counts`] path.
+    /// 3. Hashes and snapshots the guarded test files at the red tree.
+    /// 4. If red is accepted, runs the existing green measurement on `HEAD` (`root`), verifying
+    ///    that tests pass, the red-test hash is unchanged, and plan guard tests pass.
+    #[allow(clippy::too_many_arguments)]
+    fn measure_session(
+        &self,
+        work: Option<&crate::engine::WorkflowRow>,
+        revision: bool,
+        run_id: &str,
+        step_seq: u32,
+        stage: &str,
+        root: &Path,
+        git: Option<&tamma_git::Git>,
+        facts: &mut Facts,
+        receipt: &mut StepReceipt,
+        docs: &mut Vec<(DocKind, String)>,
+    ) -> Result<()> {
+        let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+        if facts.test_command.is_none() {
+            let candidates = git
+                .map(|g| session_changed_files(g, root, &base, &facts.dirty_before))
+                .unwrap_or_default();
+            let with_tests: Vec<String> = candidates
+                .iter()
+                .filter(|p| trusted::holds_tests(root, p))
+                .cloned()
+                .collect();
+            facts.red_files = if with_tests.is_empty() {
+                candidates
+            } else {
+                with_tests
+            };
+            let mut guarded = facts.red_files.clone();
+            guarded.extend(
+                git.map(|g| trusted::tracked_test_files(g, root))
+                    .unwrap_or_default(),
+            );
+            guarded.sort();
+            guarded.dedup();
+            facts.guarded_test_files = guarded;
+            facts.lint_red_hash = None;
+            facts.whole_file_red_hash = false;
+            let sha = red_hash(root, facts);
+            let c = receipt.coding.get_or_insert_with(Default::default);
+            c.red_tests_sha256.clone_from(&sha);
+            c.head_red_tests_sha256.clone_from(&sha);
+            if facts.held_red_sha256.is_none() {
+                facts.red_tests_sha256 = sha;
+                keep_red_snapshot(git, root, facts, true);
+            }
+            if receipt.tests_passed.is_none() {
+                receipt.tests_passed = Some(true);
+            }
+            return Ok(());
+        }
+
+        self.gate_devrun_deps(work, root)?;
+
+        let tree = match git {
+            Some(g) => pick_red_tree(g, root, &base, &facts.dirty_before),
+            None => RedTree::Overlay {
+                candidates: Vec::new(),
+            },
+        };
+        let (rev, overlay_vec, tree_kind, commit_a_files): (
+            String,
+            Option<Vec<String>>,
+            &'static str,
+            Option<Vec<String>>,
+        ) = match tree {
+            RedTree::CommitA { oid, changed } => (oid, None, "commit_a", Some(changed)),
+            RedTree::Overlay { candidates } => (base.clone(), Some(candidates), "overlay", None),
+        };
+
+        struct InspectedRed {
+            red_files: Vec<String>,
+            guarded: Vec<String>,
+            only_tests_changed: bool,
+            added_markers: u32,
+            marked_files: Vec<String>,
+            added_text: String,
+            before_text: String,
+            after_text: String,
+            red_tree_sha: Option<String>,
+            snapshot: Option<Vec<(String, Option<String>)>>,
+        }
+
+        let previously_guarded = facts.guarded_test_files.clone();
+        let has_held_red = facts.held_red_sha256.is_some();
+        let run_result = self.run_at(
+            root,
+            run_id,
+            step_seq,
+            git,
+            &rev,
+            overlay_vec.as_deref(),
+            facts.test_command.as_ref(),
+            |scratch, overlaid| {
+                let red_files: Vec<String> = match &commit_a_files {
+                    Some(changed) => {
+                        let with_tests: Vec<String> = changed
+                            .iter()
+                            .filter(|p| trusted::holds_tests(scratch, p))
+                            .cloned()
+                            .collect();
+                        if with_tests.is_empty() {
+                            changed.clone()
+                        } else {
+                            with_tests
+                        }
+                    }
+                    None => overlaid.to_vec(),
+                };
+                let only_tests_changed = match &commit_a_files {
+                    Some(changed) => {
+                        !changed.is_empty() && changed.iter().all(|p| trusted::is_test_path(p))
+                    }
+                    None => !overlaid.is_empty(),
+                };
+                let mut guarded = red_files.clone();
+                if has_held_red {
+                    guarded.extend(previously_guarded.iter().cloned());
+                }
+                guarded.extend(
+                    git.map(|g| trusted::tracked_test_files(g, scratch))
+                        .unwrap_or_default(),
+                );
+                guarded.sort();
+                guarded.dedup();
+
+                let mut added_markers = 0u32;
+                let mut added_text = String::new();
+                let mut before_text = String::new();
+                let mut after_text = String::new();
+                let mut marked_files = Vec::new();
+                for p in &red_files {
+                    let now = trusted::contained_file(scratch, p)
+                        .filter(|full| !trusted::is_symlink(full))
+                        .and_then(|full| std::fs::read_to_string(full).ok())
+                        .unwrap_or_default();
+                    let before = git
+                        .and_then(|g| {
+                            g.cmd(root)
+                                .args(["show", &format!("{base}:{p}")])
+                                .run()
+                                .ok()
+                        })
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    let markers =
+                        trusted::test_markers(&now).saturating_sub(trusted::test_markers(&before));
+                    if markers > 0 {
+                        marked_files.push(p.clone());
+                    }
+                    added_markers = added_markers.saturating_add(markers);
+                    let old: std::collections::HashSet<&str> = before.lines().collect();
+                    for line in now.lines().filter(|l| !old.contains(l)) {
+                        added_text.push_str(line);
+                        added_text.push('\n');
+                    }
+                    before_text.push_str(&before);
+                    before_text.push('\n');
+                    after_text.push_str(&now);
+                    after_text.push('\n');
+                }
+                let red_tree_sha =
+                    (!guarded.is_empty()).then(|| trusted::red_tests_sha256(scratch, &guarded));
+                let snapshot =
+                    git.and_then(|g| snapshot_files_from_scratch(g, root, scratch, &guarded));
+                InspectedRed {
+                    red_files,
+                    guarded,
+                    only_tests_changed,
+                    added_markers,
+                    marked_files,
+                    added_text,
+                    before_text,
+                    after_text,
+                    red_tree_sha,
+                    snapshot,
+                }
+            },
+        );
+
+        let (red_out, inspected) = match run_result {
+            Ok((out, _, inspected)) => (out, inspected),
+            Err((reason, detail)) => {
+                facts.notes = Some(clip(
+                    &format!("Tamma could not measure the red tests ({reason}): {detail}"),
+                    coding::MAX_NOTES_CHARS,
+                ));
+                let c = receipt.coding.get_or_insert_with(Default::default);
+                c.tests_written = None;
+                c.tests_failed = None;
+                c.red_tests_sha256 = None;
+                return Ok(());
+            }
+        };
+
+        facts.red_files = inspected.red_files;
+        facts.guarded_test_files = inspected.guarded;
+        facts.lint_red_hash = None;
+        facts.whole_file_red_hash = false;
+
+        let counts = trusted::parse_counts(&red_out);
+        let output = red_out.full_text();
+        let marked_refs: Vec<&str> = inspected.marked_files.iter().map(String::as_str).collect();
+        let output_names_red_file = trusted::output_names_missing_code_file(output, &marked_refs);
+        let after_failing = trusted::failing_tests(&red_out);
+        let baseline_failing: Option<std::collections::BTreeSet<String>> = facts
+            .baseline_failing
+            .clone()
+            .map(|v| v.into_iter().collect());
+        let baseline_ran: Option<std::collections::BTreeSet<String>> =
+            facts.baseline_ran.clone().map(|v| v.into_iter().collect());
+        let baseline = facts.baseline.clone().unwrap_or_default();
+        let guards = self.plan_guards(work);
+        let after_ran = Some(trusted::ran_tests(&red_out));
+        let red_input = trusted::RedInput {
+            baseline: &baseline,
+            after: &counts,
+            baseline_failing: baseline_failing.as_ref(),
+            baseline_ran: baseline_ran.as_ref(),
+            after_failing: &after_failing,
+            added_markers: inspected.added_markers,
+            added_text: &inspected.added_text,
+            before_text: &inspected.before_text,
+            after_text: &inspected.after_text,
+            only_tests_changed: inspected.only_tests_changed,
+            output_names_red_file,
+            baseline_rerun: None,
+            guards: &guards,
+            after_ran: after_ran.as_ref(),
+        };
+        let mut rc = trusted::red_counts(&red_input);
+        let old_failing = match &rc {
+            trusted::RedCounts::RerunNeeded { old_failing, .. } => old_failing.clone(),
+            _ => Vec::new(),
+        };
+        let rerun = matches!(rc, trusted::RedCounts::RerunNeeded { .. }).then(|| {
+            if facts.dirty_before.is_empty() {
+                self.baseline_rerun(
+                    root,
+                    run_id,
+                    step_seq,
+                    git,
+                    &base,
+                    facts.test_command.as_ref(),
+                )
+            } else {
+                trusted::BaselineRerun::Skipped {
+                    reason: "changed_before_red",
+                    detail:
+                        "the worktree had changes before red that the base commit does not hold"
+                            .into(),
+                }
+            }
+        });
+        let red_input = trusted::RedInput {
+            baseline_rerun: rerun.as_ref(),
+            ..red_input
+        };
+        if rerun.is_some() {
+            rc = trusted::red_counts(&red_input);
+        }
+
+        let c = receipt.coding.get_or_insert_with(Default::default);
+        c.already_passing = match rc {
+            trusted::RedCounts::Counted {
+                written, failed, ..
+            } if failed < written => Some(
+                trusted::report_passing_new(&red_out, &baseline, baseline_ran.as_ref(), &guards)
+                    .unwrap_or_else(|| trusted::passing_new_tests(&red_input)),
+            ),
+            _ => None,
+        };
+        c.tests_written = rc.tests_written();
+        c.tests_failed = rc.tests_failed();
+        c.fail_reason = Some(rc.receipt_reason().into());
+        let after_skipped = trusted::skipped_tests(&red_out);
+        let ran_after = after_ran.clone().unwrap_or_default();
+        if let Some(note) = trusted::red_note(&rc, &red_input, &ran_after, &after_skipped) {
+            facts.notes = Some(note);
+        }
+        c.red_tests_sha256.clone_from(&inspected.red_tree_sha);
+        if facts.held_red_sha256.is_none() {
+            facts.red_tests_sha256.clone_from(&inspected.red_tree_sha);
+            if let (Some(sha), Some(files)) = (inspected.red_tree_sha.clone(), inspected.snapshot) {
+                facts.red_snapshots.clear();
+                facts
+                    .red_snapshots
+                    .push(store::RedSnapshot { sha256: sha, files });
+            }
+        }
+        facts.tests_written = rc.tests_written();
+        facts.tests_failed = rc.tests_failed();
+
+        let red_report = test_report::build_and_save(
+            root,
+            git,
+            &test_report::test_output_filename(run_id, coding::RED, step_seq),
+            red_out.full_text(),
+        );
+        facts.last_test_output = Some(red_report.clone());
+        if !red_report.trim().is_empty() {
+            docs.retain(|(k, _)| *k != DocKind::TestReport);
+            docs.push((DocKind::TestReport, red_report));
+        }
+        let has_report = docs
+            .iter()
+            .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty());
+        facts.red_refused = trusted::red_refusal(&rc, c.red_tests_sha256.is_some(), has_report)
+            .filter(|r| !(revision && coding::revision_accepts(r, c.red_tests_sha256.is_some())));
+        if let Some(refused) = &facts.red_refused {
+            let verdict = coding::red_verdict(
+                c.tests_written,
+                c.tests_failed,
+                c.fail_reason.as_deref(),
+                c.red_tests_sha256.is_some(),
+                has_report,
+            );
+            let note = [
+                coding::red_revise_note(&verdict, c),
+                trusted::refusal_note(&rc),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n\n");
+            let names = match refused {
+                trusted::RedRefusal::TestsAlreadyPass { .. } => {
+                    c.already_passing.clone().unwrap_or_default()
+                }
+                _ => rc.undeclared().to_vec(),
+            };
+            facts.red_refusals.push(store::RedRefusalRecord {
+                step_seq,
+                code: refused.code().into(),
+                note,
+                names,
+                output: tail_bytes(
+                    red_out.full_text(),
+                    store::RedRefusalRecord::MAX_OUTPUT_BYTES,
+                )
+                .into(),
+            });
+        }
+        let environment: Vec<&String> = match &rerun {
+            Some(trusted::BaselineRerun::Ran { failing }) => old_failing
+                .iter()
+                .filter(|n| failing.contains(*n))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let outcome = match &rerun {
+            Some(trusted::BaselineRerun::Ran { .. }) if rc.reason() != "old_test_broke" => {
+                "environment_failure"
+            }
+            _ => "old_test_broke",
+        };
+        let (rerun_local, rerun_codes) = match &rerun {
+            None => (Value::Null, Value::Null),
+            Some(trusted::BaselineRerun::Ran { failing }) => (
+                json!({"ran": true, "outcome": outcome, "failing": redacted_names(failing), "environmentFailure": redacted_names(environment.iter().copied())}),
+                json!({"ran": true, "outcome": outcome, "environmentFailureCount": environment.len()}),
+            ),
+            Some(trusted::BaselineRerun::Skipped { reason, detail }) => (
+                json!({"ran": false, "outcome": outcome, "skippedReason": reason, "detail": redacted(detail)}),
+                json!({"ran": false, "outcome": outcome, "skippedReason": reason}),
+            ),
+        };
+        let refused_code = facts.red_refused.as_ref().map(trusted::RedRefusal::code);
+        let reason = rc.reason();
+        let undeclared = rc.undeclared().to_vec();
+        self.record_measured(
+            run_id,
+            coding::RED,
+            step_seq,
+            &red_out,
+            root,
+            facts,
+            json!({
+                "reason": reason,
+                "refused": refused_code,
+                "redTree": tree_kind,
+                "undeclared": redacted_names(&undeclared),
+                "oldFailing": redacted_names(&old_failing),
+                "baselineRerun": rerun_local,
+            }),
+            json!({
+                "reason": reason,
+                "refused": refused_code,
+                "redTree": tree_kind,
+                "undeclaredCount": undeclared.len(),
+                "baselineRerun": rerun_codes,
+            }),
+        )?;
+
+        // When red is refused, return right away so advance_inner falls back to RED with the
+        // red refusal note and red test output intact.
+        if facts.red_refused.is_some() {
+            return Ok(());
+        }
+
+        // Red is accepted: now run the GREEN measurement on HEAD (`root`).
+        let run = self.run_test_command(work, root, facts)?;
+        facts.tests_ran = Some(run.as_ref().is_some_and(ran));
+        let head_sha = {
+            let now = red_hash(root, facts);
+            match &facts.lint_red_hash {
+                Some((linted, before)) if now.as_ref() == Some(linted) => before.clone(),
+                _ => now,
+            }
+        };
+        let c = receipt.coding.get_or_insert_with(Default::default);
+        c.head_red_tests_sha256 = head_sha;
+        if c.red_change_reason.is_some() {
+            keep_red_snapshot(git, root, facts, false);
+        }
+        if run.as_ref().is_some_and(|o| !ran(o)) {
+            facts.tests_passed = None;
+            receipt.tests_passed = None;
+            facts.last_test_output = run
+                .as_ref()
+                .map(|o| clip(o.full_text(), coding::MAX_NOTES_CHARS));
+            return Ok(());
+        }
+        let passed = match &run {
+            Some(o) => o.passed(),
+            None => receipt.tests_passed.unwrap_or(true),
+        };
+        let green_output = run
+            .as_ref()
+            .map(|o| {
+                test_report::build_and_save(
+                    root,
+                    git,
+                    &test_report::test_output_filename(run_id, stage, step_seq),
+                    o.full_text(),
+                )
+            })
+            .unwrap_or_default();
+        facts.last_test_output = Some(green_output.clone());
+        facts.tests_passed = run.is_some().then_some(passed);
+        receipt.tests_passed = Some(passed);
+        let failing_guards = match &run {
+            Some(o) if !guards.is_empty() => {
+                trusted::failing_guards(&guards, &trusted::failing_tests(o))
+            }
+            _ => Vec::new(),
+        };
+        if let Some(o) = &run {
+            self.record_measured(
+                run_id,
+                stage,
+                step_seq,
+                o,
+                root,
+                facts,
+                json!({"failingGuards": redacted_names(&failing_guards)}),
+                json!({"failingGuardCount": failing_guards.len()}),
+            )?;
+        }
+        if !failing_guards.is_empty() {
+            let note = trusted::failing_guards_note(&failing_guards);
+            facts.notes = Some(match facts.notes.take() {
+                Some(n) if !n.trim().is_empty() => format!("{n}\n\n{note}"),
+                _ => note,
+            });
+        }
+        let ok_green = passed && failing_guards.is_empty();
+        stages::set_check(
+            receipt,
+            facts,
+            stage,
+            "red_tests_pass",
+            ok_green,
+            &green_output,
+        );
+        stages::set_check(
+            receipt,
+            facts,
+            stage,
+            "behaviour_kept",
+            ok_green,
+            &green_output,
+        );
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn measure_debug(
         &self,
@@ -3191,9 +3719,10 @@ impl Workflows {
                     }
                     data.facts.retry_after_ms = None;
                     let moved = stage_id != row.stage || step_seq != row.step_seq;
-                    // Red runs again because Tamma did not accept its result: the event says why.
+                    // Red runs again (or session fell back to red) because Tamma did not accept
+                    // its result: the event says why.
                     let red_refused = (kind == Kind::Coding
-                        && row.stage == coding::RED
+                        && matches!(row.stage.as_str(), coding::RED | coding::SESSION)
                         && stage_id == coding::RED)
                         .then(|| data.facts.red_refused.as_ref().map(trusted::RedRefusal::code))
                         .flatten();
@@ -4441,6 +4970,224 @@ fn with_restored_note(brief: String, stage: &str, restore: &store::RedRestore) -
         out.push_str(&format!("\n\n> {note}\n"));
     }
     out
+}
+
+/// Which tree a one-session TDD run measures its red tests on.
+enum RedTree {
+    /// A commit `A` in `base..HEAD` whose diff from `base` touches only test or stub files.
+    CommitA { oid: String, changed: Vec<String> },
+    /// Fallback: `base` with the run's test files overlaid from the worktree.
+    Overlay { candidates: Vec<String> },
+}
+
+/// Files changed in `base..rev` (`--no-renames` so every affected path is listed plainly).
+fn changed_files_in_range(git: &tamma_git::Git, root: &Path, base: &str, rev: &str) -> Vec<String> {
+    let range = format!("{base}..{rev}");
+    let Ok(out) = git
+        .cmd(root)
+        .args(["diff", "--name-only", "-z", "--no-renames", &range])
+        .run()
+    else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_owned))
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Every file changed between `base` and the current worktree (committed in `base..HEAD` plus
+/// dirty/untracked files changed since `dirty_before`).
+fn session_changed_files(
+    git: &tamma_git::Git,
+    root: &Path,
+    base: &str,
+    dirty_before: &[(String, String)],
+) -> Vec<String> {
+    let mut files = changed_files_in_range(git, root, base, "HEAD");
+    let dirty = trusted::dirty_files(git, root);
+    files.extend(trusted::changed_between(dirty_before, &dirty));
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Whether the diff of a non-test file `path` in `base..commit` is purely a stub or module
+/// wiring (so a tests+stubs commit A can be measured directly instead of falling back to an
+/// overlay on `base`). Real implementation lines fail closed (`false`).
+fn is_stub_diff_at_commit(
+    git: &tamma_git::Git,
+    root: &Path,
+    base: &str,
+    commit: &str,
+    path: &str,
+) -> bool {
+    let range = format!("{base}..{commit}");
+    let Ok(out) = git
+        .cmd(root)
+        .args([
+            "diff",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            &range,
+            "--",
+            path,
+        ])
+        .run()
+    else {
+        return false;
+    };
+    let diff = String::from_utf8_lossy(&out.stdout);
+    let added: Vec<&str> = diff
+        .lines()
+        .filter_map(|l| l.strip_prefix('+').filter(|_| !l.starts_with("+++")))
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with("//")
+                && !l.starts_with('#')
+                && !l.starts_with("/*")
+                && !l.starts_with('*')
+                && !l.starts_with("*/")
+                && !l.starts_with("--")
+        })
+        .collect();
+    if added.is_empty() {
+        return false;
+    }
+    let is_wiring = |l: &str| {
+        (l.starts_with("pub mod ")
+            || l.starts_with("mod ")
+            || l.starts_with("pub use ")
+            || l.starts_with("use ")
+            || l.starts_with("import ")
+            || l.starts_with("from ")
+            || l.starts_with("export * from ")
+            || l.starts_with("export {")
+            || l.starts_with("package "))
+            && !l.contains("=>")
+    };
+    if added.iter().all(|l| is_wiring(l)) {
+        return true;
+    }
+    let has_stub_marker = |l: &str| {
+        l.contains("todo!(")
+            || l.contains("unimplemented!(")
+            || l.contains("NotImplementedError")
+            || l.contains("NotImplemented")
+            || l.to_ascii_lowercase().contains("not implemented")
+            || l.contains("throw new Error")
+            || l == "pass"
+            || l == "..."
+    };
+    if !added.iter().any(|l| has_stub_marker(l)) {
+        return false;
+    }
+    // Reject real executable return values or single-line non-stub bodies mixed into the file.
+    for line in &added {
+        if let Some(rest) = line.strip_prefix("return ") {
+            if !rest.trim_end_matches(';').trim().is_empty() && !has_stub_marker(line) {
+                return false;
+            }
+        }
+        if let (Some(open), Some(close)) = (line.find('{'), line.rfind('}')) {
+            if close > open && !is_wiring(line) {
+                let inside = line[open + 1..close].trim();
+                let is_type_decl = line.starts_with("struct ")
+                    || line.starts_with("pub struct ")
+                    || line.starts_with("enum ")
+                    || line.starts_with("pub enum ")
+                    || line.starts_with("interface ")
+                    || line.starts_with("export interface ")
+                    || line.starts_with("type ")
+                    || line.starts_with("export type ");
+                if !inside.is_empty() && !has_stub_marker(inside) && !is_type_decl {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Picks the red tree for a one-session TDD run: the latest commit `A` in `base..HEAD` whose
+/// diff from `base` touches at least one test file and only test or stub files; otherwise
+/// falls back to `base` with all changed files as overlay candidates (filtered to safe test
+/// paths by [`apply_test_overlay`]).
+fn pick_red_tree(
+    git: &tamma_git::Git,
+    root: &Path,
+    base: &str,
+    dirty_before: &[(String, String)],
+) -> RedTree {
+    let range = format!("{base}..HEAD");
+    if let Ok(out) = git.cmd(root).args(["rev-list", "--reverse", &range]).run() {
+        let mut best: Option<(String, Vec<String>)> = None;
+        for oid in String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let changed = changed_files_in_range(git, root, base, oid);
+            if changed.is_empty() {
+                continue;
+            }
+            let has_test = changed.iter().any(|p| trusted::is_test_path(p));
+            if !has_test {
+                continue;
+            }
+            let all_test_or_stub = changed.iter().all(|p| {
+                trusted::is_test_path(p) || is_stub_diff_at_commit(git, root, base, oid, p)
+            });
+            if all_test_or_stub {
+                best = Some((oid.to_owned(), changed));
+            }
+        }
+        if let Some((oid, changed)) = best {
+            return RedTree::CommitA { oid, changed };
+        }
+    }
+    RedTree::Overlay {
+        candidates: session_changed_files(git, root, base, dirty_before),
+    }
+}
+
+/// Stores the exact bytes of `files` from `scratch` as git blobs in `root`'s object store
+/// (never in `scratch`'s temporary object store), so [`Workflows::restore_red_tests`] can
+/// still restore them after `scratch` is removed.
+fn snapshot_files_from_scratch(
+    git: &tamma_git::Git,
+    root: &Path,
+    scratch: &Path,
+    files: &[String],
+) -> Option<Vec<(String, Option<String>)>> {
+    let mut out = Vec::new();
+    for path in files {
+        let full = trusted::contained_file(scratch, path)?;
+        if trusted::is_symlink(&full) {
+            return None;
+        }
+        let oid = if full.is_file() {
+            let bytes = std::fs::read(&full).ok()?;
+            let o = git
+                .cmd(root)
+                .args(["hash-object", "-w", "--no-filters", "--stdin"])
+                .stdin(bytes)
+                .run()
+                .ok()?;
+            Some(o.text())
+        } else {
+            None
+        };
+        out.push((path.clone(), oid));
+    }
+    Some(out)
 }
 
 /// Copies only safe, confined test files from `root` into `scratch`.

@@ -8226,6 +8226,7 @@ impl Workflows {
                 test_command: argv.map(<[String]>::to_vec),
                 lint_command: lint.cloned(),
                 base_oid: base_oid.clone(),
+                single_session: false,
             })
         };
         let run_id = match state[&key].as_str() {

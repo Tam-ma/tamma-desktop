@@ -459,6 +459,12 @@ pub struct Facts {
     pub test_command: Option<Vec<String>>,
     #[serde(default)]
     pub lint_command: Option<Vec<String>>,
+    /// Confirmed build command for deterministic `VERIFY` in one-session mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_command: Option<Vec<String>>,
+    /// Start a local coding run in one-session mode (`SESSION = "tdd"`).
+    #[serde(default)]
+    pub single_session: bool,
     #[serde(default)]
     pub is_bug: bool,
     /// The commit the run's change is measured against.
