@@ -2018,7 +2018,11 @@ impl Workflows {
             self.produce_turn(ctx, &run, &op_id, req, (&inputs, &available))?
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
-        let body = output.get("body").filter(|b| b.is_object()).cloned();
+        let body = output
+            .get("body")
+            .filter(|b| b.is_object())
+            .cloned()
+            .map(|b| crate::documents::semantic::settle_rankings(spec.document_type, b));
         let failed_now = if body.is_none() {
             failed_output_account_ids(&output)
         } else {
