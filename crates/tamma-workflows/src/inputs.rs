@@ -90,7 +90,9 @@ pub fn of_document(key: crate::documents::DocumentTypeKey) -> InputKind {
         K::Findings => InputKind::Findings,
         K::AmbiguityAssessment => InputKind::Ambiguity,
         K::Clarification => InputKind::Answers,
-        K::Plan | K::Decomposition | K::SprintPlan | K::BacklogOrdering => InputKind::Plan,
+        K::Plan | K::WorkBrief | K::Decomposition | K::SprintPlan | K::BacklogOrdering => {
+            InputKind::Plan
+        }
         K::TestSpec | K::TestPlan => InputKind::TestSpec,
         K::Design | K::UxSpec => InputKind::Design,
         K::Review => InputKind::ReviewHistory,
@@ -104,7 +106,7 @@ pub fn of_stage(stage: &str) -> Option<InputKind> {
     Some(match stage {
         "research" => InputKind::Findings,
         "ambiguity" => InputKind::Ambiguity,
-        "plan" => InputKind::Plan,
+        "plan" | "brief" => InputKind::Plan,
         "test_spec" => InputKind::TestSpec,
         "ux_design" => InputKind::Design,
         _ => return None,
@@ -153,6 +155,7 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
     match (family(workflow), key.as_str()) {
         // --- adl.issue-to-pr, adl.plan, adl.triage -------------------------------------
         ("adl", "triage") => &[Request],
+        ("adl", "brief") => &[Request, Answers, Requirements],
         ("adl", "research") => &[Request, Answers, Requirements],
         ("adl", "ambiguity") => &[Request, Answers, Requirements, Findings],
         ("adl", "plan") => &[

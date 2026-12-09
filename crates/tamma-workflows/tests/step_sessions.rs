@@ -103,6 +103,7 @@ fn every_workflow_step_starts_a_fresh_session_and_the_report_resumes_the_edits()
             role_prompt: None,
             may_ask_person: false,
             env_facts: None,
+            exclude_accounts: Vec::new(),
         })
         .unwrap();
     // The scripted reply is not a JSON report, so a report follow-up runs.

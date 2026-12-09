@@ -175,7 +175,7 @@ fn collect_planned_files(value: &Value, files: &mut Vec<String>) {
     }
 }
 
-fn plan_touches_frontend(plan: &Value) -> bool {
+pub(crate) fn plan_touches_frontend(plan: &Value) -> bool {
     let mut files = Vec::new();
     collect_planned_files(plan, &mut files);
     files.iter().any(|path| frontend_path(path))
@@ -235,7 +235,7 @@ fn manifest_ui_and_backend(root: &Path) -> (bool, bool) {
 
 /// Whether the project has anything a design brief can stand on: an interface framework in
 /// its manifest, or a file the design discovery would offer as evidence.
-fn project_has_ui(root: &Path) -> bool {
+pub(crate) fn project_has_ui(root: &Path) -> bool {
     if manifest_ui_and_backend(root).0 {
         return true;
     }
@@ -340,7 +340,10 @@ pub(crate) fn ensure_stage(
     request: &str,
     repo_path: Option<&Path>,
 ) -> DesignStep {
-    if graph.iter().any(|stage| stage.id() == STAGE_ID) {
+    if graph
+        .iter()
+        .any(|stage| stage.id() == STAGE_ID || stage.id() == crate::fast_path::STAGE_ID)
+    {
         return DesignStep::Unchanged;
     }
     // A flow with no implementation (triage, planning) never designs, so it records nothing.
@@ -791,6 +794,20 @@ fn one_line_json(value: &Value) -> String {
         .replace('\u{85}', "\\u0085")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
+}
+
+/// What the fast path's `brief` stage needs to write its `ux` part right the first time: the
+/// design stage's own rules and the same project evidence. `None` when the project has no
+/// design files or UI framework, so a project without an interface pays nothing for it.
+pub(crate) fn work_brief_context(cwd: Option<&Path>) -> Option<Vec<String>> {
+    let root = cwd?;
+    if !project_has_ui(root) && discover_project_evidence(root).is_empty() {
+        return None;
+    }
+    Some(vec![
+        format!("When the work brief needs its `ux` part, write it to these rules:\n{PROMPT}"),
+        project_context(Some(root)),
+    ])
 }
 
 pub(crate) fn project_context(cwd: Option<&Path>) -> String {

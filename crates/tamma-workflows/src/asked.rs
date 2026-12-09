@@ -1280,10 +1280,35 @@ fn about(clause: &str, item: &Item) -> Option<(bool, usize, usize)> {
     for phrase in LEAVES_OUT {
         clause = clause.replace(phrase, " ");
     }
+    // "Currencies other than USD, EUR and GBP" leaves out everything except what it names,
+    // so the words after "other than" are what is kept, not what it is about.
+    let clause = without_kept(&clause);
     let c = terms(&clause);
     let own = terms(&item.quote);
     let shared = c.intersection(&own).count();
     (shared >= 2 && shared * 5 >= c.len() * 3).then(|| (false, shared, shared * 1000 / own.len()))
+}
+
+/// Words that introduce what a left-out clause keeps: "anything other than X", "all
+/// formats except X". The rest of the clause, up to the end of its sentence, is cut.
+const KEEPS: &[&str] = &[
+    "other than ",
+    "except for ",
+    "except ",
+    "apart from ",
+    "besides ",
+    "beyond ",
+    "aside from ",
+];
+
+/// `clause` without what it says is kept (see [`KEEPS`]).
+fn without_kept(clause: &str) -> String {
+    let Some(at) = KEEPS.iter().filter_map(|k| clause.find(k)).min() else {
+        return clause.to_owned();
+    };
+    let rest = &clause[at..];
+    let end = rest.find(['.', ';', '\n']).map_or(clause.len(), |e| at + e);
+    format!("{} {}", &clause[..at], &clause[end..])
 }
 
 /// Each live item a clause of `text` (or a line of `scope_lines`, the document's own out of
@@ -1597,25 +1622,69 @@ fn invisible(c: char) -> bool {
 /// What a string shows, less its spaces and invisible characters, with curly quotes as
 /// straight ones and any arrow ("->", "=>", "⇒") as "→": two strings with the same skeleton
 /// read the same at a glance, though they differ character for character.
+#[cfg(test)]
 fn skeleton(text: &str) -> Vec<char> {
-    let mut out: Vec<char> = Vec::new();
+    marked(text).into_iter().map(|m| m.c).collect()
+}
+
+/// One character of a [`skeleton`], with what stood between it and the one before.
+#[derive(Clone, Copy)]
+struct Mark {
+    c: char,
+    /// Spaces or invisible characters came before it.
+    gap: bool,
+    /// Only plain spaces came before it, between a letter and a letter or digit: a word break.
+    word_break: bool,
+}
+
+/// The [`skeleton`] of `text`, each character marked with the gap before it.
+fn marked(text: &str) -> Vec<Mark> {
+    let mut out: Vec<Mark> = Vec::new();
+    let (mut gap, mut plain) = (false, true);
     for c in text.chars() {
         if c.is_whitespace() || invisible(c) {
+            gap = true;
+            plain &= c == ' ';
             continue;
         }
-        let c = match c {
+        // A space inside a number ("1 300") still changes it.
+        let word_break = gap
+            && plain
+            && c.is_alphanumeric()
+            && out.last().is_some_and(|m| {
+                m.c.is_alphanumeric() && (m.c.is_alphabetic() || c.is_alphabetic())
+            });
+        let mut mark = Mark { c, gap, word_break };
+        mark.c = match c {
             '“' | '”' => '"',
             '‘' | '’' => '\'',
             '⇒' | '➔' | '⟶' | '⇨' | '➜' => '→',
-            '>' if matches!(out.last(), Some('-' | '=')) => {
-                out.pop();
+            '>' if matches!(out.last(), Some(m) if matches!(m.c, '-' | '=')) => {
+                let dash = out.pop().expect("checked above");
+                mark.gap = dash.gap;
+                mark.word_break = false;
                 '→'
             }
             c => c,
         };
-        out.push(c);
+        out.push(mark);
+        (gap, plain) = (false, true);
     }
     out
+}
+
+/// Whether a run of `have` reads as `want`. A plain space next to a letter, between two
+/// letters or digits, where `want` has none is a word break, not the string written with a space: "a 1,300-cell
+/// chain" does not write "A1" as "A 1".
+fn reads_as(want: &[Mark], have: &[Mark]) -> bool {
+    !want.is_empty()
+        && have.len() >= want.len()
+        && have.windows(want.len()).any(|w| {
+            w.iter()
+                .zip(want)
+                .enumerate()
+                .all(|(k, (h, x))| h.c == x.c && (k == 0 || !h.word_break || x.gap))
+        })
 }
 
 /// A currency or unit sign written next to a number: "50.00 €" and "€50.00" are the same
@@ -1666,17 +1735,8 @@ fn signs_first(text: &str) -> String {
 /// written exactly it is not looked at again.
 fn changed_form(exact: &str, line: &str) -> bool {
     let line = line.replace(exact, "\u{1}");
-    let want = skeleton(exact);
-    let have = skeleton(&line);
-    if want.is_empty() || have.len() < want.len() {
-        return false;
-    }
-    let want_signs = skeleton(&signs_first(exact));
-    let have_signs = skeleton(&signs_first(&line));
-    have.windows(want.len()).any(|w| w == want.as_slice())
-        || have_signs
-            .windows(want_signs.len())
-            .any(|w| w == want_signs.as_slice())
+    reads_as(&marked(exact), &marked(&line))
+        || reads_as(&marked(&signs_first(exact)), &marked(&signs_first(&line)))
 }
 
 /// Words that name a symbol: a sentence about "the arrow" is about "→".
@@ -1915,6 +1975,11 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         }
         found = true;
         let start = ends.iter().rev().find(|&&e| e <= at).copied().unwrap_or(0);
+        // A string given as an example ("a formula that shows text (for example ="Name")") is
+        // one of many that would do: no output word makes it the one to show.
+        if given_as_example(&text[start..at]) {
+            continue;
+        }
         let stop = ends
             .iter()
             .find(|&&e| e > end)
@@ -1974,12 +2039,46 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // the string: after it, "log" in "their `deploy:local` log" names a thing. An output
         // word after the string that the string does ("`npm run calc` must keep showing the
         // same value") shows something else: the string is what shows it, not what is shown.
+        // A command the person runs ("every line `npm run calc` prints") is what prints, not
+        // what is printed, unless the output word after it is passive ("`npm test` is shown").
         let after = lower_words(&text[end..to]);
-        if asks_output(&before, true) || (asks_output(&after, false) && !shows_another(&after)) {
+        if asks_output(&before, true)
+            || (asks_output(&after, false)
+                && !shows_another(&after)
+                && (!is_command(exact) || output_is_passive(&after)))
+        {
             return true;
         }
     }
     !found
+}
+
+/// Whether `exact` is a command a person runs: a known runner, then at least one argument
+/// ("npm run calc", "npx vitest run", "cargo test").
+fn is_command(exact: &str) -> bool {
+    const RUNNERS: &[&str] = &[
+        "npm", "npx", "pnpm", "yarn", "node", "bun", "deno", "cargo", "python", "python3", "go",
+        "make", "dotnet", "mvn", "gradle", "bundle", "rake",
+    ];
+    let mut words = exact.split_whitespace();
+    words.next().is_some_and(|w| RUNNERS.contains(&w)) && words.next().is_some()
+}
+
+/// Whether the first output word in `after` is passive ("is shown", "gets printed").
+fn output_is_passive(after: &[String]) -> bool {
+    const BE: &[&str] = &[
+        "is", "are", "be", "been", "being", "was", "were", "get", "gets", "got", "gotten",
+    ];
+    let Some(at) = after.iter().position(|w| output_word(w)) else {
+        return false;
+    };
+    let verb = after[at].as_str();
+    verb.ends_with("ed")
+        || verb.ends_with("wn")
+        || (!verb.ends_with("ing")
+            && after[at.saturating_sub(2)..at]
+                .iter()
+                .any(|w| BE.contains(&w.as_str())))
 }
 
 /// Whether `head` (a sentence up to a quoted string) gives the string as an example: its last
@@ -2764,6 +2863,45 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_space_between_words_is_a_word_break_not_a_changed_string() {
+        // The gridcalc test plan: the article "A" before "1,300" is not the cell "A1".
+        let line = "A 1,300-cell chain covering every cell in columns A to Z and rows 1 to 50.";
+        assert!(!changed_form("A1", line));
+        assert!(!changed_form(
+            "Grandtotal",
+            "the grand total is Grand total"
+        ));
+        // Spaces that are not plain, or around symbols, still change the string.
+        assert!(changed_form("A1", "cell A\u{00A0}1"));
+        assert!(changed_form("A1", "cell A\u{200B}1"));
+        assert!(changed_form("Sort A→Z", "Sort A → Z"));
+        assert!(changed_form("€50.00 → $54.25", "€50.00→$54.25"));
+        // A space the string has, dropped or doubled, is still a change.
+        assert!(changed_form("Grand total", "Grandtotal"));
+        assert!(changed_form("Grand total", "Grand  total"));
+        assert!(changed_form("Grand total", "Grand\u{00A0}total"));
+        assert!(changed_form("room 12 → 14", "room 12 → 1 4"));
+        assert!(changed_form("1300", "a 1 300-cell chain"));
+    }
+
+    #[test]
+    fn leaving_out_everything_other_than_the_asked_choices_does_not_drop_them() {
+        // tabby-currency, local run i11t: the requirements put "Currencies other than USD,
+        // EUR and GBP" out of scope, and Tamma asked the person to drop the currency choice.
+        let l = build(&[message(
+            "m1",
+            "## Goals\n- `currency`: `\"USD\"`, `\"EUR\"` or `\"GBP\"`. The default is `\"USD\"`.\n",
+        )]);
+        let kept = vec!["Currencies other than USD, EUR and GBP".to_owned()];
+        assert!(contradictions(&l, "", &kept).is_empty());
+        let except = vec!["Any currency except USD, EUR or GBP.".to_owned()];
+        assert!(contradictions(&l, "", &except).is_empty());
+        // Leaving the named choices out is still caught.
+        let dropped = vec!["The EUR and GBP currency choices are out of scope.".to_owned()];
+        assert_eq!(contradictions(&l, "", &dropped).len(), 1);
+    }
+
+    #[test]
     fn a_message_with_a_list_gives_its_list_items_and_prose_and_skips_questions() {
         let l = build(&[message(
             "m1",
@@ -3368,6 +3506,72 @@ mod tests {
     /// no correct change does, and the run looped on `exact_strings` for over two hours. The
     /// formula text a criterion says a cell reads ("=SUM(A1:A4)") is still asked; the error it
     /// says is not shown ("#CYCLE!") is not.
+    /// gridcalc run 8: AC-19 says "every line `npm run calc` prints matches the value the page
+    /// shows". The command is what prints; the done check asked for it as a string to show,
+    /// and a whole coding round plus a second review (about 7 minutes) added a test for it.
+    /// Gridcalc run 9: AC-16 says A1 "holds a formula that shows text (for example ="Name")".
+    /// "Name" is sample data, not text the program shows; no change to the program could prove
+    /// it, so the done check failed twice and escalated.
+    #[test]
+    fn a_string_given_as_an_example_is_not_a_string_to_show() {
+        let doc = "## Acceptance criteria\n- AC-16: Given the selection is A1:B5. A1 holds a formula that shows text (for example =\"Name\") and B1 is blank, and A2:B5 holds a number, when the user sorts, then row 1 counts as a header and stays in place, because the header test uses the values the cells show.\n";
+        let asked = exact_to_show(&build(&[]), Some(doc));
+        assert!(!asked.iter().any(|(s, _)| s == "Name"), "{asked:?}");
+        for text in [
+            "Show a greeting, for example `Hello`.",
+            "The page shows a label such as `Saved`.",
+        ] {
+            assert!(
+                exact_to_show(&build(&[message("m1", text)]), None).is_empty(),
+                "{text}"
+            );
+        }
+        let got: Vec<String> = exact_to_show(
+            &build(&[message("m1", "Show `Hello` under the title.")]),
+            None,
+        )
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+        assert_eq!(got, ["Hello"]);
+    }
+
+    #[test]
+    fn a_command_that_prints_before_its_object_is_not_a_string_to_show() {
+        let doc = "## Acceptance criteria\n- AC-19: Given A sheet has just been sorted on the page, when The page is reloaded, and the sheet is exported and run through `npm run calc -- sheet.json`, then The reloaded page shows the sorted sheet, localStorage gridcalc:sheet holds the sorted raw inputs, and every line `npm run calc` prints matches the value the page shows for that cell.\n";
+        let asked = exact_to_show(&build(&[]), Some(doc));
+        assert!(
+            !asked.iter().any(|(s, _)| s.starts_with("npm run calc")),
+            "{asked:?}"
+        );
+        // A command the text asks to be shown is still asked.
+        for (text, exact) in [
+            ("`npm test` is shown in the help.", "npm test"),
+            (
+                "The usage line says `npm run calc -- <sheet.json>`.",
+                "npm run calc -- <sheet.json>",
+            ),
+            ("The help prints `npm run calc` exactly.", "npm run calc"),
+        ] {
+            let got: Vec<String> = exact_to_show(&build(&[message("m1", text)]), None)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+            assert_eq!(got, [exact], "{text}");
+        }
+        // A plain word still shows: only a command does the printing.
+        let got: Vec<String> = exact_to_show(
+            &build(&[message("m1", "Every row `Saved` prints is green.")]),
+            None,
+        )
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+        assert_eq!(got, ["Saved"]);
+        assert!(is_command("npm run calc") && is_command("cargo test"));
+        assert!(!is_command("npm") && !is_command("Saved") && !is_command("Sort A→Z"));
+    }
+
     #[test]
     fn a_command_that_shows_a_value_is_not_a_string_to_show() {
         const TICKET: &str = "# GRID-112: Sort for lists, plus two bugs users reported\n\n## Bugs reported (symptoms from support)\n1. \"My totals sometimes show an old number, or 0, right after I change a value. Clicking around or reloading sometimes fixes it and sometimes doesn't, and `npm run calc` on the exported file can show yet another number.\" Seen most on sheets where people built the list bottom-up or put the total above the list.\n2. \"When I delete the last item of a list, the total under it turns into #CYCLE!. Deleting an item in the middle is fine.\" Same with deleting the last column of a range.\n\n## Constraints\n- Follow CONTRIBUTING.md and SPEC.md. No third-party packages, no build step, npm scripts unchanged.\n- The page and `npm run calc` must keep showing the same value for the same sheet.\n- One Undo puts the sheet back exactly as it was (formulas included); Redo sorts again; the sorted sheet survives a reload and `npm run calc` agrees with the page.\n";

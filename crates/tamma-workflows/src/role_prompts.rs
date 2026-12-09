@@ -47,7 +47,7 @@ pub const STAGE_PROMPTS: &[StagePrompt] = &[
 /// contract alone.
 pub fn canonical_stage(stage_id: &str) -> Option<&'static str> {
     Some(match stage_id {
-        "plan" => "plan",
+        "plan" | "brief" => "plan",
         "implement" => "implement",
         "test" | "test_spec" => "test",
         "review" | "diff_review" => "review",
@@ -966,6 +966,7 @@ mod tests {
     #[test]
     fn every_stage_names_one_prompt() {
         for (stage, role, action) in [
+            ("brief", "architect", "plan-system-design"),
             ("plan", "architect", "plan-system-design"),
             ("test_spec", "tester", "write-tests"),
             ("diff_review", "senior_developer", "code-review"),

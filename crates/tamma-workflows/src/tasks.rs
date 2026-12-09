@@ -479,13 +479,12 @@ fn help_options(subject: &Value) -> Value {
     Value::Array(out)
 }
 
-/// The response ids (`accept`, `request_revision`, `reject`, …) the card for `task` offers, as
-/// `task.inbox` lists it: the same options Desktop's card shows, for clients that answer
-/// without Desktop (`tamma unattended approvals`).
-pub fn offered_responses(task: &Value) -> Vec<String> {
+/// The options a waiting task's card offers, as Desktop shows them: each with its `id`,
+/// `label` and whether it is `recommended`.
+pub fn offered_options(task: &Value) -> Value {
     let kind = task["kind"].as_str().unwrap_or_default();
     let subject = &task["subject"];
-    let options = if kind == crate::orc::agent::HELP_GATE {
+    if kind == crate::orc::agent::HELP_GATE {
         help_options(subject)
     } else {
         let escalated = kind == "escalation" || subject.get("escalated_from").is_some();
@@ -496,8 +495,14 @@ pub fn offered_responses(task: &Value) -> Vec<String> {
             task["summary"].as_str().unwrap_or_default(),
             task["reason"].as_str().unwrap_or_default(),
         )
-    };
-    options
+    }
+}
+
+/// The response ids (`accept`, `request_revision`, `reject`, …) the card for `task` offers, as
+/// `task.inbox` lists it: the same options Desktop's card shows, for clients that answer
+/// without Desktop (`tamma unattended approvals`).
+pub fn offered_responses(task: &Value) -> Vec<String> {
+    offered_options(task)
         .as_array()
         .into_iter()
         .flatten()
@@ -773,10 +778,11 @@ pub const LAWH_PRINCIPAL: &str = "tammad.lawh";
 
 /// The task kinds a caller without Tamma Desktop's session (the benchmark kit's `tamma
 /// unattended approvals`) may answer: workflow gates (push, pull request, merge and other
-/// actions), acceptance, questions and escalations. Anything else, including an automation
-/// level request (`governance_change`), a peer message (`peer_message`) and any kind added
-/// later, stays Desktop's. The kit lists only these, so what it shows and what it may answer
-/// cannot drift apart.
+/// actions), acceptance, questions, escalations and "Drop part of your request?" (the kit's
+/// person is the one who asked; an agent still cannot answer it, see `asked::check_answer`).
+/// Anything else, including an automation level request (`governance_change`), a peer
+/// message (`peer_message`) and any kind added later, stays Desktop's. The kit lists only
+/// these, so what it shows and what it may answer cannot drift apart.
 pub const ANSWERABLE_WITHOUT_DESKTOP: &[&str] = &[
     "action",
     "acceptance",
@@ -785,6 +791,7 @@ pub const ANSWERABLE_WITHOUT_DESKTOP: &[&str] = &[
     crate::orc::agent::HELP_GATE,
     REVIEWER_TASK,
     crate::test_command::KIND,
+    crate::asked::TASK_KIND,
 ];
 
 impl Workflows {

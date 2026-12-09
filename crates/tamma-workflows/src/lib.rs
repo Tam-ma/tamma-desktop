@@ -39,6 +39,7 @@ pub mod events;
 pub mod evidence;
 pub(crate) mod exact_proof;
 pub(crate) mod expected_literal;
+pub mod fast_path;
 pub mod git_commit_push;
 pub mod governance;
 pub mod governance_labels;

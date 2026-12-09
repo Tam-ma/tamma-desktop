@@ -742,6 +742,16 @@ fn prose() -> Shape {
     ])
 }
 
+fn work_brief() -> Shape {
+    obj(vec![
+        req("findings", findings()),
+        req("ambiguity", ambiguity_assessment()),
+        req("plan", plan()),
+        req("testSpec", test_spec()),
+        opt("ux", ux_spec()),
+    ])
+}
+
 /// The body schema of `key`.
 pub fn body_shape(key: DocumentTypeKey) -> &'static Shape {
     static SHAPES: LazyLock<Vec<Shape>> = LazyLock::new(|| {
@@ -765,6 +775,7 @@ pub fn body_shape(key: DocumentTypeKey) -> &'static Shape {
                 DocumentTypeKey::ThreatModel => threat_model(),
                 DocumentTypeKey::UxSpec => ux_spec(),
                 DocumentTypeKey::Prose => prose(),
+                DocumentTypeKey::WorkBrief => work_brief(),
             })
             .collect()
     });
@@ -817,5 +828,42 @@ mod tests {
         }
         assert!(CRITERION_ID_RE.is_match("AC-12"));
         assert!(!CRITERION_ID_RE.is_match("AC-0"));
+    }
+
+    #[test]
+    fn work_brief_nests_the_existing_per_part_shapes() {
+        let Shape::Obj(fields) = body_shape(DocumentTypeKey::WorkBrief) else {
+            panic!("work_brief must be an object shape");
+        };
+        let names: Vec<(&str, bool)> = fields.iter().map(|f| (f.name, f.required)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("findings", true),
+                ("ambiguity", true),
+                ("plan", true),
+                ("testSpec", true),
+                ("ux", false),
+            ]
+        );
+        let expected: &[(&str, DocumentTypeKey)] = &[
+            ("findings", DocumentTypeKey::Findings),
+            ("ambiguity", DocumentTypeKey::AmbiguityAssessment),
+            ("plan", DocumentTypeKey::Plan),
+            ("testSpec", DocumentTypeKey::TestSpec),
+            ("ux", DocumentTypeKey::UxSpec),
+        ];
+        for (name, key) in expected {
+            let field = fields
+                .iter()
+                .find(|f| f.name == *name)
+                .unwrap_or_else(|| panic!("missing field {name}"));
+            let nested = format!("{:?}", field.shape);
+            let standalone = format!("{:?}", body_shape(*key));
+            assert_eq!(
+                nested, standalone,
+                "work_brief.{name} shape diverged from {key:?}"
+            );
+        }
     }
 }

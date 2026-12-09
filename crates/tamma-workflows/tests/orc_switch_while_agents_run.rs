@@ -170,6 +170,7 @@ fn plan_step() -> AgentRequest {
         role_prompt: None,
         may_ask_person: false,
         env_facts: None,
+        exclude_accounts: Vec::new(),
     }
 }
 

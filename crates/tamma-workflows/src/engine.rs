@@ -1595,8 +1595,113 @@ pub fn work_request_text(params: &Value) -> String {
         .join("\n")
 }
 
+/// Splits an accepted `WorkBrief` document into its separate per-stage accepted documents
+/// (`research`, `ambiguity`, `plan`, `test_spec`, and optionally `ux_design`) and populates
+/// `outputs["ux_design"]` with either the grounded artifact or the non-UI skip record so every
+/// downstream reader works unchanged.
+fn split_work_brief(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    brief_doc_id: &str,
+    accepted: &mut BTreeMap<String, String>,
+    outputs: &mut Map<String, Value>,
+    now: &str,
+) -> Result<()> {
+    let brief_doc = require_document(tx, brief_doc_id)?;
+    let body = &brief_doc.envelope.body;
+
+    let mut record_part =
+        |stage_key: &str, doc_type: DocumentTypeKey, part_body: Value| -> Result<String> {
+            let lineage_id = format!("lin-{}-{stage_key}", wf.workflow_id);
+            let revision = crate::docs::next_revision(tx, &lineage_id)?;
+            let new_doc = crate::documents::NewDocument {
+                document_type: doc_type,
+                body: part_body,
+                workflow_id: wf.workflow_id.clone(),
+                issue_id: wf.issue_id.clone(),
+                repo_id: brief_doc.envelope.repo_id.clone(),
+                producer: brief_doc.envelope.producer.clone(),
+                input_ids: vec![brief_doc.envelope.document_id.clone()],
+            };
+            let env = crate::documents::mint_envelope(
+                &new_doc,
+                new_id(),
+                lineage_id,
+                revision,
+                now.to_owned(),
+            );
+            crate::docs::insert_document(
+                tx,
+                &env,
+                &wf.issue_id,
+                &wf.correlation_id,
+                crate::documents::DocumentState::Validated,
+                None,
+                now,
+            )?;
+            crate::docs::set_state(
+                tx,
+                &env.document_id,
+                crate::documents::DocumentState::Accepted,
+                "split_from_work_brief",
+                Some("accepted"),
+                now,
+            )?;
+            emit_doc(
+                tx,
+                "DOCUMENT.ACCEPT.RECORDED",
+                &env,
+                crate::documents::DocumentState::Accepted,
+                json!({
+                    "split_from": brief_doc.envelope.document_id,
+                    "stage_id": stage_key,
+                }),
+            )?;
+            accepted.insert(stage_key.to_owned(), env.document_id.clone());
+            Ok(env.document_id)
+        };
+
+    for (stage_key, doc_type, field) in [
+        ("research", DocumentTypeKey::Findings, "findings"),
+        (
+            "ambiguity",
+            DocumentTypeKey::AmbiguityAssessment,
+            "ambiguity",
+        ),
+        ("plan", DocumentTypeKey::Plan, "plan"),
+        ("test_spec", DocumentTypeKey::TestSpec, "testSpec"),
+    ] {
+        if let Some(part) = body.get(field) {
+            record_part(stage_key, doc_type, part.clone())?;
+        }
+    }
+
+    if let Some(ux) = body.get("ux").filter(|v| v.is_object()) {
+        let ux_doc_id = record_part(
+            crate::ux_design::STAGE_ID,
+            DocumentTypeKey::UxSpec,
+            ux.clone(),
+        )?;
+        outputs.insert(
+            crate::ux_design::STAGE_ID.into(),
+            crate::ux_design::artifact(&ux_doc_id, ux),
+        );
+    } else {
+        outputs.insert(
+            crate::ux_design::STAGE_ID.into(),
+            json!({
+                "not_applicable": true,
+                "reason": "The accepted work brief touches no interface files, so no design brief is needed.",
+            }),
+        );
+    }
+
+    Ok(())
+}
+
 pub(crate) fn stage_title(stage_id: &str) -> &str {
     match stage_id {
+        "brief" => "Work brief",
         "research" => "Research",
         "ambiguity" => "Clarity check",
         "plan" => "Plan",
@@ -1940,7 +2045,7 @@ pub(crate) fn emit_resumed_event(
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StartParams {
+pub(crate) struct StartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context: Option<tamma_providers::handoff::SuppliedContext>,
     definition_id: String,
@@ -1967,13 +2072,13 @@ struct StartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     visual_verify: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    brief: Option<String>,
+    pub(crate) brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dry_run: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    input: Option<Value>,
+    pub(crate) input: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2190,6 +2295,12 @@ impl Workflows {
             repo_path.as_deref(),
         )
         .skip_record();
+        let fast_path_active = if self.cfg.fast_path || crate::fast_path::explicit_small(&p) {
+            crate::fast_path::apply(&mut stages, &p, repo_path.as_deref())
+        } else {
+            false
+        };
+        let design_skip = if fast_path_active { None } else { design_skip };
         // Every stage with a review cap says who settles it; a run never starts without.
         for stage in &stages {
             require_stage_settle_declared(stage)?;
@@ -2347,6 +2458,9 @@ impl Workflows {
             });
             if let Some(context) = &p.context {
                 params["supplied_context"] = json!(context);
+            }
+            if fast_path_active {
+                params["fast_path"] = json!(true);
             }
             let initial_status = if requirements_run.is_some() { "waiting" } else { "running" };
             tx.execute(
@@ -4987,6 +5101,18 @@ impl Workflows {
                         if let Some(note) = snapshot_note.take() {
                             ctx.brief_extra.push(note);
                         }
+                    } else if spec.stage_id == crate::fast_path::STAGE_ID
+                        || spec.document_type == DocumentTypeKey::WorkBrief
+                    {
+                        // The fast path's brief writes the design too: give it what the design
+                        // stage gets (design rules, project evidence, and Juice design context),
+                        // only when the project has an interface / design files.
+                        if let Some(extra) =
+                            crate::ux_design::work_brief_context(ctx.cwd.as_deref())
+                        {
+                            ctx.brief_extra.extend(extra);
+                            ctx.brief_extra.extend(self.design_context(&ctx.project_id));
+                        }
                     }
                     let outcome = self.run_stage(&ctx, &spec)?;
                     match (review_of, outcome) {
@@ -5069,7 +5195,12 @@ impl Workflows {
                     }
                     let mut graph = cur.graph.clone();
                     let mut design = crate::ux_design::DesignStep::Unchanged;
-                    if stage.id() == "plan" {
+                    let mut outputs = cur.outputs.clone();
+                    if stage.id() == "brief" {
+                        if let Some(id) = &document_id {
+                            split_work_brief(tx, &cur, id, &mut accepted, &mut outputs, &now)?;
+                        }
+                    } else if stage.id() == "plan" {
                         if let Some(id) = &document_id {
                             let plan = require_document(tx, id)?.envelope.body;
                             let request = [
@@ -5088,7 +5219,6 @@ impl Workflows {
                             );
                         }
                     }
-                    let mut outputs = cur.outputs.clone();
                     if design == crate::ux_design::DesignStep::Inserted {
                         // The accepted plan names interface files: an earlier skip no longer holds.
                         outputs.remove(crate::ux_design::STAGE_ID);
@@ -6315,12 +6445,14 @@ impl Workflows {
             answers.push(text);
             manifest.push((InputKind::Answers, "answers:prior-stage-decisions".into()));
         }
-        if let Some(c) =
-            self.stage_clarifications(&wf.workflow_id, "ambiguity", source_generation(wf))?
-        {
-            if let Some(text) = crate::lifecycle::clarifications_text(&c) {
-                answers.push(text);
-                manifest.push((InputKind::Answers, "answers:ambiguity".to_owned()));
+        for stage_id in ["ambiguity", "brief"] {
+            if let Some(c) =
+                self.stage_clarifications(&wf.workflow_id, stage_id, source_generation(wf))?
+            {
+                if let Some(text) = crate::lifecycle::clarifications_text(&c) {
+                    answers.push(text);
+                    manifest.push((InputKind::Answers, format!("answers:{stage_id}")));
+                }
             }
         }
         let approved = self.read(|c| crate::requirements::driver::approved_requirements(c, wf))?;
@@ -6566,11 +6698,18 @@ impl Workflows {
         if !request_lines(&wf.params).is_empty() {
             out.insert(InputKind::Request);
         }
-        let clarified = self
-            .stage_clarifications(&wf.workflow_id, "ambiguity", source_generation(wf))?
-            .as_ref()
-            .and_then(crate::lifecycle::clarifications_text)
-            .is_some();
+        let mut clarified = false;
+        for stage_id in ["ambiguity", "brief"] {
+            if self
+                .stage_clarifications(&wf.workflow_id, stage_id, source_generation(wf))?
+                .as_ref()
+                .and_then(crate::lifecycle::clarifications_text)
+                .is_some()
+            {
+                clarified = true;
+                break;
+            }
+        }
         let approved = self.read(|c| crate::requirements::driver::approved_requirements(c, wf))?;
         let settled = !self
             .read(|c| crate::open_points::settled(c, &wf.workflow_id))?

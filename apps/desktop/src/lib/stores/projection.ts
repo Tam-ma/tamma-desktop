@@ -409,6 +409,7 @@ export function plainStageTitle(title: string | null): string | null {
 }
 
 const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
+  brief: { title: "Work brief", agent: "planner" },
   research: { title: "Research", agent: "researcher" },
   ambiguity: { title: "Clarity check", agent: "analyst" },
   plan: { title: "Plan", agent: "planner" },
