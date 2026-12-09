@@ -2925,3 +2925,271 @@ fn every_acp_tool_kind_names_a_tool_with_an_action() {
         assert_eq!(*unknown, name.starts_with("other"), "{name}: {seen:?}");
     }
 }
+
+/// Recorded `agy acp` 1.5.26/1.5.27 wire sequence: when Tamma denies a `run_command` tool call
+/// (`session/request_permission` -> `reject_once`), `agy` cancels its active cascade, emits a
+/// `tool_call_update` with `status: "failed"`, and immediately returns `stopReason: "end_turn"`
+/// with zero `agent_message_chunk`s (`output == ""`). The ACP driver sends a bounded follow-up
+/// `session/prompt` in the same session so `agy` finishes answering and the full JSON review text
+/// is collected.
+#[test]
+fn recorded_agy_acp_session_recovers_full_answer_after_tool_denial_cascade_cancel() {
+    let f = fixture("antigravity", json!({}));
+    let review_json = json!({
+        "subject": {"kind": "diff", "id": "wt-1", "revision": "abc123"},
+        "verdict": "approve",
+        "summary": "All requested behavior and tests are verified.",
+        "issues": []
+    })
+    .to_string();
+    let reply_part_1 = review_json[..review_json.len() / 2].to_owned();
+    let reply_part_2 = review_json[review_json.len() / 2..].to_owned();
+
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        acp_handshake(
+            &a,
+            json!({
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.27"},
+                "agentCapabilities": {"loadSession": true}
+            }),
+        );
+        let new = a.expect("session/new");
+        a.reply(
+            &new,
+            json!({
+                "sessionId": "agy-session-1",
+                "models": {
+                    "availableModels": [
+                        {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}
+                    ]
+                }
+            }),
+        );
+        let p1 = a.expect("session/prompt");
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "agy-session-1",
+                "update": {"sessionUpdate": "usage_update", "used": 0, "size": 1048576}
+            }),
+        );
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "agy-session-1",
+                "update": {"sessionUpdate": "session_info_update", "title": "Diff Review"}
+            }),
+        );
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "agy-session-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_1",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "title": "ls -la /outside/evidence",
+                    "rawInput": {
+                        "CommandLine": "ls -la /outside/evidence",
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": "List evidence directory"
+                    }
+                }
+            }),
+        );
+        a.request(
+            1,
+            "session/request_permission",
+            json!({
+                "sessionId": "agy-session-1",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_1",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "status": "pending",
+                    "title": "ls -la /outside/evidence",
+                    "rawInput": {
+                        "CommandLine": "ls -la /outside/evidence",
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": "List evidence directory"
+                    }
+                },
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                ]
+            }),
+        );
+        let perm_reply = a.recv();
+        assert_eq!(perm_reply["id"], 1);
+        assert_eq!(perm_reply["result"]["outcome"]["optionId"], "deny");
+
+        // Exact agy behavior after reject_once: tool fails, cascade cancels, end_turn with NO text.
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "agy-session-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_1",
+                    "status": "failed",
+                    "kind": "execute",
+                    "rawOutput": "permission check failed: user denied permission to run command"
+                }
+            }),
+        );
+        a.reply(
+            &p1,
+            json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 39340,
+                    "outputTokens": 812,
+                    "cachedReadTokens": 0,
+                    "cachedWriteTokens": 0,
+                    "thoughtTokens": 489
+                }
+            }),
+        );
+
+        // AcpDriver must send a continuation prompt on the same session so agy emits the answer.
+        let p2 = a.expect("session/prompt");
+        assert_eq!(p2["params"]["sessionId"], "agy-session-1");
+        let follow_text = p2["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            follow_text.contains("tool call was denied"),
+            "continuation prompt should explain the denial: {follow_text}"
+        );
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "agy-session-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply_part_1}
+                }
+            }),
+        );
+        a.notify(
+            "session/update",
+            json!({
+                "sessionId": "agy-session-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply_part_2}
+                }
+            }),
+        );
+        a.reply(
+            &p2,
+            json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 1200,
+                    "outputTokens": 140,
+                    "cachedReadTokens": 0,
+                    "cachedWriteTokens": 0,
+                    "thoughtTokens": 30
+                }
+            }),
+        );
+        a.wait_eof();
+    })]);
+
+    let sink = Arc::new(CollectingSink::new());
+    let exec = TurnExecutionContext::new(sink.clone()).with_approvals(Arc::new(FnApprovals(
+        |_: &ApprovalRequest| ApprovalDecision::deny("outside worktree"),
+    )));
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let outcome = driver
+        .run_turn_streaming(
+            &f.ctx,
+            &turn("", "Review the diff and reply with JSON."),
+            &exec,
+        )
+        .unwrap();
+    drop(driver);
+    launcher.join();
+
+    assert_eq!(outcome.output, review_json);
+    assert_eq!(outcome.usage.input_tokens, 40540);
+    assert_eq!(outcome.usage.output_tokens, 952);
+    assert_eq!(outcome.usage.reasoning_tokens, 519);
+    let streamed_text: String = sink
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            TurnEvent::TextDelta { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed_text, review_json);
+}
+
+/// Even if an `agy` session keeps getting denied on follow-up prompts, continuation is strictly
+/// bounded so a turn never loops forever.
+#[test]
+fn recorded_agy_acp_denial_continuation_is_strictly_bounded() {
+    let f = fixture("antigravity", json!({}));
+    let prompt_count = Arc::new(AtomicUsize::new(0));
+    let seen_prompts = prompt_count.clone();
+
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "agy-loop"}));
+        // Initial prompt + at most 2 bounded continuations = 3 prompts total.
+        for i in 1..=3u64 {
+            let p = a.expect("session/prompt");
+            seen_prompts.fetch_add(1, Ordering::SeqCst);
+            let call_id = format!("call_{i}");
+            a.request(
+                i,
+                "session/request_permission",
+                json!({
+                    "sessionId": "agy-loop",
+                    "toolCall": {
+                        "toolCallId": call_id,
+                        "kind": "execute",
+                        "title": "ls /outside",
+                        "rawInput": {"CommandLine": "ls /outside"}
+                    },
+                    "options": [{"optionId": "deny", "kind": "reject_once"}]
+                }),
+            );
+            assert_eq!(a.recv()["id"], i);
+            a.notify(
+                "session/update",
+                json!({
+                    "sessionId": "agy-loop",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": call_id,
+                        "status": "failed",
+                        "rawOutput": "user denied permission"
+                    }
+                }),
+            );
+            a.reply(&p, json!({"stopReason": "end_turn"}));
+        }
+        a.wait_eof();
+    })]);
+
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_approvals(Arc::new(
+        FnApprovals(|_: &ApprovalRequest| ApprovalDecision::deny("refused")),
+    ));
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let outcome = driver
+        .run_turn_streaming(&f.ctx, &turn("", "Review the diff."), &exec)
+        .unwrap();
+    drop(driver);
+    launcher.join();
+
+    assert_eq!(prompt_count.load(Ordering::SeqCst), 3);
+    assert!(outcome.output.is_empty());
+}

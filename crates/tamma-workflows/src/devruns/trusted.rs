@@ -1519,6 +1519,17 @@ fn complete(names: Option<&BTreeSet<String>>, failed: Option<u32>) -> Option<&BT
     }
 }
 
+/// Whether a failing test's name is a test file's path, as a runner names a file that failed
+/// to load ("test/sort.test.js").
+fn is_test_file_path(name: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".py", ".rb",
+    ];
+    !name.chars().any(char::is_whitespace)
+        && (name.contains('/') || name.contains('\\'))
+        && EXTENSIONS.iter().any(|e| name.ends_with(e))
+}
+
 pub fn red_counts(inp: &RedInput) -> RedCounts {
     let (baseline, after) = (inp.baseline, inp.after);
     let none = RedCounts::Unread;
@@ -1554,6 +1565,10 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
         let from_reports = [inp.baseline, inp.after]
             .iter()
             .all(|c| c.source.as_deref() == Some(runner_report::REPORT));
+        // A test file red added that cannot load because the code it imports is not written
+        // yet: the runner names the file as one failing test ("✖ test/sort.test.js"). That is
+        // red failing for the right reason, not an old test it broke.
+        let cannot_load = after.missing_code && inp.output_names_red_file;
         let undeclared: Vec<String> = match inp.baseline_ran.filter(|_| from_reports) {
             Some(ran) => new
                 .iter()
@@ -1563,6 +1578,7 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
             None => new
                 .iter()
                 .filter(|n| !(named_in(n, &declared) && !ran_before(n)))
+                .filter(|n| !(cannot_load && is_test_file_path(n) && !ran_before(n)))
                 .map(|n| (*n).clone())
                 .collect(),
         };
@@ -4734,6 +4750,59 @@ mod tests {
             ..input(&unread, &gone, None, &failing)
         };
         assert_eq!(red_counts(&inp), RedCounts::Unread);
+    }
+
+    /// Local run 4 (gridcalc): red's new `test/sort.test.js` imports `sortRange`, which the
+    /// base code does not have, so `node --test` fails the whole file and names it as one test.
+    /// That is red failing for missing code, not an old test it broke. Real node 25 output.
+    #[test]
+    fn a_new_test_file_that_cannot_load_its_missing_code_is_reds_not_an_old_test() {
+        let text = "file:///w/test/sort.test.js:2\n\
+            import { sortRange } from '../src/ops.js';\n\
+            \x20        ^\n\
+            SyntaxError: The requested module '../src/ops.js' does not provide an export named 'sortRange'\n\
+            \n\
+            Node.js v25.2.1\n\
+            \u{2716} test/sort.test.js (75.920459ms)\n\
+            \u{2714} history: undo, redo (0.336333ms)\n\
+            \u{2139} tests 2\n\
+            \u{2139} suites 0\n\
+            \u{2139} pass 1\n\
+            \u{2139} fail 1\n\
+            \n\
+            \u{2716} failing tests:\n\
+            \n\
+            test at test/sort.test.js:1:1\n\
+            \u{2716} test/sort.test.js (75.920459ms)\n\
+            \x20 'test failed'\n";
+        let run = out(1, text);
+        let after = parse_counts(&run);
+        assert!(after.missing_code, "{after:?}");
+        let failing = failing_tests(&run);
+        assert_eq!(failing, names(&["test/sort.test.js"]));
+        let base = counts(Some(1), Some(0), false);
+        let added = "test('ac1 sorts rows', () => {});\n";
+        let rc = red_counts(&RedInput {
+            added_text: added,
+            added_markers: 1,
+            output_names_red_file: true,
+            ..input(&base, &after, Some(&BTreeSet::new()), &failing)
+        });
+        assert_ne!(rc.reason(), "old_test_broke", "{rc:?}");
+        assert_eq!(rc.tests_failed(), Some(1), "{rc:?}");
+        // When the missing code is not shown next to a file red wrote, the file is not red's.
+        let rc = red_counts(&RedInput {
+            added_text: added,
+            added_markers: 1,
+            output_names_red_file: false,
+            ..input(&base, &after, Some(&BTreeSet::new()), &failing)
+        });
+        assert_eq!(rc.reason(), "old_test_broke", "{rc:?}");
+        // Nor a name that is not a test file's path.
+        assert!(is_test_file_path("test/sort.test.js"));
+        assert!(is_test_file_path("tests\\sort_test.py"));
+        assert!(!is_test_file_path("sort rows by key"));
+        assert!(!is_test_file_path("ops.test.js"));
     }
 
     #[test]

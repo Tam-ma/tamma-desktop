@@ -386,7 +386,10 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
         Shape::Unseen(id) => unseen(id),
         Shape::Read => match paths(input, true).as_slice() {
             [] => unseen("fs.read.outside"),
-            [one] => request(req, "Read", with_cwd(input, json!({ "file_path": one }))),
+            [one] => match with_cwd(input, json!({ "file_path": one })) {
+                Some(v) => request(req, "Read", v),
+                None => unseen("fs.read.outside"),
+            },
             many => shell_line(req, "cat", many),
         },
         Shape::Edit => {
@@ -405,13 +408,15 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
                 [] => unseen("fs.write.outside"),
                 [one] if !listed => {
                     let path = one["path"].as_str().unwrap_or_default();
-                    request(req, "Edit", with_cwd(input, json!({ "file_path": path })))
+                    match with_cwd(input, json!({ "file_path": path })) {
+                        Some(v) => request(req, "Edit", v),
+                        None => unseen("fs.write.outside"),
+                    }
                 }
-                _ => request(
-                    req,
-                    "apply_patch",
-                    with_cwd(input, json!({ "changes": changes })),
-                ),
+                _ => match with_cwd(input, json!({ "changes": changes })) {
+                    Some(v) => request(req, "apply_patch", v),
+                    None => unseen("fs.write.outside"),
+                },
             }
         }
         // The harness's delete removes a folder with everything in it, so it is judged as the
@@ -426,24 +431,34 @@ fn rewrite(req: &ApprovalRequest, shape: Shape) -> ToolAction<'_> {
         },
         Shape::List => match paths(input, true).as_slice() {
             [] => unseen("fs.read.outside"),
-            [dir] => request(req, "Glob", with_cwd(input, json!({ "path": dir }))),
+            [dir] => match with_cwd(input, json!({ "path": dir })) {
+                Some(v) => request(req, "Glob", v),
+                None => unseen("fs.read.outside"),
+            },
             many => shell_line(req, "ls", many),
         },
         Shape::Grep | Shape::Glob | Shape::Search => search(req, shape),
-        Shape::Shell(posix) => match command(input) {
-            Some(cmd) => {
+        Shape::Shell(posix) => match (command(input), cwd(input)) {
+            (Some(cmd), Cwd::None) => {
                 let mut out = Map::new();
                 out.insert("command".into(), Value::String(cmd));
-                if let Some(cwd) = cwd(input) {
-                    out.insert("cwd".into(), Value::String(cwd));
-                }
                 request(
                     req,
                     if posix { "Bash" } else { "shell" },
                     Value::Object(out),
                 )
             }
-            None => unseen(SHELL_OPAQUE),
+            (Some(cmd), Cwd::One(dir)) => {
+                let mut out = Map::new();
+                out.insert("command".into(), Value::String(cmd));
+                out.insert("cwd".into(), Value::String(dir));
+                request(
+                    req,
+                    if posix { "Bash" } else { "shell" },
+                    Value::Object(out),
+                )
+            }
+            (_, Cwd::Conflict) | (None, _) => unseen(SHELL_OPAQUE),
         },
         Shape::Fetch => match first_str(input, &["url", "uri"]).or_else(|| first_pattern(input)) {
             Some(url) => request(
@@ -665,7 +680,10 @@ fn search(req: &ApprovalRequest, shape: Shape) -> ToolAction<'static> {
     if let Some(t) = targets.first() {
         out.insert(key.into(), Value::String(t.clone()));
     }
-    request(req, tool, with_cwd(input, Value::Object(out)))
+    match with_cwd(input, Value::Object(out)) {
+        Some(v) => request(req, tool, v),
+        None => unseen("fs.read.outside"),
+    }
 }
 
 /// Every spelling of a search's pattern.
@@ -1243,6 +1261,11 @@ fn distinct(found: impl Iterator<Item = String>) -> Vec<String> {
 
 /// `program -- path…` as a POSIX command line, judged by the command map's per-path rules.
 fn shell_line(req: &ApprovalRequest, program: &str, args: &[String]) -> ToolAction<'static> {
+    let dir = match cwd(&req.input) {
+        Cwd::None => None,
+        Cwd::One(dir) => Some(dir),
+        Cwd::Conflict => return unseen(SHELL_OPAQUE),
+    };
     let quoted: Option<Vec<String>> = args
         .iter()
         .map(|a| shlex::try_quote(a).ok().map(Cow::into_owned))
@@ -1254,7 +1277,7 @@ fn shell_line(req: &ApprovalRequest, program: &str, args: &[String]) -> ToolActi
                 "command".into(),
                 Value::String(format!("{program} -- {}", q.join(" "))),
             );
-            if let Some(cwd) = cwd(&req.input) {
+            if let Some(cwd) = dir {
                 out.insert("cwd".into(), Value::String(cwd));
             }
             request(req, "Bash", Value::Object(out))
@@ -1264,11 +1287,17 @@ fn shell_line(req: &ApprovalRequest, program: &str, args: &[String]) -> ToolActi
     }
 }
 
-fn with_cwd(input: &Value, mut out: Value) -> Value {
-    if let (Some(cwd), Some(map)) = (cwd(input), out.as_object_mut()) {
-        map.insert("cwd".into(), Value::String(cwd));
+fn with_cwd(input: &Value, mut out: Value) -> Option<Value> {
+    match cwd(input) {
+        Cwd::None => Some(out),
+        Cwd::One(dir) => {
+            if let Some(map) = out.as_object_mut() {
+                map.insert("cwd".into(), Value::String(dir));
+            }
+            Some(out)
+        }
+        Cwd::Conflict => None,
     }
-    out
 }
 
 fn first_str(input: &Value, keys: &[&str]) -> Option<String> {
@@ -1307,11 +1336,15 @@ fn paths(input: &Value, with_patterns: bool) -> Vec<String> {
     for key in [
         "file_path",
         "filePath",
+        "FilePath",
         "filepath",
         "absolute_path",
+        "AbsolutePath",
         "notebook_path",
         "path",
+        "Path",
         "target_file",
+        "TargetFile",
         "paths",
         "file_paths",
     ] {
@@ -1369,35 +1402,113 @@ fn move_paths(input: &Value) -> Option<[String; 2]> {
 }
 
 /// The command line a shell tool runs: a string, or an argv array joined back into one.
-/// OpenCode lists each command it parsed in `patterns`. Every spelling present is judged, one
-/// per line.
+/// OpenCode lists each command it parsed in `patterns`. Multiple command-key spellings must
+/// agree: conflicting values (or non-string/non-argv non-null values) fail closed so one key
+/// cannot lexically smuggle a second command past the classifier.
 fn command(input: &Value) -> Option<String> {
-    let mut lines: Vec<String> = Vec::new();
+    let metadata = &input["metadata"];
+    if !metadata.is_null() && !metadata.is_object() {
+        return None;
+    }
+    let mut cmd: Option<String> = None;
     for v in [
         &input["command"],
         &input["cmd"],
-        &input["metadata"]["command"],
+        &input["CommandLine"],
+        &input["commandLine"],
+        &input["command_line"],
+        &metadata["command"],
+        &metadata["CommandLine"],
     ] {
-        match v {
-            Value::String(s) if !s.trim().is_empty() => lines.push(s.clone()),
-            Value::Array(argv) if !argv.is_empty() => {
+        let candidate = match v {
+            Value::Null => continue,
+            Value::String(s) if s.trim().is_empty() => continue,
+            Value::String(s) => s.clone(),
+            Value::Array(argv) => {
+                if argv.is_empty() {
+                    return None;
+                }
                 let words: Option<Vec<&str>> = argv.iter().map(Value::as_str).collect();
                 // An argv that is not all text has no command line to judge.
-                lines.push(words.and_then(|w| shlex::try_join(w).ok())?);
+                words.and_then(|w| shlex::try_join(w).ok())?
             }
-            _ => {}
+            // Any non-null, non-string, non-argv value cannot be safely judged.
+            _ => return None,
+        };
+        match &cmd {
+            None => cmd = Some(candidate),
+            Some(prev) if prev == &candidate => {}
+            Some(_) => return None,
         }
     }
-    for part in strings(&input["patterns"]) {
-        if !lines.contains(&part) {
-            lines.push(part);
+    let mut patterns: Vec<String> = Vec::new();
+    match &input["patterns"] {
+        Value::Null => {}
+        Value::String(s) if s.trim().is_empty() => {}
+        Value::String(s) => patterns.push(s.clone()),
+        Value::Array(items) => {
+            for item in items {
+                let s = item.as_str()?;
+                if !s.trim().is_empty() && !patterns.contains(&s.to_owned()) {
+                    patterns.push(s.to_owned());
+                }
+            }
+        }
+        _ => return None,
+    }
+    match (cmd, patterns.as_slice()) {
+        (Some(c), []) => Some(c),
+        (Some(c), pats) => pats.iter().all(|p| p == &c).then_some(c),
+        (None, []) => None,
+        (None, [one]) => Some(one.clone()),
+        (None, many) => {
+            // Multiple parsed OpenCode patterns are joined as separate lines; fail closed if any
+            // entry has unclosed quotes, a trailing line continuation, or a heredoc that could
+            // swallow the following entry.
+            if many
+                .iter()
+                .any(|p| shlex::split(p).is_none() || p.contains("<<"))
+            {
+                return None;
+            }
+            Some(many.join("\n"))
         }
     }
-    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-fn cwd(input: &Value) -> Option<String> {
-    first_str(input, &["cwd", "directory", "workingDirectory", "workdir"])
+/// The working directory a tool names across all supported key spellings.
+/// Conflicting values across aliases, or non-string non-null values, fail closed.
+enum Cwd {
+    None,
+    One(String),
+    Conflict,
+}
+
+fn cwd(input: &Value) -> Cwd {
+    let mut found: Option<String> = None;
+    for key in [
+        "cwd",
+        "directory",
+        "workingDirectory",
+        "workdir",
+        "Cwd",
+        "WorkingDirectory",
+    ] {
+        match &input[key] {
+            Value::Null => {}
+            Value::String(s) if s.is_empty() => {}
+            Value::String(s) => match &found {
+                None => found = Some(s.clone()),
+                Some(prev) if prev == s => {}
+                Some(_) => return Cwd::Conflict,
+            },
+            _ => return Cwd::Conflict,
+        }
+    }
+    match found {
+        Some(dir) => Cwd::One(dir),
+        None => Cwd::None,
+    }
 }
 
 #[cfg(test)]

@@ -201,6 +201,7 @@ impl TurnStartSpec {
             long_task: false,
             strict_pin: false,
             quota_switch: Default::default(),
+            exclude_accounts: Vec::new(),
         }
     }
 

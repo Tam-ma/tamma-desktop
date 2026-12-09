@@ -5,7 +5,7 @@
  * and lists the open work by name: task titles, the words of each request, and each criterion
  * with its wording.
  */
-import { cleanup, render, screen, within } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
 import type { RunCompletionItem, StoredEvent } from "../../ipc/types";
@@ -267,5 +267,113 @@ describe("the completion card names the plan tasks still open", () => {
   it("says nothing more once the tasks check passes", () => {
     render(RunCompletionCard, { props: { completion: completion([{ id: "tasks", ok: true, reason: "", open: ["P1"] }]) } });
     expect(screen.queryByTestId("completion-open-tasks")).toBeNull();
+  });
+});
+
+describe("Accept as is on not-done cards", () => {
+  it("shows Accept as is, requires confirmation with optional note, and submits accept with feedback", async () => {
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv("LAWH.DECISION.PUBLISHED", {
+          decisionId: "task-override-1",
+          projectId: "roombook",
+          workflowId: "wf-override-1",
+          title: "Not done: exact_strings",
+          summary: "Not done: exact_strings. Choose Check again to add a note with what to change, Accept as is to continue anyway, or Stop run.",
+          severity: "always_escalate",
+          source: "task",
+          taskKind: "escalation",
+          escalated: true,
+          revision: 1,
+          subject: {
+            kind: "not_done",
+            failed_checks: ["exact_strings"],
+            needs_confirmation: false,
+            confirm_completion: false,
+            accept_as_is: true,
+            retry_recommended: false,
+          },
+          options: [
+            { id: "request_revision", label: "Check again", votes: 0, recommended: false },
+            { id: "accept", label: "Accept as is", votes: 0, recommended: false },
+            { id: "reject", label: "Stop run", votes: 0, recommended: false },
+          ],
+        }),
+      ],
+      false,
+      [],
+    );
+    const decision = daemon.state.decisions.find((d) => d.id === "task-override-1")!;
+    expect(decision.notDoneAcceptAsIs).toBe(true);
+    expect(decision.options.map((o) => o.label)).toEqual(["Check again", "Accept as is", "Stop run"]);
+
+    const answerSpy = vi.spyOn(daemon, "answerDecision").mockResolvedValue({
+      state: "committed",
+      settled: true,
+    });
+    render(DecisionCard, { props: { decision } });
+    // Always-escalate requires acknowledgement before clicking options.
+    await fireEvent.click(screen.getByRole("checkbox"));
+    // Clicking "Accept as is" opens the two-step confirmation with warning and optional note.
+    await fireEvent.click(screen.getByRole("button", { name: "Accept as is" }));
+    expect(answerSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId("decision-not-done-override-warning")).toBeInTheDocument();
+    const note = screen.getByTestId("decision-feedback");
+    await fireEvent.input(note, { target: { value: "All 80 tests already cover the behavior." } });
+    await fireEvent.click(screen.getByTestId("decision-confirm-submit"));
+    expect(answerSpy).toHaveBeenCalledWith("task-override-1", "accept", {
+      notes: "All 80 tests already cover the behavior.",
+    });
+  });
+
+  it("projects WORKFLOW.COMPLETION.OVERRIDDEN and overridden_checks on WORKFLOW.COMPLETION.CHECKED", () => {
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv("WORKFLOW.COMPLETION.CHECKED", {
+          workflow_id: "wf-ov-1",
+          project_id: "roombook",
+          verdict: "not_finished",
+          checks: [{ id: "exact_strings", ok: false, reason: "Not shown exact" }],
+          asked_items: [],
+          missing_items: [],
+          summary: "Not shown exact",
+        }),
+        storedEv("WORKFLOW.COMPLETION.OVERRIDDEN", {
+          workflow_id: "wf-ov-1",
+          project_id: "roombook",
+          overridden_checks: ["exact_strings"],
+          principal: "local-uid:501",
+        }),
+      ],
+      false,
+      [],
+    );
+    expect(daemon.state.completions["wf-ov-1"]).toMatchObject({
+      closed: true,
+      overriddenChecks: ["exact_strings"],
+    });
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv("WORKFLOW.COMPLETION.CHECKED", {
+          workflow_id: "wf-ov-1",
+          project_id: "roombook",
+          verdict: "all_done",
+          checks: [{ id: "exact_strings", ok: true, reason: "Accepted as is by local-uid:501 (overrode exact_strings)." }],
+          asked_items: [],
+          missing_items: [],
+          overridden_checks: ["exact_strings"],
+          summary: "Merged into main (accepted as is despite exact_strings)",
+        }),
+      ],
+      false,
+      [],
+    );
+    expect(daemon.state.completions["wf-ov-1"]).toMatchObject({
+      verdict: "all_done",
+      overriddenChecks: ["exact_strings"],
+    });
   });
 });
