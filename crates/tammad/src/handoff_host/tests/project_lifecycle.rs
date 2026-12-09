@@ -60,6 +60,7 @@ fn a_registered_project_owns_its_new_thread_in_the_reopened_catalog() {
         project_id: project.id,
         caller_thread_id: None,
         thread_id: Some(created.thread_id),
+        workflow_id: None,
         predecessor: false,
         before_ordinal: None,
         limit: 10,

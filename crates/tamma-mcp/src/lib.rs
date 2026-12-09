@@ -1337,6 +1337,15 @@ impl<C: ControlPlane> McpServer<C> {
                 );
             }
         }
+        if method == "workflow.status" {
+            if let Some(token) = &self.agent_token {
+                args["agent_token"] = json!(token);
+            }
+            if let (Some(turn_id), Some(turn_token)) = (&self.turn_id, &self.turn_token) {
+                args["turn_id"] = json!(turn_id);
+                args["turn_token"] = json!(turn_token);
+            }
+        }
         if MCP_PROXY_TOOLS.contains(&def.name) {
             if let Some(token) = &self.agent_token {
                 args["agent_token"] = json!(token);

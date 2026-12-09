@@ -1,6 +1,7 @@
 import { cleanup, render, screen, waitFor, fireEvent } from "@testing-library/svelte";
 import { afterEach, expect, it, vi } from "vitest";
 import { normalizeLawhDecision } from "../../lawh/decisions";
+import { readEscalation } from "../../lawh/escalation";
 import { daemon } from "../../stores/daemon.svelte";
 import DocumentPreview from "./DocumentPreview.svelte";
 import DecisionCard from "./DecisionCard.svelte";
@@ -118,3 +119,51 @@ it.each([
     expect(submit).toHaveBeenCalledExactlyOnceWith("gate", "accept", {});
   },
 );
+
+it("shows plain-language open issues and keeps raw validator diagnostics collapsed under Details (#690)", () => {
+  const subject = {
+    kind: "lifecycle",
+    id: "wf-1:test_spec:g1",
+    evidence: {
+      can_accept: true,
+      violations: [
+        {
+          code: "ASKED.EXACT_STRING_CHANGED",
+          pointer: "",
+          repairable: true,
+          message:
+            'AC-23 gives the exact string "test/", character for character, but the document says "...". Write it exactly as given (the same spaces, quotes and symbols), and compare it exactly in tests: no normalising, trimming or loose matching.',
+        },
+      ],
+    },
+  };
+  const title = "TestSpec needs your input";
+  const decision = {
+    ...base,
+    id: "task-690",
+    source: "task" as const,
+    taskKind: "escalation" as const,
+    escalated: true,
+    title,
+    summary:
+      "Stage test_spec could not produce a test plan that passes every check. Approve its latest draft as it is, request a revision or reject.",
+    escalation: readEscalation(title, subject, "ValidationExhausted"),
+    options: [
+      { id: "accept", label: "Approve and continue", recommended: false, votes: 0 },
+      { id: "request_revision", label: "Request revision", recommended: true, votes: 0 },
+      { id: "reject", label: "Reject", recommended: false, votes: 0 },
+    ],
+  };
+  render(DecisionCard, { decision });
+  expect(screen.getByRole("heading", { level: 3 })).toHaveTextContent("Test plan needs your input");
+  expect(screen.getByTestId("decision-escalation-summary")).toHaveTextContent(
+    "The test plan stage could not produce a test plan that passes every check.",
+  );
+  const openIssues = screen.getByTestId("decision-escalation-issues");
+  expect(openIssues).toHaveTextContent('The draft does not match the exact wording "test/" required by AC-23.');
+  expect(openIssues).not.toHaveTextContent("character for character");
+  expect(openIssues).not.toHaveTextContent("Write it exactly as given");
+  const details = screen.getByTestId("decision-details") as HTMLDetailsElement;
+  expect(details.open).toBe(false);
+  expect(screen.getByTestId("decision-technical-details")).toHaveTextContent("ASKED.EXACT_STRING_CHANGED");
+});
