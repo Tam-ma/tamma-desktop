@@ -1752,14 +1752,22 @@ impl State {
         self
     }
 
-    /// Whether a green-budget failure code represents a test, runner, or verification failure
-    /// that an `adl.debug` hunt can reproduce and diagnose. Agent/process failures such as
-    /// `step_failed`, `receipt_unreadable`, `review_not_approved`, or red-test integrity errors
-    /// cannot be fixed by debugging and should escalate directly to the person.
+    /// Whether a green-budget failure code represents a failure that an `adl.debug` hunt can
+    /// investigate. Agent/turn/process failures such as `step_failed`, `receipt_unreadable`,
+    /// `needs_revision`, `review_not_approved`, `blocked`, and `turn_stopped` (e.g. gridcalc
+    /// run 10, where verify returned `step_failed` 3× while all tests passed) cannot be fixed
+    /// by debugging and escalate directly to the person.
     fn is_debuggable_failure(failure: Option<&str>) -> bool {
-        matches!(
+        !matches!(
             failure,
-            Some("tests_not_passing" | TESTS_NOT_RUN | "evidence_missing") | None
+            Some(
+                "step_failed"
+                    | "receipt_unreadable"
+                    | "needs_revision"
+                    | "review_not_approved"
+                    | "blocked"
+                    | TURN_STOPPED
+            )
         )
     }
 
