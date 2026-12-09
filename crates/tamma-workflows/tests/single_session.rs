@@ -1,6 +1,6 @@
 //! One-session TDD coding runs (`coding::SESSION = "tdd"`): measuring red on commit A or
 //! the base+test overlay, refusing already-passing red tests (falling back to `RED`), and
-//! deterministic verification.
+//! deterministic `VERIFY` with zero agent turns.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -70,7 +70,7 @@ struct ObservedRun {
 }
 
 /// Runner that inspects the actual files present in `cwd` to return realistic baseline, red,
-/// and green test outputs (never trusting the agent's self-report).
+/// green, and lint outputs (never trusting the agent's self-report).
 #[derive(Debug)]
 struct InspectRunner {
     runs: Mutex<Vec<ObservedRun>>,
@@ -103,8 +103,26 @@ impl CommandRunner for InspectRunner {
             cwd: cwd.to_path_buf(),
             has_test,
             has_impl,
-            impl_contents,
+            impl_contents: impl_contents.clone(),
         });
+
+        if argv.iter().any(|a| a == "clippy" || a == "lint") {
+            let has_lint_err = impl_contents
+                .as_deref()
+                .is_some_and(|c| c.contains("LINT_ERROR"));
+            let (code, text) = if has_lint_err {
+                (1, "error: unused import in src/greet.rs:1 (LINT_ERROR)")
+            } else {
+                (0, "clippy: 0 warnings, 0 errors")
+            };
+            return CommandOutcome {
+                exit_code: Some(code),
+                timed_out: false,
+                output_tail: text.into(),
+                full_output: None,
+                report: None,
+            };
+        }
 
         let (code, text) = if !has_test {
             (0, PASS4)
@@ -202,7 +220,12 @@ fn setup(
     (h, repo, agent, runner, wf, base_oid)
 }
 
-fn start_session(wf: &Workflows, repo: &Path, base_oid: &str) -> String {
+fn start_session(
+    wf: &Workflows,
+    repo: &Path,
+    base_oid: &str,
+    lint_command: Option<Vec<String>>,
+) -> String {
     wf.devrun_start(&DevStart {
         kind: Kind::Coding,
         project_id: "proj".into(),
@@ -216,26 +239,11 @@ fn start_session(wf: &Workflows, repo: &Path, base_oid: &str) -> String {
         origin: "chat".into(),
         request_id: None,
         test_command: Some(vec!["cargo".into(), "test".into()]),
-        lint_command: None,
+        lint_command,
         base_oid: Some(base_oid.to_owned()),
         single_session: true,
     })
     .unwrap()
-}
-
-fn verify_ok_reply() -> Value {
-    json!({
-        "status": "succeeded",
-        "checks": [
-            {"id": "build", "status": "done", "evidence": "cargo build passed"},
-            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
-            {"id": "lint", "status": "n/a", "evidence": "no linter configured"},
-            {"id": "run", "status": "done", "evidence": "ran greet: hi"},
-            {"id": "logs", "status": "done", "evidence": "checked logs"},
-            {"id": "traces", "status": "n/a", "evidence": "no tracer"},
-            {"id": "data", "status": "n/a", "evidence": "no writes", "na": {"kind": "no_write_or_fail_path"}}
-        ]
-    })
 }
 
 #[test]
@@ -268,12 +276,8 @@ fn red_is_measured_on_the_tests_only_commit_a() {
             "checks": ok_checks(coding::SESSION),
         }))
     });
-    agent.push(|turn| {
-        assert_eq!(turn.stage, coding::VERIFY);
-        Ok(verify_ok_reply())
-    });
 
-    let id = start_session(&wf, &repo, &base_oid);
+    let id = start_session(&wf, &repo, &base_oid, None);
     let status = wf.devrun_drive(&id).unwrap();
     assert_eq!(status, "completed");
 
@@ -284,9 +288,9 @@ fn red_is_measured_on_the_tests_only_commit_a() {
     assert!(run["summary"]["red_tests_sha256"].is_string(), "{run}");
 
     // Runner order: 1) baseline (no test, no impl), 2) red at commit A (test, no impl, scratch),
-    // 3) green at HEAD (test + impl, worktree), 4) verify at HEAD.
+    // 3) green at HEAD (test + impl, worktree), 4) deterministic verify at HEAD.
     let runs = runner.runs();
-    assert!(runs.len() >= 3, "{runs:?}");
+    assert!(runs.len() >= 4, "{runs:?}");
     assert_eq!(runs[0].argv, ["cargo", "test"]);
     assert!(
         !runs[0].has_test && !runs[0].has_impl,
@@ -335,12 +339,8 @@ fn red_falls_back_to_overlay_when_there_is_no_tests_only_commit() {
             "checks": ok_checks(coding::SESSION),
         }))
     });
-    agent.push(|turn| {
-        assert_eq!(turn.stage, coding::VERIFY);
-        Ok(verify_ok_reply())
-    });
 
-    let id = start_session(&wf, &repo, &base_oid);
+    let id = start_session(&wf, &repo, &base_oid, None);
     let status = wf.devrun_drive(&id).unwrap();
     assert_eq!(status, "completed");
 
@@ -350,7 +350,7 @@ fn red_falls_back_to_overlay_when_there_is_no_tests_only_commit() {
     assert_eq!(run["summary"]["tests_passed"], true, "{run}");
 
     let runs = runner.runs();
-    assert!(runs.len() >= 3, "{runs:?}");
+    assert!(runs.len() >= 4, "{runs:?}");
     assert!(
         runs[1].has_test && !runs[1].has_impl && runs[1].cwd != repo,
         "overlay red run must have test file only (no impl): {:?}",
@@ -400,7 +400,7 @@ fn red_tests_that_already_pass_are_refused_and_fall_back_to_red() {
         Err(PortError::retryable("pause at fallback red"))
     });
 
-    let id = start_session(&wf, &repo, &base_oid);
+    let id = start_session(&wf, &repo, &base_oid, None);
     let _ = wf.devrun_drive(&id).unwrap();
 
     let run = wf.devruns_get(json!({"run_id": id})).unwrap();
@@ -443,12 +443,8 @@ fn commit_a_with_tests_and_stub_file_prefers_commit_a_over_overlay() {
             "checks": ok_checks(coding::SESSION),
         }))
     });
-    agent.push(|turn| {
-        assert_eq!(turn.stage, coding::VERIFY);
-        Ok(verify_ok_reply())
-    });
 
-    let id = start_session(&wf, &repo, &base_oid);
+    let id = start_session(&wf, &repo, &base_oid, None);
     let status = wf.devrun_drive(&id).unwrap();
     assert_eq!(status, "completed");
 
@@ -466,4 +462,141 @@ fn commit_a_with_tests_and_stub_file_prefers_commit_a_over_overlay() {
         measured.iter().any(|e| e["redTree"] == "commit_a"),
         "expected redTree=commit_a for tests+stub commit: {measured:?}"
     );
+}
+
+#[test]
+fn verify_makes_zero_agent_turns() {
+    let (_h, repo, agent, runner, wf, base_oid) = setup(false);
+
+    // Script ONLY a single SESSION turn; any VERIFY turn would panic/error in ActionAgent.
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        git_commit(root, "test: add failing greet tests");
+
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        git_commit(root, "feat: implement greet");
+
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+
+    let id = start_session(
+        &wf,
+        &repo,
+        &base_oid,
+        Some(vec!["cargo".into(), "clippy".into()]),
+    );
+    let status = wf.devrun_drive(&id).unwrap();
+    assert_eq!(status, "completed");
+
+    let turns = agent.turns();
+    assert_eq!(turns.len(), 1, "expected exactly 1 agent turn: {turns:?}");
+    assert_eq!(turns[0].stage, coding::SESSION);
+    assert!(
+        !turns.iter().any(|t| t.stage == coding::VERIFY),
+        "VERIFY must make zero agent turns"
+    );
+
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(run["summary"]["tests_passed"], true, "{run}");
+    assert_eq!(run["summary"]["lint_passed"], true, "{run}");
+    assert!(
+        runner.runs().iter().any(|r| r.argv == ["cargo", "clippy"]),
+        "deterministic verify must run the configured lint command"
+    );
+}
+
+#[test]
+fn lint_failure_at_verify_sends_work_back_to_session() {
+    let (_h, repo, agent, runner, wf, base_oid) = setup(false);
+
+    // Attempt 1: tests + impl pass, but impl carries a lint violation.
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        git_commit(root, "test: add failing greet tests");
+
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "// LINT_ERROR\npub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        git_commit(root, "feat: implement greet with lint error");
+
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+
+    // Attempt 2: sent back to SESSION with the exact lint failure output; fixes lint while
+    // leaving the frozen red test untouched.
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        assert!(
+            turn.prompt
+                .contains("unused import in src/greet.rs:1 (LINT_ERROR)"),
+            "retry SESSION prompt must carry the exact lint failure output:\n{}",
+            turn.prompt
+        );
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        git_commit(root, "fix: resolve clippy lint warning");
+
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+
+    let id = start_session(
+        &wf,
+        &repo,
+        &base_oid,
+        Some(vec!["cargo".into(), "clippy".into()]),
+    );
+    let status = wf.devrun_drive(&id).unwrap();
+    assert_eq!(status, "completed");
+
+    let stages: Vec<String> = agent.turns().into_iter().map(|t| t.stage).collect();
+    assert_eq!(
+        stages,
+        vec![coding::SESSION, coding::SESSION],
+        "lint failure at deterministic VERIFY must send work back to SESSION with zero VERIFY turns"
+    );
+
+    let lint_runs: Vec<_> = runner
+        .runs()
+        .into_iter()
+        .filter(|r| r.argv == ["cargo", "clippy"])
+        .collect();
+    assert_eq!(
+        lint_runs.len(),
+        2,
+        "lint runs once per VERIFY: {lint_runs:?}"
+    );
+
+    let run = wf.devruns_get(json!({"run_id": id})).unwrap();
+    assert_eq!(run["summary"]["tests_passed"], true, "{run}");
+    assert_eq!(run["summary"]["lint_passed"], true, "{run}");
 }

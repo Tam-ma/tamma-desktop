@@ -528,6 +528,9 @@ pub fn stage_documents(
 
 /// Whether a stage reads Desktop's own test and lint output.
 pub fn reads_checks(kind: Kind, stage: &str) -> bool {
+    if kind == Kind::Coding && stage == coding::SESSION {
+        return true;
+    }
     crate::inputs::needs(
         match kind {
             Kind::Debug => debug::LOCAL_WORKFLOW_ID,
@@ -1290,7 +1293,35 @@ pub fn set_check(
     passed: bool,
     evidence: &str,
 ) {
-    let status = if passed { "done" } else { "failed" };
+    set_check_status(
+        receipt,
+        facts,
+        stage,
+        id,
+        if passed { "done" } else { "failed" },
+        evidence,
+    );
+}
+
+/// Sets (or adds) a coding checklist item as `n/a` when no command is configured for it.
+pub fn set_check_na(
+    receipt: &mut StepReceipt,
+    facts: &mut Facts,
+    stage: &str,
+    id: &str,
+    reason: &str,
+) {
+    set_check_status(receipt, facts, stage, id, "n/a", reason);
+}
+
+fn set_check_status(
+    receipt: &mut StepReceipt,
+    facts: &mut Facts,
+    stage: &str,
+    id: &str,
+    status: &str,
+    evidence: &str,
+) {
     let c = receipt.coding.get_or_insert_with(CodingReceipt::default);
     let checks = c.checks.get_or_insert_with(Vec::new);
     checks.retain(|x| x.id != id);

@@ -108,6 +108,18 @@ pub const NO_TESTS_TO_KEEP_NOTE: &str = "Tamma found no test file in the project
 /// every step from red on; the agent never computes one).
 pub const RED_HASH_MISSING_NOTE: &str = "Tamma could not hash the red test files after this step, so it cannot tell whether they were edited. Keep the red tests in their files and run the tests again.";
 
+/// The checklist items deterministic `VERIFY` checks in one-session mode (no agent turn).
+pub const SINGLE_SESSION_VERIFY_CHECKS: &[&str] = &["build", "tests", "lint"];
+
+/// The checklist items each stage's receipt must cover in `single_session` mode or standard mode.
+pub fn required_checks_for(stage: &str, single_session: bool) -> &'static [&'static str] {
+    if single_session && stage == VERIFY {
+        SINGLE_SESSION_VERIFY_CHECKS
+    } else {
+        required_checks(stage)
+    }
+}
+
 /// The checklist items each stage's receipt must cover, with evidence.
 pub fn required_checks(stage: &str) -> &'static [&'static str] {
     match stage {
@@ -570,8 +582,17 @@ pub fn judge_red(receipt: &StepReceipt) -> RedVerdict {
 
 /// The checklist items of `stage` the receipt does not show as done with evidence.
 pub fn evidence_gaps(stage: &str, coding: Option<&CodingReceipt>) -> Vec<String> {
+    evidence_gaps_for(stage, false, coding)
+}
+
+/// [`evidence_gaps`] with `single_session` mode (where `VERIFY` requires only build, tests, lint).
+pub fn evidence_gaps_for(
+    stage: &str,
+    single_session: bool,
+    coding: Option<&CodingReceipt>,
+) -> Vec<String> {
     let reported = coding.and_then(|c| c.checks.clone()).unwrap_or_default();
-    required_checks(stage)
+    required_checks_for(stage, single_session)
         .iter()
         .filter(|id| match reported.iter().rev().find(|c| c.id == **id) {
             None => true,
@@ -889,7 +910,7 @@ impl State {
         // falls back to RED and a red-accepted failure revises SESSION with tests_not_passing
         // (matching GREEN's order rather than reporting red_tests_pass as evidence_missing).
         if !(stage == SESSION && receipt.tests_passed == Some(false)) {
-            let gaps = evidence_gaps(&stage, receipt.coding.as_ref());
+            let gaps = evidence_gaps_for(&stage, self.single_session, receipt.coding.as_ref());
             if !gaps.is_empty() {
                 next.last_gaps.clone_from(&gaps);
                 let note = format!("The receipt is missing evidence for: {}. Report each checklist item with the commands run and a summary of their output.", gaps.join(", "));
@@ -1793,7 +1814,7 @@ impl State {
     }
 
     fn merge_checks(&mut self, stage: &str, coding: Option<&CodingReceipt>) {
-        let required = required_checks(stage);
+        let required = required_checks_for(stage, self.single_session);
         let mut reported: Vec<CheckState> = Vec::new();
         for c in coding.and_then(|c| c.checks.clone()).unwrap_or_default() {
             if !required.contains(&c.id.as_str()) {
@@ -1832,7 +1853,7 @@ impl State {
             return String::new();
         };
         let mut b = format!("# Coding: {}\n\nUse the {role} `{action}` prompt. {}\n\nUse the project's own tools and commands (its test runner, logger, tracer, build and linter); this step says what must be true, not which tool to use.\n\n", self.stage, self.goal());
-        let checks = required_checks(&self.stage);
+        let checks = required_checks_for(&self.stage, self.single_session);
         if !checks.is_empty() {
             b.push_str("## Checklist\n\nReport each item in coding.checks as {\"id\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\"}. Evidence is the commands you ran and a short summary of their output; for n/a it is the reason. A receipt without evidence is sent back.\n\n");
             if checks.iter().any(|id| na_needs_check(id)) {

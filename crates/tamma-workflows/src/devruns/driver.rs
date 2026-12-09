@@ -1112,31 +1112,46 @@ impl Workflows {
                 phase::STEP => {
                     let receipt: StepReceipt = match &row.pending_receipt {
                         Some(sent) => serde_json::from_str(sent)?,
-                        None => match self.devrun_run_stage(&row) {
-                            Ok(Some(r)) => r,
-                            Ok(None) => continue,
-                            // Stopped by the shutdown: the step stays for the restart.
-                            Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => {
-                                return Ok(row.status);
-                            }
-                            Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
-                                self.devrun_error(&row, &e)?;
-                                if let Some(work_id) =
-                                    self.read(|c| devrun_root_work_id(c, &row))?
+                        None => {
+                            let deterministic_verify = kind == Kind::Coding
+                                && row.stage == coding::VERIFY
+                                && local_coding_state(&row).is_some_and(|s| s.single_session);
+                            let step = if deterministic_verify {
+                                self.devrun_verify_deterministic(&row)
+                            } else {
+                                self.devrun_run_stage(&row)
+                            };
+                            match step {
+                                Ok(Some(r)) => r,
+                                Ok(None) => continue,
+                                // Stopped by the shutdown: the step stays for the restart.
+                                Err(e)
+                                    if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) =>
                                 {
-                                    if let Ok(wf) =
-                                        self.read(|c| crate::engine::load_workflow(c, &work_id))
-                                    {
-                                        let _ = self.wait_for_limits(&wf, &e);
-                                    }
+                                    return Ok(row.status);
                                 }
-                                return Ok(row.status);
+                                Err(e)
+                                    if e.stable_code()
+                                        == Some(crate::ports::WAITING_FOR_LIMITS) =>
+                                {
+                                    self.devrun_error(&row, &e)?;
+                                    if let Some(work_id) =
+                                        self.read(|c| devrun_root_work_id(c, &row))?
+                                    {
+                                        if let Ok(wf) =
+                                            self.read(|c| crate::engine::load_workflow(c, &work_id))
+                                        {
+                                            let _ = self.wait_for_limits(&wf, &e);
+                                        }
+                                    }
+                                    return Ok(row.status);
+                                }
+                                Err(e) => {
+                                    self.devrun_error(&row, &e)?;
+                                    return Ok(row.status);
+                                }
                             }
-                            Err(e) => {
-                                self.devrun_error(&row, &e)?;
-                                return Ok(row.status);
-                            }
-                        },
+                        }
                     };
                     // The step's measured working time counts against the run's budget.
                     let work_ms = self
@@ -1899,6 +1914,92 @@ impl Workflows {
         })
     }
 
+    /// Deterministic `VERIFY` for a one-session coding run: runs Tamma's own confirmed test,
+    /// lint, and build commands via [`Self::measure_coding`] with an empty receipt and makes
+    /// zero agent turns.
+    fn devrun_verify_deterministic(&self, row: &DevRunRow) -> Result<Option<StepReceipt>> {
+        let stage = row.stage.clone();
+        let data = self.read(|c| store::data(c, &row.run_id))?;
+        let root = data
+            .worktree
+            .clone()
+            .map(PathBuf::from)
+            .ok_or_else(|| WorkflowError::internal("the run has no worktree"))?;
+        if let Some(ws) = &self.cfg.ports.workspace {
+            if let Some(wt) = ws.worktree_containing(&root) {
+                ws.recheck_deps(&wt.worktree_id).map_err(|e| {
+                    WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.FAILED",
+                        e.to_string(),
+                    )
+                })?;
+            }
+        }
+        let work = match row.work_workflow_id.as_deref() {
+            Some(id) => self.read(|c| load_workflow(c, id)).ok(),
+            None => None,
+        };
+        let mut facts = data.facts.clone();
+        facts.held_red_sha256 = local_coding_state(row).and_then(|s| s.red_tests_sha256);
+        let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
+        // Cancelled before verification starts: nothing runs or is recorded.
+        if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
+            return Ok(None);
+        }
+        let started_ms = self.now_ms();
+        let mut receipt = StepReceipt::succeeded();
+        let mut docs = Vec::new();
+        self.measure_coding(
+            work.as_ref(),
+            local_coding_state(row).is_some_and(|s| s.is_revision_run),
+            true,
+            &row.run_id,
+            row.step_seq,
+            &stage,
+            &root,
+            git.as_ref(),
+            &mut facts,
+            &mut receipt,
+            &mut docs,
+            &[],
+        )?;
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE
+                || r.phase != phase::STEP
+                || r.step_seq != row.step_seq
+                || r.pending_receipt.is_some()
+            {
+                return Ok(None);
+            }
+            for (doc_kind, body) in &docs {
+                let summary = DocSummary::of(*doc_kind, body);
+                store::add_doc(
+                    tx,
+                    &row.run_id,
+                    &LocalDoc {
+                        stage: stage.clone(),
+                        step_seq: row.step_seq,
+                        kind: doc_kind.as_str().into(),
+                        sha256: summary.sha256.clone(),
+                        byte_len: summary.byte_len,
+                        body: body.clone(),
+                    },
+                    now_ms,
+                )?;
+                receipt.documents.push(summary);
+            }
+            r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+            store::save_facts(tx, &row.run_id, &facts)?;
+            Ok(Some(receipt))
+        })
+    }
+
     /// Runs the current stage here and records its receipt before it is sent, so a retry
     /// sends the same receipt. `Ok(None)`: the run moved meanwhile.
     fn devrun_run_stage(&self, row: &DevRunRow) -> Result<Option<StepReceipt>> {
@@ -2397,6 +2498,7 @@ impl Workflows {
             Kind::Coding => self.measure_coding(
                 work.as_ref(),
                 local_coding_state(row).is_some_and(|s| s.is_revision_run),
+                false,
                 &row.run_id,
                 row.step_seq,
                 &stage,
@@ -2577,6 +2679,8 @@ impl Workflows {
         work: Option<&crate::engine::WorkflowRow>,
         // A revision run (see [`coding::revision_accepts`]).
         revision: bool,
+        // Deterministic one-session VERIFY (no agent turn): populates build/tests/lint directly.
+        deterministic_verify: bool,
         run_id: &str,
         step_seq: u32,
         stage: &str,
@@ -3016,7 +3120,16 @@ impl Workflows {
                         stages::set_check(receipt, facts, stage, "behaviour_kept", passed, &output)
                     }
                     coding::VERIFY => {
-                        stages::set_check(receipt, facts, stage, "tests", passed, &output);
+                        let tests_evidence = if output.trim().is_empty() {
+                            if passed {
+                                "tests passed"
+                            } else {
+                                "tests failed"
+                            }
+                        } else {
+                            &output
+                        };
+                        stages::set_check(receipt, facts, stage, "tests", passed, tests_evidence);
                         let before_lint = red_hash(facts);
                         // This verify's lint run replaces the last one, including when it
                         // cannot start: an earlier verify's output never stands in for it.
@@ -3032,7 +3145,7 @@ impl Workflows {
                         if !facts.lint_ran.unwrap_or(false) {
                             facts.lint_passed = None;
                         }
-                        if let Some(lint) = lint_run.filter(ran) {
+                        if let Some(lint) = lint_run.as_ref().filter(|o| ran(o)) {
                             let ok = lint.passed();
                             let lint_report = test_report::build_and_save(
                                 root,
@@ -3043,7 +3156,83 @@ impl Workflows {
                             facts.last_lint_output = Some(lint_report);
                             facts.lint_passed = Some(ok);
                             receipt.lint_passed = Some(ok);
-                            stages::set_check(receipt, facts, stage, "lint", ok, lint.full_text());
+                            let lint_ev = if lint.full_text().trim().is_empty() {
+                                if ok {
+                                    "lint passed"
+                                } else {
+                                    "lint failed"
+                                }
+                            } else {
+                                lint.full_text()
+                            };
+                            stages::set_check(receipt, facts, stage, "lint", ok, lint_ev);
+                        } else if deterministic_verify {
+                            if facts.lint_command.as_ref().is_some_and(|c| !c.is_empty()) {
+                                let msg = lint_run
+                                    .as_ref()
+                                    .map(|o| o.full_text().to_owned())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| "the lint command could not start".into());
+                                facts.last_lint_output = Some(clip(&msg, coding::MAX_NOTES_CHARS));
+                                facts.lint_passed = Some(false);
+                                receipt.lint_passed = Some(false);
+                                stages::set_check(receipt, facts, stage, "lint", false, &msg);
+                            } else {
+                                stages::set_check_na(
+                                    receipt,
+                                    facts,
+                                    stage,
+                                    "lint",
+                                    "no confirmed lint command",
+                                );
+                            }
+                        }
+                        if deterministic_verify {
+                            if let Some(build_cmd) = confirmed_build_command(work, facts) {
+                                let build_run = self.run_tests(work, root, Some(&build_cmd))?;
+                                if let Some(b) = build_run.as_ref().filter(|o| ran(o)) {
+                                    let ok = b.passed();
+                                    let ev = if b.full_text().trim().is_empty() {
+                                        if ok {
+                                            "build passed"
+                                        } else {
+                                            "build failed"
+                                        }
+                                    } else {
+                                        b.full_text()
+                                    };
+                                    stages::set_check(receipt, facts, stage, "build", ok, ev);
+                                    if !ok {
+                                        receipt.status = Status::NeedsRevision;
+                                        facts.notes = Some(clip(
+                                            &format!("Build failed:\n{ev}"),
+                                            coding::MAX_NOTES_CHARS,
+                                        ));
+                                    }
+                                } else {
+                                    let msg = build_run
+                                        .as_ref()
+                                        .map(|o| o.full_text().to_owned())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| {
+                                            "the build command could not start".into()
+                                        });
+                                    stages::set_check(receipt, facts, stage, "build", false, &msg);
+                                    receipt.status = Status::NeedsRevision;
+                                    facts.notes = Some(clip(
+                                        &format!("Build failed:\n{msg}"),
+                                        coding::MAX_NOTES_CHARS,
+                                    ));
+                                }
+                            } else {
+                                stages::set_check_na(
+                                    receipt,
+                                    facts,
+                                    stage,
+                                    "build",
+                                    "no confirmed build command",
+                                );
+                            }
                         }
                         if !output.trim().is_empty() {
                             docs.retain(|(k, _)| *k != DocKind::TestReport);
@@ -4970,6 +5159,25 @@ fn with_restored_note(brief: String, stage: &str, restore: &store::RedRestore) -
         out.push_str(&format!("\n\n> {note}\n"));
     }
     out
+}
+
+/// Confirmed build command for deterministic `VERIFY`: either stored on `facts.build_command`
+/// or present in both `work.params["build_command"]` and `work.params["confirmed_commands"]`.
+fn confirmed_build_command(
+    work: Option<&crate::engine::WorkflowRow>,
+    facts: &Facts,
+) -> Option<Vec<String>> {
+    if let Some(cmd) = facts.build_command.as_ref().filter(|c| !c.is_empty()) {
+        return Some(cmd.clone());
+    }
+    let wf = work?;
+    let cmd: Vec<String> = serde_json::from_value(wf.params["build_command"].clone()).ok()?;
+    if cmd.is_empty() {
+        return None;
+    }
+    let confirmed: Vec<Vec<String>> =
+        serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
+    confirmed.contains(&cmd).then_some(cmd)
 }
 
 /// Which tree a one-session TDD run measures its red tests on.
