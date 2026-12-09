@@ -148,10 +148,9 @@ fn is_small_by_heuristic(p: &StartParams, repo_path: Option<&Path>) -> bool {
 /// Eligibility:
 /// - `stages` must contain all four planning stages (`research`, `ambiguity`, `plan`, `test_spec`).
 /// - If `input.size` is explicitly set to `"small"`, the fast path activates.
-/// - If `input.size` is explicitly set to any other non-empty value (e.g. `"large"`), the full
-///   stage list is kept.
-/// - Otherwise, the fixed heuristic checks: brief <= 4,000 chars, <= 300 tracked files, and no
-///   migration, security, or multi-service work.
+/// - Otherwise (including omitted `size` or any other value such as `"large"`), the fixed
+///   heuristic decides from the actual request and repository: brief <= 4,000 chars, <= 300
+///   tracked files, and no migration, security, or multi-service work.
 ///
 /// When activated, replaces `research`, `ambiguity`, `plan`, `test_spec` (and any inserted
 /// `ux_design` stage) with a single `brief` stage and returns `true`.
@@ -166,8 +165,7 @@ pub(crate) fn apply(stages: &mut Vec<StageDef>, p: &StartParams, repo_path: Opti
 
     let eligible = match input_size(p) {
         Some(s) if s.eq_ignore_ascii_case("small") => true,
-        Some(_) => false,
-        None => is_small_by_heuristic(p, repo_path),
+        _ => is_small_by_heuristic(p, repo_path),
     };
     if !eligible {
         return false;

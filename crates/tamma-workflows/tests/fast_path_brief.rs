@@ -815,8 +815,9 @@ fn small_run_has_brief_stage_and_records_fast_path_param() {
     assert_eq!(params["fast_path"], json!(true), "{params}");
 }
 
-/// Commit 4 (b): a large run (long brief, > 300 tracked files, migration/security/multi-service
-/// work, or explicit `input.size = "large"`) keeps the full 4-stage planning list.
+/// Commit 4 (b): a large run (long brief, > 300 tracked files, or migration/security/multi-service
+/// work) keeps the full 4-stage planning list, while `input.size = "large"` falls through to the
+/// heuristic so a small repo + short brief still gets the `brief` stage.
 #[test]
 fn large_run_keeps_full_stage_list() {
     // 1. Brief over the length limit.
@@ -878,12 +879,13 @@ fn large_run_keeps_full_stage_list() {
         assert!(ids.contains(&"research".to_owned()));
     }
 
-    // 3. Explicit `input.size = "large"` overrides even on a tiny repo + short brief.
+    // 3. `input.size = "large"` falls through to the heuristic: on a small repo with a short
+    // brief (and no excluded work), the real evidence still activates the `brief` fast path.
     let s = wf
         .workflow_start(
             json!({
                 "definition_id": "adl.issue-to-pr",
-                "issue_id": "ISSUE-LRG-OVERRIDE",
+                "issue_id": "ISSUE-LRG-FALLTHROUGH",
                 "project_id": "proj",
                 "repo_path": repo.to_string_lossy(),
                 "brief": "Add a greeting helper.",
@@ -894,11 +896,14 @@ fn large_run_keeps_full_stage_list() {
         )
         .unwrap();
     let ids = stage_ids(&s);
-    assert!(
-        !ids.contains(&"brief".to_owned()),
-        "size=large got fast path: {ids:?}"
+    assert_eq!(
+        ids[0], "brief",
+        "size=large on a small repo + short brief should still get fast path: {ids:?}"
     );
-    assert!(ids.contains(&"plan".to_owned()));
+    assert!(
+        !ids.contains(&"plan".to_owned()),
+        "expected brief stage instead of full plan: {ids:?}"
+    );
 
     // 4. Repository with > 300 tracked files stays on the full path.
     let (h_big, big_repo) = Harness::new().with_git();
