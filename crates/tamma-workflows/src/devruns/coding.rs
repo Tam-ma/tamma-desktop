@@ -1100,6 +1100,9 @@ impl State {
                             }
                             let mut s = next.go(RED);
                             s.single_session = false;
+                            s.refactor_done = false;
+                            s.proposed_red_tests_sha256 = None;
+                            s.proposed_red_change_reason = None;
                             s.is_revision = true;
                             s.rerun = Some(Rerun {
                                 reason: "no_tests_to_keep".into(),
@@ -1169,6 +1172,9 @@ impl State {
                     }
                     let mut s = next.go(RED);
                     s.single_session = false;
+                    s.refactor_done = false;
+                    s.proposed_red_tests_sha256 = None;
+                    s.proposed_red_change_reason = None;
                     s.is_revision = true;
                     s.rerun = Some(Rerun {
                         reason: code.into(),

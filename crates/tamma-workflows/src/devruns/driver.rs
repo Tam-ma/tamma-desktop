@@ -1641,8 +1641,8 @@ impl Workflows {
     }
 
     /// Drops a failed `SESSION`'s non-test production changes back to `facts.base_oid` while
-    /// preserving its test files before staged `RED` runs, so `RED` never loops on
-    /// `tests_already_pass` against the session's leftover implementation.
+    /// preserving its test files (and any pre-existing `facts.dirty_before` files) before staged
+    /// `RED` runs, so `RED` never loops on `tests_already_pass` against leftover implementation.
     fn reset_session_prod_for_red_fallback(
         &self,
         row: &DevRunRow,
@@ -1666,21 +1666,9 @@ impl Workflows {
         if !base_ok {
             return clear_and_save(facts);
         }
-        let changed = session_changed_files(git, root, &base, &facts.dirty_before);
-        let prod_files: Vec<String> = changed
-            .into_iter()
-            .filter(|rel| {
-                !trusted::is_test_path(rel)
-                    && !rel.is_empty()
-                    && !rel.contains('\0')
-                    && !rel.contains('\\')
-                    && rel != ".git"
-                    && !rel.starts_with(".git/")
-                    && Path::new(rel)
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)))
-            })
-            .collect();
+        // Unwind any commits the failed SESSION made back to `base` and unstage first, so
+        // pre-existing `dirty_before` files committed by SESSION still match `dirty_before` and
+        // are preserved, and any file modified then reverted to `base` is a true no-op.
         let head = git
             .cmd(root)
             .args(["rev-parse", "HEAD"])
@@ -1688,64 +1676,131 @@ impl Workflows {
             .ok()
             .map(|o| o.text());
         if head.as_deref() != Some(base.as_str()) {
-            if let Err(e) = git.cmd(root).args(["reset", "--soft", &base]).run() {
-                tracing::warn!(run_id = %row.run_id, error = %e, "could not unwind session commits for RED fallback");
-                return clear_and_save(facts);
+            git.cmd(root)
+                .args(["reset", "--soft", &base])
+                .run()
+                .map_err(|e| {
+                    WorkflowError::internal(format!(
+                        "could not unwind session commits for RED fallback: {e}"
+                    ))
+                })?;
+        }
+        git.cmd(root).args(["reset", "HEAD"]).run().map_err(|e| {
+            WorkflowError::internal(format!("could not unstage index for RED fallback: {e}"))
+        })?;
+
+        let dirty_now = trusted::dirty_files(git, root);
+        let prod_files: Vec<String> = trusted::changed_between(&facts.dirty_before, &dirty_now)
+            .into_iter()
+            .filter(|rel| {
+                !trusted::is_test_path(rel)
+                    && !rel.is_empty()
+                    && !rel.contains('\0')
+                    && !rel.contains('\\')
+                    && Path::new(rel).components().all(|c| match c {
+                        std::path::Component::Normal(seg) => {
+                            !seg.to_string_lossy().eq_ignore_ascii_case(".git")
+                        }
+                        _ => false,
+                    })
+            })
+            .collect();
+
+        // Partition by exact blob existence in `base` (`cat-file -t == "blob"`): delete newly
+        // added production files FIRST (pruning empty parent directories), then restore base blobs
+        // SECOND so file<->directory replacements (e.g. file `src/foo` replaced by `src/foo/bar`)
+        // recover cleanly.
+        let mut to_delete = Vec::new();
+        let mut to_restore = Vec::new();
+        for rel in prod_files {
+            let is_base_blob = git
+                .cmd(root)
+                .args(["cat-file", "-t", &format!("{base}:{rel}")])
+                .run()
+                .ok()
+                .is_some_and(|o| o.text() == "blob");
+            if is_base_blob {
+                to_restore.push(rel);
+            } else {
+                to_delete.push(rel);
             }
         }
-        if let Err(e) = git.cmd(root).args(["reset", "HEAD"]).run() {
-            tracing::warn!(run_id = %row.run_id, error = %e, "could not unstage index for RED fallback");
-        }
+
         let mut dropped: Vec<(String, &'static str)> = Vec::new();
-        for rel in &prod_files {
+        for rel in &to_delete {
             let Some(target) = trusted::contained_file(root, rel) else {
                 continue;
             };
-            let existed_in_base = git
-                .cmd(root)
-                .args(["cat-file", "-e", &format!("{base}:{rel}")])
-                .run()
-                .is_ok();
-            if existed_in_base {
-                if trusted::is_symlink(&target) {
-                    let _ = std::fs::remove_file(&target);
-                }
-                match git.cmd(root).args(["checkout", &base, "--", rel]).run() {
-                    Ok(_) => dropped.push((rel.clone(), "modified")),
-                    Err(e) => {
-                        tracing::warn!(run_id = %row.run_id, path = %rel, error = %e, "could not restore production file for RED fallback");
-                    }
-                }
-            } else {
-                if let Ok(meta) = std::fs::symlink_metadata(&target) {
-                    if !meta.is_dir() {
-                        match std::fs::remove_file(&target) {
-                            Ok(()) => dropped.push((rel.clone(), "deleted")),
-                            Err(e) => {
-                                tracing::warn!(run_id = %row.run_id, path = %rel, error = %e, "could not remove added production file for RED fallback");
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if !meta.is_dir() {
+                    match std::fs::remove_file(&target) {
+                        Ok(()) => {
+                            dropped.push((rel.clone(), "deleted"));
+                            let mut cur = target.parent();
+                            while let Some(dir) = cur {
+                                if dir == root || !dir.starts_with(root) {
+                                    break;
+                                }
+                                if std::fs::remove_dir(dir).is_err() {
+                                    break;
+                                }
+                                cur = dir.parent();
                             }
+                        }
+                        Err(e) => {
+                            tracing::warn!(run_id = %row.run_id, path = %rel, error = %e, "could not remove added production file for RED fallback");
                         }
                     }
                 }
-                let _ = git
-                    .cmd(root)
-                    .args(["rm", "--cached", "--ignore-unmatch", "--", rel])
-                    .run();
+            }
+            let _ = git
+                .cmd(root)
+                .args(["rm", "--cached", "--ignore-unmatch", "--", rel])
+                .run();
+        }
+        for rel in &to_restore {
+            let Some(target) = trusted::contained_file(root, rel) else {
+                continue;
+            };
+            let existed = std::fs::symlink_metadata(&target).is_ok();
+            let mut removed_symlink = false;
+            if trusted::is_symlink(&target) && std::fs::remove_file(&target).is_ok() {
+                removed_symlink = true;
+            }
+            match git.cmd(root).args(["checkout", &base, "--", rel]).run() {
+                Ok(_) => dropped.push((rel.clone(), if existed { "modified" } else { "added" })),
+                Err(e) => {
+                    if removed_symlink {
+                        dropped.push((rel.clone(), "deleted"));
+                    }
+                    tracing::warn!(run_id = %row.run_id, path = %rel, error = %e, "could not restore production file for RED fallback");
+                }
             }
         }
         if !dropped.is_empty() {
-            let mut body = serde_json::Map::new();
-            let files: Vec<Value> = dropped
+            let all_deleted = dropped.iter().all(|(_, kind)| *kind == "deleted");
+            let items: Vec<Value> = dropped
                 .iter()
-                .map(|(p, kind)| json!({"path": p, "kind": kind}))
+                .map(|(p, kind)| {
+                    json!({
+                        "path": tamma_core::act_events::clip(p, tamma_core::act_events::MAX_NAME_CHARS),
+                        "kind": kind,
+                    })
+                })
                 .collect();
+            let (files, more) = tamma_core::act_events::capped_within(
+                items,
+                tamma_core::act_events::MAX_PATHS,
+                tamma_core::act_events::MAX_LIST_BYTES,
+            );
+            let mut body = serde_json::Map::new();
             body.insert("files".into(), Value::Array(files));
             body.insert("count".into(), json!(dropped.len()));
-            body.insert("more".into(), json!(0));
-            body.insert("truncated".into(), json!(false));
+            body.insert("more".into(), json!(more));
+            body.insert("truncated".into(), json!(more > 0));
             tamma_core::act_own::record(tamma_core::act_own::OwnAct {
                 event_type: tamma_core::act_events::FILES_CHANGED,
-                action_id: "fs.write",
+                action_id: if all_deleted { "fs.delete" } else { "fs.write" },
                 key: format!("session_fallback:{}", row.run_id),
                 body,
                 fold: true,
@@ -2722,7 +2777,13 @@ impl Workflows {
         }
         // The values the flows trust: measured here (a stopped turn left nothing to measure).
         match kind {
-            _ if stopped => {}
+            _ if stopped => {
+                // Clear any prior red refusal so a stopped SESSION/RED retry does not falsely
+                // tag its `turn_stopped` stepped event with a stale `redRefused`.
+                if matches!(stage.as_str(), coding::RED | coding::SESSION) {
+                    facts.red_refused = None;
+                }
+            }
             Kind::Coding => self.measure_coding(
                 work.as_ref(),
                 local_coding_state(row).is_some_and(|s| s.is_revision_run),
@@ -3553,8 +3614,15 @@ impl Workflows {
 
         self.gate_devrun_deps(work, root)?;
 
+        let prefer_overlay_on_test_edit = !facts.red_refusals.is_empty();
         let tree = match git {
-            Some(g) => pick_red_tree(g, root, &base, &facts.dirty_before),
+            Some(g) => pick_red_tree(
+                g,
+                root,
+                &base,
+                &facts.dirty_before,
+                prefer_overlay_on_test_edit,
+            ),
             None => RedTree::Overlay {
                 candidates: Vec::new(),
             },
@@ -4253,6 +4321,14 @@ impl Workflows {
                             && w.reason_code.as_deref() == Some(debug::REPEATING)
                     }) {
                         w.question = format!("The failing tests were not accepted: {why}. {}", w.question);
+                    }
+                    // Falling back from SESSION to staged RED via Await (e.g. MAX_STEPS) must
+                    // still drop the session's production code back to `base_oid` when resumed.
+                    if kind == Kind::Coding
+                        && row.stage == coding::SESSION
+                        && w.stage_id == coding::RED
+                    {
+                        data.facts.session_fallback_reset_pending = true;
                     }
                     row.stage = w.stage_id.clone();
                     row.phase = phase::HUMAN.into();
@@ -5977,6 +6053,7 @@ fn pick_red_tree(
     root: &Path,
     base: &str,
     dirty_before: &[(String, String)],
+    prefer_overlay_on_test_edit: bool,
 ) -> RedTree {
     let range = format!("{base}..HEAD");
     if let Ok(out) = git.cmd(root).args(["rev-list", "--reverse", &range]).run() {
@@ -6002,24 +6079,38 @@ fn pick_red_tree(
             }
         }
         if let Some((oid, changed)) = best {
-            let candidates = session_changed_files(git, root, base, dirty_before);
-            let commit_tests: Vec<&String> = changed
-                .iter()
-                .filter(|p| trusted::is_test_path(p))
-                .collect();
-            let has_newer_test_file = candidates
-                .iter()
-                .filter(|p| trusted::is_test_path(p))
-                .any(|p| !changed.contains(p));
-            let test_files_match_commit_a = !has_newer_test_file && !commit_tests.is_empty() && {
-                let mut args: Vec<&str> = vec!["diff", "--quiet", &oid, "--"];
-                args.extend(commit_tests.iter().map(|p| p.as_str()));
-                git.cmd(root).args(args).run().is_ok()
-            };
-            if test_files_match_commit_a {
-                return RedTree::CommitA { oid, changed };
+            // Only bypass Commit A for Overlay after a prior red refusal (when the agent edited
+            // or added tests on top of Commit B to fix the refused red); on Turn 1 keep Commit A
+            // so unauthorized test edits in Commit B are still caught by `red_tests_edited`.
+            if prefer_overlay_on_test_edit {
+                let candidates = session_changed_files(git, root, base, dirty_before);
+                let commit_tests: Vec<&String> = changed
+                    .iter()
+                    .filter(|p| trusted::is_test_path(p))
+                    .collect();
+                let has_newer_test_file = candidates
+                    .iter()
+                    .filter(|p| trusted::is_test_path(p))
+                    .any(|p| !changed.contains(p));
+                let test_files_match_commit_a = !has_newer_test_file
+                    && !commit_tests.is_empty()
+                    && commit_tests.iter().all(|p| {
+                        let commit_bytes = git
+                            .cmd(root)
+                            .args(["show", &format!("{oid}:{p}")])
+                            .run()
+                            .ok()
+                            .map(|o| o.stdout);
+                        let worktree_bytes = trusted::contained_file(root, p)
+                            .filter(|full| !trusted::is_symlink(full))
+                            .and_then(|full| std::fs::read(full).ok());
+                        commit_bytes == worktree_bytes
+                    });
+                if !test_files_match_commit_a {
+                    return RedTree::Overlay { candidates };
+                }
             }
-            return RedTree::Overlay { candidates };
+            return RedTree::CommitA { oid, changed };
         }
     }
     RedTree::Overlay {
