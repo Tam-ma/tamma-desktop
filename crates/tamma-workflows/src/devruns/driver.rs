@@ -183,6 +183,10 @@ pub struct DevStart {
     /// Start a local coding run in one-session mode (`SESSION = "tdd"`). Ignored on
     /// non-local engines (fail-closed).
     pub single_session: bool,
+    /// When set on a coding run, skip `design` and `red` and start directly at `green` (or
+    /// `SESSION` when `single_session` is set) for `"diff_review"` or `"person_revision"`.
+    /// Left `None` for first runs and `RUN.FIXING` / `"Not done"` completion remediation runs.
+    pub direct_fix_reason: Option<String>,
 }
 
 /// A run waiting on the person that the server no longer lists, as it was when its cancel was
@@ -602,7 +606,7 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
         }
         Kind::Coding => {
             let local = local_coding_state(row);
-            json!({
+            let mut out = json!({
                 "tests_written": facts.tests_written,
                 "tests_failed": facts.tests_failed,
                 "red_refused": facts.red_refused.as_ref().map(trusted::RedRefusal::code),
@@ -625,8 +629,29 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
                 // Why the run last handed the change to debugging (the policy's closed code, its
                 // stage dropped: `tests_not_passing`, `step_failed`, …), so the card says that and
                 // not that the tests kept failing.
-                "handoff_failure": local.and_then(|s| s.last_debug_failure),
-            })
+                "handoff_failure": local.as_ref().and_then(|s| s.last_debug_failure.clone()),
+            });
+            if row.engine == "local" {
+                if let Some(reason) = local
+                    .as_ref()
+                    .and_then(|s| s.direct_fix_reason.as_deref())
+                    .or(facts.direct_fix_reason.as_deref())
+                {
+                    let skipped: Vec<String> = local
+                        .as_ref()
+                        .filter(|s| !s.skipped_stages.is_empty())
+                        .map(|s| s.skipped_stages.clone())
+                        .unwrap_or_else(|| {
+                            coding::DIRECT_FIX_SKIPPED_STAGES
+                                .iter()
+                                .map(|st| (*st).to_owned())
+                                .collect()
+                        });
+                    out["skipped_stages"] = json!(skipped);
+                    out["sendback_reason"] = json!(reason);
+                }
+            }
+            out
         }
     }
 }
@@ -896,11 +921,25 @@ impl Workflows {
             .unwrap_or_else(|| project_thread(&start.project_id));
         let now_ms = self.now_ms();
         let now = self.now();
+        // Direct-fix (`skip design + red`) is a local-engine (`adl.coding`) policy only: a
+        // remote `brain` backend holds its own policy and still runs `design` + `red`, so
+        // non-local runs must fail closed to `None` here to keep events, summary, evidence, and
+        // `InputSet::enforce` honest.
+        let direct_fix_reason = (kind == Kind::Coding && backend.engine() == "local")
+            .then(|| {
+                start
+                    .direct_fix_reason
+                    .as_deref()
+                    .and_then(coding::valid_sendback_reason)
+                    .map(str::to_owned)
+            })
+            .flatten();
         let facts = Facts {
             test_command: start.test_command.clone(),
             lint_command: start.lint_command.clone(),
             single_session: kind == Kind::Coding && start.single_session,
             is_bug: kind == Kind::Debug || coding::is_bug_task(&start.labels),
+            direct_fix_reason: direct_fix_reason.clone(),
             base_oid: start.base_oid.clone(),
             ..Facts::default()
         };
@@ -975,10 +1014,16 @@ impl Workflows {
                 row.remote_run_id = Some(init.remote_run_id.clone());
                 store::save(tx, &row)?;
             }
-            devrun_event(tx, "DEVRUN.RUN.STARTED", &row, json!({"labels": start.labels.len()}))?;
+            let mut started_extra = json!({"labels": start.labels.len()});
+            if let Some(reason) = &direct_fix_reason {
+                started_extra["skippedStages"] = json!(coding::DIRECT_FIX_SKIPPED_STAGES);
+                started_extra["sendbackReason"] = json!(reason);
+            }
+            devrun_event(tx, "DEVRUN.RUN.STARTED", &row, started_extra)?;
             let note = match (kind, start.parent_run_id.is_some()) {
                 (Kind::Debug, true) => "The change did not get through its attempts. Tamma is debugging it before trying again.",
                 (Kind::Debug, false) => "The cause of this bug is not known yet. Tamma is debugging it step by step: evidence, reproduction, hypotheses, then the fix.",
+                (Kind::Coding, _) if direct_fix_reason.is_some() => "Tamma is fixing the send-back findings directly (skipping design and red): fix, refactor, checks, then self-review.",
                 (Kind::Coding, _) => "Tamma is writing this change test-first: design notes, failing tests, the change, then checks.",
             };
             thread_note(tx, &row, note, &now)?;
@@ -1105,6 +1150,7 @@ impl Workflows {
                             answered_tools: data.facts.answered_tools,
                             handoff: kind == Kind::Debug && row.parent_run_id.is_some(),
                             single_session: row.engine == "local" && data.facts.single_session,
+                            direct_fix_reason: data.facts.direct_fix_reason,
                         },
                         now_ms,
                     )
@@ -1282,7 +1328,21 @@ impl Workflows {
         })?;
         let Some(child) = child else {
             let data = self.read(|c| store::data(c, &row.run_id))?;
-            let design = self.read(|c| store::latest_doc(c, &row.run_id, coding::DESIGN, None))?;
+            let design = self.read(|c| {
+                let own = store::latest_doc(c, &row.run_id, coding::DESIGN, None)?;
+                if own.is_some() || data.facts.direct_fix_reason.is_none() {
+                    return Ok(own);
+                }
+                match row.work_workflow_id.as_deref() {
+                    Some(work_id) => store::latest_work_doc(
+                        c,
+                        work_id,
+                        coding::DESIGN,
+                        Some(DocKind::Plan.as_str()),
+                    ),
+                    None => Ok(None),
+                }
+            })?;
             let failing = data.facts.last_test_output.clone().unwrap_or_default();
             // The hand-off says what the card says: what failed, and what the tests showed.
             let what_failed = wait
@@ -1362,6 +1422,7 @@ impl Workflows {
                 lint_command: data.facts.lint_command.clone(),
                 base_oid: data.facts.base_oid.clone(),
                 single_session: false,
+                direct_fix_reason: None,
             };
             // What the person answered about missing programs holds in the debug run too.
             let answered = self
@@ -2136,11 +2197,16 @@ impl Workflows {
         let mut available = std::collections::BTreeSet::from([InputKind::Request]);
         set.add(InputKind::Request, &format!("request-{}", row.run_id));
         // Every coding step after design builds on the design notes: a step that needs them
-        // never runs without them. In one-session mode, design did not run as its own step.
-        let single_session = local_coding_state(row).is_some_and(|s| s.single_session);
+        // never runs without them. On a local direct-fix send-back that skipped `design`, preserve
+        // the earlier coding run's design notes when present; if no earlier run wrote any (for
+        // example, a debug-routed first run or a one-session first run), do not mark `DesignNotes`
+        // as available. Runs started in one-session mode also skipped the separate `design` step,
+        // even if they later fell back from `SESSION` to `RED`.
+        let direct_fix = row.engine == "local" && facts.direct_fix_reason.is_some();
         if kind == Kind::Coding
             && !matches!(stage.as_str(), coding::DESIGN | coding::SESSION)
-            && !single_session
+            && !direct_fix
+            && !facts.single_session
         {
             available.insert(InputKind::DesignNotes);
         }
@@ -2154,14 +2220,31 @@ impl Workflows {
                 let doc = all
                     .iter()
                     .rev()
-                    .find(|d| d.stage == *st && d.kind != DocKind::Patch.as_str());
+                    .find(|d| d.stage == *st && d.kind != DocKind::Patch.as_str())
+                    .cloned();
+                let (doc, effective_label) = match doc {
+                    Some(d) => (Some(d), (*label).to_owned()),
+                    None if kind == Kind::Coding && *st == coding::DESIGN && direct_fix => {
+                        let earlier = match row.work_workflow_id.as_deref() {
+                            Some(work_id) => store::latest_work_doc(
+                                c,
+                                work_id,
+                                coding::DESIGN,
+                                Some(DocKind::Plan.as_str()),
+                            )?,
+                            None => None,
+                        };
+                        (earlier, format!("{label} (from earlier coding run)"))
+                    }
+                    None => (None, (*label).to_owned()),
+                };
                 if let Some(d) = doc {
                     available.insert(*input);
                     set.add(
                         *input,
                         &format!("{st}:{}", &d.sha256[..d.sha256.len().min(16)]),
                     );
-                    out.push(((*label).to_owned(), d.body.clone()));
+                    out.push((effective_label, d.body));
                 }
             }
             let patch = all
@@ -3954,16 +4037,27 @@ impl Workflows {
                             None => json!({}),
                         };
                         // A step that runs again says why (the local coding policy's closed
-                        // code), which step's result sent it back, and the attempt.
-                        if let Some(rerun) = (row.engine == "local" && kind == Kind::Coding)
-                            .then(|| serde_json::from_str::<super::coding::State>(&advance.token).ok())
+                        // code), which step's result sent it back, and the attempt. When the run
+                        // skipped `design` and `red` on a send-back, the initial step records
+                        // those skipped stages and the send-back reason.
+                        if let Some(state) = (row.engine == "local" && kind == Kind::Coding)
+                            .then(|| {
+                                serde_json::from_str::<super::coding::State>(&advance.token).ok()
+                            })
                             .flatten()
-                            .and_then(|s| s.rerun)
                         {
-                            payload["rerunReason"] = json!(rerun.reason);
-                            payload["attempt"] = json!(rerun.attempt);
-                            if let Some(of) = rerun.of {
-                                payload["rerunOf"] = json!(of);
+                            if let Some(rerun) = state.rerun {
+                                payload["rerunReason"] = json!(rerun.reason);
+                                payload["attempt"] = json!(rerun.attempt);
+                                if let Some(of) = rerun.of {
+                                    payload["rerunOf"] = json!(of);
+                                }
+                            }
+                            if from_start && !state.skipped_stages.is_empty() {
+                                payload["skippedStages"] = json!(state.skipped_stages);
+                                if let Some(reason) = state.direct_fix_reason {
+                                    payload["sendbackReason"] = json!(reason);
+                                }
                             }
                         }
                         devrun_event(tx, "DEVRUN.RUN.STEPPED", &row, payload)?;
@@ -4051,6 +4145,9 @@ impl Workflows {
                     devrun_event(tx, "DEVRUN.RUN.COMPLETED", &row, json!({"documents": store::docs(tx, run_id)?.len()}))?;
                     let note = match kind {
                         Kind::Debug => "Debugging found the root cause, fixed it and checked the fix.",
+                        Kind::Coding if data.facts.direct_fix_reason.is_some() => {
+                            "The send-back fix is implemented, checked and self-reviewed."
+                        }
                         Kind::Coding => "The change is written test-first, checked and self-reviewed.",
                     };
                     thread_note(tx, &row, note, &now)?;

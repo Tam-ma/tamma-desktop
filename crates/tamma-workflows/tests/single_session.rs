@@ -242,6 +242,7 @@ fn start_session(
         lint_command,
         base_oid: Some(base_oid.to_owned()),
         single_session: true,
+        direct_fix_reason: None,
     })
     .unwrap()
 }

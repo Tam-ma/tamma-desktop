@@ -926,6 +926,7 @@ impl DaemonExecutor {
             // The child's own change is what it reviews: its base is where it starts.
             base_oid: head_oid(&root),
             single_session: false,
+            direct_fix_reason: None,
         };
         let directive = child.directive;
         // The issue cycle stops (cancelled, or the work run ended): the child stops with it,
@@ -1511,6 +1512,7 @@ impl ChatPlanner {
             lint_command: exec.confirmed_command(&root, "lint", "lint_command"),
             base_oid: head_oid(&root),
             single_session: false,
+            direct_fix_reason: None,
         })?;
         // Driven in the background; the cloud stage watches its status.
         w.devrun_kick(&id);

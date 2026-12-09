@@ -97,6 +97,22 @@ pub const STATUSES: &[&str] = &["done", "n/a", "failed"];
 pub const FAIL_REASONS: &[&str] = &["assertion", "missing_code", "test_error", "environment"];
 /// The label the issue cycle puts on a revision child.
 pub const REVISION_LABEL: &str = "tamma:revision";
+/// Send-back reason when a code review (`diff_review`) sends work back to fix directly.
+pub const SENDBACK_DIFF_REVIEW: &str = "diff_review";
+/// Send-back reason when a person requests a revision on a review / implementation card.
+pub const SENDBACK_PERSON_REVISION: &str = "person_revision";
+/// The stages skipped when a send-back coding run fixes directly from `green`.
+pub const DIRECT_FIX_SKIPPED_STAGES: &[&str] = &[DESIGN, RED];
+
+/// Normalises and validates a closed direct-fix send-back reason (`"diff_review"` or
+/// `"person_revision"`). Any other value returns `None` (fails closed to full test-first).
+pub fn valid_sendback_reason(reason: &str) -> Option<&'static str> {
+    match reason.trim() {
+        SENDBACK_DIFF_REVIEW => Some(SENDBACK_DIFF_REVIEW),
+        SENDBACK_PERSON_REVISION => Some(SENDBACK_PERSON_REVISION),
+        _ => None,
+    }
+}
 
 /// Verify or self-review changed the red tests: they check the work, so nothing after green
 /// may change them.
@@ -367,6 +383,14 @@ pub struct State {
     /// run without `SELF_REVIEW`. Local only.
     #[serde(default)]
     pub single_session: bool,
+    /// When set, this coding run skipped `design` and `red` to fix reviewer or person
+    /// send-back findings directly from `green` (or `SESSION` when `single_session` is set).
+    /// Closed code: `"diff_review"` or `"person_revision"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_fix_reason: Option<String>,
+    /// Stages skipped at the start of this run (e.g. `["design", "red"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_stages: Vec<String>,
     pub steps: u32,
     #[serde(default)]
     pub attempts: BTreeMap<String, u32>,
@@ -651,6 +675,8 @@ impl State {
                 .iter()
                 .any(|l| l.trim().eq_ignore_ascii_case(REVISION_LABEL)),
             single_session: false,
+            direct_fix_reason: None,
+            skipped_stages: Vec::new(),
             steps: 0,
             attempts: BTreeMap::new(),
             failures: BTreeMap::new(),
@@ -695,6 +721,41 @@ impl State {
         let mut s = Self::initial(labels, wait_secs);
         s.stage = SESSION.into();
         s.single_session = true;
+        s
+    }
+
+    /// A one-session send-back coding run that fixes directly from `SESSION` (`"tdd"`),
+    /// skipping `design` and `red` and completing through deterministic zero-agent `VERIFY`.
+    /// Only accepts closed send-back reasons ([`SENDBACK_DIFF_REVIEW`] or
+    /// [`SENDBACK_PERSON_REVISION`]); anything else fails closed to full test-first at `design`.
+    pub fn initial_session_direct_fix(labels: &[String], wait_secs: u64, reason: &str) -> Self {
+        if let Some(valid) = valid_sendback_reason(reason) {
+            let mut s = Self::initial_session(labels, wait_secs);
+            s.is_revision_run = true;
+            s.direct_fix_reason = Some(valid.to_owned());
+            s.skipped_stages = DIRECT_FIX_SKIPPED_STAGES
+                .iter()
+                .map(|st| (*st).to_owned())
+                .collect();
+            return s;
+        }
+        Self::initial(labels, wait_secs)
+    }
+
+    /// A send-back coding run that fixes directly from `green`, skipping `design` and `red`.
+    /// Only accepts closed send-back reasons ([`SENDBACK_DIFF_REVIEW`] or
+    /// [`SENDBACK_PERSON_REVISION`]); anything else fails closed to full test-first at `design`.
+    pub fn initial_direct_fix(labels: &[String], wait_secs: u64, reason: &str) -> Self {
+        let mut s = Self::initial(labels, wait_secs);
+        if let Some(valid) = valid_sendback_reason(reason) {
+            s.stage = GREEN.into();
+            s.is_revision_run = true;
+            s.direct_fix_reason = Some(valid.to_owned());
+            s.skipped_stages = DIRECT_FIX_SKIPPED_STAGES
+                .iter()
+                .map(|st| (*st).to_owned())
+                .collect();
+        }
         s
     }
 
@@ -785,7 +846,7 @@ impl State {
 
     /// The `complete` body's `coding` result.
     pub fn result(&self) -> serde_json::Value {
-        json!({
+        let mut out = json!({
             "tests_written": self.tests_written,
             "red_tests_failed": self.red_tests_failed,
             "red_rewrites": self.red_rewrites,
@@ -794,7 +855,14 @@ impl State {
             "debug_steps": self.debug_steps,
             "checks": self.checks,
             "documents": self.documents,
-        })
+        });
+        if !self.skipped_stages.is_empty() {
+            out["skipped_stages"] = json!(self.skipped_stages);
+        }
+        if let Some(reason) = &self.direct_fix_reason {
+            out["sendback_reason"] = json!(reason);
+        }
+        out
     }
 
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
@@ -1151,13 +1219,12 @@ impl State {
                     );
                 }
                 if receipt.tests_passed != Some(true) {
-                    return next.revise(
-                        GREEN,
-                        GREEN,
-                        Some("The red tests do not pass yet."),
-                        true,
-                        "tests_not_passing",
-                    );
+                    let note = if self.direct_fix_reason.is_some() {
+                        "The tests do not pass yet."
+                    } else {
+                        "The red tests do not pass yet."
+                    };
+                    return next.revise(GREEN, GREEN, Some(note), true, "tests_not_passing");
                 }
                 let Some(accepted) = self.red_tests_sha256.clone() else {
                     return next.after_green();
@@ -1861,7 +1928,16 @@ impl State {
                 b.push_str("\n\n");
             }
             for id in checks {
-                b.push_str(&format!("- `{id}`: {}", check_text(&self.stage, id)));
+                let text = match (self.direct_fix_reason.is_some(), self.stage.as_str(), *id) {
+                    (true, GREEN, "red_tests_pass") => {
+                        "all tests (including any tests added or updated for the findings) pass, with the run that shows it"
+                    }
+                    (true, GREEN, "design_followed") => {
+                        "the fix addresses the send-back findings and follows the earlier design notes (error handling, logging, observability, data) where present"
+                    }
+                    _ => check_text(&self.stage, id),
+                };
+                b.push_str(&format!("- `{id}`: {text}"));
                 if must_be_done(&self.stage, id) {
                     b.push_str(" (must be done)");
                 }
@@ -1904,9 +1980,11 @@ impl State {
                 }
                 g
             }
+            GREEN if self.direct_fix_reason.is_some() => "This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, and add or change tests as needed to cover the findings without breaking existing tests. Report tests_passed from the run.".into(),
             GREEN => "Make the red tests pass by implementing the task against the design notes. Do not edit the red tests: Tamma hashes them after this step and compares the hash with red's, so do not compute or report one. If a red test is wrong and must change, change it, and say why in coding.red_change_reason; a reviewer decides. Report tests_passed from the run.".into(),
             RED_REVIEW => format!("The implementation changed the red tests (sha256 {} → {}) and gave this reason: \"{}\". Review only that change: accept it (review_approved: true) when the test was wrong and the change keeps testing the acceptance criteria; otherwise reject it (review_approved: false). Change no files.",
                 self.red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_change_reason.as_deref().unwrap_or("")),
+            REFACTOR if self.direct_fix_reason.is_some() => "Refactor the changed code for clarity without changing behaviour. Keep every test green without weakening tests. Report tests_passed from the full run.".into(),
             REFACTOR => "Refactor the new code for clarity without changing behaviour. Keep every test green and leave the red tests unchanged (Tamma checks their hash itself; do not compute one). Report tests_passed from the full run.".into(),
             VERIFY => "Run the project's own build, full test suite and linter, then run the change itself and check the real output: read the logs it produces, confirm its traces or metrics show up, and read back the data it writes (apply and revert a migration where there is one). Prefer in-process verification (project test runner, in-process scripts, or local browser checks) and shut down any server you started using its own process handle/PID rather than `pkill -f` or external `curl -X POST` probes. If an optional manual probe command is denied while build, tests, and lint pass, use an alternative in-process verification method or explain the limitation clearly instead of reporting `blocked`. Report tests_passed and lint_passed. Change no files.".into(),
             SELF_REVIEW => "Review the whole change (`git diff base...HEAD`) as its author against the design notes and the checklist. Give the diff summary and the test list in `document`. Report review_approved: true when nothing is left to fix, false with the findings in notes otherwise.".into(),
@@ -3261,5 +3339,72 @@ mod tests {
         let retried = s.apply_human(Some(CHOICE_RETRY), Some("null pointer in parser"), 0);
         assert_eq!(retried.stage, SESSION);
         assert_eq!(rerun(&retried).0, Some("root_cause_given"));
+    }
+
+    #[test]
+    fn direct_fix_starts_at_green_records_skipped_stages_and_completes_through_self_review() {
+        for reason in [SENDBACK_DIFF_REVIEW, SENDBACK_PERSON_REVISION] {
+            let s = State::initial_direct_fix(&[REVISION_LABEL.into()], 0, reason);
+            assert_eq!(s.stage, GREEN);
+            assert!(s.is_revision_run);
+            assert_eq!(s.direct_fix_reason.as_deref(), Some(reason));
+            assert_eq!(s.skipped_stages, vec![DESIGN, RED]);
+            assert!(s.red_tests_sha256.is_none());
+
+            let brief = s.brief();
+            assert!(
+                brief.contains("direct fix round (skipping `design` and `red`)"),
+                "{brief}"
+            );
+            assert!(brief.contains("add or change tests as needed"), "{brief}");
+
+            // Green may edit tests freely (no frozen red hash) as long as tests pass.
+            let mut g = ok(GREEN, CodingReceipt::default());
+            g.tests_passed = Some(true);
+            let s = s.advance(Some(&g), 0);
+            assert_eq!(s.stage, REFACTOR);
+            assert!(s.brief().contains("without weakening tests"));
+
+            let mut rf = ok(REFACTOR, CodingReceipt::default());
+            rf.tests_passed = Some(true);
+            let s = s.advance(Some(&rf), 0);
+            assert_eq!(s.stage, VERIFY);
+
+            // Verify failure still sends back to green (not weakened).
+            let mut v_fail = ok(VERIFY, CodingReceipt::default());
+            v_fail.tests_passed = Some(false);
+            let retry = s.advance(Some(&v_fail), 0);
+            assert_eq!(retry.stage, GREEN);
+            assert_eq!(rerun(&retry), (Some("tests_not_passing"), Some(VERIFY), 1));
+
+            // Passing green after refactor_done returns directly to verify.
+            let s = retry.advance(Some(&g), 0);
+            assert_eq!(s.stage, VERIFY);
+
+            let mut v_ok = ok(VERIFY, CodingReceipt::default());
+            v_ok.tests_passed = Some(true);
+            let s = s.advance(Some(&v_ok), 0);
+            assert_eq!(s.stage, SELF_REVIEW);
+
+            let mut sr = ok(SELF_REVIEW, CodingReceipt::default());
+            sr.review_approved = Some(true);
+            let done = s.advance(Some(&sr), 0);
+            assert_eq!(done.stage, COMPLETE);
+            let res = done.result();
+            assert_eq!(res["skipped_stages"], json!(["design", "red"]));
+            assert_eq!(res["sendback_reason"], json!(reason));
+        }
+    }
+
+    #[test]
+    fn direct_fix_with_unknown_reason_fails_closed_to_full_test_first() {
+        for bad in ["", "completion_remediation", "not_done", "done_check"] {
+            let s = State::initial_direct_fix(&[REVISION_LABEL.into()], 0, bad);
+            assert_eq!(s.stage, DESIGN, "bad reason `{bad}` must not skip design");
+            assert!(s.direct_fix_reason.is_none());
+            assert!(s.skipped_stages.is_empty());
+            assert!(s.result().get("skipped_stages").is_none());
+            assert!(s.result().get("sendback_reason").is_none());
+        }
     }
 }

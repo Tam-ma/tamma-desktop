@@ -397,6 +397,7 @@ fn a_development_turn_reads_the_latest_plan_spec_and_unresolved_review_after_res
                 lint_command: None,
                 base_oid: None,
                 single_session: false,
+                direct_fix_reason: None,
             })
             .unwrap();
         agent.fail(

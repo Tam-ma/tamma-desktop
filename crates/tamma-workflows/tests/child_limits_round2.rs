@@ -39,6 +39,7 @@ fn a_child_limit_wait_is_visible_on_its_owning_workflow_and_wakes_that_workflow(
             lint_command: None,
             base_oid: None,
             single_session: false,
+            direct_fix_reason: None,
         };
         let id = wf.devrun_start(&spec).unwrap();
         let stage = match kind {

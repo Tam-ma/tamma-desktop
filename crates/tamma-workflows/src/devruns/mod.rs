@@ -228,6 +228,11 @@ pub struct StartSpec {
     /// the server.
     #[serde(default, skip_serializing)]
     pub single_session: bool,
+    /// When set, this coding run is a reviewer or person-revision send-back that starts
+    /// directly at `green` (or `SESSION` when `single_session` is set), skipping `design` and
+    /// `red`. Closed code: `"diff_review"` or `"person_revision"`. Local only.
+    #[serde(default, skip_serializing)]
+    pub direct_fix_reason: Option<String>,
 }
 
 /// Where a flow's policy runs: here ([`LocalBackend`]) or on the server (the daemon's Brain
@@ -347,10 +352,17 @@ impl DevBackend for LocalBackend {
                 Self::advance_debug(&s)
             }
             Kind::Coding => {
-                let mut s = if spec.single_session {
-                    coding::State::initial_session(&spec.labels, self.wait_secs)
-                } else {
-                    coding::State::initial(&spec.labels, self.wait_secs)
+                let mut s = match (spec.single_session, spec.direct_fix_reason.as_deref()) {
+                    (true, Some(reason)) => coding::State::initial_session_direct_fix(
+                        &spec.labels,
+                        self.wait_secs,
+                        reason,
+                    ),
+                    (true, None) => coding::State::initial_session(&spec.labels, self.wait_secs),
+                    (false, Some(reason)) => {
+                        coding::State::initial_direct_fix(&spec.labels, self.wait_secs, reason)
+                    }
+                    (false, None) => coding::State::initial(&spec.labels, self.wait_secs),
                 };
                 s.tools = spec.answered_tools.clone();
                 Self::advance_coding(&s)

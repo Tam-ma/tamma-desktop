@@ -297,6 +297,7 @@ fn a_dev_run_is_queued_by_its_own_id_and_reports_its_persisted_status() {
                 lint_command: None,
                 base_oid: None,
                 single_session: false,
+                direct_fix_reason: None,
             })
             .unwrap();
         wf.devrun_kick(&id);

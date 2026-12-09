@@ -176,6 +176,7 @@ impl Fx {
                 lint_command: None,
                 base_oid: None,
                 single_session: false,
+                direct_fix_reason: None,
             })
             .unwrap();
         wf.devrun_drive(&id).unwrap();

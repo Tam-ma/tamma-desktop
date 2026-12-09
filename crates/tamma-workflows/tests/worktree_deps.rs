@@ -699,6 +699,7 @@ fn devrun_propagates_deps_pending_instead_of_swallowing_into_failed_test() {
             lint_command: None,
             base_oid: Some(rec.resolved_base_oid.clone()),
             single_session: false,
+            direct_fix_reason: None,
         })
         .unwrap();
 
