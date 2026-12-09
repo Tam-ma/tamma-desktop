@@ -351,3 +351,51 @@ fn what_a_workflow_step_may_do_still_runs() {
     }
     assert_eq!(run.approvals_requested(), 0);
 }
+
+/// Tabby i13t: the coding step's `npm install wrangler` (deps.add, 85, above the dial 75) was
+/// refused by rule in 59 ms, with no model asked. The Orchestrator now decides it with its
+/// model: a refusal carries the model's guidance to the agent; an escalation holds the step
+/// (it reports the blocker, the Orchestrator asks the person in the main chat). Either way no
+/// card is shown and the model was asked once.
+#[test]
+fn a_held_step_ask_is_decided_by_the_orchestrators_model() {
+    const GUIDANCE: &str =
+        "Use the wrangler already in node_modules/.bin; do not install packages.";
+    for (reply, answer, outcome) in [
+        (
+            format!(r#"{{"decision":"deny","guidance":"{GUIDANCE}"}}"#),
+            "guard_triaged",
+            "denied",
+        ),
+        (
+            r#"{"decision":"escalate","reason":"The request needs wrangler to run deploy:local."}"#
+                .to_owned(),
+            "step_held",
+            "escalated",
+        ),
+    ] {
+        let run = Run::new();
+        let judge = FakeJudge::new(&reply);
+        run.judged_by(judge.clone(), Duration::from_secs(5));
+        let (turn, exec) = run.workflow_step("wf-deps", "implement", true, true);
+        let install = bash(
+            "install",
+            "npm install --no-save --no-package-lock --ignore-scripts wrangler",
+        );
+        let ApprovalDecision::Deny { reason } = exec.decide(&install) else {
+            panic!("{answer}: the install ran");
+        };
+        assert_eq!(judge.calls(), 1, "{answer}");
+        assert!(turn.lock().pending.is_empty(), "{answer}");
+        assert_eq!(run.approvals_requested(), 0, "{answer}");
+        let a = run.audits().pop().unwrap();
+        assert_eq!(a["decider"], "orchestrator", "{a}");
+        assert_eq!(a["routing"]["answer"], answer, "{a}");
+        assert_eq!(a["routing"]["judge"]["outcome"], outcome, "{a}");
+        if answer == "guard_triaged" {
+            assert!(reason.contains(GUIDANCE), "{reason}");
+        } else {
+            assert_eq!(reason, STEP_HELD_REFUSAL);
+        }
+    }
+}
