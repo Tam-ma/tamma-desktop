@@ -491,6 +491,8 @@ pub(crate) struct CompletionAssessment {
     /// Set only when the local landing itself is what is missing: the work is on its branch
     /// and the person has not merged it yet.
     pub waiting_for_local_merge: bool,
+    /// Commit revision verified by this completion check, if any (used to scope overrides).
+    pub revision: Option<String>,
 }
 
 /// Checks that cannot pass until the work is on the base branch.
@@ -604,15 +606,40 @@ fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
     }
 }
 
-/// Applies a person's active "Accept as is" overrides for `wf`'s current generation to failing
-/// checks, marking each overridden check `ok = true` with an explicit audit reason. Returns
-/// the list of check ids overridden in this evaluation.
-pub(crate) fn apply_overrides(wf: &WorkflowRow, checks: &mut [Check]) -> Vec<String> {
-    let overrides = crate::done_gates::active_overrides(wf);
+/// Outcome of applying active person overrides to a set of checks.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct OverrideApplication {
+    /// Check ids directly overridden by a person's active override.
+    pub overridden: Vec<String>,
+    /// Unrun `SKIPPED` check ids cleared only because a prerequisite check that caused
+    /// them to be skipped (e.g. `landed`) was explicitly overridden by a person.
+    pub skipped_due_to_override: Vec<String>,
+}
+
+/// Checks whose failure causes downstream completion or done-gate checks to be marked `SKIPPED`.
+const SKIP_PREREQUISITE_CHECKS: &[&str] = &[
+    "landed",
+    "end_state",
+    "nothing_waiting",
+    "review",
+    "visual_verify",
+];
+
+/// Applies a person's active "Accept as is" overrides for `wf`'s current generation, head,
+/// optional `revision`, and optional moved `base` tip to failing checks, marking each overridden
+/// check `ok = true` with an explicit audit reason. Only clears unrun `SKIPPED` checks when a
+/// prerequisite check that caused the skip was overridden, and explicitly records those check ids.
+pub(crate) fn apply_overrides_for(
+    wf: &WorkflowRow,
+    revision: Option<&str>,
+    base: Option<&str>,
+    checks: &mut [Check],
+) -> OverrideApplication {
+    let overrides = crate::done_gates::active_overrides_for(wf, revision, base);
     if overrides.is_empty() {
-        return Vec::new();
+        return OverrideApplication::default();
     }
-    let mut applied = Vec::new();
+    let mut app = OverrideApplication::default();
     for check in checks.iter_mut() {
         if check.ok {
             continue;
@@ -621,12 +648,16 @@ pub(crate) fn apply_overrides(wf: &WorkflowRow, checks: &mut [Check]) -> Vec<Str
             check.ok = true;
             check.open.clear();
             check.reason = Some(crate::done_gates::override_reason(ov, &check.id));
-            if !applied.iter().any(|id| id == &check.id) {
-                applied.push(check.id.clone());
+            if !app.overridden.iter().any(|id| id == &check.id) {
+                app.overridden.push(check.id.clone());
             }
         }
     }
-    if !applied.is_empty()
+    let prerequisite_overridden = app
+        .overridden
+        .iter()
+        .any(|id| SKIP_PREREQUISITE_CHECKS.contains(&id.as_str()));
+    if prerequisite_overridden
         && checks
             .iter()
             .all(|c| c.ok || c.reason.as_deref() == Some(crate::done_gates::SKIPPED))
@@ -636,12 +667,16 @@ pub(crate) fn apply_overrides(wf: &WorkflowRow, checks: &mut [Check]) -> Vec<Str
                 check.ok = true;
                 check.open.clear();
                 check.reason = Some(
-                    "Skipped because an earlier check was accepted as is by a person.".to_owned(),
+                    "Not run (skipped because a prerequisite check was accepted as is by a person)."
+                        .to_owned(),
                 );
+                if !app.skipped_due_to_override.iter().any(|id| id == &check.id) {
+                    app.skipped_due_to_override.push(check.id.clone());
+                }
             }
         }
     }
-    applied
+    app
 }
 
 pub(crate) struct ReportMeta<'a> {
@@ -829,9 +864,10 @@ pub(crate) fn commit_decision(
     let project_id = project_id_of(wf);
     let waiting_for_local_merge = assessment.waiting_for_local_merge;
     let gate_evidence = assessment.evidence;
+    let revision = assessment.revision;
     let mut checks = assessment.checks;
-    let active_overrides = crate::done_gates::active_overrides(wf);
-    let applied_overrides = apply_overrides(wf, &mut checks);
+    let active_overrides = crate::done_gates::active_overrides_for(wf, revision.as_deref(), None);
+    let applied = apply_overrides_for(wf, revision.as_deref(), None, &mut checks);
     let ask_overridden =
         crate::done_gates::override_for(&active_overrides, DoneGate::AskCompleted.id()).is_some();
     let items = assessment.items;
@@ -904,7 +940,7 @@ pub(crate) fn commit_decision(
         &audit,
         now,
     )?;
-    let mut overridden_ids: Vec<String> = applied_overrides;
+    let mut overridden_ids: Vec<String> = applied.overridden;
     for ov in &active_overrides {
         for id in &ov.overridden_checks {
             if !overridden_ids.iter().any(|seen| seen == id) {
@@ -912,11 +948,20 @@ pub(crate) fn commit_decision(
             }
         }
     }
+    let skipped_due_to_override = applied.skipped_due_to_override;
     let success_summary = if !overridden_ids.is_empty() && all_local_ok && governed_done {
         let base = assessment.success_summary.trim();
-        let suffix = format!("accepted as is despite {}", overridden_ids.join(", "));
+        let suffix = if skipped_due_to_override.is_empty() {
+            format!("accepted as is despite {}", overridden_ids.join(", "))
+        } else {
+            format!(
+                "accepted as is despite {}; unverified skipped checks: {}",
+                overridden_ids.join(", "),
+                skipped_due_to_override.join(", ")
+            )
+        };
         if base.is_empty() {
-            format!("Accepted as is despite {}", overridden_ids.join(", "))
+            format!("Accepted as is ({suffix})")
         } else {
             format!("{base} ({suffix})")
         }
@@ -939,6 +984,9 @@ pub(crate) fn commit_decision(
         payload["overridden_checks"] = json!(overridden_ids);
         payload["overrides"] = json!(crate::done_gates::override_evidence(&active_overrides));
     }
+    if !skipped_due_to_override.is_empty() {
+        payload["skipped_due_to_override"] = json!(skipped_due_to_override);
+    }
     if let Some(ready) = ready {
         // Not unfinished: the work is done and waits for the person to merge its branch.
         payload["verdict"] = json!("ready_to_merge");
@@ -955,6 +1003,9 @@ pub(crate) fn commit_decision(
     if let Some((mut local, verification)) = gate_evidence {
         if !active_overrides.is_empty() {
             local["overrides"] = json!(crate::done_gates::override_evidence(&active_overrides));
+        }
+        if !skipped_due_to_override.is_empty() {
+            local["skipped_due_to_override"] = json!(skipped_due_to_override);
         }
         payload["verification"] = verification;
         tx.execute(
@@ -1006,6 +1057,7 @@ pub(crate) fn interrupted(c: &Connection, wf: &WorkflowRow, state: &str, now: &s
         precomputed: None,
         waiting_for_local_merge: false,
         evidence: None,
+        revision: None,
     };
     commit_decision(c, wf, assessment, now)?;
     Ok(())
@@ -1863,9 +1915,9 @@ impl Workflows {
         if ctx.exact.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        // When a person already accepted exact_strings as is for this generation and head,
-        // skip running fresh mutation sweeps; apply_overrides marks the check overridden.
-        let active_overrides = crate::done_gates::active_overrides(wf);
+        // When a person already accepted exact_strings as is for this generation and revision,
+        // skip running fresh mutation sweeps; apply_overrides_for marks the check overridden.
+        let active_overrides = crate::done_gates::active_overrides_for(wf, Some(v.revision), None);
         if crate::done_gates::override_for(&active_overrides, DoneGate::ExactStrings.id()).is_some()
         {
             return Ok(None);
@@ -2753,6 +2805,7 @@ impl Workflows {
         let mut test_cache: Option<Value> = None;
         let mut gate_evidence: Option<(Value, Value)> = None;
         let mut gate_checks: Vec<Check> = Vec::new();
+        let mut checked_revision: Option<String> = None;
         // The ask the gates read: every source but the requirements (read on their own).
         let ask_texts: Vec<String> = sources
             .iter()
@@ -3103,6 +3156,9 @@ impl Workflows {
             gate_checks.extend(outcome.completion_checks());
             let mut local = outcome.evidence;
             local["revision"] = json!(base.revision);
+            if !base.revision.is_empty() {
+                checked_revision = Some(base.revision.clone());
+            }
             local["needs_confirmation"] = json!(base.needs_confirmation);
             local["criteria_missing"] = json!(outcome.criteria_missing);
             local["commands"] = json!(base.tests);
@@ -3150,10 +3206,11 @@ impl Workflows {
         // If all local checks passed (after applying active person overrides) and fast decisions
         // acting is enabled, let Jev evaluate strictly abstract inputs OUTSIDE the SQLite transaction.
         let mut preview_checks = checks.clone();
-        let _ = apply_overrides(wf, &mut preview_checks);
+        let _ = apply_overrides_for(wf, checked_revision.as_deref(), None, &mut preview_checks);
+        let active_for_rev =
+            crate::done_gates::active_overrides_for(wf, checked_revision.as_deref(), None);
         let ask_overridden =
-            crate::done_gates::override_for(&active_overrides, DoneGate::AskCompleted.id())
-                .is_some();
+            crate::done_gates::override_for(&active_for_rev, DoneGate::AskCompleted.id()).is_some();
         let failed_checks = u16::try_from(
             preview_checks.iter().filter(|c| !c.ok).count()
                 + usize::from(!ask_overridden && items.iter().any(|i| !i.done)),
@@ -3184,6 +3241,7 @@ impl Workflows {
             precomputed,
             waiting_for_local_merge,
             evidence: gate_evidence,
+            revision: checked_revision,
         })
     }
 }
@@ -3616,5 +3674,168 @@ mod tests {
             .map(|(_, i)| i["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["R2", "R4"]);
+    }
+
+    #[test]
+    fn apply_overrides_only_clears_skipped_checks_when_prerequisite_overridden_and_records_them() {
+        let make_wf = |overridden: &[&str]| {
+            let mut outputs = serde_json::Map::new();
+            outputs.insert(
+                "completion_overrides".into(),
+                json!([{
+                    "generation": 1,
+                    "overridden_checks": overridden,
+                    "principal": "local-uid:501",
+                    "bookmark_id": "bm-1",
+                    "at": "2026-01-01"
+                }]),
+            );
+            WorkflowRow {
+                workflow_id: "wf-skip".into(),
+                definition_id: "adl.issue-to-pr".into(),
+                definition_version: 1,
+                issue_id: "local-1".into(),
+                project_id: "proj".into(),
+                correlation_id: "c".into(),
+                status: "running".into(),
+                stage_index: 0,
+                generation: 1,
+                dry_run: false,
+                params: json!({}),
+                graph: Vec::new(),
+                accepted: std::collections::BTreeMap::new(),
+                outputs,
+                escalation: None,
+                occurrence_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            }
+        };
+
+        // Non-prerequisite override (`tasks`) must NOT silently clear an unrun `SKIPPED` check.
+        let wf_non_prereq = make_wf(&["tasks"]);
+        let mut checks = vec![
+            Check::new(DoneGate::Tasks, Err("task still open".into())),
+            Check::new(
+                DoneGate::TestsOnBase,
+                Err(crate::done_gates::SKIPPED.into()),
+            ),
+        ];
+        let applied = apply_overrides_for(&wf_non_prereq, None, None, &mut checks);
+        assert_eq!(applied.overridden, vec!["tasks"]);
+        assert!(applied.skipped_due_to_override.is_empty());
+        assert!(checks[0].ok);
+        assert!(
+            !checks[1].ok,
+            "SKIPPED check must remain failing when only non-prerequisite check was overridden"
+        );
+
+        // Prerequisite override (`landed`) clears downstream `SKIPPED` checks and explicitly
+        // records their IDs in `skipped_due_to_override`.
+        let wf_prereq = make_wf(&["landed"]);
+        let mut checks = vec![
+            Check::new(DoneGate::Landed, Err("not merged yet".into())),
+            Check::new(
+                DoneGate::TestsOnBase,
+                Err(crate::done_gates::SKIPPED.into()),
+            ),
+            Check::new(
+                DoneGate::ExactStrings,
+                Err(crate::done_gates::SKIPPED.into()),
+            ),
+        ];
+        let applied = apply_overrides_for(&wf_prereq, None, None, &mut checks);
+        assert_eq!(applied.overridden, vec!["landed"]);
+        assert_eq!(
+            applied.skipped_due_to_override,
+            vec!["tests_on_base", "exact_strings"]
+        );
+        assert!(checks.iter().all(|c| c.ok));
+        assert!(
+            checks[1]
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Not run"),
+            "{:?}",
+            checks[1].reason
+        );
+    }
+
+    #[test]
+    fn commit_decision_records_skipped_due_to_override_in_checked_event_and_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        conn.execute(
+            "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                subject_revision, attempt, request, response_schema, opened_at, closed_at,
+                consumed_by, response)
+             VALUES ('bm-confirm', 'wf-skip-commit', 1, ?1, ?2, 'check', 1, ?3, 'not-done/v1',
+                '2026-01-01', '2026-01-02', 'local-uid:501', ?4)",
+            rusqlite::params![
+                "user_escalation",
+                crate::done_gates::NOT_DONE,
+                json!({"kind": crate::done_gates::NOT_DONE, "confirm_completion": true})
+                    .to_string(),
+                json!({"decision": "accept"}).to_string(),
+            ],
+        )
+        .unwrap();
+        let outputs = json!({
+            "completion_overrides": [{
+                "generation": 1,
+                "overridden_checks": ["landed"],
+                "principal": "local-uid:501",
+                "bookmark_id": "bm-landed",
+                "at": "2026-01-01"
+            }]
+        });
+        conn.execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                graph, accepted, outputs, created_at, updated_at)
+             VALUES ('wf-skip-commit', 'adl.issue-to-pr', 1, 'local-1', 'proj', 'c', 'running',
+                0, 1, 0, '{}', '[]', '{}', ?1, '2026-01-01', '2026-01-01')",
+            rusqlite::params![outputs.to_string()],
+        )
+        .unwrap();
+        let wf = crate::engine::load_workflow(&conn, "wf-skip-commit").unwrap();
+        let assessment = CompletionAssessment {
+            checks: vec![
+                Check::new(DoneGate::Landed, Err("not merged yet".into())),
+                Check::new(
+                    DoneGate::TestsOnBase,
+                    Err(crate::done_gates::SKIPPED.into()),
+                ),
+            ],
+            items: Vec::new(),
+            open_review_comments: 0,
+            success_summary: "Done.".into(),
+            sources: Vec::new(),
+            test_cache: None,
+            precomputed: None,
+            waiting_for_local_merge: false,
+            evidence: Some((json!({}), json!({}))),
+            revision: None,
+        };
+        let tx = conn.transaction().unwrap();
+        let check = commit_decision(&tx, &wf, assessment, "2026-01-02").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(check["verdict"], "all_done", "{check}");
+        assert_eq!(check["overridden_checks"], json!(["landed"]));
+        assert_eq!(check["skipped_due_to_override"], json!(["tests_on_base"]));
+        assert!(
+            check["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unverified skipped checks: tests_on_base"),
+            "{}",
+            check["summary"]
+        );
+        let reloaded = crate::engine::load_workflow(&conn, "wf-skip-commit").unwrap();
+        assert_eq!(
+            reloaded.outputs["done_evidence"]["skipped_due_to_override"],
+            json!(["tests_on_base"])
+        );
     }
 }

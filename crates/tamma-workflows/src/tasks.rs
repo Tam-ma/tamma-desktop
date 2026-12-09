@@ -920,21 +920,24 @@ impl Workflows {
                 && not_done.is_some_and(|bm| crate::done_gates::needs_command_confirmation(&bm.request));
             let accept_as_is =
                 not_done.is_some() && p.response == TaskResponse::Accept && !confirm_completion && !confirm_commands;
-            if confirm_completion && p.response == TaskResponse::Accept && !crate::done_gates::by_person(principal) {
+            if confirm_completion
+                && p.response == TaskResponse::Accept
+                && !crate::done_gates::is_person_override_principal(principal)
+            {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::InvalidRequest,
                     crate::done_gates::OVERRIDE_PERSON_ONLY,
                     "Only a person can confirm completion.",
                 ));
             }
-            if confirm_commands && !crate::done_gates::by_person(principal) {
+            if confirm_commands && !crate::done_gates::is_person_override_principal(principal) {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::InvalidRequest,
                     crate::done_gates::OVERRIDE_PERSON_ONLY,
                     "Only a person can confirm commands.",
                 ));
             }
-            if accept_as_is && !crate::done_gates::by_person(principal) {
+            if accept_as_is && !crate::done_gates::is_person_override_principal(principal) {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::InvalidRequest,
                     crate::done_gates::OVERRIDE_PERSON_ONLY,

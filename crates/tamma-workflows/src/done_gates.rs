@@ -976,17 +976,53 @@ pub(crate) fn checked_where(revision: &str) -> String {
 
 /// Whether a principal is a person (not the Orchestrator, an agent, a schedule, or automation).
 pub(crate) fn by_person(principal: &str) -> bool {
-    !principal.is_empty()
-        && !principal.starts_with("orc:")
-        && !crate::requirements::driver::is_agent_principal(principal)
+    let trimmed = principal.trim();
+    if trimmed.is_empty() || trimmed != principal {
+        return false;
+    }
+    if trimmed == crate::tasks::LAWH_PRINCIPAL {
+        return true;
+    }
+    !trimmed.starts_with("orc:")
+        && trimmed != "orchestrator"
+        && !crate::requirements::driver::is_agent_principal(trimmed)
         && !matches!(
-            principal,
-            "cancelled" | "automation" | "tutorial" | "devrun" | "rules"
+            trimmed,
+            "cancelled" | "automation" | "tutorial" | "devrun" | "rules" | "mcp" | "cron"
         )
-        && !principal.starts_with("system")
-        && !principal.starts_with("provider:")
-        && !principal.starts_with("worker:")
-        && principal != crate::events::STORE_PRINCIPAL
+        && ![
+            "system",
+            "provider:",
+            "worker:",
+            "tammad.",
+            "devrun:",
+            "automation:",
+            "tutorial:",
+            "rules:",
+            "mcp:",
+            "cron:",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// Strict fail-closed allowlist of human principal forms permitted to confirm or override a
+/// not-done run ("Accept as is", "Confirm completion", "Confirm and re-check").
+pub(crate) fn is_person_override_principal(principal: &str) -> bool {
+    if principal.is_empty() || principal != principal.trim() {
+        return false;
+    }
+    if principal == crate::tasks::LAWH_PRINCIPAL {
+        return true;
+    }
+    let has_nonempty_suffix = |prefix: &str| {
+        principal
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace))
+    };
+    has_nonempty_suffix("local-uid:")
+        || has_nonempty_suffix("device:")
+        || has_nonempty_suffix("local:")
 }
 
 pub(crate) fn confirms_commands(note: &str) -> bool {
@@ -1093,6 +1129,8 @@ pub(crate) struct CompletionOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub implementation_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
@@ -1115,23 +1153,60 @@ fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
         .filter(|h| !h.is_empty())
 }
 
-/// Active person-authorized overrides for `wf`'s current generation and implementation head.
-pub(crate) fn active_overrides(wf: &WorkflowRow) -> Vec<CompletionOverride> {
+/// Active person-authorized overrides for `wf`'s current generation, implementation head,
+/// optional checked commit `revision`, and optional moved `base` tip. Fails closed on any
+/// mismatch or missing head/revision/base binding.
+pub(crate) fn active_overrides_for(
+    wf: &WorkflowRow,
+    revision: Option<&str>,
+    base: Option<&str>,
+) -> Vec<CompletionOverride> {
     let head = current_implementation_head(wf);
+    let revision = revision.filter(|r| !r.is_empty());
+    let base = base.filter(|b| !b.is_empty());
     wf.outputs
         .get("completion_overrides")
         .and_then(|v| serde_json::from_value::<Vec<CompletionOverride>>(v.clone()).ok())
         .unwrap_or_default()
         .into_iter()
         .filter(|o| {
-            o.generation == wf.generation
-                && by_person(&o.principal)
-                && match (o.implementation_head.as_deref(), head) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
+            if o.generation != wf.generation || !is_person_override_principal(&o.principal) {
+                return false;
+            }
+            let ov_head = o.implementation_head.as_deref().filter(|s| !s.is_empty());
+            match (ov_head, head) {
+                (Some(a), Some(b)) if a == b => {}
+                (None, None) => {}
+                _ => return false,
+            }
+            let ov_rev = o.revision.as_deref().filter(|s| !s.is_empty());
+            if let Some(cur_rev) = revision {
+                let premerge_head_match = o.stage.as_deref() == Some("before_merge")
+                    && ov_head.is_some_and(|h| head == Some(h));
+                match ov_rev {
+                    Some(r) if r == cur_rev => {}
+                    Some(_) if premerge_head_match => {}
+                    _ => return false,
                 }
+            } else if ov_rev.is_some() && ov_head.is_none() {
+                return false;
+            }
+            let ov_base = o.base.as_deref().filter(|s| !s.is_empty());
+            match (ov_base, base) {
+                (Some(a), Some(b)) if a == b => {}
+                (None, None) => {}
+                (Some(_), None)
+                    if o.stage.as_deref() == Some("before_merge") && ov_head.is_some() => {}
+                _ => return false,
+            }
+            true
         })
         .collect()
+}
+
+/// Active person-authorized overrides when no specific commit revision or moved base applies.
+pub(crate) fn active_overrides(wf: &WorkflowRow) -> Vec<CompletionOverride> {
+    active_overrides_for(wf, None, None)
 }
 
 /// The override covering `check_id`, if any. Overriding `tests_on_head` before merge also
@@ -1177,6 +1252,9 @@ pub(crate) fn override_evidence(overrides: &[CompletionOverride]) -> Vec<Value> 
             if let Some(rev) = o.revision.as_deref().filter(|r| !r.is_empty()) {
                 v["revision"] = json!(rev);
             }
+            if let Some(base) = o.base.as_deref().filter(|b| !b.is_empty()) {
+                v["base"] = json!(base);
+            }
             if let Some(note) = o.note.as_deref().filter(|n| !n.is_empty()) {
                 v["note"] = json!(note);
             }
@@ -1212,6 +1290,10 @@ pub(crate) fn record_override(
         .filter(|r| !r.is_empty())
         .map(str::to_owned)
         .or_else(|| implementation_head.clone());
+    let base = bookmark.request["base"]
+        .as_str()
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned);
     let stage = bookmark.request["stage"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -1224,6 +1306,7 @@ pub(crate) fn record_override(
     let entry = CompletionOverride {
         generation: wf.generation,
         revision: revision.clone(),
+        base: base.clone(),
         implementation_head,
         stage: stage.clone(),
         overridden_checks: overridden_checks.clone(),
@@ -1256,6 +1339,9 @@ pub(crate) fn record_override(
     });
     if let Some(rev) = revision {
         payload["revision"] = json!(rev);
+    }
+    if let Some(base) = base {
+        payload["base"] = json!(base);
     }
     if let Some(stage) = stage {
         payload["stage"] = json!(stage);
@@ -1341,7 +1427,7 @@ pub(crate) fn confirmed_completion(conn: &Connection, wf: &WorkflowRow) -> Resul
         |r| r.get::<_, String>(0),
     )?;
     for row in rows {
-        if by_person(&row?) {
+        if is_person_override_principal(&row?) {
             return Ok(true);
         }
     }
@@ -1813,6 +1899,10 @@ pub(crate) fn hold_advised(
         |r| r.get(0),
     )?;
     let revision = local["revision"].as_str().unwrap_or_default().to_owned();
+    let base = local["base"]
+        .as_str()
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned);
     let audit = check["audit_id"].as_str().unwrap_or("check").to_owned();
     let gate = Gate {
         workflow_id: &wf.workflow_id,
@@ -1836,7 +1926,7 @@ pub(crate) fn hold_advised(
         .map(|d| tamma_core::redact::sanitize(d, 600))
         .map(|d| d.trim().trim_end_matches('.').to_owned())
         .filter(|d| !d.is_empty());
-    let request = json!({
+    let mut request = json!({
         "kind": NOT_DONE,
         "stage": stage,
         "confirm_completion": confirm_completion,
@@ -1851,6 +1941,9 @@ pub(crate) fn hold_advised(
         "retry_recommended": retry_recommended,
         "failed_again": failed_again,
     });
+    if let Some(base) = base {
+        request["base"] = json!(base);
+    }
     let (bm, _) = open_bookmark(tx, &gate, &request, "not-done/v1", now)?;
     // Why checking again will not pass, first: the Orchestrator's diagnosis, else that the
     // same checks failed again.
@@ -2157,8 +2250,16 @@ pub(crate) fn resume(
     let response = crate::tasks::get_bookmark(tx, &bookmark.bookmark_id)?
         .and_then(|bm| bm.response)
         .unwrap_or_default();
-    if response["override_checks"] == true && by_person(principal) {
-        let note = feedback.or_else(|| response["reason"].as_str());
+    if response["override_checks"] == true && is_person_override_principal(principal) {
+        let note = feedback
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                response["reason"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
         record_override(tx, wf, bookmark, principal, note, now)?;
         return Ok(());
     }
@@ -3446,5 +3547,305 @@ mod tests {
         assert!(override_for(&active, "tests_kept").is_none());
         assert!(override_for(&active, "test_count").is_none());
         assert!(override_for(&active, "acceptance").is_none());
+    }
+
+    #[test]
+    fn person_override_principal_is_strictly_fail_closed() {
+        for allowed in [
+            "local-uid:501",
+            "local-uid:0",
+            "device:saqr-phone-1",
+            crate::tasks::LAWH_PRINCIPAL,
+            "local:test",
+        ] {
+            assert!(
+                is_person_override_principal(allowed),
+                "expected allowed: {allowed:?}"
+            );
+            assert!(by_person(allowed), "expected by_person: {allowed:?}");
+        }
+
+        for denied in [
+            "",
+            "   ",
+            "\t\n",
+            " local-uid:501",
+            "local-uid:501 ",
+            "local-uid:",
+            "local-uid:501 extra",
+            "device:",
+            "local:",
+            "orchestrator",
+            "orc:proj:1",
+            "agent:implementer",
+            "schedule:hourly",
+            "tammad.saqr",
+            "tammad.threads",
+            "tammad.connectors",
+            crate::events::STORE_PRINCIPAL,
+            "devrun:1",
+            "automation:nightly",
+            "tutorial:1",
+            "rules:auto",
+            "mcp:client",
+            "cron:daily",
+            "system:daemon",
+            "provider:claude",
+            "worker:1",
+            "unknown-principal",
+        ] {
+            assert!(
+                !is_person_override_principal(denied),
+                "expected override denied: {denied:?}"
+            );
+        }
+
+        // Hardened by_person also rejects whitespace, orchestrator, tammad.*, and prefixed bots.
+        for non_person in [
+            "",
+            "   ",
+            " local-uid:501 ",
+            "orchestrator",
+            "tammad.saqr",
+            "tammad.threads",
+            "tammad.connectors",
+            "devrun:1",
+            "automation:nightly",
+            "tutorial:1",
+            "rules:auto",
+            "mcp:client",
+            "cron:daily",
+        ] {
+            assert!(
+                !by_person(non_person),
+                "expected !by_person: {non_person:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn active_overrides_fail_closed_on_cloud_revision_missing_head_and_moved_base() {
+        // (a) Cloud workflow (no Implement stage, implementation_head = None):
+        //     override for commit-a applies only to commit-a, never commit-b or None.
+        let mut cloud_outputs = serde_json::Map::new();
+        cloud_outputs.insert(
+            "completion_overrides".into(),
+            json!([{
+                "generation": 1,
+                "revision": "commit-a",
+                "stage": "completion",
+                "overridden_checks": ["tests_on_base"],
+                "principal": "local-uid:501",
+                "bookmark_id": "bm-cloud",
+                "at": "2026-01-01"
+            }]),
+        );
+        let cloud_wf = WorkflowRow {
+            workflow_id: "wf-cloud".into(),
+            definition_id: "cloud.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "local-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "c".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({}),
+            graph: vec![crate::engine::StageDef::Cloud {
+                playbook: "cloud".into(),
+            }],
+            accepted: BTreeMap::new(),
+            outputs: cloud_outputs,
+            escalation: None,
+            occurrence_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            active_overrides_for(&cloud_wf, Some("commit-a"), None).len(),
+            1
+        );
+        assert!(
+            active_overrides_for(&cloud_wf, Some("commit-b"), None).is_empty(),
+            "cloud override for commit-a must not apply to commit-b"
+        );
+        assert!(
+            active_overrides_for(&cloud_wf, None, None).is_empty(),
+            "cloud override with revision must fail closed when revision is missing"
+        );
+
+        // (b) Override with implementation_head: Some("head-old") fails closed when
+        //     outputs["implement"]["head"] is missing or changed; and implementation_head: None
+        //     fails closed when outputs["implement"]["head"] is present.
+        let make_impl_wf = |head_out: Option<&str>, overrides: Value| WorkflowRow {
+            workflow_id: "wf-impl".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "local-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "c".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({}),
+            graph: vec![crate::engine::StageDef::Implement {
+                stage_id: "implement".into(),
+                plan_stage: "plan".into(),
+                test_spec_stage: "test_spec".into(),
+            }],
+            accepted: BTreeMap::new(),
+            outputs: {
+                let mut m = serde_json::Map::new();
+                if let Some(h) = head_out {
+                    m.insert("implement".into(), json!({"head": h}));
+                }
+                m.insert("completion_overrides".into(), overrides);
+                m
+            },
+            escalation: None,
+            occurrence_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let old_head_override = json!([{
+            "generation": 1,
+            "revision": "head-old",
+            "implementation_head": "head-old",
+            "stage": "before_merge",
+            "overridden_checks": ["tests_on_head"],
+            "principal": "local-uid:501",
+            "bookmark_id": "bm-head-old",
+            "at": "2026-01-01"
+        }]);
+        assert!(
+            active_overrides_for(
+                &make_impl_wf(None, old_head_override.clone()),
+                Some("head-old"),
+                None,
+            )
+            .is_empty(),
+            "(Some(head-old), None) must fail closed"
+        );
+        assert!(
+            active_overrides_for(
+                &make_impl_wf(Some("head-new"), old_head_override.clone()),
+                Some("head-new"),
+                None,
+            )
+            .is_empty(),
+            "changed implementation head must fail closed"
+        );
+        let no_head_override = json!([{
+            "generation": 1,
+            "revision": "head-cur",
+            "stage": "before_merge",
+            "overridden_checks": ["tests_on_head"],
+            "principal": "local-uid:501",
+            "bookmark_id": "bm-no-head",
+            "at": "2026-01-01"
+        }]);
+        assert!(
+            active_overrides_for(
+                &make_impl_wf(Some("head-cur"), no_head_override),
+                Some("head-cur"),
+                None,
+            )
+            .is_empty(),
+            "(None, Some(head-cur)) must fail closed"
+        );
+
+        // (c) Moved base tip invalidates a pre-merge override scoped to an earlier base (or no base).
+        let base_b1_override = json!([{
+            "generation": 1,
+            "revision": "head-cur",
+            "base": "base-b1",
+            "implementation_head": "head-cur",
+            "stage": "before_merge",
+            "overridden_checks": ["tests_on_head"],
+            "principal": "local-uid:501",
+            "bookmark_id": "bm-base-b1",
+            "at": "2026-01-01"
+        }]);
+        let wf_base = make_impl_wf(Some("head-cur"), base_b1_override);
+        assert_eq!(
+            active_overrides_for(&wf_base, Some("head-cur"), Some("base-b1")).len(),
+            1
+        );
+        assert!(
+            active_overrides_for(&wf_base, Some("head-cur"), Some("base-b2")).is_empty(),
+            "moved base tip B1 -> B2 must invalidate override"
+        );
+        // Post-merge completion check (base = None, merge commit revision) still honors the
+        // pre-merge override for the same implementation_head.
+        assert_eq!(
+            active_overrides_for(&wf_base, Some("merge-commit-m1"), None).len(),
+            1
+        );
+        // Override recorded without a base fails closed if base moves before merge.
+        let wf_unbased = make_impl_wf(Some("head-old"), old_head_override);
+        assert!(
+            active_overrides_for(&wf_unbased, Some("head-old"), Some("base-b2")).is_empty(),
+            "unbased pre-merge override must fail closed when base moved"
+        );
+    }
+
+    #[test]
+    fn resume_trims_whitespace_feedback_before_falling_back_to_response_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                graph, accepted, outputs, created_at, updated_at)
+             VALUES ('wf-trim', 'adl.issue-to-pr', 1, 'local-1', 'proj', 'c', 'escalated', 0, 1,
+                0, '{}', '[]', '{}', '{}', '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                subject_revision, attempt, request, response_schema, opened_at, closed_at,
+                consumed_by, response)
+             VALUES ('bm-trim', 'wf-trim', 1, ?1, ?2, 'check', 1, ?3, 'not-done/v1',
+                '2026-01-01', '2026-01-02', 'local-uid:501', ?4)",
+            params![
+                GATE,
+                NOT_DONE,
+                json!({
+                    "kind": NOT_DONE,
+                    "stage": "completion",
+                    "failed_checks": ["tasks"],
+                    "revision": "rev-1",
+                })
+                .to_string(),
+                json!({
+                    "decision": "accept",
+                    "override_checks": true,
+                    "reason": "  fallback reason kept  ",
+                })
+                .to_string(),
+            ],
+        )
+        .unwrap();
+        let wf = crate::engine::load_workflow(&tx, "wf-trim").unwrap();
+        let bm = crate::tasks::get_bookmark(&tx, "bm-trim").unwrap().unwrap();
+        resume(
+            &tx,
+            &wf,
+            &bm,
+            "local-uid:501",
+            Some("   \t  "),
+            false,
+            "2026-01-02",
+        )
+        .unwrap();
+        let reloaded = crate::engine::load_workflow(&tx, "wf-trim").unwrap();
+        assert_eq!(
+            reloaded.outputs["completion_overrides"][0]["note"],
+            json!("fallback reason kept")
+        );
     }
 }

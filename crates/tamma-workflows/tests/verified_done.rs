@@ -938,7 +938,7 @@ fn re_running_the_tests_from_the_card_checks_again_and_can_finish_the_run() {
     ).unwrap();
     let calls_before = h.runner.calls().len();
     // Only a person may accept a not-done run as is: Orchestrator, agents, schedules and
-    // automation are refused with WORKFLOW.COMPLETION.PERSON_ONLY and leave the card open.
+    // automation are refused with COMPLETION.OVERRIDE.PERSON_ONLY and leave the card open.
     for non_person in [
         "orc:shop:1",
         "agent:implementer",

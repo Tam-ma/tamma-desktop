@@ -4575,17 +4575,18 @@ impl Workflows {
                     params![wf.workflow_id, now, wf.generation],
                 )?;
                 let mut completed_payload = json!({"accepted": wf.accepted.len()});
-                let active_overrides = crate::done_gates::active_overrides(wf);
-                if !active_overrides.is_empty() {
-                    let mut overridden_checks: Vec<String> = Vec::new();
-                    for ov in &active_overrides {
-                        for id in &ov.overridden_checks {
-                            if !overridden_checks.iter().any(|seen| seen == id) {
-                                overridden_checks.push(id.clone());
-                            }
-                        }
-                    }
-                    completed_payload["overridden_checks"] = json!(overridden_checks);
+                if check["overridden_checks"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    completed_payload["overridden_checks"] = check["overridden_checks"].clone();
+                }
+                if check["skipped_due_to_override"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    completed_payload["skipped_due_to_override"] =
+                        check["skipped_due_to_override"].clone();
                 }
                 wf_event(
                     tx,
@@ -7033,15 +7034,24 @@ impl Workflows {
         // pushed or merged. A failure delivers nothing; the run's completion check then holds
         // it as not done for the person.
         let head = change["head"].as_str().unwrap_or_default();
-        let checked = self
-            .read(|c| load_workflow(c, &wf.workflow_id))?
+        let wf = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let checked = wf
             .outputs
             .get("premerge_check")
             .is_some_and(|p| p["revision"] == head && p["passed"] == true);
         if !checked {
-            if let Some(mut result) = self.premerge_check_for(wf, change)? {
-                let applied_overrides = crate::completion::apply_overrides(wf, &mut result.checks);
-                let active_overrides = crate::done_gates::active_overrides(wf);
+            if let Some(mut result) = self.premerge_check_for(&wf, change)? {
+                let applied = crate::completion::apply_overrides_for(
+                    &wf,
+                    Some(result.revision.as_str()),
+                    None,
+                    &mut result.checks,
+                );
+                let active_overrides = crate::done_gates::active_overrides_for(
+                    &wf,
+                    Some(result.revision.as_str()),
+                    None,
+                );
                 let passed = result.passed();
                 let now = self.now();
                 let mut premerge_output = json!({
@@ -7056,12 +7066,20 @@ impl Workflows {
                     "failed_checks": result.failed(),
                     "verification": result.wire,
                 });
-                if !applied_overrides.is_empty() {
+                if !applied.overridden.is_empty() {
                     let evidence = crate::done_gates::override_evidence(&active_overrides);
                     result.local["overrides"] = json!(evidence);
-                    premerge_output["overridden_checks"] = json!(applied_overrides);
+                    premerge_output["overridden_checks"] = json!(applied.overridden);
                     premerge_output["overrides"] = json!(evidence);
-                    event_payload["overridden_checks"] = json!(applied_overrides);
+                    event_payload["overridden_checks"] = json!(applied.overridden);
+                }
+                if !applied.skipped_due_to_override.is_empty() {
+                    result.local["skipped_due_to_override"] =
+                        json!(applied.skipped_due_to_override);
+                    premerge_output["skipped_due_to_override"] =
+                        json!(applied.skipped_due_to_override);
+                    event_payload["skipped_due_to_override"] =
+                        json!(applied.skipped_due_to_override);
                 }
                 self.tx(|tx| {
                     tx.execute(
@@ -7075,7 +7093,7 @@ impl Workflows {
                             wf.generation
                         ],
                     )?;
-                    wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", wf, &wf.status, event_payload)
+                    wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", &wf, &wf.status, event_payload)
                 })?;
                 if !passed {
                     return Ok(false);
@@ -7096,7 +7114,7 @@ impl Workflows {
                 if cancelled() {
                     return Ok(false);
                 }
-                match self.run_effect_for(wf, &stage, action, Some(change), previous.clone())? {
+                match self.run_effect_for(&wf, &stage, action, Some(change), previous.clone())? {
                     Step::Waiting { .. } => {
                         std::thread::sleep(std::time::Duration::from_millis(50))
                     }
@@ -9210,7 +9228,20 @@ impl Workflows {
         let Some(mut result) = result else {
             return Ok(None);
         };
-        let applied_overrides = crate::completion::apply_overrides(wf, &mut result.checks);
+        if let Some(base) = checked_base.as_deref() {
+            result.local["base"] = json!(base);
+        }
+        let applied = crate::completion::apply_overrides_for(
+            wf,
+            Some(result.revision.as_str()),
+            checked_base.as_deref(),
+            &mut result.checks,
+        );
+        let active_overrides = crate::done_gates::active_overrides_for(
+            wf,
+            Some(result.revision.as_str()),
+            checked_base.as_deref(),
+        );
         let now = self.now();
         let stage_id = wf.graph[wf.stage_index].id().to_owned();
         if result.passed() {
@@ -9225,13 +9256,17 @@ impl Workflows {
                 "passed": true,
                 "verification": result.wire,
             });
-            if !applied_overrides.is_empty() {
-                let active_overrides = crate::done_gates::active_overrides(wf);
+            if !applied.overridden.is_empty() {
                 let evidence = crate::done_gates::override_evidence(&active_overrides);
                 result.local["overrides"] = json!(evidence);
-                premerge_output["overridden_checks"] = json!(applied_overrides);
+                premerge_output["overridden_checks"] = json!(applied.overridden);
                 premerge_output["overrides"] = json!(evidence);
-                event_payload["overridden_checks"] = json!(applied_overrides);
+                event_payload["overridden_checks"] = json!(applied.overridden);
+            }
+            if !applied.skipped_due_to_override.is_empty() {
+                result.local["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+                premerge_output["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+                event_payload["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
             }
             let recorded = self.tx(|tx| {
                 let changed = tx.execute(
@@ -9355,12 +9390,26 @@ impl Workflows {
                 state.remove("diff_settle");
                 state.remove("reviewed_checkout");
             }
+            let mut premerge_output = json!({
+                "revision": result.revision,
+                "base": checked_base,
+                "passed": false,
+                "failed_checks": failed,
+                "verification": result.wire,
+            });
+            if !applied.overridden.is_empty() {
+                let evidence = crate::done_gates::override_evidence(&active_overrides);
+                result.local["overrides"] = json!(evidence);
+                premerge_output["overridden_checks"] = json!(applied.overridden);
+                premerge_output["overrides"] = json!(evidence);
+            }
+            if !applied.skipped_due_to_override.is_empty() {
+                result.local["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+                premerge_output["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+            }
             outputs.insert("fix_rounds".into(), json!(rounds + 1));
             outputs.insert("done_evidence".into(), result.local.clone());
-            outputs.insert(
-                "premerge_check".into(),
-                json!({"revision": result.revision, "base": checked_base, "passed": false, "failed_checks": failed, "verification": result.wire}),
-            );
+            outputs.insert("premerge_check".into(), premerge_output);
             let wake = self.tx(|tx| {
                 let changed = tx.execute(
                     "UPDATE workflows SET outputs = ?2, stage_index = ?3, updated_at = ?6 WHERE workflow_id = ?1
@@ -9395,6 +9444,23 @@ impl Workflows {
             &result.revision[..result.revision.len().min(12)]
         );
         let check = result.as_check(&audit);
+        let mut premerge_output = json!({
+            "revision": result.revision,
+            "base": checked_base,
+            "passed": false,
+            "failed_checks": failed,
+            "verification": result.wire,
+        });
+        if !applied.overridden.is_empty() {
+            let evidence = crate::done_gates::override_evidence(&active_overrides);
+            result.local["overrides"] = json!(evidence);
+            premerge_output["overridden_checks"] = json!(applied.overridden);
+            premerge_output["overrides"] = json!(evidence);
+        }
+        if !applied.skipped_due_to_override.is_empty() {
+            result.local["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+            premerge_output["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+        }
         let wake = self.tx(|tx| {
             let cur = load_workflow(tx, &wf.workflow_id)?;
             if cur.status != "running" || cur.generation != wf.generation || cur.stage_index != wf.stage_index {
@@ -9405,7 +9471,7 @@ impl Workflows {
                  WHERE workflow_id = ?1",
                 params![
                     wf.workflow_id,
-                    json!({"revision": result.revision, "base": checked_base, "passed": false, "failed_checks": failed, "verification": result.wire}).to_string(),
+                    premerge_output.to_string(),
                     result.local.to_string(),
                     check.to_string(),
                     now

@@ -3276,10 +3276,22 @@ fn accept_as_is_at_premerge_is_person_only_records_override_and_completes() {
 
     // Non-person principals are refused server-side with COMPLETION.OVERRIDE.PERSON_ONLY.
     for non_person in [
+        "",
+        "   ",
+        "orchestrator",
         "orc:shop:1",
         "agent:implementer",
         "schedule:hourly",
         "automation",
+        "automation:nightly",
+        "tammad.saqr",
+        "tammad.threads",
+        "tammad.connectors",
+        "devrun:1",
+        "tutorial:1",
+        "rules:auto",
+        "mcp:client",
+        "cron:daily",
         "system:daemon",
         tamma_workflows::events::STORE_PRINCIPAL,
     ] {
@@ -3358,7 +3370,10 @@ fn accept_as_is_at_premerge_is_person_only_records_override_and_completes() {
     // WORKFLOW.RUN.COMPLETED and WORKFLOW.COMPLETION.CHECKED carry override evidence.
     let completed = h.events_of("WORKFLOW.RUN.COMPLETED");
     assert_eq!(completed.len(), 1);
-    assert_eq!(completed[0]["overridden_checks"], json!(["tests_on_head"]));
+    assert_eq!(
+        completed[0]["overridden_checks"],
+        json!(["tests_on_base", "tests_on_head"])
+    );
     let checked = h.events_of(tamma_workflows::completion::EVENT);
     assert!(checked
         .iter()
