@@ -891,8 +891,7 @@ fn a_reply_with_a_json_mistake_is_repaired_by_the_account_that_wrote_it() {
     assert_eq!(calls.len(), 2);
     assert!(
         calls[1].exclude_accounts.is_empty(),
-        "the repair moved off the account that wrote the JSON: {:?}",
-        calls[1].exclude_accounts
+        "the repair moved off the account that wrote the JSON"
     );
 
     // No JSON object at all: the next account takes the step.
@@ -935,15 +934,7 @@ fn a_reply_with_a_json_mistake_is_repaired_by_the_account_that_wrote_it() {
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     respond(&wf, &approval, "accept", json!({}));
     let calls = ux_calls(&h);
-    assert_eq!(
-        calls.len(),
-        4,
-        "{:?}",
-        calls
-            .iter()
-            .map(|c| &c.exclude_accounts)
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(calls.len(), 4);
     assert!(calls[1].exclude_accounts.is_empty());
     assert!(calls[2].exclude_accounts.is_empty());
     assert_eq!(calls[3].exclude_accounts, vec!["claude-author".to_owned()]);
