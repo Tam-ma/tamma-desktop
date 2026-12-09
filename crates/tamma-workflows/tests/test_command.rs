@@ -2740,3 +2740,67 @@ fn the_orchestrator_asks_about_suggested_checks_only_above_the_dial() {
         "{at_20}"
     );
 }
+
+#[test]
+fn a_mixed_round_with_chat_ask_does_not_drop_other_tool_results() {
+    let queue_followup = |chat: &ClaimsDone, text: &str| {
+        chat.queued.lock().unwrap().push(ChatReply {
+            text: text.into(),
+            tool_calls: vec![],
+            provider_instance_id: Some("tamma-chat".into()),
+            output_tokens: 5,
+            models: Default::default(),
+        });
+    };
+    // Round 1: `workflow.start` fails alongside a completed `chat.ask` — the turn must continue
+    // so the model sees the failed tool result instead of silently dropping it.
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    queue_followup(&chat, "Follow-up after seeing the start error.");
+    let out = say(
+        &chat,
+        &wf,
+        PERSON,
+        "Please build GRID-112.",
+        "",
+        vec![
+            ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id": "does.not.exist"}),
+            },
+            ToolCall {
+                tool: "chat.ask".into(),
+                args: json!({"question": "Which branch?"}),
+            },
+        ],
+    );
+    assert_eq!(chat.turns.lock().unwrap().len(), 2, "{out}");
+    assert_eq!(out["reply"], "Follow-up after seeing the start error.");
+
+    // Round 1 with two `chat.ask` calls where the second fails (empty question) must also run
+    // the follow-up model turn so the failure is not swallowed.
+    let (h2, repo2) = Harness::new().with_git();
+    let project2 = Project::new();
+    let (wf2, chat2) = open_with_folder(&h2, &project2, &repo2);
+    queue_followup(&chat2, "Second question failed.");
+    let out2 = say(
+        &chat2,
+        &wf2,
+        PERSON,
+        "Please build GRID-112.",
+        "",
+        vec![
+            ToolCall {
+                tool: "chat.ask".into(),
+                args: json!({"question": "First question?"}),
+            },
+            ToolCall {
+                tool: "chat.ask".into(),
+                args: json!({"question": ""}),
+            },
+        ],
+    );
+    assert_eq!(chat2.turns.lock().unwrap().len(), 2, "{out2}");
+    assert_eq!(out2["reply"], "Second question failed.");
+}

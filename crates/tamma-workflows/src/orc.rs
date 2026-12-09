@@ -1985,7 +1985,14 @@ impl Workflows {
                     for check in &checks {
                         let argv: Vec<String> = check.split_whitespace().map(str::to_owned).collect();
                         let lint = check.ends_with("lint") || check.ends_with("clippy");
-                        if !crate::test_command::check_runs_under_dial(c, Path::new(path), &configured, &argv, lint)? {
+                        let answered = if lint {
+                            crate::test_command::confirmed_lint_in(&configured).is_some()
+                        } else {
+                            crate::test_command::confirmed_in(&configured).is_some()
+                        };
+                        if answered
+                            || !crate::test_command::check_runs_under_dial(c, Path::new(path), &configured, &argv, lint)?
+                        {
                             within_dial = false;
                             break;
                         }
@@ -3737,7 +3744,7 @@ impl Workflows {
                 emitted_step_text = true;
             }
             req.prompt.push_str(&format!("\nTamma: {}\n", reply.text));
-            let mut asked_person = false;
+            let mut only_asked = true;
             for call in &reply.tool_calls {
                 // Lookups never use up the reply's actions: checking first must not leave the
                 // action that matters undone.
@@ -3765,7 +3772,6 @@ impl Workflows {
                     let r = self.orc_chat_ask(&orc_id, &project, &message_id, command_id, call)?;
                     // The question is already in the chat: an empty final reply adds nothing.
                     emitted_step_text |= r["status"] == "completed";
-                    asked_person |= r["status"] == "completed";
                     r
                 } else if let (true, Some(run)) = (
                     subthreads::SIDE_QUEST_TOOLS.contains(&call.tool.as_str()),
@@ -3804,6 +3810,7 @@ impl Workflows {
                 ));
                 // An asked question shows as itself in the chat, not as an action.
                 let asked = r["tool"] == CHAT_ASK && r["status"] == "completed";
+                only_asked &= asked;
                 if !asked {
                     self.tx(|tx| {
                     let ty = match r["status"].as_str() {
@@ -3833,9 +3840,10 @@ impl Workflows {
                 }
                 tool_results.push(r);
             }
-            // A question put to the person ends the turn: it is already in the chat, and their
-            // next message comes back as the answer. Another model call would only restate it.
-            if asked_person {
+            // A question put to the person ends the turn when it was the only completed call in
+            // the round: it is already in the chat, and their next message comes back as the
+            // answer. Keep going if any other call ran or failed so its result is never dropped.
+            if only_asked {
                 break (String::new(), None, None);
             }
             req.prompt
@@ -4763,6 +4771,12 @@ mod not_started_tests {
         ] {
             assert_eq!(code(&[], true, reply), None, "{reply}");
         }
+        // A completed `chat.ask` ends the turn with an empty final reply; a failed `chat.ask`
+        // did not ask anything and still flags NotStarted.
+        let asked_ok = json!({"tool": CHAT_ASK, "status": "completed"});
+        let asked_err = json!({"tool": CHAT_ASK, "status": "failed"});
+        assert_eq!(code(&[asked_ok], true, ""), None);
+        assert_eq!(code(&[asked_err], true, ""), Some("not_called"));
     }
 
     #[test]
