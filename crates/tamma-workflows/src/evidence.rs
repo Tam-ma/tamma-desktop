@@ -184,6 +184,16 @@ fn files_of(
             if let Some(out) = data.facts.last_test_output.filter(|t| !t.trim().is_empty()) {
                 files.insert(format!("{base}/last-test-output.txt"), out);
             }
+            if let Some(reason) = data.facts.direct_fix_reason {
+                let meta = serde_json::json!({
+                    "skipped_stages": crate::devruns::coding::DIRECT_FIX_SKIPPED_STAGES,
+                    "sendback_reason": reason,
+                });
+                files.insert(
+                    format!("{base}/skipped-stages.json"),
+                    serde_json::to_string_pretty(&meta)?,
+                );
+            }
         }
         for (i, doc) in crate::devruns::store::docs(conn, run)?.iter().enumerate() {
             files.insert(
