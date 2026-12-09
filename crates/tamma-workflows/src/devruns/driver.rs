@@ -6725,8 +6725,14 @@ mod tests {
         assert_eq!(out.exit_code, Some(1));
         assert_eq!(applied, vec!["tests/feat_test.rs"]);
         let (seen_impl, seen_test) = runner.seen.lock().unwrap().clone().unwrap();
-        assert_eq!(seen_impl, "// base\n");
-        assert_eq!(seen_test.as_deref(), Some("#[test] fn feat() {}\n"));
+        assert_eq!(seen_impl.replace("\r\n", "\n"), "// base\n");
+        assert_eq!(
+            seen_test
+                .as_deref()
+                .map(|s| s.replace("\r\n", "\n"))
+                .as_deref(),
+            Some("#[test] fn feat() {}\n")
+        );
     }
 
     #[test]

@@ -1869,7 +1869,9 @@ fn session_fallback_to_red_drops_production_changes_and_keeps_tests() {
             "SESSION -> RED fallback must unwind HEAD back to base_oid"
         );
         assert_eq!(
-            std::fs::read_to_string(root.join("src/greet.rs")).unwrap(),
+            std::fs::read_to_string(root.join("src/greet.rs"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "// base placeholder\n",
             "modified production file must be restored to base_oid before RED runs"
         );
@@ -1878,7 +1880,9 @@ fn session_fallback_to_red_drops_production_changes_and_keeps_tests() {
             "newly added production file must be removed before RED runs"
         );
         assert_eq!(
-            std::fs::read_to_string(root.join("tests/greet_test.rs")).unwrap(),
+            std::fs::read_to_string(root.join("tests/greet_test.rs"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             RED_TEST,
             "session test file must be preserved for staged RED"
         );
