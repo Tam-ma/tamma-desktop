@@ -255,26 +255,44 @@ export function readEscalation(title: string, subject: unknown, reason?: unknown
     ...arr(evidence["issues"]),
     ...[fields["open_disagreement"], evidence["open_disagreement"]].flatMap((value) => Array.isArray(value) ? value : [value]),
   ];
-  const reviewIssues = reviewDetails.flatMap((value) => {
+  const reviewIssues: string[] = [];
+  const rawParserDetails: string[] = [];
+  for (const value of reviewDetails) {
     const issue = obj(value);
     const description = text(value) ?? text(issue["description"]) ?? text(issue["message"]) ?? text(issue["summary"]);
+    if (!description) continue;
+    if (isRawParserViolation(issue, description)) {
+      const formatted = formatTechnicalViolation(value) ?? description;
+      rawParserDetails.push(formatted);
+      continue;
+    }
     const action = text(issue["proposedAction"]) ?? text(issue["proposed_action"]);
-    return description ? [action && action !== description ? `${description}\n${action}` : description] : [];
-  });
+    reviewIssues.push(action && action !== description ? `${description}\n${action}` : description);
+  }
   const violations = arr(evidence["violations"]);
   const plainIssuesFromDaemon = strings(evidence["plain_issues"]);
   const violationIssues = plainIssuesFromDaemon.length
     ? plainIssuesFromDaemon
     : violations.flatMap((value) => {
+        const issue = obj(value);
+        const description = text(value) ?? text(issue["description"]) ?? text(issue["message"]) ?? text(issue["summary"]);
+        if (description && isRawParserViolation(issue, description)) return [];
         const direct = text(value);
         if (direct) return [direct];
-        const rendered = plainViolationIssue(obj(value), stageSubject);
+        const rendered = plainViolationIssue(issue, stageSubject);
         return rendered ? [rendered] : [];
       });
-  const technicalDetails = violations.flatMap((value) => {
-    const formatted = formatTechnicalViolation(value);
-    return formatted ? [formatted] : [];
-  });
+  const technicalDetails = [
+    ...rawParserDetails,
+    ...violations.flatMap((value) => {
+      const formatted = formatTechnicalViolation(value);
+      return formatted ? [formatted] : [];
+    }),
+    ...arr(evidence["technical_details"]).flatMap((value) => {
+      const formatted = formatTechnicalViolation(value);
+      return formatted ? [formatted] : [];
+    }),
+  ];
   const issues = [...reviewIssues, ...violationIssues];
   const valid = evidence["valid_reviews"];
   const expected = evidence["reviewers"];
@@ -312,12 +330,27 @@ export function escalationText(value: string): string {
     (code) => i18n.t(REASON_KEYS.get(code)!));
 }
 
+const RAW_PARSER_MESSAGE_RE =
+  /^(?:The reply has no JSON object\b|The reply has text (?:before|after) its JSON object\b|The reply ends before its JSON object closes\b|The reply's JSON breaks at line\b|the producer reply did not contain a JSON object\b)/i;
+
+function isRawParserViolation(issue: Record<string, unknown>, description: string): boolean {
+  return text(issue["code"]) === "OUTPUT.NOT_JSON" || RAW_PARSER_MESSAGE_RE.test(description);
+}
+
+const LEGACY_STAGE_INVALID_RE = /^Stage .+? could not produce a valid (.+?)\. Request a revision or reject\.$/i;
+
 export function escalationSummary(summary: string, context: EscalationContext): string {
   if (context.question && (!summary.trim() || /^(?:Stage .+? asks:|The .+? stage asks:)/i.test(summary))) {
     return escalationText(context.question);
   }
   if (!summary.trim() || /^Stage .+? stopped with \w+; request a revision or reject\.$/i.test(summary.trim())) {
     return escalationReason(context) || i18n.t("decision.escalation.needsPerson");
+  }
+  const legacyInvalid = LEGACY_STAGE_INVALID_RE.exec(summary.trim());
+  if (legacyInvalid && (context.reason || (!context.issues.length && context.technicalDetails?.length))) {
+    if (context.reason) return escalationText(context.reason);
+    const what = legacyInvalid[1]!.toLowerCase() === "change" ? "review" : legacyInvalid[1]!;
+    return `The model did not return a usable ${what} after retrying. Request a revision to try again, or reject to stop.`;
   }
   const normalizedStage = summary.replace(/^Stage\s+([A-Za-z0-9_-]+)\s+/i, (whole, stageId: string) => {
     const plain = plainStageSubject(stageId);
