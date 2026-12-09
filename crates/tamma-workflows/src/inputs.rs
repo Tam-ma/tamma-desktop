@@ -90,7 +90,9 @@ pub fn of_document(key: crate::documents::DocumentTypeKey) -> InputKind {
         K::Findings => InputKind::Findings,
         K::AmbiguityAssessment => InputKind::Ambiguity,
         K::Clarification => InputKind::Answers,
-        K::Plan | K::Decomposition | K::SprintPlan | K::BacklogOrdering => InputKind::Plan,
+        K::Plan | K::WorkBrief | K::Decomposition | K::SprintPlan | K::BacklogOrdering => {
+            InputKind::Plan
+        }
         K::TestSpec | K::TestPlan => InputKind::TestSpec,
         K::Design | K::UxSpec => InputKind::Design,
         K::Review => InputKind::ReviewHistory,

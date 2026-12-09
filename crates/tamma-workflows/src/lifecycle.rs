@@ -4204,6 +4204,7 @@ fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
         DocumentTypeKey::Design => "design",
         DocumentTypeKey::Diagnosis => "diagnosis",
         DocumentTypeKey::Prose => "document",
+        DocumentTypeKey::WorkBrief => "work brief",
     }
 }
 

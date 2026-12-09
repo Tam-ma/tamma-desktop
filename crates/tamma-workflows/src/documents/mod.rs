@@ -1,4 +1,4 @@
-//! D4-1 — the closed vocabulary of 17 Typed Work Documents, the immutable envelope, the
+//! D4-1 — the closed vocabulary of 18 Typed Work Documents, the immutable envelope, the
 //! deterministic two-layer validator and the lifecycle state/outcome vocabulary.
 //!
 //! The wire contract is `@tamma/document-contracts` (read-only, shared with Tamma SaaS):
@@ -30,7 +30,7 @@ pub const ENVELOPE_VERSION: u32 = 1;
 
 macro_rules! document_types {
     ($($variant:ident => $wire:literal),+ $(,)?) => {
-        /// The closed 17-member vocabulary. Order is part of the contract.
+        /// The closed 18-member vocabulary. Order is part of the contract.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum DocumentTypeKey { $($variant),+ }
 
@@ -69,10 +69,11 @@ document_types! {
     ThreatModel => "threat-model",
     UxSpec => "ux-spec",
     Prose => "prose",
+    WorkBrief => "work-brief",
 }
 
 /// Pinned registry size; changing it requires a conscious contract update.
-pub const DOCUMENT_TYPE_COUNT: usize = 17;
+pub const DOCUMENT_TYPE_COUNT: usize = 18;
 
 impl DocumentTypeKey {
     /// Case-sensitive parse; unknown keys fail with `DOCUMENT.TYPE.UNKNOWN`.
@@ -274,7 +275,7 @@ pub fn validate_envelope(input: &Value, refs: &ReferenceSets) -> ValidationRepor
                 return ValidationReport::from_violations(vec![Violation::new(
                     "SHAPE.INVALID_UNION",
                     "/documentType".into(),
-                    "documentType must be one of the 17 wire keys",
+                    "documentType must be one of the 18 wire keys",
                     true,
                 )])
             }
@@ -831,6 +832,14 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
             "Copy every exact/quoted string from the person's request or acceptance criteria character for character (the exact same spaces, quotes, arrows, and symbols) without reformatting (ASKED.EXACT_STRING_CHANGED).",
         ],
         K::Prose => &["body has text, not only whitespace (PROSE.BODY_BLANK)."],
+        K::WorkBrief => &[
+            "findings, ambiguity, plan and testSpec are required objects; ux is required whenever plan.tasks[].files touches frontend files (WORK_BRIEF.UX_MISSING).",
+            "Each part follows the same rules as its standalone document (findings, ambiguity-assessment, plan, test-spec and ux-spec), with pointers prefixed (/findings/..., /ambiguity/..., /plan/..., /testSpec/..., /ux/...).",
+            "Every testSpec.cases[].taskId names a task id in plan.tasks (TEST_SPEC.UNKNOWN_TASK).",
+            "When approved requirements have acceptance criteria, plan.acceptanceTests names a test carrying each criterion id (PLAN.ACCEPTANCE_TEST_MISSING, PLAN.ACCEPTANCE_TEST_UNNAMED, PLAN.UNKNOWN_CRITERION).",
+            "plan delivers every asked item; testSpec and ux keep every asked exact string byte for byte; none calls an asked item out of scope or not supported.",
+            "If ambiguity.recommendation is \"clarify\" or \"escalate\", Tamma opens a clarification card for the person before continuing.",
+        ],
         K::Decomposition | K::Plan => &[],
     };
     let mut rules: Vec<String> = fixed.iter().map(|rule| (*rule).to_owned()).collect();
@@ -847,6 +856,10 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
             ]);
         }
         K::TestSpec => rules.push(size_rule("test spec", "TEST_SPEC.TOO_LARGE")),
+        K::WorkBrief => {
+            rules.push(size_rule("plan", "PLAN.TOO_LARGE"));
+            rules.push(size_rule("test spec", "TEST_SPEC.TOO_LARGE"));
+        }
         _ => {}
     }
     rules
