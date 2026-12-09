@@ -599,8 +599,56 @@ pub fn check_semantics(key: DocumentTypeKey, d: &Value) -> Vec<Violation> {
                 );
             }
         }
+        K::WorkBrief => {
+            for (field, subkey) in [
+                ("findings", K::Findings),
+                ("ambiguity", K::AmbiguityAssessment),
+                ("plan", K::Plan),
+                ("testSpec", K::TestSpec),
+            ] {
+                if let Some(part) = d.get(field) {
+                    c.out
+                        .extend(prefix_violations(field, check_semantics(subkey, part)));
+                }
+            }
+            if let Some(ux) = d.get("ux") {
+                c.out
+                    .extend(prefix_violations("ux", check_semantics(K::UxSpec, ux)));
+            }
+            if let (Some(plan), Some(test_spec)) = (d.get("plan"), d.get("testSpec")) {
+                let tasks: BTreeSet<String> = a(plan, "tasks")
+                    .iter()
+                    .map(|t| s(t, "id").to_owned())
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                let refs = ReferenceSets {
+                    tasks: Some(tasks),
+                    ..ReferenceSets::default()
+                };
+                c.out.extend(prefix_violations(
+                    "testSpec",
+                    check_external(K::TestSpec, test_spec, &refs),
+                ));
+            }
+        }
     }
     c.out
+}
+
+/// Prefixes each violation's JSON pointer with `/{prefix}`.
+pub(crate) fn prefix_violations(prefix: &str, vs: Vec<Violation>) -> Vec<Violation> {
+    vs.into_iter()
+        .map(|mut v| {
+            if v.pointer.is_empty() {
+                v.pointer = format!("/{prefix}");
+            } else if v.pointer.starts_with('/') {
+                v.pointer = format!("/{prefix}{}", v.pointer);
+            } else {
+                v.pointer = format!("/{prefix}/{}", v.pointer);
+            }
+            v
+        })
+        .collect()
 }
 
 /// Caller-supplied reference checks (`external-refs.ts`).

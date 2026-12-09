@@ -63,7 +63,10 @@ fn every_type_registers_validates_and_survives_restart() {
     let list = wf
         .document_list(json!({"issue_id": "ISSUE-1", "limit": 100}))
         .unwrap();
-    assert_eq!(list["documents"].as_array().unwrap().len(), 17);
+    assert_eq!(
+        list["documents"].as_array().unwrap().len(),
+        tamma_workflows::documents::DOCUMENT_TYPE_COUNT
+    );
     let plan = ids[DocumentTypeKey::ALL
         .iter()
         .position(|k| *k == DocumentTypeKey::Plan)

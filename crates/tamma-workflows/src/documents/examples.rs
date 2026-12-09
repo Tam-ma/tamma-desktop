@@ -41,7 +41,37 @@ fn raw_valid(key: DocumentTypeKey) -> &'static str {
         K::ThreatModel => fixture!("threat-model/valid/mitigated-and-accepted.json"),
         K::UxSpec => fixture!("ux-spec/valid/inbox-flow.json"),
         K::Prose => fixture!("prose/valid/postmortem.json"),
+        K::WorkBrief => "",
     }
+}
+
+fn work_brief_example(for_prompt: bool) -> Value {
+    use DocumentTypeKey as K;
+    let plan = if for_prompt {
+        input(raw_prompt(K::Plan))
+    } else {
+        input(raw_valid(K::Plan))
+    };
+    let mut test_spec = input(raw_valid(K::TestSpec));
+    if let Some(cases) = test_spec["cases"].as_array_mut() {
+        let task_ids: Vec<String> = plan["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["id"].as_str().map(str::to_owned))
+            .collect();
+        for (i, case) in cases.iter_mut().enumerate() {
+            if let Some(id) = task_ids.get(i).or_else(|| task_ids.first()) {
+                case["taskId"] = Value::String(id.clone());
+            }
+        }
+    }
+    serde_json::json!({
+        "findings": input(raw_valid(K::Findings)),
+        "ambiguity": input(raw_valid(K::AmbiguityAssessment)),
+        "plan": plan,
+        "testSpec": test_spec,
+    })
 }
 
 /// The example a prompt shows, where it is fuller than [`raw_valid`]: it must pass every check
@@ -78,6 +108,7 @@ fn raw_invalid(key: DocumentTypeKey) -> &'static str {
         K::ThreatModel => fixture!("threat-model/invalid/unknown-stride.json"),
         K::UxSpec => fixture!("ux-spec/invalid/missing-error-state.json"),
         K::Prose => fixture!("prose/invalid/blank-body.json"),
+        K::WorkBrief => "",
     }
 }
 
@@ -90,6 +121,9 @@ fn input(raw: &str) -> Value {
 
 /// A valid example body for `key`.
 pub fn valid_example(key: DocumentTypeKey) -> Value {
+    if key == DocumentTypeKey::WorkBrief {
+        return work_brief_example(false);
+    }
     input(raw_valid(key))
 }
 
@@ -111,7 +145,11 @@ pub fn prompt_example(key: DocumentTypeKey) -> &'static Value {
 }
 
 fn marked(key: DocumentTypeKey) -> Value {
-    let plain = input(raw_prompt(key));
+    let plain = if key == DocumentTypeKey::WorkBrief {
+        work_brief_example(true)
+    } else {
+        input(raw_prompt(key))
+    };
     let mut body = plain.clone();
     // Puts `changed` at `at` when the body stays valid with it; says whether it did.
     let try_change = |body: &mut Value, at: &str, changed: Value| {
@@ -192,6 +230,11 @@ fn leaf_pointers(v: &Value, at: String, out: &mut Vec<String>, pick: &dyn Fn(&Va
 
 /// An invalid example body for `key` with the violation code it must produce.
 pub fn invalid_example(key: DocumentTypeKey) -> (Value, String) {
+    if key == DocumentTypeKey::WorkBrief {
+        let mut body = work_brief_example(false);
+        body["testSpec"]["cases"][0]["taskId"] = Value::String("UNKNOWN-TASK".into());
+        return (body, "TEST_SPEC.UNKNOWN_TASK".into());
+    }
     let raw = raw_invalid(key);
     let code = serde_json::from_str::<Value>(raw)
         .ok()

@@ -70,6 +70,11 @@ fn all_17_document_bodies_match_the_golden_corpus() {
     let refs = ReferenceSets::default();
     let mut checked = 0;
     for key in DocumentTypeKey::ALL {
+        // `WorkBrief` is a desktop-local composite document that splits into the individual
+        // SaaS contract documents on acceptance; it has no standalone SaaS fixture directory.
+        if *key == DocumentTypeKey::WorkBrief {
+            continue;
+        }
         let contract = key.wire();
         let valid: Vec<Fixture> = load(contract, "valid")
             .into_iter()

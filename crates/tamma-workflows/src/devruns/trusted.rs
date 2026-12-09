@@ -496,8 +496,89 @@ fn node_results(text: &str, summary: &NodeSummary) -> NodeResults {
     }
 }
 
-/// Whether the output shows the tests did not build.
-pub fn compile_error(text: &str) -> bool {
+/// Whether `line` (already stripped of ANSI escapes) reports a test that passed
+/// (`✔ name`, `✓ name`, TAP `ok 3 - name`, Go `ok  \tpkg\t0.1s`, `test x ... ok`,
+/// `--- PASS: x`, `PASS file`, pytest `file::test PASSED`). Such a line is never evidence of a
+/// broken build, whatever its test's name says: a spreadsheet's test named "a formula reading
+/// a syntax error gets the error" passes.
+fn reports_a_pass_clean(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('✔')
+        || t.starts_with('✓')
+        || is_ok_pass_line(t)
+        || t.starts_with("--- PASS")
+        || t.starts_with("PASS ")
+        || (t.starts_with("test ") && t.ends_with(" ... ok"))
+        || (t.contains("::") && (t.ends_with(" PASSED") || t.contains(" PASSED [")))
+}
+
+/// Whether `t` (already trimmed and ANSI-stripped) is a TAP passing line (`ok <digits>...`)
+/// or a Go package pass summary (`ok  \t<pkg>\t0.012s` / `ok\t<pkg>\t(cached)`), never
+/// arbitrary prose starting with `"ok "`.
+fn is_ok_pass_line(t: &str) -> bool {
+    // TAP: `ok <digits>` (e.g. `ok 3 - description`)
+    if let Some(rest) = t.strip_prefix("ok ") {
+        if rest
+            .split_whitespace()
+            .next()
+            .is_some_and(|tok| !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    // Go package summary: `ok  \t<pkg>\t0.012s` or `ok\t<pkg>\t(cached)`
+    if let Some(after_ok) = t.strip_prefix("ok") {
+        if let Some(rest) = after_ok.trim_start_matches(' ').strip_prefix('\t') {
+            let mut fields = rest.split('\t').map(str::trim);
+            if let (Some(pkg), Some(result)) = (fields.next(), fields.next()) {
+                let valid_pkg = !pkg.is_empty() && !pkg.contains(char::is_whitespace);
+                let valid_result = result == "(cached)"
+                    || (result.ends_with('s')
+                        && result.as_bytes().first().is_some_and(u8::is_ascii_digit));
+                return valid_pkg && valid_result;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `line` reports a test that passed (`✔ name`, `ok 3 - name`, `test x ... ok`,
+/// `--- PASS: x`, `file::test PASSED`). Strips ANSI escape sequences first.
+pub fn reports_a_pass(line: &str) -> bool {
+    let cleaned = super::test_report::strip_ansi(line);
+    reports_a_pass_clean(cleaned.as_ref())
+}
+
+/// `text` stripped of ANSI escape sequences and without the lines that report a passing test
+/// ([`reports_a_pass`]): what a diagnostic marker is looked for in.
+pub fn without_passes(text: &str) -> String {
+    let cleaned = super::test_report::strip_ansi(text);
+    cleaned
+        .lines()
+        .filter(|l| !reports_a_pass_clean(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether `text` (stripped of ANSI escape sequences) holds the marker `sign` as its own word
+/// at its start: `"SyntaxError"` is JavaScript's parse error, while `"FormulaSyntaxError"` is
+/// a program's own error class that a failing assertion may print.
+pub(crate) fn contains_marker(text: &str, sign: &str) -> bool {
+    let cleaned = super::test_report::strip_ansi(text);
+    let text = cleaned.as_ref();
+    let starts_word = sign.chars().next().is_some_and(char::is_alphanumeric);
+    text.match_indices(sign).any(|(at, _)| {
+        !starts_word
+            || text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// Whether `text` (already processed through [`without_passes`]) shows the tests did not
+/// build.
+pub(crate) fn has_compile_error(text: &str) -> bool {
     const SIGNS: &[&str] = &[
         "error[E",
         "could not compile",
@@ -511,7 +592,14 @@ pub fn compile_error(text: &str) -> bool {
         "error CS",
         "COMPILATION ERROR",
     ];
-    SIGNS.iter().any(|s| text.contains(s))
+    SIGNS.iter().any(|s| contains_marker(text, s))
+}
+
+/// Whether the output shows the tests did not build. Lines that report a passing test are
+/// not read ([`without_passes`]).
+pub fn compile_error(text: &str) -> bool {
+    let text = without_passes(text);
+    has_compile_error(&text)
 }
 
 const MISSING_CODE_MARKERS: &[&str] = &[
@@ -542,14 +630,19 @@ const MISSING_CODE_MARKERS: &[&str] = &[
 /// exist yet (a module, an export, a function), and the test files themselves parse. A
 /// syntax error in a test is never missing code.
 pub fn missing_code(text: &str) -> bool {
+    let text = without_passes(text);
+    let text = text.as_str();
     let broken_syntax = text.lines().any(|l| {
-        (l.contains("SyntaxError") && !l.contains("does not provide an export named"))
-            || l.contains("IndentationError")
-            || l.contains("error: expected")
-            || l.contains("error TS1005")
-            || l.contains("syntax error")
+        (contains_marker(l, "SyntaxError") && !l.contains("does not provide an export named"))
+            || contains_marker(l, "IndentationError")
+            || contains_marker(l, "error: expected")
+            || contains_marker(l, "error TS1005")
+            || contains_marker(l, "syntax error")
     });
-    !broken_syntax && MISSING_CODE_MARKERS.iter().any(|s| text.contains(s))
+    !broken_syntax
+        && MISSING_CODE_MARKERS
+            .iter()
+            .any(|s| contains_marker(text, s))
 }
 
 /// Whether a missing-code diagnostic in `text` appears alongside one of `files` (within a small
@@ -4897,6 +4990,67 @@ mod tests {
             ..input(&base_broken, &broken, None, &unnamed)
         };
         assert_eq!(red_counts(&inp).reason(), "test_error");
+    }
+
+    /// A passing test's name is not a build error, and a program's own error class that
+    /// ends in "SyntaxError" is not JavaScript's parse error.
+    #[test]
+    fn a_passing_test_or_an_own_error_class_is_not_a_build_error() {
+        let passes = "\u{2714} a formula reading a syntax error gets the error (0.2ms)\n\
+                      \u{2714} rejects SyntaxError input (0.1ms)\n\
+                      ok 3 - Cannot find module is reported\n\
+                      test parses::bad ... ok\n\
+                      \u{2716} ac1_sort_buttons_present (1.0ms)";
+        assert!(!compile_error(passes));
+        assert!(!missing_code(passes));
+        assert!(!compile_error("  FormulaSyntaxError: unexpected \"Z\""));
+        assert!(compile_error("SyntaxError: Unexpected token '}'"));
+        assert!(compile_error(
+            "file:///x.js:3\n  ^\n\nSyntaxError: Unexpected token"
+        ));
+        assert!(compile_error("Uncaught SyntaxError: bad"));
+    }
+
+    /// ANSI escape sequences (such as SGR codes ending in `m`) must be stripped before
+    /// detecting passing lines and compile-error markers.
+    #[test]
+    fn ansi_colored_errors_and_passing_lines_are_classified_correctly() {
+        // Colored real build/compile errors must still be detected.
+        assert!(compile_error(
+            "\x1b[31mSyntaxError\x1b[0m: Unexpected token '}'"
+        ));
+        assert!(compile_error(
+            "\x1b[1;31merror[E0308]\x1b[0m: mismatched types"
+        ));
+        assert!(compile_error(
+            "src/app.ts(1,5): \x1b[31merror TS2304\x1b[0m: Cannot find name 'foo'."
+        ));
+        assert!(compile_error(
+            "\x1b[31mCannot find module\x1b[0m './missing.js'"
+        ));
+        // Colored passing test lines must be recognized and excluded by `without_passes`.
+        let colored_pass =
+            "\x1b[32m ✓ \x1b[0m a formula reading a syntax error gets the error (SyntaxError)";
+        assert!(reports_a_pass(colored_pass));
+        assert!(!compile_error(colored_pass));
+        assert!(without_passes(colored_pass).is_empty());
+        // Tightened `reports_a_pass`: pytest requires `::`, `ok ` requires TAP digits or Go
+        // package summary tab format.
+        assert!(reports_a_pass(
+            "tests/test_calc.py::test_syntax_error PASSED"
+        ));
+        assert!(reports_a_pass(
+            "tests/test_calc.py::test_syntax_error PASSED [ 50%]"
+        ));
+        assert!(!reports_a_pass("SyntaxError: unexpected PASSED"));
+        assert!(!reports_a_pass("SyntaxError: check PASSED [1/2]"));
+        assert!(reports_a_pass("ok 1 - handles SyntaxError"));
+        assert!(reports_a_pass("ok  \tgithub.com/acme/calc\t0.014s"));
+        assert!(reports_a_pass("ok\tgithub.com/acme/calc\t(cached)"));
+        assert!(!reports_a_pass("ok so SyntaxError: Unexpected token"));
+        assert!(!reports_a_pass("ok - failed with SyntaxError"));
+        assert!(compile_error("ok so SyntaxError: Unexpected token"));
+        assert!(compile_error("SyntaxError: unexpected PASSED"));
     }
 
     #[test]

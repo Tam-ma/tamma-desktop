@@ -172,7 +172,10 @@ pub fn acceptance_request_for(
     revision: u32,
     stage_id: Option<&str>,
 ) -> DecisionRequest {
-    let kind = if document_type == DocumentTypeKey::Plan {
+    let kind = if matches!(
+        document_type,
+        DocumentTypeKey::Plan | DocumentTypeKey::WorkBrief
+    ) {
         DecisionKind::PlanAcceptance
     } else {
         DecisionKind::ReviewAcceptance

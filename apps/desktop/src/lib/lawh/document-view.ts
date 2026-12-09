@@ -240,6 +240,8 @@ function formatEntry(v: unknown, stepTitles: Readonly<Record<string, string>> = 
 }
 
 const DOC_TYPE_LABELS: Record<string, string> = {
+  "work-brief": "Work brief",
+  work_brief: "Work brief",
   plan: "Plan",
   "test-spec": "Test plan",
   test_spec: "Test plan",

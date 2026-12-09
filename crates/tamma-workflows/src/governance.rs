@@ -778,7 +778,7 @@ mod tests {
     ];
 
     /// Port of `gen/check.py` for Desktop: every existing Desktop catalog key (55 explicit +
-    /// 17 document types = 72) must map to **exactly one** v2 entry via `aliases`.
+    /// 18 document types = 73) must map to **exactly one** v2 entry via `aliases`.
     #[test]
     fn every_desktop_v1_key_maps_to_exactly_one_v2_entry() {
         let matrix = shipped_matrix();
@@ -789,7 +789,7 @@ mod tests {
         for doc in DocumentTypeKey::ALL {
             all_desktop_keys.push(doc.action_key());
         }
-        assert_eq!(all_desktop_keys.len(), 72);
+        assert_eq!(all_desktop_keys.len(), 73);
 
         for key in &all_desktop_keys {
             let mut hits: Vec<&str> = Vec::new();
