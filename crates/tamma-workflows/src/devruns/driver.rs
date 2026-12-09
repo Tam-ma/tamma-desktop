@@ -2114,9 +2114,15 @@ impl Workflows {
             .and_then(|w| w.params["repo_path"].as_str())
             .map(PathBuf::from);
         let source = lock(&self.role_prompts).clone();
-        let role_prompt = match source {
-            Some(src) => Some(src(repo.as_deref(), &role, &action)?),
-            None => None,
+        let role_prompt = match (crate::role_prompts::builtin_cell(&role, &action), source) {
+            (Some(builtin), Some(src)) => match src(repo.as_deref(), &role, &action) {
+                Ok(resolved) if resolved.contains("commit A") => Some(resolved),
+                Ok(resolved) => Some(format!("{resolved}\n\n{builtin}")),
+                Err(_) => Some(builtin.to_owned()),
+            },
+            (Some(builtin), None) => Some(builtin.to_owned()),
+            (None, Some(src)) => Some(src(repo.as_deref(), &role, &action)?),
+            (None, None) => None,
         };
         use crate::inputs::InputKind;
         let definition = match (kind, row.engine == "local") {

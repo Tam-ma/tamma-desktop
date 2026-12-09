@@ -177,6 +177,17 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
         ("adl", "implement:red" | "implement:green") => {
             &[Request, Answers, Requirements, Plan, TestSpec, Design]
         }
+        ("adl", "implement:tdd") => &[
+            Request,
+            Answers,
+            Requirements,
+            Plan,
+            TestSpec,
+            Design,
+            ReviewHistory,
+            Checks,
+            StageResult,
+        ],
         ("adl", "implement:fix-review") => &[
             Request,
             Answers,
@@ -280,6 +291,16 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
             ReviewHistory,
         ],
         // --- adl.coding / desktop-coding ------------------------------------------------
+        ("coding", "tdd") => &[
+            Request,
+            Requirements,
+            Plan,
+            TestSpec,
+            Design,
+            ReviewHistory,
+            Checks,
+            StageResult,
+        ],
         ("coding", "design") => &[Request, Requirements, Plan, TestSpec, ReviewHistory],
         ("coding", "red") => &[
             Request,
@@ -1077,6 +1098,7 @@ mod tests {
         adl_ux_design: "adl.issue-to-pr", "ux_design";
         adl_implement_red: "adl.issue-to-pr", "implement:red";
         adl_implement_green: "adl.issue-to-pr", "implement:green";
+        adl_implement_tdd: "adl.issue-to-pr", "implement:tdd";
         adl_implement_fix: "adl.issue-to-pr", "implement:fix";
         adl_implement_fix_review: "adl.issue-to-pr", "implement:fix-review";
         adl_diagnose: "adl.issue-to-pr", "implement-diagnose-2";
@@ -1097,6 +1119,7 @@ mod tests {
         debug_fix: "adl.debug", "fix";
         debug_verify: "adl.debug", "verify";
         debug_review: "desktop-debug", "review";
+        coding_tdd: "adl.coding", "tdd";
         coding_design: "adl.coding", "design";
         coding_red: "adl.coding", "red";
         coding_green: "desktop-coding", "green";

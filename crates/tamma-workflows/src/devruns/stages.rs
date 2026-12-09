@@ -528,9 +528,6 @@ pub fn stage_documents(
 
 /// Whether a stage reads Desktop's own test and lint output.
 pub fn reads_checks(kind: Kind, stage: &str) -> bool {
-    if kind == Kind::Coding && stage == coding::SESSION {
-        return true;
-    }
     crate::inputs::needs(
         match kind {
             Kind::Debug => debug::LOCAL_WORKFLOW_ID,

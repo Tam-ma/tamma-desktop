@@ -207,7 +207,7 @@ fn setup(
     let mut cfg = h.config();
     cfg.ports.dev_agent = Some(agent.clone());
     let events = h.events.clone();
-    let wf = Workflows::open(
+    let wf = common::open_after_tutorial(
         cfg,
         Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
             events.lock().unwrap().push(e.clone());
@@ -599,4 +599,90 @@ fn lint_failure_at_verify_sends_work_back_to_session() {
     let run = wf.devruns_get(json!({"run_id": id})).unwrap();
     assert_eq!(run["summary"]["tests_passed"], true, "{run}");
     assert_eq!(run["summary"]["lint_passed"], true, "{run}");
+}
+
+#[test]
+fn fast_path_param_starts_single_session_with_implement_tdd_prompt() {
+    let (h, repo, agent, _runner, wf, _base_oid) = setup(false);
+
+    // Start a workflow paused before implement, set params.fast_path = true (as PR E does),
+    // then let it advance into implement: it must launch a one-session coding run at `tdd`.
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        assert_eq!(turn.role, "developer");
+        assert_eq!(turn.action, "implement-tdd");
+        assert!(
+            turn.prompt
+                .contains("Implement the task test-first in a single session."),
+            "built-in implement-tdd prompt cell must be composed into the turn:\n{}",
+            turn.prompt
+        );
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        git_commit(root, "test: add failing greet tests");
+
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        git_commit(root, "feat: implement greet");
+
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+
+    // Start a workflow with `wait: false` (so it creates the row without driving yet), set
+    // `params.fast_path = true` (as PR E does), then drive it into `implement`: it must launch
+    // a one-session coding run at `tdd` with the built-in `implement-tdd` prompt cell.
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-FP-1",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "title": "Add greet helper",
+                "brief": "Add greet() returning hi.",
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET params = json_set(params, '$.fast_path', json('true')) WHERE workflow_id = ?1",
+        [&wf_id],
+    )
+    .unwrap();
+    drop(db);
+
+    wf.drive(&wf_id).unwrap();
+
+    // Verify a one-session coding run ran at `tdd` with zero VERIFY turns.
+    let st = wf.workflow_status(json!({"workflow_id": wf_id})).unwrap();
+    let drs = wf.devruns_list(json!({"open_only": false})).unwrap();
+    let stages: Vec<String> = agent.turns().into_iter().map(|t| t.stage).collect();
+    assert_eq!(
+        stages,
+        vec![coding::SESSION],
+        "fast_path workflow must run a single SESSION turn and zero VERIFY turns\nstatus={st}\ndevruns={drs}"
+    );
+
+    let recorded = h.events_of("WORKFLOW.INPUTS.RECORDED");
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e["definition_id"] == "adl.coding" && e["stage_key"] == "tdd"),
+        "expected WORKFLOW.INPUTS.RECORDED for adl.coding tdd: {recorded:?}"
+    );
 }

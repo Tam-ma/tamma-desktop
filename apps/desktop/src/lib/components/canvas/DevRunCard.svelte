@@ -11,6 +11,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
   import {
+    CODING_SESSION_STAGES,
     CODING_STAGES,
     DEBUG_STAGES,
     MAX_DEVRUN_ANSWER,
@@ -31,7 +32,9 @@
   const active = $derived(run.status === "active");
   const wait = $derived(active && run.waitingForYou ? run.wait : null);
   const offers = $derived(new Set(wait?.options ?? []));
-  const stages = $derived<readonly string[]>(run.kind === "debug" ? DEBUG_STAGES : CODING_STAGES);
+  const stages = $derived<readonly string[]>(
+    run.kind === "debug" ? DEBUG_STAGES : run.stage === "tdd" ? CODING_SESSION_STAGES : CODING_STAGES,
+  );
   const docs = $derived(detail ? keyDocuments(detail) : NO_DOCUMENTS);
   const approval = $derived(run.outcomeCode === "action_needs_approval" || run.outcomeCode === "action_denied" ? run.outcomeCode : null);
   const handoffs = $derived(detail?.children ?? []);

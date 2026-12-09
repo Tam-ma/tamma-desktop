@@ -2231,6 +2231,7 @@ export const ar: Record<MessageKey, string> = {
   "devruns.stage.debug.verify": "التحقق من الإصلاح",
   "devruns.stage.debug.review": "مراجعة الإصلاح",
   "devruns.stage.coding.start": "البدء",
+  "devruns.stage.coding.tdd": "كتابة الاختبارات وتنفيذ التغيير",
   "devruns.stage.coding.design": "كتابة ملاحظات التصميم",
   "devruns.stage.coding.red": "كتابة اختبارات فاشلة",
   "devruns.stage.coding.green": "جعل الاختبارات تنجح",

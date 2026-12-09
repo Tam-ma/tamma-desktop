@@ -85,6 +85,41 @@ pub fn issue_is_bug(params: &Value) -> bool {
     })
 }
 
+/// Built-in prompt cell for `("developer", "implement-tdd")` (one-session TDD coding run).
+///
+/// Used directly by Desktop's one-session coding stage (`coding::SESSION = "tdd"`, local only).
+/// Instructs commit-tests-first (commit A), then implement and refactor without editing the
+/// red tests, plus self-review checks on docs and config.
+pub const IMPLEMENT_TDD_PROMPT: &str = "\
+Implement the task test-first in a single session.\n\
+\n\
+1. Design: read the surrounding code and repository conventions, then decide error handling \
+(no swallowed errors), structured logging without secrets or personal data, observability, \
+and data safety (state changes only after writes succeed).\n\
+2. Red (commit A): write failing tests covering every acceptance criterion (named with its \
+criterion id, e.g. AC-1 -> `ac1_...`), edge cases, invalid input, failure paths, and logs \
+or traces where the project tests them. Run the project's test command to confirm every \
+new test fails because the behaviour is missing, then commit the failing tests alone first \
+(commit A) — adding only minimal stubs if needed for compilation.\n\
+3. Green: implement the change against your design decisions so every test passes. Do not \
+edit the red tests from commit A; if a red test is genuinely wrong, explain why in \
+`red_change_reason` so a reviewer can decide.\n\
+4. Refactor: clean up the implementation for clarity without changing behaviour, keeping \
+every test green and leaving the red tests untouched.\n\
+5. Self-review (docs and config): update docs and comments where behaviour or usage changed, \
+and verify config or environment changes are documented with safe defaults.\n\
+\n\
+Do not push or open a pull request, and do not print secrets or environment variables.";
+
+/// Built-in Desktop-only prompt cell for `(role, action)`, when the cell is not part of the
+/// vendored SaaS prompt store.
+pub fn builtin_cell(role: &str, action: &str) -> Option<&'static str> {
+    match (role, action) {
+        ("developer", "implement-tdd") => Some(IMPLEMENT_TDD_PROMPT),
+        _ => None,
+    }
+}
+
 /// Resolves `(repository root, role, action)` to the rendered role+action prompt. Installed by
 /// the host (the config catalog); an `Err` is a loud resolution failure that fails the step.
 pub type RolePromptSource =
@@ -982,5 +1017,18 @@ mod tests {
         let out = compose(Some("You are a developer."), "Reply with JSON.".into());
         assert!(out.starts_with("You are a developer."));
         assert!(out.ends_with("Reply with JSON."));
+    }
+
+    #[test]
+    fn implement_tdd_builtin_cell_composes_without_reply_shape() {
+        let prompt = builtin_cell("developer", "implement-tdd").expect("implement-tdd cell");
+        assert!(prompt.contains("commit A"));
+        assert!(prompt.contains("Refactor"));
+        assert!(prompt.contains("docs and config"));
+        assert_eq!(reply_block_problem(prompt), None);
+
+        let composed = devrun_step(Kind::Coding, coding::SESSION, prompt);
+        assert!(composed.contains("## Tamma step contract"));
+        assert_eq!(reply_shape_left(&composed), None);
     }
 }

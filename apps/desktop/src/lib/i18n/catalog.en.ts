@@ -2230,6 +2230,7 @@ export const en = {
   "devruns.stage.debug.verify": "verifying the fix",
   "devruns.stage.debug.review": "reviewing the fix",
   "devruns.stage.coding.start": "starting",
+  "devruns.stage.coding.tdd": "writing tests and implementing",
   "devruns.stage.coding.design": "writing design notes",
   "devruns.stage.coding.red": "writing failing tests",
   "devruns.stage.coding.green": "making the tests pass",
