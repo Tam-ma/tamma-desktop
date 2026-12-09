@@ -133,6 +133,8 @@ export interface CodingSummary {
   revision: boolean;
   /** Why the run last handed the change to debugging; `null`: it has not, or did not say. */
   handoffFailure: HandoffFailure | null;
+  /** Whether the run is currently in one-session TDD mode (`["tdd", "verify"]`). */
+  singleSession: boolean;
 }
 
 export interface DevRun {
@@ -299,6 +301,7 @@ function normalizeCodingSummary(v: unknown): CodingSummary {
     debugRounds: n(o["debug_rounds"]),
     revision: b(o["revision"]),
     handoffFailure: handoffFailure(o["handoff_failure"]),
+    singleSession: b(o["single_session"]),
   };
 }
 

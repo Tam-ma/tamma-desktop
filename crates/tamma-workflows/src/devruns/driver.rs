@@ -626,6 +626,7 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
                 // A revision (a review's or a done check's repair): its red may add no new tests,
                 // or tests that already pass, so the card does not read its counts as test-first.
                 "revision": local.as_ref().is_some_and(|s| s.is_revision_run),
+                "single_session": local.as_ref().is_some_and(|s| s.single_session),
                 // Why the run last handed the change to debugging (the policy's closed code, its
                 // stage dropped: `tests_not_passing`, `step_failed`, …), so the card says that and
                 // not that the tests kept failing.
@@ -934,10 +935,14 @@ impl Workflows {
                     .map(str::to_owned)
             })
             .flatten();
+        let single_session = kind == Kind::Coding
+            && start.single_session
+            && backend.engine() == "local"
+            && (start.direct_fix_reason.is_none() || direct_fix_reason.is_some());
         let facts = Facts {
             test_command: start.test_command.clone(),
             lint_command: start.lint_command.clone(),
-            single_session: kind == Kind::Coding && start.single_session,
+            single_session,
             is_bug: kind == Kind::Debug || coding::is_bug_task(&start.labels),
             direct_fix_reason: direct_fix_reason.clone(),
             base_oid: start.base_oid.clone(),
@@ -1023,6 +1028,7 @@ impl Workflows {
             let note = match (kind, start.parent_run_id.is_some()) {
                 (Kind::Debug, true) => "The change did not get through its attempts. Tamma is debugging it before trying again.",
                 (Kind::Debug, false) => "The cause of this bug is not known yet. Tamma is debugging it step by step: evidence, reproduction, hypotheses, then the fix.",
+                (Kind::Coding, _) if direct_fix_reason.is_some() && single_session => "Tamma is fixing the send-back findings directly in one session (skipping design and red), then verifying.",
                 (Kind::Coding, _) if direct_fix_reason.is_some() => "Tamma is fixing the send-back findings directly (skipping design and red): fix, refactor, checks, then self-review.",
                 (Kind::Coding, _) => "Tamma is writing this change test-first: design notes, failing tests, the change, then checks.",
             };
@@ -2097,10 +2103,12 @@ impl Workflows {
                 .and_then(|s| s.red_tests_sha256);
         }
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
-        // Red counts against the tests before red (or the one-session run): measured once,
-        // before the first red or session turn.
+        // Red counts against the tests before red (or the first one-session run): measured once,
+        // before the first red or non-direct-fix session turn. Direct-fix send-backs skip red
+        // and measure HEAD directly.
         if kind == Kind::Coding
-            && matches!(stage.as_str(), coding::RED | coding::SESSION)
+            && (stage == coding::RED
+                || (stage == coding::SESSION && facts.direct_fix_reason.is_none()))
             && facts.baseline.is_none()
         {
             if stage == coding::SESSION && facts.base_oid.is_none() {
@@ -2812,7 +2820,7 @@ impl Workflows {
             }
         };
         match stage {
-            coding::SESSION => {
+            coding::SESSION if facts.direct_fix_reason.is_none() => {
                 self.measure_session(
                     work, revision, run_id, step_seq, stage, root, git, facts, receipt, docs,
                 )?;
@@ -3125,7 +3133,11 @@ impl Workflows {
                     )?;
                 }
             }
-            coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
+            coding::SESSION
+            | coding::GREEN
+            | coding::REFACTOR
+            | coding::VERIFY
+            | coding::SELF_REVIEW => {
                 let run = self.run_test_command(work, root, facts)?;
                 // A pass or a failure is claimed only for a test command Tamma ran and saw
                 // end. With no command the agent's own report drives the gate, and the card
@@ -3176,7 +3188,7 @@ impl Workflows {
                     _ => Vec::new(),
                 };
                 if let Some(o) = &run {
-                    if matches!(stage, coding::GREEN | coding::VERIFY) {
+                    if matches!(stage, coding::SESSION | coding::GREEN | coding::VERIFY) {
                         self.record_measured(
                             run_id,
                             stage,
@@ -3197,6 +3209,11 @@ impl Workflows {
                     });
                 }
                 match stage {
+                    coding::SESSION => {
+                        let ok = passed && failing_guards.is_empty();
+                        stages::set_check(receipt, facts, stage, "red_tests_pass", ok, &output);
+                        stages::set_check(receipt, facts, stage, "behaviour_kept", ok, &output);
+                    }
                     coding::GREEN => stages::set_check(
                         receipt,
                         facts,
@@ -3381,12 +3398,18 @@ impl Workflows {
             guarded.sort();
             guarded.dedup();
             facts.guarded_test_files = guarded;
-            facts.lint_red_hash = None;
+            if facts.held_red_sha256.is_none() {
+                facts.lint_red_hash = None;
+            }
             facts.whole_file_red_hash = false;
             let sha = red_hash(root, facts);
+            let head_sha = match &facts.lint_red_hash {
+                Some((linted, before)) if sha.as_ref() == Some(linted) => before.clone(),
+                _ => sha.clone(),
+            };
             let c = receipt.coding.get_or_insert_with(Default::default);
             c.red_tests_sha256.clone_from(&sha);
-            c.head_red_tests_sha256.clone_from(&sha);
+            c.head_red_tests_sha256 = head_sha;
             if facts.held_red_sha256.is_none() {
                 facts.red_tests_sha256 = sha;
                 keep_red_snapshot(git, root, facts, true);
@@ -3542,7 +3565,9 @@ impl Workflows {
 
         facts.red_files = inspected.red_files;
         facts.guarded_test_files = inspected.guarded;
-        facts.lint_red_hash = None;
+        if !has_held_red {
+            facts.lint_red_hash = None;
+        }
         facts.whole_file_red_hash = false;
 
         let counts = trusted::parse_counts(&red_out);
@@ -5328,9 +5353,10 @@ fn session_changed_files(
     files
 }
 
-/// Whether the diff of a non-test file `path` in `base..commit` is purely a stub or module
-/// wiring (so a tests+stubs commit A can be measured directly instead of falling back to an
-/// overlay on `base`). Real implementation lines fail closed (`false`).
+/// Whether the diff of a non-test file `path` in `base..commit` is purely an additive stub or
+/// module wiring (so a tests+stubs commit A can be measured directly instead of falling back to
+/// an overlay on `base`). Deletions, modifications of existing code, and real implementation
+/// lines fail closed (`false`).
 fn is_stub_diff_at_commit(
     git: &tamma_git::Git,
     root: &Path,
@@ -5354,77 +5380,415 @@ fn is_stub_diff_at_commit(
     else {
         return false;
     };
-    let diff = String::from_utf8_lossy(&out.stdout);
-    let added: Vec<&str> = diff
-        .lines()
-        .filter_map(|l| l.strip_prefix('+').filter(|_| !l.starts_with("+++")))
-        .map(str::trim)
-        .filter(|l| {
-            !l.is_empty()
-                && !l.starts_with("//")
-                && !l.starts_with('#')
-                && !l.starts_with("/*")
-                && !l.starts_with('*')
-                && !l.starts_with("*/")
-                && !l.starts_with("--")
-        })
-        .collect();
-    if added.is_empty() {
-        return false;
-    }
-    let is_wiring = |l: &str| {
-        (l.starts_with("pub mod ")
-            || l.starts_with("mod ")
-            || l.starts_with("pub use ")
-            || l.starts_with("use ")
-            || l.starts_with("import ")
-            || l.starts_with("from ")
-            || l.starts_with("export * from ")
-            || l.starts_with("export {")
-            || l.starts_with("package "))
-            && !l.contains("=>")
-    };
-    if added.iter().all(|l| is_wiring(l)) {
-        return true;
-    }
-    let has_stub_marker = |l: &str| {
-        l.contains("todo!(")
-            || l.contains("unimplemented!(")
-            || l.contains("NotImplementedError")
-            || l.contains("NotImplemented")
-            || l.to_ascii_lowercase().contains("not implemented")
-            || l.contains("throw new Error")
-            || l == "pass"
-            || l == "..."
-    };
-    if !added.iter().any(|l| has_stub_marker(l)) {
-        return false;
-    }
-    // Reject real executable return values or single-line non-stub bodies mixed into the file.
-    for line in &added {
-        if let Some(rest) = line.strip_prefix("return ") {
-            if !rest.trim_end_matches(';').trim().is_empty() && !has_stub_marker(line) {
-                return false;
+    is_stub_diff_text(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Strips `//`, `/* ... */`, and non-attribute `#` comments from added diff lines while
+/// respecting single- and double-quoted string literals. Returns `None` on unterminated block
+/// comments so callers fail closed.
+fn strip_stub_comments(lines: &[&str]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for raw in lines {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        let mut quote: Option<u8> = None;
+        let mut buf = String::with_capacity(raw.len());
+        while i < bytes.len() {
+            if in_block {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    in_block = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
             }
-        }
-        if let (Some(open), Some(close)) = (line.find('{'), line.rfind('}')) {
-            if close > open && !is_wiring(line) {
-                let inside = line[open + 1..close].trim();
-                let is_type_decl = line.starts_with("struct ")
-                    || line.starts_with("pub struct ")
-                    || line.starts_with("enum ")
-                    || line.starts_with("pub enum ")
-                    || line.starts_with("interface ")
-                    || line.starts_with("export interface ")
-                    || line.starts_with("type ")
-                    || line.starts_with("export type ");
-                if !inside.is_empty() && !has_stub_marker(inside) && !is_type_decl {
-                    return false;
+            if let Some(q) = quote {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    buf.push(bytes[i] as char);
+                    buf.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    quote = None;
+                }
+                buf.push(bytes[i] as char);
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                quote = Some(bytes[i]);
+                buf.push(bytes[i] as char);
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'#' {
+                let rest = &raw[i..];
+                if !rest.starts_with("#[") && !rest.starts_with("#![") {
+                    break;
                 }
             }
+            // Preserve UTF-8 characters safely.
+            let ch = raw[i..].chars().next()?;
+            buf.push(ch);
+            i += ch.len_utf8();
+        }
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
         }
     }
-    true
+    (!in_block).then_some(out)
+}
+
+/// Checks that `s` is a single call starting with `prefix` (which must end with `(`) whose
+/// matching `)` is the very last character of `s`.
+fn is_single_call(s: &str, prefix: &str) -> bool {
+    let Some(after) = s.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    let bytes = after.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1 == bytes.len();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_not_impl_text(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("not implemented") || lower.contains("unimplemented") || lower.contains("todo")
+}
+
+/// True only when the entire trimmed line (comments already stripped) is a pure stub body
+/// expression/statement.
+fn is_pure_stub_stmt(line: &str) -> bool {
+    let s = line.trim().trim_end_matches(';').trim();
+    if s.is_empty() || s.contains(';') {
+        return false;
+    }
+    s == "pass"
+        || s == "..."
+        || s == "return NotImplemented"
+        || s == "raise NotImplementedError"
+        || is_single_call(s, "todo!(")
+        || is_single_call(s, "unimplemented!(")
+        || is_single_call(s, "raise NotImplementedError(")
+        || is_single_call(s, "throw new NotImplementedError(")
+        || (is_single_call(s, "throw new Error(") && has_not_impl_text(s))
+        || (is_single_call(s, "panic(") && has_not_impl_text(s))
+}
+
+fn is_wiring_line(l: &str) -> bool {
+    (l.starts_with("pub mod ")
+        || l.starts_with("mod ")
+        || l.starts_with("pub use ")
+        || l.starts_with("use ")
+        || l.starts_with("import ")
+        || l.starts_with("from ")
+        || l.starts_with("export * from ")
+        || l.starts_with("export {")
+        || l.starts_with("export type {")
+        || l.starts_with("package ")
+        || l.starts_with("extern crate "))
+        && !l.contains("=>")
+        && !l.contains('=')
+}
+
+fn strip_decl_modifiers(mut s: &str) -> &str {
+    loop {
+        let before = s;
+        for kw in [
+            "pub(crate) ",
+            "pub(super) ",
+            "pub ",
+            "export ",
+            "default ",
+            "async ",
+            "unsafe ",
+            "extern ",
+            "abstract ",
+            "declare ",
+            "readonly ",
+            "static ",
+        ] {
+            if let Some(rest) = s.strip_prefix(kw) {
+                s = rest.trim_start();
+            }
+        }
+        if let Some(rest) = s.strip_prefix("const ") {
+            let trimmed = rest.trim_start();
+            if trimmed.starts_with("fn ") {
+                s = trimmed;
+            }
+        }
+        if s == before {
+            return s;
+        }
+    }
+}
+
+fn is_typed_field_or_param(line: &str) -> bool {
+    if line.contains('=')
+        || line.contains('(')
+        || line.contains(')')
+        || line.contains('{')
+        || line.contains('}')
+        || line.contains("=>")
+    {
+        return false;
+    }
+    let mut s = line.trim();
+    for kw in [
+        "pub(crate) ",
+        "pub(super) ",
+        "pub ",
+        "readonly ",
+        "mut ",
+        "ref ",
+    ] {
+        if let Some(rest) = s.strip_prefix(kw) {
+            s = rest.trim_start();
+        }
+    }
+    let Some((lhs, rhs)) = s.split_once(':') else {
+        return false;
+    };
+    let name = lhs.trim().trim_end_matches('?');
+    if name.is_empty()
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || name.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let ty = rhs.trim().trim_end_matches([',', ';']).trim();
+    if ty.is_empty()
+        || matches!(ty, "break" | "continue" | "return" | "pass" | "yield")
+        || ty.starts_with("return ")
+        || ty.starts_with("throw ")
+        || ty.starts_with("raise ")
+        || ty.starts_with("yield ")
+    {
+        return false;
+    }
+    ty.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '_' | ':' | '<' | '>' | '[' | ']' | '&' | '\'' | '*' | '|' | '?' | '.' | ',' | ' '
+            )
+    })
+}
+
+/// Pure classifier for unified-0 diffs of non-test files in commit A. Fails closed on any
+/// deletion, modification, or non-stub executable line.
+fn is_stub_diff_text(diff: &str) -> bool {
+    let mut in_hunk = false;
+    let mut raw_added = Vec::new();
+    for line in diff.lines() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        // Any deletion or modification of existing production code fails closed.
+        if line.starts_with('-') {
+            return false;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            raw_added.push(added);
+        }
+    }
+    let Some(code_lines) = strip_stub_comments(&raw_added) else {
+        return false;
+    };
+    if code_lines.is_empty() {
+        return false;
+    }
+    if code_lines.iter().all(|l| is_wiring_line(l)) {
+        return true;
+    }
+
+    let mut saw_stub = false;
+    for line in &code_lines {
+        let l = line.as_str();
+        if is_pure_stub_stmt(l) {
+            saw_stub = true;
+            continue;
+        }
+        if is_wiring_line(l) {
+            continue;
+        }
+        if matches!(
+            l,
+            "{" | "}" | "};" | "}," | ")" | ");" | ")," | "]" | "];" | "],"
+        ) {
+            continue;
+        }
+        if (l.starts_with("#[") || l.starts_with("#![") || l.starts_with('@'))
+            && !l.contains(';')
+            && !l.contains('{')
+        {
+            continue;
+        }
+        if (l.starts_with(") -> ") || l.starts_with(") {") || l == ") {" || l.starts_with("where "))
+            && !l.contains(';')
+            && !l.contains('=')
+            && (!l.contains('{') || l.ends_with('{'))
+        {
+            continue;
+        }
+        // Arrow function stub declaration: `[export ]const name = (...) => { ... }`
+        let arrow_decl = l.strip_prefix("export ").unwrap_or(l);
+        if arrow_decl.starts_with("const ") && arrow_decl.contains("=>") {
+            let after_arrow = arrow_decl.split_once("=>").map_or("", |(_, r)| r.trim());
+            if after_arrow == "{" {
+                continue;
+            }
+            if let (Some(open), Some(close)) = (after_arrow.find('{'), after_arrow.rfind('}')) {
+                let trailing = after_arrow[close + 1..].trim();
+                let inside = after_arrow[open + 1..close].trim();
+                if open == 0
+                    && matches!(trailing, "" | ";" | ",")
+                    && (inside.is_empty() || is_pure_stub_stmt(inside))
+                {
+                    if is_pure_stub_stmt(inside) {
+                        saw_stub = true;
+                    }
+                    continue;
+                }
+            }
+            return false;
+        }
+
+        let decl = strip_decl_modifiers(l);
+        if decl.starts_with("fn ") || decl.starts_with("function ") || decl.starts_with("func ") {
+            if let Some(open) = decl.find('{') {
+                if let Some(close) = decl.rfind('}') {
+                    if close < open {
+                        return false;
+                    }
+                    let trailing = decl[close + 1..].trim();
+                    let inside = decl[open + 1..close].trim();
+                    if !matches!(trailing, "" | ";" | ",") {
+                        return false;
+                    }
+                    if !inside.is_empty() {
+                        if !is_pure_stub_stmt(inside) {
+                            return false;
+                        }
+                        saw_stub = true;
+                    }
+                } else if !decl.ends_with('{') {
+                    return false;
+                }
+            } else if decl.contains('=') {
+                return false;
+            }
+            continue;
+        }
+        if decl.starts_with("def ") {
+            if let Some(rparen) = decl.rfind(')') {
+                let tail = &decl[rparen + 1..];
+                let Some((_, after_colon)) = tail.split_once(':') else {
+                    return false;
+                };
+                let body = after_colon.trim();
+                if !body.is_empty() {
+                    if !is_pure_stub_stmt(body) {
+                        return false;
+                    }
+                    saw_stub = true;
+                }
+                continue;
+            }
+            if (decl.ends_with('(') || decl.ends_with(','))
+                && !decl.contains('=')
+                && !decl.contains(';')
+                && !decl.contains('{')
+                && !decl.contains('}')
+            {
+                continue;
+            }
+            return false;
+        }
+        if decl.starts_with("type ") {
+            if !decl.contains("=>") && !decl.contains('(') {
+                continue;
+            }
+            return false;
+        }
+        if decl.starts_with("struct ")
+            || decl.starts_with("enum ")
+            || decl.starts_with("trait ")
+            || decl.starts_with("impl ")
+            || decl.starts_with("class ")
+            || decl.starts_with("interface ")
+        {
+            if let Some(open) = decl.find('{') {
+                if let Some(close) = decl.rfind('}') {
+                    if close < open {
+                        return false;
+                    }
+                    let inside = decl[open + 1..close].trim();
+                    if inside.contains('=') || inside.contains('(') || inside.contains("=>") {
+                        return false;
+                    }
+                } else if !decl.ends_with('{') {
+                    return false;
+                }
+            } else if decl.contains('=') {
+                return false;
+            }
+            continue;
+        }
+        if is_typed_field_or_param(l) {
+            continue;
+        }
+        return false;
+    }
+    saw_stub
 }
 
 /// Picks the red tree for a one-session TDD run: the latest commit `A` in `base..HEAD` whose
@@ -6078,5 +6442,128 @@ mod tests {
         let (seen_impl, seen_test) = runner.seen.lock().unwrap().clone().unwrap();
         assert_eq!(seen_impl, "// base\n");
         assert_eq!(seen_test.as_deref(), Some("#[test] fn feat() {}\n"));
+    }
+
+    #[test]
+    fn is_stub_diff_text_fails_closed_on_deletions_comments_and_real_bodies() {
+        // Purely additive stubs and module wiring are accepted.
+        let rust_stub = "\
+diff --git a/src/greet.rs b/src/greet.rs
+--- /dev/null
++++ b/src/greet.rs
+@@ -0,0 +1,3 @@
++pub fn greet() -> &'static str {
++    todo!()
++}
+";
+        assert!(is_stub_diff_text(rust_stub));
+
+        let ts_stub = "\
+diff --git a/src/greet.ts b/src/greet.ts
+--- /dev/null
++++ b/src/greet.ts
+@@ -0,0 +1,3 @@
++export function greet(): string {
++  throw new Error(\"not implemented\");
++}
+";
+        assert!(is_stub_diff_text(ts_stub));
+
+        let py_stub = "\
+diff --git a/src/greet.py b/src/greet.py
+--- /dev/null
++++ b/src/greet.py
+@@ -0,0 +1,2 @@
++def greet() -> str:
++    raise NotImplementedError
+";
+        assert!(is_stub_diff_text(py_stub));
+
+        let wiring = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,0 +2 @@
++pub mod greet;
+";
+        assert!(is_stub_diff_text(wiring));
+
+        // Bug A: deleting/modifying existing production code MUST fail closed (`false`).
+        let deletes_prod = "\
+diff --git a/src/greet.rs b/src/greet.rs
+--- a/src/greet.rs
++++ b/src/greet.rs
+@@ -1 +1 @@
+-pub fn greet() -> &'static str { \"hi\" }
++pub fn greet() -> &'static str { todo!() }
+";
+        assert!(
+            !is_stub_diff_text(deletes_prod),
+            "deleting/modifying existing prod code must fail closed"
+        );
+
+        // Bug B1: commented-out stub marker in real implementation MUST fail closed.
+        let commented_todo = "\
+diff --git a/src/greet.rs b/src/greet.rs
+--- /dev/null
++++ b/src/greet.rs
+@@ -0,0 +1,4 @@
++pub fn greet(name: &str) -> String {
++    // todo!()
++    format!(\"hi {name}\")
++}
+";
+        assert!(
+            !is_stub_diff_text(commented_todo),
+            "commented todo!() must not qualify as stub"
+        );
+
+        // Bug B2: multi-line real implementation with a trailing stub marker MUST fail closed.
+        let multiline_impl_plus_todo = "\
+diff --git a/src/greet.rs b/src/greet.rs
+--- /dev/null
++++ b/src/greet.rs
+@@ -0,0 +1,6 @@
++pub fn greet(name: &str) -> String {
++    if !name.is_empty() {
++        return format!(\"hi {name}\");
++    }
++    todo!()
++}
+";
+        assert!(
+            !is_stub_diff_text(multiline_impl_plus_todo),
+            "multi-line real code mixed with todo!() must fail closed"
+        );
+
+        // Bug B3: normal `throw new Error(...)` validation error MUST fail closed.
+        let generic_throw = "\
+diff --git a/src/greet.ts b/src/greet.ts
+--- /dev/null
++++ b/src/greet.ts
+@@ -0,0 +1,6 @@
++export function greet(name: string): string {
++  if (!name) {
++    throw new Error(\"name is required\");
++  }
++  return `hi ${name}`;
++}
+";
+        assert!(
+            !is_stub_diff_text(generic_throw),
+            "generic throw new Error must not qualify as stub"
+        );
+
+        // Single-line statement smuggling alongside todo!() MUST fail closed.
+        let smuggled = "\
+diff --git a/src/greet.rs b/src/greet.rs
+--- /dev/null
++++ b/src/greet.rs
+@@ -0,0 +1,3 @@
++pub fn greet() -> &'static str {
++    do_real_work(); todo!()
++}
+";
+        assert!(!is_stub_diff_text(smuggled));
     }
 }

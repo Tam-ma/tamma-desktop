@@ -33,7 +33,11 @@
   const wait = $derived(active && run.waitingForYou ? run.wait : null);
   const offers = $derived(new Set(wait?.options ?? []));
   const stages = $derived<readonly string[]>(
-    run.kind === "debug" ? DEBUG_STAGES : run.stage === "tdd" ? CODING_SESSION_STAGES : CODING_STAGES,
+    run.kind === "debug"
+      ? DEBUG_STAGES
+      : run.stage === "tdd" || run.coding?.singleSession
+        ? CODING_SESSION_STAGES
+        : CODING_STAGES,
   );
   const docs = $derived(detail ? keyDocuments(detail) : NO_DOCUMENTS);
   const approval = $derived(run.outcomeCode === "action_needs_approval" || run.outcomeCode === "action_denied" ? run.outcomeCode : null);

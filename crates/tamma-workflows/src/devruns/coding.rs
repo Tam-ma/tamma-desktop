@@ -126,10 +126,31 @@ pub const RED_HASH_MISSING_NOTE: &str = "Tamma could not hash the red test files
 
 /// The checklist items deterministic `VERIFY` checks in one-session mode (no agent turn).
 pub const SINGLE_SESSION_VERIFY_CHECKS: &[&str] = &["build", "tests", "lint"];
+/// The checklist items a one-session direct-fix send-back (`SESSION` with `direct_fix_reason`)
+/// must cover (skipping `design` and `red` items, matching PR C's direct-fix send-back policy).
+pub const DIRECT_FIX_SESSION_CHECKS: &[&str] = &[
+    "red_tests_pass",
+    "design_followed",
+    "behaviour_kept",
+    "docs",
+    "config",
+];
 
 /// The checklist items each stage's receipt must cover in `single_session` mode or standard mode.
 pub fn required_checks_for(stage: &str, single_session: bool) -> &'static [&'static str] {
-    if single_session && stage == VERIFY {
+    required_checks_for_mode(stage, single_session, false)
+}
+
+/// The checklist items each stage's receipt must cover for a given `(single_session, direct_fix)`
+/// mode.
+pub fn required_checks_for_mode(
+    stage: &str,
+    single_session: bool,
+    direct_fix: bool,
+) -> &'static [&'static str] {
+    if single_session && direct_fix && stage == SESSION {
+        DIRECT_FIX_SESSION_CHECKS
+    } else if single_session && stage == VERIFY {
         SINGLE_SESSION_VERIFY_CHECKS
     } else {
         required_checks(stage)
@@ -615,8 +636,17 @@ pub fn evidence_gaps_for(
     single_session: bool,
     coding: Option<&CodingReceipt>,
 ) -> Vec<String> {
+    evidence_gaps_for_mode(stage, single_session, false, coding)
+}
+
+fn evidence_gaps_for_mode(
+    stage: &str,
+    single_session: bool,
+    direct_fix: bool,
+    coding: Option<&CodingReceipt>,
+) -> Vec<String> {
     let reported = coding.and_then(|c| c.checks.clone()).unwrap_or_default();
-    required_checks_for(stage, single_session)
+    required_checks_for_mode(stage, single_session, direct_fix)
         .iter()
         .filter(|id| match reported.iter().rev().find(|c| c.id == **id) {
             None => true,
@@ -897,10 +927,11 @@ impl State {
                     .as_deref()
                     .map(str::trim)
                     .filter(|r| !r.is_empty());
-                let candidate = c
-                    .head_red_tests_sha256
-                    .as_ref()
-                    .or(c.red_tests_sha256.as_ref());
+                let candidate = if stage == SESSION {
+                    c.head_red_tests_sha256.as_ref()
+                } else {
+                    c.red_tests_sha256.as_ref()
+                };
                 let accepted = self
                     .red_tests_sha256
                     .as_ref()
@@ -936,10 +967,12 @@ impl State {
                 return next.terminal(ESCALATE, "action_denied", &m);
             }
             Outcome::Succeeded => {}
-            // In SESSION, when the agent succeeded and Tamma saw tests fail at HEAD, judge red
-            // first so a refused red falls back to RED instead of looping on tests_not_passing.
+            // In first-run SESSION, when the agent succeeded and Tamma saw tests fail at HEAD,
+            // judge red first so a refused red falls back to RED instead of looping on
+            // tests_not_passing. Direct-fix SESSION skips red completely and revises SESSION.
             Outcome::NeedsRevision
                 if stage == SESSION
+                    && self.direct_fix_reason.is_none()
                     && receipt.is_some_and(|r| {
                         r.status == super::receipt::Status::Succeeded
                             && r.tests_passed == Some(false)
@@ -957,7 +990,12 @@ impl State {
                 };
                 return match stage.as_str() {
                     GREEN => next.revise(GREEN, GREEN, None, true, code),
-                    SESSION => next.revise(SESSION, SESSION, None, true, code),
+                    SESSION => {
+                        let note = (self.direct_fix_reason.is_some()
+                            && code == "tests_not_passing")
+                            .then_some("The tests do not pass yet.");
+                        next.revise(SESSION, SESSION, note, true, code)
+                    }
                     VERIFY => next.revise(VERIFY, fix_stage, Some(VERIFY_FAILED_NOTE), true, code),
                     RED_REVIEW => next.revise(
                         RED_REVIEW,
@@ -977,8 +1015,20 @@ impl State {
         // In SESSION with tests failing at HEAD, judge red before evidence_gaps so a refused red
         // falls back to RED and a red-accepted failure revises SESSION with tests_not_passing
         // (matching GREEN's order rather than reporting red_tests_pass as evidence_missing).
-        if !(stage == SESSION && receipt.tests_passed == Some(false)) {
-            let gaps = evidence_gaps_for(&stage, self.single_session, receipt.coding.as_ref());
+        // In single-session deterministic VERIFY when the test command could not start
+        // (`tests_passed` is `None`), skip evidence_gaps so VERIFY routes back to SESSION with
+        // `TESTS_NOT_RUN` instead of looping `VERIFY -> VERIFY` on `evidence_missing`.
+        if !(stage == SESSION
+            && self.direct_fix_reason.is_none()
+            && receipt.tests_passed == Some(false))
+            && !(self.single_session && stage == VERIFY && receipt.tests_passed.is_none())
+        {
+            let gaps = evidence_gaps_for_mode(
+                &stage,
+                self.single_session,
+                self.direct_fix_reason.is_some(),
+                receipt.coding.as_ref(),
+            );
             if !gaps.is_empty() {
                 next.last_gaps.clone_from(&gaps);
                 let note = format!("The receipt is missing evidence for: {}. Report each checklist item with the commands run and a summary of their output.", gaps.join(", "));
@@ -990,6 +1040,30 @@ impl State {
         let c = receipt.coding.clone().unwrap_or_default();
         match stage.as_str() {
             SESSION => {
+                // Direct-fix send-back (`diff_review` / `person_revision`) skips `design` and
+                // `red`: verify green tests on HEAD and proceed straight to deterministic VERIFY.
+                if self.direct_fix_reason.is_some() {
+                    if receipt.tests_passed.is_none() {
+                        return next.revise(
+                            SESSION,
+                            SESSION,
+                            Some(TESTS_NOT_RUN_NOTE),
+                            true,
+                            TESTS_NOT_RUN,
+                        );
+                    }
+                    if receipt.tests_passed != Some(true) {
+                        return next.revise(
+                            SESSION,
+                            SESSION,
+                            Some("The tests do not pass yet."),
+                            true,
+                            "tests_not_passing",
+                        );
+                    }
+                    next.refactor_done = true;
+                    return next.after_green();
+                }
                 // 1. Judge red with the same verdict rules as RED. If red is refused, fall back
                 //    cleanly to the separate RED step with the refusal reason.
                 let verdict = judge_red(receipt);
@@ -998,6 +1072,7 @@ impl State {
                         if c.red_tests_sha256.is_none() {
                             next.last_notes = Some(NO_TESTS_TO_KEEP_NOTE.into());
                             let mut s = next.go(RED);
+                            s.single_session = false;
                             s.is_revision = true;
                             s.rerun = Some(Rerun {
                                 reason: "no_tests_to_keep".into(),
@@ -1052,6 +1127,7 @@ impl State {
                         next.last_notes = Some(n);
                     }
                     let mut s = next.go(RED);
+                    s.single_session = false;
                     s.is_revision = true;
                     s.rerun = Some(Rerun {
                         reason: code.into(),
@@ -1084,11 +1160,7 @@ impl State {
                 let Some(accepted) = next.red_tests_sha256.clone() else {
                     return next.after_green();
                 };
-                let head_sha = c
-                    .head_red_tests_sha256
-                    .clone()
-                    .or_else(|| c.red_tests_sha256.clone());
-                let Some(sha) = head_sha else {
+                let Some(sha) = c.head_red_tests_sha256.clone() else {
                     return next.revise(
                         SESSION,
                         SESSION,
@@ -1881,7 +1953,8 @@ impl State {
     }
 
     fn merge_checks(&mut self, stage: &str, coding: Option<&CodingReceipt>) {
-        let required = required_checks_for(stage, self.single_session);
+        let required =
+            required_checks_for_mode(stage, self.single_session, self.direct_fix_reason.is_some());
         let mut reported: Vec<CheckState> = Vec::new();
         for c in coding.and_then(|c| c.checks.clone()).unwrap_or_default() {
             if !required.contains(&c.id.as_str()) {
@@ -1920,7 +1993,11 @@ impl State {
             return String::new();
         };
         let mut b = format!("# Coding: {}\n\nUse the {role} `{action}` prompt. {}\n\nUse the project's own tools and commands (its test runner, logger, tracer, build and linter); this step says what must be true, not which tool to use.\n\n", self.stage, self.goal());
-        let checks = required_checks_for(&self.stage, self.single_session);
+        let checks = required_checks_for_mode(
+            &self.stage,
+            self.single_session,
+            self.direct_fix_reason.is_some(),
+        );
         if !checks.is_empty() {
             b.push_str("## Checklist\n\nReport each item in coding.checks as {\"id\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\"}. Evidence is the commands you ran and a short summary of their output; for n/a it is the reason. A receipt without evidence is sent back.\n\n");
             if checks.iter().any(|id| na_needs_check(id)) {
@@ -1929,10 +2006,10 @@ impl State {
             }
             for id in checks {
                 let text = match (self.direct_fix_reason.is_some(), self.stage.as_str(), *id) {
-                    (true, GREEN, "red_tests_pass") => {
+                    (true, GREEN | SESSION, "red_tests_pass") => {
                         "all tests (including any tests added or updated for the findings) pass, with the run that shows it"
                     }
-                    (true, GREEN, "design_followed") => {
+                    (true, GREEN | SESSION, "design_followed") => {
                         "the fix addresses the send-back findings and follows the earlier design notes (error handling, logging, observability, data) where present"
                     }
                     _ => check_text(&self.stage, id),
@@ -1965,6 +2042,7 @@ impl State {
 
     fn goal(&self) -> String {
         match self.stage.as_str() {
+            SESSION if self.direct_fix_reason.is_some() => "This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, add or change tests as needed to cover the findings without breaking existing tests, refactor for clarity, and check docs/config. Report tests_passed from the full run.".into(),
             SESSION => {
                 let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write failing tests covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces, run them to confirm every new test fails for the missing behaviour, and commit the tests alone first (commit A); (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Tamma measures the red tests itself on commit A (or base plus the test files) and measures green on HEAD, so do not compute hashes or report test counts.");
                 if self.is_revision_run {
@@ -3405,6 +3483,220 @@ mod tests {
             assert!(s.skipped_stages.is_empty());
             assert!(s.result().get("skipped_stages").is_none());
             assert!(s.result().get("sendback_reason").is_none());
+        }
+    }
+
+    #[test]
+    fn single_session_missing_head_red_hash_revises_with_red_hash_missing() {
+        let s = State::initial_session(&[], 0);
+        // Red hash is present (from commit A), but head_red_tests_sha256 is None: must NOT
+        // silently fall back to commit A's hash and pass; must revise with `red_hash_missing`.
+        let r = session_receipt(2, 2, "assertion", SHA, None, true, None);
+        let next = s.advance(Some(&r), 0);
+        assert_eq!(next.stage, SESSION);
+        assert!(next.is_revision);
+        assert_eq!(rerun(&next), (Some("red_hash_missing"), None, 1));
+        assert_eq!(next.last_notes.as_deref(), Some(RED_HASH_MISSING_NOTE));
+    }
+
+    #[test]
+    fn single_session_red_refusal_clears_single_session_for_full_fallback() {
+        let s = State::initial_session(&[], 0);
+        let refused = session_receipt(2, 0, "assertion", SHA, Some(SHA), true, None);
+        let at_red = s.advance(Some(&refused), 0);
+        assert_eq!(at_red.stage, RED);
+        assert!(
+            !at_red.single_session,
+            "falling back from SESSION to RED must clear single_session"
+        );
+
+        // Full multi-step fallback path: RED -> GREEN -> REFACTOR -> VERIFY (fail -> GREEN) ->
+        // VERIFY (pass -> SELF_REVIEW) -> COMPLETE.
+        let mut red_ok = ok(
+            RED,
+            CodingReceipt {
+                tests_written: Some(2),
+                tests_failed: Some(2),
+                fail_reason: Some("assertion".into()),
+                red_tests_sha256: Some(SHA.into()),
+                ..Default::default()
+            },
+        );
+        red_ok
+            .documents
+            .push(DocSummary::of(DocKind::TestReport, "red failed"));
+        let at_green = at_red.advance(Some(&red_ok), 0);
+        assert_eq!(at_green.stage, GREEN);
+
+        let mut green_ok = ok(
+            GREEN,
+            CodingReceipt {
+                red_tests_sha256: Some(SHA.into()),
+                ..Default::default()
+            },
+        );
+        green_ok.tests_passed = Some(true);
+        let at_refactor = at_green.advance(Some(&green_ok), 0);
+        assert_eq!(at_refactor.stage, REFACTOR);
+
+        let mut refactor_ok = ok(
+            REFACTOR,
+            CodingReceipt {
+                red_tests_sha256: Some(SHA.into()),
+                ..Default::default()
+            },
+        );
+        refactor_ok.tests_passed = Some(true);
+        let at_verify = at_refactor.advance(Some(&refactor_ok), 0);
+        assert_eq!(at_verify.stage, VERIFY);
+
+        // VERIFY failure on fallback path MUST go back to GREEN, not SESSION.
+        let mut verify_fail = ok(
+            VERIFY,
+            CodingReceipt {
+                red_tests_sha256: Some(SHA.into()),
+                ..Default::default()
+            },
+        );
+        verify_fail.tests_passed = Some(false);
+        let retry_green = at_verify.advance(Some(&verify_fail), 0);
+        assert_eq!(retry_green.stage, GREEN);
+
+        let at_verify2 = retry_green.advance(Some(&green_ok), 0);
+        assert_eq!(at_verify2.stage, VERIFY);
+
+        // VERIFY pass on fallback path MUST go to SELF_REVIEW, not COMPLETE.
+        let mut verify_ok = ok(
+            VERIFY,
+            CodingReceipt {
+                red_tests_sha256: Some(SHA.into()),
+                ..Default::default()
+            },
+        );
+        verify_ok.tests_passed = Some(true);
+        let at_self_review = at_verify2.advance(Some(&verify_ok), 0);
+        assert_eq!(at_self_review.stage, SELF_REVIEW);
+
+        let mut sr_ok = ok(
+            SELF_REVIEW,
+            CodingReceipt {
+                red_tests_sha256: Some(SHA.into()),
+                ..Default::default()
+            },
+        );
+        sr_ok.review_approved = Some(true);
+        let done = at_self_review.advance(Some(&sr_ok), 0);
+        assert_eq!(done.stage, COMPLETE);
+    }
+
+    #[test]
+    fn single_session_verify_tests_not_run_routes_to_session_not_evidence_missing() {
+        let s = State::initial_session(&[], 0);
+        let r = session_receipt(2, 2, "assertion", SHA, Some(SHA), true, None);
+        let at_verify = s.advance(Some(&r), 0);
+        assert_eq!(at_verify.stage, VERIFY);
+        assert!(at_verify.single_session);
+
+        // Deterministic VERIFY when the test command could not start (`!ran(o)`): empty checks,
+        // `tests_passed: None`, `status: Succeeded`. Must route VERIFY -> SESSION with
+        // `TESTS_NOT_RUN` (never loop VERIFY -> VERIFY on `evidence_missing`).
+        let not_started = StepReceipt {
+            tests_passed: None,
+            coding: Some(CodingReceipt {
+                red_tests_sha256: Some(SHA.into()),
+                ..Default::default()
+            }),
+            ..StepReceipt::succeeded()
+        };
+        let next = at_verify.advance(Some(&not_started), 0);
+        assert_eq!(next.stage, SESSION);
+        assert_eq!(rerun(&next), (Some(TESTS_NOT_RUN), Some(VERIFY), 1));
+    }
+
+    #[test]
+    fn single_session_direct_fix_skips_design_and_red_and_completes_through_verify() {
+        for reason in [SENDBACK_DIFF_REVIEW, SENDBACK_PERSON_REVISION] {
+            let s = State::initial_session_direct_fix(&[REVISION_LABEL.into()], 0, reason);
+            assert_eq!(s.stage, SESSION);
+            assert!(s.single_session);
+            assert!(s.is_revision_run);
+            assert_eq!(s.direct_fix_reason.as_deref(), Some(reason));
+            assert_eq!(s.skipped_stages, vec![DESIGN, RED]);
+            assert!(s.red_tests_sha256.is_none());
+
+            let brief = s.brief();
+            assert!(
+                brief.contains("direct fix round (skipping `design` and `red`)"),
+                "{brief}"
+            );
+
+            // Failing tests revise SESSION (never fall back to RED).
+            let fail = StepReceipt {
+                tests_passed: Some(false),
+                coding: Some(CodingReceipt {
+                    checks: Some(
+                        DIRECT_FIX_SESSION_CHECKS
+                            .iter()
+                            .map(|id| CodingCheck {
+                                id: (*id).into(),
+                                status: "done".into(),
+                                evidence: "checked against the project's test run".into(),
+                            })
+                            .collect(),
+                    ),
+                    ..Default::default()
+                }),
+                ..StepReceipt::succeeded()
+            };
+            let retried = s.advance(Some(&fail), 0);
+            assert_eq!(retried.stage, SESSION);
+            assert_eq!(rerun(&retried), (Some("tests_not_passing"), None, 1));
+
+            // Passing HEAD goes straight to deterministic VERIFY without requiring red_tests_sha256.
+            let mut pass = fail.clone();
+            pass.tests_passed = Some(true);
+            let at_verify = retried.advance(Some(&pass), 0);
+            assert_eq!(at_verify.stage, VERIFY);
+            assert!(at_verify.single_session);
+
+            // VERIFY failure returns to SESSION.
+            let mut v_fail = StepReceipt {
+                tests_passed: Some(false),
+                coding: Some(CodingReceipt {
+                    checks: Some(
+                        SINGLE_SESSION_VERIFY_CHECKS
+                            .iter()
+                            .map(|id| CodingCheck {
+                                id: (*id).into(),
+                                status: "done".into(),
+                                evidence: "checked against the project's test run".into(),
+                            })
+                            .collect(),
+                    ),
+                    ..Default::default()
+                }),
+                ..StepReceipt::succeeded()
+            };
+            let back = at_verify.advance(Some(&v_fail), 0);
+            assert_eq!(back.stage, SESSION);
+
+            // Passing VERIFY completes without SELF_REVIEW and records skipped_stages + sendback_reason.
+            let at_verify2 = back.advance(Some(&pass), 0);
+            v_fail.tests_passed = Some(true);
+            let done = at_verify2.advance(Some(&v_fail), 0);
+            assert_eq!(done.stage, COMPLETE);
+            let res = done.result();
+            assert_eq!(res["skipped_stages"], json!(["design", "red"]));
+            assert_eq!(res["sendback_reason"], json!(reason));
+        }
+
+        // Unknown reason fails closed to full test-first DESIGN.
+        for bad in ["", "completion_remediation", "not_done"] {
+            let s = State::initial_session_direct_fix(&[REVISION_LABEL.into()], 0, bad);
+            assert_eq!(s.stage, DESIGN);
+            assert!(!s.single_session);
+            assert!(s.direct_fix_reason.is_none());
+            assert!(s.skipped_stages.is_empty());
         }
     }
 }

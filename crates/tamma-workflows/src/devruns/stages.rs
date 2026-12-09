@@ -783,7 +783,10 @@ pub fn prompt(
         p.push_str("\n## What this run has so far\n");
         p.push_str(&context);
     }
-    let commit_rule = if kind == Kind::Coding && stage == coding::SESSION {
+    let commit_rule = if kind == Kind::Coding
+        && stage == coding::SESSION
+        && f.direct_fix_reason.is_none()
+    {
         "Commit the failing tests alone first (commit A), then implement and refactor the change; do not push."
     } else {
         "Leave committing to Tamma."
