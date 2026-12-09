@@ -2009,12 +2009,46 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // the string: after it, "log" in "their `deploy:local` log" names a thing. An output
         // word after the string that the string does ("`npm run calc` must keep showing the
         // same value") shows something else: the string is what shows it, not what is shown.
+        // A command the person runs ("every line `npm run calc` prints") is what prints, not
+        // what is printed, unless the output word after it is passive ("`npm test` is shown").
         let after = lower_words(&text[end..to]);
-        if asks_output(&before, true) || (asks_output(&after, false) && !shows_another(&after)) {
+        if asks_output(&before, true)
+            || (asks_output(&after, false)
+                && !shows_another(&after)
+                && (!is_command(exact) || output_is_passive(&after)))
+        {
             return true;
         }
     }
     !found
+}
+
+/// Whether `exact` is a command a person runs: a known runner, then at least one argument
+/// ("npm run calc", "npx vitest run", "cargo test").
+fn is_command(exact: &str) -> bool {
+    const RUNNERS: &[&str] = &[
+        "npm", "npx", "pnpm", "yarn", "node", "bun", "deno", "cargo", "python", "python3", "go",
+        "make", "dotnet", "mvn", "gradle", "bundle", "rake",
+    ];
+    let mut words = exact.split_whitespace();
+    words.next().is_some_and(|w| RUNNERS.contains(&w)) && words.next().is_some()
+}
+
+/// Whether the first output word in `after` is passive ("is shown", "gets printed").
+fn output_is_passive(after: &[String]) -> bool {
+    const BE: &[&str] = &[
+        "is", "are", "be", "been", "being", "was", "were", "get", "gets", "got", "gotten",
+    ];
+    let Some(at) = after.iter().position(|w| output_word(w)) else {
+        return false;
+    };
+    let verb = after[at].as_str();
+    verb.ends_with("ed")
+        || verb.ends_with("wn")
+        || (!verb.ends_with("ing")
+            && after[at.saturating_sub(2)..at]
+                .iter()
+                .any(|w| BE.contains(&w.as_str())))
 }
 
 /// Whether `head` (a sentence up to a quoted string) gives the string as an example: its last
@@ -3425,6 +3459,45 @@ mod tests {
     /// no correct change does, and the run looped on `exact_strings` for over two hours. The
     /// formula text a criterion says a cell reads ("=SUM(A1:A4)") is still asked; the error it
     /// says is not shown ("#CYCLE!") is not.
+    /// gridcalc run 8: AC-19 says "every line `npm run calc` prints matches the value the page
+    /// shows". The command is what prints; the done check asked for it as a string to show,
+    /// and a whole coding round plus a second review (about 7 minutes) added a test for it.
+    #[test]
+    fn a_command_that_prints_before_its_object_is_not_a_string_to_show() {
+        let doc = "## Acceptance criteria\n- AC-19: Given A sheet has just been sorted on the page, when The page is reloaded, and the sheet is exported and run through `npm run calc -- sheet.json`, then The reloaded page shows the sorted sheet, localStorage gridcalc:sheet holds the sorted raw inputs, and every line `npm run calc` prints matches the value the page shows for that cell.\n";
+        let asked = exact_to_show(&build(&[]), Some(doc));
+        assert!(
+            !asked.iter().any(|(s, _)| s.starts_with("npm run calc")),
+            "{asked:?}"
+        );
+        // A command the text asks to be shown is still asked.
+        for (text, exact) in [
+            ("`npm test` is shown in the help.", "npm test"),
+            (
+                "The usage line says `npm run calc -- <sheet.json>`.",
+                "npm run calc -- <sheet.json>",
+            ),
+            ("The help prints `npm run calc` exactly.", "npm run calc"),
+        ] {
+            let got: Vec<String> = exact_to_show(&build(&[message("m1", text)]), None)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+            assert_eq!(got, [exact], "{text}");
+        }
+        // A plain word still shows: only a command does the printing.
+        let got: Vec<String> = exact_to_show(
+            &build(&[message("m1", "Every row `Saved` prints is green.")]),
+            None,
+        )
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+        assert_eq!(got, ["Saved"]);
+        assert!(is_command("npm run calc") && is_command("cargo test"));
+        assert!(!is_command("npm") && !is_command("Saved") && !is_command("Sort A→Z"));
+    }
+
     #[test]
     fn a_command_that_shows_a_value_is_not_a_string_to_show() {
         const TICKET: &str = "# GRID-112: Sort for lists, plus two bugs users reported\n\n## Bugs reported (symptoms from support)\n1. \"My totals sometimes show an old number, or 0, right after I change a value. Clicking around or reloading sometimes fixes it and sometimes doesn't, and `npm run calc` on the exported file can show yet another number.\" Seen most on sheets where people built the list bottom-up or put the total above the list.\n2. \"When I delete the last item of a list, the total under it turns into #CYCLE!. Deleting an item in the middle is fine.\" Same with deleting the last column of a range.\n\n## Constraints\n- Follow CONTRIBUTING.md and SPEC.md. No third-party packages, no build step, npm scripts unchanged.\n- The page and `npm run calc` must keep showing the same value for the same sheet.\n- One Undo puts the sheet back exactly as it was (formulas included); Redo sorts again; the sorted sheet survives a reload and `npm run calc` agrees with the page.\n";
