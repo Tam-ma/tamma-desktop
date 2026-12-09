@@ -1665,12 +1665,17 @@ fn a_card_does_not_recommend_check_again_when_the_orchestrator_says_it_cannot_pa
         .iter()
         .map(|o| o["label"].as_str().unwrap())
         .collect();
-    assert_eq!(labels, ["Check again", "Stop run"], "{card}");
+    assert_eq!(
+        labels,
+        ["Check again", "Accept as is", "Stop run"],
+        "{card}"
+    );
     assert_eq!(card["subject"]["retry_recommended"], false, "{card}");
+    assert_eq!(card["subject"]["accept_as_is"], true, "{card}");
     let summary = card["summary"].as_str().unwrap();
     assert!(
         summary.starts_with(
-            "Not done: exact_strings. Checking again is not likely to pass: The check looks for the text in the changed code, and the program builds it when it runs, so more retries can't fix that. Reply with what to change, or stop the run."
+            "Not done: exact_strings. Checking again is not likely to pass: The check looks for the text in the changed code, and the program builds it when it runs, so more retries can't fix that. Choose Check again to add a note with what to change, Accept as is to continue anyway, or Stop run."
         ),
         "{summary}"
     );
@@ -1694,7 +1699,7 @@ fn a_first_card_without_a_diagnosis_does_not_claim_the_checks_failed_again() {
     assert!(recommended(&card).is_empty(), "{card}");
     let summary = card["summary"].as_str().unwrap();
     assert!(
-        summary.starts_with("Not done: exact_strings. Checking again is not likely to pass without changes. Reply with what to change, or stop the run."),
+        summary.starts_with("Not done: exact_strings. Checking again is not likely to pass without changes. Choose Check again to add a note with what to change, Accept as is to continue anyway, or Stop run."),
         "{summary}"
     );
     assert!(!summary.contains("failed again"), "{summary}");
@@ -1726,6 +1731,35 @@ fn the_same_checks_failing_again_after_check_again_are_not_recommended_again() {
     );
     // Held for the Orchestrator twice, and for the person twice.
     assert_eq!(run.h.events_of("WORKFLOW.RUN.NOT_DONE").len(), 4);
+    // No second automatic pre-merge fix round after the person already sent exact_strings back.
+    let push_fixes: Vec<Value> = run
+        .h
+        .events_of("WORKFLOW.RUN.FIXING")
+        .into_iter()
+        .filter(|e| e["stage_id"] == "push")
+        .collect();
+    assert_eq!(
+        push_fixes.len(),
+        1,
+        "only the initial automatic fix round should run for exact_strings: {push_fixes:?}"
+    );
+    // Choosing "Accept as is" on the card breaks the loop and completes the run with override evidence.
+    common::respond(
+        &run.wf,
+        &second,
+        "accept",
+        json!({"feedback": "Exact text is built at runtime and already verified."}),
+    );
+    let done = run.status(&work);
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["completion_check"]["verdict"], "all_done", "{done}");
+    assert_eq!(
+        done["completion_check"]["overridden_checks"],
+        json!(["exact_strings"])
+    );
+    let overrides = run.h.events_of(tamma_workflows::completion::OVERRIDE_EVENT);
+    assert_eq!(overrides.len(), 1, "{overrides:?}");
+    assert_eq!(overrides[0]["overridden_checks"], json!(["exact_strings"]));
 }
 
 /// The tabby brief and answer give many quoted strings (commands, routes, status codes,

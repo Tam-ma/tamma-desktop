@@ -3222,3 +3222,527 @@ fn a_completion_check_of_a_plan_never_runs_the_projects_commands() {
     let (_h, calls) = plan_completion_calls();
     assert_completion_runs_no_project_commands(&calls, "npm test");
 }
+
+// ---------------------------------------------------------------------------------------
+// Issue #691: "Accept as is" person-only override and ending the pre-merge not-done loop
+// ---------------------------------------------------------------------------------------
+
+/// Choosing "Accept as is" on a pre-merge "Not done" card is strictly person-only, records
+/// a durable `WORKFLOW.COMPLETION.OVERRIDDEN` event with the overridden checks and note,
+/// carries override evidence through pre-merge, completion, and run-completed events, and
+/// lets the run merge and complete without failing again on the overridden check set.
+#[test]
+fn accept_as_is_at_premerge_is_person_only_records_override_and_completes() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer
+        .on(ImplementPhase::Fix, &[("src/fix.rs", "pub fn fix() {}\n")]);
+    // Red(false), green(true), premerge(false) -> 1 auto-fix: fix(true), premerge(false) ->
+    // holds not_done; after "Accept as is", premerge(false -> overridden!) -> merge ->
+    // post-merge tests_on_base(false -> covered by tests_on_head override!) -> completed!
+    h.runner
+        .outcomes(&[false, true, false, true, false, false, false]);
+    let held = start_local_adl(&wf, &repo, "shop", "Ship feature.");
+    let id = held["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(held["status"], "escalated", "{held}");
+    assert_eq!(held["escalation"]["code"], "not_done", "{held}");
+    assert_eq!(
+        held["escalation"]["failed_checks"],
+        json!(["tests_on_head"])
+    );
+    assert!(held["outputs"]["merge"].is_null(), "nothing merged yet");
+
+    let card = common::pending_task(&wf, &id);
+    assert_eq!(card["subject"]["accept_as_is"], true, "{card}");
+    let labels: Vec<&str> = card["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["Check again", "Accept as is", "Stop run"]);
+    // "Accept as is" is never the recommended default.
+    let accept_opt = card["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "accept")
+        .unwrap();
+    assert_eq!(accept_opt["recommended"], false);
+
+    // Non-person principals are refused server-side with COMPLETION.OVERRIDE.PERSON_ONLY.
+    for non_person in [
+        "",
+        "   ",
+        "orchestrator",
+        "orc:shop:1",
+        "agent:implementer",
+        "schedule:hourly",
+        "automation",
+        "automation:nightly",
+        "tammad.saqr",
+        "tammad.threads",
+        "tammad.connectors",
+        "devrun:1",
+        "tutorial:1",
+        "rules:auto",
+        "mcp:client",
+        "cron:daily",
+        "system:daemon",
+        tamma_workflows::events::STORE_PRINCIPAL,
+    ] {
+        let err = wf
+            .task_respond(
+                json!({
+                    "task_id": card["task_id"],
+                    "expected_revision": card["revision"],
+                    "command_id": format!("refuse-{non_person}"),
+                    "response": "accept",
+                }),
+                non_person,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.stable_code(),
+            Some(tamma_workflows::completion::OVERRIDE_PERSON_ONLY),
+            "{non_person}: {err:?}"
+        );
+    }
+    assert!(
+        h.events_of(tamma_workflows::completion::OVERRIDE_EVENT)
+            .is_empty(),
+        "refused overrides must not emit an override event"
+    );
+
+    // Person accepts as is with an optional note.
+    wf.task_respond(
+        json!({
+            "task_id": card["task_id"],
+            "expected_revision": card["revision"],
+            "command_id": "person-accept-as-is",
+            "response": "accept",
+            "feedback": "Known flaky environment check; manually verified.",
+        }),
+        "local-uid:501",
+    )
+    .unwrap();
+
+    let finished = common::status(&wf, &id);
+    assert_eq!(finished["status"], "completed", "{finished}");
+    assert_eq!(
+        finished["completion_check"]["verdict"], "all_done",
+        "{finished}"
+    );
+    assert_eq!(
+        finished["completion_check"]["overridden_checks"],
+        json!(["tests_on_base", "tests_on_head"])
+    );
+    assert!(
+        finished["completion_check"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("accepted as is despite"),
+        "{}",
+        finished["completion_check"]["summary"]
+    );
+    assert_eq!(finished["outputs"]["merge"]["merged"], true);
+    assert_eq!(
+        finished["outputs"]["premerge_check"]["overridden_checks"],
+        json!(["tests_on_head"])
+    );
+
+    // Durable WORKFLOW.COMPLETION.OVERRIDDEN event carries full audit metadata.
+    let overrides = h.events_of(tamma_workflows::completion::OVERRIDE_EVENT);
+    assert_eq!(overrides.len(), 1, "{overrides:?}");
+    assert_eq!(overrides[0]["workflow_id"], id);
+    assert_eq!(overrides[0]["principal"], "local-uid:501");
+    assert_eq!(overrides[0]["overridden_checks"], json!(["tests_on_head"]));
+    assert_eq!(
+        overrides[0]["note"],
+        "Known flaky environment check; manually verified."
+    );
+    assert_eq!(overrides[0]["stage"], "before_merge");
+
+    // WORKFLOW.RUN.COMPLETED and WORKFLOW.COMPLETION.CHECKED carry override evidence.
+    let completed = h.events_of("WORKFLOW.RUN.COMPLETED");
+    assert_eq!(completed.len(), 1);
+    assert_eq!(
+        completed[0]["overridden_checks"],
+        json!(["tests_on_base", "tests_on_head"])
+    );
+    let checked = h.events_of(tamma_workflows::completion::EVENT);
+    assert!(checked
+        .iter()
+        .any(|e| e["verdict"] == "all_done" && e["overrides"].is_array()));
+}
+
+/// Choosing "Accept as is" on a post-merge completion "Not done" card (failing `tasks` and
+/// `ask_completed` with `missing_items`) completes without rewinding or starting a repair round.
+#[test]
+fn accept_as_is_at_completion_completes_without_rewinding_and_records_override() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(Arc::new(NeverFinished)));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[true; 20]);
+    let held = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let id = held["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(held["status"], "escalated", "{held}");
+    assert_eq!(held["escalation"]["failed_checks"], json!(["tasks"]));
+    let fixes_before = h
+        .implementer
+        .calls()
+        .iter()
+        .filter(|c| c.phase == ImplementPhase::Fix)
+        .count();
+
+    let card = common::pending_task(&wf, &id);
+    wf.task_respond(
+        json!({
+            "task_id": card["task_id"],
+            "expected_revision": card["revision"],
+            "command_id": "accept-completion-override",
+            "response": "accept",
+            "feedback": "P2 is deferred to a follow-up ticket.",
+        }),
+        "local-uid:501",
+    )
+    .unwrap();
+
+    let finished = common::status(&wf, &id);
+    assert_eq!(finished["status"], "completed", "{finished}");
+    assert_eq!(finished["completion_check"]["verdict"], "all_done");
+    assert_eq!(
+        finished["completion_check"]["overridden_checks"],
+        json!(["tasks"])
+    );
+    let fixes_after = h
+        .implementer
+        .calls()
+        .iter()
+        .filter(|c| c.phase == ImplementPhase::Fix)
+        .count();
+    assert_eq!(fixes_after, fixes_before, "Accept as is must not rewind");
+    assert!(
+        h.events_of("WORKFLOW.RUN.FIXING").is_empty(),
+        "Accept as is must not emit WORKFLOW.RUN.FIXING"
+    );
+    let overrides = h.events_of(tamma_workflows::completion::OVERRIDE_EVENT);
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(overrides[0]["overridden_checks"], json!(["tasks"]));
+    assert_eq!(overrides[0]["stage"], "completion");
+}
+
+/// Overriding one check at pre-merge does NOT silently override a different check that fails
+/// later at completion.
+#[test]
+fn accept_as_is_only_overrides_named_checks_not_other_failures() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(Arc::new(NeverFinished)));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[true; 20]);
+    // Ask for 2 new tests so `test_count` fails at pre-merge (0 added).
+    let held = start_local_adl(&wf, &repo, "shop", "Fix pageCount and add 2 tests.");
+    let id = held["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(held["status"], "escalated", "{held}");
+    assert_eq!(held["escalation"]["failed_checks"], json!(["test_count"]));
+
+    // Person accepts `test_count` as is -> merges -> post-merge `test_count` is overridden,
+    // but `tasks` (not overridden!) still fails and holds the run.
+    let card = common::pending_task(&wf, &id);
+    wf.task_respond(
+        json!({
+            "task_id": card["task_id"],
+            "expected_revision": card["revision"],
+            "command_id": "override-test-count",
+            "response": "accept",
+        }),
+        "local-uid:501",
+    )
+    .unwrap();
+    let after = common::status(&wf, &id);
+    assert_eq!(after["status"], "escalated", "{after}");
+    assert_eq!(after["escalation"]["failed_checks"], json!(["tasks"]));
+    let tc = after["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "test_count")
+        .unwrap();
+    assert_eq!(tc["ok"], true, "test_count stays overridden: {tc}");
+}
+
+/// Issue #691 (#2): once a person already sent work back (`request_revision` / "Check again")
+/// for a failed pre-merge check set, a repeat failure of that same failed-check set after
+/// generation bump must NOT trigger a second automatic `WORKFLOW.RUN.FIXING` round.
+#[test]
+fn no_second_automatic_fix_round_for_same_failed_checks_after_person_sent_back() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer
+        .on(ImplementPhase::Fix, &[("src/fix.rs", "pub fn fix() {}\n")]);
+    // Gen 0: red(false), green(true), premerge(false) -> auto-fix #1: fix(true), premerge(false) -> escalated.
+    // Gen 1 (after person request_revision): fix(true), premerge(false) -> MUST escalate directly with NO second auto-fix!
+    h.runner
+        .outcomes(&[false, true, false, true, false, true, false, true, true]);
+    let held = start_local_adl(&wf, &repo, "shop", "Ship feature.");
+    let id = held["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(held["status"], "escalated", "{held}");
+    assert_eq!(
+        held["escalation"]["failed_checks"],
+        json!(["tests_on_head"])
+    );
+
+    let auto_fixes = |h: &Harness| {
+        h.events_of("WORKFLOW.RUN.FIXING")
+            .into_iter()
+            .filter(|e| e["stage_id"] == "push")
+            .count()
+    };
+    let fix_turns = |h: &Harness| {
+        h.implementer
+            .calls()
+            .iter()
+            .filter(|c| c.phase == ImplementPhase::Fix)
+            .count()
+    };
+    assert_eq!(auto_fixes(&h), 1);
+    assert_eq!(fix_turns(&h), 1);
+
+    // Person sends work back ("Check again"). Generation bumps.
+    let gen_before = held["generation"].as_i64().unwrap();
+    let card = common::pending_task(&wf, &id);
+    common::respond(&wf, &card, "request_revision", json!({}));
+
+    let again = common::status(&wf, &id);
+    assert_eq!(again["status"], "escalated", "{again}");
+    assert_eq!(again["generation"], gen_before + 1);
+    assert_eq!(
+        again["escalation"]["failed_checks"],
+        json!(["tests_on_head"])
+    );
+    assert_eq!(
+        auto_fixes(&h),
+        1,
+        "must NOT run a second automatic fix round for the same failed-check set after person sent work back"
+    );
+    assert_eq!(
+        fix_turns(&h),
+        2,
+        "only 1 initial auto-fix + 1 person-requested fix (no second auto-fix)"
+    );
+}
+
+/// Issue #691 (#2): a NEW failed check (not in the previously-sent-back set) after the person
+/// sent work back still gets its one automatic fix round.
+#[test]
+fn a_new_failed_check_after_person_sent_back_still_gets_one_automatic_fix_round() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    // Green adds no tests -> `test_count` fails at pre-merge (request asks for 2 tests).
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // Fix #1 (gen 0 auto-fix) still adds no tests -> `test_count` fails again -> escalated.
+    // Fix #2 (gen 1 person repair) adds 2 tests -> `test_count` passes, but `tests_on_head` fails (NEW check!)
+    //   -> gets its 1 automatic fix round!
+    // Fix #3 (gen 1 auto-fix for `tests_on_head`) -> pre-merge and post-merge pass -> completed!
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/attempt1.rs", "pub fn a1() {}\n")],
+    );
+    h.runner.outcomes(&[
+        false, // gen 0 red
+        true,  // gen 0 green
+        true,  // gen 0 premerge tests_on_head (passes; test_count fails!)
+        true,  // gen 0 auto-fix tests
+        true,  // gen 0 premerge tests_on_head (passes; test_count still fails -> holds!)
+        true,  // gen 1 person repair tests
+        false, // gen 1 premerge tests_on_head FAILS (new failed check!) -> triggers 1 auto-fix!
+        true,  // gen 1 auto-fix tests
+        true,  // gen 1 premerge tests_on_head passes
+        true,  // gen 1 post-merge tests_on_base passes
+    ]);
+    let held = start_local_adl(&wf, &repo, "shop", "Ship feature and add 2 tests.");
+    let id = held["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(held["status"], "escalated", "{held}");
+    assert_eq!(held["escalation"]["failed_checks"], json!(["test_count"]));
+
+    // Before the person's repair runs, configure Fix to add the 2 required tests.
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[(
+            "tests/added.rs",
+            "#[test]\nfn t1() { assert_eq!(1, 1); }\n#[test]\nfn t2() { assert_eq!(2, 2); }\n",
+        )],
+    );
+    let card = common::pending_task(&wf, &id);
+    common::respond(&wf, &card, "request_revision", json!({}));
+
+    let finished = common::status(&wf, &id);
+    assert_eq!(finished["status"], "completed", "{finished}");
+    let push_fixes: Vec<Value> = h
+        .events_of("WORKFLOW.RUN.FIXING")
+        .into_iter()
+        .filter(|e| e["stage_id"] == "push")
+        .collect();
+    assert_eq!(
+        push_fixes.len(),
+        2,
+        "gen 0 auto-fix for test_count + gen 1 auto-fix for new check tests_on_head: {push_fixes:?}"
+    );
+    assert_eq!(push_fixes[0]["failed_checks"], json!(["test_count"]));
+    assert_eq!(push_fixes[1]["failed_checks"], json!(["tests_on_head"]));
+}
+
+/// Regression (PR #695 Round 2): overriding a cheap check (`review`) on a landed
+/// `StageDef::Cloud` workflow must unblock `cheap_checks_ok` so downstream checks (`tasks`,
+/// `ask_completed`, `tests_on_base`, done gates) ACTUALLY RUN instead of staying `SKIPPED`
+/// and being auto-cleared.
+#[test]
+fn cloud_workflow_overriding_review_unblocks_cheap_checks_and_runs_downstream_gates() {
+    let (h, repo) = Harness::new().with_git();
+    let branch = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+    let base_oid = git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/cloud_feature.rs"), "pub fn cloud() {}\n").unwrap();
+    git(&repo, &["add", "src/cloud_feature.rs"]);
+    git(&repo, &["commit", "-qm", "Land cloud change"]);
+    let landed_oid = git(&repo, &["rev-parse", "HEAD"]);
+
+    let wf = open_with_local_forge(&h, None, Some(Arc::new(NeverFinished)));
+    wf.set_kicker(Arc::new(|_| {}));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.runner.outcomes(&[false, false]);
+
+    let run = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "shop",
+                "issue_id": "cloud-1",
+                "repo_path": repo.to_string_lossy(),
+                "input": "Add cloud export.",
+                "test_command": ["cargo", "test"],
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = run["workflow_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let outputs = json!({
+        "cloud_plan": {"tasks": [{"id": "cloud-export", "title": "Add cloud export"}]},
+        "cloud_review": {"verdict": "request_changes", "open_comments": 1},
+        "implement": {
+            "head": landed_oid,
+            "base_oid": base_oid,
+            "base_branch": format!("refs/heads/{branch}"),
+        },
+        "merge": {"mode": "local", "merged": true, "head": landed_oid, "base": branch},
+        "done_evidence": {"base": "stale-base-oid"},
+    });
+    db.execute(
+        "UPDATE workflows SET definition_id = 'tamma-ai.issue-to-pr', graph = ?3, stage_index = 1, outputs = ?2 WHERE workflow_id = ?1",
+        rusqlite::params![
+            id,
+            outputs.to_string(),
+            json!([tamma_workflows::engine::StageDef::Cloud { playbook: "delivery".into() }]).to_string(),
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM outbox WHERE event_type IN ('SUBTHREAD.SPAWN.RECORDED', 'SUBTHREAD.STATUS.CHANGED') AND json_extract(payload, '$.workflowId') = ?1",
+        rusqlite::params![id],
+    )
+    .unwrap();
+
+    // First drive: `review` fails -> cheap_checks_ok is false -> downstream checks are SKIPPED
+    // and tests do not run yet.
+    wf.drive(&id).unwrap();
+    let held = common::status(&wf, &id);
+    assert_eq!(held["status"], "escalated", "{held}");
+    assert_eq!(held["escalation"]["failed_checks"], json!(["review"]));
+    assert!(
+        h.runner.calls().is_empty(),
+        "tests should not run before cheap checks pass or are overridden"
+    );
+
+    // Defensive check: completion-stage bookmark must NOT inherit stale `base` from done_evidence.
+    let bm_req: String = db
+        .query_row(
+            "SELECT request FROM bookmarks WHERE workflow_id = ?1 AND closed_at IS NULL",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let bm_req: Value = serde_json::from_str(&bm_req).unwrap();
+    assert!(
+        bm_req.get("base").is_none(),
+        "completion bookmark must not inherit stale base: {bm_req}"
+    );
+
+    // Person accepts `review` as is -> re-drive must unblock `cheap_checks_ok` and ACTUALLY
+    // run `tests_on_base`, `tasks`, and `ask_completed` (never auto-clearing them as SKIPPED!).
+    let card = common::pending_task(&wf, &id);
+    wf.task_respond(
+        json!({
+            "task_id": card["task_id"],
+            "expected_revision": card["revision"],
+            "command_id": "override-cloud-review",
+            "response": "accept",
+            "feedback": "Reviewed manually; proceed to full checks.",
+        }),
+        "local-uid:501",
+    )
+    .unwrap();
+
+    let after = common::status(&wf, &id);
+    assert_eq!(
+        after["status"], "escalated",
+        "overriding `review` must NOT complete without passing tests/tasks/ask: {after}"
+    );
+    assert!(
+        !h.runner.calls().is_empty(),
+        "overriding `review` must unblock cheap_checks_ok and run tests_on_base"
+    );
+    let checks = after["completion_check"]["checks"].as_array().unwrap();
+    let check_by_id = |cid: &str| checks.iter().find(|c| c["id"] == cid).unwrap();
+    assert_eq!(check_by_id("review")["ok"], true, "{after}");
+    assert_eq!(
+        check_by_id("tests_on_base")["ok"],
+        false,
+        "tests_on_base must fail after running, never auto-pass: {after}"
+    );
+    assert_eq!(
+        check_by_id("tasks")["ok"],
+        false,
+        "tasks must run and fail, never auto-pass: {after}"
+    );
+    assert_eq!(
+        check_by_id("ask_completed")["ok"],
+        false,
+        "ask_completed must run and fail, never auto-pass: {after}"
+    );
+    assert!(
+        after["completion_check"]
+            .get("skipped_due_to_override")
+            .is_none(),
+        "overriding `review` must not record skipped_due_to_override: {after}"
+    );
+}
