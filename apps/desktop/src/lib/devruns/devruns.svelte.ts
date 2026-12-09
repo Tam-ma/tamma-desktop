@@ -40,7 +40,11 @@ export const DEBUG_STAGES = [
   "review",
 ] as const;
 export const CODING_STAGES = ["design", "red", "green", "red_review", "refactor", "verify", "self_review"] as const;
-const STAGES: Record<DevKind, ReadonlySet<string>> = { debug: new Set(DEBUG_STAGES), coding: new Set(CODING_STAGES) };
+export const CODING_SESSION_STAGES = ["tdd", "verify"] as const;
+const STAGES: Record<DevKind, ReadonlySet<string>> = {
+  debug: new Set(DEBUG_STAGES),
+  coding: new Set([...CODING_STAGES, ...CODING_SESSION_STAGES]),
+};
 
 /** The answers a person may give at a run's wait (`retry`: try the step again after the agent's shell was fixed). */
 export const PERSON_CHOICES = ["answer", "proceed", "more_info", "no_repro", "escalate", "retry", "abort"] as const;
@@ -129,6 +133,8 @@ export interface CodingSummary {
   revision: boolean;
   /** Why the run last handed the change to debugging; `null`: it has not, or did not say. */
   handoffFailure: HandoffFailure | null;
+  /** Whether the run is currently in one-session TDD mode (`["tdd", "verify"]`). */
+  singleSession: boolean;
 }
 
 export interface DevRun {
@@ -295,6 +301,7 @@ function normalizeCodingSummary(v: unknown): CodingSummary {
     debugRounds: n(o["debug_rounds"]),
     revision: b(o["revision"]),
     handoffFailure: handoffFailure(o["handoff_failure"]),
+    singleSession: b(o["single_session"]),
   };
 }
 
