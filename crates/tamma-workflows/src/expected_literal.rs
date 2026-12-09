@@ -65,12 +65,14 @@ pub(crate) enum Class {
     Comment,
 }
 
-/// A string literal: `start..end` with its quotes, `inner` its content.
+/// A string literal: `start..end` with its quotes, `inner` its content, and whether backslash
+/// escape sequences apply inside it.
 #[derive(Debug, Clone, Copy)]
 struct StrLit {
     start: usize,
     end: usize,
     inner: (usize, usize),
+    escapes: bool,
 }
 
 struct Lexed {
@@ -158,6 +160,7 @@ fn lex(text: &str, lang: Lang) -> Lexed {
                     start: i,
                     end,
                     inner: (open, inner_end),
+                    escapes: false,
                 });
                 i = end;
                 continue;
@@ -186,6 +189,7 @@ fn lex(text: &str, lang: Lang) -> Lexed {
                         start: i,
                         end: close + 1,
                         inner: (i + 1, close),
+                        escapes: true,
                     });
                     i = close + 1;
                 }
@@ -213,6 +217,7 @@ fn lex(text: &str, lang: Lang) -> Lexed {
                 start: i,
                 end,
                 inner: (i + 3, inner_end),
+                escapes: true,
             });
             i = end;
             continue;
@@ -232,23 +237,112 @@ fn lex(text: &str, lang: Lang) -> Lexed {
             start: i,
             end,
             inner: (i + 1, inner_end),
+            escapes,
         });
         i = end;
     }
     Lexed { class, strings }
 }
 
+/// Whether `text[at..at + len]` sits as the entire content between a matching pair of string
+/// quotes (`"…"`, `'…'`, `` `…` ``) or markup tags (`>…<`).
+pub(crate) fn is_whole_literal(text: &str, at: usize, len: usize) -> bool {
+    let b = text.as_bytes();
+    let Some(before) = at.checked_sub(1).and_then(|i| b.get(i).copied()) else {
+        return false;
+    };
+    let Some(after) = b.get(at + len).copied() else {
+        return false;
+    };
+    matches!(
+        (before, after),
+        (b'"', b'"') | (b'\'', b'\'') | (b'`', b'`') | (b'>', b'<')
+    )
+}
+
+/// Whether `prefix` (bytes inside a string literal that interprets backslash escapes, right
+/// before a candidate word) ends with a string escape sequence (`\n`, `\t`, `\r`, `\0`, `\b`,
+/// `\f`, `\v`, `\xNN`, `\uNNNN`, `\u{...}`), preceded by an odd number of backslashes so
+/// `\\n` is an escaped backslash + literal `n`, not a newline escape.
+fn ends_with_escape(prefix: &[u8]) -> bool {
+    let odd_slashes = |pos: usize| {
+        prefix[..pos]
+            .iter()
+            .rev()
+            .take_while(|&&c| c == b'\\')
+            .count()
+            % 2
+            == 1
+    };
+    let n = prefix.len();
+    if n >= 2
+        && matches!(
+            prefix[n - 1],
+            b'n' | b't' | b'r' | b'0' | b'b' | b'f' | b'v'
+        )
+        && odd_slashes(n - 1)
+    {
+        return true;
+    }
+    if n >= 4
+        && prefix[n - 3] == b'x'
+        && prefix[n - 2].is_ascii_hexdigit()
+        && prefix[n - 1].is_ascii_hexdigit()
+        && odd_slashes(n - 3)
+    {
+        return true;
+    }
+    if n >= 6
+        && prefix[n - 5] == b'u'
+        && prefix[n - 4..n].iter().all(u8::is_ascii_hexdigit)
+        && odd_slashes(n - 5)
+    {
+        return true;
+    }
+    if n >= 5 && prefix[n - 1] == b'}' {
+        let hex_len = prefix[..n - 1]
+            .iter()
+            .rev()
+            .take_while(|&&c| c.is_ascii_hexdigit())
+            .count();
+        if (1..=6).contains(&hex_len)
+            && n >= hex_len + 4
+            && prefix[n - 2 - hex_len] == b'{'
+            && prefix[n - 3 - hex_len] == b'u'
+            && odd_slashes(n - 3 - hex_len)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The byte offsets where `text` (a file of the program, in `lang`) writes `exact` outside a
 /// comment, as a whole word: a short asked word ("move", "one") inside a longer one
-/// (`removeRow`, `someone`) is not where the program shows it. The places where `exact` is a
-/// whole string literal or a whole markup text (`"move"`, `>Move<`) come first, in file order,
-/// then the rest: those are tried first ([`crate::exact_proof`] tries only a few places).
+/// (`removeRow`, `someone`) is not where the program shows it. Inside a string literal, a
+/// preceding escape sequence (`\nTotal`, `\tMove`, `\x20Move`, `\u0020Move`) counts as a word
+/// boundary. The places where `exact` is a whole string literal or a whole markup text
+/// (`"move"`, `>Move<`) come first, in file order, then the rest: those are tried first
+/// ([`crate::exact_proof`] tries only a few places).
 pub(crate) fn code_places(text: &str, lang: Lang, exact: &str) -> Vec<usize> {
     let lx = lex(text, lang);
     let b = text.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let first_word = exact.as_bytes().first().copied().is_some_and(word);
     let last_word = exact.as_bytes().last().copied().is_some_and(word);
+    let after_escape = |at: usize| -> bool {
+        if lx.class[at] != Class::Str {
+            return false;
+        }
+        let idx = lx.strings.partition_point(|s| s.start <= at);
+        let Some(lit) = idx.checked_sub(1).and_then(|i| lx.strings.get(i)) else {
+            return false;
+        };
+        lit.escapes
+            && lit.inner.0 < at
+            && at <= lit.inner.1
+            && ends_with_escape(&b[lit.inner.0..at])
+    };
     let mut places: Vec<(bool, usize)> = text
         .match_indices(exact)
         .map(|(at, _)| at)
@@ -259,17 +353,11 @@ pub(crate) fn code_places(text: &str, lang: Lang, exact: &str) -> Vec<usize> {
         })
         .filter(|&at| {
             let end = at + exact.len();
-            !(first_word && at > 0 && word(b[at - 1]))
-                && !(last_word && end < b.len() && word(b[end]))
+            let blocked_before = first_word && at > 0 && word(b[at - 1]) && !after_escape(at);
+            let blocked_after = last_word && end < b.len() && word(b[end]);
+            !blocked_before && !blocked_after
         })
-        .map(|at| {
-            let end = at + exact.len();
-            let before = at.checked_sub(1).map(|i| b[i]);
-            let after = b.get(end).copied();
-            let whole = matches!(before, Some(b'"' | b'\'' | b'`' | b'>'))
-                && matches!(after, Some(b'"' | b'\'' | b'`' | b'<'));
-            (!whole, at)
-        })
+        .map(|at| (!is_whole_literal(text, at, exact.len()), at))
         .collect();
     places.sort();
     places.into_iter().map(|(_, at)| at).collect()
@@ -832,6 +920,42 @@ mod tests {
         );
         // A literal that does not start or end with a word character keeps every place.
         assert_eq!(code_places("x='=SUM(A1:A4)'", Lang::Js, F).len(), 1);
+    }
+
+    #[test]
+    fn string_escape_sequences_count_as_word_boundaries_in_code_places() {
+        for (src, word) in [
+            (r#"const s = "\nTotal";"#, "Total"),
+            (r#"const s = "\tMove";"#, "Move"),
+            (r#"const s = "\rDone";"#, "Done"),
+            (r#"const s = "\x20Move";"#, "Move"),
+            (r#"const s = "\u0020Move";"#, "Move"),
+            (r#"const s = "\u{20}Move";"#, "Move"),
+            (r#"const s = "\\\nTotal";"#, "Total"),
+        ] {
+            assert_eq!(
+                code_places(src, Lang::Js, word),
+                [src.find(word).unwrap()],
+                "{src}"
+            );
+        }
+        // Even number of backslashes: `\\` is a literal backslash, so `nTotal` is one word.
+        for (src, word) in [
+            (r#"const s = "\\nTotal";"#, "Total"),
+            (r#"const s = "\\x20Move";"#, "Move"),
+            (r#"const s = "\\u0020Move";"#, "Move"),
+        ] {
+            assert!(code_places(src, Lang::Js, word).is_empty(), "{src}");
+        }
+        // Rust raw string does not process backslash escapes.
+        let raw_rs = r##"let s = r"\nTotal";"##;
+        assert!(code_places(raw_rs, Lang::Rust, "Total").is_empty());
+        // Paired delimiter matching: mismatched `>Move"` is not ranked ahead of `"Move"`.
+        let mixed = r#"const a = '>Move"'; const b = "Move";"#;
+        assert_eq!(
+            code_places(mixed, Lang::Js, "Move"),
+            [mixed.rfind("Move").unwrap(), mixed.find("Move").unwrap()]
+        );
     }
 
     #[test]

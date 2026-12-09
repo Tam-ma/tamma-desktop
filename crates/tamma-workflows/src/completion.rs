@@ -1791,7 +1791,6 @@ impl Workflows {
         let baseline = crate::exact_proof::Baseline {
             passed: tests.first().is_some_and(|r| r["passed"] == true),
             counted: tests.first().is_some_and(|r| r["total"].is_u64()),
-            total: tests.first().and_then(|r| r["total"].as_u64()),
         };
         let checked = crate::exact_proof::Checked {
             diff,
