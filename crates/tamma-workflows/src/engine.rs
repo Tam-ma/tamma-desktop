@@ -7034,7 +7034,13 @@ impl Workflows {
         // pushed or merged. A failure delivers nothing; the run's completion check then holds
         // it as not done for the person.
         let head = change["head"].as_str().unwrap_or_default();
-        let wf = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let mut wf = wf.clone();
+        wf.outputs = fresh.outputs;
+        wf.generation = fresh.generation;
+        wf.status = fresh.status;
+        wf.accepted = fresh.accepted;
+        wf.stage_index = fresh.stage_index;
         let checked = wf
             .outputs
             .get("premerge_check")
