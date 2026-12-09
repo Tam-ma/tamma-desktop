@@ -1763,6 +1763,7 @@ impl Workflows {
                 project_id: project_id.clone(),
                 caller_thread_id: caller_thread_id.clone(),
                 thread_id,
+                workflow_id: workflow_id.clone(),
                 predecessor,
                 before_ordinal,
                 limit,
@@ -1923,8 +1924,11 @@ pub struct ThreadHistoryQuery {
     /// Calling agent's own thread id (`None` for the Orchestrator or a person).
     pub caller_thread_id: Option<String>,
     /// Target thread id in `project_id`; omitted or `predecessor == true` resolves the
-    /// caller's predecessor/parent thread.
+    /// caller's predecessor/parent thread (or, when `workflow_id` is given without `thread_id`
+    /// and `predecessor == false`, the latest thread linked to `workflow_id` in `project_id`).
     pub thread_id: Option<String>,
+    /// Optional workflow id in `project_id` for workflow-scoped lookups and provider lineage.
+    pub workflow_id: Option<String>,
     pub predecessor: bool,
     pub before_ordinal: Option<i64>,
     pub limit: u32,

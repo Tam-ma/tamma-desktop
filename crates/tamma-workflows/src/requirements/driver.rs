@@ -1848,6 +1848,9 @@ impl Workflows {
             .iter()
             .map(|q| json!({"id": q.id, "text": q.text, "options": q.options}))
             .collect();
+        let draft_document = (row.stage == APPROVE)
+            .then(|| store::data(tx, &row.run_id).ok().and_then(|d| d.document))
+            .flatten();
         let message_id = crate::orc::asks::hold(
             tx,
             &wf,
@@ -1864,6 +1867,7 @@ impl Workflows {
                 options: wait.options.iter().map(|o| o.id.clone()).collect(),
                 note,
                 task: Value::Null,
+                draft_document: draft_document.as_deref(),
             },
             now,
         )?;

@@ -1443,6 +1443,7 @@ export const ar: Record<MessageKey, string> = {
   "decision.escalation.needsPerson": "يحتاج Tamma إلى توجيهك للمتابعة.",
   "decision.escalation.reviewCount": "تعذّر التوصّل إلى قرار في المراجعة. المراجعات الصالحة المستلَمة — {valid} من {expected}.",
   "decision.escalation.openIssues": "المسائل العالقة",
+  "decision.escalation.technicalDetails": "تفاصيل التحقّق",
   "decision.escalation.reply": "الردّ والمتابعة",
   "decision.escalation.answer": "ردّك",
   "decision.escalation.send": "إرسال الردّ",

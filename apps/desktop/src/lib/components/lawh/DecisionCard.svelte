@@ -144,6 +144,7 @@
   // A run that is not done lists its open work by name; it never shows the question's or run's ids.
   const notDoneOpen = $derived(decision.notDone ? (decision.notDoneOpen ?? []) : []);
   const detailRows = $derived(decision.notDone ? [] : decisionDetailRows(decision));
+  const technicalDetails = $derived(escalation?.technicalDetails ?? []);
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
   const selectedOption = $derived(decision.options.find((o) => o.id === selected) ?? null);
   const pendingChoice = $derived(decision.options.find((o) => o.id === pendingOption) ?? null);
@@ -527,15 +528,27 @@
         {/each}
       </div>
     </details>
-  {:else if detailRows.length > 0}
+  {:else if detailRows.length > 0 || technicalDetails.length > 0}
     <details class="mt-2.5 text-2xs text-muted" data-testid="decision-details">
       <summary class="cursor-pointer select-none hover:text-fg" aria-label={i18n.t("decision.details")} data-testid="decision-details-toggle">{i18n.t("decision.details")}</summary>
-      <dl class="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 font-mono text-2xs">
-        {#each detailRows as row (row.label)}
-          <dt class="text-faint">{row.label}</dt>
-          <dd class="truncate text-fg select-text" title={row.value}>{row.value}</dd>
-        {/each}
-      </dl>
+      {#if detailRows.length > 0}
+        <dl class="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 font-mono text-2xs">
+          {#each detailRows as row (row.label)}
+            <dt class="text-faint">{row.label}</dt>
+            <dd class="truncate text-fg select-text" title={row.value}>{row.value}</dd>
+          {/each}
+        </dl>
+      {/if}
+      {#if technicalDetails.length > 0}
+        <div class="mt-1.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 font-mono text-2xs" data-testid="decision-technical-details">
+          <p class="font-semibold text-fg">{i18n.t("decision.escalation.technicalDetails")}</p>
+          <ul class="mt-1 list-disc space-y-1 ps-4 text-muted">
+            {#each technicalDetails as diag (diag)}
+              <li class="whitespace-pre-wrap break-words select-text">{diag}</li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
     </details>
   {/if}
 

@@ -552,6 +552,130 @@ fn tool_call(
     wf.builtin_tool_call(&caller, name, args)
 }
 
+fn strip_agent_requirements_details(status: &mut Value) {
+    if let Some(req) = status
+        .get_mut("requirements")
+        .and_then(Value::as_object_mut)
+    {
+        req.remove("document");
+        req.remove("wait");
+    }
+}
+
+/// Serves `workflow.status`, enforcing strict project isolation and stripping private
+/// requirements draft/wait payloads for agent callers. Non-agent local UI/CLI callers receive
+/// the full status (including pending requirements drafts).
+fn workflow_status_call(
+    wf: &Workflows,
+    turns: &tamma_providers::turns::ActiveTurnRegistry,
+    threads: Option<&tamma_threads::Threads>,
+    is_agent: bool,
+    raw: Value,
+) -> Result<Value, RpcError> {
+    workflow_status_call_with(
+        wf,
+        &|tok| thread_session(threads, tok),
+        &|tid, ttok| turns.authenticate_running_turn(tid, ttok),
+        is_agent,
+        raw,
+    )
+}
+
+fn workflow_status_call_with(
+    wf: &Workflows,
+    session: &dyn Fn(&str) -> Result<tamma_threads::AgentSessionInfo, WorkflowError>,
+    turn: &dyn Fn(&str, &str) -> Option<tamma_providers::turns::TurnIdentity>,
+    is_agent: bool,
+    mut raw: Value,
+) -> Result<Value, RpcError> {
+    let raw_agent_token = raw.get("agent_token").cloned();
+    let raw_turn_id = raw.get("turn_id").cloned();
+    let raw_turn_token = raw.get("turn_token").cloned();
+    let has_token_param = raw_agent_token.as_ref().is_some_and(|v| !v.is_null())
+        || raw_turn_token.as_ref().is_some_and(|v| !v.is_null());
+    if !is_agent && !has_token_param {
+        return wf.workflow_status(raw).map_err(rpc_error);
+    }
+
+    let agent_token = raw_agent_token
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let turn_id = raw_turn_id
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let turn_token = raw_turn_token
+        .as_ref()
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    let caller_project = if let Some(tok) = agent_token {
+        let info = session(tok).map_err(rpc_error)?;
+        if let (Some(tid), Some(ttok)) = (turn_id, turn_token) {
+            let identity = turn(tid, ttok).ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::InvalidRequest,
+                    "invalid or expired turn credential",
+                )
+            })?;
+            check_session_binding(&identity, &info).map_err(rpc_error)?;
+        }
+        info.project_id
+    } else if let (Some(tid), Some(ttok)) = (turn_id, turn_token) {
+        let identity = turn(tid, ttok).ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::InvalidRequest,
+                "invalid or expired turn credential",
+            )
+        })?;
+        identity
+            .project_id
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::InvalidRequest,
+                    "turn credential is not bound to a project",
+                )
+            })?
+    } else {
+        return Err(RpcError::new(
+            ErrorCode::InvalidRequest,
+            "agent sessions must present a valid agent_token to read workflow status",
+        )
+        .with_data(serde_json::json!({"code": super::governance::CODE_AGENT_FORBIDDEN})));
+    };
+
+    if let Some(obj) = raw.as_object_mut() {
+        for k in ["agent_token", "turn_id", "turn_token"] {
+            obj.remove(k);
+        }
+    }
+    let workflow_id = raw
+        .get("workflow_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if !workflow_id.is_empty() {
+        match wf.workflow_project_id(&workflow_id) {
+            Ok(owner) if owner != caller_project => {
+                // Indistinguishable NotFound (matches `load_workflow` and `ipc/threads.rs`) so
+                // cross-project agents cannot enumerate workflow IDs in other projects.
+                return Err(rpc_error(WorkflowError::not_found(format!(
+                    "workflow {workflow_id} not found"
+                ))));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(rpc_error(e)),
+        }
+    }
+    let mut status = wf.workflow_status(raw).map_err(rpc_error)?;
+    strip_agent_requirements_details(&mut status);
+    Ok(status)
+}
+
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
     peer: &Peer,
@@ -572,8 +696,9 @@ pub(crate) async fn dispatch(
         > 0;
     let raw = raw.unwrap_or(Value::Null);
     let desktop = peer.user_session == super::UserSessionKind::DesktopCapability;
+    let is_agent = super::governance::peer_is_agent(state, peer).await;
     if method == "orc.start_proposal" {
-        if super::governance::peer_is_agent(state, peer).await {
+        if is_agent {
             return Err(RpcError::new(
                 ErrorCode::InvalidRequest,
                 "agent sessions cannot see a start proposal's commands and folder",
@@ -601,10 +726,13 @@ pub(crate) async fn dispatch(
         || (method == "orc.chat"
             && state.unattended_origin
             && peer.principal.as_str().starts_with("local-uid:")
-            && !super::governance::peer_is_agent(state, peer).await);
+            && !is_agent);
     let threads = state.threads.clone();
     let turns = state.turns.clone();
     match tokio::task::spawn_blocking(move || {
+        if method == "workflow.status" {
+            return workflow_status_call(&wf, &turns, threads.as_deref(), is_agent, raw);
+        }
         if method.starts_with("orc.agent.")
             || matches!(
                 method.as_str(),
@@ -1029,5 +1157,178 @@ mod design_caller_tests {
                 "{method}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod workflow_status_security_tests {
+    use super::*;
+    use serde_json::json;
+    use tamma_providers::turns::TurnIdentity;
+    use tamma_threads::AgentSessionInfo;
+    use tamma_workflows::WorkflowsConfig;
+
+    fn fake_session(tok: &str) -> Result<AgentSessionInfo, WorkflowError> {
+        let project = match tok {
+            "tok-a" => "proj-a",
+            "tok-b" => "proj-b",
+            _ => {
+                return Err(WorkflowError::new(
+                    ErrorCode::InvalidRequest,
+                    "invalid or expired agent token",
+                ))
+            }
+        };
+        Ok(AgentSessionInfo {
+            thread_id: format!("th-{project}"),
+            attempt_id: format!("att-{project}"),
+            project_id: project.into(),
+            role_id: "developer".into(),
+            root_workflow_id: None,
+            provider_instance_id: None,
+            model_id: None,
+        })
+    }
+
+    fn fake_turn(tid: &str, ttok: &str) -> Option<TurnIdentity> {
+        if ttok != "live" {
+            return None;
+        }
+        let project = match tid {
+            "turn-a" => "proj-a",
+            "turn-b" => "proj-b",
+            _ => return None,
+        };
+        Some(TurnIdentity {
+            turn_id: tid.into(),
+            workflow_id: format!("wf-{project}"),
+            project_id: Some(project.into()),
+            role: Some("developer".into()),
+            sub_thread_id: Some(format!("th-{project}")),
+            agent_token_hash: None,
+        })
+    }
+
+    #[test]
+    fn workflow_status_enforces_agent_project_scope_and_strips_requirements_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = WorkflowsConfig::new(
+            dir.path().to_path_buf(),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        cfg.requirements.gate_work = false;
+        let wf = Workflows::open(cfg, tamma_workflows::events::null_sink()).unwrap();
+        let started = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "project_id": "proj-a",
+                    "title": "Secret proj-a work",
+                    "dry_run": true,
+                }),
+                "local:test",
+            )
+            .unwrap();
+        let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+
+        // Seed an active requirements run with a pending draft & wait for proj-a.
+        let db = rusqlite::Connection::open(dir.path().join("workflows.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO requirements_runs (
+                run_id, workflow_id, engine, work_workflow_id, project_id, thread_id,
+                wire_thread_id, origin, status, phase, stage, step_seq, waiting_for,
+                wait, round, max_rounds, started_at_ms, updated_at_ms
+             ) VALUES (
+                'req-sec-1', 'adl.requirements', 'local', ?1, 'proj-a', 'orc:proj-a',
+                't-sec', 'chat', 'active', 'human', 'approve', 1, 'human',
+                ?2, 0, 1, 1000, 1000
+             )",
+            rusqlite::params![
+                &wf_id,
+                json!({
+                    "wait_id": "wait-approve-1",
+                    "stage_id": "approve",
+                    "kind": "plan_decision",
+                    "question": "Approve confidential requirements?",
+                    "options": [{"id": "approve", "label": "Approve"}],
+                    "questions": [],
+                })
+                .to_string(),
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO requirements_data (run_id, request, document) VALUES ('req-sec-1', 'req', ?1)",
+            ["# Confidential proj-a requirements draft\n- AC-1: secret spec"],
+        )
+        .unwrap();
+
+        // 1. Local non-agent UI/CLI caller sees the full pending draft and wait.
+        let ui_view = workflow_status_call_with(
+            &wf,
+            &fake_session,
+            &fake_turn,
+            false,
+            json!({"workflow_id": wf_id}),
+        )
+        .unwrap();
+        assert_eq!(ui_view["requirements"]["document_state"], "draft");
+        assert!(ui_view["requirements"]["document"]
+            .as_str()
+            .unwrap()
+            .contains("Confidential proj-a requirements draft"));
+        assert!(ui_view["requirements"]["wait"].is_object());
+
+        // 2. Same-project agent (agent_token or turn_token) sees metadata, with document & wait stripped.
+        for req in [
+            json!({"workflow_id": wf_id, "agent_token": "tok-a"}),
+            json!({"workflow_id": wf_id, "turn_id": "turn-a", "turn_token": "live"}),
+        ] {
+            let agent_a =
+                workflow_status_call_with(&wf, &fake_session, &fake_turn, true, req).unwrap();
+            assert_eq!(agent_a["workflow_id"], wf_id);
+            assert_eq!(agent_a["requirements"]["document_state"], "draft");
+            assert!(
+                agent_a["requirements"].get("document").is_none(),
+                "{agent_a}"
+            );
+            assert!(agent_a["requirements"].get("wait").is_none(), "{agent_a}");
+            assert!(!agent_a.to_string().contains("Confidential proj-a"));
+        }
+
+        // 3. Cross-project agent (agent_token or turn_token) gets indistinguishable NotFound.
+        let missing_err = workflow_status_call_with(
+            &wf,
+            &fake_session,
+            &fake_turn,
+            true,
+            json!({"workflow_id": "wf-does-not-exist", "agent_token": "tok-b"}),
+        )
+        .unwrap_err();
+        assert_eq!(missing_err.kind(), Some(ErrorCode::NotFound));
+        for req in [
+            json!({"workflow_id": wf_id, "agent_token": "tok-b"}),
+            json!({"workflow_id": wf_id, "turn_id": "turn-b", "turn_token": "live"}),
+        ] {
+            let cross_err =
+                workflow_status_call_with(&wf, &fake_session, &fake_turn, true, req).unwrap_err();
+            assert_eq!(cross_err.kind(), Some(ErrorCode::NotFound));
+            assert_eq!(cross_err.message, format!("workflow {wf_id} not found"));
+        }
+
+        // 4. Tokenless agent peer is refused with CODE_AGENT_FORBIDDEN.
+        let no_token_err = workflow_status_call_with(
+            &wf,
+            &fake_session,
+            &fake_turn,
+            true,
+            json!({"workflow_id": wf_id}),
+        )
+        .unwrap_err();
+        assert_eq!(no_token_err.kind(), Some(ErrorCode::InvalidRequest));
+        assert_eq!(
+            no_token_err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some(super::super::governance::CODE_AGENT_FORBIDDEN)
+        );
     }
 }

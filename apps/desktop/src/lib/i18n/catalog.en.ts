@@ -1442,6 +1442,7 @@ export const en = {
   "decision.escalation.needsPerson": "Tamma needs your guidance to continue.",
   "decision.escalation.reviewCount": "The review couldn’t reach a verdict. Usable reviews received — {valid} of {expected}.",
   "decision.escalation.openIssues": "Open issues",
+  "decision.escalation.technicalDetails": "Validator details",
   "decision.escalation.reply": "Reply and continue",
   "decision.escalation.answer": "Your reply",
   "decision.escalation.send": "Send reply",
