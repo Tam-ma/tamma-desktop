@@ -855,6 +855,100 @@ fn a_repair_after_a_non_json_reply_does_not_tell_the_model_to_keep_a_reply_it_is
     );
 }
 
+/// A reply that is a JSON object with one mistake in it is repaired by the account that wrote
+/// it; only a reply with no object at all, or a repair that fails again on the last round, moves
+/// the step to the next ranked account. Tabby i15t: Claude's 43 KB brief closed one object early
+/// and the brief was written again from nothing on the next account (5 minutes).
+#[test]
+fn a_reply_with_a_json_mistake_is_repaired_by_the_account_that_wrote_it() {
+    let early =
+        r#"{"screens":[],"designSystem":{"tokens":[]},"components":["button"]},"avoid":[]}"#;
+    let ux_calls = |h: &Harness| -> Vec<AgentRequest> {
+        h.agent
+            .calls()
+            .into_iter()
+            .filter(|call| call.document_type == K::UxSpec)
+            .collect()
+    };
+
+    // A JSON object with a mistake: the same account repairs it.
+    let (h, repo) = Harness::new().with_git();
+    fixture_project(&repo);
+    h.agent.set_ranked_routes(
+        K::UxSpec,
+        &[
+            ("claude-author", "claude-opus-5-5"),
+            ("antigravity", "gemini"),
+        ],
+    );
+    let wf = h.open();
+    h.agent.push(K::UxSpec, Scripted::Raw(early.into()));
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
+    let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
+    respond(&wf, &approval, "accept", json!({}));
+    let calls = ux_calls(&h);
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1].exclude_accounts.is_empty(),
+        "the repair moved off the account that wrote the JSON: {:?}",
+        calls[1].exclude_accounts
+    );
+
+    // No JSON object at all: the next account takes the step.
+    let (h, repo) = Harness::new().with_git();
+    fixture_project(&repo);
+    h.agent.set_ranked_routes(
+        K::UxSpec,
+        &[
+            ("claude-author", "claude-opus-5-5"),
+            ("antigravity", "gemini"),
+        ],
+    );
+    let wf = h.open();
+    h.agent
+        .push(K::UxSpec, Scripted::Raw("The design is not JSON.".into()));
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
+    let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
+    respond(&wf, &approval, "accept", json!({}));
+    let calls = ux_calls(&h);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].exclude_accounts, vec!["claude-author".to_owned()]);
+
+    // The same mistake on every repair round: after the last one, the next account takes it.
+    let (h, repo) = Harness::new().with_git();
+    fixture_project(&repo);
+    h.agent.set_ranked_routes(
+        K::UxSpec,
+        &[
+            ("claude-author", "claude-opus-5-5"),
+            ("antigravity", "gemini"),
+        ],
+    );
+    let wf = h.open();
+    for _ in 0..3 {
+        h.agent.push(K::UxSpec, Scripted::Raw(early.into()));
+    }
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start_paused_at_design(&wf, &repo, "Design a settings page");
+    let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
+    respond(&wf, &approval, "accept", json!({}));
+    let calls = ux_calls(&h);
+    assert_eq!(
+        calls.len(),
+        4,
+        "{:?}",
+        calls
+            .iter()
+            .map(|c| &c.exclude_accounts)
+            .collect::<Vec<_>>()
+    );
+    assert!(calls[1].exclude_accounts.is_empty());
+    assert!(calls[2].exclude_accounts.is_empty());
+    assert_eq!(calls[3].exclude_accounts, vec!["claude-author".to_owned()]);
+}
+
 #[test]
 fn declining_design_approval_stops_before_a_design_turn() {
     let (h, repo) = Harness::new().with_git();
