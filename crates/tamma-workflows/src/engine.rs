@@ -7923,6 +7923,9 @@ impl Workflows {
                     &crate::ports::TurnModels::read(&fix),
                 );
                 state["previous_review"] = feedback;
+                if let Some(s) = state.as_object_mut() {
+                    s.remove("sendback_reason");
+                }
                 record_fix_entry(&mut state, &fix, review_fix_entry);
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }

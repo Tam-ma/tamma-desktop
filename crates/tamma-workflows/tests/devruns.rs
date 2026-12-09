@@ -8092,3 +8092,293 @@ fn direct_fix_after_debug_first_run_succeeds_without_prior_design_notes() {
         json!("diff_review")
     );
 }
+
+/// On signed-in Tamma AI seats (`engine == "brain"`), the remote backend owns the policy and
+/// still runs `design` + `red`. A send-back coding run on `brain` MUST NOT persist
+/// `direct_fix_reason`, emit `skippedStages`/`sendbackReason`, report them in `summary`, or write
+/// `skipped-stages.json` in the workflow evidence folder.
+#[test]
+fn brain_engine_sendback_does_not_claim_skipped_stages_or_write_skipped_evidence() {
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+
+    let f = fx();
+    let wf = open_completable(&f);
+    let (brains, _sent) = FakeBrain::pair();
+    for brain in brains {
+        wf.set_dev_brain(brain);
+    }
+
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "request_changes".into(),
+            issues: vec![json!({
+                "id": "BRAIN-REV-1",
+                "severity": "blocking",
+                "category": "correctness",
+                "description": "Handle empty input cleanly.",
+                "proposedAction": "Add empty input guard.",
+            })],
+        },
+    );
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+
+    // Round 0 (brain): design -> red -> green -> refactor -> verify -> self_review.
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // round 0 baseline
+    f.runner.push(101, RED2); // round 0 red
+    f.runner.push(0, PASS4); // round 0 green
+    f.runner.push(0, PASS4); // round 0 refactor
+    f.runner.push(0, PASS4); // round 0 verify
+    f.runner.push(0, PASS4); // round 0 self_review
+
+    // Round 1 (brain send-back): still runs design -> red -> green -> refactor -> verify -> self_review.
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Brain send-back design notes.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Keep existing tests.", "checks": ok_checks_coding(coding::RED)}),
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // round 1 baseline
+    f.runner.push(0, PASS4); // round 1 red (revision accepts no new tests)
+
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let st = status(&wf, &work);
+    assert_eq!(st["status"], "completed", "{st}");
+
+    let mut coding_runs: Vec<Value> = devruns(&wf)
+        .into_iter()
+        .filter(|r| r["kind"] == "coding")
+        .collect();
+    coding_runs.sort_by_key(|r| r["started_at_ms"].as_i64().unwrap_or(0));
+    assert_eq!(coding_runs.len(), 2, "{coding_runs:?}");
+    let run1_id = coding_runs[1]["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(coding_runs[1]["engine"], "brain");
+
+    let run1_stepped: Vec<Value> =
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["runId"] == run1_id)
+            .collect();
+    let run1_stages: Vec<&str> = run1_stepped
+        .iter()
+        .map(|e| e["stage"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        run1_stages,
+        vec![
+            "design",
+            "red",
+            "green",
+            "refactor",
+            "verify",
+            "self_review"
+        ]
+    );
+    for ev in &run1_stepped {
+        assert!(ev.get("skippedStages").is_none(), "{ev}");
+        assert!(ev.get("sendbackReason").is_none(), "{ev}");
+    }
+
+    let started1 =
+        f.h.events_of("DEVRUN.RUN.STARTED")
+            .into_iter()
+            .find(|e| e["runId"] == run1_id)
+            .unwrap();
+    assert!(started1.get("skippedStages").is_none(), "{started1}");
+    assert!(started1.get("sendbackReason").is_none(), "{started1}");
+
+    let view1 = get(&wf, &run1_id);
+    assert!(view1["summary"].get("skipped_stages").is_none(), "{view1}");
+    assert!(view1["summary"].get("sendback_reason").is_none(), "{view1}");
+
+    let skipped_file =
+        f.h.config()
+            .dir
+            .join("runs")
+            .join(&work)
+            .join("evidence")
+            .join("devruns")
+            .join(&run1_id)
+            .join("skipped-stages.json");
+    assert!(
+        !skipped_file.exists(),
+        "brain run must not write skipped-stages.json: {}",
+        skipped_file.display()
+    );
+}
+
+/// Regression test locking in no stale `sendback_reason` across rounds:
+/// Round 0 (full test-first) -> diff_review send-back (direct-fix, skips `design` & `red`)
+/// -> diff_review approve -> pre-merge check fails (`WORKFLOW.RUN.FIXING`)
+/// -> Round 2 MUST stay full test-first (`design` -> `red` -> `green` -> `refactor` -> `verify` -> `self_review`).
+#[test]
+fn diff_review_direct_fix_followed_by_premerge_run_fixing_stays_full_test_first() {
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+
+    let f = fx();
+    let wf = open_completable(&f);
+
+    // Plan review approves; diff_review #1 requests changes; diff_review #2 approves (then
+    // premerge fails -> RUN.FIXING); diff_review #3 approves.
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "request_changes".into(),
+            issues: vec![json!({
+                "id": "MIX-REV-1",
+                "severity": "blocking",
+                "category": "correctness",
+                "description": "Trim whitespace before greeting.",
+                "proposedAction": "Trim input in src/greet.rs.",
+            })],
+        },
+    );
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+
+    // Round 0: full test-first.
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // round 0 baseline
+    f.runner.push(101, RED2); // round 0 red
+    f.runner.push(0, PASS4); // round 0 green
+    f.runner.push(0, PASS4); // round 0 refactor
+    f.runner.push(0, PASS4); // round 0 verify
+    f.runner.push(0, PASS4); // round 0 self_review
+
+    // Round 1 (diff_review send-back): direct-fix (green -> refactor -> verify -> self_review).
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // round 1 green
+    f.runner.push(0, PASS4); // round 1 refactor
+    f.runner.push(0, PASS4); // round 1 verify
+    f.runner.push(0, PASS4); // round 1 self_review
+                             // Pre-merge gate after round 1 fails tests -> triggers WORKFLOW.RUN.FIXING!
+    f.runner.push(101, GREEN_FAIL);
+
+    // Round 2 (RUN.FIXING): MUST clear sendback_reason and run full test-first!
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Premerge RUN.FIXING design.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Keep existing tests.", "checks": ok_checks_coding(coding::RED)}),
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // round 2 baseline
+    f.runner.push(0, PASS4); // round 2 red (revision accepts no new tests)
+
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let st = status(&wf, &work);
+    assert_eq!(st["status"], "completed", "{st}");
+    assert!(
+        !f.h.events_of("WORKFLOW.RUN.FIXING").is_empty(),
+        "expected premerge automatic RUN.FIXING after direct-fix round"
+    );
+
+    let mut coding_runs: Vec<Value> = devruns(&wf)
+        .into_iter()
+        .filter(|r| r["kind"] == "coding")
+        .collect();
+    coding_runs.sort_by_key(|r| r["started_at_ms"].as_i64().unwrap_or(0));
+    assert_eq!(coding_runs.len(), 3, "{coding_runs:?}");
+    let run0_id = coding_runs[0]["run_id"].as_str().unwrap();
+    let run1_id = coding_runs[1]["run_id"].as_str().unwrap();
+    let run2_id = coding_runs[2]["run_id"].as_str().unwrap();
+
+    let stages_of = |run_id: &str| -> Vec<String> {
+        f.h.events_of("DEVRUN.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["runId"] == run_id)
+            .map(|e| e["stage"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        stages_of(run0_id),
+        vec![
+            "design",
+            "red",
+            "green",
+            "refactor",
+            "verify",
+            "self_review"
+        ]
+    );
+    assert_eq!(
+        stages_of(run1_id),
+        vec!["green", "refactor", "verify", "self_review"]
+    );
+    assert_eq!(
+        stages_of(run2_id),
+        vec![
+            "design",
+            "red",
+            "green",
+            "refactor",
+            "verify",
+            "self_review"
+        ],
+        "RUN.FIXING after a direct-fix round must not inherit stale sendback_reason"
+    );
+
+    let started1 =
+        f.h.events_of("DEVRUN.RUN.STARTED")
+            .into_iter()
+            .find(|e| e["runId"] == run1_id)
+            .unwrap();
+    assert_eq!(started1["skippedStages"], json!(["design", "red"]));
+    assert_eq!(started1["sendbackReason"], json!("diff_review"));
+
+    let started2 =
+        f.h.events_of("DEVRUN.RUN.STARTED")
+            .into_iter()
+            .find(|e| e["runId"] == run2_id)
+            .unwrap();
+    assert!(started2.get("skippedStages").is_none(), "{started2}");
+    assert!(started2.get("sendbackReason").is_none(), "{started2}");
+
+    let view2 = get(&wf, run2_id);
+    assert!(view2["summary"].get("skipped_stages").is_none(), "{view2}");
+    assert!(view2["summary"].get("sendback_reason").is_none(), "{view2}");
+}

@@ -628,23 +628,25 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
                 // not that the tests kept failing.
                 "handoff_failure": local.as_ref().and_then(|s| s.last_debug_failure.clone()),
             });
-            if let Some(reason) = local
-                .as_ref()
-                .and_then(|s| s.direct_fix_reason.as_deref())
-                .or(facts.direct_fix_reason.as_deref())
-            {
-                let skipped: Vec<String> = local
+            if row.engine == "local" {
+                if let Some(reason) = local
                     .as_ref()
-                    .filter(|s| !s.skipped_stages.is_empty())
-                    .map(|s| s.skipped_stages.clone())
-                    .unwrap_or_else(|| {
-                        coding::DIRECT_FIX_SKIPPED_STAGES
-                            .iter()
-                            .map(|st| (*st).to_owned())
-                            .collect()
-                    });
-                out["skipped_stages"] = json!(skipped);
-                out["sendback_reason"] = json!(reason);
+                    .and_then(|s| s.direct_fix_reason.as_deref())
+                    .or(facts.direct_fix_reason.as_deref())
+                {
+                    let skipped: Vec<String> = local
+                        .as_ref()
+                        .filter(|s| !s.skipped_stages.is_empty())
+                        .map(|s| s.skipped_stages.clone())
+                        .unwrap_or_else(|| {
+                            coding::DIRECT_FIX_SKIPPED_STAGES
+                                .iter()
+                                .map(|st| (*st).to_owned())
+                                .collect()
+                        });
+                    out["skipped_stages"] = json!(skipped);
+                    out["sendback_reason"] = json!(reason);
+                }
             }
             out
         }
@@ -916,7 +918,11 @@ impl Workflows {
             .unwrap_or_else(|| project_thread(&start.project_id));
         let now_ms = self.now_ms();
         let now = self.now();
-        let direct_fix_reason = (kind == Kind::Coding)
+        // Direct-fix (`skip design + red`) is a local-engine (`adl.coding`) policy only: a
+        // remote `brain` backend holds its own policy and still runs `design` + `red`, so
+        // non-local runs must fail closed to `None` here to keep events, summary, evidence, and
+        // `InputSet::enforce` honest.
+        let direct_fix_reason = (kind == Kind::Coding && backend.engine() == "local")
             .then(|| {
                 start
                     .direct_fix_reason
@@ -2036,10 +2042,11 @@ impl Workflows {
         let mut available = std::collections::BTreeSet::from([InputKind::Request]);
         set.add(InputKind::Request, &format!("request-{}", row.run_id));
         // Every coding step after design builds on the design notes: a step that needs them
-        // never runs without them. On a direct-fix send-back that skipped `design`, preserve the
-        // earlier coding run's design notes when present; if no earlier run wrote any (for
+        // never runs without them. On a local direct-fix send-back that skipped `design`, preserve
+        // the earlier coding run's design notes when present; if no earlier run wrote any (for
         // example, a debug-routed first run), do not mark `DesignNotes` as available.
-        if kind == Kind::Coding && stage != coding::DESIGN && facts.direct_fix_reason.is_none() {
+        let direct_fix = row.engine == "local" && facts.direct_fix_reason.is_some();
+        if kind == Kind::Coding && stage != coding::DESIGN && !direct_fix {
             available.insert(InputKind::DesignNotes);
         }
         // The newest document of each earlier stage this stage reads (see
@@ -2056,10 +2063,7 @@ impl Workflows {
                     .cloned();
                 let (doc, effective_label) = match doc {
                     Some(d) => (Some(d), (*label).to_owned()),
-                    None if kind == Kind::Coding
-                        && *st == coding::DESIGN
-                        && facts.direct_fix_reason.is_some() =>
-                    {
+                    None if kind == Kind::Coding && *st == coding::DESIGN && direct_fix => {
                         let earlier = match row.work_workflow_id.as_deref() {
                             Some(work_id) => store::latest_work_doc(
                                 c,
