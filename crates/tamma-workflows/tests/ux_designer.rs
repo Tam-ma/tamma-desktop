@@ -653,6 +653,7 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
         role_prompt: None,
         may_ask_person: true,
         env_facts: None,
+        exclude_accounts: Vec::new(),
     };
     let output = agent.run(&request).unwrap();
     assert!(output.body.is_some());

@@ -37,7 +37,7 @@ fn duplicate_fields(key: K) -> &'static [(&'static str, &'static str, &'static s
             ("flows", "id", "UX_SPEC.DUPLICATE_FLOW_ID"),
             ("checkableItems", "id", "UX_SPEC.DUPLICATE_CHECK_ID"),
         ],
-        K::TriageDecision | K::Prose => &[],
+        K::TriageDecision | K::Prose | K::WorkBrief => &[],
     }
 }
 

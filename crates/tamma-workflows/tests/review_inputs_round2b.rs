@@ -118,7 +118,7 @@ fn an_unregistered_settlement_action_preserves_its_subject_and_requires_human_re
         assert_eq!(req.concrete.subject_id.as_deref(), Some("rev-one"));
         assert_eq!(
             req.kind,
-            if kind == K::Plan {
+            if matches!(kind, K::Plan | K::WorkBrief) {
                 DecisionKind::PlanAcceptance
             } else {
                 DecisionKind::ReviewAcceptance

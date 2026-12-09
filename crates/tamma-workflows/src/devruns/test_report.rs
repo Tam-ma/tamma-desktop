@@ -1277,7 +1277,7 @@ fn strip_trailing_duration(s: &str) -> &str {
     t
 }
 
-fn strip_ansi(s: &str) -> Cow<'_, str> {
+pub(crate) fn strip_ansi(s: &str) -> Cow<'_, str> {
     if !s.as_bytes().contains(&0x1b) {
         return Cow::Borrowed(s);
     }

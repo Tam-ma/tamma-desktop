@@ -133,3 +133,62 @@ it("humanizes #690 raw validator messages, PascalCase titles, and raw stage_ids 
     'The draft marks something you asked for as out of scope or unsupported: "Sort buttons work".',
   ]);
 });
+
+it("keeps raw OUTPUT.NOT_JSON parser errors off the main escalation card and rewrites legacy summaries", () => {
+  const context = readEscalation(
+    "Review needs your input",
+    {
+      kind: "lifecycle",
+      id: "wf-1:diff_review-r10:g4",
+      evidence: {
+        can_accept: false,
+        violations: [
+          {
+            code: "OUTPUT.NOT_JSON",
+            message: "The reply has no JSON object. Reply with the document body as one JSON object, with no text before or after it.",
+            pointer: "",
+            repairable: true,
+          },
+        ],
+      },
+    },
+    "ValidationExhausted",
+  );
+  expect(context.issues).toEqual([]);
+  expect(context.technicalDetails).toEqual([
+    "OUTPUT.NOT_JSON: The reply has no JSON object. Reply with the document body as one JSON object, with no text before or after it.",
+  ]);
+  const summary = escalationSummary(
+    "Stage diff_review-r10 could not produce a valid change. Request a revision or reject.",
+    context,
+  );
+  expect(summary).not.toContain("diff_review-r10");
+  expect(summary).not.toContain("JSON object");
+  expect(summary).toContain("usable review");
+
+  // Also keeps evidence.technical_details under technicalDetails without exposing them as issues.
+  const structured = readEscalation(
+    "Review needs your input",
+    {
+      kind: "lifecycle",
+      id: "wf-1:diff_review-r10:g4",
+      evidence: {
+        can_accept: false,
+        reason: "The review model did not return a usable review after trying all available accounts. Request a revision to try again, or reject to stop.",
+        violations: [],
+        plain_issues: [],
+        technical_details: [
+          {
+            code: "OUTPUT.NOT_JSON",
+            message: "The reply has no JSON object.",
+            pointer: "",
+            repairable: true,
+          },
+        ],
+      },
+    },
+    "ValidationExhausted",
+  );
+  expect(structured.issues).toEqual([]);
+  expect(structured.technicalDetails).toEqual(["OUTPUT.NOT_JSON: The reply has no JSON object."]);
+});
