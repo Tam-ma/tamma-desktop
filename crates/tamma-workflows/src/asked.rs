@@ -1597,25 +1597,69 @@ fn invisible(c: char) -> bool {
 /// What a string shows, less its spaces and invisible characters, with curly quotes as
 /// straight ones and any arrow ("->", "=>", "⇒") as "→": two strings with the same skeleton
 /// read the same at a glance, though they differ character for character.
+#[cfg(test)]
 fn skeleton(text: &str) -> Vec<char> {
-    let mut out: Vec<char> = Vec::new();
+    marked(text).into_iter().map(|m| m.c).collect()
+}
+
+/// One character of a [`skeleton`], with what stood between it and the one before.
+#[derive(Clone, Copy)]
+struct Mark {
+    c: char,
+    /// Spaces or invisible characters came before it.
+    gap: bool,
+    /// Only plain spaces came before it, between a letter and a letter or digit: a word break.
+    word_break: bool,
+}
+
+/// The [`skeleton`] of `text`, each character marked with the gap before it.
+fn marked(text: &str) -> Vec<Mark> {
+    let mut out: Vec<Mark> = Vec::new();
+    let (mut gap, mut plain) = (false, true);
     for c in text.chars() {
         if c.is_whitespace() || invisible(c) {
+            gap = true;
+            plain &= c == ' ';
             continue;
         }
-        let c = match c {
+        // A space inside a number ("1 300") still changes it.
+        let word_break = gap
+            && plain
+            && c.is_alphanumeric()
+            && out.last().is_some_and(|m| {
+                m.c.is_alphanumeric() && (m.c.is_alphabetic() || c.is_alphabetic())
+            });
+        let mut mark = Mark { c, gap, word_break };
+        mark.c = match c {
             '“' | '”' => '"',
             '‘' | '’' => '\'',
             '⇒' | '➔' | '⟶' | '⇨' | '➜' => '→',
-            '>' if matches!(out.last(), Some('-' | '=')) => {
-                out.pop();
+            '>' if matches!(out.last(), Some(m) if matches!(m.c, '-' | '=')) => {
+                let dash = out.pop().expect("checked above");
+                mark.gap = dash.gap;
+                mark.word_break = false;
                 '→'
             }
             c => c,
         };
-        out.push(c);
+        out.push(mark);
+        (gap, plain) = (false, true);
     }
     out
+}
+
+/// Whether a run of `have` reads as `want`. A plain space next to a letter, between two
+/// letters or digits, where `want` has none is a word break, not the string written with a space: "a 1,300-cell
+/// chain" does not write "A1" as "A 1".
+fn reads_as(want: &[Mark], have: &[Mark]) -> bool {
+    !want.is_empty()
+        && have.len() >= want.len()
+        && have.windows(want.len()).any(|w| {
+            w.iter()
+                .zip(want)
+                .enumerate()
+                .all(|(k, (h, x))| h.c == x.c && (k == 0 || !h.word_break || x.gap))
+        })
 }
 
 /// A currency or unit sign written next to a number: "50.00 €" and "€50.00" are the same
@@ -1666,17 +1710,8 @@ fn signs_first(text: &str) -> String {
 /// written exactly it is not looked at again.
 fn changed_form(exact: &str, line: &str) -> bool {
     let line = line.replace(exact, "\u{1}");
-    let want = skeleton(exact);
-    let have = skeleton(&line);
-    if want.is_empty() || have.len() < want.len() {
-        return false;
-    }
-    let want_signs = skeleton(&signs_first(exact));
-    let have_signs = skeleton(&signs_first(&line));
-    have.windows(want.len()).any(|w| w == want.as_slice())
-        || have_signs
-            .windows(want_signs.len())
-            .any(|w| w == want_signs.as_slice())
+    reads_as(&marked(exact), &marked(&line))
+        || reads_as(&marked(&signs_first(exact)), &marked(&signs_first(&line)))
 }
 
 /// Words that name a symbol: a sentence about "the arrow" is about "→".
@@ -2761,6 +2796,28 @@ mod tests {
         assert!(!changed_form("€50.00 → $54.25", "Pay $54.25 → €50.00 now"));
         assert!(!changed_form("Sort A→Z", "Click Sort Z→A"));
         assert!(!changed_form("room 12 → 14", "room 14 → 12"));
+    }
+
+    #[test]
+    fn a_plain_space_between_words_is_a_word_break_not_a_changed_string() {
+        // The gridcalc test plan: the article "A" before "1,300" is not the cell "A1".
+        let line = "A 1,300-cell chain covering every cell in columns A to Z and rows 1 to 50.";
+        assert!(!changed_form("A1", line));
+        assert!(!changed_form(
+            "Grandtotal",
+            "the grand total is Grand total"
+        ));
+        // Spaces that are not plain, or around symbols, still change the string.
+        assert!(changed_form("A1", "cell A\u{00A0}1"));
+        assert!(changed_form("A1", "cell A\u{200B}1"));
+        assert!(changed_form("Sort A→Z", "Sort A → Z"));
+        assert!(changed_form("€50.00 → $54.25", "€50.00→$54.25"));
+        // A space the string has, dropped or doubled, is still a change.
+        assert!(changed_form("Grand total", "Grandtotal"));
+        assert!(changed_form("Grand total", "Grand  total"));
+        assert!(changed_form("Grand total", "Grand\u{00A0}total"));
+        assert!(changed_form("room 12 → 14", "room 12 → 1 4"));
+        assert!(changed_form("1300", "a 1 300-cell chain"));
     }
 
     #[test]
