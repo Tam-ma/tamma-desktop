@@ -130,12 +130,18 @@ function clipPlain(value: string, max: number): string {
   return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max)}…`;
 }
 
-function extractAskedQuote(message: string): string | null {
-  const marker = message.indexOf("): \"");
+function extractAskedQuote(message: string, after?: string): string | null {
+  let haystack = message;
+  if (after) {
+    const idx = message.indexOf(after);
+    if (idx < 0) return null;
+    haystack = message.slice(idx + after.length);
+  }
+  const marker = haystack.indexOf('): "');
   if (marker < 0) return null;
-  const rest = message.slice(marker + 4);
-  const endDot = rest.indexOf("\". ");
-  const end = endDot > 0 ? endDot : rest.lastIndexOf("\"");
+  const rest = haystack.slice(marker + 4);
+  const endDot = rest.indexOf('". ');
+  const end = endDot > 0 ? endDot : rest.lastIndexOf('"');
   return end > 0 ? clipPlain(rest.slice(0, end), 140) : null;
 }
 
@@ -145,14 +151,24 @@ function plainViolationIssue(violation: Record<string, unknown>, stageSubject?: 
   const message = text(violation["message"]) ?? text(violation["description"]) ?? text(violation["summary"]) ?? "";
   const subject = stageSubject ?? "document";
   if (code === "ASKED.EXACT_STRING_CHANGED") {
-    const m = /^(.+?)\s+gives the exact string "([^"]+)", character for character/i.exec(message);
-    if (m) {
-      return `The draft does not match the exact wording "${clipPlain(m[2]!, 100)}" required by ${m[1]!.trim()}.`;
+    const exactOpen = ' gives the exact string "';
+    const exactClose = '", character for character';
+    const openIdx = message.indexOf(exactOpen);
+    if (openIdx >= 0) {
+      const origin = message.slice(0, openIdx).trim();
+      const rest = message.slice(openIdx + exactOpen.length);
+      const closeIdx = rest.indexOf(exactClose);
+      if (closeIdx >= 0) {
+        const exact = clipPlain(rest.slice(0, closeIdx), 100);
+        return origin
+          ? `The draft does not match the exact wording "${exact}" required by ${origin}.`
+          : `The draft does not match the exact wording "${exact}" from the requirements.`;
+      }
     }
     return "The draft does not match an exact phrase required by your request.";
   }
   if (code === "ASKED.ITEM_CONTRADICTED") {
-    const quote = extractAskedQuote(message);
+    const quote = extractAskedQuote(message, "but the person asked for ");
     return quote
       ? `The draft marks something you asked for as out of scope or unsupported: "${quote}".`
       : "The draft marks something you asked for as out of scope or unsupported.";

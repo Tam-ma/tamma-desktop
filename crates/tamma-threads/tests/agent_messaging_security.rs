@@ -850,6 +850,32 @@ fn agent_history_reads_enforce_strict_project_scoping_and_scrub_secrets() {
         "{missing_ids:?}"
     );
 
+    // An agent calling thread.history with workflow_id but without thread_id still resolves its
+    // own predecessor/parent thread, not an unrelated workflow-linked thread.
+    let parent_thread = h.root("p");
+    let child_thread = h.root("p");
+    db.execute(
+        "UPDATE threads SET parent_thread_id=?1 WHERE thread_id=?2",
+        [&parent_thread, &child_thread],
+    )
+    .unwrap();
+    let agent_pred =
+        h.t.thread_history_for_workflow(
+            "p",
+            Some(&child_thread),
+            None,
+            Some("wf-linked-1"),
+            false,
+            None,
+            50,
+        )
+        .unwrap();
+    assert_eq!(agent_pred["found"], true, "{agent_pred}");
+    assert_eq!(
+        agent_pred["thread"]["thread_id"], parent_thread,
+        "agent with caller_thread_id must still resolve its predecessor thread"
+    );
+
     // Invalid token is rejected on history reads.
     let bad =
         h.t.call(

@@ -1833,6 +1833,14 @@ mod tests {
             {"tool": "task.inbox", "status": "completed", "result": {"tasks": [not_done_task()]}},
             {"tool": "workflow.status", "status": "completed", "result": {
                 "workflow_id": "wf-1",
+                "requirements": {
+                    "run_id": "req-1",
+                    "status": "active",
+                    "stage": "approve",
+                    "document_state": "draft",
+                    "document": "Confidential draft requirements body",
+                    "wait": {"wait_id": "w1", "question": "Approve confidential draft?"},
+                },
                 "completion_check": check,
                 "outputs": {
                     "completion_check": check,
@@ -1849,7 +1857,10 @@ mod tests {
         super::without_local_proposals(&mut reply);
         let text = reply.to_string();
         assert!(
-            !text.contains("Admins receive") && !text.contains("Backoff"),
+            !text.contains("Admins receive")
+                && !text.contains("Backoff")
+                && !text.contains("Confidential draft requirements body")
+                && !text.contains("Approve confidential draft?"),
             "{text}"
         );
         let results = &reply["tool_results"];
@@ -1868,6 +1879,12 @@ mod tests {
             assert_eq!(check["checks"][0]["ok"], false);
         }
         assert!(status["outputs"].get("done_evidence").is_none(), "{status}");
+        assert!(
+            status["requirements"].get("document").is_none()
+                && status["requirements"].get("wait").is_none(),
+            "requirements.document and requirements.wait must be stripped: {status}"
+        );
+        assert_eq!(status["requirements"]["document_state"], "draft");
         assert_eq!(
             status["outputs"]["implement"]["pending_review"]["verdict"],
             "request_changes"

@@ -2365,7 +2365,18 @@ impl Workflows {
         let cloud_enabled = cloud_enabled && !local_only;
         let result = match *name {
             "workflow.list" => self.workflow_list(args),
-            "workflow.status" => self.workflow_status(args),
+            "workflow.status" => self.workflow_status(args).map(|mut status| {
+                if status["project_id"].as_str() != Some(project) {
+                    if let Some(req) = status
+                        .get_mut("requirements")
+                        .and_then(Value::as_object_mut)
+                    {
+                        req.remove("document");
+                        req.remove("wait");
+                    }
+                }
+                status
+            }),
             "task.inbox" => self.task_inbox(args),
             "document.lineage" => self.document_lineage(args),
             "schedule.list" => self.schedule_list(args),

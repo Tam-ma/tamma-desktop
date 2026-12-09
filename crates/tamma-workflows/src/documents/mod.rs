@@ -689,9 +689,7 @@ fn collect_shape_constraints(
         }
         Shape::Union(opts) => {
             for opt in opts {
-                if let Shape::Obj(_) = opt {
-                    collect_shape_constraints(opt, path, allowed_objects, size_limits);
-                }
+                collect_shape_constraints(opt, path, allowed_objects, size_limits);
             }
         }
         Shape::Bool | Shape::Enum(_) | Shape::Lit(_) => {}
@@ -1597,6 +1595,14 @@ mod tests {
         assert!(
             repair_prompt.contains("Schema rule: expected string (len 1..=2000 characters)"),
             "{repair_prompt}"
+        );
+
+        // Non-object union arms (e.g. UxSpec screens[].components[] string alternative) also
+        // surface their length bounds in the up-front contract.
+        let ux_contract = prompt_contract(K::UxSpec);
+        assert!(
+            ux_contract.contains("screens[].components[]: max 2000 chars (min 1)"),
+            "ux-spec contract must include non-object union arm limits:\n{ux_contract}"
         );
     }
 }

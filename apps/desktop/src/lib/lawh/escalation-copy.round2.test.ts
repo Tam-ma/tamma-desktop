@@ -102,4 +102,34 @@ it("humanizes #690 raw validator messages, PascalCase titles, and raw stage_ids 
     `ASKED.EXACT_STRING_CHANGED: ${rawViolation.message}`,
     "SHAPE.TOO_BIG (/tasks/2/testIntent): expected at most 2000 characters (got 2118)",
   ]);
+
+  // Embedded quotes inside exact strings and `): "` inside a document clause are handled cleanly.
+  const embeddedAndAnchored = readEscalation(
+    "Plan needs your input",
+    {
+      id: "wf-1:plan:g1",
+      kind: "lifecycle",
+      evidence: {
+        violations: [
+          {
+            code: "ASKED.EXACT_STRING_CHANGED",
+            pointer: "",
+            message:
+              'AC-1 gives the exact string "data-testid="sort-a-z"", character for character, but the document says "sort-az". Write it exactly as given.',
+          },
+          {
+            code: "ASKED.ITEM_CONTRADICTED",
+            pointer: "",
+            message:
+              'the document says "note (legacy): "not supported"", but the person asked for ASK-5 (your message m1): "Sort buttons work". Only the person drops an asked item.',
+          },
+        ],
+      },
+    },
+    "ValidationExhausted",
+  );
+  expect(embeddedAndAnchored.issues).toEqual([
+    'The draft does not match the exact wording "data-testid="sort-a-z"" required by AC-1.',
+    'The draft marks something you asked for as out of scope or unsupported: "Sort buttons work".',
+  ]);
 });

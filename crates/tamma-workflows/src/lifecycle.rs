@@ -4226,10 +4226,16 @@ fn clip_plain(text: &str, max: usize) -> String {
 }
 
 /// Extracts the quoted ask text from an `ASKED.*` validator message's `ASK-n (your ...): "..."`
-/// fragment, returning `None` when not present.
-fn extract_asked_quote(message: &str) -> Option<String> {
-    let marker = message.find("): \"")?;
-    let rest = &message[marker + 4..];
+/// fragment, returning `None` when not present. When `after` is supplied (e.g. for
+/// `ASKED.ITEM_CONTRADICTED`), anchors the search past that marker so a document clause
+/// containing `): "` cannot be mis-extracted in place of the person's ask.
+fn extract_asked_quote(message: &str, after: Option<&str>) -> Option<String> {
+    let haystack = match after {
+        Some(anchor) => message.split_once(anchor).map(|(_, rest)| rest)?,
+        None => message,
+    };
+    let marker = haystack.find("): \"")?;
+    let rest = &haystack[marker + 4..];
     let end = rest
         .find("\". ")
         .or_else(|| rest.rfind('"'))
@@ -4262,14 +4268,16 @@ pub(crate) fn plain_violation_summary(v: &Violation, document_type: DocumentType
             }
             "The draft does not match an exact phrase required by your request.".to_owned()
         }
-        crate::asked::CONTRADICTED => match extract_asked_quote(&v.message) {
-            Some(quote) => format!(
-                "The draft marks something you asked for as out of scope or unsupported: \"{quote}\"."
-            ),
-            None => "The draft marks something you asked for as out of scope or unsupported."
-                .to_owned(),
-        },
-        crate::asked::MISSING => match extract_asked_quote(&v.message) {
+        crate::asked::CONTRADICTED => {
+            match extract_asked_quote(&v.message, Some("but the person asked for ")) {
+                Some(quote) => format!(
+                    "The draft marks something you asked for as out of scope or unsupported: \"{quote}\"."
+                ),
+                None => "The draft marks something you asked for as out of scope or unsupported."
+                    .to_owned(),
+            }
+        }
+        crate::asked::MISSING => match extract_asked_quote(&v.message, None) {
             Some(quote) => format!("The draft leaves out something you asked for: \"{quote}\"."),
             None => "The draft leaves out something you asked for.".to_owned(),
         },
@@ -5053,5 +5061,30 @@ mod tests {
             Verdict::RequestChanges
         );
         assert_eq!(aggregate(&[]), Verdict::Undecidable);
+    }
+
+    #[test]
+    fn plain_violation_summary_anchors_contradiction_quote_and_preserves_embedded_quotes() {
+        let contradicted = Violation::new(
+            crate::asked::CONTRADICTED,
+            String::new(),
+            "the document says \"note (legacy): \\\"not supported\\\"\", but the person asked for ASK-5 (your message m1): \"Sort buttons work\". Only the person drops an asked item.",
+            true,
+        );
+        assert_eq!(
+            plain_violation_summary(&contradicted, DocumentTypeKey::Plan),
+            "The draft marks something you asked for as out of scope or unsupported: \"Sort buttons work\"."
+        );
+
+        let exact = Violation::new(
+            crate::asked::EXACT_CHANGED,
+            String::new(),
+            "AC-1 gives the exact string \"data-testid=\"sort-a-z\"\", character for character, but the document says \"sort-az\". Write it exactly as given.",
+            true,
+        );
+        assert_eq!(
+            plain_violation_summary(&exact, DocumentTypeKey::TestSpec),
+            "The draft does not match the exact wording \"data-testid=\"sort-a-z\"\" required by AC-1."
+        );
     }
 }

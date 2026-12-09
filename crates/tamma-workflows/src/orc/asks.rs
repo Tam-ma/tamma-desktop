@@ -150,15 +150,16 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, ask: &Ask<'_>, now: &str) 
         .draft_document
         .filter(|d| !d.trim().is_empty())
         .map(|d| {
+            const SUFFIX: &str = "…[truncated]";
             let max = crate::requirements::stages::MAX_DOCUMENT_BYTES;
             if d.len() <= max {
                 d.to_owned()
             } else {
-                let mut cut = max;
+                let mut cut = max.saturating_sub(SUFFIX.len());
                 while cut > 0 && !d.is_char_boundary(cut) {
                     cut -= 1;
                 }
-                format!("{}…[truncated]", &d[..cut])
+                format!("{}{SUFFIX}", &d[..cut])
             }
         });
     let mut context = json!({

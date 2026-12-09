@@ -711,7 +711,8 @@ impl Threads {
             }
         }
         self.read(|c| {
-            let wf_lookup = target_thread_id.is_none()
+            let wf_lookup = caller_thread_id.is_none()
+                && target_thread_id.is_none()
                 && !predecessor
                 && workflow_id.is_some_and(|w| !w.is_empty());
             let resolve_predecessor = predecessor || (target_thread_id.is_none() && !wf_lookup);
