@@ -952,16 +952,17 @@ impl LiveTurn {
     /// (`decider: orchestrator`, `answer: guard_triaged`), or the person answers it as
     /// `guard_needs_person`. It is never allowed.
     ///
-    /// `person_decided`: the person's own remembered answer covers this call, so a workflow
-    /// step's held ask is not put to the model: the person's answer stands
-    /// ([`Self::person_remembered`]).
+    /// `person_covers`: evaluated lazily only when a workflow step's ask would be held
+    /// ([`OrchestratorAnswer::StepHeld`]), so automatic approvals stay off the SQLite hot path.
+    /// When `true`, the person's own remembered answer covers this call, so the held ask is not
+    /// put to the model and the person's answer stands.
     fn route_to_orchestrator(
         &self,
         policy: &crate::approvals::ReadPolicy,
         req: &ApprovalRequest,
         mut audit: AuditEvent,
-        person_decided: bool,
-    ) -> (AuditEvent, Routing) {
+        person_covers: impl FnOnce() -> bool,
+    ) -> (AuditEvent, Routing, bool) {
         let ask = crate::orchestrator_route::Ask::from_rules(
             policy,
             self.cwd.as_deref(),
@@ -1021,13 +1022,17 @@ impl LiveTurn {
         // or holds it: the step stops and reports the blocker, and the Orchestrator asks the
         // person in the main chat. A model that could not be asked or could not settle it
         // holds it too. The rule, kind and judge record stay, so the audit says why.
+        let mut person_decided = false;
         if policy.workflow_step && orchestrator_disposition(&routing).is_none() {
             // The model is asked once per ask: one it already judged (an unclear call's map,
             // a soft guard's triage), whatever it said or if it did not answer in time, is held.
+            // Also skip calling the model on spend.over_limit so we do not spend more tokens.
             let judged_already = routing.judge.is_some();
+            let spend_over_limit = ask.rules.action_id == "spend.over_limit";
             routing.to = RouteTo::Orchestrator;
             routing.answer = Some(OrchestratorAnswer::StepHeld);
-            if !person_decided && !judged_already {
+            person_decided = person_covers();
+            if !person_decided && !judged_already && !spend_over_limit {
                 let judge = if self.workflow_id.starts_with(crate::hub::JUDGE_KEY_PREFIX) {
                     None
                 } else {
@@ -1074,7 +1079,7 @@ impl LiveTurn {
             }
         }
         audit.routing = Some(routing.clone());
-        (audit, routing)
+        (audit, routing, person_decided)
     }
 
     /// The Orchestrator's model maps an unclear ask ([`crate::orchestrator_judge::run`]); the
@@ -1197,11 +1202,12 @@ impl LiveTurn {
     ) -> Result<Reviewed, Box<(AuditEvent, Routing)>> {
         let (_, audit) =
             DecisionModule::with_rules(self.policy.dial).decide_with_audit(&classified.request);
-        let person_decided =
-            policy.workflow_step && self.person_memory_covers(policy, req, classified);
-        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, person_decided);
+        let (audit, routing, person_decided) =
+            self.route_to_orchestrator(policy, req, audit, || {
+                self.person_memory_covers(policy, req, classified)
+            });
         if orchestrator_disposition(&routing).is_none()
-            || self.person_remembered(policy, req, classified, &routing)
+            || (routing.answer == Some(OrchestratorAnswer::StepHeld) && person_decided)
         {
             return Err(Box::new((audit, routing)));
         }
@@ -1218,22 +1224,8 @@ impl LiveTurn {
         ))
     }
 
-    /// Whether the person's own remembered answer for this project covers a workflow step's
-    /// ask the Orchestrator would hold ([`OrchestratorAnswer::StepHeld`]): the person decided
-    /// it already ("Always allow" or "Always deny" on an earlier card), so that answer stands,
-    /// with no card.
-    fn person_remembered(
-        &self,
-        policy: &crate::approvals::ReadPolicy,
-        req: &ApprovalRequest,
-        classified: &crate::approvals::Classified,
-        routing: &Routing,
-    ) -> bool {
-        routing.answer == Some(OrchestratorAnswer::StepHeld)
-            && self.person_memory_covers(policy, req, classified)
-    }
-
-    /// Whether the person's own remembered answer for this project covers `req`.
+    /// Whether the person's own remembered answer for this project covers `req` ("Always allow"
+    /// or "Always deny" on an earlier card), checked without recording or changing memory.
     fn person_memory_covers(
         &self,
         policy: &crate::approvals::ReadPolicy,
@@ -1276,7 +1268,7 @@ impl LiveTurn {
             self.cwd.as_deref(),
             req,
         );
-        let (audit, routing) = self.route_to_orchestrator(policy, req, audit, false);
+        let (audit, routing, _) = self.route_to_orchestrator(policy, req, audit, || false);
         let automatic = orchestrator_disposition(&routing).map(|_| elapsed_ms(asked_at));
         self.emit_decision_audit(&audit, Some(&req.request_id), automatic);
         Some(routing)
@@ -1640,8 +1632,10 @@ impl LiveTurn {
                 };
                 let audit = if final_disposition == Disposition::Ask && timeout.is_some() {
                     // Routed already when the Orchestrator was asked first: the same audit.
-                    let (audit, routing) = routed
-                        .unwrap_or_else(|| self.route_to_orchestrator(&policy, req, audit, false));
+                    let (audit, routing) = routed.unwrap_or_else(|| {
+                        let (a, r, _) = self.route_to_orchestrator(&policy, req, audit, || false);
+                        (a, r)
+                    });
                     meta.routing = Some(routing);
                     audit
                 } else {

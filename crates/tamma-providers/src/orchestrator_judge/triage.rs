@@ -110,11 +110,11 @@ pub fn step_prompt(ask: &Ask<'_>) -> Result<String, JudgeOutcome> {
     let (action, level, dial) = (&ask.rules.action_label, ask.level, ask.rules.dial);
     let why = if level > dial {
         format!(
-            "it is \"{action}\" at level {level}, above the automation level {dial} the person \
+            "It is \"{action}\" at level {level}, above the automation level {dial} the person \
              set, so without you it waits on the person"
         )
     } else {
-        format!("it is \"{action}\" and Tamma's rules ask the person for it")
+        format!("It is \"{action}\" and Tamma's rules ask the person for it")
     };
     super::withhold_held_secrets(format!(
         "You are the Orchestrator for Tamma. The {role} agent in the {step} step of a run asked \
