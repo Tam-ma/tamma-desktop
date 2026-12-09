@@ -438,3 +438,113 @@ fn request_revision_skips_previously_broken_account_when_another_becomes_availab
     assert_eq!(factory.account("antigravity").counters().turns, 3);
     assert_eq!(factory.account("claude-reviewer").counters().turns, 1);
 }
+
+/// When `step_review` fails over from Account A (non-JSON) to Account B, and Account B returns
+/// a schema-invalid JSON body (e.g. mismatched subject), the schema-repair retry must stay on
+/// Account B (preserving `exclude_accounts`) rather than bouncing back to broken Account A.
+#[test]
+fn step_review_schema_repair_preserves_exclude_accounts_after_failover() {
+    let (h, repo) = Harness::new().with_git();
+    h.agent
+        .set_route(K::Plan, "claude-author", "claude-opus-5-5");
+    let (_hub, factory, hub_agent) = reviewer_rig(&h.base);
+
+    // Plan review turn 1: antigravity returns non-JSON -> fails over to claude-reviewer.
+    factory
+        .account("antigravity")
+        .next_turn(spec::<TurnOutcome>(json!({"output": "Not JSON."})));
+    // Plan review turn 2 (claude-reviewer): returns JSON with wrong subject -> triggers schema repair.
+    let mut bad_subject = examples::valid_example(K::Review);
+    bad_subject["subject"] = json!({"kind": "plan", "id": "wrong-id", "revision": "r99"});
+    bad_subject["verdict"] = json!("approve");
+    bad_subject["issues"] = json!([]);
+    factory
+        .account("claude-reviewer")
+        .next_turn(spec::<TurnOutcome>(json!({
+            "output": bad_subject.to_string(),
+        })));
+    // Plan review turn 3 (schema repair): MUST hit claude-reviewer (NOT antigravity) and succeed.
+    factory
+        .account("claude-reviewer")
+        .next_turn_from(|req| approve_review_for(&req.input));
+    // Subsequent diff_review: antigravity approves cleanly (only 1 more turn on antigravity).
+    factory
+        .account("antigravity")
+        .next_turn_from(|req| approve_review_for(&req.input));
+
+    let (wf, events) = open_workflow(
+        &h,
+        Arc::new(DiffReviewViaHub {
+            scripted: h.agent.clone(),
+            hub: hub_agent,
+            all_reviews: true,
+        }),
+    );
+
+    let started = start_issue_to_pr(&wf, &repo);
+    assert_ne!(started["status"], "waiting", "{started}");
+    // Antigravity ran once on plan review (non-JSON) and once on diff_review — never re-hit for schema repair.
+    assert_eq!(factory.account("antigravity").counters().turns, 2);
+    // Claude reviewer ran twice on plan review (initial schema-invalid + schema repair).
+    assert_eq!(factory.account("claude-reviewer").counters().turns, 2);
+    let recorded = events.lock().unwrap();
+    assert!(!recorded
+        .iter()
+        .any(|e| e.event_type == "WORKFLOW.LIFECYCLE.ESCALATED"));
+}
+
+/// Mixed provider failures (`[antigravity: Model is unavailable., claude-reviewer: empty reply]`)
+/// must NOT be misclassified by `HubAgent::run` as `Ok(AgentOutput { body: None })` (`OUTPUT.NOT_JSON`);
+/// `HubAgent::run` must surface the real provider failure as `Err(...)`.
+#[test]
+fn hub_agent_does_not_misclassify_mixed_provider_and_empty_reply_failures_as_not_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_hub, factory, hub_agent) = reviewer_rig(dir.path());
+    factory
+        .account("antigravity")
+        .fail_next_turn(tamma_providers::driver::ProviderError::new(
+            tamma_providers::driver::ErrorKind::Unknown,
+            "Model is unavailable.",
+        ));
+    factory
+        .account("claude-reviewer")
+        .next_turn(spec::<TurnOutcome>(json!({"output": ""})));
+
+    let req = AgentRequest {
+        stage_id: Some("diff_review".into()),
+        approval_policy: Default::default(),
+        cwd: None,
+        review_authors: vec!["claude-author".into()],
+        review_author_models: vec!["claude-opus-5-5".into()],
+        review_author_reported_models: Vec::new(),
+        sub_thread_id: "sub-mixed".into(),
+        op_id: "op-mixed".into(),
+        workflow_id: "wf-mixed".into(),
+        project_id: "proj".into(),
+        issue_id: "iss-1".into(),
+        role: "reviewer".into(),
+        action: "review".into(),
+        document_type: K::Review,
+        brief: "Review the diff.".into(),
+        inputs: Vec::new(),
+        previous: None,
+        previous_cut: false,
+        violations: Vec::new(),
+        review_notes: Vec::new(),
+        subject: None,
+        attempt: 0,
+        round: 0,
+        role_prompt: None,
+        may_ask_person: false,
+        env_facts: None,
+        exclude_accounts: Vec::new(),
+    };
+    let err = hub_agent
+        .run(&req)
+        .expect_err("mixed provider error + empty reply must return Err, not OUTPUT.NOT_JSON");
+    assert!(
+        err.message.contains("Model is unavailable"),
+        "expected real provider error message, got: {}",
+        err.message
+    );
+}

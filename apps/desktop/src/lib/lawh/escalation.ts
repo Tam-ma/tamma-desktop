@@ -17,6 +17,8 @@ export interface EscalationContext {
   reason: string | null;
   question: string | null;
   issues: string[];
+  /** Raw technical validator diagnostics, kept collapsed under Details. */
+  technicalDetails?: string[];
   reviews: { valid: number; expected: number } | null;
   reviewKind: ReviewKind | null;
   reviewId: string | null;
@@ -32,11 +34,6 @@ export interface EscalationContext {
    * as Tamma's words): the whole prompt, how many designs, image links, model and reference ids.
    */
   designCreate?: DesignCreate | null;
-  /**
-   * Internal parser or formatting diagnostics kept out of the user-facing card prompt and
-   * shown only when the collapsed Details section is opened.
-   */
-  technicalDetails?: string[];
 }
 
 export type DesignBudgetAsk = "none" | "used_up";
@@ -84,12 +81,161 @@ function readDesignCreate(evidence: Record<string, unknown>): DesignCreate | nul
 const legacyTitle = /^Escalated:\s*(.+?)(?:\s+\(([A-Za-z][A-Za-z0-9_]*)\))?$/i;
 const text = (value: unknown): string | null => sOrNull(value)?.trim() || null;
 
+const PLAIN_STAGE_SUBJECTS: Record<string, string> = {
+  plan: "plan",
+  review: "change",
+  diff_review: "change",
+  testspec: "test plan",
+  test_spec: "test plan",
+  "test-spec": "test plan",
+  testplan: "test plan",
+  test_plan: "test plan",
+  "test-plan": "test plan",
+  findings: "research",
+  research: "research",
+  ambiguity: "clarity check",
+  ambiguityassessment: "clarity check",
+  "ambiguity-assessment": "clarity check",
+  triagedecision: "triage",
+  "triage-decision": "triage",
+  triage: "triage",
+  acceptancecriteria: "acceptance criteria",
+  "acceptance-criteria": "acceptance criteria",
+  backlogordering: "backlog order",
+  "backlog-ordering": "backlog order",
+  sprintplan: "sprint plan",
+  "sprint-plan": "sprint plan",
+  threatmodel: "threat model",
+  "threat-model": "threat model",
+  uxspec: "design brief",
+  ux_design: "design brief",
+  "ux-spec": "design brief",
+  clarification: "clarification",
+  decomposition: "task breakdown",
+  design: "design",
+  diagnosis: "diagnosis",
+  prose: "document",
+};
+
+function plainStageSubject(raw: string): string | null {
+  return PLAIN_STAGE_SUBJECTS[raw.trim().toLowerCase()] ?? null;
+}
+
+function capitalize(value: string): string {
+  return value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
+}
+
+function clipPlain(value: string, max: number): string {
+  const trimmed = value.trim();
+  return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max)}…`;
+}
+
+function extractAskedQuote(message: string, after?: string): string | null {
+  let haystack = message;
+  if (after) {
+    const idx = message.indexOf(after);
+    if (idx < 0) return null;
+    haystack = message.slice(idx + after.length);
+  }
+  const marker = haystack.indexOf('): "');
+  if (marker < 0) return null;
+  const rest = haystack.slice(marker + 4);
+  const endDot = rest.indexOf('". ');
+  const end = endDot > 0 ? endDot : rest.lastIndexOf('"');
+  return end > 0 ? clipPlain(rest.slice(0, end), 140) : null;
+}
+
+/** Translates a raw validator violation into a concise plain-language human sentence. */
+function plainViolationIssue(violation: Record<string, unknown>, stageSubject?: string | null): string {
+  const code = text(violation["code"]) ?? "";
+  const message = text(violation["message"]) ?? text(violation["description"]) ?? text(violation["summary"]) ?? "";
+  const subject = stageSubject ?? "document";
+  if (code === "ASKED.EXACT_STRING_CHANGED") {
+    const exactOpen = ' gives the exact string "';
+    const exactClose = '", character for character';
+    const openIdx = message.indexOf(exactOpen);
+    if (openIdx >= 0) {
+      const origin = message.slice(0, openIdx).trim();
+      const rest = message.slice(openIdx + exactOpen.length);
+      const closeIdx = rest.indexOf(exactClose);
+      if (closeIdx >= 0) {
+        const exact = clipPlain(rest.slice(0, closeIdx), 100);
+        return origin
+          ? `The draft does not match the exact wording "${exact}" required by ${origin}.`
+          : `The draft does not match the exact wording "${exact}" from the requirements.`;
+      }
+    }
+    return "The draft does not match an exact phrase required by your request.";
+  }
+  if (code === "ASKED.ITEM_CONTRADICTED") {
+    const quote = extractAskedQuote(message, "but the person asked for ");
+    return quote
+      ? `The draft marks something you asked for as out of scope or unsupported: "${quote}".`
+      : "The draft marks something you asked for as out of scope or unsupported.";
+  }
+  if (code === "ASKED.ITEM_MISSING") {
+    const quote = extractAskedQuote(message);
+    return quote
+      ? `The draft leaves out something you asked for: "${quote}".`
+      : "The draft leaves out something you asked for.";
+  }
+  if (code === "SHAPE.TOO_BIG") {
+    return "A section of the draft exceeded the maximum allowed length and needs to be shortened.";
+  }
+  if (code === "PLAN.TOO_LARGE" || code === "TEST_SPEC.TOO_LARGE") {
+    return `The draft ${subject} exceeded the maximum size limit and needs to be shortened.`;
+  }
+  if (
+    code.startsWith("SHAPE.") ||
+    code === "DOCUMENT.NOT_JSON" ||
+    code === "DOCUMENT.EXAMPLE_COPIED"
+  ) {
+    return `The draft did not match the expected structure for a ${subject}.`;
+  }
+  if (
+    code === "PLAN.ACCEPTANCE_TEST_MISSING" ||
+    code === "PLAN.ACCEPTANCE_TEST_UNNAMED" ||
+    code === "PLAN.UNKNOWN_CRITERION"
+  ) {
+    return "The plan's acceptance test list does not match every acceptance criterion in the requirements.";
+  }
+  if (code === "PLAN.REVIEW_ISSUE_UNADDRESSED") {
+    return "The updated plan did not address every blocking or major review comment.";
+  }
+  if (code) {
+    return `The draft ${subject} did not pass an automatic check.`;
+  }
+  return message;
+}
+
+function formatTechnicalViolation(violation: unknown): string | null {
+  const direct = text(violation);
+  if (direct) return direct;
+  const v = obj(violation);
+  const code = text(v["code"]);
+  const pointer = text(v["pointer"]);
+  const message = text(v["message"]) ?? text(v["description"]) ?? text(v["summary"]);
+  if (!code && !message) return null;
+  const loc = pointer ? ` (${pointer})` : "";
+  if (code && message) return `${code}${loc}: ${message}`;
+  return code ? `${code}${loc}` : message;
+}
+
 export function escalationTitle(title: string): string {
-  const match = legacyTitle.exec(title.trim());
-  if (!match) return title;
-  const stage = match[1]!;
-  if (match[2] || /^Plan$/i.test(stage)) return i18n.t("decision.escalation.title", { stage });
-  return stage.charAt(0).toUpperCase() + stage.slice(1);
+  const trimmed = title.trim();
+  const match = legacyTitle.exec(trimmed);
+  if (match) {
+    const rawStage = match[1]!;
+    const stage = capitalize(plainStageSubject(rawStage) ?? rawStage);
+    if (match[2] || /^Plan$/i.test(rawStage)) return i18n.t("decision.escalation.title", { stage });
+    return stage;
+  }
+  const typed = /^([A-Z][A-Za-z0-9_-]+)(\s+(?:review\s+)?needs your (?:input|decision|answer))$/i.exec(trimmed);
+  if (typed) {
+    const plain = plainStageSubject(typed[1]!);
+    if (plain) return `${capitalize(plain)}${typed[2]!}`;
+  }
+  return title;
 }
 
 export function readEscalation(title: string, subject: unknown, reason?: unknown, previous?: EscalationContext): EscalationContext {
@@ -98,42 +244,68 @@ export function readEscalation(title: string, subject: unknown, reason?: unknown
   const settle = obj(fields["settle"] ?? evidence["settle"]);
   const match = legacyTitle.exec(title.trim());
   const stage = text(fields["stage_id"]) ?? match?.[1] ?? text(fields["id"]);
+  const stageSubject =
+    (stage && plainStageSubject(stage)) ??
+    (stage && plainStageSubject(stage.split(":")[1] ?? "")) ??
+    null;
   const taskReason = text(reason);
   const reasonCode = text(evidence["outcome"]) ?? match?.[2] ?? taskReason ?? previous?.reasonCode ?? null;
-  const details = [
-    ...arr(fields["issues"]), ...arr(evidence["issues"]), ...arr(evidence["violations"]),
+  const reviewDetails = [
+    ...arr(fields["issues"]),
+    ...arr(evidence["issues"]),
     ...[fields["open_disagreement"], evidence["open_disagreement"]].flatMap((value) => Array.isArray(value) ? value : [value]),
   ];
-  const issues: string[] = [];
-  const technicalDetails: string[] = [];
-  for (const value of details) {
+  const reviewIssues: string[] = [];
+  const rawParserDetails: string[] = [];
+  for (const value of reviewDetails) {
     const issue = obj(value);
     const description = text(value) ?? text(issue["description"]) ?? text(issue["message"]) ?? text(issue["summary"]);
     if (!description) continue;
     if (isRawParserViolation(issue, description)) {
-      technicalDetails.push(description);
+      const formatted = formatTechnicalViolation(value) ?? description;
+      rawParserDetails.push(formatted);
       continue;
     }
     const action = text(issue["proposedAction"]) ?? text(issue["proposed_action"]);
-    issues.push(action && action !== description ? `${description}\n${action}` : description);
+    reviewIssues.push(action && action !== description ? `${description}\n${action}` : description);
   }
-  for (const value of arr(evidence["technical_details"])) {
-    const detail = obj(value);
-    const description = text(value) ?? text(detail["message"]) ?? text(detail["description"]) ?? text(detail["summary"]);
-    if (description) technicalDetails.push(description);
-  }
+  const violations = arr(evidence["violations"]);
+  const plainIssuesFromDaemon = strings(evidence["plain_issues"]);
+  const violationIssues = plainIssuesFromDaemon.length
+    ? plainIssuesFromDaemon
+    : violations.flatMap((value) => {
+        const issue = obj(value);
+        const description = text(value) ?? text(issue["description"]) ?? text(issue["message"]) ?? text(issue["summary"]);
+        if (description && isRawParserViolation(issue, description)) return [];
+        const direct = text(value);
+        if (direct) return [direct];
+        const rendered = plainViolationIssue(issue, stageSubject);
+        return rendered ? [rendered] : [];
+      });
+  const technicalDetails = [
+    ...rawParserDetails,
+    ...violations.flatMap((value) => {
+      const formatted = formatTechnicalViolation(value);
+      return formatted ? [formatted] : [];
+    }),
+    ...arr(evidence["technical_details"]).flatMap((value) => {
+      const formatted = formatTechnicalViolation(value);
+      return formatted ? [formatted] : [];
+    }),
+  ];
+  const issues = [...reviewIssues, ...violationIssues];
   const valid = evidence["valid_reviews"];
   const expected = evidence["reviewers"];
   const reviews = typeof valid === "number" && typeof expected === "number" && valid >= 0 && expected > 0 && valid <= expected
     ? { valid, expected }
     : previous?.reviews ?? null;
-  const dedupTechnical = technicalDetails.length ? [...new Set(technicalDetails)] : previous?.technicalDetails;
   return {
     reasonCode,
     reason: text(settle["reason"]) ?? text(evidence["reason"]) ?? text(fields["last_failure"]) ?? text(evidence["summary"]) ??
       (taskReason && /\s/.test(taskReason) ? taskReason : previous?.reason ?? null),
     question: text(evidence["question"]) ?? text(fields["question"]) ?? previous?.question ?? null,
     issues: issues.length ? [...new Set(issues)] : previous?.issues ?? [],
+    technicalDetails: technicalDetails.length ? [...new Set(technicalDetails)] : previous?.technicalDetails ?? [],
     reviews,
     reviewKind: stage?.toLowerCase() === "plan" ? "plan"
       : fields["review_rounds"] !== undefined || stage?.toLowerCase() === "review" ? "diff" : previous?.reviewKind ?? null,
@@ -143,7 +315,6 @@ export function readEscalation(title: string, subject: unknown, reason?: unknown
       ? true
       : previous?.designAllow ?? false,
     designCreate: readDesignCreate(evidence) ?? previous?.designCreate ?? null,
-    ...(dedupTechnical?.length ? { technicalDetails: dedupTechnical } : {}),
   };
 }
 
@@ -169,15 +340,21 @@ function isRawParserViolation(issue: Record<string, unknown>, description: strin
 const LEGACY_STAGE_INVALID_RE = /^Stage .+? could not produce a valid (.+?)\. Request a revision or reject\.$/i;
 
 export function escalationSummary(summary: string, context: EscalationContext): string {
-  if (context.question && (!summary.trim() || /^Stage .+? asks:/i.test(summary))) return escalationText(context.question);
+  if (context.question && (!summary.trim() || /^(?:Stage .+? asks:|The .+? stage asks:)/i.test(summary))) {
+    return escalationText(context.question);
+  }
   if (!summary.trim() || /^Stage .+? stopped with \w+; request a revision or reject\.$/i.test(summary.trim())) {
     return escalationReason(context) || i18n.t("decision.escalation.needsPerson");
   }
   const legacyInvalid = LEGACY_STAGE_INVALID_RE.exec(summary.trim());
-  if (legacyInvalid && (context.reason || context.technicalDetails?.length)) {
+  if (legacyInvalid && (context.reason || (!context.issues.length && context.technicalDetails?.length))) {
     if (context.reason) return escalationText(context.reason);
     const what = legacyInvalid[1]!.toLowerCase() === "change" ? "review" : legacyInvalid[1]!;
     return `The model did not return a usable ${what} after retrying. Request a revision to try again, or reject to stop.`;
   }
-  return escalationText(summary.replace(/Answer it to run the stage again, or reject\./i, ""));
+  const normalizedStage = summary.replace(/^Stage\s+([A-Za-z0-9_-]+)\s+/i, (whole, stageId: string) => {
+    const plain = plainStageSubject(stageId);
+    return plain ? `The ${plain} stage ` : whole;
+  });
+  return escalationText(normalizedStage.replace(/Answer it to run the stage again, or reject\./i, ""));
 }

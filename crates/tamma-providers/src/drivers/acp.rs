@@ -1340,6 +1340,8 @@ impl AcpDriver {
                         // the session a bounded follow-up prompt so it can finish answering from
                         // the context it already has instead of returning an empty reply.
                         if self.kind == DriverKind::Antigravity
+                            && !exec.cancel.is_cancelled()
+                            && exec.working_time(Instant::now(), started) < self.limits.turn_timeout
                             && st.output.trim().is_empty()
                             && st.tool_failed_after_denial
                             && st.denial_continuations < MAX_DENIAL_CONTINUATIONS
@@ -1347,6 +1349,7 @@ impl AcpDriver {
                         {
                             st.denial_continuations += 1;
                             st.tool_failed_after_denial = false;
+                            st.saw_message_chunks = false;
                             let reasons = std::mem::take(&mut st.denied_reasons_since_prompt);
                             let reason_note = reasons
                                 .into_iter()
@@ -1372,6 +1375,7 @@ impl AcpDriver {
                         break Ok(());
                     }
                     st.tool_failed_after_denial = false;
+                    st.saw_message_chunks = false;
                     st.denied_reasons_since_prompt.clear();
                     let follow_up = std::mem::take(&mut queued_steer).join("\n\n");
                     if !st.output.is_empty() {

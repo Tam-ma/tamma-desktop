@@ -2186,11 +2186,17 @@ impl Workflows {
                     op_annotate(tx, &op_id, &report.violations, kept.as_deref())?;
                     let only_not_json = !report.violations.is_empty()
                         && report.violations.iter().all(|v| v.code == "OUTPUT.NOT_JSON");
+                    let plain_issues = if only_not_json {
+                        Vec::new()
+                    } else {
+                        plain_validation_issues(spec.document_type, &report.violations)
+                    };
                     let evidence = match &kept {
                         Some(id) => {
                             run.current_document_id = Some(id.clone());
                             json!({
                                 "violations": report.violations,
+                                "plain_issues": plain_issues,
                                 "acceptable_document_id": id,
                                 "can_accept": true,
                             })
@@ -2201,11 +2207,16 @@ impl Workflows {
                                 run.context.failed_output_accounts.len() > 1,
                             ),
                             "violations": [],
+                            "plain_issues": [],
                             "technical_details": report.violations,
                             "tried_accounts": run.context.failed_output_accounts.len().max(1),
                             "can_accept": false,
                         }),
-                        None => json!({"violations": report.violations, "can_accept": false}),
+                        None => json!({
+                            "violations": report.violations,
+                            "plain_issues": plain_issues,
+                            "can_accept": false,
+                        }),
                     };
                     self.escalate(
                         tx,
@@ -2611,6 +2622,13 @@ impl Workflows {
                     again.previous = None;
                     again.violations = Vec::new();
                 } else {
+                    if !failed_accounts.is_empty() {
+                        let mut probe = req_template.clone();
+                        probe.exclude_accounts = failed_accounts.clone();
+                        if self.cfg.ports.agent.has_eligible_account(&probe) {
+                            again.exclude_accounts = failed_accounts.clone();
+                        }
+                    }
                     again.previous = out.get("body").cloned();
                     again.violations = vec![Violation::new(
                         "REVIEW.INVALID",
@@ -2648,6 +2666,13 @@ impl Workflows {
             if let (Some(b), Some(mut again)) = (&body, retry) {
                 let repeats = unexplained_repeats(b, &answered);
                 if !repeats.is_empty() {
+                    if !failed_accounts.is_empty() {
+                        let mut probe = again.clone();
+                        probe.exclude_accounts = failed_accounts.clone();
+                        if self.cfg.ports.agent.has_eligible_account(&probe) {
+                            again.exclude_accounts = failed_accounts.clone();
+                        }
+                    }
                     again.op_id = format!("{op_id}:repeat");
                     again.attempt = 1;
                     again.previous = Some(b.clone());
@@ -4263,50 +4288,43 @@ impl Workflows {
         };
         let request = json!({"outcome": outcome.as_str(), "stage_id": spec.stage_id, "evidence": evidence, "document_id": run.current_document_id});
         let (bm, _) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", now)?;
+        let subject = plain_document_subject(spec.document_type);
+        let stage_title = plain_document_title(spec.document_type);
         let mut summary = match evidence["question"].as_str() {
-        Some(question) if outcome == LifecycleOutcome::NeedsPerson => format!(
-            "Stage {} asks: {question} Answer it to run the stage again, or reject.",
-            spec.stage_id
-        ),
-        _ if evidence["settle"]["summary"].is_string() => evidence["settle"]["summary"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        _ if evidence["reason"].is_string() => evidence["reason"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        _ => match outcome {
-            LifecycleOutcome::ReviewUndecidable => format!(
-                "The review for {} could not reach a valid decision ({} of {} reviewer(s) responded cleanly). Request a revision or reject.",
-                spec.stage_id,
-                evidence["valid_reviews"].as_u64().unwrap_or(0),
-                evidence["reviewers"].as_u64().unwrap_or(1)
+            Some(question) if outcome == LifecycleOutcome::NeedsPerson => format!(
+                "The {subject} stage asks: {question} Answer it to run the stage again, or reject."
             ),
-            LifecycleOutcome::RoundsExhausted => format!(
-                "Stage {} still has open review items after multiple rounds. Request a revision or reject.",
-                spec.stage_id
-            ),
-            LifecycleOutcome::ValidationExhausted if evidence["can_accept"] == true => format!(
-                "Stage {} could not produce a {} that passes every check. Approve its latest draft as it is, request a revision or reject.",
-                spec.stage_id,
-                plain_document_subject(spec.document_type)
-            ),
-            LifecycleOutcome::ValidationExhausted => format!(
-                "Stage {} could not produce a valid {}. Request a revision or reject.",
-                spec.stage_id,
-                plain_document_subject(spec.document_type)
-            ),
-            LifecycleOutcome::AmbiguityAboveThreshold => format!(
-                "Stage {} found open ambiguities that need your input before continuing.",
-                spec.stage_id
-            ),
-            _ => format!(
-                "Stage {} needs your decision to continue. Request a revision or reject.",
-                spec.stage_id
-            ),
-        },
-    };
+            _ if evidence["settle"]["summary"].is_string() => evidence["settle"]["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            _ if evidence["reason"].is_string() => evidence["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            _ => match outcome {
+                LifecycleOutcome::ReviewUndecidable => format!(
+                    "The review for the {subject} could not reach a valid decision ({} of {} reviewer(s) responded cleanly). Request a revision or reject.",
+                    evidence["valid_reviews"].as_u64().unwrap_or(0),
+                    evidence["reviewers"].as_u64().unwrap_or(1)
+                ),
+                LifecycleOutcome::RoundsExhausted => format!(
+                    "The {subject} stage still has open review items after multiple rounds. Request a revision or reject."
+                ),
+                LifecycleOutcome::ValidationExhausted if evidence["can_accept"] == true => format!(
+                    "The {subject} stage could not produce a {subject} that passes every check. Approve its latest draft as it is, request a revision or reject."
+                ),
+                LifecycleOutcome::ValidationExhausted => format!(
+                    "The {subject} stage could not produce a valid {subject}. Request a revision or reject."
+                ),
+                LifecycleOutcome::AmbiguityAboveThreshold => format!(
+                    "The {subject} stage found open ambiguities that need your input before continuing."
+                ),
+                _ => format!(
+                    "The {subject} stage needs your decision to continue. Request a revision or reject."
+                ),
+            },
+        };
         if spec.document_type == DocumentTypeKey::Plan {
             let review = match &run.last_review_id {
                 Some(id) => get_document(tx, id)?
@@ -4331,15 +4349,15 @@ impl Workflows {
                 project_id: ctx.project_id.clone(),
                 title: match outcome {
                     LifecycleOutcome::NeedsPerson => {
-                        format!("{} needs your answer", spec.document_type.name())
+                        format!("{stage_title} needs your answer")
                     }
                     LifecycleOutcome::ReviewUndecidable => {
-                        format!("{} review needs your decision", spec.document_type.name())
+                        format!("{stage_title} review needs your decision")
                     }
                     LifecycleOutcome::ValidationExhausted => {
-                        format!("{} needs your input", spec.document_type.name())
+                        format!("{stage_title} needs your input")
                     }
-                    _ => format!("{} needs your decision", spec.document_type.name()),
+                    _ => format!("{stage_title} needs your decision"),
                 },
                 summary,
                 subject: json!({"kind": "lifecycle", "id": run.run_id, "document_id": run.current_document_id, "evidence": evidence}),
@@ -4400,6 +4418,124 @@ fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
         DocumentTypeKey::Diagnosis => "diagnosis",
         DocumentTypeKey::Prose => "document",
     }
+}
+
+fn plain_document_title(key: DocumentTypeKey) -> String {
+    let subject = plain_document_subject(key);
+    let mut chars = subject.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn clip_plain(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        trimmed.to_owned()
+    } else {
+        format!("{}…", trimmed.chars().take(max).collect::<String>())
+    }
+}
+
+/// Extracts the quoted ask text from an `ASKED.*` validator message's `ASK-n (your ...): "..."`
+/// fragment, returning `None` when not present. When `after` is supplied (e.g. for
+/// `ASKED.ITEM_CONTRADICTED`), anchors the search past that marker so a document clause
+/// containing `): "` cannot be mis-extracted in place of the person's ask.
+fn extract_asked_quote(message: &str, after: Option<&str>) -> Option<String> {
+    let haystack = match after {
+        Some(anchor) => message.split_once(anchor).map(|(_, rest)| rest)?,
+        None => message,
+    };
+    let marker = haystack.find("): \"")?;
+    let rest = &haystack[marker + 4..];
+    let end = rest
+        .find("\". ")
+        .or_else(|| rest.rfind('"'))
+        .filter(|&i| i > 0)?;
+    Some(clip_plain(&rest[..end], 140))
+}
+
+/// Concise, plain-language description of one validator violation for a human escalation card
+/// (internal validator codes, JSON pointers, and agent-repair imperatives stay in Details).
+pub(crate) fn plain_violation_summary(v: &Violation, document_type: DocumentTypeKey) -> String {
+    let subject = plain_document_subject(document_type);
+    match v.code.as_str() {
+        crate::asked::EXACT_CHANGED => {
+            // `asked::document_violations` formats:
+            // `{origin} gives the exact string "{exact}", character for character, ...`
+            if let Some((origin, rest)) = v.message.split_once(" gives the exact string \"") {
+                if let Some((exact, _)) = rest.split_once("\", character for character") {
+                    let origin = origin.trim();
+                    let exact = clip_plain(exact, 100);
+                    return if origin.is_empty() {
+                        format!(
+                            "The draft does not match the exact wording \"{exact}\" from the requirements."
+                        )
+                    } else {
+                        format!(
+                            "The draft does not match the exact wording \"{exact}\" required by {origin}."
+                        )
+                    };
+                }
+            }
+            "The draft does not match an exact phrase required by your request.".to_owned()
+        }
+        crate::asked::CONTRADICTED => {
+            match extract_asked_quote(&v.message, Some("but the person asked for ")) {
+                Some(quote) => format!(
+                    "The draft marks something you asked for as out of scope or unsupported: \"{quote}\"."
+                ),
+                None => "The draft marks something you asked for as out of scope or unsupported."
+                    .to_owned(),
+            }
+        }
+        crate::asked::MISSING => match extract_asked_quote(&v.message, None) {
+            Some(quote) => format!("The draft leaves out something you asked for: \"{quote}\"."),
+            None => "The draft leaves out something you asked for.".to_owned(),
+        },
+        "SHAPE.TOO_BIG" => {
+            "A section of the draft exceeded the maximum allowed length and needs to be shortened."
+                .to_owned()
+        }
+        "PLAN.TOO_LARGE" | "TEST_SPEC.TOO_LARGE" => {
+            format!("The draft {subject} exceeded the maximum size limit and needs to be shortened.")
+        }
+        "SHAPE.UNRECOGNIZED_KEYS"
+        | "SHAPE.INVALID_TYPE"
+        | "SHAPE.INVALID_VALUE"
+        | "SHAPE.INVALID_FORMAT"
+        | "SHAPE.INVALID_UNION"
+        | "SHAPE.TOO_SMALL"
+        | "DOCUMENT.NOT_JSON"
+        | "DOCUMENT.EXAMPLE_COPIED" => {
+            format!("The draft did not match the expected structure for a {subject}.")
+        }
+        "PLAN.ACCEPTANCE_TEST_MISSING"
+        | "PLAN.ACCEPTANCE_TEST_UNNAMED"
+        | "PLAN.UNKNOWN_CRITERION" => {
+            "The plan's acceptance test list does not match every acceptance criterion in the requirements."
+                .to_owned()
+        }
+        "PLAN.REVIEW_ISSUE_UNADDRESSED" => {
+            "The updated plan did not address every blocking or major review comment.".to_owned()
+        }
+        _ => format!("The draft {subject} did not pass an automatic check."),
+    }
+}
+
+fn plain_validation_issues(
+    document_type: DocumentTypeKey,
+    violations: &[Violation],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in violations {
+        let line = plain_violation_summary(v, document_type);
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    out
 }
 
 fn format_review_title(subject: &str, number: u32) -> String {
@@ -5139,5 +5275,30 @@ mod tests {
             Verdict::RequestChanges
         );
         assert_eq!(aggregate(&[]), Verdict::Undecidable);
+    }
+
+    #[test]
+    fn plain_violation_summary_anchors_contradiction_quote_and_preserves_embedded_quotes() {
+        let contradicted = Violation::new(
+            crate::asked::CONTRADICTED,
+            String::new(),
+            "the document says \"note (legacy): \\\"not supported\\\"\", but the person asked for ASK-5 (your message m1): \"Sort buttons work\". Only the person drops an asked item.",
+            true,
+        );
+        assert_eq!(
+            plain_violation_summary(&contradicted, DocumentTypeKey::Plan),
+            "The draft marks something you asked for as out of scope or unsupported: \"Sort buttons work\"."
+        );
+
+        let exact = Violation::new(
+            crate::asked::EXACT_CHANGED,
+            String::new(),
+            "AC-1 gives the exact string \"data-testid=\"sort-a-z\"\", character for character, but the document says \"sort-az\". Write it exactly as given.",
+            true,
+        );
+        assert_eq!(
+            plain_violation_summary(&exact, DocumentTypeKey::TestSpec),
+            "The draft does not match the exact wording \"data-testid=\"sort-a-z\"\" required by AC-1."
+        );
     }
 }

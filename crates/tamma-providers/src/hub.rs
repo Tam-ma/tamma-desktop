@@ -1006,6 +1006,14 @@ fn no_reviewer_left(
     excluded: &BTreeSet<String>,
 ) -> Option<Value> {
     let last = attempts.last()?;
+    if suspended["suspension"]["reason"] != "all_candidates_unavailable" {
+        return None;
+    }
+    let caller_excluded: BTreeSet<String> = spec
+        .exclude_accounts
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
     let only_review_failures = is_review(spec)
         && attempts.iter().all(|a| a["outcome"] == "failed")
         && suspended["suspension"]["decisions"]
@@ -1014,9 +1022,21 @@ fn no_reviewer_left(
             .flatten()
             .all(|d| {
                 let id = d["instance_id"].as_str().unwrap_or_default();
+                let id_lower = id.to_ascii_lowercase();
                 let model = d["model"].as_str().unwrap_or_default();
-                excluded.contains(&entry_key_of(id, model))
-                    && !excluded.contains(&id.to_ascii_lowercase())
+                if caller_excluded.contains(&id_lower) {
+                    return true;
+                }
+                let empty_reply_for_id = attempts.iter().any(|a| {
+                    a["empty_reply"] == true
+                        && a["instance_id"]
+                            .as_str()
+                            .is_some_and(|i| i.eq_ignore_ascii_case(id))
+                });
+                if empty_reply_for_id {
+                    return true;
+                }
+                excluded.contains(&entry_key_of(id, model)) && !excluded.contains(&id_lower)
             });
     if !only_review_failures {
         return None;
@@ -7450,32 +7470,77 @@ impl ProviderHub {
             &req
         };
         let plain = evaluate(&state.chains, &chain, eval_request, &oracle, None);
-        if matches!(
-            chain.policy.mode,
-            SwitchMode::PinNeverSwitch | SwitchMode::AskBeforeSwitch
-        ) {
-            let current = state
-                .routes
-                .get(&spec.workflow_id)
-                .filter(|r| {
-                    r.request.role == req.role
-                        && r.chain_id == chain.id
-                        && r.review_authors == spec.review_authors
-                        && !r.one_turn
-                })
-                .and_then(|r| r.current.as_ref());
-            if let Some(cur) = current {
-                if let Some(pos) = chain.entries.iter().position(|e| {
-                    e.instance_id.eq_ignore_ascii_case(&cur.instance_id) && e.model == cur.model
-                }) {
-                    if !plain[pos].hard_eligible() {
+        let current = state
+            .routes
+            .get(&spec.workflow_id)
+            .filter(|r| {
+                r.request.role == req.role
+                    && r.chain_id == chain.id
+                    && r.review_authors == spec.review_authors
+                    && !r.one_turn
+            })
+            .and_then(|r| r.current.as_ref());
+        let decisions = if let Some(cur) = current {
+            if let Some(pos) = chain.entries.iter().position(|e| {
+                e.instance_id.eq_ignore_ascii_case(&cur.instance_id) && e.model == cur.model
+            }) {
+                let curd = &plain[pos];
+                if !curd.hard_eligible() {
+                    if matches!(
+                        chain.policy.mode,
+                        SwitchMode::PinNeverSwitch | SwitchMode::AskBeforeSwitch
+                    ) {
                         return false;
                     }
+                    match state.registry.get(&cur.instance_id) {
+                        Some(fi) => evaluate(
+                            &state.chains,
+                            &chain,
+                            eval_request,
+                            &oracle,
+                            Some(&SwitchContext {
+                                from: fi,
+                                from_tier: cur.tier.clone(),
+                                exhausted: curd.exclusions.iter().any(|e| {
+                                    matches!(
+                                        e,
+                                        Exclusion::QuotaExhausted { .. }
+                                            | Exclusion::ModelUnavailable { .. }
+                                    )
+                                }) || excluded
+                                    .contains(&cur.instance_id.to_ascii_lowercase())
+                                    || excluded
+                                        .contains(&entry_key_of(&cur.instance_id, &cur.model)),
+                                past_threshold: curd
+                                    .exclusions
+                                    .iter()
+                                    .any(|e| matches!(e, Exclusion::OverThreshold { .. })),
+                                too_small: curd
+                                    .exclusions
+                                    .iter()
+                                    .any(|e| matches!(e, Exclusion::ContextTooSmall { .. }))
+                                    && !plain.iter().any(|d| {
+                                        d.position != pos
+                                            && d.instance_id.eq_ignore_ascii_case(&cur.instance_id)
+                                            && d.eligible
+                                            && (chain.policy.mode != SwitchMode::AutoWithinTier
+                                                || d.tier == cur.tier)
+                                    }),
+                            }),
+                        ),
+                        None => plain,
+                    }
+                } else {
+                    plain
                 }
+            } else {
+                plain
             }
-        }
+        } else {
+            plain
+        };
         let ranked_stronger = standing.iter().any(|s| *s < Standing::Weak);
-        plain.iter().any(|d| {
+        decisions.iter().any(|d| {
             d.hard_eligible()
                 && !(standing[d.position] == Standing::Weak
                     && (plans_or_codes(req.role.as_deref()) || ranked_stronger))
@@ -8513,13 +8578,12 @@ impl ProviderHub {
                 }
                 let Some(selection) = e.selection().cloned() else {
                     let mut v = e.view();
-                    let all_empty_replies = !attempts.is_empty()
-                        && attempts.iter().all(|a| {
-                            a["outcome"] == "failed"
-                                && a["error"]["message"]
-                                    .as_str()
-                                    .is_some_and(|m| m.contains("empty reply"))
-                        });
+                    let all_empty_replies = v["suspension"]["reason"]
+                        == "all_candidates_unavailable"
+                        && !attempts.is_empty()
+                        && attempts
+                            .iter()
+                            .all(|a| a["outcome"] == "failed" && a["empty_reply"] == true);
                     if let Some(failed) = no_reviewer_left(&spec, &v, &attempts, &budget_excluded) {
                         match route_before {
                             Some(before) => {
@@ -9165,7 +9229,11 @@ impl ProviderHub {
                         read_only_review,
                         spent,
                     )?;
-                    attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
+                    let mut attempt = json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err});
+                    if empty_reply {
+                        attempt["empty_reply"] = json!(true);
+                    }
+                    attempts.push(attempt);
                     if !rotate {
                         let quota = (err.kind == ErrorKind::QuotaExhausted).then(|| {
                             inner.state.quota_notice(

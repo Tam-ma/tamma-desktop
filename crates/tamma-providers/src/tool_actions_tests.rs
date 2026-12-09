@@ -2553,3 +2553,140 @@ fn antigravity_acp_command_line_and_path_keys_are_classified_by_the_gate() {
     assert_eq!(read_req.tool_name, "Read");
     assert_eq!(read_req.input["file_path"], "src/lib.rs");
 }
+
+/// Conflicting command key spellings (which could smuggle commands across line continuations
+/// or unclosed POSIX quotes) and conflicting `cwd` key spellings must fail closed.
+#[test]
+fn conflicting_command_and_cwd_keys_fail_closed() {
+    let run = Run::new();
+    let workspace = run.abs("");
+    let (_outside_dir, outside) = small_outside_folder();
+
+    // Line-continuation smuggling: `echo \` + `CommandLine: rm -rf /` must NOT classify as echo.
+    let continuation_smuggle = tool(
+        "acp",
+        "execute: Run",
+        json!({
+            "command": "echo \\",
+            "CommandLine": "rm -rf /",
+        }),
+    );
+    assert_eq!(
+        resolve(&continuation_smuggle),
+        ToolAction::Own(Own::Unseen(SHELL_OPAQUE))
+    );
+    assert_eq!(
+        run.decide(&continuation_smuggle),
+        (false, SHELL_OPAQUE.to_owned())
+    );
+
+    // Unclosed POSIX quote smuggling: `echo '` + `CommandLine: rm -rf / # '` must fail closed.
+    let quote_smuggle = tool(
+        "acp",
+        "execute: Run",
+        json!({
+            "command": "echo '",
+            "CommandLine": "rm -rf / # '",
+        }),
+    );
+    assert_eq!(
+        resolve(&quote_smuggle),
+        ToolAction::Own(Own::Unseen(SHELL_OPAQUE))
+    );
+    assert_eq!(run.decide(&quote_smuggle), (false, SHELL_OPAQUE.to_owned()));
+
+    // Non-string, non-null command key alias must fail closed.
+    let non_string_cmd = tool(
+        "acp",
+        "execute: Run",
+        json!({
+            "command": "git status",
+            "CommandLine": 123,
+        }),
+    );
+    assert_eq!(
+        resolve(&non_string_cmd),
+        ToolAction::Own(Own::Unseen(SHELL_OPAQUE))
+    );
+
+    // Duplicate identical command values across aliases remain allowed.
+    let duplicate_cmd = tool(
+        "acp",
+        "execute: Check status",
+        json!({
+            "command": "git status",
+            "CommandLine": "git status",
+        }),
+    );
+    let ToolAction::Request(dup_req) = resolve(&duplicate_cmd) else {
+        panic!("identical command aliases should still resolve");
+    };
+    assert_eq!(dup_req.input["command"], "git status");
+
+    // Conflicting `cwd` and `Cwd` / `WorkingDirectory` must fail closed for shell and file tools.
+    let conflicting_shell_cwd = tool(
+        "acp",
+        "execute: Read",
+        json!({
+            "CommandLine": "cat a.txt",
+            "cwd": workspace,
+            "Cwd": outside,
+        }),
+    );
+    assert_eq!(
+        resolve(&conflicting_shell_cwd),
+        ToolAction::Own(Own::Unseen(SHELL_OPAQUE))
+    );
+    assert_eq!(
+        run.decide(&conflicting_shell_cwd),
+        (false, SHELL_OPAQUE.to_owned())
+    );
+
+    let conflicting_read_cwd = tool(
+        "acp",
+        "read: Read file",
+        json!({
+            "Path": "a.txt",
+            "cwd": workspace,
+            "WorkingDirectory": outside,
+        }),
+    );
+    assert_eq!(
+        resolve(&conflicting_read_cwd),
+        ToolAction::Own(Own::Unseen("fs.read.outside"))
+    );
+    assert_eq!(
+        run.decide(&conflicting_read_cwd),
+        (false, "fs.read.outside".to_owned())
+    );
+
+    // Non-string, non-null cwd alias must fail closed.
+    let non_string_cwd = tool(
+        "acp",
+        "execute: Check status",
+        json!({
+            "CommandLine": "git status",
+            "cwd": workspace,
+            "Cwd": 42,
+        }),
+    );
+    assert_eq!(
+        resolve(&non_string_cwd),
+        ToolAction::Own(Own::Unseen(SHELL_OPAQUE))
+    );
+
+    // Identical cwd values across aliases remain allowed.
+    let duplicate_cwd = tool(
+        "acp",
+        "execute: Check status",
+        json!({
+            "CommandLine": "git status",
+            "cwd": workspace,
+            "Cwd": workspace,
+        }),
+    );
+    let ToolAction::Request(dup_cwd_req) = resolve(&duplicate_cwd) else {
+        panic!("identical cwd aliases should still resolve");
+    };
+    assert_eq!(dup_cwd_req.input["cwd"], workspace);
+}
