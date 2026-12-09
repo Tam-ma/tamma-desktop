@@ -2526,11 +2526,15 @@ fn antigravity_acp_command_line_and_path_keys_are_classified_by_the_gate() {
             .is_some_and(|c| c.contains("git diff --stat")),
         "{rewritten:?}"
     );
+    // On Windows a generic ACP shell asks (`generic_windows_shell_asks`), while still
+    // classifying as `git.read` instead of `shell.opaque`.
     let (allowed, action_id) = run.decide(&git_diff);
-    assert!(
+    assert_eq!(
         allowed,
-        "read-only git log/diff should be allowed: {action_id}"
+        !cfg!(windows),
+        "read-only git log/diff decision should match platform shell policy: {action_id}"
     );
+    assert_eq!(action_id, "git.read");
     assert_ne!(action_id, SHELL_OPAQUE);
 
     // A destructive command in `CommandLine` is still caught and refused/asked.
