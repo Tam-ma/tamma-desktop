@@ -1524,7 +1524,12 @@ pub fn red_counts(inp: &RedInput) -> RedCounts {
             .after_ran
             .map(|ran| {
                 ran.iter()
-                    .filter(|n| is_test_file_path(n) && !now.contains(*n) && !ran_before(n))
+                    .filter(|n| {
+                        is_test_file_path(n)
+                            && !now.contains(*n)
+                            && !ran_before(n)
+                            && !named_in(n, &declared)
+                    })
                     .count()
             })
             .unwrap_or(0);
@@ -4769,6 +4774,34 @@ mod tests {
         let ran = ran_tests(&run);
         let rc = red_counts(&RedInput {
             added_text: "test('ac1_new_fails', () => {});\ntest('ac2_new_passes', () => {});\n",
+            added_markers: 2,
+            baseline_ran: Some(&before_ran),
+            after_ran: Some(&ran),
+            ..input(
+                &base,
+                &parse_counts(&run),
+                Some(&BTreeSet::new()),
+                &failing_tests(&run),
+            )
+        });
+        // A real declared test whose title happens to look like a file path is NOT a helper.
+        let path_named_text = "\u{2716} ac1_new_fails (0.643ms)\n\
+            \u{2714} old_passes (0.085333ms)\n\
+            \u{2714} test/helpers.js (0.5ms)\n\
+            \u{2139} tests 3\n\
+            \u{2139} suites 0\n\
+            \u{2139} pass 2\n\
+            \u{2139} fail 1\n\
+            \n\
+            \u{2716} failing tests:\n\
+            \n\
+            test at test/a.test.js:4:1\n\
+            \u{2716} ac1_new_fails (0.643ms)\n\
+            \x20 AssertionError [ERR_ASSERTION]: 1 == 2\n";
+        let run = out(1, path_named_text);
+        let ran = ran_tests(&run);
+        let rc = red_counts(&RedInput {
+            added_text: "test('ac1_new_fails', () => {});\ntest('test/helpers.js', () => {});\n",
             added_markers: 2,
             baseline_ran: Some(&before_ran),
             after_ran: Some(&ran),
