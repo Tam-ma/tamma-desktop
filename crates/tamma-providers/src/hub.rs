@@ -647,6 +647,11 @@ pub struct TurnSpec {
     /// What happens when the account runs out of usage (see [`QuotaSwitch`]).
     #[serde(default)]
     pub quota_switch: QuotaSwitch,
+    /// Accounts (instance ids) excluded from selection for this turn (e.g. accounts that already
+    /// returned an empty or non-JSON reply for this workflow step). Not settable over
+    /// `provider.turn.run`.
+    #[serde(skip)]
+    pub exclude_accounts: Vec<String>,
 }
 
 /// The account change admitted by governance.
@@ -3362,15 +3367,20 @@ impl HubState {
                     Some(&SwitchContext {
                         from: fi,
                         from_tier: cur.tier.clone(),
-                        // An account that cannot serve its model is out for this turn the
-                        // same way a used-up one is: its siblings may take over.
+                        // An account that cannot serve its model or was excluded for this turn is
+                        // out the same way a used-up one is: its siblings may take over.
                         exhausted: curd.exclusions.iter().any(|e| {
                             matches!(
                                 e,
                                 Exclusion::QuotaExhausted { .. }
                                     | Exclusion::ModelUnavailable { .. }
                             )
-                        }),
+                        }) || inp
+                            .budget_excluded
+                            .contains(&cur.instance_id.to_ascii_lowercase())
+                            || inp
+                                .budget_excluded
+                                .contains(&entry_key_of(&cur.instance_id, &cur.model)),
                         // A running account past its threshold yields to a sibling under
                         // its own, the same as on a first turn.
                         past_threshold: curd
@@ -7362,6 +7372,116 @@ impl ProviderHub {
         self.ranking_error(&turn_request(spec)).map_or(Ok(()), Err)
     }
 
+    /// Whether at least one eligible account can run `spec` right now after honoring
+    /// `spec.exclude_accounts`, `spec.review_authors`, quotas, context limits, restrictions and
+    /// weak-model rules. Pure read over hub state (dispatches no turn and mutates no route).
+    pub fn has_eligible_account(&self, spec: &TurnSpec) -> bool {
+        let req = turn_request(spec);
+        let strict = spec.strict_pin && spec.model.is_some();
+        if !spec.strict_pin && self.ranking_error(&req).is_some() {
+            return false;
+        }
+        let fallback = match (&spec.model, spec.strict_pin) {
+            (Some(pin), true) => Some(ProviderChain {
+                id: "try-again".into(),
+                scope: Default::default(),
+                entries: vec![ChainEntry {
+                    instance_id: pin.instance_id.clone(),
+                    model: pin.model.clone(),
+                    tier: None,
+                    allow_roles: Vec::new(),
+                    deny_roles: Vec::new(),
+                }],
+                policy: Default::default(),
+            }),
+            _ => self.default_chain(&req),
+        };
+        let Ok(unenforcing) = self.restriction_gate(spec, &req, fallback.as_ref(), None) else {
+            return false;
+        };
+        let input_tokens = spec
+            .estimated_input_tokens
+            .unwrap_or_else(|| estimate_tokens(&spec.input))
+            .max(1);
+        let excluded: BTreeSet<String> = spec
+            .exclude_accounts
+            .iter()
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        let now = self.now();
+        let guard = self.lock();
+        let state = &guard.state;
+        let Ok((chain, standing)) = state.resolve_turn_chain_standing(
+            &req,
+            fallback.as_ref(),
+            &spec.review_authors,
+            &spec.review_author_models,
+            strict,
+        ) else {
+            return false;
+        };
+        let chosen: Vec<(String, Option<String>)> = state
+            .saved_turn_chain(&req, fallback.as_ref(), strict)
+            .map(named_entries)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, model)| (id, Some(model)))
+            .collect();
+        let oracle = StateOracle {
+            st: state,
+            now,
+            workflow_id: &spec.workflow_id,
+            project_id: spec.project_id.as_deref(),
+            input_tokens,
+            max_output_tokens: spec.max_output_tokens,
+            excluded: &excluded,
+            unenforcing: unenforcing.as_ref(),
+            chosen,
+        };
+        let unscoped;
+        let eval_request = if strict {
+            unscoped = RoutingRequest {
+                role: None,
+                task_type: None,
+                ..req.clone()
+            };
+            &unscoped
+        } else {
+            &req
+        };
+        let plain = evaluate(&state.chains, &chain, eval_request, &oracle, None);
+        if matches!(
+            chain.policy.mode,
+            SwitchMode::PinNeverSwitch | SwitchMode::AskBeforeSwitch
+        ) {
+            let current = state
+                .routes
+                .get(&spec.workflow_id)
+                .filter(|r| {
+                    r.request.role == req.role
+                        && r.chain_id == chain.id
+                        && r.review_authors == spec.review_authors
+                        && !r.one_turn
+                })
+                .and_then(|r| r.current.as_ref());
+            if let Some(cur) = current {
+                if let Some(pos) = chain.entries.iter().position(|e| {
+                    e.instance_id.eq_ignore_ascii_case(&cur.instance_id) && e.model == cur.model
+                }) {
+                    if !plain[pos].hard_eligible() {
+                        return false;
+                    }
+                }
+            }
+        }
+        let ranked_stronger = standing.iter().any(|s| *s < Standing::Weak);
+        plain.iter().any(|d| {
+            d.hard_eligible()
+                && !(standing[d.position] == Standing::Weak
+                    && (plans_or_codes(req.role.as_deref()) || ranked_stronger))
+        })
+    }
+
     /// [`crate::roles::NEEDS_RANKING`] when this routing role has no ranking for the project
     /// (and accounts exist): a delegated or messaged thread asks before it starts.
     pub fn require_role_ranked(
@@ -8209,7 +8329,11 @@ impl ProviderHub {
         } else {
             self.model_hint(&spec.workflow_id, &req, &task, false)
         };
-        let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
+        let mut budget_excluded: BTreeSet<String> = spec
+            .exclude_accounts
+            .iter()
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
         let mut attempts: Vec<Value> = Vec::new();
         // A Tamma AI step's attempts that stopped partway: its brief and work are never kept
         // on disk (`ephemeral`), so the next account is handed them from memory only.
@@ -8389,6 +8513,13 @@ impl ProviderHub {
                 }
                 let Some(selection) = e.selection().cloned() else {
                     let mut v = e.view();
+                    let all_empty_replies = !attempts.is_empty()
+                        && attempts.iter().all(|a| {
+                            a["outcome"] == "failed"
+                                && a["error"]["message"]
+                                    .as_str()
+                                    .is_some_and(|m| m.contains("empty reply"))
+                        });
                     if let Some(failed) = no_reviewer_left(&spec, &v, &attempts, &budget_excluded) {
                         match route_before {
                             Some(before) => {
@@ -8400,6 +8531,31 @@ impl ProviderHub {
                         }
                         self.save(inner)?;
                         return Ok(failed);
+                    }
+                    if all_empty_replies {
+                        match route_before {
+                            Some(before) => {
+                                inner.state.routes.insert(spec.workflow_id.clone(), before);
+                            }
+                            None => {
+                                inner.state.routes.remove(&spec.workflow_id);
+                            }
+                        }
+                        self.save(inner)?;
+                        let error = attempts
+                            .last()
+                            .map(|a| a["error"].clone())
+                            .unwrap_or_else(|| {
+                                json!({"kind": "unavailable", "message": "provider completed with an empty reply"})
+                            });
+                        return Ok(json!({
+                            "workflow_id": spec.workflow_id,
+                            "status": "failed",
+                            "error": error,
+                            "selected": Value::Null,
+                            "attempts": attempts,
+                            "reconcile_required": false,
+                        }));
                     }
                     self.save(inner)?;
                     self.emit(events);
@@ -8836,8 +8992,8 @@ impl ProviderHub {
             // reasoning, or the reply was cut off or filtered).
             // An allowed change with no tool event is not a tool-only reply: it fails, and as
             // it may have changed something it stops rather than replays.
-            let empty_reply =
-                !tool_events && matches!(&result, Ok(outcome) if contentless(&outcome.output));
+            let empty_reply = (!tool_events || is_read_only_review(&spec, exec))
+                && matches!(&result, Ok(outcome) if contentless(&outcome.output));
             let empty_no_work = empty_reply && safe_to_replay;
             let result = if empty_reply {
                 let mut err = ProviderError::new(

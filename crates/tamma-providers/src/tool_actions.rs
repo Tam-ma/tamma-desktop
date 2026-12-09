@@ -1307,11 +1307,15 @@ fn paths(input: &Value, with_patterns: bool) -> Vec<String> {
     for key in [
         "file_path",
         "filePath",
+        "FilePath",
         "filepath",
         "absolute_path",
+        "AbsolutePath",
         "notebook_path",
         "path",
+        "Path",
         "target_file",
+        "TargetFile",
         "paths",
         "file_paths",
     ] {
@@ -1376,14 +1380,25 @@ fn command(input: &Value) -> Option<String> {
     for v in [
         &input["command"],
         &input["cmd"],
+        &input["CommandLine"],
+        &input["commandLine"],
+        &input["command_line"],
         &input["metadata"]["command"],
+        &input["metadata"]["CommandLine"],
     ] {
         match v {
-            Value::String(s) if !s.trim().is_empty() => lines.push(s.clone()),
+            Value::String(s) if !s.trim().is_empty() => {
+                if !lines.contains(s) {
+                    lines.push(s.clone());
+                }
+            }
             Value::Array(argv) if !argv.is_empty() => {
                 let words: Option<Vec<&str>> = argv.iter().map(Value::as_str).collect();
                 // An argv that is not all text has no command line to judge.
-                lines.push(words.and_then(|w| shlex::try_join(w).ok())?);
+                let joined = words.and_then(|w| shlex::try_join(w).ok())?;
+                if !lines.contains(&joined) {
+                    lines.push(joined);
+                }
             }
             _ => {}
         }
@@ -1397,7 +1412,17 @@ fn command(input: &Value) -> Option<String> {
 }
 
 fn cwd(input: &Value) -> Option<String> {
-    first_str(input, &["cwd", "directory", "workingDirectory", "workdir"])
+    first_str(
+        input,
+        &[
+            "cwd",
+            "directory",
+            "workingDirectory",
+            "workdir",
+            "Cwd",
+            "WorkingDirectory",
+        ],
+    )
 }
 
 #[cfg(test)]

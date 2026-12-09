@@ -2500,3 +2500,56 @@ fn codex_mcp_calls_are_judged_as_the_servers_tool() {
         );
     }
 }
+
+/// Antigravity ACP `run_command` passes its command under PascalCase `CommandLine` and `read_file`
+/// under `Path`: both are judged by the real command/path rules instead of falling back to
+/// `shell.opaque` / `fs.read.outside`.
+#[test]
+fn antigravity_acp_command_line_and_path_keys_are_classified_by_the_gate() {
+    let run = Run::new();
+    let git_diff = tool(
+        "acp",
+        "execute: Check git diff",
+        json!({
+            "CommandLine": "git log --oneline HEAD~1..HEAD && git diff --stat --no-ext-diff --no-textconv HEAD~1 HEAD",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Check git log and diff stat",
+        }),
+    );
+    let ToolAction::Request(rewritten) = resolve(&git_diff) else {
+        panic!("Antigravity CommandLine should resolve as a shell request, not shell.opaque");
+    };
+    assert_eq!(rewritten.tool_name, "shell");
+    assert!(
+        rewritten.input["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("git diff --stat")),
+        "{rewritten:?}"
+    );
+    let (allowed, action_id) = run.decide(&git_diff);
+    assert!(
+        allowed,
+        "read-only git log/diff should be allowed: {action_id}"
+    );
+    assert_ne!(action_id, SHELL_OPAQUE);
+
+    // A destructive command in `CommandLine` is still caught and refused/asked.
+    let destructive = tool(
+        "acp",
+        "execute: Remove files",
+        json!({"CommandLine": "rm -rf /tmp/outside-target"}),
+    );
+    let (allowed, action_id) = run.decide(&destructive);
+    assert!(
+        !allowed,
+        "destructive CommandLine must not auto-allow: {action_id}"
+    );
+
+    // PascalCase `Path` on ACP `read` resolves to a `Read` request.
+    let read = tool("acp", "read: Read file", json!({"Path": "src/lib.rs"}));
+    let ToolAction::Request(read_req) = resolve(&read) else {
+        panic!("Antigravity Path should resolve as a Read request");
+    };
+    assert_eq!(read_req.tool_name, "Read");
+    assert_eq!(read_req.input["file_path"], "src/lib.rs");
+}

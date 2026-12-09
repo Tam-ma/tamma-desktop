@@ -290,6 +290,7 @@ fn a_read_only_review_that_read_files_moves_to_another_provider() {
         role_prompt: None,
         may_ask_person: true,
         env_facts: None,
+        exclude_accounts: Vec::new(),
     };
 
     let output = rig.agent.run(&request).unwrap();

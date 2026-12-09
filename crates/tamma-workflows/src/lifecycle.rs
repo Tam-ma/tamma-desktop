@@ -255,6 +255,11 @@ struct RunContext {
     /// policy read, next to the document's own acceptance action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settle_accept: Option<String>,
+    /// Accounts (instance ids) that returned an empty or non-JSON reply (`OUTPUT.NOT_JSON`)
+    /// in this stage run, so retries and user-requested revisions fail over to the next
+    /// eligible account instead of repeating the broken one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    failed_output_accounts: Vec<String>,
 }
 
 fn is_person_note(note: &str) -> bool {
@@ -291,6 +296,18 @@ impl RunContext {
         }
         self.person_decisions
             .push(format!("{}{answer}", crate::ports::PERSON_ANSWERED));
+    }
+
+    fn record_failed_output_account(&mut self, id: &str) {
+        let trimmed = id.trim();
+        if !trimmed.is_empty()
+            && !self
+                .failed_output_accounts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            self.failed_output_accounts.push(trimmed.to_owned());
+        }
     }
 }
 
@@ -541,6 +558,7 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
         "not_json": output.body.is_none().then(|| crate::ports::json_reply_problem(&output.raw)),
         "not_json_reply": not_json_reply.as_ref().map(|(reply, _)| reply),
         "not_json_reply_cut": not_json_reply.as_ref().is_some_and(|(_, cut)| *cut),
+        "failed_accounts": output.failed_accounts,
     });
     conn.execute(
         "UPDATE lifecycle_ops SET status = 'done', output = ?2, provider = ?3, updated_at = ?4
@@ -670,6 +688,51 @@ fn bounded_reply(raw: &str) -> (String, bool) {
         cut -= 1;
     }
     (raw[..cut].to_owned(), true)
+}
+
+/// Maximum extra account-failover hops when accounts return empty or non-JSON output.
+const MAX_OUTPUT_FAILOVERS: u32 = 8;
+
+/// Collects account ids from a turn output that failed to return a usable JSON reply.
+fn failed_output_account_ids(output: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push = |id: &str| {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !ids.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed)) {
+            ids.push(trimmed.to_owned());
+        }
+    };
+    for acc in output["failed_accounts"].as_array().into_iter().flatten() {
+        if let Some(id) = acc.as_str() {
+            push(id);
+        }
+    }
+    if let Some(id) = output["provider_instance_id"].as_str() {
+        push(id);
+    }
+    ids
+}
+
+/// Plain-language escalation summary when every eligible account returned empty or non-JSON
+/// output: explains what happened and what the person can choose, without raw parser errors or
+/// internal stage identifiers.
+fn unreadable_output_escalation_reason(
+    key: DocumentTypeKey,
+    tried_multiple_accounts: bool,
+) -> String {
+    let (model, subject) = match key {
+        DocumentTypeKey::Review => ("review model", "review"),
+        _ => ("model", plain_document_subject(key)),
+    };
+    if tried_multiple_accounts {
+        format!(
+            "The {model} did not return a usable {subject} after trying all available accounts. Request a revision to try again, or reject to stop."
+        )
+    } else {
+        format!(
+            "The {model} did not return a usable {subject} after retrying. Request a revision to try again, or reject to stop."
+        )
+    }
 }
 
 /// `problem`: what [`crate::ports::json_reply_problem`] found in the reply, kept with the op;
@@ -1784,6 +1847,7 @@ impl Workflows {
             reviewer_independence_basis: None,
             reviewer_independence_failed: false,
             reviewer_model_listed: None,
+            failed_accounts: Vec::new(),
         }))
     }
 
@@ -1853,7 +1917,7 @@ impl Workflows {
             .flatten();
         let review_notes = revision_notes(&run.context, review.as_ref().map(|d| &d.envelope.body));
         let (inputs, available) = produce_inputs(ctx, spec, &run);
-        let req = AgentRequest {
+        let mut req = AgentRequest {
             stage_id: ctx.graph_stage_id.clone(),
             approval_policy: ctx.approval_policy.clone(),
             cwd: ctx.cwd.clone(),
@@ -1887,7 +1951,22 @@ impl Workflows {
                 ctx.approval_policy
                     .environment_facts_note(ctx.cwd.as_deref()),
             ),
+            exclude_accounts: Vec::new(),
         };
+        let mut reset_failed_for_round = false;
+        if !run.context.failed_output_accounts.is_empty() {
+            let mut probe = req.clone();
+            probe.exclude_accounts = run.context.failed_output_accounts.clone();
+            if self.cfg.ports.agent.has_eligible_account(&probe) {
+                req.exclude_accounts = run.context.failed_output_accounts.clone();
+            } else {
+                // Every previously failed account is still the entire eligible pool (for example,
+                // the person explicitly clicked "Request revision" before another account
+                // recovered): start a fresh pass over the ranking for this round.
+                reset_failed_for_round = true;
+            }
+        }
+        let probe_template = req.clone();
         let output = if let Some(body) = user_code_review(ctx, spec, &run) {
             // The person is the code reviewer: no AI turn. Their accept / reject at the
             // acceptance gate (or an earlier "ask for changes") is the verdict.
@@ -1920,6 +1999,34 @@ impl Workflows {
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
         let body = output.get("body").filter(|b| b.is_object()).cloned();
+        let failed_now = if body.is_none() {
+            failed_output_account_ids(&output)
+        } else {
+            Vec::new()
+        };
+        // Check outside the SQLite write transaction whether another eligible account remains
+        // in the role's ranking if this empty/non-JSON account is skipped.
+        let has_next_account = if body.is_none() {
+            let mut next_excluded = if reset_failed_for_round {
+                Vec::new()
+            } else {
+                run.context.failed_output_accounts.clone()
+            };
+            for id in &failed_now {
+                if !next_excluded.iter().any(|x| x.eq_ignore_ascii_case(id)) {
+                    next_excluded.push(id.clone());
+                }
+            }
+            if next_excluded.is_empty() {
+                false
+            } else {
+                let mut probe = probe_template;
+                probe.exclude_accounts = next_excluded;
+                self.cfg.ports.agent.has_eligible_account(&probe)
+            }
+        } else {
+            false
+        };
         let now = self.now();
         // A design step whose Juice call ended in something only the person can clear (not
         // signed in, out of credits, access off) stops here, whatever it returned: its brief
@@ -2028,11 +2135,34 @@ impl Workflows {
                     }
                 }
             }
+            let is_not_json = body.is_none();
+            if is_not_json {
+                if reset_failed_for_round {
+                    run.context.failed_output_accounts.clear();
+                }
+                for id in &failed_now {
+                    run.context.record_failed_output_account(id);
+                }
+            }
+            let can_failover = is_not_json
+                && has_next_account
+                && run.repair_attempt
+                    < self
+                        .cfg
+                        .limits
+                        .max_repairs
+                        .saturating_add(MAX_OUTPUT_FAILOVERS);
+            let all_eligible_failed_not_json = is_not_json
+                && !has_next_account
+                && run.context.failed_output_accounts.len() > 1;
+            let exhausted = !can_failover
+                && (all_eligible_failed_not_json
+                    || run.repair_attempt >= self.cfg.limits.max_repairs);
             // The end of a repair round: the turn it asked for (this one) passed, failed
             // again (another round follows), or failed with no rounds left.
             let outcome = if report.ok {
                 "repaired"
-            } else if run.repair_attempt >= self.cfg.limits.max_repairs {
+            } else if exhausted {
                 "exhausted"
             } else {
                 "failed_again"
@@ -2040,7 +2170,7 @@ impl Workflows {
             let status = if report.ok { "running" } else { "repairing" };
             repair_ended(tx, ctx, &run, &op_id, outcome, status)?;
             if !report.ok {
-                if run.repair_attempt >= self.cfg.limits.max_repairs {
+                if exhausted {
                     report.violations.truncate(25);
                     // A well-formed draft is kept, so "Approve and continue" accepts exactly
                     // it. A malformed one is not a document: the card offers no approval, and
@@ -2054,6 +2184,8 @@ impl Workflows {
                         _ => None,
                     };
                     op_annotate(tx, &op_id, &report.violations, kept.as_deref())?;
+                    let only_not_json = !report.violations.is_empty()
+                        && report.violations.iter().all(|v| v.code == "OUTPUT.NOT_JSON");
                     let evidence = match &kept {
                         Some(id) => {
                             run.current_document_id = Some(id.clone());
@@ -2063,6 +2195,16 @@ impl Workflows {
                                 "can_accept": true,
                             })
                         }
+                        None if only_not_json => json!({
+                            "reason": unreadable_output_escalation_reason(
+                                spec.document_type,
+                                run.context.failed_output_accounts.len() > 1,
+                            ),
+                            "violations": [],
+                            "technical_details": report.violations,
+                            "tried_accounts": run.context.failed_output_accounts.len().max(1),
+                            "can_accept": false,
+                        }),
                         None => json!({"violations": report.violations, "can_accept": false}),
                     };
                     self.escalate(
@@ -2090,21 +2232,28 @@ impl Workflows {
                     }),
                 )?;
                 run.repair_attempt += 1;
-                // Keep only the single latest invalid draft (bounded at 64 KiB; a reply that is
-                // not JSON as text) and at most 25 violations so repeated repair attempts never
-                // accumulate unbounded state.
-                let previous = match &body {
-                    Some(b) => Some(b.clone()).filter(|b| {
-                        serde_json::to_string(b).is_ok_and(|s| s.len() <= MAX_PREVIOUS_REPLY)
-                    }),
-                    None => output["not_json_reply"]
-                        .as_str()
-                        .map(|reply| Value::String(reply.to_owned())),
-                };
-                let cut = output["not_json_reply_cut"] == true;
-                run.context.show_reply(previous, cut);
-                report.violations.truncate(25);
-                run.context.violations = report.violations;
+                if can_failover {
+                    // Moving to the next eligible account in the role's ranking: start clean
+                    // rather than showing another account's empty or broken reply.
+                    run.context.show_document(None);
+                    run.context.violations.clear();
+                } else {
+                    // Keep only the single latest invalid draft (bounded at 64 KiB; a reply that
+                    // is not JSON as text) and at most 25 violations so repeated repair attempts
+                    // never accumulate unbounded state.
+                    let previous = match &body {
+                        Some(b) => Some(b.clone()).filter(|b| {
+                            serde_json::to_string(b).is_ok_and(|s| s.len() <= MAX_PREVIOUS_REPLY)
+                        }),
+                        None => output["not_json_reply"]
+                            .as_str()
+                            .map(|reply| Value::String(reply.to_owned())),
+                    };
+                    let cut = output["not_json_reply_cut"] == true;
+                    run.context.show_reply(previous, cut);
+                    report.violations.truncate(25);
+                    run.context.violations = report.violations;
+                }
                 save_run(tx, &run, None, &now)?;
                 return Ok(false);
             }
@@ -2132,6 +2281,7 @@ impl Workflows {
             run.repair_attempt = 0;
             run.context.show_document(None);
             run.context.violations.clear();
+            run.context.failed_output_accounts.clear();
             if spec.document_type == DocumentTypeKey::AmbiguityAssessment {
                 match body["recommendation"].as_str() {
                     Some("escalate") => {
@@ -2355,6 +2505,7 @@ impl Workflows {
                     ctx.approval_policy
                         .environment_facts_note(ctx.cwd.as_deref()),
                 ),
+                exclude_accounts: Vec::new(),
             };
             let role = req.role.clone();
             // The previous issues the author answered: one may come back only with a
@@ -2384,7 +2535,8 @@ impl Workflows {
                     .as_ref()
                     .and_then(|d| d["outcome_unknown"].as_bool())
                     .unwrap_or(false);
-                !outcome_unknown && e.message.to_ascii_lowercase().contains("empty output")
+                let msg = e.message.to_ascii_lowercase();
+                !outcome_unknown && (msg.contains("empty output") || msg.contains("empty reply"))
             };
             let mut out = match self.call_agent(
                 &op_id,
@@ -2418,22 +2570,58 @@ impl Workflows {
                 Some(b)
             };
             let mut body = valid_body(&out);
+            let mut failed_accounts: Vec<String> = Vec::new();
+            let record_failed = |o: &Value, list: &mut Vec<String>| {
+                for id in failed_output_account_ids(o) {
+                    if !list.iter().any(|x| x.eq_ignore_ascii_case(&id)) {
+                        list.push(id);
+                    }
+                }
+            };
             let mut repair_idx = 0u32;
-            while body.is_none() && repair_idx < 2 {
+            while body.is_none() {
+                let is_not_json = out.get("body").is_none_or(Value::is_null);
+                if is_not_json {
+                    record_failed(&out, &mut failed_accounts);
+                }
+                let can_failover = if is_not_json
+                    && !failed_accounts.is_empty()
+                    && repair_idx < 2 + MAX_OUTPUT_FAILOVERS
+                {
+                    let mut probe = req_template.clone();
+                    probe.exclude_accounts = failed_accounts.clone();
+                    self.cfg.ports.agent.has_eligible_account(&probe)
+                } else {
+                    false
+                };
+                if !can_failover {
+                    if is_not_json && failed_accounts.len() > 1 {
+                        break;
+                    }
+                    if repair_idx >= 2 {
+                        break;
+                    }
+                }
                 repair_idx += 1;
                 let mut again = req_template.clone();
                 again.op_id = format!("{op_id}:invalid:{repair_idx}");
                 again.attempt = repair_idx;
-                again.previous = out.get("body").cloned();
-                again.violations = vec![Violation::new(
-                    "REVIEW.INVALID",
-                    "/".into(),
-                    format!(
-                        "Your previous review was empty or did not match the review schema for subject {} (revision {}). Return a valid review JSON object.",
-                        subject.id, subject.revision
-                    ),
-                    true,
-                )];
+                if can_failover {
+                    again.exclude_accounts = failed_accounts.clone();
+                    again.previous = None;
+                    again.violations = Vec::new();
+                } else {
+                    again.previous = out.get("body").cloned();
+                    again.violations = vec![Violation::new(
+                        "REVIEW.INVALID",
+                        "/".into(),
+                        format!(
+                            "Your previous review was empty or did not match the review schema for subject {} (revision {}). Return a valid review JSON object.",
+                            subject.id, subject.revision
+                        ),
+                        true,
+                    )];
+                }
                 let repaired = match self.call_agent(
                     &again.op_id.clone(),
                     &run.run_id,
@@ -2448,6 +2636,8 @@ impl Workflows {
                 };
                 if let Some(b) = valid_body(&repaired) {
                     body = Some(b);
+                    out = repaired;
+                } else {
                     out = repaired;
                 }
             }
@@ -2581,10 +2771,14 @@ impl Workflows {
                     json!({
                         "reviewers": spec.reviewers,
                         "valid_reviews": bodies.len(),
-                        "reason": format!(
-                            "None of the {} reviewer(s) returned a valid structured review after repair retries.",
-                            spec.reviewers
-                        ),
+                        "reason": if spec.reviewers == 1 {
+                            "The review model did not return a usable review after trying all available accounts. Request a revision to try again, or reject to stop.".to_owned()
+                        } else {
+                            format!(
+                                "None of the {} reviewers returned a usable review after trying all available accounts. Request a revision to try again, or reject to stop.",
+                                spec.reviewers
+                            )
+                        },
                     }),
                     &now,
                 );
@@ -4360,6 +4554,7 @@ mod tests {
             reviewer_independence_basis: None,
             reviewer_independence_failed: false,
             reviewer_model_listed: listed,
+            failed_accounts: Vec::new(),
         };
         assert_eq!(
             review_title(&out(Some("claude"), Some("claude-sonnet-5-5"), Some(true))),

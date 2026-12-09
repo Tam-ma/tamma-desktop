@@ -307,6 +307,9 @@ export function decisionDetailRows(decision: LawhDecision): DecisionDetailRow[] 
   } else if (typeof rawSubject === "string" && isOpaqueId(rawSubject)) {
     rows.push({ label: "Subject", value: rawSubject });
   }
+  if (decision.escalation?.technicalDetails?.length) {
+    rows.push({ label: "Detail", value: decision.escalation.technicalDetails.join(" · ") });
+  }
   return rows;
 }
 

@@ -181,3 +181,62 @@ fn an_acp_edit_is_judged_by_every_file_its_diffs_write() {
     };
     assert!(policy.allows(Some(&root), &req));
 }
+
+#[test]
+fn acp_updates_collect_text_from_chunks_arrays_and_complete_messages_without_duplicating() {
+    // 1. Streaming chunks with object, array, string content, and top-level text; a trailing
+    //    `agent_message` is not duplicated once chunks were streamed.
+    let sink = Arc::new(CollectingSink::new());
+    let exec = TurnExecutionContext::new(sink.clone());
+    let mut turn = AcpTurn {
+        session_id: "s-1".into(),
+        ..Default::default()
+    };
+    for update in [
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "{\"verdict\":"}}),
+        json!({"sessionUpdate": "agent_message_chunk", "content": [{"type": "thought", "text": "hidden"}, {"type": "text", "text": "\"approve\""}]}),
+        json!({"sessionUpdate": "agent_message_chunk", "content": ",\"issues\":"}),
+        json!({"sessionUpdate": "agent_message_chunk", "text": "[]}"}),
+        json!({"sessionUpdate": "agent_message", "content": {"type": "text", "text": "{\"verdict\":\"approve\",\"issues\":[]}"}}),
+    ] {
+        turn.on_update(&json!({"sessionId": "s-1", "update": update}), &exec);
+    }
+    assert_eq!(turn.output, "{\"verdict\":\"approve\",\"issues\":[]}");
+
+    // 2. When an agent emits only a complete `agent_message` (no chunks), its text is captured.
+    let sink2 = Arc::new(CollectingSink::new());
+    let exec2 = TurnExecutionContext::new(sink2.clone());
+    let mut turn2 = AcpTurn {
+        session_id: "s-2".into(),
+        ..Default::default()
+    };
+    turn2.on_update(
+        &json!({
+            "sessionId": "s-2",
+            "update": {
+                "sessionUpdate": "agent_message",
+                "content": [{"type": "text", "text": "{\"ok\": true}"}]
+            }
+        }),
+        &exec2,
+    );
+    assert_eq!(turn2.output, "{\"ok\": true}");
+
+    // 3. Fallback text on a `session/prompt` response payload.
+    assert_eq!(
+        acp_prompt_result_text(&json!({
+            "stopReason": "end_turn",
+            "content": [{"type": "text", "text": "{\"ok\": true}"}]
+        }))
+        .as_deref(),
+        Some("{\"ok\": true}")
+    );
+    assert_eq!(
+        acp_prompt_result_text(&json!({
+            "stopReason": "end_turn",
+            "output": "final answer"
+        }))
+        .as_deref(),
+        Some("final answer")
+    );
+}

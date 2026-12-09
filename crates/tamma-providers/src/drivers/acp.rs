@@ -57,6 +57,9 @@ pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 /// ACP "authentication required".
 const AUTH_REQUIRED: i64 = -32000;
 const MAX_CONFIG_ARGS: usize = 32;
+/// Bounded follow-up prompts when Antigravity cancels its cascade on a denied tool call and
+/// ends the turn with no answer text.
+const MAX_DENIAL_CONTINUATIONS: u8 = 2;
 
 /// Environment names removed from an Antigravity launch (ASCII case-insensitive), matching the
 /// vendor's documented profile-isolation constraints.
@@ -386,13 +389,70 @@ fn tool_content_text(update: &Value) -> String {
     })
 }
 
+/// Extracts plain answer text from an ACP `content` value (string, text block object, nested
+/// content block, or array of content blocks). Non-text block types (images, thoughts, diffs,
+/// resources) are skipped.
+fn acp_content_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Object(_) => {
+            if let Some(kind) = str_at(value, "type") {
+                if kind != "text" && kind != "content" {
+                    return String::new();
+                }
+            }
+            if let Some(t) = str_at(value, "text") {
+                return t.to_owned();
+            }
+            value
+                .get("content")
+                .map(acp_content_text)
+                .unwrap_or_default()
+        }
+        Value::Array(items) => items.iter().map(acp_content_text).collect::<String>(),
+        _ => String::new(),
+    }
+}
+
+/// Extracts answer text from an ACP `agent_message_chunk` or `agent_message` update.
+fn acp_update_text(update: &Value) -> Option<String> {
+    let from_content = update
+        .get("content")
+        .map(acp_content_text)
+        .filter(|s| !s.is_empty());
+    from_content.or_else(|| {
+        str_at(update, "text")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// Extracts fallback answer text from a `session/prompt` JSON-RPC result payload when no
+/// streamed text arrived.
+fn acp_prompt_result_text(result: &Value) -> Option<String> {
+    for key in ["content", "output", "text"] {
+        if let Some(val) = result.get(key) {
+            let text = acp_content_text(val);
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
 /// Per-turn decoder state.
 #[derive(Debug, Default)]
 struct AcpTurn {
     session_id: String,
     output: String,
+    saw_message_chunks: bool,
     started: std::collections::HashSet<String>,
     done: std::collections::HashSet<String>,
+    denied_tool_calls: std::collections::HashMap<String, String>,
+    denied_reasons_since_prompt: Vec<String>,
+    tool_failed_after_denial: bool,
+    denial_continuations: u8,
     prompt_usage: TokenUsage,
     streamed_usage: Option<TokenUsage>,
     prompt_reported: crate::driver::UsageReported,
@@ -457,13 +517,29 @@ impl AcpTurn {
         }
         match str_at(update, "sessionUpdate") {
             Some("agent_message_chunk") => {
-                if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
-                    self.output.push_str(t);
-                    exec.sink.on_event(TurnEvent::TextDelta { text: t.into() });
+                if let Some(t) = acp_update_text(update) {
+                    self.saw_message_chunks = true;
+                    self.output.push_str(&t);
+                    exec.sink.on_event(TurnEvent::TextDelta { text: t });
                 }
             }
-            Some("agent_thought_chunk") => {
-                if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
+            Some("agent_message") => {
+                // Only collect a full `agent_message` when chunks were not already streamed,
+                // so agents that emit both chunks and a final message never duplicate text.
+                if !self.saw_message_chunks {
+                    if let Some(t) = acp_update_text(update) {
+                        self.output.push_str(&t);
+                        exec.sink.on_event(TurnEvent::TextDelta { text: t });
+                    }
+                }
+            }
+            Some("agent_thought_chunk" | "agent_thought") => {
+                if let Some(t) = update
+                    .pointer("/content/text")
+                    .and_then(Value::as_str)
+                    .or_else(|| str_at(update, "text"))
+                    .filter(|s| !s.is_empty())
+                {
                     exec.sink
                         .on_event(TurnEvent::ThinkingDelta { text: t.into() });
                 }
@@ -484,6 +560,9 @@ impl AcpTurn {
                 }
                 let status = str_at(update, "status");
                 if matches!(status, Some("completed" | "failed")) && self.done.insert(id.clone()) {
+                    if status == Some("failed") && self.denied_tool_calls.contains_key(&id) {
+                        self.tool_failed_after_denial = true;
+                    }
                     exec.sink.on_event(TurnEvent::ToolCallCompleted {
                         call_id: id,
                         output: tamma_core::redact::sanitize(
@@ -947,7 +1026,7 @@ impl AcpDriver {
     fn answer_request(
         &self,
         conn: &mut RpcConn,
-        st: &AcpTurn,
+        st: &mut AcpTurn,
         cwd: &Path,
         id: &Value,
         method: &str,
@@ -984,6 +1063,18 @@ impl AcpDriver {
                 } else {
                     exec.decide(&req)
                 };
+                if !cancelling && !foreign {
+                    if let ApprovalDecision::Deny { reason } = &decision {
+                        if let Some(call_id) = req.tool_use_id.as_deref().filter(|s| !s.is_empty())
+                        {
+                            st.denied_tool_calls
+                                .insert(call_id.to_owned(), reason.clone());
+                        }
+                        if !reason.trim().is_empty() {
+                            st.denied_reasons_since_prompt.push(reason.clone());
+                        }
+                    }
+                }
                 conn.respond(id, acp_permission_outcome(&options, &decision));
             }
             "fs/read_text_file" => {
@@ -1172,7 +1263,7 @@ impl AcpDriver {
                 }
                 Frame::Request { id, method, params } => self.answer_request(
                     conn,
-                    &st,
+                    &mut st,
                     &cwd,
                     &id,
                     &method,
@@ -1188,6 +1279,12 @@ impl AcpDriver {
                     if let Some(meta) = v.get("_meta") {
                         for e in acp_rate_limit_events(meta) {
                             exec.sink.on_event(e);
+                        }
+                    }
+                    if st.output.trim().is_empty() {
+                        if let Some(text) = acp_prompt_result_text(&v) {
+                            st.output.push_str(&text);
+                            exec.sink.on_event(TurnEvent::TextDelta { text });
                         }
                     }
                     if let Some(u) = v.get("usage").filter(|u| has_token_counts(u)) {
@@ -1234,9 +1331,48 @@ impl AcpDriver {
                             queued_steer.push(text);
                         }
                     }
-                    if queued_steer.is_empty() || cancelled_at.is_some() {
+                    if cancelled_at.is_some() {
                         break Ok(());
                     }
+                    if queued_steer.is_empty() {
+                        // Antigravity cancels its cascade immediately when a tool permission is
+                        // denied, returning `stopReason: "end_turn"` with zero answer text. Give
+                        // the session a bounded follow-up prompt so it can finish answering from
+                        // the context it already has instead of returning an empty reply.
+                        if self.kind == DriverKind::Antigravity
+                            && st.output.trim().is_empty()
+                            && st.tool_failed_after_denial
+                            && st.denial_continuations < MAX_DENIAL_CONTINUATIONS
+                            && matches!(stop, None | Some("end_turn"))
+                        {
+                            st.denial_continuations += 1;
+                            st.tool_failed_after_denial = false;
+                            let reasons = std::mem::take(&mut st.denied_reasons_since_prompt);
+                            let reason_note = reasons
+                                .into_iter()
+                                .find(|r| !r.trim().is_empty())
+                                .map(|r| {
+                                    format!(" ({})", tamma_core::redact::sanitize(r.trim(), 240))
+                                })
+                                .unwrap_or_default();
+                            let follow_up = format!(
+                                "Your previous tool call was denied{reason_note}. \
+                                 Do not retry that tool call. Continue using only the inputs and \
+                                 information you already have, and reply with your complete final \
+                                 answer now."
+                            );
+                            match prompt(conn, follow_up) {
+                                Some(id) => {
+                                    prompt_id = id;
+                                    continue;
+                                }
+                                None => break Ok(()),
+                            }
+                        }
+                        break Ok(());
+                    }
+                    st.tool_failed_after_denial = false;
+                    st.denied_reasons_since_prompt.clear();
                     let follow_up = std::mem::take(&mut queued_steer).join("\n\n");
                     if !st.output.is_empty() {
                         st.output.push_str("\n\n");

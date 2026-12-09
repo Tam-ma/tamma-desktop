@@ -2162,3 +2162,57 @@ fn a_coding_turn_that_spent_tokens_and_wrote_nothing_fails() {
     assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
     assert_eq!(rig.turns("b"), 0);
 }
+
+/// A read-only review that emitted tool activity (for example, a read-only call or a denied tool
+/// call on Antigravity ACP) and still returned empty text must fail over to the next eligible
+/// reviewer rather than completing with an empty reply.
+#[test]
+fn a_read_only_review_with_tool_activity_and_empty_reply_fails_over() {
+    let rig = Rig::with("openaiApi");
+    review_chain(&rig);
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": "",
+            "tool_activity": true,
+            "usage": {"input_tokens": 39340, "output_tokens": 812, "reasoning_tokens": 489}
+        }))
+        .unwrap(),
+    );
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r = rig
+        .hub
+        .run_turn_streaming(review_spec("wf-review-tool-empty", false), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1));
+    assert_eq!(
+        r["attempts"][0]["error"]["message"], "provider completed with an empty reply",
+        "{r}"
+    );
+}
+
+/// `TurnSpec::exclude_accounts` skips accounts that previously returned empty or non-JSON output
+/// and selects the next eligible account in the ranking; `has_eligible_account` mirrors that check.
+#[test]
+fn exclude_accounts_skips_broken_account_and_reports_remaining_eligibility() {
+    let rig = Rig::with("openaiApi");
+    review_chain(&rig);
+
+    let mut turn_spec = review_spec("wf-exclude", false);
+    assert!(rig.hub.has_eligible_account(&turn_spec));
+
+    turn_spec.exclude_accounts = vec!["a".into()];
+    assert!(rig.hub.has_eligible_account(&turn_spec));
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r = rig
+        .hub
+        .run_turn_streaming(turn_spec.clone(), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!((rig.turns("a"), rig.turns("b")), (0, 1));
+
+    turn_spec.exclude_accounts = vec!["a".into(), "b".into()];
+    assert!(!rig.hub.has_eligible_account(&turn_spec));
+}
