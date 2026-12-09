@@ -2254,8 +2254,7 @@ fn changes_requested_reach_implementer_before_review_acceptance_and_clear_the_ga
     );
 }
 
-#[test]
-fn completion_cards_reenter_the_engine_for_every_failed_gate_and_resume_action() {
+fn assert_completion_cards_reenter_for_every_failed_gate(action: &str, feedback: Option<&str>) {
     let mut failures = Vec::new();
     for gate in [
         "end_state",
@@ -2276,63 +2275,77 @@ fn completion_cards_reenter_the_engine_for_every_failed_gate_and_resume_action()
         "premerge",
         "branch_pushed",
     ] {
-        for (action, feedback) in [
-            ("request_revision", None),
-            ("request_revision", Some("Keep the examples.")),
-            ("resume", None),
-        ] {
-            let h = Harness::new();
-            let wf = open_with_local_forge(
-                &h,
-                None,
-                Some(Arc::new(CompletionChat {
-                    landing_goal: "document".into(),
-                    missing_item: Some("Include examples".into()),
-                    fail_task_index: None,
-                })),
-            );
-            wf.governance_dial_set(json!({"value": 100}), "local:test")
-                .unwrap();
-            let started = wf.workflow_start(
+        let h = Harness::new();
+        let wf = open_with_local_forge(
+            &h,
+            None,
+            Some(Arc::new(CompletionChat {
+                landing_goal: "document".into(),
+                missing_item: Some("Include examples".into()),
+                fail_task_index: None,
+            })),
+        );
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        let started = wf
+            .workflow_start(
                 json!({"definition_id": "adl.plan", "project_id": "shop", "input": {"original_request": "Plan pagination and include examples."}}),
                 "local:test",
-            ).unwrap();
-            let id = started["workflow_id"].as_str().unwrap();
-            let task = common::pending_task(&wf, id);
-            assert_eq!(task["subject"]["kind"], "not_done", "{started}");
-            let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
-                .unwrap();
-            // Inject each gate as the reported failure. Real lifecycle turns and completion
-            // verification run after either response path.
-            db.execute(
-                "UPDATE bookmarks SET request = json_set(request, '$.failed_checks', json(?2))
-                 WHERE bookmark_id = ?1",
-                rusqlite::params![
-                    task["bookmark_id"].as_str().unwrap(),
-                    json!([gate]).to_string()
-                ],
             )
             .unwrap();
-            let before = h.agent.calls().len();
-            if action == "resume" {
-                wf.workflow_resume(json!({"workflow_id": id}), "local:test")
-                    .unwrap();
-            } else {
-                common::respond(&wf, &task, action, json!({"feedback": feedback}));
-            }
-            let after = common::status(&wf, id);
-            if h.agent.calls().len() <= before
-                || after["completion_check"]["audit_id"].is_null()
-                || after["completion_check"]["audit_id"] == started["completion_check"]["audit_id"]
-            {
-                failures.push(format!(
-                    "{gate} via {action} with {feedback:?}: {}",
-                    after["status"]
-                ));
-            }
+        let id = started["workflow_id"].as_str().unwrap();
+        let task = common::pending_task(&wf, id);
+        assert_eq!(task["subject"]["kind"], "not_done", "{started}");
+        let db =
+            rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+        // Inject each gate as the reported failure. Real lifecycle turns and completion
+        // verification run after either response path.
+        db.execute(
+            "UPDATE bookmarks SET request = json_set(request, '$.failed_checks', json(?2))
+             WHERE bookmark_id = ?1",
+            rusqlite::params![
+                task["bookmark_id"].as_str().unwrap(),
+                json!([gate]).to_string()
+            ],
+        )
+        .unwrap();
+        let before = h.agent.calls().len();
+        if action == "resume" {
+            wf.workflow_resume(json!({"workflow_id": id}), "local:test")
+                .unwrap();
+        } else {
+            common::respond(&wf, &task, action, json!({"feedback": feedback}));
+        }
+        let after = common::status(&wf, id);
+        if h.agent.calls().len() <= before
+            || after["completion_check"]["audit_id"].is_null()
+            || after["completion_check"]["audit_id"] == started["completion_check"]["audit_id"]
+        {
+            failures.push(format!(
+                "{gate} via {action} with {feedback:?}: {}",
+                after["status"]
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn completion_cards_reenter_the_engine_for_every_failed_gate_via_request_revision() {
+    assert_completion_cards_reenter_for_every_failed_gate("request_revision", None);
+}
+
+#[test]
+fn completion_cards_reenter_the_engine_for_every_failed_gate_via_request_revision_with_feedback() {
+    assert_completion_cards_reenter_for_every_failed_gate(
+        "request_revision",
+        Some("Keep the examples."),
+    );
+}
+
+#[test]
+fn completion_cards_reenter_the_engine_for_every_failed_gate_via_resume() {
+    assert_completion_cards_reenter_for_every_failed_gate("resume", None);
 }
 
 #[test]

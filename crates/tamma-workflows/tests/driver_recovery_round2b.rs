@@ -603,6 +603,7 @@ fn a_restarted_coding_handoff_preserves_lint_and_frozen_tests_for_a_single_debug
         test_command: None,
         lint_command: None,
         base_oid: None,
+        direct_fix_reason: None,
     };
     let next = h.open();
     assert_eq!(next.devrun_start(&start).unwrap(), child);

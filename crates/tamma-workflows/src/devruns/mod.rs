@@ -224,6 +224,11 @@ pub struct StartSpec {
     /// report): its intake never asks the person. Local only.
     #[serde(default, skip_serializing)]
     pub handoff: bool,
+    /// When set, this coding run is a reviewer or person-revision send-back that starts
+    /// directly at `green` (skipping `design` and `red`). Closed code: `"diff_review"` or
+    /// `"person_revision"`. Local only.
+    #[serde(default, skip_serializing)]
+    pub direct_fix_reason: Option<String>,
 }
 
 /// Where a flow's policy runs: here ([`LocalBackend`]) or on the server (the daemon's Brain
@@ -343,7 +348,12 @@ impl DevBackend for LocalBackend {
                 Self::advance_debug(&s)
             }
             Kind::Coding => {
-                let mut s = coding::State::initial(&spec.labels, self.wait_secs);
+                let mut s = match spec.direct_fix_reason.as_deref() {
+                    Some(reason) => {
+                        coding::State::initial_direct_fix(&spec.labels, self.wait_secs, reason)
+                    }
+                    None => coding::State::initial(&spec.labels, self.wait_secs),
+                };
                 s.tools = spec.answered_tools.clone();
                 Self::advance_coding(&s)
             }
