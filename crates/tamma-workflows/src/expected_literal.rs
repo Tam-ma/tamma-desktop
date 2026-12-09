@@ -84,6 +84,20 @@ fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
+/// Whether the quote at byte index `i` in Python source is preceded by a raw-string prefix
+/// (`r`/`R`, `rb`/`br`/`rf`/`fr` case-insensitively, preceded by start-of-input or `!is_ident`).
+fn is_python_raw_prefix(b: &[u8], i: usize) -> bool {
+    let boundary = |pos: usize| pos == 0 || !is_ident(b[pos - 1]);
+    if i >= 1 && b[i - 1].eq_ignore_ascii_case(&b'r') && boundary(i - 1) {
+        return true;
+    }
+    if i >= 2 && boundary(i - 2) {
+        let pair = [b[i - 2].to_ascii_lowercase(), b[i - 1].to_ascii_lowercase()];
+        return matches!(pair, [b'r', b'b' | b'f'] | [b'b' | b'f', b'r']);
+    }
+    false
+}
+
 /// Sorts each byte of `text` into code, string literal or comment.
 fn lex(text: &str, lang: Lang) -> Lexed {
     let b = text.as_bytes();
@@ -206,6 +220,7 @@ fn lex(text: &str, lang: Lang) -> Lexed {
             i += 1;
             continue;
         }
+        let py_raw = lang == Lang::Python && is_python_raw_prefix(b, i);
         // Python triple-quoted strings.
         if lang == Lang::Python && next == Some(c) && b.get(i + 2) == Some(&c) {
             let delim = &text[i..i + 3];
@@ -217,18 +232,19 @@ fn lex(text: &str, lang: Lang) -> Lexed {
                 start: i,
                 end,
                 inner: (i + 3, inner_end),
-                escapes: true,
+                escapes: !py_raw,
             });
             i = end;
             continue;
         }
         // A quoted string with escapes; `"` and `'` end at the line (unterminated), a
-        // template or Go raw string runs on.
+        // template or Go raw string runs on. Python raw strings still skip `\"` / `\'`
+        // while lexing, but set `escapes: false` so `\n` is not treated as an escape.
         let multiline = c == b'`';
-        let escapes = !(c == b'`' && lang == Lang::CLike);
+        let lex_escapes = !(c == b'`' && lang == Lang::CLike);
         let mut j = i + 1;
         while j < n && b[j] != c && (multiline || b[j] != b'\n') {
-            j += if escapes && b[j] == b'\\' { 2 } else { 1 };
+            j += if lex_escapes && b[j] == b'\\' { 2 } else { 1 };
         }
         let inner_end = j.min(n);
         let end = if j < n && b[j] == c { j + 1 } else { inner_end };
@@ -237,7 +253,7 @@ fn lex(text: &str, lang: Lang) -> Lexed {
             start: i,
             end,
             inner: (i + 1, inner_end),
-            escapes,
+            escapes: lex_escapes && !py_raw,
         });
         i = end;
     }
@@ -950,6 +966,39 @@ mod tests {
         // Rust raw string does not process backslash escapes.
         let raw_rs = r##"let s = r"\nTotal";"##;
         assert!(code_places(raw_rs, Lang::Rust, "Total").is_empty());
+        // Python raw strings (single/double/triple-quoted, case-insensitive prefixes) do not
+        // process backslash escapes, while still skipping `\"` / `\'` while lexing.
+        for py_raw in [
+            r#"r"\nTotal""#,
+            r#"s = r"\nTotal""#,
+            r#"s = R'\nTotal'"#,
+            r#"s = rb"\nTotal""#,
+            r#"s = BR"\nTotal""#,
+            r#"s = rf"\nTotal""#,
+            r#"s = fR'\nTotal'"#,
+            r#"s = r"""\nTotal""""#,
+            r#"s = r'''\nTotal'''"#,
+            r#"s = r"say \"hi\" \nTotal""#,
+        ] {
+            assert!(
+                code_places(py_raw, Lang::Python, "Total").is_empty(),
+                "{py_raw}"
+            );
+        }
+        // Non-raw Python strings and identifier-prefixed false prefixes still process escapes.
+        for py_escaped in [
+            r#"s = "\nTotal""#,
+            r#"s = """\nTotal""""#,
+            r#"s = f"\nTotal""#,
+            r#"foo_r"\nTotal""#,
+            r#"bar"\nTotal""#,
+        ] {
+            assert_eq!(
+                code_places(py_escaped, Lang::Python, "Total"),
+                [py_escaped.find("Total").unwrap()],
+                "{py_escaped}"
+            );
+        }
         // Paired delimiter matching: mismatched `>Move"` is not ranked ahead of `"Move"`.
         let mixed = r#"const a = '>Move"'; const b = "Move";"#;
         assert_eq!(
