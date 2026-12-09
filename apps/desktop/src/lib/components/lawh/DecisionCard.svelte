@@ -176,8 +176,13 @@
     return /^(reject|deny|cancel|abort|delete|discard)/i.test(o.id) || /^reject\b/i.test(o.label.trim());
   }
 
+  function isNotDoneOverrideOption(o: DecisionOption): boolean {
+    return Boolean(decision.notDone) && o.id === "accept" && (decision.notDoneAcceptAsIs === true || o.label === "Accept as is");
+  }
+
   function needsTwoStep(o: DecisionOption): boolean {
     if (o.id === "accept" && isRequestChangesReview) return true;
+    if (isNotDoneOverrideOption(o)) return true;
     return o.id === "request_revision" || isDestructiveOption(o);
   }
 
@@ -302,13 +307,18 @@
         questions.length === 1 &&
         trimmedFeedback.length > 0;
       const effectiveOptionId = soleClarificationReply ? "accept" : optionId;
+      const isNotDoneOverride =
+        optionId === "accept" &&
+        Boolean(decision.notDone) &&
+        (decision.notDoneAcceptAsIs === true ||
+          decision.options.some((o) => o.id === "accept" && o.label === "Accept as is"));
       const notes = soleClarificationReply
         ? ""
         : isTestCommand && optionId === "accept"
           ? lintOnly
             ? ""
             : commandValue.trim()
-          : optionId === "request_revision" || optionId === "escalate"
+          : optionId === "request_revision" || optionId === "escalate" || isNotDoneOverride
             ? trimmedFeedback
             : "";
       const withAnswers = soleClarificationReply
@@ -816,6 +826,21 @@
                   data-testid="decision-feedback"
                 ></textarea>
               </label>
+            {:else if isNotDoneOverrideOption(pendingChoice)}
+              <p class="text-xs text-warn" data-testid="decision-not-done-override-warning">
+                {i18n.t("decision.notDoneAcceptAsIsWarning")}
+              </p>
+              <label class="mt-2 flex flex-col gap-1 text-2xs text-muted">
+                <span>{i18n.t("decision.notDoneAcceptAsIsNoteLabel")}</span>
+                <textarea {...plainText}
+                  rows="2"
+                  class="field h-auto w-full resize-y py-1.5 text-xs"
+                  placeholder={i18n.t("decision.notDoneAcceptAsIsNotePlaceholder")}
+                  bind:value={feedback}
+                  disabled={busy}
+                  data-testid="decision-feedback"
+                ></textarea>
+              </label>
             {:else if pendingChoice.id === "accept" && isRequestChangesReview}
               <p class="text-xs text-warn" data-testid="decision-request-changes-warning">
                 {reviewIssueCount === 1
@@ -842,7 +867,7 @@
               </button>
               <button
                 type="button"
-                class="btn btn-sm {isDestructiveOption(pendingChoice) || (pendingChoice.id === 'accept' && isRequestChangesReview) ? 'btn-danger' : 'btn-primary'}"
+                class="btn btn-sm {isDestructiveOption(pendingChoice) || (pendingChoice.id === 'accept' && isRequestChangesReview) || isNotDoneOverrideOption(pendingChoice) ? 'btn-danger' : 'btn-primary'}"
                 disabled={!canConfirmPending}
                 data-testid="decision-confirm-submit"
                 onclick={() => void submit(pendingChoice.id)}

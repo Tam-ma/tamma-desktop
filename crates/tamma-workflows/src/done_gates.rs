@@ -37,6 +37,10 @@ use crate::tasks::{create_task, open_bookmark, Gate, NewTask};
 
 /// The escalation code and the question's subject of a run that is not done.
 pub(crate) const NOT_DONE: &str = "not_done";
+/// Durable event emitted when a person accepts a not-done run as is, overriding named checks.
+pub const OVERRIDE_EVENT: &str = "WORKFLOW.COMPLETION.OVERRIDDEN";
+/// Stable error code when a non-person tries to confirm or override a not-done run.
+pub const OVERRIDE_PERSON_ONLY: &str = "COMPLETION.OVERRIDE.PERSON_ONLY";
 /// The gate of the not-done question (resolving it resumes the run, like any escalation).
 const GATE: &str = "user_escalation";
 /// Bytes of a command's output kept as its excerpt (on this computer only).
@@ -970,13 +974,19 @@ pub(crate) fn checked_where(revision: &str) -> String {
     )
 }
 
-/// Whether a principal is a person (not the Orchestrator or a cancellation).
+/// Whether a principal is a person (not the Orchestrator, an agent, a schedule, or automation).
 pub(crate) fn by_person(principal: &str) -> bool {
     !principal.is_empty()
         && !principal.starts_with("orc:")
         && !crate::requirements::driver::is_agent_principal(principal)
-        && !matches!(principal, "cancelled" | "automation")
+        && !matches!(
+            principal,
+            "cancelled" | "automation" | "tutorial" | "devrun" | "rules"
+        )
         && !principal.starts_with("system")
+        && !principal.starts_with("provider:")
+        && !principal.starts_with("worker:")
+        && principal != crate::events::STORE_PRINCIPAL
 }
 
 pub(crate) fn confirms_commands(note: &str) -> bool {
@@ -1076,12 +1086,255 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
     Ok(out)
 }
 
-/// Whether the latest not-done question was answered "stop" (rejected).
+/// One person-authorized override of failing completion or pre-merge checks ("Accept as is").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub(crate) struct CompletionOverride {
+    pub generation: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    pub overridden_checks: Vec<String>,
+    pub principal: String,
+    pub bookmark_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub at: String,
+}
+
+fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
+    wf.graph
+        .iter()
+        .find_map(|s| match s {
+            crate::engine::StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),
+            _ => None,
+        })
+        .and_then(|o| o["head"].as_str())
+        .filter(|h| !h.is_empty())
+}
+
+/// Active person-authorized overrides for `wf`'s current generation and implementation head.
+pub(crate) fn active_overrides(wf: &WorkflowRow) -> Vec<CompletionOverride> {
+    let head = current_implementation_head(wf);
+    wf.outputs
+        .get("completion_overrides")
+        .and_then(|v| serde_json::from_value::<Vec<CompletionOverride>>(v.clone()).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|o| {
+            o.generation == wf.generation
+                && by_person(&o.principal)
+                && match (o.implementation_head.as_deref(), head) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+        })
+        .collect()
+}
+
+/// The override covering `check_id`, if any. Overriding `tests_on_head` before merge also
+/// covers `tests_on_base` on the merged result for the same generation and implementation head.
+pub(crate) fn override_for<'a>(
+    overrides: &'a [CompletionOverride],
+    check_id: &str,
+) -> Option<&'a CompletionOverride> {
+    overrides.iter().find(|o| {
+        o.overridden_checks.iter().any(|id| id == check_id)
+            || (check_id == DoneGate::TestsOnBase.id()
+                && o.overridden_checks
+                    .iter()
+                    .any(|id| id == DoneGate::TestsOnHead.id()))
+    })
+}
+
+/// Audit explanation stored on a check overridden by a person.
+pub(crate) fn override_reason(ov: &CompletionOverride, check_id: &str) -> String {
+    match ov.note.as_deref().filter(|n| !n.trim().is_empty()) {
+        Some(note) => format!(
+            "Accepted as is by {} (overrode {check_id}): {note}",
+            ov.principal
+        ),
+        None => format!("Accepted as is by {} (overrode {check_id}).", ov.principal),
+    }
+}
+
+/// Compact audit summary of overrides for event payloads and completion evidence (no nulls).
+pub(crate) fn override_evidence(overrides: &[CompletionOverride]) -> Vec<Value> {
+    overrides
+        .iter()
+        .map(|o| {
+            let mut v = json!({
+                "overridden_checks": o.overridden_checks,
+                "principal": o.principal,
+                "bookmark_id": o.bookmark_id,
+                "at": o.at,
+            });
+            if let Some(stage) = o.stage.as_deref().filter(|s| !s.is_empty()) {
+                v["stage"] = json!(stage);
+            }
+            if let Some(rev) = o.revision.as_deref().filter(|r| !r.is_empty()) {
+                v["revision"] = json!(rev);
+            }
+            if let Some(note) = o.note.as_deref().filter(|n| !n.is_empty()) {
+                v["note"] = json!(note);
+            }
+            v
+        })
+        .collect()
+}
+
+/// Records a person's "Accept as is" override durably on the workflow and emits
+/// [`OVERRIDE_EVENT`].
+pub(crate) fn record_override(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    bookmark: &crate::tasks::Bookmark,
+    principal: &str,
+    feedback: Option<&str>,
+    now: &str,
+) -> Result<CompletionOverride> {
+    let mut overridden_checks: Vec<String> = Vec::new();
+    for id in bookmark.request["failed_checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if !id.is_empty() && !overridden_checks.iter().any(|seen| seen == id) {
+            overridden_checks.push(id.to_owned());
+        }
+    }
+    let implementation_head = current_implementation_head(wf).map(str::to_owned);
+    let revision = bookmark.request["revision"]
+        .as_str()
+        .filter(|r| !r.is_empty())
+        .map(str::to_owned)
+        .or_else(|| implementation_head.clone());
+    let stage = bookmark.request["stage"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let note = feedback
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| tamma_core::redact::sanitize(s, 512))
+        .filter(|s| !s.is_empty());
+    let entry = CompletionOverride {
+        generation: wf.generation,
+        revision: revision.clone(),
+        implementation_head,
+        stage: stage.clone(),
+        overridden_checks: overridden_checks.clone(),
+        principal: principal.to_owned(),
+        bookmark_id: bookmark.bookmark_id.clone(),
+        note: note.clone(),
+        at: now.to_owned(),
+    };
+    let mut all: Vec<CompletionOverride> = wf
+        .outputs
+        .get("completion_overrides")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    all.push(entry.clone());
+    tx.execute(
+        "UPDATE workflows SET outputs = json_set(
+            json_remove(outputs, '$.completion_check', '$.premerge_check'),
+            '$.completion_overrides', json(?2)
+         ) WHERE workflow_id = ?1",
+        params![wf.workflow_id, serde_json::to_string(&all)?],
+    )?;
+    let mut payload = json!({
+        "workflow_id": wf.workflow_id,
+        "project_id": wf.project_id,
+        "origin": crate::engine::run_origin(wf),
+        "generation": wf.generation,
+        "overridden_checks": overridden_checks,
+        "principal": principal,
+        "bookmark_id": bookmark.bookmark_id,
+    });
+    if let Some(rev) = revision {
+        payload["revision"] = json!(rev);
+    }
+    if let Some(stage) = stage {
+        payload["stage"] = json!(stage);
+    }
+    if let Some(note) = note {
+        payload["note"] = json!(note);
+    }
+    ev(OVERRIDE_EVENT, payload)
+        .tag("workflowId", &wf.workflow_id)
+        .tag("projectId", &wf.project_id)
+        .emit(tx)?;
+    Ok(entry)
+}
+
+/// Check ids from earlier not-done questions of `workflow_id` where a person already sent
+/// work back (`request_revision` or `check_again`, excluding confirmation-only cards).
+/// Persists across generation bumps so `premerge_gate` never runs a second automatic fix round
+/// for checks the person already sent back.
+pub(crate) fn person_sent_back_checks(
+    tx: &Connection,
+    workflow_id: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT request, response, COALESCE(consumed_by, '')
+         FROM bookmarks
+         WHERE workflow_id = ?1 AND gate = ?2 AND subject_id = ?3
+           AND response IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![workflow_id, GATE, NOT_DONE], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = std::collections::HashSet::new();
+    for row in rows {
+        let (req_raw, resp_raw, by) = row?;
+        if !by_person(&by) {
+            continue;
+        }
+        let request: Value = serde_json::from_str(&req_raw).unwrap_or(Value::Null);
+        if needs_command_confirmation(&request) || request["confirm_completion"] == true {
+            continue;
+        }
+        let response: Value = serde_json::from_str(&resp_raw).unwrap_or(Value::Null);
+        if !matches!(
+            response["decision"].as_str(),
+            Some("request_revision" | "check_again")
+        ) {
+            continue;
+        }
+        for id in request["failed_checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !id.is_empty() {
+                out.insert(id.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the person confirmed completion (via "Confirm completion" or a completion-stage
+/// "Accept as is" override) in the current generation.
 pub(crate) fn confirmed_completion(conn: &Connection, wf: &WorkflowRow) -> Result<bool> {
     let mut stmt = conn.prepare(
         "SELECT consumed_by FROM bookmarks WHERE workflow_id = ?1 AND generation = ?2
-         AND gate = ?3 AND subject_id = ?4 AND json_extract(request, '$.confirm_completion') = 1
-         AND json_extract(response, '$.decision') = 'accept'",
+         AND gate = ?3 AND subject_id = ?4
+         AND (
+             (json_extract(request, '$.confirm_completion') = 1 AND json_extract(response, '$.decision') = 'accept')
+             OR (
+                 json_extract(response, '$.override_checks') = 1
+                 AND COALESCE(json_extract(request, '$.stage'), '') != 'before_merge'
+             )
+         )",
     )?;
     let rows = stmt.query_map(
         params![wf.workflow_id, wf.generation, GATE, NOT_DONE],
@@ -1570,6 +1823,11 @@ pub(crate) fn hold_advised(
         attempt: attempt + 1,
     };
     let confirm_completion = failed == [DoneGate::DecisionGate.id()];
+    let accept_as_is = !confirm_completion && needs_confirmation.is_empty();
+    let stage = check["stage"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("completion");
     let failed_again = failed_the_same_before(tx, &wf.workflow_id, &failed)?;
     let retry_recommended = advice.retry_recommended != Some(false) && !failed_again;
     let diagnosis = advice
@@ -1580,7 +1838,9 @@ pub(crate) fn hold_advised(
         .filter(|d| !d.is_empty());
     let request = json!({
         "kind": NOT_DONE,
+        "stage": stage,
         "confirm_completion": confirm_completion,
+        "accept_as_is": accept_as_is,
         "failed_checks": failed,
         "revision": revision,
         "needs_confirmation": needs_confirmation,
@@ -1602,14 +1862,16 @@ pub(crate) fn hold_advised(
     };
     let mut summary = if repair_stalled {
         format!(
-            "{message}.{not_again} The last repair round left the same tasks, requests or criteria open. Check again re-runs the check without another round; reply with what to change to start one, or stop the run."
+            "{message}.{not_again} The last repair round left the same tasks, requests or criteria open. Choose Check again to re-run the check (or add a note with what to change to start another round), Accept as is to continue anyway, or Stop run."
         )
     } else if no_plan {
-        format!("{message}.{not_again} Check again re-runs the check; it cannot make a plan.")
+        format!("{message}.{not_again} Check again re-runs the check; it cannot make a plan. Choose Accept as is to continue anyway, or Stop run.")
     } else if !retry_recommended {
-        format!("{message}.{not_again} Reply with what to change, or stop the run.")
-    } else {
+        format!("{message}.{not_again} Choose Check again to add a note with what to change, Accept as is to continue anyway, or Stop run.")
+    } else if confirm_completion || !needs_confirmation.is_empty() {
         format!("{message}. Fix the failing checks and check again, or stop the run.")
+    } else {
+        format!("{message}. Fix the failing checks and choose Check again, Accept as is to continue anyway, or Stop run.")
     };
     for check in failures.iter().filter(|c| c["reason"] != SKIPPED) {
         if let (Some(id), Some(reason)) = (check["id"].as_str(), check["reason"].as_str()) {
@@ -1647,7 +1909,7 @@ pub(crate) fn hold_advised(
             project_id: wf.project_id.clone(),
             title: message.clone(),
             summary,
-            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty(), "confirm_completion": confirm_completion, "retry_recommended": retry_recommended, "open": open_work(&failures, &local)}),
+            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty(), "confirm_completion": confirm_completion, "accept_as_is": accept_as_is, "retry_recommended": retry_recommended, "open": open_work(&failures, &local)}),
             action_key: crate::completion::COMPLETION_ACTION_KEY.into(),
             reason: message.clone(),
             always_escalate: true,
@@ -1895,6 +2157,11 @@ pub(crate) fn resume(
     let response = crate::tasks::get_bookmark(tx, &bookmark.bookmark_id)?
         .and_then(|bm| bm.response)
         .unwrap_or_default();
+    if response["override_checks"] == true && by_person(principal) {
+        let note = feedback.or_else(|| response["reason"].as_str());
+        record_override(tx, wf, bookmark, principal, note, now)?;
+        return Ok(());
+    }
     let gates: Vec<_> = failed_gates(request).collect();
     // Evidence explicitly supplied by the person is valid for the existing revision.
     // Keep it and run verification on that revision before considering a code change.
@@ -3017,5 +3284,167 @@ mod tests {
             not_done_message(&["tests_on_base".into(), "acceptance".into()]),
             "Not done: tests_on_base, acceptance"
         );
+    }
+
+    #[test]
+    fn person_sent_back_checks_persists_across_generations_and_skips_non_person_or_confirm_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+        let insert = |n: i64, gen: i64, request: Value, response: Value, by: &str| {
+            conn.execute(
+                "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                    subject_revision, attempt, request, response_schema, opened_at, closed_at,
+                    consumed_by, response)
+                 VALUES (?1, 'wf-sb', ?2, ?3, ?4, 'check', ?5, ?6, 'not-done/v1',
+                    '2026-01-01', '2026-01-02', ?7, ?8)",
+                params![
+                    format!("bm-{n}"),
+                    gen,
+                    GATE,
+                    NOT_DONE,
+                    n,
+                    request.to_string(),
+                    by,
+                    response.to_string()
+                ],
+            )
+            .unwrap();
+        };
+        // Non-person principals are ignored.
+        insert(
+            1,
+            0,
+            json!({"failed_checks": ["tests_kept"]}),
+            json!({"decision": "request_revision"}),
+            "orc:proj:1",
+        );
+        insert(
+            2,
+            0,
+            json!({"failed_checks": ["test_count"]}),
+            json!({"decision": "request_revision"}),
+            "automation",
+        );
+        // Confirmation-only cards and accept/reject answers are ignored.
+        insert(
+            3,
+            0,
+            json!({"failed_checks": ["run_command"], "needs_confirmation": ["d1"]}),
+            json!({"decision": "request_revision"}),
+            "local-uid:501",
+        );
+        insert(
+            4,
+            0,
+            json!({"failed_checks": ["decision_gate"], "confirm_completion": true}),
+            json!({"decision": "request_revision"}),
+            "local-uid:501",
+        );
+        insert(
+            5,
+            0,
+            json!({"failed_checks": ["acceptance"]}),
+            json!({"decision": "accept", "override_checks": true}),
+            "local-uid:501",
+        );
+        assert!(person_sent_back_checks(&conn, "wf-sb").unwrap().is_empty());
+
+        // Person request_revision in gen 1 and check_again in gen 2 are both retained.
+        insert(
+            6,
+            1,
+            json!({"failed_checks": ["exact_strings"]}),
+            json!({"decision": "request_revision"}),
+            "local-uid:501",
+        );
+        insert(
+            7,
+            2,
+            json!({"failed_checks": ["tests_on_head"]}),
+            json!({"decision": "check_again"}),
+            "local:test",
+        );
+        let sent = person_sent_back_checks(&conn, "wf-sb").unwrap();
+        assert!(sent.contains("exact_strings"));
+        assert!(sent.contains("tests_on_head"));
+        assert_eq!(sent.len(), 2);
+    }
+
+    #[test]
+    fn active_overrides_are_scoped_to_generation_head_and_person() {
+        let mut outputs = serde_json::Map::new();
+        outputs.insert("implement".into(), json!({"head": "head-current"}));
+        outputs.insert(
+            "completion_overrides".into(),
+            json!([
+                {
+                    "generation": 1,
+                    "implementation_head": "head-current",
+                    "overridden_checks": ["tests_kept"],
+                    "principal": "local-uid:501",
+                    "bookmark_id": "bm-old-gen",
+                    "at": "2026-01-01"
+                },
+                {
+                    "generation": 2,
+                    "implementation_head": "head-stale",
+                    "overridden_checks": ["test_count"],
+                    "principal": "local-uid:501",
+                    "bookmark_id": "bm-stale-head",
+                    "at": "2026-01-01"
+                },
+                {
+                    "generation": 2,
+                    "implementation_head": "head-current",
+                    "overridden_checks": ["acceptance"],
+                    "principal": "orc:proj:1",
+                    "bookmark_id": "bm-orc",
+                    "at": "2026-01-01"
+                },
+                {
+                    "generation": 2,
+                    "implementation_head": "head-current",
+                    "overridden_checks": ["tests_on_head", "exact_strings"],
+                    "principal": "local-uid:501",
+                    "bookmark_id": "bm-valid",
+                    "note": "verified by hand",
+                    "at": "2026-01-01"
+                }
+            ]),
+        );
+        let wf = WorkflowRow {
+            workflow_id: "wf-ov".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "local-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "c".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 2,
+            dry_run: false,
+            params: json!({}),
+            graph: vec![crate::engine::StageDef::Implement {
+                stage_id: "implement".into(),
+                plan_stage: "plan".into(),
+                test_spec_stage: "test_spec".into(),
+            }],
+            accepted: BTreeMap::new(),
+            outputs,
+            escalation: None,
+            occurrence_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let active = active_overrides(&wf);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].bookmark_id, "bm-valid");
+        assert!(override_for(&active, "exact_strings").is_some());
+        assert!(override_for(&active, "tests_on_head").is_some());
+        // Pre-merge tests_on_head override covers post-merge tests_on_base for same head/gen.
+        assert!(override_for(&active, "tests_on_base").is_some());
+        assert!(override_for(&active, "tests_kept").is_none());
+        assert!(override_for(&active, "test_count").is_none());
+        assert!(override_for(&active, "acceptance").is_none());
     }
 }
