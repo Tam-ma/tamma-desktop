@@ -175,7 +175,7 @@ fn collect_planned_files(value: &Value, files: &mut Vec<String>) {
     }
 }
 
-fn plan_touches_frontend(plan: &Value) -> bool {
+pub(crate) fn plan_touches_frontend(plan: &Value) -> bool {
     let mut files = Vec::new();
     collect_planned_files(plan, &mut files);
     files.iter().any(|path| frontend_path(path))

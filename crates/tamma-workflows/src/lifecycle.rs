@@ -1952,15 +1952,17 @@ impl Workflows {
                 )?;
                 return Ok(true);
             }
-            let report = match &body {
-                Some(b) => validate_body(spec.document_type, b, &spec.refs),
+            let mut report = match &body {
+                Some(b) if spec.document_type == DocumentTypeKey::WorkBrief => {
+                    validate_work_brief(b, &spec.refs, ctx.cwd.as_deref())
+                }
+                Some(b) => {
+                    let r = validate_body(spec.document_type, b, &spec.refs);
+                    crate::documents::with_prompt_budget(r, spec.document_type, b)
+                }
                 None => ValidationReport::from_violations(vec![output_violation(
                     output["not_json"].as_str(),
                 )]),
-            };
-            let mut report = match &body {
-                Some(b) => crate::documents::with_prompt_budget(report, spec.document_type, b),
-                None => report,
             };
             if spec.role == crate::ux_design::ROLE {
                 if let Some(b) = &body {
@@ -2010,18 +2012,64 @@ impl Workflows {
                 if let Some(b) = &body {
                     let requirements = ctx.requirements.as_ref().and_then(|r| r.body.as_str());
                     let mut problems = Vec::new();
-                    if spec.document_type == DocumentTypeKey::Plan {
-                        if let Some(doc) = requirements {
-                            problems.extend(crate::done_gates::plan_acceptance_violations(doc, b));
+                    if spec.document_type == DocumentTypeKey::WorkBrief {
+                        if let (Some(doc), Some(plan)) = (requirements, b.get("plan")) {
+                            problems.extend(crate::documents::semantic::prefix_violations(
+                                "plan",
+                                crate::done_gates::plan_acceptance_violations(doc, plan),
+                            ));
                         }
-                    }
-                    if let Some(ledger) = crate::asked::load(tx, &ctx.workflow_id)? {
-                        problems.extend(crate::asked::document_violations(
-                            &ledger,
-                            spec.document_type,
-                            b,
-                            requirements,
-                        ));
+                        if let Some(ledger) = crate::asked::load(tx, &ctx.workflow_id)? {
+                            if let Some(plan) = b.get("plan") {
+                                problems.extend(crate::documents::semantic::prefix_violations(
+                                    "plan",
+                                    crate::asked::document_violations(
+                                        &ledger,
+                                        DocumentTypeKey::Plan,
+                                        plan,
+                                        requirements,
+                                    ),
+                                ));
+                            }
+                            if let Some(test_spec) = b.get("testSpec") {
+                                problems.extend(crate::documents::semantic::prefix_violations(
+                                    "testSpec",
+                                    crate::asked::document_violations(
+                                        &ledger,
+                                        DocumentTypeKey::TestSpec,
+                                        test_spec,
+                                        requirements,
+                                    ),
+                                ));
+                            }
+                            if let Some(ux) = b.get("ux") {
+                                problems.extend(crate::documents::semantic::prefix_violations(
+                                    "ux",
+                                    crate::asked::document_violations(
+                                        &ledger,
+                                        DocumentTypeKey::UxSpec,
+                                        ux,
+                                        requirements,
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        if spec.document_type == DocumentTypeKey::Plan {
+                            if let Some(doc) = requirements {
+                                problems.extend(crate::done_gates::plan_acceptance_violations(
+                                    doc, b,
+                                ));
+                            }
+                        }
+                        if let Some(ledger) = crate::asked::load(tx, &ctx.workflow_id)? {
+                            problems.extend(crate::asked::document_violations(
+                                &ledger,
+                                spec.document_type,
+                                b,
+                                requirements,
+                            ));
+                        }
                     }
                     if !problems.is_empty() {
                         report = ValidationReport::from_violations(problems);
@@ -2138,19 +2186,24 @@ impl Workflows {
             run.repair_attempt = 0;
             run.context.show_document(None);
             run.context.violations.clear();
-            if spec.document_type == DocumentTypeKey::AmbiguityAssessment {
-                match body["recommendation"].as_str() {
+            let ambiguity_body = match spec.document_type {
+                DocumentTypeKey::AmbiguityAssessment => Some(&body),
+                DocumentTypeKey::WorkBrief => body.get("ambiguity"),
+                _ => None,
+            };
+            if let Some(amb) = ambiguity_body {
+                match amb["recommendation"].as_str() {
                     Some("escalate") => {
-                        let has_ambiguities = body["ambiguities"]
+                        let has_ambiguities = amb["ambiguities"]
                             .as_array()
                             .is_some_and(|a| !a.is_empty());
                         if has_ambiguities {
                             // Route concrete ambiguities through clarification so the person sees
                             // the exact open questions, answers them, and planning continues.
-                            self.open_clarification(tx, ctx, spec, &mut run, &body, &now)?;
+                            self.open_clarification(tx, ctx, spec, &mut run, amb, &now)?;
                         } else {
-                            let score = body["score"].as_f64().unwrap_or(1.0);
-                            let threshold = body["threshold"].as_f64().unwrap_or(0.5);
+                            let score = amb["score"].as_f64().unwrap_or(1.0);
+                            let threshold = amb["threshold"].as_f64().unwrap_or(0.5);
                             self.escalate(
                                 tx,
                                 ctx,
@@ -2158,9 +2211,9 @@ impl Workflows {
                                 &mut run,
                                 LifecycleOutcome::AmbiguityAboveThreshold,
                                 json!({
-                                    "score": body["score"],
-                                    "threshold": body["threshold"],
-                                    "ambiguities": body["ambiguities"],
+                                    "score": amb["score"],
+                                    "threshold": amb["threshold"],
+                                    "ambiguities": amb["ambiguities"],
                                     "reason": format!(
                                         "Ambiguity score ({score:.2}) exceeded threshold ({threshold:.2}) without specific questions listed. Add guidance or request a revision."
                                     ),
@@ -2171,7 +2224,7 @@ impl Workflows {
                         return Ok(true);
                     }
                     Some("clarify") => {
-                        self.open_clarification(tx, ctx, spec, &mut run, &body, &now)?;
+                        self.open_clarification(tx, ctx, spec, &mut run, amb, &now)?;
                         return Ok(true);
                     }
                     _ => {}
@@ -4184,6 +4237,110 @@ impl Workflows {
             Err(_) => Ok(None),
         })
     }
+}
+
+/// Validates a `WorkBrief` body part-by-part so every guarantee of the standalone documents
+/// holds at full strength, with pointers prefixed by part (`/findings/...`, `/ambiguity/...`,
+/// `/plan/...`, `/testSpec/...`, `/ux/...`).
+fn validate_work_brief(
+    body: &Value,
+    refs: &ReferenceSets,
+    cwd: Option<&std::path::Path>,
+) -> ValidationReport {
+    use crate::documents::semantic::prefix_violations;
+    use crate::documents::DocumentTypeKey as K;
+
+    let Some(map) = body.as_object() else {
+        return validate_body(K::WorkBrief, body, refs);
+    };
+    if body == crate::documents::examples::prompt_example(K::WorkBrief) {
+        return ValidationReport::from_violations(vec![Violation::new(
+            "DOCUMENT.EXAMPLE_COPIED",
+            String::new(),
+            "This reply is the contract's example body, copied. The example shows the shape only: write this document's own content from the brief and the inputs.",
+            true,
+        )]);
+    }
+
+    const REQUIRED: &[&str] = &["findings", "ambiguity", "plan", "testSpec"];
+    const ALLOWED: &[&str] = &["findings", "ambiguity", "plan", "testSpec", "ux"];
+
+    let mut violations = Vec::new();
+    for key in map.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            violations.push(Violation::new(
+                "SHAPE.UNKNOWN_KEY",
+                format!("/{key}"),
+                format!("unexpected key '{key}'"),
+                true,
+            ));
+        }
+    }
+    for req_key in REQUIRED {
+        if !map.contains_key(*req_key) {
+            violations.push(Violation::new(
+                "SHAPE.MISSING_REQUIRED",
+                format!("/{req_key}"),
+                format!("missing required key '{req_key}'"),
+                true,
+            ));
+        }
+    }
+
+    for (field, subkey) in [
+        ("findings", K::Findings),
+        ("ambiguity", K::AmbiguityAssessment),
+        ("plan", K::Plan),
+    ] {
+        if let Some(part) = map.get(field) {
+            let report = validate_body(subkey, part, refs);
+            let report = crate::documents::with_prompt_budget(report, subkey, part);
+            violations.extend(prefix_violations(field, report.violations));
+        }
+    }
+
+    if let Some(test_spec) = map.get("testSpec") {
+        let mut part_refs = refs.clone();
+        if let Some(tasks) = map
+            .get("plan")
+            .and_then(|p| p.get("tasks"))
+            .and_then(Value::as_array)
+        {
+            let ids: std::collections::BTreeSet<String> = tasks
+                .iter()
+                .filter_map(|t| t["id"].as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if !ids.is_empty() {
+                part_refs.tasks = Some(ids);
+            }
+        }
+        let report = validate_body(K::TestSpec, test_spec, &part_refs);
+        let report = crate::documents::with_prompt_budget(report, K::TestSpec, test_spec);
+        violations.extend(prefix_violations("testSpec", report.violations));
+    }
+
+    if let Some(ux) = map.get("ux") {
+        let report = validate_body(K::UxSpec, ux, refs);
+        violations.extend(prefix_violations("ux", report.violations));
+        if ux.is_object() {
+            let brief = crate::ux_design::validate_brief(ux, cwd);
+            violations.extend(prefix_violations("ux", brief.violations));
+        }
+    } else if map
+        .get("plan")
+        .is_some_and(crate::ux_design::plan_touches_frontend)
+    {
+        violations.push(Violation::new(
+            "WORK_BRIEF.UX_MISSING",
+            "/ux".into(),
+            "The plan touches frontend files, so the work brief must include a grounded `ux` design brief.",
+            true,
+        ));
+    }
+
+    ValidationReport::from_violations(violations)
 }
 
 fn plain_document_subject(key: DocumentTypeKey) -> &'static str {

@@ -1150,6 +1150,21 @@ impl ScriptedAgent {
                     body["acceptanceTests"] = json!(planned);
                 }
             }
+            DocumentTypeKey::WorkBrief => {
+                let planned: Vec<Value> = req
+                    .inputs
+                    .iter()
+                    .filter(|i| i.document_type == DocumentTypeKey::AcceptanceCriteria)
+                    .filter_map(|i| i.body.as_str())
+                    .flat_map(crate::done_gates::acceptance_criteria)
+                    .map(|c| {
+                        json!({"criterion": c.id, "test": format!("{}_is_met", crate::done_gates::criterion_test_prefix(&c.id))})
+                    })
+                    .collect();
+                if !planned.is_empty() {
+                    body["plan"]["acceptanceTests"] = json!(planned);
+                }
+            }
             _ => {}
         }
         body
