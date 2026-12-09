@@ -674,6 +674,31 @@ impl Threads {
         before_ordinal: Option<i64>,
         limit: u32,
     ) -> Result<Value> {
+        self.thread_history_for_workflow(
+            project_id,
+            caller_thread_id,
+            target_thread_id,
+            None,
+            predecessor,
+            before_ordinal,
+            limit,
+        )
+    }
+
+    /// Like [`Self::thread_history`], also supporting workflow-scoped lookups when `workflow_id`
+    /// is provided without `thread_id` (for Orchestrator/person calls inspecting a workflow's
+    /// linked thread in `project_id`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn thread_history_for_workflow(
+        &self,
+        project_id: &str,
+        caller_thread_id: Option<&str>,
+        target_thread_id: Option<&str>,
+        workflow_id: Option<&str>,
+        predecessor: bool,
+        before_ordinal: Option<i64>,
+        limit: u32,
+    ) -> Result<Value> {
         if project_id.is_empty() {
             return Err(ThreadsError::denied("project_id is required"));
         }
@@ -686,8 +711,40 @@ impl Threads {
             }
         }
         self.read(|c| {
-            let resolve_predecessor = predecessor || target_thread_id.is_none();
-            let target_row = if resolve_predecessor {
+            let wf_lookup = caller_thread_id.is_none()
+                && target_thread_id.is_none()
+                && !predecessor
+                && workflow_id.is_some_and(|w| !w.is_empty());
+            let resolve_predecessor = predecessor || (target_thread_id.is_none() && !wf_lookup);
+            let target_row = if wf_lookup {
+                let wf_id = workflow_id.unwrap_or_default();
+                match c
+                    .query_row(
+                        &format!(
+                            "SELECT {} FROM threads
+                             WHERE root_workflow_id = ?1 AND project_id = ?2
+                             ORDER BY updated_at DESC, created_at DESC, thread_id DESC
+                             LIMIT 1",
+                            crate::tree::THREAD_COLS
+                        ),
+                        params![wf_id, project_id],
+                        crate::tree::ThreadRow::from_row_pub,
+                    )
+                    .optional()?
+                {
+                    Some(row) => row,
+                    None => {
+                        return Ok(json!({
+                            "project_id": project_id,
+                            "found": false,
+                            "reason": "no thread found for this workflow; use workflow.status to read workflow requirements and stage outputs",
+                            "thread": Value::Null,
+                            "messages": [],
+                            "next_before_ordinal": Value::Null,
+                        }));
+                    }
+                }
+            } else if resolve_predecessor {
                 let anchor_id = match target_thread_id.or(caller_thread_id) {
                     Some(id) if !id.is_empty() => id,
                     _ => {

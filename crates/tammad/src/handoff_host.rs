@@ -182,10 +182,11 @@ impl tamma_workflows::tools::ThreadHistorySource for ThreadsHost {
         query: &tamma_workflows::tools::ThreadHistoryQuery,
     ) -> tamma_workflows::Result<Value> {
         self.threads
-            .thread_history(
+            .thread_history_for_workflow(
                 &query.project_id,
                 query.caller_thread_id.as_deref(),
                 query.thread_id.as_deref(),
+                query.workflow_id.as_deref(),
                 query.predecessor,
                 query.before_ordinal,
                 query.limit,
