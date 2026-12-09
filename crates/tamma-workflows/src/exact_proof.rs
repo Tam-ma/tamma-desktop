@@ -125,6 +125,8 @@ pub(crate) struct Baseline {
     pub passed: bool,
     /// Its runner's summary was read: the run's test counts are known.
     pub counted: bool,
+    /// How many tests it ran, when its runner's summary was read.
+    pub total: Option<u64>,
 }
 
 /// The commit a check proves its strings on.
@@ -291,19 +293,32 @@ const BROKEN_RUN: &[&str] = &[
 /// its own with a failure, not timed out or killed, and not broken in its build, parsing or
 /// collection. When the unchanged commit's runner summary was read (`baseline.counted`), a
 /// test must have failed by count or by name: a non-zero exit with no failed test is not one.
+///
+/// A run that failed a test while running at least as many tests as the unchanged commit was
+/// not broken, whatever its output says: every test was built and collected. Otherwise a
+/// build, parse or collection marker means it was, read only in lines that do not report a
+/// passing test ([`trusted::without_passes`]): a passing test's name may say "syntax error".
 fn caught(outcome: &CommandOutcome, baseline: Baseline) -> bool {
-    let text = outcome.full_text();
-    if outcome.passed()
-        || outcome.timed_out
-        || outcome.exit_code.is_none()
-        || trusted::compile_error(text)
-        || BROKEN_RUN.iter().any(|s| text.contains(s))
-    {
+    if outcome.passed() || outcome.timed_out || outcome.exit_code.is_none() {
         return false;
     }
-    !baseline.counted
-        || trusted::parse_counts(outcome).failed.is_some_and(|f| f > 0)
-        || !trusted::failing_tests(outcome).is_empty()
+    let counts = trusted::parse_counts(outcome);
+    let failed_a_test =
+        counts.failed.is_some_and(|f| f > 0) || !trusted::failing_tests(outcome).is_empty();
+    if baseline.counted
+        && failed_a_test
+        && baseline
+            .total
+            .zip(counts.total)
+            .is_some_and(|(before, now)| before > 0 && u64::from(now) >= before)
+    {
+        return true;
+    }
+    let text = trusted::without_passes(outcome.full_text());
+    if trusted::compile_error(&text) || BROKEN_RUN.iter().any(|s| text.contains(s)) {
+        return false;
+    }
+    !baseline.counted || failed_a_test
 }
 
 /// The file at `path` in the checkout `dir`, when it is a regular file inside it: a path of
@@ -516,6 +531,7 @@ mod tests {
     const PASSED: Baseline = Baseline {
         passed: true,
         counted: true,
+        total: None,
     };
 
     fn test_cmd() -> Vec<String> {
@@ -591,6 +607,7 @@ mod tests {
             baseline: Baseline {
                 passed: baseline,
                 counted: true,
+                total: None,
             },
         };
         let mut proofs = prove(&given(), &checked, &[], &mut run, &restored).unwrap();
@@ -714,6 +731,7 @@ mod tests {
         let failing = Baseline {
             passed: false,
             counted: true,
+            total: None,
         };
         let failed = prove_in(&given(), &diff, dir.path(), failing, &prior, &mut run).unwrap();
         assert_eq!(
@@ -888,6 +906,7 @@ mod tests {
         let unread = Baseline {
             passed: true,
             counted: false,
+            total: None,
         };
         for text in [
             "error[E0308]: mismatched types\nerror: could not compile `app`",
@@ -911,6 +930,62 @@ mod tests {
         let none_failed = run(Some(1), "test result: ok. 1 passed; 0 failed");
         assert!(!caught(&none_failed, PASSED));
         assert!(caught(&none_failed, unread));
+    }
+
+    /// Gridcalc on v0.1.61: a passing test named "a formula reading a syntax error gets the
+    /// error" made every one of 375 runs look broken, so no asked string could ever be proven
+    /// and the run looped on the check for two hours. A passing test's line is not a build
+    /// error, and a run that failed a test while running every test the unchanged commit ran
+    /// was not broken, whatever a failing assertion prints (the program's own
+    /// `FormulaSyntaxError`).
+    #[test]
+    fn a_passing_test_named_after_an_error_does_not_hide_a_failing_test() {
+        let node = |body: &str, tests: u64, fail: u64| CommandOutcome {
+            exit_code: Some(1),
+            timed_out: false,
+            output_tail: format!(
+                "{body}\n\u{2139} tests {tests}\n\u{2139} suites 0\n\u{2139} pass {}\n\
+                 \u{2139} fail {fail}\n\u{2139} cancelled 0\n\u{2139} skipped 0\n\
+                 \u{2139} todo 0\n\u{2139} duration_ms 590.07",
+                tests - fail
+            ),
+            full_output: None,
+            report: None,
+        };
+        let gridcalc = node(
+            "\u{2714} a formula reading a syntax error gets the error, whatever the order (0.29ms)\n\
+             \u{2714} ac19_delete_last_row_shrinks_range (2.06ms)\n\
+             \u{2716} ac1_sort_buttons_present (1.07ms)\n\
+             \u{2716} the served page includes the sort buttons (17.46ms)",
+            117,
+            2,
+        );
+        let unknown_total = Baseline {
+            passed: true,
+            counted: true,
+            total: None,
+        };
+        assert!(caught(&gridcalc, unknown_total));
+        let same_total = Baseline {
+            total: Some(117),
+            ..unknown_total
+        };
+        assert!(caught(&gridcalc, same_total));
+        let own_error = node(
+            "\u{2716} ac22_bad_formula_message (0.4ms)\n  FormulaSyntaxError: unexpected \"Z\"",
+            117,
+            1,
+        );
+        assert!(caught(&own_error, unknown_total));
+        assert!(caught(&own_error, same_total));
+        // A real parse error that dropped a test file still notices nothing.
+        let broken = node(
+            "\u{2716} test/sort.test.js (3.1ms)\n  SyntaxError: Unexpected token '}'",
+            90,
+            1,
+        );
+        assert!(!caught(&broken, same_total));
+        assert!(!caught(&broken, unknown_total));
     }
 
     /// A change that breaks the build at every point proves nothing: the string is not proven.

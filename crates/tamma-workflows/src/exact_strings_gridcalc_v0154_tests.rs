@@ -167,6 +167,7 @@ fn every_asked_string_of_the_run_is_proven_on_its_change() {
         baseline: Baseline {
             passed: true,
             counted: true,
+            total: None,
         },
     };
     let proofs = prove(&asked(), &checked, &[], &mut run, &|| Ok(())).unwrap();

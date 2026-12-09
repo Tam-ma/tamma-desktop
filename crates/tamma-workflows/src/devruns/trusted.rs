@@ -496,8 +496,50 @@ fn node_results(text: &str, summary: &NodeSummary) -> NodeResults {
     }
 }
 
-/// Whether the output shows the tests did not build.
+/// Whether `line` reports a test that passed (`✔ name`, `ok 3 - name`, `test x ... ok`,
+/// `--- PASS: x`, `x PASSED`). Such a line is never evidence of a broken build, whatever its
+/// test's name says: a spreadsheet's test named "a formula reading a syntax error gets the
+/// error" passes.
+pub fn reports_a_pass(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('✔')
+        || t.starts_with('✓')
+        || t.starts_with("ok ")
+        || t.starts_with("--- PASS")
+        || t.starts_with("PASS ")
+        || (t.starts_with("test ") && t.ends_with(" ... ok"))
+        || t.ends_with(" PASSED")
+        || t.contains(" PASSED [")
+}
+
+/// `text` without the lines that report a passing test ([`reports_a_pass`]): what a
+/// diagnostic marker is looked for in.
+pub fn without_passes(text: &str) -> String {
+    text.lines()
+        .filter(|l| !reports_a_pass(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether `text` holds the marker `sign` as its own word at its start: "SyntaxError" is
+/// JavaScript's parse error, while "FormulaSyntaxError" is a program's own error class that a
+/// failing assertion may print.
+fn contains_marker(text: &str, sign: &str) -> bool {
+    let starts_word = sign.chars().next().is_some_and(char::is_alphanumeric);
+    text.match_indices(sign).any(|(at, _)| {
+        !starts_word
+            || text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// Whether the output shows the tests did not build. Lines that report a passing test are
+/// not read ([`without_passes`]).
 pub fn compile_error(text: &str) -> bool {
+    let text = without_passes(text);
+    let text = text.as_str();
     const SIGNS: &[&str] = &[
         "error[E",
         "could not compile",
@@ -511,7 +553,7 @@ pub fn compile_error(text: &str) -> bool {
         "error CS",
         "COMPILATION ERROR",
     ];
-    SIGNS.iter().any(|s| text.contains(s))
+    SIGNS.iter().any(|s| contains_marker(text, s))
 }
 
 const MISSING_CODE_MARKERS: &[&str] = &[
@@ -542,6 +584,8 @@ const MISSING_CODE_MARKERS: &[&str] = &[
 /// exist yet (a module, an export, a function), and the test files themselves parse. A
 /// syntax error in a test is never missing code.
 pub fn missing_code(text: &str) -> bool {
+    let text = without_passes(text);
+    let text = text.as_str();
     let broken_syntax = text.lines().any(|l| {
         (l.contains("SyntaxError") && !l.contains("does not provide an export named"))
             || l.contains("IndentationError")
@@ -4716,6 +4760,25 @@ mod tests {
             ..input(&base_broken, &broken, None, &unnamed)
         };
         assert_eq!(red_counts(&inp).reason(), "test_error");
+    }
+
+    /// A passing test's name is not a build error, and a program's own error class that
+    /// ends in "SyntaxError" is not JavaScript's parse error.
+    #[test]
+    fn a_passing_test_or_an_own_error_class_is_not_a_build_error() {
+        let passes = "\u{2714} a formula reading a syntax error gets the error (0.2ms)\n\
+                      \u{2714} rejects SyntaxError input (0.1ms)\n\
+                      ok 3 - Cannot find module is reported\n\
+                      test parses::bad ... ok\n\
+                      \u{2716} ac1_sort_buttons_present (1.0ms)";
+        assert!(!compile_error(passes));
+        assert!(!missing_code(passes));
+        assert!(!compile_error("  FormulaSyntaxError: unexpected \"Z\""));
+        assert!(compile_error("SyntaxError: Unexpected token '}'"));
+        assert!(compile_error(
+            "file:///x.js:3\n  ^\n\nSyntaxError: Unexpected token"
+        ));
+        assert!(compile_error("Uncaught SyntaxError: bad"));
     }
 
     #[test]
