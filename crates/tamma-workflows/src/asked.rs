@@ -1950,6 +1950,11 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         }
         found = true;
         let start = ends.iter().rev().find(|&&e| e <= at).copied().unwrap_or(0);
+        // A string given as an example ("a formula that shows text (for example ="Name")") is
+        // one of many that would do: no output word makes it the one to show.
+        if given_as_example(&text[start..at]) {
+            continue;
+        }
         let stop = ends
             .iter()
             .find(|&&e| e > end)
@@ -3462,6 +3467,33 @@ mod tests {
     /// gridcalc run 8: AC-19 says "every line `npm run calc` prints matches the value the page
     /// shows". The command is what prints; the done check asked for it as a string to show,
     /// and a whole coding round plus a second review (about 7 minutes) added a test for it.
+    /// Gridcalc run 9: AC-16 says A1 "holds a formula that shows text (for example ="Name")".
+    /// "Name" is sample data, not text the program shows; no change to the program could prove
+    /// it, so the done check failed twice and escalated.
+    #[test]
+    fn a_string_given_as_an_example_is_not_a_string_to_show() {
+        let doc = "## Acceptance criteria\n- AC-16: Given the selection is A1:B5. A1 holds a formula that shows text (for example =\"Name\") and B1 is blank, and A2:B5 holds a number, when the user sorts, then row 1 counts as a header and stays in place, because the header test uses the values the cells show.\n";
+        let asked = exact_to_show(&build(&[]), Some(doc));
+        assert!(!asked.iter().any(|(s, _)| s == "Name"), "{asked:?}");
+        for text in [
+            "Show a greeting, for example `Hello`.",
+            "The page shows a label such as `Saved`.",
+        ] {
+            assert!(
+                exact_to_show(&build(&[message("m1", text)]), None).is_empty(),
+                "{text}"
+            );
+        }
+        let got: Vec<String> = exact_to_show(
+            &build(&[message("m1", "Show `Hello` under the title.")]),
+            None,
+        )
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+        assert_eq!(got, ["Hello"]);
+    }
+
     #[test]
     fn a_command_that_prints_before_its_object_is_not_a_string_to_show() {
         let doc = "## Acceptance criteria\n- AC-19: Given A sheet has just been sorted on the page, when The page is reloaded, and the sheet is exported and run through `npm run calc -- sheet.json`, then The reloaded page shows the sorted sheet, localStorage gridcalc:sheet holds the sorted raw inputs, and every line `npm run calc` prints matches the value the page shows for that cell.\n";
