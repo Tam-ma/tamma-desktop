@@ -796,6 +796,20 @@ fn one_line_json(value: &Value) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+/// What the fast path's `brief` stage needs to write its `ux` part right the first time: the
+/// design stage's own rules and the same project evidence. `None` when the project has no
+/// design files or UI framework, so a project without an interface pays nothing for it.
+pub(crate) fn work_brief_context(cwd: Option<&Path>) -> Option<Vec<String>> {
+    let root = cwd?;
+    if !project_has_ui(root) && discover_project_evidence(root).is_empty() {
+        return None;
+    }
+    Some(vec![
+        format!("When the work brief needs its `ux` part, write it to these rules:\n{PROMPT}"),
+        project_context(Some(root)),
+    ])
+}
+
 pub(crate) fn project_context(cwd: Option<&Path>) -> String {
     let Some(root) = cwd else {
         return "No project folder was supplied. Grounding the brief will fail.".into();

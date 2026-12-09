@@ -5097,15 +5097,18 @@ impl Workflows {
                         if let Some(note) = snapshot_note.take() {
                             ctx.brief_extra.push(note);
                         }
-                    } else if spec.document_type == DocumentTypeKey::WorkBrief
-                        && ctx
-                            .cwd
-                            .as_deref()
-                            .is_some_and(crate::ux_design::project_has_ui)
+                    } else if spec.stage_id == crate::fast_path::STAGE_ID
+                        || spec.document_type == DocumentTypeKey::WorkBrief
                     {
-                        let evidence = crate::ux_design::project_context(ctx.cwd.as_deref());
-                        ctx.brief_extra.push(evidence);
-                        ctx.brief_extra.extend(self.design_context(&ctx.project_id));
+                        // The fast path's brief writes the design too: give it what the design
+                        // stage gets (design rules, project evidence, and Juice design context),
+                        // only when the project has an interface / design files.
+                        if let Some(extra) =
+                            crate::ux_design::work_brief_context(ctx.cwd.as_deref())
+                        {
+                            ctx.brief_extra.extend(extra);
+                            ctx.brief_extra.extend(self.design_context(&ctx.project_id));
+                        }
                     }
                     let outcome = self.run_stage(&ctx, &spec)?;
                     match (review_of, outcome) {

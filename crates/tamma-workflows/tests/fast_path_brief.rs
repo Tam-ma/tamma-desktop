@@ -426,6 +426,42 @@ fn brief_requires_ux_when_plan_touches_frontend_files() {
     );
 }
 
+/// The brief writes the design too, so it gets what the design stage gets: the design rules
+/// and the project's design files. A project with no design files gets neither.
+#[test]
+fn brief_gets_the_design_rules_and_evidence_only_when_the_project_has_design_files() {
+    for with_css in [true, false] {
+        let (h, repo) = Harness::new().with_git();
+        if with_css {
+            std::fs::write(repo.join("styles.css"), ".card { color: #123456; }\n").unwrap();
+            git(&repo, &["add", "styles.css"]);
+            git(&repo, &["commit", "-qm", "styles"]);
+        }
+        let wf = h.open();
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.agent
+            .push_body(K::WorkBrief, examples::valid_example(K::WorkBrief));
+        let id = start_brief_only(&h, &wf, Some(&repo));
+        wf.drive(&id).unwrap();
+        let calls = work_brief_calls(&h);
+        let brief = &calls[0].brief;
+        assert_eq!(
+            brief.contains("<tamma-project-evidence"),
+            with_css,
+            "with_css={with_css}: {brief}"
+        );
+        assert_eq!(
+            brief.contains("write it to these rules"),
+            with_css,
+            "with_css={with_css}"
+        );
+        if with_css {
+            assert!(brief.contains("styles.css"), "{brief}");
+        }
+    }
+}
+
 /// Case 6: an ambiguity with `recommendation: "clarify"` inside `WorkBrief` opens a
 /// clarification card for the person.
 #[test]
