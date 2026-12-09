@@ -144,6 +144,7 @@
   // A run that is not done lists its open work by name; it never shows the question's or run's ids.
   const notDoneOpen = $derived(decision.notDone ? (decision.notDoneOpen ?? []) : []);
   const detailRows = $derived(decision.notDone ? [] : decisionDetailRows(decision));
+  const technicalDetails = $derived(escalation?.technicalDetails ?? []);
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
   const selectedOption = $derived(decision.options.find((o) => o.id === selected) ?? null);
   const pendingChoice = $derived(decision.options.find((o) => o.id === pendingOption) ?? null);
@@ -176,8 +177,13 @@
     return /^(reject|deny|cancel|abort|delete|discard)/i.test(o.id) || /^reject\b/i.test(o.label.trim());
   }
 
+  function isNotDoneOverrideOption(o: DecisionOption): boolean {
+    return Boolean(decision.notDone) && o.id === "accept" && (decision.notDoneAcceptAsIs === true || o.label === "Accept as is");
+  }
+
   function needsTwoStep(o: DecisionOption): boolean {
     if (o.id === "accept" && isRequestChangesReview) return true;
+    if (isNotDoneOverrideOption(o)) return true;
     return o.id === "request_revision" || isDestructiveOption(o);
   }
 
@@ -302,13 +308,18 @@
         questions.length === 1 &&
         trimmedFeedback.length > 0;
       const effectiveOptionId = soleClarificationReply ? "accept" : optionId;
+      const isNotDoneOverride =
+        optionId === "accept" &&
+        Boolean(decision.notDone) &&
+        (decision.notDoneAcceptAsIs === true ||
+          decision.options.some((o) => o.id === "accept" && o.label === "Accept as is"));
       const notes = soleClarificationReply
         ? ""
         : isTestCommand && optionId === "accept"
           ? lintOnly
             ? ""
             : commandValue.trim()
-          : optionId === "request_revision" || optionId === "escalate"
+          : optionId === "request_revision" || optionId === "escalate" || isNotDoneOverride
             ? trimmedFeedback
             : "";
       const withAnswers = soleClarificationReply
@@ -517,15 +528,27 @@
         {/each}
       </div>
     </details>
-  {:else if detailRows.length > 0}
+  {:else if detailRows.length > 0 || technicalDetails.length > 0}
     <details class="mt-2.5 text-2xs text-muted" data-testid="decision-details">
       <summary class="cursor-pointer select-none hover:text-fg" aria-label={i18n.t("decision.details")} data-testid="decision-details-toggle">{i18n.t("decision.details")}</summary>
-      <dl class="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 font-mono text-2xs">
-        {#each detailRows as row (row.label)}
-          <dt class="text-faint">{row.label}</dt>
-          <dd class="truncate text-fg select-text" title={row.value}>{row.value}</dd>
-        {/each}
-      </dl>
+      {#if detailRows.length > 0}
+        <dl class="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 font-mono text-2xs">
+          {#each detailRows as row (row.label)}
+            <dt class="text-faint">{row.label}</dt>
+            <dd class="truncate text-fg select-text" title={row.value}>{row.value}</dd>
+          {/each}
+        </dl>
+      {/if}
+      {#if technicalDetails.length > 0}
+        <div class="mt-1.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 font-mono text-2xs" data-testid="decision-technical-details">
+          <p class="font-semibold text-fg">{i18n.t("decision.escalation.technicalDetails")}</p>
+          <ul class="mt-1 list-disc space-y-1 ps-4 text-muted">
+            {#each technicalDetails as diag (diag)}
+              <li class="whitespace-pre-wrap break-words select-text">{diag}</li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
     </details>
   {/if}
 
@@ -816,6 +839,21 @@
                   data-testid="decision-feedback"
                 ></textarea>
               </label>
+            {:else if isNotDoneOverrideOption(pendingChoice)}
+              <p class="text-xs text-warn" data-testid="decision-not-done-override-warning">
+                {i18n.t("decision.notDoneAcceptAsIsWarning")}
+              </p>
+              <label class="mt-2 flex flex-col gap-1 text-2xs text-muted">
+                <span>{i18n.t("decision.notDoneAcceptAsIsNoteLabel")}</span>
+                <textarea {...plainText}
+                  rows="2"
+                  class="field h-auto w-full resize-y py-1.5 text-xs"
+                  placeholder={i18n.t("decision.notDoneAcceptAsIsNotePlaceholder")}
+                  bind:value={feedback}
+                  disabled={busy}
+                  data-testid="decision-feedback"
+                ></textarea>
+              </label>
             {:else if pendingChoice.id === "accept" && isRequestChangesReview}
               <p class="text-xs text-warn" data-testid="decision-request-changes-warning">
                 {reviewIssueCount === 1
@@ -842,7 +880,7 @@
               </button>
               <button
                 type="button"
-                class="btn btn-sm {isDestructiveOption(pendingChoice) || (pendingChoice.id === 'accept' && isRequestChangesReview) ? 'btn-danger' : 'btn-primary'}"
+                class="btn btn-sm {isDestructiveOption(pendingChoice) || (pendingChoice.id === 'accept' && isRequestChangesReview) || isNotDoneOverrideOption(pendingChoice) ? 'btn-danger' : 'btn-primary'}"
                 disabled={!canConfirmPending}
                 data-testid="decision-confirm-submit"
                 onclick={() => void submit(pendingChoice.id)}

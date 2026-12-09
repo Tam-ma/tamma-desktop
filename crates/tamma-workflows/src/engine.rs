@@ -1595,8 +1595,113 @@ pub fn work_request_text(params: &Value) -> String {
         .join("\n")
 }
 
+/// Splits an accepted `WorkBrief` document into its separate per-stage accepted documents
+/// (`research`, `ambiguity`, `plan`, `test_spec`, and optionally `ux_design`) and populates
+/// `outputs["ux_design"]` with either the grounded artifact or the non-UI skip record so every
+/// downstream reader works unchanged.
+fn split_work_brief(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    brief_doc_id: &str,
+    accepted: &mut BTreeMap<String, String>,
+    outputs: &mut Map<String, Value>,
+    now: &str,
+) -> Result<()> {
+    let brief_doc = require_document(tx, brief_doc_id)?;
+    let body = &brief_doc.envelope.body;
+
+    let mut record_part =
+        |stage_key: &str, doc_type: DocumentTypeKey, part_body: Value| -> Result<String> {
+            let lineage_id = format!("lin-{}-{stage_key}", wf.workflow_id);
+            let revision = crate::docs::next_revision(tx, &lineage_id)?;
+            let new_doc = crate::documents::NewDocument {
+                document_type: doc_type,
+                body: part_body,
+                workflow_id: wf.workflow_id.clone(),
+                issue_id: wf.issue_id.clone(),
+                repo_id: brief_doc.envelope.repo_id.clone(),
+                producer: brief_doc.envelope.producer.clone(),
+                input_ids: vec![brief_doc.envelope.document_id.clone()],
+            };
+            let env = crate::documents::mint_envelope(
+                &new_doc,
+                new_id(),
+                lineage_id,
+                revision,
+                now.to_owned(),
+            );
+            crate::docs::insert_document(
+                tx,
+                &env,
+                &wf.issue_id,
+                &wf.correlation_id,
+                crate::documents::DocumentState::Validated,
+                None,
+                now,
+            )?;
+            crate::docs::set_state(
+                tx,
+                &env.document_id,
+                crate::documents::DocumentState::Accepted,
+                "split_from_work_brief",
+                Some("accepted"),
+                now,
+            )?;
+            emit_doc(
+                tx,
+                "DOCUMENT.ACCEPT.RECORDED",
+                &env,
+                crate::documents::DocumentState::Accepted,
+                json!({
+                    "split_from": brief_doc.envelope.document_id,
+                    "stage_id": stage_key,
+                }),
+            )?;
+            accepted.insert(stage_key.to_owned(), env.document_id.clone());
+            Ok(env.document_id)
+        };
+
+    for (stage_key, doc_type, field) in [
+        ("research", DocumentTypeKey::Findings, "findings"),
+        (
+            "ambiguity",
+            DocumentTypeKey::AmbiguityAssessment,
+            "ambiguity",
+        ),
+        ("plan", DocumentTypeKey::Plan, "plan"),
+        ("test_spec", DocumentTypeKey::TestSpec, "testSpec"),
+    ] {
+        if let Some(part) = body.get(field) {
+            record_part(stage_key, doc_type, part.clone())?;
+        }
+    }
+
+    if let Some(ux) = body.get("ux").filter(|v| v.is_object()) {
+        let ux_doc_id = record_part(
+            crate::ux_design::STAGE_ID,
+            DocumentTypeKey::UxSpec,
+            ux.clone(),
+        )?;
+        outputs.insert(
+            crate::ux_design::STAGE_ID.into(),
+            crate::ux_design::artifact(&ux_doc_id, ux),
+        );
+    } else {
+        outputs.insert(
+            crate::ux_design::STAGE_ID.into(),
+            json!({
+                "not_applicable": true,
+                "reason": "The accepted work brief touches no interface files, so no design brief is needed.",
+            }),
+        );
+    }
+
+    Ok(())
+}
+
 pub(crate) fn stage_title(stage_id: &str) -> &str {
     match stage_id {
+        "brief" => "Work brief",
         "research" => "Research",
         "ambiguity" => "Clarity check",
         "plan" => "Plan",
@@ -1940,7 +2045,7 @@ pub(crate) fn emit_resumed_event(
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StartParams {
+pub(crate) struct StartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context: Option<tamma_providers::handoff::SuppliedContext>,
     definition_id: String,
@@ -1967,13 +2072,13 @@ struct StartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     visual_verify: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    brief: Option<String>,
+    pub(crate) brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dry_run: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    input: Option<Value>,
+    pub(crate) input: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2190,6 +2295,12 @@ impl Workflows {
             repo_path.as_deref(),
         )
         .skip_record();
+        let fast_path_active = if self.cfg.fast_path || crate::fast_path::explicit_small(&p) {
+            crate::fast_path::apply(&mut stages, &p, repo_path.as_deref())
+        } else {
+            false
+        };
+        let design_skip = if fast_path_active { None } else { design_skip };
         // Every stage with a review cap says who settles it; a run never starts without.
         for stage in &stages {
             require_stage_settle_declared(stage)?;
@@ -2348,6 +2459,9 @@ impl Workflows {
             if let Some(context) = &p.context {
                 params["supplied_context"] = json!(context);
             }
+            if fast_path_active {
+                params["fast_path"] = json!(true);
+            }
             let initial_status = if requirements_run.is_some() { "waiting" } else { "running" };
             tx.execute(
                 "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id,
@@ -2503,9 +2617,50 @@ impl Workflows {
             let open: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let tasks = pending_tasks(c, &wf)?;
             let coding = coding_view(c, &wf, &live)?;
+            let requirements = match crate::requirements::store::by_work(c, &wf.workflow_id)? {
+                Some(req_row) => {
+                    let data = crate::requirements::store::data(c, &req_row.run_id).ok();
+                    let raw_doc = data.as_ref().and_then(|d| d.document.clone());
+                    let document = match raw_doc {
+                        Some(doc) if req_row.status == "completed" => {
+                            match crate::asked::load(c, &wf.workflow_id)? {
+                                Some(ledger) => Some(crate::asked::amend(&doc, &ledger)),
+                                None => Some(doc),
+                            }
+                        }
+                        other => other,
+                    };
+                    let document_state = if document.is_some() {
+                        if req_row.status == "completed" {
+                            "approved"
+                        } else {
+                            "draft"
+                        }
+                    } else {
+                        "none"
+                    };
+                    Some(json!({
+                        "run_id": req_row.run_id,
+                        "status": req_row.status,
+                        "phase": req_row.phase,
+                        "stage": req_row.stage,
+                        "round": req_row.round,
+                        "waiting_for": req_row.waiting_for,
+                        "assumed": req_row.assumed,
+                        "document_state": document_state,
+                        "document_sha256": req_row.document_sha256,
+                        "document": document,
+                        "wait": req_row.wait,
+                    }))
+                }
+                None => None,
+            };
             let mut v = serde_json::to_value(&wf)?;
             v["waiting_on"] = json!(waiting_on(&wf, !tasks.is_empty(), coding.as_ref()));
             v["coding"] = json!(coding);
+            if let Some(req) = requirements {
+                v["requirements"] = req;
+            }
             v["completion_check"] = v["outputs"]["completion_check"].clone();
             v["review_history"] = crate::review_history::read(c, &wf)?;
             v["step_titles"] = json!(crate::review_history::workflow_step_titles(c, &wf.workflow_id)?);
@@ -4578,12 +4733,26 @@ impl Workflows {
                      WHERE workflow_id = ?1 AND status = 'running' AND generation = ?3",
                     params![wf.workflow_id, now, wf.generation],
                 )?;
+                let mut completed_payload = json!({"accepted": wf.accepted.len()});
+                if check["overridden_checks"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    completed_payload["overridden_checks"] = check["overridden_checks"].clone();
+                }
+                if check["skipped_due_to_override"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    completed_payload["skipped_due_to_override"] =
+                        check["skipped_due_to_override"].clone();
+                }
                 wf_event(
                     tx,
                     "WORKFLOW.RUN.COMPLETED",
                     wf,
                     "completed",
-                    json!({"accepted": wf.accepted.len()}),
+                    completed_payload,
                 )?;
                 crate::orc::run_completed(tx, wf, &now)?;
                 self.finish_occurrence(tx, wf, "completed", &now)?;
@@ -4932,6 +5101,18 @@ impl Workflows {
                         if let Some(note) = snapshot_note.take() {
                             ctx.brief_extra.push(note);
                         }
+                    } else if spec.stage_id == crate::fast_path::STAGE_ID
+                        || spec.document_type == DocumentTypeKey::WorkBrief
+                    {
+                        // The fast path's brief writes the design too: give it what the design
+                        // stage gets (design rules, project evidence, and Juice design context),
+                        // only when the project has an interface / design files.
+                        if let Some(extra) =
+                            crate::ux_design::work_brief_context(ctx.cwd.as_deref())
+                        {
+                            ctx.brief_extra.extend(extra);
+                            ctx.brief_extra.extend(self.design_context(&ctx.project_id));
+                        }
                     }
                     let outcome = self.run_stage(&ctx, &spec)?;
                     match (review_of, outcome) {
@@ -5014,7 +5195,12 @@ impl Workflows {
                     }
                     let mut graph = cur.graph.clone();
                     let mut design = crate::ux_design::DesignStep::Unchanged;
-                    if stage.id() == "plan" {
+                    let mut outputs = cur.outputs.clone();
+                    if stage.id() == "brief" {
+                        if let Some(id) = &document_id {
+                            split_work_brief(tx, &cur, id, &mut accepted, &mut outputs, &now)?;
+                        }
+                    } else if stage.id() == "plan" {
                         if let Some(id) = &document_id {
                             let plan = require_document(tx, id)?.envelope.body;
                             let request = [
@@ -5033,7 +5219,6 @@ impl Workflows {
                             );
                         }
                     }
-                    let mut outputs = cur.outputs.clone();
                     if design == crate::ux_design::DesignStep::Inserted {
                         // The accepted plan names interface files: an earlier skip no longer holds.
                         outputs.remove(crate::ux_design::STAGE_ID);
@@ -6260,12 +6445,14 @@ impl Workflows {
             answers.push(text);
             manifest.push((InputKind::Answers, "answers:prior-stage-decisions".into()));
         }
-        if let Some(c) =
-            self.stage_clarifications(&wf.workflow_id, "ambiguity", source_generation(wf))?
-        {
-            if let Some(text) = crate::lifecycle::clarifications_text(&c) {
-                answers.push(text);
-                manifest.push((InputKind::Answers, "answers:ambiguity".to_owned()));
+        for stage_id in ["ambiguity", "brief"] {
+            if let Some(c) =
+                self.stage_clarifications(&wf.workflow_id, stage_id, source_generation(wf))?
+            {
+                if let Some(text) = crate::lifecycle::clarifications_text(&c) {
+                    answers.push(text);
+                    manifest.push((InputKind::Answers, format!("answers:{stage_id}")));
+                }
             }
         }
         let approved = self.read(|c| crate::requirements::driver::approved_requirements(c, wf))?;
@@ -6511,11 +6698,18 @@ impl Workflows {
         if !request_lines(&wf.params).is_empty() {
             out.insert(InputKind::Request);
         }
-        let clarified = self
-            .stage_clarifications(&wf.workflow_id, "ambiguity", source_generation(wf))?
-            .as_ref()
-            .and_then(crate::lifecycle::clarifications_text)
-            .is_some();
+        let mut clarified = false;
+        for stage_id in ["ambiguity", "brief"] {
+            if self
+                .stage_clarifications(&wf.workflow_id, stage_id, source_generation(wf))?
+                .as_ref()
+                .and_then(crate::lifecycle::clarifications_text)
+                .is_some()
+            {
+                clarified = true;
+                break;
+            }
+        }
         let approved = self.read(|c| crate::requirements::driver::approved_requirements(c, wf))?;
         let settled = !self
             .read(|c| crate::open_points::settled(c, &wf.workflow_id))?
@@ -7066,28 +7260,72 @@ impl Workflows {
         // pushed or merged. A failure delivers nothing; the run's completion check then holds
         // it as not done for the person.
         let head = change["head"].as_str().unwrap_or_default();
-        let checked = self
-            .read(|c| load_workflow(c, &wf.workflow_id))?
+        let fresh = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+        let mut wf = wf.clone();
+        wf.outputs = fresh.outputs;
+        wf.generation = fresh.generation;
+        wf.status = fresh.status;
+        wf.accepted = fresh.accepted;
+        wf.stage_index = fresh.stage_index;
+        let checked = wf
             .outputs
             .get("premerge_check")
             .is_some_and(|p| p["revision"] == head && p["passed"] == true);
         if !checked {
-            if let Some(result) = self.premerge_check_for(wf, change)? {
+            if let Some(mut result) = self.premerge_check_for(&wf, change)? {
+                let applied = crate::completion::apply_overrides_for(
+                    &wf,
+                    Some(result.revision.as_str()),
+                    None,
+                    &mut result.checks,
+                );
+                let active_overrides = crate::done_gates::active_overrides_for(
+                    &wf,
+                    Some(result.revision.as_str()),
+                    None,
+                );
                 let passed = result.passed();
                 let now = self.now();
+                let mut premerge_output = json!({
+                    "revision": result.revision,
+                    "passed": passed,
+                    "failed_checks": result.failed(),
+                    "verification": result.wire,
+                });
+                let mut event_payload = json!({
+                    "stage_id": "cloud-deliver",
+                    "passed": passed,
+                    "failed_checks": result.failed(),
+                    "verification": result.wire,
+                });
+                if !applied.overridden.is_empty() {
+                    let evidence = crate::done_gates::override_evidence(&active_overrides);
+                    result.local["overrides"] = json!(evidence);
+                    premerge_output["overridden_checks"] = json!(applied.overridden);
+                    premerge_output["overrides"] = json!(evidence);
+                    event_payload["overridden_checks"] = json!(applied.overridden);
+                }
+                if !applied.skipped_due_to_override.is_empty() {
+                    result.local["skipped_due_to_override"] =
+                        json!(applied.skipped_due_to_override);
+                    premerge_output["skipped_due_to_override"] =
+                        json!(applied.skipped_due_to_override);
+                    event_payload["skipped_due_to_override"] =
+                        json!(applied.skipped_due_to_override);
+                }
                 self.tx(|tx| {
                     tx.execute(
                         "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)), updated_at = ?4
                          WHERE workflow_id = ?1 AND generation = ?5",
                         params![
                             wf.workflow_id,
-                            json!({"revision": result.revision, "passed": passed, "failed_checks": result.failed(), "verification": result.wire}).to_string(),
+                            premerge_output.to_string(),
                             result.local.to_string(),
                             now,
                             wf.generation
                         ],
                     )?;
-                    wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", wf, &wf.status, json!({"stage_id": "cloud-deliver", "passed": passed, "failed_checks": result.failed(), "verification": result.wire}))
+                    wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", &wf, &wf.status, event_payload)
                 })?;
                 if !passed {
                     return Ok(false);
@@ -7108,7 +7346,7 @@ impl Workflows {
                 if cancelled() {
                     return Ok(false);
                 }
-                match self.run_effect_for(wf, &stage, action, Some(change), previous.clone())? {
+                match self.run_effect_for(&wf, &stage, action, Some(change), previous.clone())? {
                     Step::Waiting { .. } => {
                         std::thread::sleep(std::time::Duration::from_millis(50))
                     }
@@ -8929,6 +9167,7 @@ impl Workflows {
                             options: vec!["request_revision".into(), "reject".into()],
                             note: &note,
                             task,
+                            draft_document: None,
                         },
                         &now,
                     )?;
@@ -9254,19 +9493,56 @@ impl Workflows {
                 wire: json!({}),
             }),
         };
-        let Some(result) = result else {
+        let Some(mut result) = result else {
             return Ok(None);
         };
+        if let Some(base) = checked_base.as_deref() {
+            result.local["base"] = json!(base);
+        }
+        let applied = crate::completion::apply_overrides_for(
+            wf,
+            Some(result.revision.as_str()),
+            checked_base.as_deref(),
+            &mut result.checks,
+        );
+        let active_overrides = crate::done_gates::active_overrides_for(
+            wf,
+            Some(result.revision.as_str()),
+            checked_base.as_deref(),
+        );
         let now = self.now();
         let stage_id = wf.graph[wf.stage_index].id().to_owned();
         if result.passed() {
+            let mut premerge_output = json!({
+                "revision": result.revision,
+                "base": checked_base,
+                "passed": true,
+                "verification": result.wire,
+            });
+            let mut event_payload = json!({
+                "stage_id": stage_id,
+                "passed": true,
+                "verification": result.wire,
+            });
+            if !applied.overridden.is_empty() {
+                let evidence = crate::done_gates::override_evidence(&active_overrides);
+                result.local["overrides"] = json!(evidence);
+                premerge_output["overridden_checks"] = json!(applied.overridden);
+                premerge_output["overrides"] = json!(evidence);
+                event_payload["overridden_checks"] = json!(applied.overridden);
+            }
+            if !applied.skipped_due_to_override.is_empty() {
+                result.local["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+                premerge_output["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+                event_payload["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+            }
             let recorded = self.tx(|tx| {
                 let changed = tx.execute(
                     "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)), updated_at = ?4
                      WHERE workflow_id = ?1 AND generation = ?5 AND status = 'running'",
                     params![
                         wf.workflow_id,
-                        json!({"revision": result.revision, "base": checked_base, "passed": true, "verification": result.wire}).to_string(),
+                        premerge_output.to_string(),
                         result.local.to_string(),
                         now,
                         wf.generation
@@ -9275,7 +9551,7 @@ impl Workflows {
                 if changed != 1 {
                     return Ok(false);
                 }
-                wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", wf, "running", json!({"stage_id": stage_id, "passed": true, "verification": result.wire}))?;
+                wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", wf, "running", event_payload)?;
                 Ok(true)
             })?;
             if recorded {
@@ -9334,7 +9610,13 @@ impl Workflows {
             }
         };
         let to_fix: Vec<&crate::completion::Check> = result.checks.iter().filter(fixable).collect();
-        if rounds < 1 && effects_started == 0 && !to_fix.is_empty() {
+        // If a person already sent work back for every check in `to_fix`, do not start another
+        // automatic fix round after a generation bump; escalate directly. A newly failing check
+        // (not in the previously sent-back set) still gets its one automatic fix round.
+        let sent_back =
+            self.read(|c| crate::done_gates::person_sent_back_checks(c, &wf.workflow_id))?;
+        let has_new_failure = to_fix.iter().any(|c| !sent_back.contains(&c.id));
+        if rounds < 1 && effects_started == 0 && !to_fix.is_empty() && has_new_failure {
             let fixing: Vec<String> = to_fix.iter().map(|c| c.id.clone()).collect();
             // One automatic fix round, limited to the failed checks: the implement stage gets
             // them as review comments, with the evidence excerpts (kept on this computer).
@@ -9377,12 +9659,26 @@ impl Workflows {
                 state.remove("reviewed_checkout");
                 state.remove("sendback_reason");
             }
+            let mut premerge_output = json!({
+                "revision": result.revision,
+                "base": checked_base,
+                "passed": false,
+                "failed_checks": failed,
+                "verification": result.wire,
+            });
+            if !applied.overridden.is_empty() {
+                let evidence = crate::done_gates::override_evidence(&active_overrides);
+                result.local["overrides"] = json!(evidence);
+                premerge_output["overridden_checks"] = json!(applied.overridden);
+                premerge_output["overrides"] = json!(evidence);
+            }
+            if !applied.skipped_due_to_override.is_empty() {
+                result.local["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+                premerge_output["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+            }
             outputs.insert("fix_rounds".into(), json!(rounds + 1));
             outputs.insert("done_evidence".into(), result.local.clone());
-            outputs.insert(
-                "premerge_check".into(),
-                json!({"revision": result.revision, "base": checked_base, "passed": false, "failed_checks": failed, "verification": result.wire}),
-            );
+            outputs.insert("premerge_check".into(), premerge_output);
             let wake = self.tx(|tx| {
                 let changed = tx.execute(
                     "UPDATE workflows SET outputs = ?2, stage_index = ?3, updated_at = ?6 WHERE workflow_id = ?1
@@ -9417,6 +9713,23 @@ impl Workflows {
             &result.revision[..result.revision.len().min(12)]
         );
         let check = result.as_check(&audit);
+        let mut premerge_output = json!({
+            "revision": result.revision,
+            "base": checked_base,
+            "passed": false,
+            "failed_checks": failed,
+            "verification": result.wire,
+        });
+        if !applied.overridden.is_empty() {
+            let evidence = crate::done_gates::override_evidence(&active_overrides);
+            result.local["overrides"] = json!(evidence);
+            premerge_output["overridden_checks"] = json!(applied.overridden);
+            premerge_output["overrides"] = json!(evidence);
+        }
+        if !applied.skipped_due_to_override.is_empty() {
+            result.local["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+            premerge_output["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
+        }
         let wake = self.tx(|tx| {
             let cur = load_workflow(tx, &wf.workflow_id)?;
             if cur.status != "running" || cur.generation != wf.generation || cur.stage_index != wf.stage_index {
@@ -9427,7 +9740,7 @@ impl Workflows {
                  WHERE workflow_id = ?1",
                 params![
                     wf.workflow_id,
-                    json!({"revision": result.revision, "base": checked_base, "passed": false, "failed_checks": failed, "verification": result.wire}).to_string(),
+                    premerge_output.to_string(),
                     result.local.to_string(),
                     check.to_string(),
                     now

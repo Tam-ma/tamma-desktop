@@ -1,4 +1,4 @@
-//! D4-1 — the closed vocabulary of 17 Typed Work Documents, the immutable envelope, the
+//! D4-1 — the closed vocabulary of 18 Typed Work Documents, the immutable envelope, the
 //! deterministic two-layer validator and the lifecycle state/outcome vocabulary.
 //!
 //! The wire contract is `@tamma/document-contracts` (read-only, shared with Tamma SaaS):
@@ -30,7 +30,7 @@ pub const ENVELOPE_VERSION: u32 = 1;
 
 macro_rules! document_types {
     ($($variant:ident => $wire:literal),+ $(,)?) => {
-        /// The closed 17-member vocabulary. Order is part of the contract.
+        /// The closed 18-member vocabulary. Order is part of the contract.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum DocumentTypeKey { $($variant),+ }
 
@@ -69,10 +69,11 @@ document_types! {
     ThreatModel => "threat-model",
     UxSpec => "ux-spec",
     Prose => "prose",
+    WorkBrief => "work-brief",
 }
 
 /// Pinned registry size; changing it requires a conscious contract update.
-pub const DOCUMENT_TYPE_COUNT: usize = 17;
+pub const DOCUMENT_TYPE_COUNT: usize = 18;
 
 impl DocumentTypeKey {
     /// Case-sensitive parse; unknown keys fail with `DOCUMENT.TYPE.UNKNOWN`.
@@ -170,6 +171,11 @@ impl ValidationReport {
 /// it; [`with_prompt_budget`] does.
 pub const MAX_PROMPT_DOCUMENT_BYTES: usize = 48 * 1024;
 
+/// Largest combined `WorkBrief` body Tamma accepts, in bytes of compact JSON (covering the
+/// bounded plan and test spec at 48 KiB each, optional 32 KiB design brief, plus findings and
+/// ambiguity assessment).
+pub const MAX_WORK_BRIEF_BYTES: usize = 192 * 1024;
+
 /// The violation for a plan or test spec over [`MAX_PROMPT_DOCUMENT_BYTES`], saying what is too
 /// big; `None` for every other document and for one within the bound.
 fn prompt_budget_violation(key: DocumentTypeKey, body: &Value) -> Option<Violation> {
@@ -193,17 +199,56 @@ fn prompt_budget_violation(key: DocumentTypeKey, body: &Value) -> Option<Violati
     })
 }
 
-/// `report` with the prompt budget applied: a valid plan or test spec over
-/// [`MAX_PROMPT_DOCUMENT_BYTES`] becomes invalid. Everything that accepts or validates one goes
-/// through this, so validating and registering agree.
+/// Prompt-budget violations for `key` and `body`: per-document 48 KiB cap for `Plan` and
+/// `TestSpec`, and both per-part 48 KiB caps (`/plan`, `/testSpec`) and the whole-document
+/// [`MAX_WORK_BRIEF_BYTES`] cap for `WorkBrief`.
+fn prompt_budget_violations(key: DocumentTypeKey, body: &Value) -> Vec<Violation> {
+    if key == DocumentTypeKey::WorkBrief {
+        let mut out = Vec::new();
+        for (field, subkey) in [
+            ("plan", DocumentTypeKey::Plan),
+            ("testSpec", DocumentTypeKey::TestSpec),
+        ] {
+            if let Some(part) = body.get(field) {
+                if let Some(v) = prompt_budget_violation(subkey, part) {
+                    out.extend(semantic::prefix_violations(field, vec![v]));
+                }
+            }
+        }
+        let size = body.to_string().len();
+        if size > MAX_WORK_BRIEF_BYTES {
+            out.push(Violation::new(
+                "WORK_BRIEF.TOO_LARGE",
+                String::new(),
+                format!(
+                    "The work brief is {} KiB; a work brief may be at most {} KiB of JSON. Shorten findings, summaries, and descriptions.",
+                    size.div_ceil(1024),
+                    MAX_WORK_BRIEF_BYTES / 1024
+                ),
+                true,
+            ));
+        }
+        return out;
+    }
+    prompt_budget_violation(key, body).into_iter().collect()
+}
+
+/// `report` with the prompt budget applied: a valid plan, test spec, or work brief over its
+/// byte budget becomes invalid. Everything that accepts or validates one goes through this, so
+/// validating and registering agree.
 pub fn with_prompt_budget(
     report: ValidationReport,
     key: DocumentTypeKey,
     body: &Value,
 ) -> ValidationReport {
-    match prompt_budget_violation(key, body).filter(|_| report.ok) {
-        Some(too_large) => ValidationReport::from_violations(vec![too_large]),
-        None => report,
+    if !report.ok {
+        return report;
+    }
+    let too_large = prompt_budget_violations(key, body);
+    if too_large.is_empty() {
+        report
+    } else {
+        ValidationReport::from_violations(too_large)
     }
 }
 
@@ -274,7 +319,7 @@ pub fn validate_envelope(input: &Value, refs: &ReferenceSets) -> ValidationRepor
                 return ValidationReport::from_violations(vec![Violation::new(
                     "SHAPE.INVALID_UNION",
                     "/documentType".into(),
-                    "documentType must be one of the 17 wire keys",
+                    "documentType must be one of the 18 wire keys",
                     true,
                 )])
             }
@@ -283,7 +328,7 @@ pub fn validate_envelope(input: &Value, refs: &ReferenceSets) -> ValidationRepor
             return ValidationReport::from_violations(vec![Violation::new(
                 "SHAPE.INVALID_UNION",
                 "/documentType".into(),
-                "documentType must be one of the 17 wire keys",
+                "documentType must be one of the 18 wire keys",
                 true,
             )])
         }
@@ -309,10 +354,16 @@ pub fn validate_envelope(input: &Value, refs: &ReferenceSets) -> ValidationRepor
         .collect();
     if !unknown.is_empty() {
         unknown.sort_unstable();
+        let mut allowed: Vec<&str> = vec!["documentType", "body"];
+        allowed.extend(fields.iter().map(|f| f.name));
         out.push(Violation::new(
             "SHAPE.UNRECOGNIZED_KEYS",
             String::new(),
-            format!("unrecognized keys: {}", unknown.join(", ")),
+            format!(
+                "unrecognized keys: {} (allowed keys: {})",
+                unknown.join(", "),
+                allowed.join(", ")
+            ),
             true,
         ));
     }
@@ -565,6 +616,7 @@ pub fn prompt_contract(key: DocumentTypeKey) -> String {
         key.name()
     );
     render_shape(schemas::body_shape(key), 1, &mut out);
+    out.push_str(&shape_rules_summary(key));
     out.push_str(
         "Deterministic rules: a body that breaks one is sent back with the code in brackets.\n",
     );
@@ -581,6 +633,152 @@ pub fn prompt_contract(key: DocumentTypeKey) -> String {
         "Example body that passes every check (it shows the shape only; write your own content, since a reply that copies it is sent back as DOCUMENT.EXAMPLE_COPIED):\n{example}\n"
     ));
     out
+}
+
+/// Exact allowed keys, required types, and field/document size limits derived from `key`'s
+/// validator schema so first drafts pass `SHAPE.*` checks without repair turns.
+pub fn shape_rules_summary(key: DocumentTypeKey) -> String {
+    let root = schemas::body_shape(key);
+    let mut allowed_objects: Vec<String> = Vec::new();
+    let mut size_limits: Vec<String> = Vec::new();
+    collect_shape_constraints(root, "root", &mut allowed_objects, &mut size_limits);
+    let mut out = String::from("Strict schema limits (checked before semantic rules):\n");
+    out.push_str(&format!(
+        "- Allowed keys only (SHAPE.UNRECOGNIZED_KEYS; never add unlisted fields such as notes, comments, or extra metadata): {}.\n",
+        allowed_objects.join("; ")
+    ));
+    out.push_str(
+        "- Exact field types & required members (SHAPE.INVALID_TYPE): include every member without `?` using its exact JSON type (never omit required fields, never use `null`, and never use a string where an array, object, number, or boolean is required or vice versa).\n",
+    );
+    if !size_limits.is_empty() {
+        out.push_str(&format!(
+            "- Exact size & length limits (SHAPE.TOO_BIG / SHAPE.TOO_SMALL; character limits count UTF-16 code units): {}.\n",
+            size_limits.join("; ")
+        ));
+    }
+    if matches!(key, DocumentTypeKey::Plan | DocumentTypeKey::TestSpec) {
+        let what = match key {
+            DocumentTypeKey::Plan => "plan",
+            _ => "test spec",
+        };
+        out.push_str(&format!(
+            "- Whole-document JSON size limit: at most {} KiB ({} bytes) of compact JSON for the entire {what}.\n",
+            MAX_PROMPT_DOCUMENT_BYTES / 1024,
+            MAX_PROMPT_DOCUMENT_BYTES
+        ));
+    }
+    out
+}
+
+fn collect_shape_constraints(
+    s: &shape::Shape,
+    path: &str,
+    allowed_objects: &mut Vec<String>,
+    size_limits: &mut Vec<String>,
+) {
+    use shape::Shape;
+    match s {
+        Shape::Obj(fields) => {
+            let keys: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    if f.required {
+                        f.name.to_owned()
+                    } else {
+                        format!("{}?", f.name)
+                    }
+                })
+                .collect();
+            allowed_objects.push(format!("{path}: {{{}}}", keys.join(", ")));
+            for f in fields {
+                let child = if path == "root" {
+                    f.name.to_owned()
+                } else {
+                    format!("{path}.{}", f.name)
+                };
+                collect_shape_constraints(&f.shape, &child, allowed_objects, size_limits);
+            }
+        }
+        Shape::Arr { item, min, max } => {
+            size_limits.push(format!("{path}: {min}..={max} items"));
+            let elem_path = format!("{path}[]");
+            collect_shape_constraints(item, &elem_path, allowed_objects, size_limits);
+        }
+        Shape::Str {
+            min,
+            max,
+            pattern,
+            format,
+        } => {
+            if format.is_none() && *max != usize::MAX {
+                if pattern.is_some() {
+                    size_limits.push(format!("{path}: {min}..={max} chars"));
+                } else {
+                    size_limits.push(format!("{path}: max {max} chars (min {min})"));
+                }
+            }
+        }
+        Shape::Num { min, max, int } => {
+            if min.is_some() || max.is_some() {
+                let kind = if *int { "int" } else { "num" };
+                let lo = min.map(|(m, inc)| format!("{}{m}", if inc { ">=" } else { ">" }));
+                let hi = max.map(|(m, inc)| format!("{}{m}", if inc { "<=" } else { "<" }));
+                let range = match (lo, hi) {
+                    (Some(l), Some(h)) => format!("{l}, {h}"),
+                    (Some(l), None) => l,
+                    (None, Some(h)) => h,
+                    (None, None) => String::new(),
+                };
+                size_limits.push(format!("{path}: {kind}({range})"));
+            }
+        }
+        Shape::Union(opts) => {
+            for opt in opts {
+                collect_shape_constraints(opt, path, allowed_objects, size_limits);
+            }
+        }
+        Shape::Bool | Shape::Enum(_) | Shape::Lit(_) => {}
+    }
+}
+
+/// Exact schema constraint hint for a repair turn at `(code, pointer)`, when `key`'s schema
+/// defines a concrete bound, allowed-key set, or expected type at `pointer`.
+pub fn repair_pointer_hint(key: DocumentTypeKey, code: &str, pointer: &str) -> Option<String> {
+    if matches!(code, "PLAN.TOO_LARGE" | "TEST_SPEC.TOO_LARGE") {
+        return Some(format!(
+            "compact JSON body must be at most {} KiB ({} bytes)",
+            MAX_PROMPT_DOCUMENT_BYTES / 1024,
+            MAX_PROMPT_DOCUMENT_BYTES
+        ));
+    }
+    if !code.starts_with("SHAPE.") {
+        return None;
+    }
+    let node = shape::shape_at(schemas::body_shape(key), pointer)?;
+    match (code, node) {
+        ("SHAPE.UNRECOGNIZED_KEYS", shape::Shape::Obj(fields)) => {
+            let keys: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    if f.required {
+                        f.name.to_owned()
+                    } else {
+                        format!("{}?", f.name)
+                    }
+                })
+                .collect();
+            Some(format!(
+                "allowed keys at `{}`: {} (remove every unlisted key)",
+                if pointer.is_empty() { "/" } else { pointer },
+                keys.join(", ")
+            ))
+        }
+        _ => Some(format!(
+            "expected {} at `{}`",
+            shape::expected_summary(node),
+            if pointer.is_empty() { "/" } else { pointer }
+        )),
+    }
 }
 
 /// The rules for a task graph (`tasks[].id`, `tasks[].dependsOn`), with `prefix`'s codes.
@@ -644,6 +842,8 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
         K::TestSpec => &[
             "Case ids are unique (TEST_SPEC.DUPLICATE_CASE_ID).",
             "Every case's taskId is a task of the plan (TEST_SPEC.UNKNOWN_TASK).",
+            "Never mark an asked item out of scope or not supported (ASKED.ITEM_CONTRADICTED).",
+            "Copy every exact/quoted string from the person's request or acceptance criteria character for character (the exact same spaces, quotes, arrows, and symbols), and assert it strictly in tests with no normalising, trimming, or loose matching (ASKED.EXACT_STRING_CHANGED).",
         ],
         K::AcceptanceCriteria => &[
             "Criterion ids are unique (ACCEPTANCE.DUPLICATE_CRITERION_ID).",
@@ -672,8 +872,18 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
         K::UxSpec => &[
             "Screen ids (UX_SPEC.DUPLICATE_SCREEN_ID), flow ids (UX_SPEC.DUPLICATE_FLOW_ID) and checkableItems ids (UX_SPEC.DUPLICATE_CHECK_ID) are unique.",
             "Every flow step's screenId and every checkableItems screenId is a listed screen (UX_SPEC.UNKNOWN_SCREEN).",
+            "Never mark an asked item out of scope or not supported (ASKED.ITEM_CONTRADICTED).",
+            "Copy every exact/quoted string from the person's request or acceptance criteria character for character (the exact same spaces, quotes, arrows, and symbols) without reformatting (ASKED.EXACT_STRING_CHANGED).",
         ],
         K::Prose => &["body has text, not only whitespace (PROSE.BODY_BLANK)."],
+        K::WorkBrief => &[
+            "findings, ambiguity, plan and testSpec are required objects; ux is required whenever plan.tasks[].files touches frontend files (WORK_BRIEF.UX_MISSING).",
+            "Each part follows the same rules as its standalone document (findings, ambiguity-assessment, plan, test-spec and ux-spec), with pointers prefixed (/findings/..., /ambiguity/..., /plan/..., /testSpec/..., /ux/...).",
+            "Every testSpec.cases[].taskId names a task id in plan.tasks (TEST_SPEC.UNKNOWN_TASK).",
+            "When approved requirements have acceptance criteria, plan.acceptanceTests names a test carrying each criterion id (PLAN.ACCEPTANCE_TEST_MISSING, PLAN.ACCEPTANCE_TEST_UNNAMED, PLAN.UNKNOWN_CRITERION).",
+            "plan delivers every asked item; testSpec and ux keep every asked exact string byte for byte; none calls an asked item out of scope or not supported.",
+            "If ambiguity.recommendation is \"clarify\" or \"escalate\", Tamma opens a clarification card for the person before continuing.",
+        ],
         K::Decomposition | K::Plan => &[],
     };
     let mut rules: Vec<String> = fixed.iter().map(|rule| (*rule).to_owned()).collect();
@@ -684,24 +894,34 @@ fn type_rules(key: DocumentTypeKey) -> Vec<String> {
             rules.extend([
                 "When the approved requirements have acceptance criteria, acceptanceTests has one entry per criterion, {\"criterion\": \"AC-1\", \"test\": \"ac1_…\"}, and each test name carries its criterion's id. That holds for a criterion a command checks too (the whole suite passes, lint passes): name a test for it (`ac9_full_suite_passes`); an entry that names only a command (\"npm test: …\") is sent back (PLAN.ACCEPTANCE_TEST_UNNAMED).".to_owned(),
                 "Every acceptance criterion has an entry: a criterion with none is sent back (PLAN.ACCEPTANCE_TEST_MISSING). Every entry's criterion is an id the approved requirements list, written as they write it (AC-3): an entry for a criterion they do not have is sent back (PLAN.UNKNOWN_CRITERION).".to_owned(),
+                "Deliver every live asked item by naming its id (`ASK-n`) or an acceptance criterion that lists it (ASKED.ITEM_MISSING), and never say an asked item is out of scope, deferred, or not supported: only the person drops an asked item (ASKED.ITEM_CONTRADICTED).".to_owned(),
                 "A revision answers each blocking or major issue of the review that asked for it in addressedComments, with a response starting \"fixed:\" (how the plan changed) or \"out of scope:\" (why the request does not include it) (PLAN.REVIEW_ISSUE_UNADDRESSED).".to_owned(),
                 size_rule("plan", "PLAN.TOO_LARGE"),
             ]);
         }
         K::TestSpec => rules.push(size_rule("test spec", "TEST_SPEC.TOO_LARGE")),
+        K::WorkBrief => {
+            rules.push(size_rule("plan", "PLAN.TOO_LARGE"));
+            rules.push(size_rule("test spec", "TEST_SPEC.TOO_LARGE"));
+            rules.push(format!(
+                "The whole work brief is at most {} KiB of JSON (WORK_BRIEF.TOO_LARGE).",
+                MAX_WORK_BRIEF_BYTES / 1024
+            ));
+        }
         _ => {}
     }
     rules
 }
+
+const TEST_SPEC_EDGE_ADVICE: &str = "Cover each task's edge cases, including items changed by the same operation conflicting with each other: when one operation changes several items at once, add a case where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other).";
 
 /// Guidance for a better document that no check enforces, kept apart from the rules.
 fn type_advice(key: DocumentTypeKey) -> &'static [&'static str] {
     match key {
         // Nothing checks the mark, so it is advice; red and green read it.
         DocumentTypeKey::Plan => &[PLAN_CONSTRAINT_RULE],
-        DocumentTypeKey::TestSpec => &[
-            "Cover each task's edge cases, including items changed by the same operation conflicting with each other: when one operation changes several items at once, add a case where the changed items clash with one another, not only with items it leaves alone (a series move whose moved bookings overlap each other).",
-        ],
+        DocumentTypeKey::TestSpec => &[TEST_SPEC_EDGE_ADVICE],
+        DocumentTypeKey::WorkBrief => &[PLAN_CONSTRAINT_RULE, TEST_SPEC_EDGE_ADVICE],
         _ => &[],
     }
 }
@@ -1079,7 +1299,7 @@ mod tests {
             .collect();
         assert_eq!(
             union,
-            ["matches none of the forms allowed here: {\"description\"} or {\"notApplicable\": true, \"reason\"}; it has the members of {\"description\"}, but description is wrong (expected string)"],
+            ["matches none of the forms allowed here: {\"description\"} or {\"notApplicable\": true, \"reason\"}; it has the members of {\"description\"}, but description is wrong (expected string (got number))"],
             "{:?}",
             report.violations
         );
@@ -1282,9 +1502,11 @@ mod tests {
         let plan = prompt_contract(DocumentTypeKey::Plan);
         assert!(plan.contains(PLAN_CONSTRAINT_RULE), "{plan}");
         assert!(plan.contains("    constraint?: literal "), "{plan}");
+        let work_brief = prompt_contract(DocumentTypeKey::WorkBrief);
+        assert!(work_brief.contains(PLAN_CONSTRAINT_RULE), "{work_brief}");
         for k in DocumentTypeKey::ALL
             .iter()
-            .filter(|k| **k != DocumentTypeKey::Plan)
+            .filter(|k| !matches!(**k, DocumentTypeKey::Plan | DocumentTypeKey::WorkBrief))
         {
             assert!(!prompt_contract(*k).contains(PLAN_CONSTRAINT_RULE), "{k:?}");
         }
@@ -1297,5 +1519,154 @@ mod tests {
             assert_eq!(a, prompt_contract(*k));
             assert!(a.contains(k.wire()));
         }
+    }
+
+    /// Up-front producer contracts for research (findings), plan, and test-spec state every
+    /// validator key, type, size/length limit, and asked-string rule, and repair prompts quote
+    /// exact violation codes, paths, limits, allowed keys, and expected vs received types while
+    /// keeping validators strictly enforced.
+    #[test]
+    fn first_draft_contracts_and_repair_prompts_state_exact_limits_keys_types_and_asked_rules() {
+        use DocumentTypeKey as K;
+
+        let findings_contract = prompt_contract(K::Findings);
+        for expected in [
+            "SHAPE.UNRECOGNIZED_KEYS",
+            "findings[]: {id, rank, title, detail, score, evidenceIds}",
+            "SHAPE.INVALID_TYPE",
+            "SHAPE.TOO_BIG",
+            "summary: max 8000 chars",
+            "findings[].title: max 200 chars",
+            "findings[].detail: max 8000 chars",
+        ] {
+            assert!(
+                findings_contract.contains(expected),
+                "findings contract missing {expected:?}:\n{findings_contract}"
+            );
+        }
+
+        let plan_contract = prompt_contract(K::Plan);
+        for expected in [
+            "SHAPE.UNRECOGNIZED_KEYS",
+            "tasks[]: {id, title, files, testIntent, dependsOn}",
+            "tasks[].testIntent: max 2000 chars",
+            "tasks[].title: max 200 chars",
+            "summary: max 8000 chars",
+            "48 KiB",
+            "ASKED.ITEM_MISSING",
+            "ASKED.ITEM_CONTRADICTED",
+        ] {
+            assert!(
+                plan_contract.contains(expected),
+                "plan contract missing {expected:?}:\n{plan_contract}"
+            );
+        }
+
+        let spec_contract = prompt_contract(K::TestSpec);
+        for expected in [
+            "SHAPE.UNRECOGNIZED_KEYS",
+            "cases[]: {id, taskId, behavior, given?, when?, expected}",
+            "SHAPE.INVALID_TYPE",
+            "cases[].expected: max 2000 chars",
+            "48 KiB",
+            "ASKED.ITEM_CONTRADICTED",
+            "ASKED.EXACT_STRING_CHANGED",
+        ] {
+            assert!(
+                spec_contract.contains(expected),
+                "test-spec contract missing {expected:?}:\n{spec_contract}"
+            );
+        }
+
+        // Strict validators remain enforced and report exact allowed keys, sizes, and types.
+        let mut bad_findings = examples::valid_example(K::Findings);
+        bad_findings["findings"][0]["score_note"] = serde_json::json!("extra");
+        let rep = validate_body(K::Findings, &bad_findings, &ReferenceSets::default());
+        assert!(!rep.ok);
+        let uk = rep
+            .violations
+            .iter()
+            .find(|v| v.code == "SHAPE.UNRECOGNIZED_KEYS")
+            .expect("extra key rejected");
+        assert_eq!(uk.pointer, "/findings/0");
+        assert!(uk.message.contains("score_note"), "{uk:?}");
+        assert!(
+            uk.message
+                .contains("allowed keys: id, rank, title, detail, score, evidenceIds"),
+            "{uk:?}"
+        );
+
+        let mut bad_plan = examples::valid_example(K::Plan);
+        bad_plan["tasks"][0]["testIntent"] = serde_json::json!("x".repeat(2118));
+        let rep = validate_body(K::Plan, &bad_plan, &ReferenceSets::default());
+        assert!(!rep.ok);
+        let big = rep
+            .violations
+            .iter()
+            .find(|v| v.code == "SHAPE.TOO_BIG")
+            .expect("oversized testIntent rejected");
+        assert_eq!(big.pointer, "/tasks/0/testIntent");
+        assert!(
+            big.message.contains("2000") && big.message.contains("2118"),
+            "{big:?}"
+        );
+
+        let mut bad_spec = examples::valid_example(K::TestSpec);
+        bad_spec["cases"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("expected");
+        bad_spec["cases"][0]["behavior"] = serde_json::json!(["not", "a", "string"]);
+        let rep = validate_body(K::TestSpec, &bad_spec, &ReferenceSets::default());
+        assert!(!rep.ok);
+        let missing = rep
+            .violations
+            .iter()
+            .find(|v| v.code == "SHAPE.INVALID_TYPE" && v.pointer == "/cases/0/expected")
+            .expect("missing required field rejected");
+        assert!(
+            missing.message.contains("missing required field")
+                && missing.message.contains("string (len 1..=2000 characters)"),
+            "{missing:?}"
+        );
+        let wrong_type = rep
+            .violations
+            .iter()
+            .find(|v| v.code == "SHAPE.INVALID_TYPE" && v.pointer == "/cases/0/behavior")
+            .expect("wrong type rejected");
+        assert!(
+            wrong_type.message.contains("expected string (got array)"),
+            "{wrong_type:?}"
+        );
+
+        // Repair prompt quotes violation codes, pointers, messages, and exact schema hints.
+        let repair_req: crate::ports::AgentRequest = serde_json::from_value(serde_json::json!({
+            "op_id": "op-repair", "workflow_id": "wf", "project_id": "p", "issue_id": "i",
+            "role": "tester", "action": "write-tests", "document_type": "test-spec",
+            "brief": "Write test spec", "inputs": [], "previous": bad_spec,
+            "violations": rep.violations, "attempt": 1, "round": 0
+        }))
+        .unwrap();
+        let repair_prompt = repair_req.render_prompt();
+        assert!(
+            repair_prompt.contains("Violation SHAPE.INVALID_TYPE at /cases/0/expected"),
+            "{repair_prompt}"
+        );
+        assert!(
+            repair_prompt.contains("expected string (got array)"),
+            "{repair_prompt}"
+        );
+        assert!(
+            repair_prompt.contains("Schema rule: expected string (len 1..=2000 characters)"),
+            "{repair_prompt}"
+        );
+
+        // Non-object union arms (e.g. UxSpec screens[].components[] string alternative) also
+        // surface their length bounds in the up-front contract.
+        let ux_contract = prompt_contract(K::UxSpec);
+        assert!(
+            ux_contract.contains("screens[].components[]: max 2000 chars (min 1)"),
+            "ux-spec contract must include non-object union arm limits:\n{ux_contract}"
+        );
     }
 }

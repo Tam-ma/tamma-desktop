@@ -193,6 +193,10 @@ pub struct AgentRequest {
     /// Matrix-derived factual environment note for this turn's finalized `approval_policy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_facts: Option<String>,
+    /// Accounts (instance ids) to skip on this turn because they already returned an empty or
+    /// non-JSON reply for this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_accounts: Vec<String>,
 }
 
 /// The heading of the closing section that lists a rejected reply's violations (the role
@@ -272,8 +276,9 @@ fn reply_shape_reminder(key: DocumentTypeKey) -> String {
     // A JSON value (string keys, no custom serializer) serialized into memory cannot fail.
     let example =
         serde_json::to_string(examples::prompt_example(key)).expect("a JSON value serializes");
+    let limits = crate::documents::shape_rules_summary(key);
     format!(
-        "\n## Reply shape\nThe reply is one `{}` body with the members and values the contract at the top lists. Any other reply format named in the role guidance does not apply to this step. Shape (write your own content; a copy of this example is sent back):\n{example}\n",
+        "\n## Reply shape\nThe reply is one `{}` body with the members and values the contract at the top lists. Any other reply format named in the role guidance does not apply to this step. Shape (write your own content; a copy of this example is sent back):\n{example}\n{limits}",
         key.wire()
     )
 }
@@ -291,6 +296,10 @@ fn guidance_mapping(key: DocumentTypeKey, guidance: &str) -> Option<&'static str
         K::Plan => (
             &["`kind`", "`testing`"],
             "The guidance above gives field rules for a reply shape of its own; map them onto this body: a task's `description` → `title`; its `testing` → `testIntent`; its `kind` (code, test, docs, infra, design, investigation, chore) has no member here but still decides the work: start `testIntent` with it, and a code task's testIntent names the failing test written first; `files` and `dependsOn` keep their names and rules; the root `files` list is not given.\n",
+        ),
+        K::WorkBrief => (
+            &["`kind`", "`testing`"],
+            "The guidance above gives field rules for a standalone plan reply; wrap your entire reply in the `work-brief` object `{findings, ambiguity, plan, testSpec, ux?}` and apply those task rules inside `plan.tasks`: a task's `description` → `title`; its `testing` → `testIntent`; its `kind` has no member here (start `testIntent` with it, and a code task's testIntent names the failing test written first); `files` and `dependsOn` keep their names and rules; the root `files` list is not given. Bind every `testSpec.cases[].taskId` to a task id in `plan.tasks`, and include `ux` whenever `plan.tasks[].files` touches frontend files.\n",
         ),
         K::TestSpec => (
             &["testCases", "testCode"],
@@ -480,15 +489,23 @@ impl AgentRequest {
                 Some(_) => out.push_str(&format!("\n{KEEP_WHAT_PASSED}")),
                 None => {}
             }
+            out.push_str(
+                "While applying these fixes, keep every field within its exact schema limits (allowed keys, required types, and character/item caps) so fixing one violation does not introduce another.\n",
+            );
             out.push_str(&format!("\n## {REPAIR_HEADING}\n"));
             // A violation can quote the reply (its member names, its text), so each is kept on
             // its own line.
             for v in &self.violations {
+                let hint =
+                    crate::documents::repair_pointer_hint(self.document_type, &v.code, &v.pointer)
+                        .map(|h| format!(" (Schema rule: {})", one_line(&h)))
+                        .unwrap_or_default();
                 out.push_str(&format!(
-                    "Violation {} at {}: {}\n",
+                    "Violation {} at {}: {}{}\n",
                     crate::inputs::escape_closing_tags(&one_line(&v.code)),
                     crate::inputs::escape_closing_tags(&one_line(&v.pointer)),
-                    fenced_inline("tamma-violation-message", &v.message, usize::MAX)
+                    fenced_inline("tamma-violation-message", &v.message, usize::MAX),
+                    hint
                 ));
             }
         }
@@ -531,6 +548,10 @@ pub struct AgentOutput {
     /// suggested model could review, and the review says so.
     #[serde(default)]
     pub reviewer_model_listed: Option<bool>,
+    /// Accounts (instance ids) that failed before or during this turn with empty or unusable
+    /// output (for example, accounts that returned an empty reply inside the hub).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_accounts: Vec<String>,
 }
 
 /// Produces or reviews typed documents.
@@ -549,6 +570,11 @@ pub trait Agent: Send + Sync + Debug {
     fn begin_drive(&self, _workflow: &str) {}
     fn end_drive(&self, _workflow: &str) {}
     fn cancel(&self, _workflow: &str) {}
+    /// Whether at least one eligible account can run `req` right now (honoring
+    /// `req.exclude_accounts`). Defaults to `false` for single-backend test doubles.
+    fn has_eligible_account(&self, _req: &AgentRequest) -> bool {
+        false
+    }
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError>;
 }
 
@@ -689,12 +715,46 @@ impl HubAgent {
     ) -> Self {
         HubAgent { hub, turns }
     }
+
     fn run_owned(
         &self,
         spec: tamma_providers::hub::TurnSpec,
         sub_thread_id: &str,
     ) -> Result<Value, PortError> {
         run_provider_turn(&self.hub, &self.turns, spec, Some(sub_thread_id), &|| false)
+    }
+
+    fn turn_spec(&self, req: &AgentRequest) -> Result<tamma_providers::hub::TurnSpec, PortError> {
+        if req.document_type == DocumentTypeKey::Review && req.review_authors.is_empty() {
+            return Err(PortError::fatal(
+                "Cannot select an independent reviewer because the author account is unknown.",
+            ));
+        }
+        let mut spec = step_turn_spec(json!({
+            "workflow_id": req.workflow_id,
+            "input": req.render_prompt(),
+            "project_id": req.project_id,
+            "role": if req.role.starts_with("reviewer-") { "reviewer" } else { &req.role },
+            "review_authors": req.review_authors,
+            "review_author_models": req.review_author_models,
+            "review_author_reported_models": req.review_author_reported_models,
+            "task_type": req.document_type.wire(),
+            "phase": req.action,
+            "task": format!("{} {} (attempt {})", req.action, req.document_type, req.attempt),
+            "max_output_tokens": 8192,
+            // A workflow step is long work: avoid an account that is nearly used up.
+            "long_task": true,
+        }));
+        spec.stage_id = req.stage_id.clone().or_else(|| {
+            req.sub_thread_id
+                .strip_prefix(&format!("{}:", req.workflow_id))
+                .map(|tag| tag.split(":review:").next().unwrap_or(tag).to_owned())
+        });
+        spec.place.step_id = lifecycle_step(&req.op_id, &req.workflow_id);
+        spec.cwd = req.cwd.clone();
+        spec.approval_policy = req.approval_policy.clone();
+        spec.exclude_accounts = req.exclude_accounts.clone();
+        Ok(spec)
     }
 }
 
@@ -784,36 +844,73 @@ impl Agent for HubAgent {
     fn cancel(&self, workflow: &str) {
         self.turns.cancel_workflow(workflow);
     }
+    fn has_eligible_account(&self, req: &AgentRequest) -> bool {
+        self.turn_spec(req)
+            .is_ok_and(|spec| self.hub.has_eligible_account(&spec))
+    }
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
-        if req.document_type == DocumentTypeKey::Review && req.review_authors.is_empty() {
-            return Err(PortError::fatal(
-                "Cannot select an independent reviewer because the author account is unknown.",
-            ));
+        let mut spec = self.turn_spec(req)?;
+        spec.approval_policy.workflow_step = true;
+        let stopping = |e: PortError| {
+            if self.turns.is_stopping() {
+                PortError {
+                    reason: Some(DAEMON_STOPPING.into()),
+                    retryable: false,
+                    ..e
+                }
+            } else {
+                e
+            }
+        };
+        let v = self
+            .turns
+            .run_owned_unless(&self.hub, spec, Some(&req.sub_thread_id), None, &|| false)
+            .map_err(|e| PortError {
+                reason: e
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["reason"].as_str())
+                    .map(str::to_owned),
+                ..PortError::retryable(e.message)
+            })
+            .map_err(stopping)?;
+        let failed_accounts: Vec<String> = v["attempts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["outcome"] == "failed")
+            .filter_map(|a| a["instance_id"].as_str().map(str::to_owned))
+            .collect();
+        if v["status"] != "completed" {
+            let outcome_unknown =
+                v["reconcile_required"] == true || v["error"]["outcome_uncertain"] == true;
+            let all_empty_replies = v["status"] == "failed"
+                && !outcome_unknown
+                && v["attempts"].as_array().is_some_and(|list| {
+                    !list.is_empty()
+                        && list
+                            .iter()
+                            .all(|a| a["outcome"] == "failed" && a["empty_reply"] == true)
+                });
+            if all_empty_replies {
+                return Ok(AgentOutput {
+                    account_label: None,
+                    provider: None,
+                    body: None,
+                    raw: String::new(),
+                    provider_instance_id: failed_accounts.last().cloned(),
+                    native_thread_id: None,
+                    output_tokens: 0,
+                    models: TurnModels::default(),
+                    reviewer_independence: None,
+                    reviewer_independence_basis: None,
+                    reviewer_independence_failed: false,
+                    reviewer_model_listed: None,
+                    failed_accounts,
+                });
+            }
+            return Err(stopping(crate::engine::provider_failure(&v)));
         }
-        let mut spec = step_turn_spec(json!({
-            "workflow_id": req.workflow_id,
-            "input": req.render_prompt(),
-            "project_id": req.project_id,
-            "role": if req.role.starts_with("reviewer-") { "reviewer" } else { &req.role },
-            "review_authors": req.review_authors,
-            "review_author_models": req.review_author_models,
-            "review_author_reported_models": req.review_author_reported_models,
-            "task_type": req.document_type.wire(),
-            "phase": req.action,
-            "task": format!("{} {} (attempt {})", req.action, req.document_type, req.attempt),
-            "max_output_tokens": 8192,
-            // A workflow step is long work: avoid an account that is nearly used up.
-            "long_task": true,
-        }));
-        spec.stage_id = req.stage_id.clone().or_else(|| {
-            req.sub_thread_id
-                .strip_prefix(&format!("{}:", req.workflow_id))
-                .map(|tag| tag.split(":review:").next().unwrap_or(tag).to_owned())
-        });
-        spec.place.step_id = lifecycle_step(&req.op_id, &req.workflow_id);
-        spec.cwd = req.cwd.clone();
-        spec.approval_policy = req.approval_policy.clone();
-        let v = self.run_owned(spec, &req.sub_thread_id)?;
         let raw = v["output"].as_str().unwrap_or_default().to_owned();
         let identity = v["selected"]["instance_id"]
             .as_str()
@@ -835,6 +932,7 @@ impl Agent for HubAgent {
                 .map(str::to_owned),
             reviewer_independence_failed: v["reviewer_independence_failed"] == true,
             reviewer_model_listed: v["reviewer_model_listed"].as_bool(),
+            failed_accounts,
         })
     }
 }
@@ -1001,6 +1099,8 @@ pub struct ScriptedAgent {
     /// The account and model each document type's turns run on (default `scripted` /
     /// `scripted-model`).
     routes: Mutex<HashMap<DocumentTypeKey, (String, String)>>,
+    /// Ranked fallback accounts for tests exercising account failover (`exclude_accounts`).
+    ranked_routes: Mutex<HashMap<DocumentTypeKey, Vec<(String, String)>>>,
     queues: Mutex<HashMap<DocumentTypeKey, VecDeque<Scripted>>>,
     calls: Mutex<Vec<AgentRequest>>,
     reviewer_independence: Mutex<Option<String>>,
@@ -1031,6 +1131,18 @@ impl ScriptedAgent {
     /// Runs `key`'s turns on `instance_id` and `model`.
     pub fn set_route(&self, key: DocumentTypeKey, instance_id: &str, model: &str) {
         lock(&self.routes).insert(key, (instance_id.to_owned(), model.to_owned()));
+    }
+
+    /// Configures a ranked list of `(instance_id, model)` accounts for `key` so tests can
+    /// exercise failover when `exclude_accounts` skips an account that returned empty/non-JSON.
+    pub fn set_ranked_routes(&self, key: DocumentTypeKey, routes: &[(&str, &str)]) {
+        lock(&self.ranked_routes).insert(
+            key,
+            routes
+                .iter()
+                .map(|(id, m)| ((*id).to_owned(), (*m).to_owned()))
+                .collect(),
+        );
     }
 
     pub fn push_body(&self, key: DocumentTypeKey, body: Value) {
@@ -1141,6 +1253,21 @@ impl ScriptedAgent {
                     body["acceptanceTests"] = json!(planned);
                 }
             }
+            DocumentTypeKey::WorkBrief => {
+                let planned: Vec<Value> = req
+                    .inputs
+                    .iter()
+                    .filter(|i| i.document_type == DocumentTypeKey::AcceptanceCriteria)
+                    .filter_map(|i| i.body.as_str())
+                    .flat_map(crate::done_gates::acceptance_criteria)
+                    .map(|c| {
+                        json!({"criterion": c.id, "test": format!("{}_is_met", crate::done_gates::criterion_test_prefix(&c.id))})
+                    })
+                    .collect();
+                if !planned.is_empty() {
+                    body["plan"]["acceptanceTests"] = json!(planned);
+                }
+            }
             _ => {}
         }
         body
@@ -1151,11 +1278,32 @@ impl Agent for ScriptedAgent {
     fn ready(&self, _project_id: &str, _routing_roles: &[&str]) -> crate::Result<()> {
         lock(&self.not_ready).clone().map_or(Ok(()), Err)
     }
+    fn has_eligible_account(&self, req: &AgentRequest) -> bool {
+        lock(&self.ranked_routes)
+            .get(&req.document_type)
+            .is_some_and(|list| {
+                list.iter().any(|(id, _)| {
+                    !req.exclude_accounts
+                        .iter()
+                        .any(|ex| ex.eq_ignore_ascii_case(id))
+                })
+            })
+    }
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
         lock(&self.calls).push(req.clone());
-        let route = lock(&self.routes)
+        let route = lock(&self.ranked_routes)
             .get(&req.document_type)
-            .cloned()
+            .and_then(|list| {
+                list.iter()
+                    .find(|(id, _)| {
+                        !req.exclude_accounts
+                            .iter()
+                            .any(|ex| ex.eq_ignore_ascii_case(id))
+                    })
+                    .or_else(|| list.first())
+                    .cloned()
+            })
+            .or_else(|| lock(&self.routes).get(&req.document_type).cloned())
             .unwrap_or_else(|| ("scripted".into(), "scripted-model".into()));
         let next = lock(&self.queues)
             .get_mut(&req.document_type)
@@ -1213,6 +1361,7 @@ impl Agent for ScriptedAgent {
             } else {
                 *lock(&self.reviewer_model_listed)
             },
+            failed_accounts: Vec::new(),
         })
     }
 }
@@ -3021,6 +3170,7 @@ mod tests {
             role_prompt: Some(role_prompt.into()),
             may_ask_person: false,
             env_facts: None,
+            exclude_accounts: Vec::new(),
         };
         let prompt = request.render_prompt();
         // The guidance comes first, without its example, and keeps the rule after it.
@@ -3112,6 +3262,7 @@ mod tests {
             role_prompt: None,
             may_ask_person: false,
             env_facts: None,
+            exclude_accounts: Vec::new(),
         };
         let prompt = request.render_prompt();
         assert!(prompt.contains("LAST_ANSWER"), "the subject is not cut");
@@ -3162,6 +3313,7 @@ mod tests {
             role_prompt: None,
             may_ask_person: false,
             env_facts: None,
+            exclude_accounts: Vec::new(),
         };
         let prompt = request.render_prompt();
         assert!(prompt.contains("LAST_TASK"), "the plan is not cut");
@@ -3211,6 +3363,7 @@ mod tests {
             role_prompt: None,
             may_ask_person: false,
             env_facts: None,
+            exclude_accounts: Vec::new(),
         };
         let prompt = request.render_prompt();
         assert!(prompt.contains(tail), "the requirements are never cut");
@@ -3579,6 +3732,7 @@ mod tests {
             role_prompt: None,
             may_ask_person: false,
             env_facts: None,
+            exclude_accounts: Vec::new(),
         }
     }
 
@@ -4116,6 +4270,7 @@ mod tests {
                     role_prompt: None,
                     may_ask_person: false,
                     env_facts: None,
+                    exclude_accounts: Vec::new(),
                 }
                 .render_prompt();
                 let heading_at = prompt.rfind(REPAIR_HEADING).unwrap();

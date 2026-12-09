@@ -98,6 +98,7 @@ const ACTIVITY_TYPES: &[&str] = &[
     "PROVIDER.QUOTA.RECOVERED",
     "COST.TURN.RECORDED",
     "WORKFLOW.COMPLETION.CHECKED",
+    "WORKFLOW.COMPLETION.OVERRIDDEN",
     "ORC.BUILTIN_TOOL.COMPLETED",
     "ORC.TRIGGER.RECEIVED",
     "ORC.TRIGGER.INTERRUPTED",
@@ -608,6 +609,7 @@ fn stage_label(stage: &str) -> String {
         .filter(|(_, suffix)| suffix.bytes().all(|b| b.is_ascii_digit()))
         .map_or(stage, |(base, _)| base);
     match base {
+        "brief" => "Work brief".into(),
         "research" => "Research".into(),
         "ambiguity" => "Clarity check".into(),
         "plan" => "Plan".into(),
@@ -624,6 +626,7 @@ fn stage_label(stage: &str) -> String {
 
 fn agent_id_for_stage(stage: &str) -> &'static str {
     match stage {
+        "brief" => "planner",
         "research" => "researcher",
         "ambiguity" => "analyst",
         "plan" => "planner",
@@ -1909,6 +1912,29 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             completion.done_stamp = done;
             completion.tamma_decided = true;
             completion
+        }
+        "WORKFLOW.COMPLETION.OVERRIDDEN" => {
+            let checks: Vec<&str> = p
+                .get("overridden_checks")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let detail = if checks.is_empty() {
+                None
+            } else {
+                Some(format!("Overrode: {}", checks.join(", ")))
+            };
+            item(
+                event,
+                project,
+                run,
+                None,
+                ActivityCategory::Completion,
+                "You accepted the run as is",
+                detail,
+            )
         }
         // Tamma's own built-in tool calls already show as `ORC.TOOL.*`; this adds the calls
         // agents and the person make. Only the tool's name and who called it are shown.
@@ -3316,6 +3342,10 @@ mod tests {
             case(
                 "WORKFLOW.COMPLETION.CHECKED",
                 json!({"verdict": "all_done", "checks": [{"id": "tests", "ok": true}], "summary": "private summary"}),
+            ),
+            case(
+                "WORKFLOW.COMPLETION.OVERRIDDEN",
+                json!({"workflow_id": "wf-1", "overridden_checks": ["exact_strings"], "principal": "local-uid:501", "note": "private note"}),
             ),
             case(
                 "ORC.BUILTIN_TOOL.COMPLETED",

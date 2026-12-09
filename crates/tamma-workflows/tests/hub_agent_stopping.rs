@@ -132,6 +132,7 @@ fn request() -> AgentRequest {
         role_prompt: None,
         may_ask_person: true,
         env_facts: None,
+        exclude_accounts: Vec::new(),
     }
 }
 

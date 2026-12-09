@@ -336,6 +336,8 @@ export interface RunCompletionItem {
   readyToMerge?: ReadyToMerge | null;
   /** The run moved on after this check (it resumed, started again or ended), so its next step no longer waits on the person. */
   closed?: boolean;
+  /** Check ids explicitly overridden by a person ("Accept as is"). */
+  overriddenChecks?: string[];
   at: number;
 }
 
@@ -561,6 +563,8 @@ export interface LawhDecision {
   /** Workflow task subject kind (e.g. `"requirements"`, `"document"`, `"not_done"`). */
   subjectKind?: string;
   notDone?: boolean;
+  /** True when the not-done card offers "Accept as is" to override failing checks. */
+  notDoneAcceptAsIs?: boolean;
   /** A not-done run's failing checks and the work each found open, by name (task inbox only). */
   notDoneOpen?: import("../workflows/not-done").NotDoneOpenWork[];
   /** Workflow task revision for `task.respond` compare-and-swap. */

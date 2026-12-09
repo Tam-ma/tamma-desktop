@@ -170,7 +170,7 @@ impl Run {
     fn task(&self) -> Value {
         let task = pending_task(&self.wf, &self.work);
         assert_eq!(task["reason"], "ValidationExhausted", "{task}");
-        assert_eq!(task["title"], "TestSpec needs your input", "{task}");
+        assert_eq!(task["title"], "Test plan needs your input", "{task}");
         task
     }
 
@@ -230,6 +230,33 @@ fn approve_and_continue_accepts_the_kept_test_spec_and_moves_on() {
     );
     let evidence = &task["subject"]["evidence"];
     assert_eq!(evidence["can_accept"], true, "{task}");
+    // #690: plain-language summary & open issues on escalation cards (no raw stage_id or
+    // agent-repair directives in the main prompt; raw validator details stay in `violations`).
+    let summary = task["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with("The test plan stage could not produce a test plan"),
+        "expected plain-language summary, got: {summary}"
+    );
+    assert!(
+        !summary.contains("test_spec") && !summary.contains("TestSpec"),
+        "summary must not leak raw internal names: {summary}"
+    );
+    let plain_issues = evidence["plain_issues"]
+        .as_array()
+        .expect("evidence carries plain_issues");
+    assert!(!plain_issues.is_empty(), "{evidence}");
+    let first_issue = plain_issues[0].as_str().unwrap();
+    assert!(
+        first_issue.contains("Sort A→Z")
+            && !first_issue.contains("character for character")
+            && !first_issue.contains("Write it exactly as given")
+            && !first_issue.contains("no normalising"),
+        "plain_issues must translate raw agent-repair text: {first_issue}"
+    );
+    assert!(
+        evidence["violations"][0]["code"] == asked::EXACT_CHANGED,
+        "raw violations stay preserved for Details: {evidence}"
+    );
     let kept = evidence["acceptable_document_id"]
         .as_str()
         .unwrap()

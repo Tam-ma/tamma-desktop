@@ -2254,8 +2254,8 @@ fn put<T: serde::Serialize>(m: &mut Map<String, Value>, key: &str, v: Option<T>)
     }
 }
 
-/// The 17 typed document kinds (`@tamma/document-contracts` registry).
-pub const DOCUMENT_TYPES: [&str; 17] = [
+/// The 18 typed document kinds (`@tamma/document-contracts` registry + local `work-brief`).
+pub const DOCUMENT_TYPES: [&str; 18] = [
     "findings",
     "ambiguity-assessment",
     "clarification",
@@ -2273,6 +2273,7 @@ pub const DOCUMENT_TYPES: [&str; 17] = [
     "threat-model",
     "ux-spec",
     "prose",
+    "work-brief",
 ];
 
 const CONNECTOR_KINDS: [&str; 6] = [
@@ -2292,7 +2293,7 @@ fn document_type(v: &str) -> Result<String, CommandError> {
     let t = v.trim();
     if !DOCUMENT_TYPES.contains(&t) {
         return Err(bad(
-            "document_type must be one of the 17 typed document kinds",
+            "document_type must be one of the 18 typed document kinds",
         ));
     }
     Ok(t.to_owned())
@@ -6211,7 +6212,7 @@ mod tests {
             "never implicitly confirmed"
         );
         assert!(params["command_id"].as_str().is_some_and(|s| !s.is_empty()));
-        assert_eq!(DOCUMENT_TYPES.len(), 17);
+        assert_eq!(DOCUMENT_TYPES.len(), 18);
     }
 
     #[test]

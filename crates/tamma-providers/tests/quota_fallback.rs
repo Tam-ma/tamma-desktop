@@ -2162,3 +2162,185 @@ fn a_coding_turn_that_spent_tokens_and_wrote_nothing_fails() {
     assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
     assert_eq!(rig.turns("b"), 0);
 }
+
+/// A read-only review that emitted tool activity (for example, a read-only call or a denied tool
+/// call on Antigravity ACP) and still returned empty text must fail over to the next eligible
+/// reviewer rather than completing with an empty reply.
+#[test]
+fn a_read_only_review_with_tool_activity_and_empty_reply_fails_over() {
+    let rig = Rig::with("openaiApi");
+    review_chain(&rig);
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": "",
+            "tool_activity": true,
+            "usage": {"input_tokens": 39340, "output_tokens": 812, "reasoning_tokens": 489}
+        }))
+        .unwrap(),
+    );
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r = rig
+        .hub
+        .run_turn_streaming(review_spec("wf-review-tool-empty", false), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!((rig.turns("a"), rig.turns("b")), (1, 1));
+    assert_eq!(
+        r["attempts"][0]["error"]["message"], "provider completed with an empty reply",
+        "{r}"
+    );
+}
+
+/// `TurnSpec::exclude_accounts` skips accounts that previously returned empty or non-JSON output
+/// and selects the next eligible account in the ranking; `has_eligible_account` mirrors that check.
+#[test]
+fn exclude_accounts_skips_broken_account_and_reports_remaining_eligibility() {
+    let rig = Rig::with("openaiApi");
+    review_chain(&rig);
+
+    let mut turn_spec = review_spec("wf-exclude", false);
+    assert!(rig.hub.has_eligible_account(&turn_spec));
+
+    turn_spec.exclude_accounts = vec!["a".into()];
+    assert!(rig.hub.has_eligible_account(&turn_spec));
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r = rig
+        .hub
+        .run_turn_streaming(turn_spec.clone(), &exec)
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "b", "{r}");
+    assert_eq!((rig.turns("a"), rig.turns("b")), (0, 1));
+
+    turn_spec.exclude_accounts = vec!["a".into(), "b".into()];
+    assert!(!rig.hub.has_eligible_account(&turn_spec));
+}
+
+/// Governance suspensions (`AskBeforeSwitch` -> `approval_required`, `PinNeverSwitch` ->
+/// `pinned_never_switch`) must NOT be suppressed by `all_empty_replies` when the current account
+/// returns an empty reply and switching requires approval or is pinned.
+#[test]
+fn empty_reply_does_not_suppress_governance_suspensions() {
+    for (mode, expected_reason) in [
+        ("ask_before_switch", "approval_required"),
+        ("pin_never_switch", "pinned_never_switch"),
+    ] {
+        let rig = Rig::with("openaiApi");
+        rig.hub
+            .set_chain(spec(json!({"chain": {
+                "id": "review-gov",
+                "scope": {"role": "reviewer"},
+                "entries": [
+                    {"instance_id": "a", "model": "m"},
+                    {"instance_id": "b", "model": "m"},
+                ],
+                "policy": {"mode": mode},
+            }})))
+            .unwrap();
+        // Establish route on `a` first so the next turn is a governed switch off `a`.
+        let wf_id = format!("wf-gov-{mode}");
+        let ok = rig.hub.run_turn(review_spec(&wf_id, false)).unwrap();
+        assert_eq!(ok["status"], "completed", "{mode}: {ok}");
+        assert_eq!(ok["selected"]["instance_id"], "a", "{mode}: {ok}");
+
+        // Now `a` returns an empty reply on a read-only review: the hub must preserve the
+        // governance suspension instead of collapsing it into a plain failed turn.
+        rig.factory
+            .account("a")
+            .next_turn(serde_json::from_value(json!({"output": ""})).unwrap());
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        let r = rig
+            .hub
+            .run_turn_streaming(review_spec(&wf_id, false), &exec)
+            .unwrap();
+        assert_eq!(r["status"], "suspended", "{mode}: {r}");
+        assert_eq!(r["suspension"]["reason"], expected_reason, "{mode}: {r}");
+        assert_eq!(rig.turns("b"), 0, "{mode}: must not auto-switch to b");
+    }
+}
+
+/// Under `SwitchMode::AutoWithinTier`, `has_eligible_account` must evaluate `SwitchContext`
+/// against the current route's tier so a Tier 2 account is not falsely reported eligible when
+/// `episode()` would reject it with `TierIncompatible`.
+#[test]
+fn has_eligible_account_respects_auto_within_tier_from_current_route() {
+    let rig = Rig::with("openaiApi");
+    rig.hub
+        .set_chain(spec(json!({
+            "tiers": [
+                {"id": "tier-1", "models": ["m"]},
+                {"id": "tier-2", "models": ["m"]},
+            ],
+            "chain": {
+                "id": "tiered-review",
+                "scope": {"role": "reviewer"},
+                "entries": [
+                    {"instance_id": "a", "model": "m", "tier": "tier-1"},
+                    {"instance_id": "b", "model": "m", "tier": "tier-2"},
+                ],
+                "policy": {"mode": "auto_within_tier"},
+            }
+        })))
+        .unwrap();
+    let wf_id = "wf-tier-check";
+    let ok = rig.hub.run_turn(review_spec(wf_id, false)).unwrap();
+    assert_eq!(ok["status"], "completed", "{ok}");
+    assert_eq!(ok["selected"]["instance_id"], "a", "{ok}");
+
+    // Excluding `a` leaves only `b` (tier-2), which is incompatible with current `a` (tier-1).
+    let mut probe = review_spec(wf_id, false);
+    probe.exclude_accounts = vec!["a".into()];
+    assert!(
+        !rig.hub.has_eligible_account(&probe),
+        "tier-2 account must not be reported eligible under AutoWithinTier when current is tier-1"
+    );
+}
+
+/// When `spec.exclude_accounts` excludes an earlier reviewer and the remaining reviewer fails
+/// with a real provider error, `no_reviewer_left` still returns a failed turn (not a suspension);
+/// and when one reviewer fails with a real provider error while another returns an empty reply,
+/// only the empty-reply attempt is marked `empty_reply: true`.
+#[test]
+fn no_reviewer_left_handles_caller_exclude_accounts_and_mixed_empty_reply_attempts() {
+    // Case 1: caller excluded `a`, remaining `b` fails with Unknown -> failed turn ("No reviewer is left").
+    let rig = Rig::with("openaiApi");
+    review_chain(&rig);
+    rig.factory.account("b").fail_next_turn(ProviderError::new(
+        ErrorKind::Unknown,
+        "Model is unavailable.",
+    ));
+    let mut turn_spec = review_spec("wf-excl-fail", false);
+    turn_spec.exclude_accounts = vec!["a".into()];
+    let r = rig.hub.run_turn(turn_spec).unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("No reviewer is left"),
+        "{r}"
+    );
+    assert!(r["attempts"][0].get("empty_reply").is_none(), "{r}");
+
+    // Case 2: mixed failures (`a`: Model is unavailable, `b`: empty reply) -> failed turn where
+    // only `b` carries `empty_reply: true` so callers do not misclassify it as all-empty-replies.
+    let rig2 = Rig::with("openaiApi");
+    review_chain(&rig2);
+    rig2.factory.account("a").fail_next_turn(ProviderError::new(
+        ErrorKind::Unknown,
+        "Model is unavailable.",
+    ));
+    rig2.factory
+        .account("b")
+        .next_turn(serde_json::from_value(json!({"output": ""})).unwrap());
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let r2 = rig2
+        .hub
+        .run_turn_streaming(review_spec("wf-mixed-fail", false), &exec)
+        .unwrap();
+    assert_eq!(r2["status"], "failed", "{r2}");
+    assert_eq!(r2["attempts"].as_array().map(Vec::len), Some(2), "{r2}");
+    assert!(r2["attempts"][0].get("empty_reply").is_none(), "{r2}");
+    assert_eq!(r2["attempts"][1]["empty_reply"], true, "{r2}");
+}

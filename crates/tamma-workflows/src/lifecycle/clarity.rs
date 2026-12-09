@@ -78,6 +78,7 @@ pub(super) fn assess(engine: &dyn DecisionEngine, ctx: &StageCtx) -> Option<Agen
         reviewer_independence_basis: None,
         reviewer_independence_failed: false,
         reviewer_model_listed: None,
+        failed_accounts: Vec::new(),
     })
 }
 

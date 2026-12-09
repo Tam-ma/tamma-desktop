@@ -492,6 +492,50 @@ fn task_answers(t: &Value) -> Vec<ApprovalAnswer> {
     .collect()
 }
 
+/// The card's label and recommendation for each answer this client can send, in the card's order.
+fn answer_options(t: &Value, answers: &[ApprovalAnswer]) -> Value {
+    use ApprovalAnswer::{Allow, Deny, Revise};
+    let options = tamma_workflows::tasks::offered_options(t);
+    json!(options
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| {
+            let answer = match o["id"].as_str()? {
+                "accept" => Allow,
+                "request_revision" => Revise,
+                "reject" => Deny,
+                _ => return None,
+            };
+            answers.contains(&answer).then(|| {
+                json!({
+                    "answer": answer.as_str(),
+                    "label": o["label"],
+                    "recommended": o["recommended"] == true,
+                })
+            })
+        })
+        .collect::<Vec<_>>())
+}
+
+/// One table cell for a card's options: `allow: Confirm and re-check (recommended) | revise: Check again`.
+fn labelled(options: &[Value]) -> String {
+    options
+        .iter()
+        .map(|o| {
+            let answer = o["answer"].as_str().unwrap_or_default();
+            let label = o["label"].as_str().unwrap_or_default();
+            let mark = if o["recommended"] == true {
+                " (recommended)"
+            } else {
+                ""
+            };
+            format!("{answer}: {label}{mark}")
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 fn answer_names(answers: &[ApprovalAnswer]) -> Value {
     json!(answers.iter().map(|a| a.as_str()).collect::<Vec<_>>())
 }
@@ -560,7 +604,16 @@ async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError
         if review_escalation(&t) {
             row["card"] = json!(REVIEW_ESCALATION_CARD);
         }
-        row["answers"] = answer_names(&task_answers(&t));
+        let answers = task_answers(&t);
+        row["answers"] = answer_names(&answers);
+        // What each answer means on Desktop's card, and which one it recommends: the answer
+        // names alone do not say that `allow` on a not-done card confirms a run command.
+        row["options"] = answer_options(&t, &answers);
+        // A drop card quotes what the person asked and why it would be left out: the person
+        // cannot choose Keep or Drop from the title alone.
+        if kind == tamma_workflows::asked::TASK_KIND {
+            row["summary"] = t["summary"].clone();
+        }
         // A test command card: the commands found in the project, as text to answer with
         // (`answer <id> allow -m "<command>"`). Shown on this computer only.
         if kind == tamma_workflows::test_command::KIND {
@@ -631,6 +684,11 @@ async fn approvals(ctx: &Ctx, action: &UnattendedApprovalsAction) -> Result<Outc
                 .map(|w| {
                     let mut r = w.clone();
                     r["answers"] = json!(listed_answers(w).join("|"));
+                    // With the card's labels when it has them:
+                    // `allow: Confirm and re-check (recommended) | revise: Check again`.
+                    if let Some(options) = w["options"].as_array().filter(|o| !o.is_empty()) {
+                        r["answers"] = json!(labelled(options));
+                    }
                     r
                 })
                 .collect();
@@ -1069,6 +1127,40 @@ mod tests {
     }
 
     #[test]
+    fn a_not_done_card_lists_what_each_answer_does_and_which_is_recommended() {
+        // A run command that needs the person's confirmation: `allow` confirms it. Without
+        // the labels a kit answered `revise` each time, and no code change can confirm it.
+        let t = json!({"kind": "escalation", "reason": "not done",
+                       "subject": {"kind": "not_done", "failed_checks": ["run_command"],
+                                   "needs_confirmation": true, "retry_recommended": true}});
+        let options = answer_options(&t, &task_answers(&t));
+        assert_eq!(
+            options,
+            json!([
+                {"answer": "allow", "label": "Confirm and re-check", "recommended": true},
+                {"answer": "revise", "label": "Check again", "recommended": false},
+                {"answer": "deny", "label": "Stop run", "recommended": false},
+            ])
+        );
+        assert_eq!(
+            labelled(options.as_array().unwrap()),
+            "allow: Confirm and re-check (recommended) | revise: Check again | deny: Stop run"
+        );
+        // An answer this client cannot send is not listed: a review escalation takes no allow.
+        let review = json!({"kind": "escalation", "reason": "RoundsExhausted",
+                            "subject": {"kind": "stage", "id": "implement", "review_rounds": 2}});
+        let listed = answer_options(&review, &task_answers(&review));
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|o| o["answer"] != "allow"),
+            "{listed}"
+        );
+    }
+
+    #[test]
     fn review_escalation_cards_take_revise_or_deny() {
         let task = json!({"kind": "escalation", "reason": "RoundsExhausted",
                           "summary": "Review: overflow. Request another fix round, or reject to stop this work.",
@@ -1106,9 +1198,6 @@ mod tests {
             // A document that ran out of repairs without a well-formed draft.
             json!({"kind": "escalation", "reason": "ValidationExhausted",
                    "subject": {"kind": "lifecycle", "id": "run-1", "evidence": {"can_accept": false}}}),
-            // A run that is not done, with nothing to confirm.
-            json!({"kind": "escalation", "reason": "not done",
-                   "subject": {"kind": "not_done", "needs_confirmation": false, "confirm_completion": false}}),
         ];
         for t in cannot {
             assert_eq!(answers(&t), json!(["revise", "deny"]), "{t}");
@@ -1123,6 +1212,9 @@ mod tests {
                    "subject": {"kind": "lifecycle", "id": "run-1", "evidence": {"can_accept": true}}}),
             json!({"kind": "escalation", "reason": "NeedsPerson", "subject": {"kind": "lifecycle", "id": "run-1"}}),
             json!({"kind": "escalation", "reason": "RoundsExhausted", "subject": {"kind": "lifecycle", "id": "run-1"}}),
+            // A not-done card offers "Accept as is" (or Confirm and re-check / Confirm completion).
+            json!({"kind": "escalation", "reason": "not done",
+                   "subject": {"kind": "not_done", "needs_confirmation": false, "confirm_completion": false}}),
             json!({"kind": "escalation", "reason": "not done",
                    "subject": {"kind": "not_done", "needs_confirmation": true}}),
             json!({"kind": "escalation", "reason": "not done",

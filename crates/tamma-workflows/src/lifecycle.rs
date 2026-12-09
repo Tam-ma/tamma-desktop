@@ -255,6 +255,11 @@ struct RunContext {
     /// policy read, next to the document's own acceptance action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settle_accept: Option<String>,
+    /// Accounts (instance ids) that returned an empty or non-JSON reply (`OUTPUT.NOT_JSON`)
+    /// in this stage run, so retries and user-requested revisions fail over to the next
+    /// eligible account instead of repeating the broken one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    failed_output_accounts: Vec<String>,
 }
 
 fn is_person_note(note: &str) -> bool {
@@ -291,6 +296,18 @@ impl RunContext {
         }
         self.person_decisions
             .push(format!("{}{answer}", crate::ports::PERSON_ANSWERED));
+    }
+
+    fn record_failed_output_account(&mut self, id: &str) {
+        let trimmed = id.trim();
+        if !trimmed.is_empty()
+            && !self
+                .failed_output_accounts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            self.failed_output_accounts.push(trimmed.to_owned());
+        }
     }
 }
 
@@ -541,6 +558,7 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
         "not_json": output.body.is_none().then(|| crate::ports::json_reply_problem(&output.raw)),
         "not_json_reply": not_json_reply.as_ref().map(|(reply, _)| reply),
         "not_json_reply_cut": not_json_reply.as_ref().is_some_and(|(_, cut)| *cut),
+        "failed_accounts": output.failed_accounts,
     });
     conn.execute(
         "UPDATE lifecycle_ops SET status = 'done', output = ?2, provider = ?3, updated_at = ?4
@@ -670,6 +688,51 @@ fn bounded_reply(raw: &str) -> (String, bool) {
         cut -= 1;
     }
     (raw[..cut].to_owned(), true)
+}
+
+/// Maximum extra account-failover hops when accounts return empty or non-JSON output.
+const MAX_OUTPUT_FAILOVERS: u32 = 8;
+
+/// Collects account ids from a turn output that failed to return a usable JSON reply.
+fn failed_output_account_ids(output: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push = |id: &str| {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !ids.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed)) {
+            ids.push(trimmed.to_owned());
+        }
+    };
+    for acc in output["failed_accounts"].as_array().into_iter().flatten() {
+        if let Some(id) = acc.as_str() {
+            push(id);
+        }
+    }
+    if let Some(id) = output["provider_instance_id"].as_str() {
+        push(id);
+    }
+    ids
+}
+
+/// Plain-language escalation summary when every eligible account returned empty or non-JSON
+/// output: explains what happened and what the person can choose, without raw parser errors or
+/// internal stage identifiers.
+fn unreadable_output_escalation_reason(
+    key: DocumentTypeKey,
+    tried_multiple_accounts: bool,
+) -> String {
+    let (model, subject) = match key {
+        DocumentTypeKey::Review => ("review model", "review"),
+        _ => ("model", plain_document_subject(key)),
+    };
+    if tried_multiple_accounts {
+        format!(
+            "The {model} did not return a usable {subject} after trying all available accounts. Request a revision to try again, or reject to stop."
+        )
+    } else {
+        format!(
+            "The {model} did not return a usable {subject} after retrying. Request a revision to try again, or reject to stop."
+        )
+    }
 }
 
 /// `problem`: what [`crate::ports::json_reply_problem`] found in the reply, kept with the op;
@@ -1022,33 +1085,53 @@ fn team_routes(
     Ok(TeamRoutes { author, reviewers })
 }
 
-/// The policy an acceptance gate routes on: the document's acceptance action, and for a
-/// settle's accept also the settle's action, each read fresh. The stricter governs: the
-/// one that is not automated (a denial first), else the higher level. Both must be
-/// automated to accept without the person. A person reviewer never self-accepts.
+/// The policy an acceptance gate routes on: the document's acceptance action (for a
+/// [`DocumentTypeKey::WorkBrief`], the strictest across all nested documents being accepted,
+/// including [`DocumentTypeKey::UxSpec`] when `body.ux` is present), and for a settle's accept
+/// also the settle's action, each read fresh. The stricter governs: the one that is not
+/// automated (a denial first), else the higher level. All must be automated to accept without
+/// the person. A person reviewer never self-accepts.
 fn acceptance_policy(
     conn: &Connection,
     bm: &crate::tasks::Bookmark,
     key: DocumentTypeKey,
+    body: &Value,
 ) -> Result<(String, crate::governance::ResolvedThreshold, bool)> {
-    let doc_key = key.action_key();
-    let doc = crate::policy::decide(conn, &doc_key)?;
-    let (action_key, mut resolved) = match bm.request["settle_action"].as_str() {
-        Some(settle_key) => {
-            let settle = crate::policy::decide(conn, settle_key)?;
-            let rank = |r: &crate::governance::ResolvedThreshold| match r.decision {
-                Decision::Denied => 2,
-                Decision::Human => 1,
-                Decision::Automated => 0,
-            };
-            if (rank(&settle), settle.min_autonomy) >= (rank(&doc), doc.min_autonomy) {
-                (settle_key.to_owned(), settle)
-            } else {
-                (doc_key, doc)
+    let rank = |r: &crate::governance::ResolvedThreshold| match r.decision {
+        Decision::Denied => 2,
+        Decision::Human => 1,
+        Decision::Automated => 0,
+    };
+    let mut action_key = key.action_key();
+    let mut resolved = crate::policy::decide(conn, &action_key)?;
+    if key == DocumentTypeKey::WorkBrief {
+        let mut nested = vec![
+            DocumentTypeKey::Plan,
+            DocumentTypeKey::TestSpec,
+            DocumentTypeKey::Findings,
+            DocumentTypeKey::AmbiguityAssessment,
+        ];
+        if body.get("ux").is_some_and(Value::is_object) {
+            nested.push(DocumentTypeKey::UxSpec);
+        }
+        for subkey in nested {
+            let sub_key = subkey.action_key();
+            let sub_resolved = crate::policy::decide(conn, &sub_key)?;
+            if (rank(&sub_resolved), sub_resolved.min_autonomy)
+                > (rank(&resolved), resolved.min_autonomy)
+            {
+                action_key = sub_key;
+                resolved = sub_resolved;
             }
         }
-        None => (doc_key, doc),
-    };
+    }
+    if let Some(settle_key) = bm.request["settle_action"].as_str() {
+        let settle = crate::policy::decide(conn, settle_key)?;
+        if (rank(&settle), settle.min_autonomy) >= (rank(&resolved), resolved.min_autonomy) {
+            action_key = settle_key.to_owned();
+            resolved = settle;
+        }
+    }
     let user_review = bm.request["user_review"] == true;
     if user_review {
         resolved.decision = Decision::Human;
@@ -1784,6 +1867,7 @@ impl Workflows {
             reviewer_independence_basis: None,
             reviewer_independence_failed: false,
             reviewer_model_listed: None,
+            failed_accounts: Vec::new(),
         }))
     }
 
@@ -1853,7 +1937,7 @@ impl Workflows {
             .flatten();
         let review_notes = revision_notes(&run.context, review.as_ref().map(|d| &d.envelope.body));
         let (inputs, available) = produce_inputs(ctx, spec, &run);
-        let req = AgentRequest {
+        let mut req = AgentRequest {
             stage_id: ctx.graph_stage_id.clone(),
             approval_policy: ctx.approval_policy.clone(),
             cwd: ctx.cwd.clone(),
@@ -1887,7 +1971,22 @@ impl Workflows {
                 ctx.approval_policy
                     .environment_facts_note(ctx.cwd.as_deref()),
             ),
+            exclude_accounts: Vec::new(),
         };
+        let mut reset_failed_for_round = false;
+        if !run.context.failed_output_accounts.is_empty() {
+            let mut probe = req.clone();
+            probe.exclude_accounts = run.context.failed_output_accounts.clone();
+            if self.cfg.ports.agent.has_eligible_account(&probe) {
+                req.exclude_accounts = run.context.failed_output_accounts.clone();
+            } else {
+                // Every previously failed account is still the entire eligible pool (for example,
+                // the person explicitly clicked "Request revision" before another account
+                // recovered): start a fresh pass over the ranking for this round.
+                reset_failed_for_round = true;
+            }
+        }
+        let probe_template = req.clone();
         let output = if let Some(body) = user_code_review(ctx, spec, &run) {
             // The person is the code reviewer: no AI turn. Their accept / reject at the
             // acceptance gate (or an earlier "ask for changes") is the verdict.
@@ -1920,6 +2019,34 @@ impl Workflows {
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
         let body = output.get("body").filter(|b| b.is_object()).cloned();
+        let failed_now = if body.is_none() {
+            failed_output_account_ids(&output)
+        } else {
+            Vec::new()
+        };
+        // Check outside the SQLite write transaction whether another eligible account remains
+        // in the role's ranking if this empty/non-JSON account is skipped.
+        let has_next_account = if body.is_none() {
+            let mut next_excluded = if reset_failed_for_round {
+                Vec::new()
+            } else {
+                run.context.failed_output_accounts.clone()
+            };
+            for id in &failed_now {
+                if !next_excluded.iter().any(|x| x.eq_ignore_ascii_case(id)) {
+                    next_excluded.push(id.clone());
+                }
+            }
+            if next_excluded.is_empty() {
+                false
+            } else {
+                let mut probe = probe_template;
+                probe.exclude_accounts = next_excluded;
+                self.cfg.ports.agent.has_eligible_account(&probe)
+            }
+        } else {
+            false
+        };
         let now = self.now();
         // A design step whose Juice call ended in something only the person can clear (not
         // signed in, out of credits, access off) stops here, whatever it returned: its brief
@@ -1952,15 +2079,17 @@ impl Workflows {
                 )?;
                 return Ok(true);
             }
-            let report = match &body {
-                Some(b) => validate_body(spec.document_type, b, &spec.refs),
+            let mut report = match &body {
+                Some(b) if spec.document_type == DocumentTypeKey::WorkBrief => {
+                    validate_work_brief(b, &spec.refs, ctx.cwd.as_deref())
+                }
+                Some(b) => {
+                    let r = validate_body(spec.document_type, b, &spec.refs);
+                    crate::documents::with_prompt_budget(r, spec.document_type, b)
+                }
                 None => ValidationReport::from_violations(vec![output_violation(
                     output["not_json"].as_str(),
                 )]),
-            };
-            let mut report = match &body {
-                Some(b) => crate::documents::with_prompt_budget(report, spec.document_type, b),
-                None => report,
             };
             if spec.role == crate::ux_design::ROLE {
                 if let Some(b) = &body {
@@ -2010,29 +2139,98 @@ impl Workflows {
                 if let Some(b) = &body {
                     let requirements = ctx.requirements.as_ref().and_then(|r| r.body.as_str());
                     let mut problems = Vec::new();
-                    if spec.document_type == DocumentTypeKey::Plan {
-                        if let Some(doc) = requirements {
-                            problems.extend(crate::done_gates::plan_acceptance_violations(doc, b));
+                    if spec.document_type == DocumentTypeKey::WorkBrief {
+                        if let (Some(doc), Some(plan)) = (requirements, b.get("plan")) {
+                            problems.extend(crate::documents::semantic::prefix_violations(
+                                "plan",
+                                crate::done_gates::plan_acceptance_violations(doc, plan),
+                            ));
                         }
-                    }
-                    if let Some(ledger) = crate::asked::load(tx, &ctx.workflow_id)? {
-                        problems.extend(crate::asked::document_violations(
-                            &ledger,
-                            spec.document_type,
-                            b,
-                            requirements,
-                        ));
+                        if let Some(ledger) = crate::asked::load(tx, &ctx.workflow_id)? {
+                            if let Some(plan) = b.get("plan") {
+                                problems.extend(crate::documents::semantic::prefix_violations(
+                                    "plan",
+                                    crate::asked::document_violations(
+                                        &ledger,
+                                        DocumentTypeKey::Plan,
+                                        plan,
+                                        requirements,
+                                    ),
+                                ));
+                            }
+                            if let Some(test_spec) = b.get("testSpec") {
+                                problems.extend(crate::documents::semantic::prefix_violations(
+                                    "testSpec",
+                                    crate::asked::document_violations(
+                                        &ledger,
+                                        DocumentTypeKey::TestSpec,
+                                        test_spec,
+                                        requirements,
+                                    ),
+                                ));
+                            }
+                            if let Some(ux) = b.get("ux") {
+                                problems.extend(crate::documents::semantic::prefix_violations(
+                                    "ux",
+                                    crate::asked::document_violations(
+                                        &ledger,
+                                        DocumentTypeKey::UxSpec,
+                                        ux,
+                                        requirements,
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        if spec.document_type == DocumentTypeKey::Plan {
+                            if let Some(doc) = requirements {
+                                problems.extend(crate::done_gates::plan_acceptance_violations(
+                                    doc, b,
+                                ));
+                            }
+                        }
+                        if let Some(ledger) = crate::asked::load(tx, &ctx.workflow_id)? {
+                            problems.extend(crate::asked::document_violations(
+                                &ledger,
+                                spec.document_type,
+                                b,
+                                requirements,
+                            ));
+                        }
                     }
                     if !problems.is_empty() {
                         report = ValidationReport::from_violations(problems);
                     }
                 }
             }
+            let is_not_json = body.is_none();
+            if is_not_json {
+                if reset_failed_for_round {
+                    run.context.failed_output_accounts.clear();
+                }
+                for id in &failed_now {
+                    run.context.record_failed_output_account(id);
+                }
+            }
+            let can_failover = is_not_json
+                && has_next_account
+                && run.repair_attempt
+                    < self
+                        .cfg
+                        .limits
+                        .max_repairs
+                        .saturating_add(MAX_OUTPUT_FAILOVERS);
+            let all_eligible_failed_not_json = is_not_json
+                && !has_next_account
+                && run.context.failed_output_accounts.len() > 1;
+            let exhausted = !can_failover
+                && (all_eligible_failed_not_json
+                    || run.repair_attempt >= self.cfg.limits.max_repairs);
             // The end of a repair round: the turn it asked for (this one) passed, failed
             // again (another round follows), or failed with no rounds left.
             let outcome = if report.ok {
                 "repaired"
-            } else if run.repair_attempt >= self.cfg.limits.max_repairs {
+            } else if exhausted {
                 "exhausted"
             } else {
                 "failed_again"
@@ -2040,7 +2238,7 @@ impl Workflows {
             let status = if report.ok { "running" } else { "repairing" };
             repair_ended(tx, ctx, &run, &op_id, outcome, status)?;
             if !report.ok {
-                if run.repair_attempt >= self.cfg.limits.max_repairs {
+                if exhausted {
                     report.violations.truncate(25);
                     // A well-formed draft is kept, so "Approve and continue" accepts exactly
                     // it. A malformed one is not a document: the card offers no approval, and
@@ -2054,16 +2252,39 @@ impl Workflows {
                         _ => None,
                     };
                     op_annotate(tx, &op_id, &report.violations, kept.as_deref())?;
+                    let only_not_json = !report.violations.is_empty()
+                        && report.violations.iter().all(|v| v.code == "OUTPUT.NOT_JSON");
+                    let plain_issues = if only_not_json {
+                        Vec::new()
+                    } else {
+                        plain_validation_issues(spec.document_type, &report.violations)
+                    };
                     let evidence = match &kept {
                         Some(id) => {
                             run.current_document_id = Some(id.clone());
                             json!({
                                 "violations": report.violations,
+                                "plain_issues": plain_issues,
                                 "acceptable_document_id": id,
                                 "can_accept": true,
                             })
                         }
-                        None => json!({"violations": report.violations, "can_accept": false}),
+                        None if only_not_json => json!({
+                            "reason": unreadable_output_escalation_reason(
+                                spec.document_type,
+                                run.context.failed_output_accounts.len() > 1,
+                            ),
+                            "violations": [],
+                            "plain_issues": [],
+                            "technical_details": report.violations,
+                            "tried_accounts": run.context.failed_output_accounts.len().max(1),
+                            "can_accept": false,
+                        }),
+                        None => json!({
+                            "violations": report.violations,
+                            "plain_issues": plain_issues,
+                            "can_accept": false,
+                        }),
                     };
                     self.escalate(
                         tx,
@@ -2090,21 +2311,34 @@ impl Workflows {
                     }),
                 )?;
                 run.repair_attempt += 1;
-                // Keep only the single latest invalid draft (bounded at 64 KiB; a reply that is
-                // not JSON as text) and at most 25 violations so repeated repair attempts never
-                // accumulate unbounded state.
-                let previous = match &body {
-                    Some(b) => Some(b.clone()).filter(|b| {
-                        serde_json::to_string(b).is_ok_and(|s| s.len() <= MAX_PREVIOUS_REPLY)
-                    }),
-                    None => output["not_json_reply"]
-                        .as_str()
-                        .map(|reply| Value::String(reply.to_owned())),
-                };
-                let cut = output["not_json_reply_cut"] == true;
-                run.context.show_reply(previous, cut);
-                report.violations.truncate(25);
-                run.context.violations = report.violations;
+                if can_failover {
+                    // Moving to the next eligible account in the role's ranking: start clean
+                    // rather than showing another account's empty or broken reply.
+                    run.context.show_document(None);
+                    run.context.violations.clear();
+                } else {
+                    // Keep only the single latest invalid draft (bounded at 64 KiB, or
+                    // `MAX_WORK_BRIEF_BYTES` for a combined work brief; a reply that is not JSON
+                    // as text) and at most 25 violations so repeated repair attempts never
+                    // accumulate unbounded state.
+                    let max_previous = if spec.document_type == DocumentTypeKey::WorkBrief {
+                        crate::documents::MAX_WORK_BRIEF_BYTES
+                    } else {
+                        MAX_PREVIOUS_REPLY
+                    };
+                    let previous = match &body {
+                        Some(b) => Some(b.clone()).filter(|b| {
+                            serde_json::to_string(b).is_ok_and(|s| s.len() <= max_previous)
+                        }),
+                        None => output["not_json_reply"]
+                            .as_str()
+                            .map(|reply| Value::String(reply.to_owned())),
+                    };
+                    let cut = output["not_json_reply_cut"] == true;
+                    run.context.show_reply(previous, cut);
+                    report.violations.truncate(25);
+                    run.context.violations = report.violations;
+                }
                 save_run(tx, &run, None, &now)?;
                 return Ok(false);
             }
@@ -2132,19 +2366,25 @@ impl Workflows {
             run.repair_attempt = 0;
             run.context.show_document(None);
             run.context.violations.clear();
-            if spec.document_type == DocumentTypeKey::AmbiguityAssessment {
-                match body["recommendation"].as_str() {
+            run.context.failed_output_accounts.clear();
+            let ambiguity_body = match spec.document_type {
+                DocumentTypeKey::AmbiguityAssessment => Some(&body),
+                DocumentTypeKey::WorkBrief => body.get("ambiguity"),
+                _ => None,
+            };
+            if let Some(amb) = ambiguity_body {
+                match amb["recommendation"].as_str() {
                     Some("escalate") => {
-                        let has_ambiguities = body["ambiguities"]
+                        let has_ambiguities = amb["ambiguities"]
                             .as_array()
                             .is_some_and(|a| !a.is_empty());
                         if has_ambiguities {
                             // Route concrete ambiguities through clarification so the person sees
                             // the exact open questions, answers them, and planning continues.
-                            self.open_clarification(tx, ctx, spec, &mut run, &body, &now)?;
+                            self.open_clarification(tx, ctx, spec, &mut run, amb, &now)?;
                         } else {
-                            let score = body["score"].as_f64().unwrap_or(1.0);
-                            let threshold = body["threshold"].as_f64().unwrap_or(0.5);
+                            let score = amb["score"].as_f64().unwrap_or(1.0);
+                            let threshold = amb["threshold"].as_f64().unwrap_or(0.5);
                             self.escalate(
                                 tx,
                                 ctx,
@@ -2152,9 +2392,9 @@ impl Workflows {
                                 &mut run,
                                 LifecycleOutcome::AmbiguityAboveThreshold,
                                 json!({
-                                    "score": body["score"],
-                                    "threshold": body["threshold"],
-                                    "ambiguities": body["ambiguities"],
+                                    "score": amb["score"],
+                                    "threshold": amb["threshold"],
+                                    "ambiguities": amb["ambiguities"],
                                     "reason": format!(
                                         "Ambiguity score ({score:.2}) exceeded threshold ({threshold:.2}) without specific questions listed. Add guidance or request a revision."
                                     ),
@@ -2165,7 +2405,7 @@ impl Workflows {
                         return Ok(true);
                     }
                     Some("clarify") => {
-                        self.open_clarification(tx, ctx, spec, &mut run, &body, &now)?;
+                        self.open_clarification(tx, ctx, spec, &mut run, amb, &now)?;
                         return Ok(true);
                     }
                     _ => {}
@@ -2355,6 +2595,7 @@ impl Workflows {
                     ctx.approval_policy
                         .environment_facts_note(ctx.cwd.as_deref()),
                 ),
+                exclude_accounts: Vec::new(),
             };
             let role = req.role.clone();
             // The previous issues the author answered: one may come back only with a
@@ -2384,7 +2625,8 @@ impl Workflows {
                     .as_ref()
                     .and_then(|d| d["outcome_unknown"].as_bool())
                     .unwrap_or(false);
-                !outcome_unknown && e.message.to_ascii_lowercase().contains("empty output")
+                let msg = e.message.to_ascii_lowercase();
+                !outcome_unknown && (msg.contains("empty output") || msg.contains("empty reply"))
             };
             let mut out = match self.call_agent(
                 &op_id,
@@ -2418,22 +2660,65 @@ impl Workflows {
                 Some(b)
             };
             let mut body = valid_body(&out);
+            let mut failed_accounts: Vec<String> = Vec::new();
+            let record_failed = |o: &Value, list: &mut Vec<String>| {
+                for id in failed_output_account_ids(o) {
+                    if !list.iter().any(|x| x.eq_ignore_ascii_case(&id)) {
+                        list.push(id);
+                    }
+                }
+            };
             let mut repair_idx = 0u32;
-            while body.is_none() && repair_idx < 2 {
+            while body.is_none() {
+                let is_not_json = out.get("body").is_none_or(Value::is_null);
+                if is_not_json {
+                    record_failed(&out, &mut failed_accounts);
+                }
+                let can_failover = if is_not_json
+                    && !failed_accounts.is_empty()
+                    && repair_idx < 2 + MAX_OUTPUT_FAILOVERS
+                {
+                    let mut probe = req_template.clone();
+                    probe.exclude_accounts = failed_accounts.clone();
+                    self.cfg.ports.agent.has_eligible_account(&probe)
+                } else {
+                    false
+                };
+                if !can_failover {
+                    if is_not_json && failed_accounts.len() > 1 {
+                        break;
+                    }
+                    if repair_idx >= 2 {
+                        break;
+                    }
+                }
                 repair_idx += 1;
                 let mut again = req_template.clone();
                 again.op_id = format!("{op_id}:invalid:{repair_idx}");
                 again.attempt = repair_idx;
-                again.previous = out.get("body").cloned();
-                again.violations = vec![Violation::new(
-                    "REVIEW.INVALID",
-                    "/".into(),
-                    format!(
-                        "Your previous review was empty or did not match the review schema for subject {} (revision {}). Return a valid review JSON object.",
-                        subject.id, subject.revision
-                    ),
-                    true,
-                )];
+                if can_failover {
+                    again.exclude_accounts = failed_accounts.clone();
+                    again.previous = None;
+                    again.violations = Vec::new();
+                } else {
+                    if !failed_accounts.is_empty() {
+                        let mut probe = req_template.clone();
+                        probe.exclude_accounts = failed_accounts.clone();
+                        if self.cfg.ports.agent.has_eligible_account(&probe) {
+                            again.exclude_accounts = failed_accounts.clone();
+                        }
+                    }
+                    again.previous = out.get("body").cloned();
+                    again.violations = vec![Violation::new(
+                        "REVIEW.INVALID",
+                        "/".into(),
+                        format!(
+                            "Your previous review was empty or did not match the review schema for subject {} (revision {}). Return a valid review JSON object.",
+                            subject.id, subject.revision
+                        ),
+                        true,
+                    )];
+                }
                 let repaired = match self.call_agent(
                     &again.op_id.clone(),
                     &run.run_id,
@@ -2449,6 +2734,8 @@ impl Workflows {
                 if let Some(b) = valid_body(&repaired) {
                     body = Some(b);
                     out = repaired;
+                } else {
+                    out = repaired;
                 }
             }
             // An answered issue raised again without a reason: one repair turn asks the
@@ -2458,6 +2745,13 @@ impl Workflows {
             if let (Some(b), Some(mut again)) = (&body, retry) {
                 let repeats = unexplained_repeats(b, &answered);
                 if !repeats.is_empty() {
+                    if !failed_accounts.is_empty() {
+                        let mut probe = again.clone();
+                        probe.exclude_accounts = failed_accounts.clone();
+                        if self.cfg.ports.agent.has_eligible_account(&probe) {
+                            again.exclude_accounts = failed_accounts.clone();
+                        }
+                    }
                     again.op_id = format!("{op_id}:repeat");
                     again.attempt = 1;
                     again.previous = Some(b.clone());
@@ -2581,10 +2875,14 @@ impl Workflows {
                     json!({
                         "reviewers": spec.reviewers,
                         "valid_reviews": bodies.len(),
-                        "reason": format!(
-                            "None of the {} reviewer(s) returned a valid structured review after repair retries.",
-                            spec.reviewers
-                        ),
+                        "reason": if spec.reviewers == 1 {
+                            "The review model did not return a usable review after trying all available accounts. Request a revision to try again, or reject to stop.".to_owned()
+                        } else {
+                            format!(
+                                "None of the {} reviewers returned a usable review after trying all available accounts. Request a revision to try again, or reject to stop.",
+                                spec.reviewers
+                            )
+                        },
                     }),
                     &now,
                 );
@@ -3381,7 +3679,8 @@ impl Workflows {
                 }
                 let doc = require_document(c, &bm.subject_id)?;
                 let key = doc.envelope.document_type;
-                let (action_key, resolved, user_review) = acceptance_policy(c, &bm, key)?;
+                let (action_key, resolved, user_review) =
+                    acceptance_policy(c, &bm, key, &doc.envelope.body)?;
                 let project_id = bm.request["project_id"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -3441,7 +3740,8 @@ impl Workflows {
             }
             let doc = require_document(tx, &bm.subject_id)?;
             let key = doc.envelope.document_type;
-            let (action_key, resolved, user_review) = acceptance_policy(tx, &bm, key)?;
+            let (action_key, resolved, user_review) =
+                acceptance_policy(tx, &bm, key, &doc.envelope.body)?;
             // The settle's accept governs (it is the stricter of the two).
             let settle_action = bm.request["settle_action"]
                 .as_str()
@@ -3777,7 +4077,7 @@ impl Workflows {
                         .filter(|old| !answers.iter().any(|new| same(old, new)))
                         .cloned()
                         .collect();
-                    merged.extend(answers);
+                    merged.extend(answers.iter().cloned());
                     let replies = earlier["replies"].clone();
                     run.context.clarifications = Some(json!({
                         "answers": merged,
@@ -3788,11 +4088,41 @@ impl Workflows {
                         },
                         "replies": replies,
                     }));
-                    run.phase = if spec.reviewers > 0 {
-                        Phase::Review
+                    if spec.document_type == DocumentTypeKey::WorkBrief {
+                        // A WorkBrief combines ambiguity assessment with plan/testSpec/ux, so
+                        // answering a clarification card must re-run `brief` with the person's
+                        // answers instead of accepting the stale pre-clarification draft.
+                        for a in &answers {
+                            let ans = a["answer"].as_str().map(str::trim).unwrap_or_default();
+                            if !ans.is_empty() {
+                                let q = a["question"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|q| !q.is_empty());
+                                run.context.record_decision(q, ans);
+                            }
+                        }
+                        if let Some(clarified) = response["clarified_requirement"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                        {
+                            run.context.record_decision(None, clarified);
+                        }
+                        if let Some(doc) = &doc {
+                            run.context.show_document(Some(doc.envelope.body.clone()));
+                        }
+                        run.round += 1;
+                        run.repair_attempt = 0;
+                        run.context.violations.clear();
+                        run.phase = Phase::Produce;
                     } else {
-                        Phase::Accept
-                    };
+                        run.phase = if spec.reviewers > 0 {
+                            Phase::Review
+                        } else {
+                            Phase::Accept
+                        };
+                    }
                 }
                 ("accept", "request_revision")
                     if user_code_review_spec(spec) && run.context.user_review =>
@@ -3964,14 +4294,39 @@ impl Workflows {
             subject_revision: &revision,
             attempt: 0,
         };
-        let settled = crate::open_points::settled(tx, &ctx.workflow_id)?;
+        let mut settled = crate::open_points::settled(tx, &ctx.workflow_id)?;
+        // Also treat questions already answered on an earlier clarification round of this
+        // stage as settled so re-running `brief` never loops on repeated ambiguities.
+        if let Some(answers) = run
+            .context
+            .clarifications
+            .as_ref()
+            .and_then(|c| c["answers"].as_array())
+        {
+            for a in answers {
+                let point = a["question"].as_str().map(str::trim).unwrap_or_default();
+                let answer = a["answer"].as_str().map(str::trim).unwrap_or_default();
+                if !point.is_empty() && !answer.is_empty() {
+                    settled.push(crate::open_points::Settled {
+                        point: point.to_owned(),
+                        answer: answer.to_owned(),
+                    });
+                }
+            }
+        }
         let questions: Vec<Value> = body["ambiguities"]
             .as_array()
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter(|a| a["description"].as_str().is_some_and(|point| !crate::open_points::is_settled(point, &settled)))
-            .map(|a| json!({"questionId": a["id"], "question": a["description"], "impact": a["impact"]}))
+            .filter(|a| {
+                a["description"]
+                    .as_str()
+                    .is_some_and(|point| !crate::open_points::is_settled(point, &settled))
+            })
+            .map(|a| {
+                json!({"questionId": a["id"], "question": a["description"], "impact": a["impact"]})
+            })
             .collect();
         if questions.is_empty() {
             run.phase = if spec.reviewers > 0 {
@@ -4069,50 +4424,43 @@ impl Workflows {
         };
         let request = json!({"outcome": outcome.as_str(), "stage_id": spec.stage_id, "evidence": evidence, "document_id": run.current_document_id});
         let (bm, _) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", now)?;
+        let subject = plain_document_subject(spec.document_type);
+        let stage_title = plain_document_title(spec.document_type);
         let mut summary = match evidence["question"].as_str() {
-        Some(question) if outcome == LifecycleOutcome::NeedsPerson => format!(
-            "Stage {} asks: {question} Answer it to run the stage again, or reject.",
-            spec.stage_id
-        ),
-        _ if evidence["settle"]["summary"].is_string() => evidence["settle"]["summary"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        _ if evidence["reason"].is_string() => evidence["reason"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        _ => match outcome {
-            LifecycleOutcome::ReviewUndecidable => format!(
-                "The review for {} could not reach a valid decision ({} of {} reviewer(s) responded cleanly). Request a revision or reject.",
-                spec.stage_id,
-                evidence["valid_reviews"].as_u64().unwrap_or(0),
-                evidence["reviewers"].as_u64().unwrap_or(1)
+            Some(question) if outcome == LifecycleOutcome::NeedsPerson => format!(
+                "The {subject} stage asks: {question} Answer it to run the stage again, or reject."
             ),
-            LifecycleOutcome::RoundsExhausted => format!(
-                "Stage {} still has open review items after multiple rounds. Request a revision or reject.",
-                spec.stage_id
-            ),
-            LifecycleOutcome::ValidationExhausted if evidence["can_accept"] == true => format!(
-                "Stage {} could not produce a {} that passes every check. Approve its latest draft as it is, request a revision or reject.",
-                spec.stage_id,
-                plain_document_subject(spec.document_type)
-            ),
-            LifecycleOutcome::ValidationExhausted => format!(
-                "Stage {} could not produce a valid {}. Request a revision or reject.",
-                spec.stage_id,
-                plain_document_subject(spec.document_type)
-            ),
-            LifecycleOutcome::AmbiguityAboveThreshold => format!(
-                "Stage {} found open ambiguities that need your input before continuing.",
-                spec.stage_id
-            ),
-            _ => format!(
-                "Stage {} needs your decision to continue. Request a revision or reject.",
-                spec.stage_id
-            ),
-        },
-    };
+            _ if evidence["settle"]["summary"].is_string() => evidence["settle"]["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            _ if evidence["reason"].is_string() => evidence["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            _ => match outcome {
+                LifecycleOutcome::ReviewUndecidable => format!(
+                    "The review for the {subject} could not reach a valid decision ({} of {} reviewer(s) responded cleanly). Request a revision or reject.",
+                    evidence["valid_reviews"].as_u64().unwrap_or(0),
+                    evidence["reviewers"].as_u64().unwrap_or(1)
+                ),
+                LifecycleOutcome::RoundsExhausted => format!(
+                    "The {subject} stage still has open review items after multiple rounds. Request a revision or reject."
+                ),
+                LifecycleOutcome::ValidationExhausted if evidence["can_accept"] == true => format!(
+                    "The {subject} stage could not produce a {subject} that passes every check. Approve its latest draft as it is, request a revision or reject."
+                ),
+                LifecycleOutcome::ValidationExhausted => format!(
+                    "The {subject} stage could not produce a valid {subject}. Request a revision or reject."
+                ),
+                LifecycleOutcome::AmbiguityAboveThreshold => format!(
+                    "The {subject} stage found open ambiguities that need your input before continuing."
+                ),
+                _ => format!(
+                    "The {subject} stage needs your decision to continue. Request a revision or reject."
+                ),
+            },
+        };
         if spec.document_type == DocumentTypeKey::Plan {
             let review = match &run.last_review_id {
                 Some(id) => get_document(tx, id)?
@@ -4137,15 +4485,15 @@ impl Workflows {
                 project_id: ctx.project_id.clone(),
                 title: match outcome {
                     LifecycleOutcome::NeedsPerson => {
-                        format!("{} needs your answer", spec.document_type.name())
+                        format!("{stage_title} needs your answer")
                     }
                     LifecycleOutcome::ReviewUndecidable => {
-                        format!("{} review needs your decision", spec.document_type.name())
+                        format!("{stage_title} review needs your decision")
                     }
                     LifecycleOutcome::ValidationExhausted => {
-                        format!("{} needs your input", spec.document_type.name())
+                        format!("{stage_title} needs your input")
                     }
-                    _ => format!("{} needs your decision", spec.document_type.name()),
+                    _ => format!("{stage_title} needs your decision"),
                 },
                 summary,
                 subject: json!({"kind": "lifecycle", "id": run.run_id, "document_id": run.current_document_id, "evidence": evidence}),
@@ -4187,6 +4535,122 @@ impl Workflows {
     }
 }
 
+/// Validates a `WorkBrief` body part-by-part so every guarantee of the standalone documents
+/// holds at full strength, with pointers prefixed by part (`/findings/...`, `/ambiguity/...`,
+/// `/plan/...`, `/testSpec/...`, `/ux/...`).
+fn validate_work_brief(
+    body: &Value,
+    refs: &ReferenceSets,
+    cwd: Option<&std::path::Path>,
+) -> ValidationReport {
+    use crate::documents::schemas::body_shape;
+    use crate::documents::semantic::prefix_violations;
+    use crate::documents::shape::{check, Pointer};
+    use crate::documents::DocumentTypeKey as K;
+
+    let Some(map) = body.as_object() else {
+        return validate_body(K::WorkBrief, body, refs);
+    };
+    if body == crate::documents::examples::prompt_example(K::WorkBrief) {
+        return ValidationReport::from_violations(vec![Violation::new(
+            "DOCUMENT.EXAMPLE_COPIED",
+            String::new(),
+            "This reply is the contract's example body, copied. The example shows the shape only: write this document's own content from the brief and the inputs.",
+            true,
+        )]);
+    }
+
+    const REQUIRED: &[(&str, K)] = &[
+        ("findings", K::Findings),
+        ("ambiguity", K::AmbiguityAssessment),
+        ("plan", K::Plan),
+        ("testSpec", K::TestSpec),
+    ];
+    const ALLOWED: &[&str] = &["findings", "ambiguity", "plan", "testSpec", "ux"];
+
+    let mut violations = Vec::new();
+    let mut unknown: Vec<&str> = map
+        .keys()
+        .filter(|k| !ALLOWED.contains(&k.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        violations.push(Violation::new(
+            "SHAPE.UNRECOGNIZED_KEYS",
+            String::new(),
+            format!(
+                "unrecognized keys: {} (allowed keys: {})",
+                unknown.join(", "),
+                ALLOWED.join(", ")
+            ),
+            true,
+        ));
+    }
+    for &(req_key, subkey) in REQUIRED {
+        if !map.contains_key(req_key) {
+            check(
+                body_shape(subkey),
+                None,
+                &Pointer::root().key(req_key),
+                &mut violations,
+            );
+        }
+    }
+
+    for (field, subkey) in [
+        ("findings", K::Findings),
+        ("ambiguity", K::AmbiguityAssessment),
+        ("plan", K::Plan),
+    ] {
+        if let Some(part) = map.get(field) {
+            let report = validate_body(subkey, part, refs);
+            violations.extend(prefix_violations(field, report.violations));
+        }
+    }
+
+    if let Some(test_spec) = map.get("testSpec") {
+        let mut part_refs = refs.clone();
+        if let Some(tasks) = map
+            .get("plan")
+            .and_then(|p| p.get("tasks"))
+            .and_then(Value::as_array)
+        {
+            let ids: std::collections::BTreeSet<String> = tasks
+                .iter()
+                .filter_map(|t| t["id"].as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect();
+            part_refs.tasks = Some(ids);
+        }
+        let report = validate_body(K::TestSpec, test_spec, &part_refs);
+        violations.extend(prefix_violations("testSpec", report.violations));
+    }
+
+    if let Some(ux) = map.get("ux") {
+        let report = validate_body(K::UxSpec, ux, refs);
+        violations.extend(prefix_violations("ux", report.violations));
+        if ux.is_object() {
+            let brief = crate::ux_design::validate_brief(ux, cwd);
+            violations.extend(prefix_violations("ux", brief.violations));
+        }
+    } else if map
+        .get("plan")
+        .is_some_and(crate::ux_design::plan_touches_frontend)
+    {
+        violations.push(Violation::new(
+            "WORK_BRIEF.UX_MISSING",
+            "/ux".into(),
+            "The plan touches frontend files, so the work brief must include a grounded `ux` design brief.",
+            true,
+        ));
+    }
+
+    let report = ValidationReport::from_violations(violations);
+    crate::documents::with_prompt_budget(report, K::WorkBrief, body)
+}
+
 fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
     match key {
         DocumentTypeKey::Plan => "plan",
@@ -4205,7 +4669,126 @@ fn plain_document_subject(key: DocumentTypeKey) -> &'static str {
         DocumentTypeKey::Design => "design",
         DocumentTypeKey::Diagnosis => "diagnosis",
         DocumentTypeKey::Prose => "document",
+        DocumentTypeKey::WorkBrief => "work brief",
     }
+}
+
+fn plain_document_title(key: DocumentTypeKey) -> String {
+    let subject = plain_document_subject(key);
+    let mut chars = subject.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn clip_plain(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        trimmed.to_owned()
+    } else {
+        format!("{}…", trimmed.chars().take(max).collect::<String>())
+    }
+}
+
+/// Extracts the quoted ask text from an `ASKED.*` validator message's `ASK-n (your ...): "..."`
+/// fragment, returning `None` when not present. When `after` is supplied (e.g. for
+/// `ASKED.ITEM_CONTRADICTED`), anchors the search past that marker so a document clause
+/// containing `): "` cannot be mis-extracted in place of the person's ask.
+fn extract_asked_quote(message: &str, after: Option<&str>) -> Option<String> {
+    let haystack = match after {
+        Some(anchor) => message.split_once(anchor).map(|(_, rest)| rest)?,
+        None => message,
+    };
+    let marker = haystack.find("): \"")?;
+    let rest = &haystack[marker + 4..];
+    let end = rest
+        .find("\". ")
+        .or_else(|| rest.rfind('"'))
+        .filter(|&i| i > 0)?;
+    Some(clip_plain(&rest[..end], 140))
+}
+
+/// Concise, plain-language description of one validator violation for a human escalation card
+/// (internal validator codes, JSON pointers, and agent-repair imperatives stay in Details).
+pub(crate) fn plain_violation_summary(v: &Violation, document_type: DocumentTypeKey) -> String {
+    let subject = plain_document_subject(document_type);
+    match v.code.as_str() {
+        crate::asked::EXACT_CHANGED => {
+            // `asked::document_violations` formats:
+            // `{origin} gives the exact string "{exact}", character for character, ...`
+            if let Some((origin, rest)) = v.message.split_once(" gives the exact string \"") {
+                if let Some((exact, _)) = rest.split_once("\", character for character") {
+                    let origin = origin.trim();
+                    let exact = clip_plain(exact, 100);
+                    return if origin.is_empty() {
+                        format!(
+                            "The draft does not match the exact wording \"{exact}\" from the requirements."
+                        )
+                    } else {
+                        format!(
+                            "The draft does not match the exact wording \"{exact}\" required by {origin}."
+                        )
+                    };
+                }
+            }
+            "The draft does not match an exact phrase required by your request.".to_owned()
+        }
+        crate::asked::CONTRADICTED => {
+            match extract_asked_quote(&v.message, Some("but the person asked for ")) {
+                Some(quote) => format!(
+                    "The draft marks something you asked for as out of scope or unsupported: \"{quote}\"."
+                ),
+                None => "The draft marks something you asked for as out of scope or unsupported."
+                    .to_owned(),
+            }
+        }
+        crate::asked::MISSING => match extract_asked_quote(&v.message, None) {
+            Some(quote) => format!("The draft leaves out something you asked for: \"{quote}\"."),
+            None => "The draft leaves out something you asked for.".to_owned(),
+        },
+        "SHAPE.TOO_BIG" => {
+            "A section of the draft exceeded the maximum allowed length and needs to be shortened."
+                .to_owned()
+        }
+        "PLAN.TOO_LARGE" | "TEST_SPEC.TOO_LARGE" => {
+            format!("The draft {subject} exceeded the maximum size limit and needs to be shortened.")
+        }
+        "SHAPE.UNRECOGNIZED_KEYS"
+        | "SHAPE.INVALID_TYPE"
+        | "SHAPE.INVALID_VALUE"
+        | "SHAPE.INVALID_FORMAT"
+        | "SHAPE.INVALID_UNION"
+        | "SHAPE.TOO_SMALL"
+        | "DOCUMENT.NOT_JSON"
+        | "DOCUMENT.EXAMPLE_COPIED" => {
+            format!("The draft did not match the expected structure for a {subject}.")
+        }
+        "PLAN.ACCEPTANCE_TEST_MISSING"
+        | "PLAN.ACCEPTANCE_TEST_UNNAMED"
+        | "PLAN.UNKNOWN_CRITERION" => {
+            "The plan's acceptance test list does not match every acceptance criterion in the requirements."
+                .to_owned()
+        }
+        "PLAN.REVIEW_ISSUE_UNADDRESSED" => {
+            "The updated plan did not address every blocking or major review comment.".to_owned()
+        }
+        _ => format!("The draft {subject} did not pass an automatic check."),
+    }
+}
+
+fn plain_validation_issues(
+    document_type: DocumentTypeKey,
+    violations: &[Violation],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in violations {
+        let line = plain_violation_summary(v, document_type);
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    out
 }
 
 fn format_review_title(subject: &str, number: u32) -> String {
@@ -4259,7 +4842,7 @@ fn acceptance_title(tx: &Connection, bm: &crate::tasks::Bookmark, doc: &StoredDo
 /// The agent-channel decision a document acceptance becomes: a plan decision for a Plan, a
 /// review decision for every other document (its `documentType` is kept alongside).
 fn decision_subject(key: DocumentTypeKey) -> &'static str {
-    if key == DocumentTypeKey::Plan {
+    if matches!(key, DocumentTypeKey::Plan | DocumentTypeKey::WorkBrief) {
         "plan"
     } else {
         "review"
@@ -4360,6 +4943,7 @@ mod tests {
             reviewer_independence_basis: None,
             reviewer_independence_failed: false,
             reviewer_model_listed: listed,
+            failed_accounts: Vec::new(),
         };
         assert_eq!(
             review_title(&out(Some("claude"), Some("claude-sonnet-5-5"), Some(true))),
@@ -4944,5 +5528,30 @@ mod tests {
             Verdict::RequestChanges
         );
         assert_eq!(aggregate(&[]), Verdict::Undecidable);
+    }
+
+    #[test]
+    fn plain_violation_summary_anchors_contradiction_quote_and_preserves_embedded_quotes() {
+        let contradicted = Violation::new(
+            crate::asked::CONTRADICTED,
+            String::new(),
+            "the document says \"note (legacy): \\\"not supported\\\"\", but the person asked for ASK-5 (your message m1): \"Sort buttons work\". Only the person drops an asked item.",
+            true,
+        );
+        assert_eq!(
+            plain_violation_summary(&contradicted, DocumentTypeKey::Plan),
+            "The draft marks something you asked for as out of scope or unsupported: \"Sort buttons work\"."
+        );
+
+        let exact = Violation::new(
+            crate::asked::EXACT_CHANGED,
+            String::new(),
+            "AC-1 gives the exact string \"data-testid=\"sort-a-z\"\", character for character, but the document says \"sort-az\". Write it exactly as given.",
+            true,
+        );
+        assert_eq!(
+            plain_violation_summary(&exact, DocumentTypeKey::TestSpec),
+            "The draft does not match the exact wording \"data-testid=\"sort-a-z\"\" required by AC-1."
+        );
     }
 }

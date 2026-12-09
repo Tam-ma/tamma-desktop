@@ -3847,6 +3847,7 @@ impl Workflows {
                 options: wait.options.iter().map(|o| o.id.clone()).collect(),
                 note,
                 task: Value::Null,
+                draft_document: None,
             },
             now,
         )?;

@@ -176,6 +176,7 @@ export const PROJECTED_TYPES = [
   "WORKFLOW.EFFECT.COMPLETED",
   "WORKFLOW.VISUAL_VERIFY.COMPLETED",
   "WORKFLOW.COMPLETION.CHECKED",
+  "WORKFLOW.COMPLETION.OVERRIDDEN",
   "PROVIDER_RUN.TURN.STREAMED",
   "THREAD.MESSAGE.DELIVERED",
   "CHECKPOINT.CAPTURE.SUCCEEDED",
@@ -408,6 +409,7 @@ export function plainStageTitle(title: string | null): string | null {
 }
 
 const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
+  brief: { title: "Work brief", agent: "planner" },
   research: { title: "Research", agent: "researcher" },
   ambiguity: { title: "Clarity check", agent: "analyst" },
   plan: { title: "Plan", agent: "planner" },
@@ -1751,6 +1753,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const subject = p["subject"] && typeof p["subject"] === "object" && !Array.isArray(p["subject"]) ? (p["subject"] as Payload) : null;
       const subjectKind = subject ? str(subject, "kind") : null;
       const notDone = subjectKind === "not_done";
+      const notDoneAcceptAsIs = notDone && subject?.["accept_as_is"] === true;
       const doc = p["document"] && typeof p["document"] === "object" && !Array.isArray(p["document"]) ? (p["document"] as Payload) : null;
       const docId =
         (doc ? str(doc, "id") : null) ??
@@ -1779,13 +1782,22 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         // reviews never need a second account now, so that choice is dropped.
         options: decisionOptions(p["options"])
           .filter((o) => !(taskKind === "reviewer" && o.id === "add_account"))
-          .filter((o) => !notDone || o.id !== "accept" || subject?.["needs_confirmation"] === true),
+          .filter(
+            (o) =>
+              !notDone ||
+              o.id !== "accept" ||
+              subject?.["needs_confirmation"] === true ||
+              subject?.["confirm_completion"] === true ||
+              subject?.["accept_as_is"] === true ||
+              o.label === "Accept as is",
+          ),
         myVote: existing?.myVote ?? null,
         lockedOption: existing?.lockedOption ?? null,
         source: isTask ? "task" : (existing?.source ?? "lawh"),
         ...(taskKind ? { taskKind } : existing?.taskKind ? { taskKind: existing.taskKind } : {}),
         ...(subjectKind ? { subjectKind } : existing?.subjectKind ? { subjectKind: existing.subjectKind } : {}),
         ...(notDone ? { notDone } : {}),
+        ...(notDoneAcceptAsIs || existing?.notDoneAcceptAsIs ? { notDoneAcceptAsIs: true } : {}),
         ...(isTask ? { taskRevision: rev !== null && rev >= 1 ? Math.trunc(rev) : (existing?.taskRevision ?? 1) } : {}),
         ...(workflowId ? { workflowId } : {}),
         ...(docId ? { documentId: docId } : {}),
@@ -2386,6 +2398,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         state.decisions.find((d) => d.workflowId === workflowId)?.projectId ??
         state.activeProjectId ??
         null;
+      const overriddenChecks = Array.isArray(p["overridden_checks"])
+        ? (p["overridden_checks"] as unknown[])
+            .filter((raw): raw is string => typeof raw === "string" && raw.trim().length > 0)
+            .map((s) => s.trim())
+        : [];
       const item: RunCompletionItem = {
         kind: "completion",
         id: `completion-${workflowId}`,
@@ -2398,6 +2415,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         summary,
         nextStep,
         readyToMerge,
+        ...(overriddenChecks.length ? { overriddenChecks } : {}),
         at: at(ev),
       };
       state.completions[workflowId] = item;
@@ -2406,6 +2424,23 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         const thread = state.threads[projectId];
         if (thread) state.threads[projectId] = thread.filter((row) => row.id !== item.id);
         pushThread(state, projectId, item);
+      }
+      return;
+    }
+    case "WORKFLOW.COMPLETION.OVERRIDDEN": {
+      const workflowId = str(p, "workflow_id");
+      if (!workflowId) return;
+      const overriddenChecks = Array.isArray(p["overridden_checks"])
+        ? (p["overridden_checks"] as unknown[])
+            .filter((raw): raw is string => typeof raw === "string" && raw.trim().length > 0)
+            .map((s) => s.trim())
+        : [];
+      const existing = state.completions[workflowId];
+      if (existing) {
+        existing.closed = true;
+        if (overriddenChecks.length) {
+          existing.overriddenChecks = [...new Set([...(existing.overriddenChecks ?? []), ...overriddenChecks])];
+        }
       }
       return;
     }

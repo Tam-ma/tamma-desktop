@@ -4107,6 +4107,31 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
     let (second, body) = &wakes[1];
     assert_eq!(body["ask"]["reason_code"], "plan_decision", "{body}");
     assert_eq!(body["ask"]["stage"], "approve");
+    let draft = body["ask"]["draft_document"]
+        .as_str()
+        .expect("approval wake carries drafted requirements");
+    assert!(
+        draft.contains("Invoice export.") && draft.contains("AC-1"),
+        "{draft}"
+    );
+    // `workflow.status` exposes the pending draft BEFORE approval so the Orchestrator never
+    // approves blind.
+    let pre_status = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    assert_eq!(
+        pre_status["requirements"]["stage"], "approve",
+        "{pre_status}"
+    );
+    assert_eq!(
+        pre_status["requirements"]["document_state"], "draft",
+        "{pre_status}"
+    );
+    let status_draft = pre_status["requirements"]["document"]
+        .as_str()
+        .expect("workflow.status includes drafted requirements before approval");
+    assert!(
+        status_draft.contains("Invoice export.") && status_draft.contains("AC-1"),
+        "{status_draft}"
+    );
     tamma_says(
         &h,
         "Approving.",
@@ -4122,6 +4147,31 @@ fn the_orchestrator_answers_the_requirements_questions_and_approves_them() {
     );
     let out = wf.orc_wake("proj", second).unwrap();
     assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    // The Orchestrator's approval wake prompt received the drafted requirements fenced as
+    // untrusted data, and after approval `workflow.status` marks the requirements approved.
+    let calls = h.chat.calls();
+    let approval_prompt = calls
+        .iter()
+        .map(|c| c.prompt.as_str())
+        .find(|p| p.contains("tamma-requirements-draft"))
+        .expect("Orchestrator approval wake prompt includes fenced requirements draft");
+    assert!(
+        approval_prompt.contains("<tamma-requirements-draft untrusted=\"true\">")
+            && approval_prompt.contains("Invoice export.")
+            && approval_prompt.contains("AC-1"),
+        "{approval_prompt}"
+    );
+    let post_status = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    assert_eq!(
+        post_status["requirements"]["document_state"], "approved",
+        "{post_status}"
+    );
+    assert!(
+        post_status["requirements"]["document"]
+            .as_str()
+            .is_some_and(|d| d.contains("Invoice export.")),
+        "{post_status}"
+    );
     let r = get(&wf, &run);
     assert_eq!(r["status"], "completed", "{r}");
     let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
@@ -4289,4 +4339,85 @@ fn a_question_the_orchestrator_asks_in_chat_stays_held_until_it_passes_the_answe
     let answered = h.events_of("REQUIREMENTS.RUN.ANSWERED");
     assert_eq!(answered[0]["answeredBy"], "orchestrator", "{answered:?}");
     assert!(model.last_prompt("incorporate").contains("Admins only"));
+}
+
+#[test]
+fn cross_project_orchestrator_cannot_read_another_projects_requirements_draft_via_workflow_status()
+{
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |_project: String, message: String| {
+        sink.lock().unwrap().push(message);
+    }));
+    set_dial(&wf, 0);
+    model.push(
+        "write",
+        json!({"issueId": "local", "criteria": [
+            {"id": "AC-1", "form": "checklist", "statement": "Secret project-A billing rule.", "asks": ["ASK-1"]}],
+            "summary": "Confidential project-A requirements.", "outOfScope": [], "assumptions": []}),
+    );
+    let (work, run) = start(&wf, "Build confidential billing rule");
+    assert_eq!(get(&wf, &run)["stage"], "approve");
+
+    // Project B's Orchestrator calling workflow.status on project A's workflow gets
+    // requirements.document and requirements.wait stripped.
+    tamma_says(
+        &h,
+        "Checking.",
+        vec![ToolCall {
+            tool: "workflow.status".into(),
+            args: json!({"workflow_id": work}),
+        }],
+    );
+    tamma_says(&h, "Checked.", vec![]);
+    let other_proj = wf
+        .orc_chat(
+            json!({"project_id": "proj-b", "text": "Check status"}),
+            "local:test",
+        )
+        .unwrap();
+    let other_status = &other_proj["tool_results"][0]["result"];
+    assert_eq!(other_status["workflow_id"], work, "{other_proj}");
+    assert_eq!(
+        other_status["requirements"]["document_state"], "draft",
+        "{other_status}"
+    );
+    assert!(
+        other_status["requirements"].get("document").is_none(),
+        "cross-project Orchestrator must not read requirements.document: {other_status}"
+    );
+    assert!(
+        other_status["requirements"].get("wait").is_none(),
+        "cross-project Orchestrator must not read requirements.wait: {other_status}"
+    );
+    assert!(!other_status.to_string().contains("Confidential project-A"));
+
+    // Project A's own Orchestrator CAN read its own pending requirements draft via workflow.status.
+    let wakes = ask_wakes(&h);
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    let (wake_id, _) = &wakes[0];
+    tamma_says(
+        &h,
+        "Checking own.",
+        vec![ToolCall {
+            tool: "workflow.status".into(),
+            args: json!({"workflow_id": work}),
+        }],
+    );
+    tamma_says(&h, "Checked own.", vec![]);
+    let own_proj = wf.orc_wake("proj", wake_id).unwrap();
+    let own_status = &own_proj["tool_results"][0]["result"];
+    assert!(
+        own_status["requirements"]["document"]
+            .as_str()
+            .is_some_and(|d| d.contains("Confidential project-A requirements.")),
+        "same-project Orchestrator must read requirements.document: {own_status}"
+    );
+    assert!(
+        own_status["requirements"]["wait"].is_object(),
+        "same-project Orchestrator must read requirements.wait: {own_status}"
+    );
 }
