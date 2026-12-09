@@ -4784,6 +4784,11 @@ mod tests {
                 &failing_tests(&run),
             )
         });
+        assert_eq!(
+            (rc.tests_written(), rc.tests_failed()),
+            (Some(2), Some(1)),
+            "{rc:?}"
+        );
         // A real declared test whose title happens to look like a file path is NOT a helper.
         let path_named_text = "\u{2716} ac1_new_fails (0.643ms)\n\
             \u{2714} old_passes (0.085333ms)\n\
