@@ -465,6 +465,11 @@ pub struct Facts {
     /// Start a local coding run in one-session mode (`SESSION = "tdd"`).
     #[serde(default)]
     pub single_session: bool,
+    /// Set when `SESSION` (`"tdd"`) fell back to staged `RED` after its red measurement was
+    /// refused: before staged `RED` runs, Tamma resets the session's non-test production changes
+    /// back to `base_oid` while preserving its test files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_fallback_reset_pending: bool,
     #[serde(default)]
     pub is_bug: bool,
     /// When set, this coding run skipped `design` and `red` to fix reviewer or person-revision

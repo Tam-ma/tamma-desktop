@@ -415,6 +415,10 @@ pub struct State {
     /// run without `SELF_REVIEW`. Local only.
     #[serde(default)]
     pub single_session: bool,
+    /// How many times `SESSION` (`"tdd"`) has retried a refused red measurement before falling
+    /// back to staged `RED`.
+    #[serde(default)]
+    pub session_red_retries: u8,
     /// When set, this coding run skipped `design` and `red` to fix reviewer or person
     /// send-back findings directly from `green` (or `SESSION` when `single_session` is set).
     /// Closed code: `"diff_review"` or `"person_revision"`.
@@ -716,6 +720,7 @@ impl State {
                 .iter()
                 .any(|l| l.trim().eq_ignore_ascii_case(REVISION_LABEL)),
             single_session: false,
+            session_red_retries: 0,
             direct_fix_reason: None,
             skipped_stages: Vec::new(),
             steps: 0,
@@ -1082,6 +1087,17 @@ impl State {
                     (true, RedVerdict::Counted(CountedVerdict::NoNewTests)) => {
                         if c.red_tests_sha256.is_none() {
                             next.last_notes = Some(NO_TESTS_TO_KEEP_NOTE.into());
+                            if self.session_red_retries == 0 {
+                                next.session_red_retries = 1;
+                                next.stage = SESSION.into();
+                                next.is_revision = true;
+                                next.rerun = Some(Rerun {
+                                    reason: "no_tests_to_keep".into(),
+                                    of: None,
+                                    attempt: 1,
+                                });
+                                return next;
+                            }
                             let mut s = next.go(RED);
                             s.single_session = false;
                             s.is_revision = true;
@@ -1136,6 +1152,20 @@ impl State {
                     };
                     if let Some(n) = note {
                         next.last_notes = Some(n);
+                    }
+                    // Allow one in-place SESSION retry so a fixable red refusal keeps the
+                    // session's implementation intact; only fall back to staged RED (which
+                    // drops production changes back to base) if the retry is also refused.
+                    if self.session_red_retries == 0 {
+                        next.session_red_retries = 1;
+                        next.stage = SESSION.into();
+                        next.is_revision = true;
+                        next.rerun = Some(Rerun {
+                            reason: code.into(),
+                            of: None,
+                            attempt: 1,
+                        });
+                        return next;
                     }
                     let mut s = next.go(RED);
                     s.single_session = false;
@@ -3339,9 +3369,29 @@ mod tests {
         if let Some(c) = refused.coding.as_mut() {
             c.already_passing = Some(vec!["ac1_already_passes".into()]);
         }
-        let next = s.advance(Some(&refused), 0);
+        // First red refusal stays in SESSION for one retry, preserving single_session and the
+        // session's implementation while carrying the exact refusal note.
+        let retry = s.advance(Some(&refused), 0);
+        assert_eq!(retry.stage, SESSION);
+        assert!(retry.single_session);
+        assert_eq!(retry.session_red_retries, 1);
+        assert_eq!(retry.red_rewrites, 1);
+        assert!(retry.is_revision);
+        assert!(
+            retry
+                .last_notes
+                .as_deref()
+                .is_some_and(|n| n.contains("ac1_already_passes") && n.contains(RED_MUST_FAIL_RULE)),
+            "{:?}",
+            retry.last_notes
+        );
+        assert_eq!(rerun(&retry), (Some("tests_already_pass"), None, 1));
+
+        // Second red refusal falls back cleanly to staged RED and clears single_session.
+        let next = retry.advance(Some(&refused), 0);
         assert_eq!(next.stage, RED);
-        assert_eq!(next.red_rewrites, 1);
+        assert!(!next.single_session);
+        assert_eq!(next.red_rewrites, 2);
         assert!(next.is_revision);
         assert!(
             next.last_notes
@@ -3516,7 +3566,10 @@ mod tests {
     fn single_session_red_refusal_clears_single_session_for_full_fallback() {
         let s = State::initial_session(&[], 0);
         let refused = session_receipt(2, 0, "assertion", SHA, Some(SHA), true, None);
-        let at_red = s.advance(Some(&refused), 0);
+        let retry = s.advance(Some(&refused), 0);
+        assert_eq!(retry.stage, SESSION);
+        assert!(retry.single_session);
+        let at_red = retry.advance(Some(&refused), 0);
         assert_eq!(at_red.stage, RED);
         assert!(
             !at_red.single_session,

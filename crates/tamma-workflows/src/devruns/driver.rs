@@ -1640,6 +1640,120 @@ impl Workflows {
         })
     }
 
+    /// Drops a failed `SESSION`'s non-test production changes back to `facts.base_oid` while
+    /// preserving its test files before staged `RED` runs, so `RED` never loops on
+    /// `tests_already_pass` against the session's leftover implementation.
+    fn reset_session_prod_for_red_fallback(
+        &self,
+        row: &DevRunRow,
+        root: &Path,
+        git: Option<&tamma_git::Git>,
+        facts: &mut Facts,
+    ) -> Result<()> {
+        let clear_and_save = |facts: &mut Facts| -> Result<()> {
+            facts.session_fallback_reset_pending = false;
+            let saved = facts.clone();
+            self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))
+        };
+        let (Some(git), Some(base)) = (git, facts.base_oid.clone()) else {
+            return clear_and_save(facts);
+        };
+        let base_ok = git
+            .cmd(root)
+            .args(["rev-parse", "--verify", &format!("{base}^{{commit}}")])
+            .run()
+            .is_ok();
+        if !base_ok {
+            return clear_and_save(facts);
+        }
+        let changed = session_changed_files(git, root, &base, &facts.dirty_before);
+        let prod_files: Vec<String> = changed
+            .into_iter()
+            .filter(|rel| {
+                !trusted::is_test_path(rel)
+                    && !rel.is_empty()
+                    && !rel.contains('\0')
+                    && !rel.contains('\\')
+                    && rel != ".git"
+                    && !rel.starts_with(".git/")
+                    && Path::new(rel)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+            })
+            .collect();
+        let head = git
+            .cmd(root)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .ok()
+            .map(|o| o.text());
+        if head.as_deref() != Some(base.as_str()) {
+            if let Err(e) = git.cmd(root).args(["reset", "--soft", &base]).run() {
+                tracing::warn!(run_id = %row.run_id, error = %e, "could not unwind session commits for RED fallback");
+                return clear_and_save(facts);
+            }
+        }
+        if let Err(e) = git.cmd(root).args(["reset", "HEAD"]).run() {
+            tracing::warn!(run_id = %row.run_id, error = %e, "could not unstage index for RED fallback");
+        }
+        let mut dropped: Vec<(String, &'static str)> = Vec::new();
+        for rel in &prod_files {
+            let Some(target) = trusted::contained_file(root, rel) else {
+                continue;
+            };
+            let existed_in_base = git
+                .cmd(root)
+                .args(["cat-file", "-e", &format!("{base}:{rel}")])
+                .run()
+                .is_ok();
+            if existed_in_base {
+                if trusted::is_symlink(&target) {
+                    let _ = std::fs::remove_file(&target);
+                }
+                match git.cmd(root).args(["checkout", &base, "--", rel]).run() {
+                    Ok(_) => dropped.push((rel.clone(), "modified")),
+                    Err(e) => {
+                        tracing::warn!(run_id = %row.run_id, path = %rel, error = %e, "could not restore production file for RED fallback");
+                    }
+                }
+            } else {
+                if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                    if !meta.is_dir() {
+                        match std::fs::remove_file(&target) {
+                            Ok(()) => dropped.push((rel.clone(), "deleted")),
+                            Err(e) => {
+                                tracing::warn!(run_id = %row.run_id, path = %rel, error = %e, "could not remove added production file for RED fallback");
+                            }
+                        }
+                    }
+                }
+                let _ = git
+                    .cmd(root)
+                    .args(["rm", "--cached", "--ignore-unmatch", "--", rel])
+                    .run();
+            }
+        }
+        if !dropped.is_empty() {
+            let mut body = serde_json::Map::new();
+            let files: Vec<Value> = dropped
+                .iter()
+                .map(|(p, kind)| json!({"path": p, "kind": kind}))
+                .collect();
+            body.insert("files".into(), Value::Array(files));
+            body.insert("count".into(), json!(dropped.len()));
+            body.insert("more".into(), json!(0));
+            body.insert("truncated".into(), json!(false));
+            tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+                event_type: tamma_core::act_events::FILES_CHANGED,
+                action_id: "fs.write",
+                key: format!("session_fallback:{}", row.run_id),
+                body,
+                fold: true,
+            });
+        }
+        clear_and_save(facts)
+    }
+
     /// The approval policy of a stage turn: the work run's (the dial, its confirmed commands
     /// and the project's pinned checks, #256), with edits only for stages that edit, and a real
     /// per-run private temp folder (`scratch_dir`) even for standalone dev runs.
@@ -2140,6 +2254,12 @@ impl Workflows {
                 .unwrap_or_default();
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
+        }
+        // Session fell back to staged RED after its red measurement was refused: drop the
+        // session's non-test production changes back to `base_oid` while keeping its test files
+        // so staged RED runs cleanly against base + tests instead of looping on `tests_already_pass`.
+        if kind == Kind::Coding && stage == coding::RED && facts.session_fallback_reset_pending {
+            self.reset_session_prod_for_red_fallback(row, &root, git.as_ref(), &mut facts)?;
         }
         // Session, green or refactor about to run with the red tests changed in a way nobody may
         // accept (no reason, or a reason the reviewer rejected): Tamma puts them back first, so
@@ -3562,6 +3682,7 @@ impl Workflows {
         let (red_out, inspected) = match run_result {
             Ok((out, _, inspected)) => (out, inspected),
             Err((reason, detail)) => {
+                facts.red_refused = None;
                 facts.notes = Some(clip(
                     &format!("Tamma could not measure the red tests ({reason}): {detail}"),
                     coding::MAX_NOTES_CHARS,
@@ -4033,13 +4154,21 @@ impl Workflows {
                     }
                     data.facts.retry_after_ms = None;
                     let moved = stage_id != row.stage || step_seq != row.step_seq;
-                    // Red runs again (or session fell back to red) because Tamma did not accept
-                    // its result: the event says why.
+                    // Red runs again (or session retries / falls back to red) because Tamma did
+                    // not accept its result: the event says why.
                     let red_refused = (kind == Kind::Coding
                         && matches!(row.stage.as_str(), coding::RED | coding::SESSION)
-                        && stage_id == coding::RED)
+                        && matches!(stage_id.as_str(), coding::RED | coding::SESSION))
                         .then(|| data.facts.red_refused.as_ref().map(trusted::RedRefusal::code))
                         .flatten();
+                    // Falling back from SESSION to staged RED must drop the session's production
+                    // code back to `base_oid` before RED starts.
+                    if kind == Kind::Coding
+                        && row.stage == coding::SESSION
+                        && stage_id == coding::RED
+                    {
+                        data.facts.session_fallback_reset_pending = true;
+                    }
                     if row.engine == "local" {
                         data.facts.brief = brief;
                         row.round = round;
@@ -4053,8 +4182,8 @@ impl Workflows {
                             row.round += 1;
                         }
                     }
-                    // Past red (accepted, or a revision that adds no tests), nothing is refused.
-                    if stage_id != coding::RED {
+                    // Past red/session (accepted, or a revision that adds no tests), nothing is refused.
+                    if !matches!(stage_id.as_str(), coding::RED | coding::SESSION) {
                         data.facts.red_refused = None;
                     }
                     row.stage = stage_id;
@@ -5873,7 +6002,24 @@ fn pick_red_tree(
             }
         }
         if let Some((oid, changed)) = best {
-            return RedTree::CommitA { oid, changed };
+            let candidates = session_changed_files(git, root, base, dirty_before);
+            let commit_tests: Vec<&String> = changed
+                .iter()
+                .filter(|p| trusted::is_test_path(p))
+                .collect();
+            let has_newer_test_file = candidates
+                .iter()
+                .filter(|p| trusted::is_test_path(p))
+                .any(|p| !changed.contains(p));
+            let test_files_match_commit_a = !has_newer_test_file && !commit_tests.is_empty() && {
+                let mut args: Vec<&str> = vec!["diff", "--quiet", &oid, "--"];
+                args.extend(commit_tests.iter().map(|p| p.as_str()));
+                git.cmd(root).args(args).run().is_ok()
+            };
+            if test_files_match_commit_a {
+                return RedTree::CommitA { oid, changed };
+            }
+            return RedTree::Overlay { candidates };
         }
     }
     RedTree::Overlay {

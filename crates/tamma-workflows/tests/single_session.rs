@@ -410,8 +410,7 @@ fn red_falls_back_to_overlay_when_there_is_no_tests_only_commit() {
 fn red_tests_that_already_pass_are_refused_and_fall_back_to_red() {
     let (_h, repo, agent, _runner, wf, base_oid) = setup(true);
 
-    // Agent writes tests that already pass on base: Tamma's own red run catches it and falls
-    // back to the separate `red` stage.
+    // Turn 1 (SESSION): writes tests that already pass on base -> refused, retries once in SESSION.
     agent.push(|turn| {
         assert_eq!(turn.stage, coding::SESSION);
         let root = turn.cwd.as_ref().unwrap();
@@ -425,8 +424,21 @@ fn red_tests_that_already_pass_are_refused_and_fall_back_to_red() {
             "checks": ok_checks(coding::SESSION),
         }))
     });
-    // The fallback `red` turn stops here with a retryable error so we can assert the stage
-    // transition and refusal state cleanly.
+    // Turn 2 (SESSION retry): sees refusal reason, still leaves passing tests -> falls back to RED.
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        assert!(
+            turn.prompt.contains(coding::RED_MUST_FAIL_RULE),
+            "SESSION retry prompt must carry the refusal reason: {}",
+            turn.prompt
+        );
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+    // Turn 3 (fallback RED): stops here with a retryable error so we can assert stage & refusal.
     agent.push(|turn| {
         assert_eq!(turn.stage, coding::RED);
         assert!(
@@ -447,7 +459,7 @@ fn red_tests_that_already_pass_are_refused_and_fall_back_to_red() {
     assert_eq!(run["summary"]["tests_failed"], 0, "{run}");
 
     let stages: Vec<String> = agent.turns().into_iter().map(|t| t.stage).collect();
-    assert_eq!(stages, vec![coding::SESSION, coding::RED]);
+    assert_eq!(stages, vec![coding::SESSION, coding::SESSION, coding::RED]);
 }
 
 #[test]
@@ -857,17 +869,18 @@ fn commit_a_that_deletes_production_code_is_rejected_and_falls_back_to_overlay()
         }))
     });
     agent.push(|turn| {
-        assert_eq!(turn.stage, coding::RED);
-        Err(PortError::retryable("pause at fallback red"))
+        assert_eq!(turn.stage, coding::SESSION);
+        Err(PortError::retryable("pause at session retry"))
     });
 
     let id = start_session(&wf, &repo, &base_oid, None);
     let _ = wf.devrun_drive(&id).unwrap();
 
     // Commit A modified/deleted existing prod code, so pick_red_tree MUST reject it, fall back to
-    // base + test overlay, discover the tests already pass on base, and refuse red.
+    // base + test overlay, discover the tests already pass on base, and refuse red (retrying
+    // once in SESSION before falling back to staged RED).
     let run = wf.devruns_get(json!({"run_id": id})).unwrap();
-    assert_eq!(run["stage"], coding::RED, "{run}");
+    assert_eq!(run["stage"], coding::SESSION, "{run}");
     assert_eq!(run["summary"]["red_refused"], "tests_already_pass", "{run}");
     let measured = h.events_of("DEVRUN.TESTS.MEASURED");
     assert!(
@@ -926,8 +939,7 @@ fn commit_a_with_multiline_impl_commented_todo_or_generic_throw_falls_back_to_ov
 fn session_fallback_to_red_completes_full_pipeline_without_design_notes() {
     let (h, repo, agent, runner, wf, base_oid) = setup(false);
 
-    // Turn 1 (SESSION): commits no new tests -> refused (`no_new_tests`) -> falls back to RED
-    // with `single_session: false`.
+    // Turn 1 (SESSION): commits no new tests -> refused (`no_new_tests`) -> retries once in SESSION.
     agent.push(|turn| {
         assert_eq!(turn.stage, coding::SESSION);
         Ok(json!({
@@ -936,7 +948,16 @@ fn session_fallback_to_red_completes_full_pipeline_without_design_notes() {
             "checks": ok_checks(coding::SESSION),
         }))
     });
-    // Turn 2 (RED): writes failing test file (no impl yet).
+    // Turn 2 (SESSION retry): still commits no new tests -> falls back to RED (`single_session: false`).
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+    // Turn 3 (RED): writes failing test file (no impl yet).
     agent.push(|turn| {
         assert_eq!(turn.stage, coding::RED);
         let root = turn.cwd.as_ref().unwrap();
@@ -1028,6 +1049,7 @@ fn session_fallback_to_red_completes_full_pipeline_without_design_notes() {
         stages,
         vec![
             coding::SESSION,
+            coding::SESSION,
             coding::RED,
             coding::GREEN,
             coding::REFACTOR,
@@ -1036,7 +1058,7 @@ fn session_fallback_to_red_completes_full_pipeline_without_design_notes() {
             coding::VERIFY,
             coding::SELF_REVIEW,
         ],
-        "fallback path must run full RED -> GREEN -> REFACTOR -> VERIFY -> GREEN -> VERIFY -> SELF_REVIEW"
+        "fallback path must run SESSION retry then full RED -> GREEN -> REFACTOR -> VERIFY -> GREEN -> VERIFY -> SELF_REVIEW"
     );
     assert!(
         h.events_of("WORKFLOW.INPUT.MISSING").is_empty(),
@@ -1671,4 +1693,255 @@ fn fast_path_run_fixing_and_completion_remediation_stay_full_test_first() {
             "{label}: {view}"
         );
     }
+}
+
+/// When `SESSION` red is refused on Turn 1 (e.g. a test passed on base even though the agent
+/// already wrote Commit A + Commit B implementation), Tamma retries once in `SESSION` (keeping the
+/// implementation), detects that Turn 2 updated the test file past Commit A, measures the updated
+/// test via `overlay` against `base`, and completes via zero-agent `VERIFY` without falling back
+/// to staged `RED`.
+#[test]
+fn session_red_refusal_retries_once_in_session_and_measures_updated_tests_via_overlay() {
+    let (h, repo, agent, runner, wf, base_oid) = setup(false);
+
+    // Turn 1 (SESSION): commits Commit A (tests) + Commit B (real implementation).
+    // Override Turn 1's red measurement (pushed after baseline has already run) so the initial
+    // test appears to already pass on base.
+    let runner_for_t1 = runner.clone();
+    agent.push(move |turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        git_commit(root, "test: initial tests (commit A)");
+
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        git_commit(root, "feat: implement greet (commit B)");
+
+        runner_for_t1.push_test_override(CommandOutcome {
+            exit_code: Some(0),
+            timed_out: false,
+            output_tail: PASS6.into(),
+            full_output: None,
+            report: None,
+        });
+
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+
+    // Turn 2 (SESSION retry): sees refusal reason, implementation is STILL intact in worktree,
+    // updates the test file on top of Commit B (Commit C).
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        assert!(
+            turn.prompt.contains(coding::RED_MUST_FAIL_RULE),
+            "SESSION retry must include refusal note: {}",
+            turn.prompt
+        );
+        let root = turn.cwd.as_ref().unwrap();
+        let impl_src = std::fs::read_to_string(root.join("src/greet.rs")).unwrap();
+        assert!(
+            impl_src.contains("\"hi\""),
+            "SESSION retry must preserve implementation: {impl_src}"
+        );
+        std::fs::write(
+            root.join("tests/greet_test.rs"),
+            format!("{RED_TEST}// updated to fail on base\n"),
+        )
+        .unwrap();
+        git_commit(root, "test: tighten red test assertion");
+
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+
+    let id = start_session(&wf, &repo, &base_oid, None);
+    let status = wf.devrun_drive(&id).unwrap();
+    assert_eq!(status, "completed");
+
+    let stages: Vec<String> = agent.turns().into_iter().map(|t| t.stage).collect();
+    assert_eq!(
+        stages,
+        vec![coding::SESSION, coding::SESSION],
+        "recoverable red refusal must stay in SESSION and finish with zero-agent VERIFY"
+    );
+
+    // Turn 1 used commit_a (and was refused); Turn 2 edited tests after commit_a, so
+    // pick_red_tree MUST switch to overlay to measure the updated tests rather than stale commit_a!
+    let measured = h.events_of("DEVRUN.TESTS.MEASURED");
+    let red_trees: Vec<Option<&str>> = measured
+        .iter()
+        .filter(|e| e["measuredStage"] == coding::RED)
+        .map(|e| e["redTree"].as_str())
+        .collect();
+    assert_eq!(
+        red_trees,
+        vec![Some("commit_a"), Some("overlay")],
+        "Turn 2 must measure updated tests via overlay instead of stale commit_a: {measured:?}"
+    );
+}
+
+/// When `SESSION` fails red twice and falls back to staged `RED`, Tamma unwinds the session's
+/// commits back to `base_oid`, restores modified production files and deletes newly added
+/// production files, while preserving the session's test files so staged `RED` succeeds on its
+/// first attempt instead of looping on `tests_already_pass`.
+#[test]
+fn session_fallback_to_red_drops_production_changes_and_keeps_tests() {
+    let (_h, repo, agent, runner, wf, _initial_base) = setup(false);
+
+    // Seed an existing production file at base so we test BOTH restoring a modified production
+    // file AND removing a newly added production file.
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/greet.rs"), "// base placeholder\n").unwrap();
+    git_commit(&repo, "base: seed src/greet.rs");
+    let base_oid = git_run(&repo, &["rev-parse", "HEAD"]);
+
+    // Turn 1 (SESSION): commits tests + modified `src/greet.rs` + brand-new `src/helper.rs`.
+    // Push two passing red overrides inside Turn 1 (after baseline already ran) so both
+    // SESSION red runs are refused (`tests_already_pass`), forcing fallback to staged RED.
+    let runner_for_t1 = runner.clone();
+    agent.push(move |turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        git_commit(root, "test: add greet tests");
+
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/helper.rs"),
+            "pub fn extra() -> usize { 1 }\n",
+        )
+        .unwrap();
+        git_commit(root, "feat: implement greet and helper");
+
+        for _ in 0..2 {
+            runner_for_t1.push_test_override(CommandOutcome {
+                exit_code: Some(0),
+                timed_out: false,
+                output_tail: PASS6.into(),
+                full_output: None,
+                report: None,
+            });
+        }
+
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+
+    // Turn 2 (SESSION retry): still refused -> falls back to staged RED.
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+
+    // Turn 3 (fallback RED): verify production code is back to base_oid and test file is kept!
+    let expected_base = base_oid.clone();
+    agent.push(move |turn| {
+        assert_eq!(turn.stage, coding::RED);
+        let root = turn.cwd.as_ref().unwrap();
+        assert_eq!(
+            git_run(root, &["rev-parse", "HEAD"]),
+            expected_base,
+            "SESSION -> RED fallback must unwind HEAD back to base_oid"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/greet.rs")).unwrap(),
+            "// base placeholder\n",
+            "modified production file must be restored to base_oid before RED runs"
+        );
+        assert!(
+            !root.join("src/helper.rs").exists(),
+            "newly added production file must be removed before RED runs"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tests/greet_test.rs")).unwrap(),
+            RED_TEST,
+            "session test file must be preserved for staged RED"
+        );
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "document": "Red tests fail cleanly against base.",
+            "checks": ok_checks(coding::RED),
+        }))
+    });
+
+    // Turn 4 (GREEN): writes implementation cleanly.
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::GREEN);
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        Ok(json!({
+            "status": "succeeded",
+            "checks": ok_checks(coding::GREEN),
+        }))
+    });
+
+    // Turn 5 (REFACTOR), Turn 6 (VERIFY).
+    for stage in [coding::REFACTOR, coding::VERIFY] {
+        agent.push(move |turn| {
+            assert_eq!(turn.stage, stage);
+            Ok(json!({
+                "status": "succeeded",
+                "checks": ok_checks(stage),
+            }))
+        });
+    }
+    // Turn 7 (SELF_REVIEW): approves -> COMPLETE.
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::SELF_REVIEW);
+        Ok(json!({
+            "status": "succeeded",
+            "review_approved": true,
+            "document": "All checks passed.",
+            "checks": ok_checks(coding::SELF_REVIEW),
+        }))
+    });
+
+    let id = start_session(&wf, &repo, &base_oid, None);
+    let status = wf.devrun_drive(&id).unwrap();
+    assert_eq!(status, "completed");
+
+    let stages: Vec<String> = agent.turns().into_iter().map(|t| t.stage).collect();
+    assert_eq!(
+        stages,
+        vec![
+            coding::SESSION,
+            coding::SESSION,
+            coding::RED,
+            coding::GREEN,
+            coding::REFACTOR,
+            coding::VERIFY,
+            coding::SELF_REVIEW,
+        ],
+        "staged RED must succeed on its very first attempt once production code is dropped"
+    );
 }
