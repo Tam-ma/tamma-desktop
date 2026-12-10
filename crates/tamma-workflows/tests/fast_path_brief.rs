@@ -365,6 +365,63 @@ fn brief_rejects_uncovered_asked_item() {
     );
 }
 
+/// A draft with a brief violation (here an unknown test task) and an uncovered asked item
+/// gets both in its one repair turn: the asked-item check does not wait for the other
+/// violations to be fixed first. Tabby i17t: two repair rounds, 4 minutes.
+#[test]
+fn brief_repair_names_asked_items_with_the_other_violations() {
+    let h = Harness::new();
+    let (wf, model) = open_with_requirements(&h);
+    let ledger = asked::build(&[Source {
+        id: "msg-1".into(),
+        kind: SourceKind::Message,
+        text: ASK_BRIEF.into(),
+    }]);
+    let first_ask = ledger.items[0].id.clone();
+    let second_ask = ledger.items[1].id.clone();
+
+    let mut bad = examples::valid_example(K::WorkBrief);
+    bad["plan"]["acceptanceTests"] = json!([
+        {"criterion": "AC-1", "test": "ac1_formats_row"}
+    ]);
+    bad["testSpec"]["cases"][0]["taskId"] = json!("NO-SUCH-TASK");
+    let mut good = examples::valid_example(K::WorkBrief);
+    good["plan"]["acceptanceTests"] = bad["plan"]["acceptanceTests"].clone();
+    good["plan"]["summary"] = json!(format!("Deliver {first_ask} and {second_ask}."));
+    h.agent.push_body(K::WorkBrief, bad);
+    h.agent.push_body(K::WorkBrief, good);
+
+    let _work_id = start_brief_with_requirements(
+        &h,
+        &wf,
+        &model,
+        ASK_BRIEF,
+        json!([
+            {"id": "AC-1", "form": "checklist", "statement": "Formats row.", "asks": [first_ask]},
+            {"id": "AC-2", "form": "checklist", "statement": "Exports rows to CSV.", "asks": [second_ask]}
+        ]),
+    );
+
+    let calls = work_brief_calls(&h);
+    assert!(calls.len() >= 2, "the draft triggers a repair");
+    let codes: Vec<&str> = calls[1]
+        .violations
+        .iter()
+        .map(|v| v.code.as_str())
+        .collect();
+    assert!(
+        codes.contains(&"TEST_SPEC.UNKNOWN_TASK"),
+        "expected TEST_SPEC.UNKNOWN_TASK, got {codes:?}"
+    );
+    assert!(
+        calls[1]
+            .violations
+            .iter()
+            .any(|v| v.code == asked::MISSING && v.pointer.starts_with("/plan")),
+        "expected ASKED.ITEM_MISSING under /plan in the same repair, got {codes:?}"
+    );
+}
+
 /// Case 4: a test case with an unknown `taskId` is sent back with `TEST_SPEC.UNKNOWN_TASK`
 /// prefixed under `/testSpec`.
 #[test]

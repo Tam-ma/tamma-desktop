@@ -202,6 +202,42 @@ pub fn find_cycle_nodes<'a>(nodes: &[(&'a str, Vec<&'a str>)]) -> Vec<&'a str> {
     cycle
 }
 
+/// Puts a findings list in score order when its ranks run 1, 2, 3… but a later finding scores
+/// higher than an earlier one (`FINDINGS.RANKING_UNSTABLE`): the findings are sorted by score,
+/// highest first (ties keep their order), and ranked again. Tamma does this itself rather than
+/// asking the model to redo the document: the scores are the model's own measure, and the order
+/// follows from them. Applies to a findings document and a work brief's `findings`. Any other
+/// body, or a list without a number score on every finding, is returned as it was. Tabby i16t:
+/// a work brief's repair for this alone took 1.5 minutes.
+pub fn settle_rankings(key: DocumentTypeKey, mut body: Value) -> Value {
+    use DocumentTypeKey as K;
+    let list = match key {
+        K::Findings => body.get_mut("findings"),
+        K::WorkBrief => body.get_mut("findings").and_then(|f| f.get_mut("findings")),
+        _ => None,
+    };
+    if let Some(Value::Array(items)) = list {
+        let score = |x: &Value| x.get("score").and_then(Value::as_f64);
+        let ranked = items
+            .iter()
+            .enumerate()
+            .all(|(i, x)| x.get("rank").and_then(Value::as_f64) == Some((i + 1) as f64));
+        let scored = items.iter().all(|x| score(x).is_some());
+        let unstable = items.windows(2).any(|w| score(&w[1]) > score(&w[0]));
+        if ranked && scored && unstable {
+            items.sort_by(|a, b| {
+                score(b)
+                    .partial_cmp(&score(a))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for (i, x) in items.iter_mut().enumerate() {
+                x["rank"] = Value::from(i + 1);
+            }
+        }
+    }
+    body
+}
+
 /// Runs the deterministic semantic checks of `key` over a shape-valid `body`.
 pub fn check_semantics(key: DocumentTypeKey, d: &Value) -> Vec<Violation> {
     let mut c = Ctx { out: Vec::new() };
@@ -728,4 +764,57 @@ pub fn check_external(key: DocumentTypeKey, d: &Value, refs: &ReferenceSets) -> 
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod settle_rankings_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn findings_out_of_score_order_are_sorted_and_ranked_again() {
+        let body = json!({"findings": {"findings": [
+            {"id": "a", "rank": 1, "score": 0.6},
+            {"id": "b", "rank": 2, "score": 0.9},
+            {"id": "c", "rank": 3, "score": 0.6},
+        ]}});
+        let settled = settle_rankings(DocumentTypeKey::WorkBrief, body);
+        let ids: Vec<(&str, u64)> = settled["findings"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| (x["id"].as_str().unwrap(), x["rank"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(ids, [("b", 1), ("a", 2), ("c", 3)]);
+        assert!(
+            check_semantics(DocumentTypeKey::Findings, &settled["findings"])
+                .iter()
+                .all(|v| v.code != "FINDINGS.RANKING_UNSTABLE")
+        );
+    }
+
+    #[test]
+    fn a_list_tamma_cannot_settle_is_left_as_it_was() {
+        // Ranks that do not run 1, 2, 3…: the model is asked to fix them.
+        let gaps = json!({"findings": [
+            {"id": "a", "rank": 1, "score": 0.2},
+            {"id": "b", "rank": 3, "score": 0.9},
+        ]});
+        assert_eq!(
+            settle_rankings(DocumentTypeKey::Findings, gaps.clone()),
+            gaps
+        );
+        // A finding with no number score.
+        let unscored = json!({"findings": [
+            {"id": "a", "rank": 1, "score": 0.2},
+            {"id": "b", "rank": 2},
+        ]});
+        assert_eq!(
+            settle_rankings(DocumentTypeKey::Findings, unscored.clone()),
+            unscored
+        );
+        // Another document type.
+        let plan = json!({"findings": [{"rank": 1, "score": 0.1}, {"rank": 2, "score": 0.9}]});
+        assert_eq!(settle_rankings(DocumentTypeKey::Plan, plan.clone()), plan);
+    }
 }

@@ -341,6 +341,19 @@ pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
             updated_at: model::text(&t, &["updated_at", "created_at"]).unwrap_or_default(),
         });
     }
+    if filter.matches("pending") {
+        let mut events = Vec::new();
+        model::replay_pages(
+            &mut s.client,
+            crate::chat::question_filter()?,
+            tamma_core::Seq::ZERO,
+            None,
+            None,
+            |page| events.extend(page.events.iter().cloned()),
+        )
+        .await?;
+        items.extend(crate::chat::open_questions(&events));
+    }
     let pending = items.iter().filter(|i| i.pill == "pending").count();
     let mut human = String::new();
     if items.is_empty() {

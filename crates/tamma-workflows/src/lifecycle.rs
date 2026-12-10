@@ -2031,7 +2031,11 @@ impl Workflows {
             self.produce_turn(ctx, &run, &op_id, req, (&inputs, &available))?
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
-        let body = output.get("body").filter(|b| b.is_object()).cloned();
+        let body = output
+            .get("body")
+            .filter(|b| b.is_object())
+            .cloned()
+            .map(|b| crate::documents::semantic::settle_rankings(spec.document_type, b));
         let failed_now = if body.is_none() {
             failed_output_account_ids(&output, run.repair_attempt < self.cfg.limits.max_repairs)
         } else {
@@ -2147,8 +2151,11 @@ impl Workflows {
             // The plan, the test specification and the design brief also keep what the person
             // asked for: none leaves an asked item out or calls it out of scope or not
             // supported (see `crate::asked`). Only the person drops one. Both are reported
-            // together, so one repair round fixes both.
-            if report.ok {
+            // together, and together with any shape or brief violation the reply already has,
+            // so one repair round fixes all of them. Tabby i17t: a brief flagged only for its
+            // missing `ux` was repaired, then flagged for 58 asked items its first draft had
+            // already left out (two repair rounds, 4 minutes).
+            {
                 if let Some(b) = &body {
                     let requirements = ctx.requirements.as_ref().and_then(|r| r.body.as_str());
                     let mut problems = Vec::new();
@@ -2212,7 +2219,9 @@ impl Workflows {
                         }
                     }
                     if !problems.is_empty() {
-                        report = ValidationReport::from_violations(problems);
+                        let mut all = report.violations.clone();
+                        all.extend(problems);
+                        report = ValidationReport::from_violations(all);
                     }
                 }
             }
