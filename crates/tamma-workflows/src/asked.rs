@@ -229,6 +229,15 @@ impl Ledger {
 
     /// The asked items as a brief for a later step (only the items, given as data).
     pub fn brief(&self) -> Option<String> {
+        self.brief_with(None)
+    }
+
+    /// [`Ledger::brief`], with the approved `requirements` text: its exact strings list every
+    /// string the done gate checks ([`exact_to_show`], which reads the accepted criteria and
+    /// quoted words such as "Currency" too) next to the ones the person gave
+    /// ([`exact_given`]). Tabby i18t: the pre-merge check failed on the "Currency" label, a
+    /// string the coding run was never listed.
+    pub fn brief_with(&self, requirements: Option<&str>) -> Option<String> {
         if self.items.is_empty() {
             return None;
         }
@@ -254,7 +263,13 @@ impl Ledger {
                 None => format!("- {}", i.line()),
             })
             .collect();
-        let exact: Vec<String> = exact_given(self, None)
+        let mut strings = exact_given(self, None);
+        for (e, origin) in exact_to_show(self, requirements) {
+            if !strings.iter().any(|(s, _)| *s == e) {
+                strings.push((e, origin));
+            }
+        }
+        let exact: Vec<String> = strings
             .into_iter()
             .map(|(e, origin)| format!("- {origin}: \"{e}\""))
             .collect();
@@ -1382,6 +1397,24 @@ pub fn uncovered<'a>(
         .collect()
 }
 
+/// Every string in a document body, one per line, but for a list of things to avoid (a design
+/// brief's `avoid`): all it names is ruled out, so none of it asks for a string in another form.
+fn body_text_but_avoids(body: &Value) -> String {
+    let mut body = body.clone();
+    fn drop_avoids(v: &mut Value) {
+        match v {
+            Value::Array(a) => a.iter_mut().for_each(drop_avoids),
+            Value::Object(o) => {
+                o.retain(|k, _| !k.eq_ignore_ascii_case("avoid"));
+                o.values_mut().for_each(drop_avoids);
+            }
+            _ => {}
+        }
+    }
+    drop_avoids(&mut body);
+    body_text(&body)
+}
+
 /// Every string in a document body, one per line.
 pub fn body_text(body: &Value) -> String {
     fn walk(v: &Value, out: &mut Vec<String>) {
@@ -1448,6 +1481,10 @@ pub fn document_violations(
     if document_type != DocumentTypeKey::Plan {
         let given = exact_given(ledger, requirements);
         let tests = document_type == DocumentTypeKey::TestSpec;
+        // Tabby i20t: the brief's `avoid` list held "Non-breaking or thin spaces around '→' in
+        // the amount text", which keeps the given string; read as plain text it asked for
+        // another space, and a repair round (1m39s) rewrote a brief that was right.
+        let text = body_text_but_avoids(body);
         out.extend(exact_changes(&given, &text, tests).into_iter().map(|(exact, origin, said)| {
             Violation::new(
                 EXACT_CHANGED,
@@ -1569,6 +1606,7 @@ fn quoted(text: &str, any_shape: bool) -> Vec<String> {
         });
         // A quote wrapped onto the next line is one quote; one that runs on longer is not.
         if (shaped || any_shape)
+            && !is_template(&inner)
             && inner.chars().count() >= 2
             && inner.matches('\n').count() <= 1
             && !out.contains(&inner)
@@ -1578,6 +1616,47 @@ fn quoted(text: &str, any_shape: bool) -> Vec<String> {
         i = end + 1;
     }
     out
+}
+
+/// Whether `text` is a pattern for many strings, not one: an ellipsis ("…" or "...") after a
+/// symbol, a digit, a space or the start holds the place of a value ("€… → $…"). One after a
+/// letter ("Saving…") is part of the text. Tabby i20t: AC-29's "€… → $…" was checked as a
+/// string to show, though no page could ever show it.
+fn is_pattern(text: &str) -> bool {
+    [
+        text.match_indices('…').collect::<Vec<_>>(),
+        text.match_indices("...").collect(),
+    ]
+    .concat()
+    .into_iter()
+    .any(|(at, _)| !text[..at].ends_with(char::is_alphabetic))
+}
+
+/// Whether quoted text is a format with named placeholders ("<CURRENCY> <amount with two
+/// decimals>"), not a string shown as written: no program prints the placeholder itself, so no
+/// test can hold it. A placeholder is `<…>` around a name of letters, digits, spaces, `_` or
+/// `-` that starts with a letter and has a space or `_` or no lower-case letter in it; an HTML
+/// tag (`<b>`, `<br/>`, `<a href="x">`) is not one. Tabby i15t: AC-18's
+/// "<CURRENCY> <amount with two decimals>" failed the exact-strings check twice (26 minutes).
+fn is_template(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('>') else {
+            return false;
+        };
+        let name = &after[..close];
+        let placeholder = name.chars().next().is_some_and(char::is_alphabetic)
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+            && (name.contains([' ', '_']) || !name.chars().any(char::is_lowercase));
+        if placeholder {
+            return true;
+        }
+        rest = &after[close + 1..];
+    }
+    false
 }
 
 /// Quoted text too long to be a string to show: over [`EXACT_MAX`] characters.
@@ -1590,7 +1669,7 @@ fn is_quote(q: &str) -> bool {
 pub fn exact_strings(text: &str) -> Vec<String> {
     quoted(text, false)
         .into_iter()
-        .filter(|q| !is_quote(q))
+        .filter(|q| !is_quote(q) && !is_pattern(q))
         .collect()
 }
 
@@ -1599,7 +1678,7 @@ pub fn exact_strings(text: &str) -> Vec<String> {
 fn quoted_strings(text: &str) -> Vec<String> {
     quoted(text, true)
         .into_iter()
-        .filter(|q| !is_quote(q))
+        .filter(|q| !is_quote(q) && !is_pattern(q))
         .collect()
 }
 
@@ -1732,8 +1811,14 @@ fn signs_first(text: &str) -> String {
 /// Whether `line` writes `exact` in another form: a run of it shows the same characters as
 /// the string, in the same order but with other spaces or invisible characters, or with a
 /// currency or unit sign on the other side of its number ("50.00 € → 54.25 $"). Where it is
-/// written exactly it is not looked at again.
+/// written exactly it is not looked at again. A string of one visible character (" → ") is
+/// told apart only by its spaces: that character alone ("no '→'", "135→1") names it or is
+/// shorthand, not the string written wrong. A longer given string holding it ("€50.00 →
+/// $54.25") still catches it written without the spaces.
 fn changed_form(exact: &str, line: &str) -> bool {
+    if marked(exact).len() < 2 {
+        return false;
+    }
     let line = line.replace(exact, "\u{1}");
     reads_as(&marked(exact), &marked(&line))
         || reads_as(&marked(&signs_first(exact)), &marked(&signs_first(&line)))
@@ -1933,13 +2018,54 @@ pub fn exact_to_show(ledger: &Ledger, requirements: Option<&str>) -> Vec<(String
     for item in ledger.live() {
         add(item.lead.as_deref(), &item.quote, &item.id);
     }
-    for c in requirements
+    let criteria = requirements
         .map(crate::done_gates::acceptance_criteria)
-        .unwrap_or_default()
-    {
+        .unwrap_or_default();
+    for c in &criteria {
         add(None, &c.text, &c.id);
     }
+    // A string a criterion says is not shown ("None carries 'public, max-age=60'") is what
+    // the change takes away, whatever an asked item says of it. Tabby i20t: ASK-47 quoted the
+    // header the Worker wrongly sent, and AC-35 asked that no response carry it.
+    out.retain(|(s, _)| !criteria.iter().any(|c| says_not_shown(&c.text, s)));
     out
+}
+
+/// Whether `text` says `exact` is not shown: a "no", "not", "never", "none", "nothing" or
+/// "without" among the three words before it, in its sentence ("the console shows no
+/// 'Uncaught …' error", "None carries 'public, max-age=60'").
+fn says_not_shown(text: &str, exact: &str) -> bool {
+    const QUOTES: &[char] = &['\'', '"', '`', '“', '”', '‘', '’'];
+    let ends = sentence_ends(text);
+    text.match_indices(exact).any(|(at, _)| {
+        let end = at + exact.len();
+        if !(text[..at].ends_with(QUOTES) && text[end..].starts_with(QUOTES)) {
+            return false;
+        }
+        let start = ends.iter().rev().find(|&&e| e <= at).copied().unwrap_or(0);
+        let ws = lower_words(&text[start..at]);
+        ws[ws.len().saturating_sub(3)..].iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "no" | "not" | "never" | "none" | "nothing" | "without"
+            )
+        })
+    })
+}
+
+/// Whether a quoted string stands in the Given clause of a Given/When/Then sentence: `before`
+/// (its sentence up to the string) has "given" and no "when" or "then" after it, and `after`
+/// (the rest of its sentence) has a "when" or a "then".
+fn in_given_clause(before: &str, after: &str) -> bool {
+    let before = lower_words(before);
+    let Some(given) = before.iter().rposition(|w| w == "given") else {
+        return false;
+    };
+    let clause_open = !before[given..].iter().any(|w| w == "when" || w == "then");
+    clause_open
+        && lower_words(after)
+            .iter()
+            .any(|w| w == "when" || w == "then")
 }
 
 /// The words of `text`, in lower case, an apostrophe kept inside a word ("don't").
@@ -1976,8 +2102,9 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         found = true;
         let start = ends.iter().rev().find(|&&e| e <= at).copied().unwrap_or(0);
         // A string given as an example ("a formula that shows text (for example ="Name")") is
-        // one of many that would do: no output word makes it the one to show.
-        if given_as_example(&text[start..at]) {
+        // one of many that would do: no output word makes it the one to show. So is each
+        // string listed after it ("(for example "JPY" or "eur")").
+        if given_as_example(before_listed(&text[start..at])) {
             continue;
         }
         let stop = ends
@@ -1985,6 +2112,13 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
             .find(|&&e| e > end)
             .copied()
             .unwrap_or(text.len());
+        // A string in a criterion's Given clause ("Given the page showing a EUR expense of
+        // "10.00" at "1.085", when …, then …") is the case's setup data, not what the change
+        // shows: the test puts it there. Tabby i19t: AC-26's "10.00" and "1.085" failed the
+        // exact-strings check while the strings its Then clause names were all proven.
+        if in_given_clause(&text[start..at], &text[end..stop]) {
+            continue;
+        }
         // Marked exact before it in its sentence, or right after it. A mark before a string
         // given as an example ("Tests that assert formula text compare it exactly, for example
         // "=B2*C2"") is about a kind of text: the example is not a string to show.
@@ -2079,6 +2213,33 @@ fn output_is_passive(after: &[String]) -> bool {
             && after[at.saturating_sub(2)..at]
                 .iter()
                 .any(|w| BE.contains(&w.as_str())))
+}
+
+/// `head` (a sentence up to a quoted string, ending in its opening quote) less the quoted
+/// strings listed just before it: "(for example "JPY" or "" is read as "(for example "".
+fn before_listed(head: &str) -> &str {
+    const QUOTES: &[char] = &['\'', '"', '`', '“', '”', '‘', '’'];
+    let mut h = head;
+    loop {
+        let t = h.trim_end_matches(QUOTES).trim_end();
+        let Some(t) = [" or", " and", " nor", ","]
+            .iter()
+            .find_map(|sep| t.strip_suffix(sep))
+            .map(str::trim_end)
+        else {
+            return h;
+        };
+        let Some(listed) = t.strip_suffix(QUOTES) else {
+            return h;
+        };
+        let Some(open) = listed.rfind(QUOTES) else {
+            return h;
+        };
+        h = &listed[..=open];
+        if h.is_empty() {
+            return h;
+        }
+    }
 }
 
 /// Whether `head` (a sentence up to a quoted string) gives the string as an example: its last
@@ -2885,6 +3046,25 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_symbol_is_not_a_one_symbol_string_written_wrong() {
+        // tabby-currency, local run i23t: the requirements give " → ", and the brief was sent
+        // back four times for naming the arrow ("USD rows have no '→'", "with ordinary spaces
+        // around →.") and for shorthand in a test note ("usd 1 (135→1)").
+        let given = vec![
+            (" → ".to_owned(), "ASK-35".to_owned()),
+            ("€50.00 → $54.25".to_owned(), "ASK-6".to_owned()),
+        ];
+        let text = "USD rows have no '→'; hasRateControl false\n\
+                    usd 1 (135→1); each converts to 0\n\
+                    Row text: '€50.00 → $54.25' with ordinary spaces around →.";
+        assert!(exact_changes(&given, text, true).is_empty());
+        // The amounts run together are still the longer given string written wrong.
+        let wrong = exact_changes(&given, "Row text: '€50.00→$54.25'", true);
+        assert_eq!(wrong.len(), 1);
+        assert_eq!(wrong[0].1, "ASK-6");
+    }
+
+    #[test]
     fn leaving_out_everything_other_than_the_asked_choices_does_not_drop_them() {
         // tabby-currency, local run i11t: the requirements put "Currencies other than USD,
         // EUR and GBP" out of scope, and Tamma asked the person to drop the currency choice.
@@ -3334,6 +3514,18 @@ mod tests {
 
     /// A longer quoted string is still an exact string; one too long to be a string to show
     /// is named where the person and the completion check see it.
+    /// A quoted format with named placeholders is not an exact string; a quoted HTML tag,
+    /// and a string beside a format in the same text, still are.
+    #[test]
+    fn a_quoted_format_with_placeholders_is_not_an_exact_string() {
+        let text = "Each expense line shows \"<CURRENCY> <amount with two decimals>\" and then \"EUR 10.00 ($10.85)\".";
+        assert_eq!(exact_strings(text), ["EUR 10.00 ($10.85)"]);
+        assert!(exact_strings("Show it as \"<AMOUNT>%\".").is_empty());
+        assert!(exact_strings("Show it as \"<user_name>: 5\".").is_empty());
+        assert_eq!(exact_strings("Wrap it in \"<b>5</b>\"."), ["<b>5</b>"]);
+        assert_eq!(exact_strings("Write \"a < 5 > b\"."), ["a < 5 > b"]);
+    }
+
     #[test]
     fn a_long_quoted_string_is_kept_or_named() {
         let line = "Total: €1,234.56 for 3 people (€411.52 each), paid by card on 2026-01-05 at 14:30 in the Lisbon office, ref #A-77";
@@ -3526,6 +3718,58 @@ mod tests {
     /// Gridcalc run 9: AC-16 says A1 "holds a formula that shows text (for example ="Name")".
     /// "Name" is sample data, not text the program shows; no change to the program could prove
     /// it, so the done check failed twice and escalated.
+    /// A Given clause's strings are a case's setup data; its When and Then clauses' strings
+    /// (a button the user clicks, the text the page then shows) are still checked.
+    #[test]
+    fn a_string_in_a_given_clause_is_not_a_string_to_show() {
+        let doc = "## Acceptance criteria\n- AC-26: Given the page showing a EUR expense of \"10.00\" at \"1.085\", paid by Ana and split equally with Ben, when the user types \"1.09\" into that row's \"Rate\" input and clicks \"Update rate\", then without a manual reload, the row shows \"€10.00 → $10.90\" and settle-up shows \"Ben pays Ana 5.45\". [asks ASK-7]\n";
+        let asked: Vec<String> = exact_to_show(&build(&[]), Some(doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        for setup in ["10.00", "1.085"] {
+            assert!(!asked.contains(&setup.to_owned()), "{setup}: {asked:?}");
+        }
+        for shown in ["€10.00 → $10.90", "Ben pays Ana 5.45"] {
+            assert!(asked.contains(&shown.to_owned()), "{shown}: {asked:?}");
+        }
+        // Without a When or Then after it, "given" is an ordinary word.
+        let plain =
+            "## Acceptance criteria\n- AC-1: The page shows the given total as \"$5.00\".\n";
+        assert_eq!(
+            exact_to_show(&build(&[]), Some(plain))
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect::<Vec<_>>(),
+            ["$5.00"]
+        );
+    }
+
+    /// The coding brief lists every string the done gate checks: the person's shaped strings,
+    /// a quoted word the person asks to show ("Currency"), and a criterion's own strings.
+    /// Tabby i18t: the pre-merge check failed on the "Currency" label, which the brief, listing
+    /// only strings with a digit or a symbol, never named.
+    #[test]
+    fn the_brief_lists_every_string_the_done_gate_checks() {
+        let l = build(&[message(
+            "m1",
+            "Label the select \"Currency\" and show each row as \"€50.00 → $54.25\".",
+        )]);
+        let doc = "## Acceptance criteria\n- AC-7: The page shows the button text \"Save rate\".\n";
+        let checked: Vec<String> = exact_to_show(&l, Some(doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(checked.contains(&"Currency".to_owned()), "{checked:?}");
+        let brief = l.brief_with(Some(doc)).unwrap();
+        for s in &checked {
+            assert!(brief.contains(&format!("\"{s}\"")), "{s} missing:\n{brief}");
+        }
+        assert!(brief.contains("\"€50.00 → $54.25\""));
+        // Without the requirements, the person's own strings are still listed.
+        assert!(l.brief().unwrap().contains("\"€50.00 → $54.25\""));
+    }
+
     #[test]
     fn a_string_given_as_an_example_is_not_a_string_to_show() {
         let doc = "## Acceptance criteria\n- AC-16: Given the selection is A1:B5. A1 holds a formula that shows text (for example =\"Name\") and B1 is blank, and A2:B5 holds a number, when the user sorts, then row 1 counts as a header and stays in place, because the header test uses the values the cells show.\n";
@@ -3699,5 +3943,56 @@ mod tests {
         ] {
             assert_eq!(to_show(text), [exact], "{text}");
         }
+    }
+
+    /// Tabby i20t: four strings the done gate wanted shown that no change could, or should,
+    /// show: a pattern, an example of bad input, and two strings the fix takes away.
+    #[test]
+    fn patterns_examples_and_strings_said_not_shown_are_not_strings_to_show() {
+        let doc = concat!(
+            "## Acceptance criteria\n",
+            "- AC-14: Given A group exists, when POST is sent with a currency other than exactly \"USD\", \"EUR\" or \"GBP\" (for example \"JPY\" or \"eur\"), then The answer is 400, and nothing is stored. [asks ASK-1]\n",
+            "- AC-29: Without a reload, the list then shows the recomputed '€… → $…' or '£… → $…' text. [asks ASK-1]\n",
+            "- AC-33: It disappears from the list without a reload, and the console shows no 'Uncaught (in promise) Error: no such expense' error. [asks ASK-1]\n",
+            "- AC-35: Every Worker /api/* response carries Cache-Control: no-store. None carries 'public, max-age=60'. [asks ASK-1]\n",
+            "- AC-36: The page shows 'Saving…' while it saves. [asks ASK-1]\n",
+        );
+        let ledger = build(&[message(
+            "m1",
+            "respond() in src/respond.js defaults to 'public, max-age=60' when the Worker calls it, so show 'no-store' instead.",
+        )]);
+        let asked: Vec<String> = exact_to_show(&ledger, Some(doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        for not in [
+            "eur",
+            "JPY",
+            "€… → $…",
+            "£… → $…",
+            "Uncaught (in promise) Error: no such expense",
+            "public, max-age=60",
+        ] {
+            assert!(!asked.contains(&not.to_owned()), "{not}: {asked:?}");
+        }
+        // An ellipsis after a word is part of the text.
+        assert!(asked.contains(&"Saving…".to_owned()), "{asked:?}");
+        assert!(is_pattern("€… → $…") && is_pattern("$... total") && !is_pattern("Saving…"));
+        assert_eq!(before_listed("for example \"JPY\" or \""), "for example \"");
+        assert_eq!(before_listed("shows \""), "shows \"");
+        // The asked item alone asks for the header; the criterion that says none carries it
+        // takes it away.
+        let shown = build(&[message(
+            "m1",
+            "Every API response shows 'public, max-age=60'.",
+        )]);
+        let alone: Vec<String> = exact_to_show(&shown, None)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(alone, ["public, max-age=60"]);
+        assert!(exact_to_show(&shown, Some(doc))
+            .iter()
+            .all(|(s, _)| s != "public, max-age=60"));
     }
 }

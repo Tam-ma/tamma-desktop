@@ -194,5 +194,6 @@ fn every_asked_string_of_the_run_is_proven_on_its_change() {
     // "=B2*C2" could never have been proven: each test that holds it also feeds it in.
     let b2 = [("=B2*C2".to_owned(), "AC-34".to_owned())];
     let p = prove(&b2, &checked, &[], &mut run, &|| Ok(())).unwrap();
-    assert_eq!(p[0].verdict, Verdict::NotFound, "{:?}", p[0]);
+    assert_eq!(p[0].verdict, Verdict::InputAlsoHolds, "{:?}", p[0]);
+    assert!(p[0].runs.is_empty(), "{:?}", p[0]);
 }
