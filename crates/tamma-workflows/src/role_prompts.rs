@@ -99,7 +99,9 @@ Implement the task test-first in a single session.\n\
 and data safety (state changes only after writes succeed).\n\
 2. Red: write failing tests covering every acceptance criterion (named with its \
 criterion id, e.g. AC-1 -> `ac1_...`), edge cases, invalid input, failure paths, and logs \
-or traces where the project tests them. Run the project's test command to confirm every \
+or traces where the project tests them. Tests must not read git history (such as \
+`git show`), the network, or files outside the project; verify existing behaviour by \
+running it. Run the project's test command to confirm every \
 new test fails because the behaviour is missing. Do not commit: the run's git folder is \
 read-only to you. Tamma measures red on the base code plus your new test files and makes \
 the commits itself.\n\

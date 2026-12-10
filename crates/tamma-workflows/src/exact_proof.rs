@@ -75,6 +75,10 @@ pub(crate) enum Verdict {
     /// Neither the added code outside test paths nor the change's added test lines hold the
     /// literal as written.
     NotFound,
+    /// Added test lines assert the literal as an expected value, but the same test or its
+    /// enclosing file setup also holds the literal as input/data, so mutating it could not
+    /// prove the program produced it.
+    InputAlsoHolds,
     /// The tests did not pass on the unchanged commit, so no change can show anything.
     BaselineFailed,
 }
@@ -193,6 +197,15 @@ pub(crate) fn prove(
             in_tests: in_tests && !places.is_empty(),
         };
         if places.is_empty() {
+            if in_tests {
+                let tainted = tainted_input_places(dir, &tests, exact);
+                if !tainted.is_empty() {
+                    proof.verdict = Verdict::InputAlsoHolds;
+                    proof.occurrences = tainted.len();
+                    proof.cap_hit = tainted.len() > MAX_OCCURRENCES;
+                    proof.in_tests = true;
+                }
+            }
             out.push(proof);
             continue;
         }
@@ -406,6 +419,38 @@ fn places(dir: &Path, added: &[Added], exact: &str) -> Vec<(String, usize)> {
     // Stable: file order holds within each kind.
     out.sort_by_key(|(rest, _, _)| *rest);
     out.into_iter().map(|(_, path, at)| (path, at)).collect()
+}
+
+/// Added test lines that assert `exact` as an expected value, but were excluded from
+/// [`places`] solely because the same test or its enclosing file also holds `exact` as
+/// setup/input (never direct tautologies).
+fn tainted_input_places(dir: &Path, added: &[Added], exact: &str) -> Vec<(String, usize)> {
+    use crate::expected_literal::{expected_places_classified, Lang};
+    let mut out = Vec::new();
+    for Added { path, lines, test } in added {
+        if !*test || is_test_data_or_helper(path) {
+            continue;
+        }
+        let Some(text) = checkout_file(dir, path).and_then(|f| std::fs::read_to_string(f).ok())
+        else {
+            continue;
+        };
+        let lang = Lang::of(path);
+        let offsets = expected_places_classified(&text, lang, exact).tainted_by_input;
+        if offsets.is_empty() {
+            continue;
+        }
+        let line_starts: Vec<usize> = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        out.extend(
+            offsets
+                .into_iter()
+                .filter(|&at| lines.contains(&(line_starts.partition_point(|&s| s <= at) - 1)))
+                .map(|at| (path.clone(), at)),
+        );
+    }
+    out
 }
 
 /// Whether a test path is a fixture, mock, test data or a helper rather than a test: a
@@ -1296,15 +1341,29 @@ mod tests {
     /// whatever the program shows: not a place.
     #[test]
     fn a_tautology_over_lines_constants_or_stubs_never_proves_a_string() {
+        let direct =
+            "it('t', () => {\n  assert.equal(\n    \"=SUM(A1:A4)\",\n    \"=SUM(A1:A4)\",\n  );\n});\n";
+        let p = prove_files(
+            &[("src/ops.js", ENGINE_JS), ("test/ops.test.js", direct)],
+            "=SUM(A1:A4)",
+        );
+        assert_eq!(
+            (p.verdict, p.runs.len()),
+            (Verdict::NotFound, 0),
+            "{direct}: {p:?}"
+        );
         for body in [
-            "it('t', () => {\n  assert.equal(\n    \"=SUM(A1:A4)\",\n    \"=SUM(A1:A4)\",\n  );\n});\n",
             "it('t', () => {\n  const expected = \"=SUM(A1:A4)\";\n  assert.equal(expected, \"=SUM(A1:A4)\");\n});\n",
             "it('t', () => {\n  const stub = () => \"=SUM(A1:A4)\";\n  assert.equal(stub(), \"=SUM(A1:A4)\");\n});\n",
             // The constant or stub at the top of the file, around the test's block.
             "const stub = () => \"=SUM(A1:A4)\";\nit('t', () => {\n  assert.equal(stub(), \"=SUM(A1:A4)\");\n});\n",
         ] {
             let p = prove_files(&[("src/ops.js", ENGINE_JS), ("test/ops.test.js", body)], "=SUM(A1:A4)");
-            assert_eq!((p.verdict, p.runs.len()), (Verdict::NotFound, 0), "{body}: {p:?}");
+            assert_eq!(
+                (p.verdict, p.runs.len()),
+                (Verdict::InputAlsoHolds, 0),
+                "{body}: {p:?}"
+            );
         }
         // A sibling test that feeds the literal in does not taint this one's expected value.
         let sibling = "it('a', () => {\n  sheet.set('A6', \"=SUM(A1:A4)\");\n});\nit('b', () => {\n  assert.equal(after.A6, \"=SUM(A1:A4)\");\n});\n";
@@ -1313,6 +1372,23 @@ mod tests {
             "=SUM(A1:A4)",
         );
         assert_eq!(p.verdict, Verdict::Proven, "{p:?}");
+    }
+
+    /// Gridcalc run 10 (AC-12) and roombook (AC-28): when a test's own setup holds the literal
+    /// that an assertion checks against produced output, record `input_also_holds` with zero
+    /// mutation runs rather than `not_found` (still never `proven`).
+    #[test]
+    fn an_assertion_whose_test_setup_also_holds_the_literal_records_input_also_holds() {
+        let gridcalc = "test('ac12_sort_rewrites_formula', () => {\n  const sheet = { D2: '=B2*C2', D3: '=B3*C3', D4: '=B4*C4' };\n  const out = sort(sheet);\n  assert.equal(out.D4, '=B4*C4');\n});\n";
+        let p = prove_files(
+            &[("src/ops.js", ENGINE_JS), ("test/sort.test.js", gridcalc)],
+            "=B4*C4",
+        );
+        assert_eq!(
+            (p.verdict, p.runs.len(), p.occurrences, p.in_tests),
+            (Verdict::InputAlsoHolds, 0, 1, true),
+            "{p:?}"
+        );
     }
 
     /// Review of PR #627, finding 5: a comment in the code that names a run-time string is not

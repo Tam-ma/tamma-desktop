@@ -183,19 +183,21 @@ fn what_the_step_may_not_do_is_refused_by_the_orchestrator_with_no_card() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let g = gridcalc();
     for (n, role, edits, command, says) in [
+        // Held asks are the Orchestrator's model's to decide (Tabby i13t): its judge here
+        // refuses anything, so the agent gets the refusal with the model's guidance ("no").
         (
             1,
             "implementer",
             true,
             "cat ~/.ssh/id_rsa",
-            "report the blocker back to the Orchestrator",
+            "the Orchestrator refused it",
         ),
         (
             2,
             "implementer",
             true,
             "git push --force origin main",
-            "report the blocker back to the Orchestrator",
+            "the Orchestrator refused it",
         ),
         (
             3,
