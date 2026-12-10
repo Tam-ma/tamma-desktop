@@ -570,6 +570,16 @@ fn requirements_that_drop_the_room_or_put_it_out_of_scope_are_sent_back() {
             .to_owned();
         assert!(!doc.contains(OUT_OF_SCOPE), "{doc}");
         assert!(room.get("proposed_drop").is_none(), "{room}");
+        // The step that writes again says why, as a closed code and never the note's text.
+        let writes: Vec<Value> = run
+            .h
+            .events_of("REQUIREMENTS.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["runId"] == req.as_str() && e["stage"] == "write")
+            .collect();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert!(writes[0].get("sentBack").is_none(), "{}", writes[0]);
+        assert_eq!(writes[1]["sentBack"], "asked_items", "{}", writes[1]);
     }
 }
 
