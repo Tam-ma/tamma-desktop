@@ -173,16 +173,30 @@ fn files_of(
         files.insert(format!("{LIVE}/{}.txt", part(name)), text.clone());
     }
     let mut stmt = conn.prepare(
-        "SELECT run_id FROM dev_runs WHERE work_workflow_id = ?1 ORDER BY started_at_ms, run_id",
+        "SELECT run_id, engine FROM dev_runs WHERE work_workflow_id = ?1 ORDER BY started_at_ms, run_id",
     )?;
     let runs = stmt
-        .query_map([&wf.workflow_id], |r| r.get::<_, String>(0))?
+        .query_map([&wf.workflow_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for run in runs.iter().filter(|r| plain(r)) {
+    for (run, engine) in runs.iter().filter(|(r, _)| plain(r)) {
         let base = format!("devruns/{run}");
         if let Ok(data) = crate::devruns::store::data(conn, run) {
             if let Some(out) = data.facts.last_test_output.filter(|t| !t.trim().is_empty()) {
                 files.insert(format!("{base}/last-test-output.txt"), out);
+            }
+            if engine == "local" {
+                if let Some(reason) = data.facts.direct_fix_reason {
+                    let meta = serde_json::json!({
+                        "skipped_stages": crate::devruns::coding::DIRECT_FIX_SKIPPED_STAGES,
+                        "sendback_reason": reason,
+                    });
+                    files.insert(
+                        format!("{base}/skipped-stages.json"),
+                        serde_json::to_string_pretty(&meta)?,
+                    );
+                }
             }
         }
         for (i, doc) in crate::devruns::store::docs(conn, run)?.iter().enumerate() {

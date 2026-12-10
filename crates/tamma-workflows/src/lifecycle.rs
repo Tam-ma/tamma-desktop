@@ -694,7 +694,8 @@ fn bounded_reply(raw: &str) -> (String, bool) {
 const MAX_OUTPUT_FAILOVERS: u32 = 8;
 
 /// Collects account ids from a turn output that failed to return a usable JSON reply.
-fn failed_output_account_ids(output: &Value) -> Vec<String> {
+/// `repairs_left`: the step may still repair on the same account.
+fn failed_output_account_ids(output: &Value, repairs_left: bool) -> Vec<String> {
     let mut ids = Vec::new();
     let mut push = |id: &str| {
         let trimmed = id.trim();
@@ -707,8 +708,20 @@ fn failed_output_account_ids(output: &Value) -> Vec<String> {
             push(id);
         }
     }
-    if let Some(id) = output["provider_instance_id"].as_str() {
-        push(id);
+    // An account whose reply is a JSON object with a mistake in it (one brace closed early, a
+    // missing comma) can return JSON: while repairs are left it repairs its own reply, told
+    // where the mistake is ([`crate::ports::json_reply_problem`]). An empty reply, one with no
+    // object at all, or a last failed repair moves the step to the next account. Tabby i15t: Claude's 43 KB brief closed one object
+    // early, and the brief was written again from nothing on the next ranked account (5 min).
+    let attempted_json = output["not_json_reply"]
+        .as_str()
+        .map(|reply| reply.trim_start())
+        .map(|reply| reply.strip_prefix("```json").unwrap_or(reply).trim_start())
+        .is_some_and(|reply| reply.starts_with('{'));
+    if !(attempted_json && repairs_left) {
+        if let Some(id) = output["provider_instance_id"].as_str() {
+            push(id);
+        }
     }
     ids
 }
@@ -2018,9 +2031,13 @@ impl Workflows {
             self.produce_turn(ctx, &run, &op_id, req, (&inputs, &available))?
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
-        let body = output.get("body").filter(|b| b.is_object()).cloned();
+        let body = output
+            .get("body")
+            .filter(|b| b.is_object())
+            .cloned()
+            .map(|b| crate::documents::semantic::settle_rankings(spec.document_type, b));
         let failed_now = if body.is_none() {
-            failed_output_account_ids(&output)
+            failed_output_account_ids(&output, run.repair_attempt < self.cfg.limits.max_repairs)
         } else {
             Vec::new()
         };
@@ -2661,8 +2678,9 @@ impl Workflows {
             };
             let mut body = valid_body(&out);
             let mut failed_accounts: Vec<String> = Vec::new();
+            // A review's repair is not shown the broken reply, so it moves to the next account.
             let record_failed = |o: &Value, list: &mut Vec<String>| {
-                for id in failed_output_account_ids(o) {
+                for id in failed_output_account_ids(o, false) {
                     if !list.iter().any(|x| x.eq_ignore_ascii_case(&id)) {
                         list.push(id);
                     }

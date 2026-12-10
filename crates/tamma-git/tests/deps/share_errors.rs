@@ -53,8 +53,8 @@ fn a_failed_share_removes_earlier_entries_and_preserves_existing_data() {
     }
     let plan = SharePlan {
         ecosystem: Ecosystem::Npm,
-        lockfile_rel: "package-lock.json".into(),
-        lockfile_sha256: String::new(),
+        lockfile_rel: Some("package-lock.json".into()),
+        lockfile_sha256: Some(String::new()),
         inputs_sha256: String::new(),
         dep_entries: ["existing", "first", "second"].map(str::to_owned).to_vec(),
         project_root: project.clone(),
