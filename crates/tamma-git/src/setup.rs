@@ -278,8 +278,8 @@ impl Workspace {
                             outcome: DepsOutcome::Failed,
                             action_id: Some(deps::DepsAction::Share.action_id().to_owned()),
                             action_level: Some(deps::DepsAction::Share.level()),
-                            lockfile_rel: Some(plan.lockfile_rel),
-                            lockfile_sha256: Some(plan.lockfile_sha256),
+                            lockfile_rel: plan.lockfile_rel,
+                            lockfile_sha256: plan.lockfile_sha256,
                             inputs_sha256: Some(plan.inputs_sha256),
                             project_root: Some(canonical_project),
                             ..DepsRecord::default()
