@@ -1776,6 +1776,45 @@ fn headless_type_updates_react_controlled_input() {
     assert_eq!(vv["checks"]["interactions"]["executed_count"], 1, "{vv}");
 }
 
+/// The daemon's runtime has no headless backend on purpose, so its broker answers for one
+/// with a stand-in whose message reads like a missing Chrome. The screen check must still open
+/// its own browser there, not skip as if Chrome were missing.
+#[test]
+fn a_daemon_runtime_without_a_headless_backend_still_runs_chrome() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let server = FixtureServer::start();
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = RuntimeConfig::new(h.base.join("native-daemon"));
+    cfg.backends = Backends::platform_default();
+    let rt = Arc::new(NativeRuntime::open(cfg, memory_sink().0).unwrap());
+    assert!(!rt.browser.has_backend(BackendKind::HeadlessChromium));
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/app.txt", "ok\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-DAEMON",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": server.url("/clean"),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_chrome_ran(&s["outputs"]["visual_verify"]);
+}
+
 #[test]
 fn headless_failed_initial_navigate_cleans_up_chrome_and_ephemeral_profile() {
     let Some(_chrome_guard) = acquire_chrome_test_lock() else {
