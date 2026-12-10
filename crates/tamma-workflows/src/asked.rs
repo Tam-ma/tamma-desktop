@@ -1985,6 +1985,21 @@ pub fn exact_to_show(ledger: &Ledger, requirements: Option<&str>) -> Vec<(String
     out
 }
 
+/// Whether a quoted string stands in the Given clause of a Given/When/Then sentence: `before`
+/// (its sentence up to the string) has "given" and no "when" or "then" after it, and `after`
+/// (the rest of its sentence) has a "when" or a "then".
+fn in_given_clause(before: &str, after: &str) -> bool {
+    let before = lower_words(before);
+    let Some(given) = before.iter().rposition(|w| w == "given") else {
+        return false;
+    };
+    let clause_open = !before[given..].iter().any(|w| w == "when" || w == "then");
+    clause_open
+        && lower_words(after)
+            .iter()
+            .any(|w| w == "when" || w == "then")
+}
+
 /// The words of `text`, in lower case, an apostrophe kept inside a word ("don't").
 fn lower_words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
@@ -2028,6 +2043,13 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
             .find(|&&e| e > end)
             .copied()
             .unwrap_or(text.len());
+        // A string in a criterion's Given clause ("Given the page showing a EUR expense of
+        // "10.00" at "1.085", when …, then …") is the case's setup data, not what the change
+        // shows: the test puts it there. Tabby i19t: AC-26's "10.00" and "1.085" failed the
+        // exact-strings check while the strings its Then clause names were all proven.
+        if in_given_clause(&text[start..at], &text[end..stop]) {
+            continue;
+        }
         // Marked exact before it in its sentence, or right after it. A mark before a string
         // given as an example ("Tests that assert formula text compare it exactly, for example
         // "=B2*C2"") is about a kind of text: the example is not a string to show.
@@ -3567,6 +3589,33 @@ mod tests {
     /// Gridcalc run 9: AC-16 says A1 "holds a formula that shows text (for example ="Name")".
     /// "Name" is sample data, not text the program shows; no change to the program could prove
     /// it, so the done check failed twice and escalated.
+    /// A Given clause's strings are a case's setup data; its When and Then clauses' strings
+    /// (a button the user clicks, the text the page then shows) are still checked.
+    #[test]
+    fn a_string_in_a_given_clause_is_not_a_string_to_show() {
+        let doc = "## Acceptance criteria\n- AC-26: Given the page showing a EUR expense of \"10.00\" at \"1.085\", paid by Ana and split equally with Ben, when the user types \"1.09\" into that row's \"Rate\" input and clicks \"Update rate\", then without a manual reload, the row shows \"€10.00 → $10.90\" and settle-up shows \"Ben pays Ana 5.45\". [asks ASK-7]\n";
+        let asked: Vec<String> = exact_to_show(&build(&[]), Some(doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        for setup in ["10.00", "1.085"] {
+            assert!(!asked.contains(&setup.to_owned()), "{setup}: {asked:?}");
+        }
+        for shown in ["€10.00 → $10.90", "Ben pays Ana 5.45"] {
+            assert!(asked.contains(&shown.to_owned()), "{shown}: {asked:?}");
+        }
+        // Without a When or Then after it, "given" is an ordinary word.
+        let plain =
+            "## Acceptance criteria\n- AC-1: The page shows the given total as \"$5.00\".\n";
+        assert_eq!(
+            exact_to_show(&build(&[]), Some(plain))
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect::<Vec<_>>(),
+            ["$5.00"]
+        );
+    }
+
     /// The coding brief lists every string the done gate checks: the person's shaped strings,
     /// a quoted word the person asks to show ("Currency"), and a criterion's own strings.
     /// Tabby i18t: the pre-merge check failed on the "Currency" label, which the brief, listing
