@@ -884,7 +884,10 @@ fn format_check_results(result: &VisualVerifyResult) -> String {
             .iter()
             .map(|s| s.artifact_rel_path.as_str())
             .collect();
-        lines.push(format!("Saved screenshots: {}", refs.join(", ")));
+        lines.push(format!(
+            "Saved screenshots (Tamma run artifacts outside the git worktree; do not read them with project file tools): {}",
+            refs.join(", ")
+        ));
     }
     lines.join("\n")
 }
@@ -4152,6 +4155,27 @@ mod rev580r6 {
         assert!(
             !source.contains(printing_a_request),
             "an assert message prints each request in full, and 8 of them hold the preview token"
+        );
+    }
+
+    #[test]
+    fn format_review_brief_marks_screenshots_as_outside_worktree() {
+        let mut res = VisualVerifyResult::skipped_result("wf-1", "none", "none");
+        res.skipped = false;
+        res.passed = true;
+        res.screenshots.push(ScreenshotArtifact {
+            state: "initial".into(),
+            filename: "01-initial.png".into(),
+            artifact_rel_path: "artifacts/wf-1/visual-verify/01-initial.png".into(),
+            sha256: "abc".into(),
+            bytes: 123,
+            width: 1280,
+            height: 800,
+        });
+        let brief = format_review_brief(&res);
+        assert!(
+            brief.contains("outside the git worktree; do not read them with project file tools"),
+            "{brief}"
         );
     }
 }

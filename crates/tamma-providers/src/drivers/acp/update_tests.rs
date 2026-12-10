@@ -240,3 +240,56 @@ fn acp_updates_collect_text_from_chunks_arrays_and_complete_messages_without_dup
         Some("final answer")
     );
 }
+
+#[test]
+fn antigravity_unpinned_high_default_prefers_listed_medium_sibling() {
+    let opened = json!({
+        "sessionId": "s-1",
+        "models": {
+            "currentModelId": "gemini-4-neon-high",
+            "availableModels": [
+                {"modelId": "gemini-4-neon-high"},
+                {"modelId": "gemini-4-neon-medium"},
+                {"modelId": "gemini-4-neon-low"}
+            ]
+        }
+    });
+    assert_eq!(
+        antigravity_default_medium(&opened, &[]).as_deref(),
+        Some("gemini-4-neon-medium")
+    );
+
+    // Also works when models are advertised via ACP configOptions and for `-xhigh`.
+    let opened_cfg = json!({
+        "sessionId": "s-2",
+        "configOptions": [{
+            "id": "model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "gemini-4-neon-xhigh",
+            "options": [
+                {"value": "gemini-4-neon-xhigh"},
+                {"value": "gemini-4-neon-medium"}
+            ]
+        }]
+    });
+    assert_eq!(
+        antigravity_default_medium(&opened_cfg, &[]).as_deref(),
+        Some("gemini-4-neon-medium")
+    );
+
+    // Falls back to instance catalog when session reply only carries currentModelId.
+    let minimal = json!({"models": {"currentModelId": "gemini-4-neon-high"}});
+    assert_eq!(
+        antigravity_default_medium(&minimal, &["gemini-4-neon-medium".into()]).as_deref(),
+        Some("gemini-4-neon-medium")
+    );
+    // Does not invent a model when no `-medium` sibling is advertised.
+    assert_eq!(antigravity_default_medium(&minimal, &[]), None);
+    // Leaves non-high defaults alone.
+    let medium = json!({"models": {"currentModelId": "gemini-4-neon-medium"}});
+    assert_eq!(
+        antigravity_default_medium(&medium, &["gemini-4-neon-medium".into()]),
+        None
+    );
+}
