@@ -233,9 +233,9 @@ impl Ledger {
     }
 
     /// [`Ledger::brief`], with the approved `requirements` text: its exact strings list every
-    /// string the done gate checks ([`exact_to_show`], which reads the accepted criteria and
-    /// quoted words such as "Currency" too) next to the ones the person gave
-    /// ([`exact_given`]). Tabby i18t: the pre-merge check failed on the "Currency" label, a
+    /// string the pre-merge done gate actually checks ([`exact_to_show`], which reads the
+    /// person's asked items and the accepted criteria, excluding commands, routes, bare numbers,
+    /// and quoted context). Tabby i18t: the pre-merge check failed on the "Currency" label, a
     /// string the coding run was never listed.
     pub fn brief_with(&self, requirements: Option<&str>) -> Option<String> {
         if self.items.is_empty() {
@@ -263,12 +263,7 @@ impl Ledger {
                 None => format!("- {}", i.line()),
             })
             .collect();
-        let mut strings = exact_given(self, None);
-        for (e, origin) in exact_to_show(self, requirements) {
-            if !strings.iter().any(|(s, _)| *s == e) {
-                strings.push((e, origin));
-            }
-        }
+        let strings = exact_to_show(self, requirements);
         let exact: Vec<String> = strings
             .into_iter()
             .map(|(e, origin)| format!("- {origin}: \"{e}\""))
@@ -2119,22 +2114,9 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         if in_given_clause(&text[start..at], &text[end..stop]) {
             continue;
         }
-        // Marked exact before it in its sentence, or right after it. A mark before a string
-        // given as an example ("Tests that assert formula text compare it exactly, for example
-        // "=B2*C2"") is about a kind of text: the example is not a string to show.
-        let after = lower_words(&text[end..stop]);
-        if (marked(&lower_words(&text[start..at]), &text[start..at])
-            && !given_as_example(&text[start..at]))
-            || after.first().is_some_and(|w| marks_exact(w))
-            || text[end..stop]
-                .trim_start_matches(QUOTES)
-                .trim_start()
-                .to_lowercase()
-                .starts_with("character for character")
-        {
-            return true;
-        }
-        // The output word must govern it: it is in the string's own clause.
+        // The output word or exact mark must govern the string: compute its clause first so an
+        // "exactly" inside an earlier parenthetical or clause ("shows ... (exactly `A`), and
+        // agrees with `npm run settle`") does not mark unrelated later strings in the sentence.
         let turns = clause_turns(&text[start..stop], at - start, end - start);
         let from = turns
             .iter()
@@ -2148,6 +2130,42 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
             .map(|(b, _)| start + b)
             .min()
             .unwrap_or(stop);
+        let list_at = start + before_listed(&text[start..at]).len();
+        let list_from = turns
+            .iter()
+            .filter(|(_, e)| *e <= list_at - start)
+            .map(|(_, e)| start + e)
+            .max()
+            .unwrap_or(start);
+        let list_own = lower_words(&text[list_from..list_at]);
+        let list_prev = turns
+            .iter()
+            .filter(|(_, e)| start + e < list_from)
+            .map(|(_, e)| start + e)
+            .max()
+            .unwrap_or(start);
+        let after_colon = list_own.is_empty() && text[..list_from].ends_with(": ");
+        let inherits_mark = !is_command(exact)
+            && list_own
+                .iter()
+                .all(|w| matches!(w.as_str(), "or" | "and" | "the" | "a" | "an"));
+        let mark_raw = if after_colon || inherits_mark {
+            &text[list_prev..list_at]
+        } else {
+            &text[list_from..list_at]
+        };
+        let mark_cleaned = without_closed_parens(mark_raw);
+        let after_sentence = lower_words(&text[end..stop]);
+        if (marked(&lower_words(&mark_cleaned), &mark_cleaned) && !given_as_example(mark_raw))
+            || after_sentence.first().is_some_and(|w| marks_exact(w))
+            || text[end..stop]
+                .trim_start_matches(QUOTES)
+                .trim_start()
+                .to_lowercase()
+                .starts_with("character for character")
+        {
+            return true;
+        }
         // A failure stated before a colon, then what the program shows ("The last half hour
         // can never be booked: the page says "…""): that string is the bug as it is now, not
         // an ask. An imperative or a modal after the colon still asks ("…: show `…`").
@@ -2185,6 +2203,32 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         }
     }
     !found
+}
+
+/// Strips balanced closed `(...)` parentheticals from `text` while keeping any still-open
+/// parenthetical intact, so an exact mark inside `(exactly \`A\` ...)` governs `A` inside it
+/// without leaking to a later quoted string after `)`.
+fn without_closed_parens(text: &str) -> String {
+    let mut out: Vec<char> = Vec::with_capacity(text.len());
+    let mut opens: Vec<usize> = Vec::new();
+    for ch in text.chars() {
+        match ch {
+            '(' => {
+                opens.push(out.len());
+                out.push(ch);
+            }
+            ')' => {
+                if let Some(start) = opens.pop() {
+                    out.truncate(start);
+                    out.push(' ');
+                } else {
+                    out.push(ch);
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Whether `exact` is a command a person runs: a known runner, then at least one argument
@@ -3980,5 +4024,62 @@ mod tests {
         assert!(exact_to_show(&shown, Some(doc))
             .iter()
             .all(|(s, _)| s != "public, max-age=60"));
+    }
+
+    #[test]
+    fn exact_mark_does_not_leak_across_clauses_or_closed_parens() {
+        let doc = concat!(
+            "# Requirements\n\n## Acceptance criteria\n",
+            "- AC-6: After creation or rate correction, the page expense list shows original and converted amounts (exactly `€50.00 → $54.25` for €50 at 1.085), API parts and balances are integer US cents, and USD balances and settle-up agree to the cent across the page, JSON API and `npm run settle`. [asks ASK-1]\n",
+            "- AC-7: Show exactly: `Alpha`, `Beta` and `Gamma`. [asks ASK-2]\n",
+            "- AC-8: Print verbatim: `npm run settle`. [asks ASK-3]\n",
+        );
+        let asked: Vec<String> = exact_to_show(&Ledger::default(), Some(doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        for want in ["€50.00 → $54.25", "Alpha", "Beta", "Gamma"] {
+            assert!(asked.contains(&want.to_owned()), "{want}: {asked:?}");
+        }
+        // AC-6 alone must NOT treat `npm run settle` as exact-to-show because `exactly` is inside
+        // the closed parenthetical for `€50.00 → $54.25` two clauses earlier.
+        let ac6_only = concat!(
+            "# Requirements\n\n## Acceptance criteria\n",
+            "- AC-6: After creation or rate correction, the page expense list shows original and converted amounts (exactly `€50.00 → $54.25` for €50 at 1.085), API parts and balances are integer US cents, and USD balances and settle-up agree to the cent across the page, JSON API and `npm run settle`. [asks ASK-1]\n",
+        );
+        let ac6_asked: Vec<String> = exact_to_show(&Ledger::default(), Some(ac6_only))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(ac6_asked, ["€50.00 → $54.25"]);
+        // Explicit `Print verbatim: \`npm run settle\`.` (AC-8) still marks the command exact.
+        assert!(asked.contains(&"npm run settle".to_owned()), "{asked:?}");
+    }
+
+    #[test]
+    fn brief_with_lists_only_exact_to_show_strings() {
+        let l = build(&[
+            message(
+                "m1",
+                "Run `npm run deploy:local` to test locally, POST to `POST /api/groups/:id/expenses` with `\"1.085\"`, and show `€50.00 → $54.25` in the expense list.",
+            ),
+        ]);
+        let brief = l.brief_with(None).unwrap();
+        assert!(brief.contains("\"€50.00 → $54.25\""), "{brief}");
+        // Context-only commands and endpoints are NOT checked by the pre-merge exact_strings gate
+        // and must not be injected into `tamma-exact-strings` (which causes planners to invent
+        // documentation tasks for them).
+        let exact_block = brief
+            .split("tamma-exact-strings")
+            .nth(1)
+            .expect("tamma-exact-strings block");
+        assert!(
+            !exact_block.contains("npm run deploy:local"),
+            "{exact_block}"
+        );
+        assert!(
+            !exact_block.contains("POST /api/groups/:id/expenses"),
+            "{exact_block}"
+        );
     }
 }
