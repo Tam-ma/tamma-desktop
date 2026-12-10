@@ -90,6 +90,9 @@ pub const DEBUG_ESCALATED: &str = "debug_escalated";
 pub const REPEATING_DEBUG_HANDOFF: &str = "repeating_debug_handoff";
 /// The run spent its [`MAX_DEBUG_ROUNDS`].
 pub const DEBUG_ROUNDS_SPENT: &str = "debug_rounds_spent";
+/// Green spent its budget on a non-debuggable failure (such as `step_failed` while tests pass):
+/// escalated directly to the person instead of looping inside `adl.debug`.
+pub const NON_DEBUGGABLE_FAILURE: &str = "non_debuggable_failure";
 /// Why an attempt failed when its turn was stopped before it finished.
 pub const TURN_STOPPED: &str = "turn_stopped";
 
@@ -101,15 +104,19 @@ pub const REVISION_LABEL: &str = "tamma:revision";
 pub const SENDBACK_DIFF_REVIEW: &str = "diff_review";
 /// Send-back reason when a person requests a revision on a review / implementation card.
 pub const SENDBACK_PERSON_REVISION: &str = "person_revision";
+/// Send-back reason when the Orchestrator's model judged a done-check fix round (a pre-merge
+/// fix round or a "Not done" repair) small enough to fix directly.
+pub const SENDBACK_CHECK_FIX: &str = "check_fix";
 /// The stages skipped when a send-back coding run fixes directly from `green`.
 pub const DIRECT_FIX_SKIPPED_STAGES: &[&str] = &[DESIGN, RED];
 
-/// Normalises and validates a closed direct-fix send-back reason (`"diff_review"` or
-/// `"person_revision"`). Any other value returns `None` (fails closed to full test-first).
+/// Normalises and validates a closed direct-fix send-back reason (`"diff_review"`,
+/// `"person_revision"` or `"check_fix"`). Any other value returns `None` (fails closed to full test-first).
 pub fn valid_sendback_reason(reason: &str) -> Option<&'static str> {
     match reason.trim() {
         SENDBACK_DIFF_REVIEW => Some(SENDBACK_DIFF_REVIEW),
         SENDBACK_PERSON_REVISION => Some(SENDBACK_PERSON_REVISION),
+        SENDBACK_CHECK_FIX => Some(SENDBACK_CHECK_FIX),
         _ => None,
     }
 }
@@ -1749,10 +1756,38 @@ impl State {
         self
     }
 
-    /// Green spent its budget: debugging, unless the run already spent its debug rounds or
-    /// the last round was for this same failure (debugging it again would loop).
+    /// Whether a green-budget failure code represents a failure that an `adl.debug` hunt can
+    /// investigate. Agent/turn/process failures such as `step_failed`, `receipt_unreadable`,
+    /// `needs_revision`, `review_not_approved`, `blocked`, and `turn_stopped` (e.g. gridcalc
+    /// run 10, where verify returned `step_failed` 3× while all tests passed) cannot be fixed
+    /// by debugging and escalate directly to the person.
+    fn is_debuggable_failure(failure: Option<&str>) -> bool {
+        !matches!(
+            failure,
+            Some(
+                "step_failed"
+                    | "receipt_unreadable"
+                    | "needs_revision"
+                    | "review_not_approved"
+                    | "blocked"
+                    | TURN_STOPPED
+            )
+        )
+    }
+
+    /// Green spent its budget: debugging, unless the failure is non-debuggable, the run already
+    /// spent its debug rounds, or the last round was for this same failure (debugging it again
+    /// would loop).
     fn debug_handoff(mut self) -> State {
         let failure = self.dominant_green_failure();
+        if !Self::is_debuggable_failure(failure.as_deref()) {
+            let code = failure.as_deref().unwrap_or("unknown");
+            let m = format!(
+                "{} Tamma escalated to you instead of starting a debug hunt because this failure ({code}) is not a test or verification failure that debugging can reproduce.",
+                self.green_failures_text(),
+            );
+            return self.terminal(ESCALATE, NON_DEBUGGABLE_FAILURE, &m);
+        }
         if self.debug_rounds >= MAX_DEBUG_ROUNDS {
             let m = format!(
                 "{} The run already had {} debug rounds; Tamma stopped instead of debugging again.",
@@ -2093,7 +2128,7 @@ impl State {
         match self.stage.as_str() {
             SESSION if self.direct_fix_reason.is_some() => "This is a direct fix round (skipping `design` and `red`) addressing the send-back findings below. Fix the reported issues in the implementation, following the earlier design notes where present, add or change tests as needed to cover the findings without breaking existing tests, refactor for clarity, and check docs/config. Report tests_passed from the full run.".into(),
             SESSION => {
-                let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write failing tests covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces, run them to confirm every new test fails for the missing behaviour (a test the plan's acceptanceTests marks `\"constraint\": true` is a guard: name it exactly as the plan lists it; it passes now and must still pass after the change; any other new test that already passes before the change gets red sent back, so add no extra regression tests that pass now); do not commit them, or anything later: the run's git folder is read-only to you, and Tamma makes the commits itself; (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Tamma measures the red tests itself on the base code plus your new test files and measures green on the working tree, so do not compute hashes or report test counts.");
+                let mut g = String::from("Complete the task test-first in one session: (1) design — read the surrounding code and conventions and decide error handling, logging, observability and data handling; (2) red — write failing tests covering every acceptance criterion (named with its criterion's id, e.g. AC-1 → `ac1_…`), edge cases, invalid input, failure paths and logs/traces, run them to confirm every new test fails for the missing behaviour (a test the plan's acceptanceTests marks `\"constraint\": true` is a guard: name it exactly as the plan lists it; it passes now and must still pass after the change; any other new test that already passes before the change gets red sent back, so add no extra regression tests that pass now); tests must not read git history (such as `git show`), the network, or files outside the project — verify existing behaviour by running it; do not commit them, or anything later: the run's git folder is read-only to you, and Tamma makes the commits itself; (3) green — implement the task against those design decisions so every test passes without editing the red tests (if a red test is genuinely wrong, explain why in coding.red_change_reason so a reviewer can decide); (4) refactor — clean up the code while keeping all tests green and leaving the red tests untouched; (5) docs and config — update docs, comments and config defaults where behaviour or usage changed. Tamma measures the red tests itself on the base code plus your new test files and measures green on the working tree, so do not compute hashes or report test counts.");
                 if self.is_revision_run {
                     g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
                 }
@@ -2101,7 +2136,7 @@ impl State {
             }
             DESIGN => "Write the design notes for this task before any code: read the surrounding code and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Run no tests here: the red step runs them. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
             RED => {
-                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. A test the plan's acceptanceTests marks `\"constraint\": true` is a guard: it checks what must not change, so it passes now and must still pass after the change; it is not one of the failing tests. Report coding.fail_reason (assertion | missing_code) and the run output as a test_report document; when Tamma runs the project's test command itself, its own run decides both. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
+                let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Name each acceptance test with its criterion's id (AC-1 → `ac1_…`, as the plan's acceptanceTests lists it). Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. A test the plan's acceptanceTests marks `\"constraint\": true` is a guard: it checks what must not change, so it passes now and must still pass after the change; it is not one of the failing tests. Tests must not read git history (such as `git show`), the network, or files outside the project; verify existing behaviour by running it. Report coding.fail_reason (assertion | missing_code) and the run output as a test_report document; when Tamma runs the project's test command itself, its own run decides both. Tamma counts the tests written and failing from its own run, so do not report counts or tests_passed. Tamma hashes the red test files itself and records the hash, so do not compute or report one.");
                 if self.is_revision_run {
                     g.push_str(" This is a revision: when the findings change no behaviour (naming, comments, structure), add no tests and give the existing tests that cover the change as the acceptance evidence; Tamma then keeps those tests unchanged as it would new red tests.");
                 }
@@ -3805,5 +3840,70 @@ mod tests {
             assert!(s.direct_fix_reason.is_none());
             assert!(s.skipped_stages.is_empty());
         }
+    }
+
+    /// Gridcalc run 10: when verify or green fails its budget with `step_failed` (even though the
+    /// tests pass), escalate to the person with `NON_DEBUGGABLE_FAILURE` instead of looping inside
+    /// `adl.debug`.
+    #[test]
+    fn non_debuggable_green_budget_failure_escalates_instead_of_launching_debug() {
+        let mut ref_ok = ok(
+            REFACTOR,
+            CodingReceipt {
+                red_tests_sha256: Some(SHA.into()),
+                ..Default::default()
+            },
+        );
+        ref_ok.tests_passed = Some(true);
+        let mut s = at_green();
+        s = s.advance(Some(&green(true, SHA)), 0);
+        s = s.advance(Some(&ref_ok), 0);
+        assert_eq!(s.stage, VERIFY);
+        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+            s = s.advance(Some(&StepReceipt::with_status(Status::Failed)), 0);
+            if s.stage == GREEN {
+                s = s.advance(Some(&green(true, SHA)), 0);
+                s = s.advance(Some(&ref_ok), 0);
+            }
+        }
+        assert!(
+            s.is_terminal(),
+            "expected escalation, got stage={}",
+            s.stage
+        );
+        assert_eq!(s.stage, ESCALATE);
+        assert_eq!(s.reason_code.as_deref(), Some(NON_DEBUGGABLE_FAILURE));
+        assert!(s.pending.is_none());
+        let DevDecision::Escalate {
+            reason_code,
+            message,
+            ..
+        } = s.decision()
+        else {
+            panic!("expected DevDecision::Escalate, got {:?}", s.decision());
+        };
+        assert_eq!(reason_code, NON_DEBUGGABLE_FAILURE);
+        assert!(message.contains("step_failed"), "{message}");
+    }
+
+    #[test]
+    fn test_writing_prompts_forbid_reading_git_history_or_external_files() {
+        let session_goal = State::initial_session(&[], 0).goal();
+        assert!(
+            session_goal.contains("git history")
+                && session_goal.contains("files outside the project"),
+            "{session_goal}"
+        );
+        let mut red_state = State::initial(&[], 0);
+        red_state.stage = RED.into();
+        let red_goal = red_state.goal();
+        assert!(
+            red_goal.contains("git history") && red_goal.contains("files outside the project"),
+            "{red_goal}"
+        );
+        assert!(
+            crate::role_prompts::IMPLEMENT_TDD_PROMPT.contains("git history")
+                && crate::role_prompts::IMPLEMENT_TDD_PROMPT.contains("files outside the project"),
+        );
     }
 }
