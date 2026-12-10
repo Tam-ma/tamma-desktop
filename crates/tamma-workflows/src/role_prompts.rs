@@ -96,8 +96,9 @@ Implement the task test-first in a single session.\n\
 \n\
 1. Design: read the surrounding code, repository conventions, and lint/style rules up front \
 (e.g. CONTRIBUTING.md, line-length limits) so your first pass is lint-clean, then decide error \
-handling (no swallowed errors), structured logging without secrets or personal data, \
-observability, and data safety (state changes only after writes succeed).\n\
+handling (no swallowed errors), concise structured logging (log state mutations and refused or \
+failed requests without secrets or personal data), observability, and data safety (state changes \
+only after writes succeed).\n\
 2. Red: write concise, focused failing tests covering every acceptance criterion (named with \
 its criterion id, e.g. AC-1 -> `ac1_...`), edge cases, invalid input, failure paths, and logs \
 or traces where the project tests them. Give every test a plain static string literal title \
@@ -111,8 +112,10 @@ base code plus your new test files and makes the commits itself.\n\
 3. Green: implement the change against your design decisions using `apply_patch` / targeted \
 edits on existing files (never dump/rewrite unchanged file sections via shell heredocs) so \
 every test and lint passes on the first run. For any new UI form control named in the request, \
-keep the plain domain word from the request in its visible `<label>` (e.g. `Rate (USD per EUR)`) \
-and follow repo label/`data-testid` rules. Do not edit the red tests; if a red test is \
+match the repository's existing label and `data-testid` style with a concise, stable visible \
+`<label>` using the plain domain noun from the request and a static kebab-case `data-testid` \
+that does not mutate when another field changes (put dynamic units or hints in placeholder or \
+helper text). Do not edit the red tests; if a red test is \
 genuinely wrong, explain why in `red_change_reason` so a reviewer can decide.\n\
 4. Refactor: clean up the implementation for clarity without changing behaviour, keeping \
 every test green and leaving the red tests untouched.\n\
