@@ -327,6 +327,36 @@ fn format_chat_human(
     out
 }
 
+/// How often `tamma chat` looks for a tool call of the Orchestrator's turn waiting for the person.
+const APPROVAL_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The approvals in `now` that were not waiting `before` the message was sent.
+fn new_approvals(before: &[Value], now: Vec<Value>) -> Vec<Value> {
+    now.into_iter()
+        .filter(|r| !before.iter().any(|b| b["id"] == r["id"]))
+        .collect()
+}
+
+/// What `tamma chat` says when the Orchestrator's turn waits for the person's approval.
+fn waiting_human(project_id: &str, waiting: &[Value]) -> String {
+    let mut out = format!(
+        "The Orchestrator ({project_id}) is waiting for your approval before it can reply:\n"
+    );
+    for w in waiting {
+        let _ = writeln!(
+            out,
+            "  {}  {}",
+            w["id"].as_str().unwrap_or_default(),
+            w["tool"].as_str().unwrap_or("a tool call")
+        );
+    }
+    out.push_str(
+        "Answer it in Tamma Desktop, or with `tamma unattended approvals answer <ID> allow|deny` \
+         in an unattended folder. Its reply then shows in `tamma chat --history`.",
+    );
+    out
+}
+
 async fn send_message(ctx: &Ctx, args: &ChatArgs) -> Result<Outcome, CliError> {
     let text = resolve_message_text(args)?;
     let explicit_project = args
@@ -362,7 +392,45 @@ async fn send_message(ctx: &Ctx, args: &ChatArgs) -> Result<Outcome, CliError> {
         params["run_id"] = json!(rid);
     }
 
-    let raw = s.client.call("orc.chat", params).await?;
+    // The Orchestrator's turn may stop on a tool call only the person can allow. Desktop shows
+    // that card at once; this call would wait for the whole turn, so the person could never
+    // answer it until the approval timed out (Tabby i22t: 5 minutes, then denied). So: return
+    // as soon as a new approval waits in this project, and let the turn go on.
+    let waiting = async {
+        let Ok(mut poll) = ctx.session().await else {
+            return std::future::pending().await;
+        };
+        let before = crate::unattended::tool_approvals(&mut poll, Some(&project_id))
+            .await
+            .unwrap_or_default();
+        loop {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            let new = new_approvals(
+                &before,
+                crate::unattended::tool_approvals(&mut poll, Some(&project_id))
+                    .await
+                    .unwrap_or_default(),
+            );
+            if !new.is_empty() {
+                return new;
+            }
+        }
+    };
+    let raw = tokio::select! {
+        raw = s.client.call("orc.chat", params) => raw?,
+        new = waiting => {
+            let human = waiting_human(&project_id, &new);
+            return Ok(Outcome::ok(
+                "chat",
+                json!({
+                    "project_id": project_id,
+                    "waiting_for_approval": new,
+                    "reply": Value::Null,
+                }),
+                human,
+            ));
+        }
+    };
     let chat = format::redacted(&raw);
     let reply = chat
         .get("reply")
@@ -841,6 +909,24 @@ async fn dismiss_proposal(
 
 #[cfg(test)]
 mod tests {
+    /// Only an approval that was not waiting before the message counts; the note names each
+    /// one and says where to answer it.
+    #[test]
+    fn a_new_approval_ends_the_wait_for_the_reply() {
+        let before = vec![json!({"id": "t1:r1", "tool": "Bash"})];
+        let now = vec![
+            json!({"id": "t1:r1", "tool": "Bash"}),
+            json!({"id": "t2:r9", "tool": "Bash"}),
+        ];
+        let new = super::new_approvals(&before, now);
+        assert_eq!(new, [json!({"id": "t2:r9", "tool": "Bash"})]);
+        assert!(super::new_approvals(&before, before.clone()).is_empty());
+        let text = super::waiting_human("default", &new);
+        assert!(text.contains("t2:r9  Bash"), "{text}");
+        assert!(text.contains("tamma unattended approvals answer"), "{text}");
+        assert!(text.contains("tamma chat --history"), "{text}");
+    }
+
     use super::*;
 
     fn stored(seq: u64, ty: &str, payload: Value) -> StoredEvent {
