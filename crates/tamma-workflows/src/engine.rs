@@ -8495,6 +8495,10 @@ impl Workflows {
                 test_command: argv.map(<[String]>::to_vec),
                 lint_command: lint.cloned(),
                 base_oid: base_oid.clone(),
+                single_session: kind == Kind::Coding
+                    && wf.params["fast_path"].as_bool() == Some(true)
+                    && !in_completion_remediation
+                    && (review_round == 0 || direct_fix_reason.is_some()),
                 direct_fix_reason,
             })
         };
