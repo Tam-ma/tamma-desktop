@@ -8431,14 +8431,19 @@ impl Workflows {
             ),
             findings
         );
-        let mut req = crate::ports::ChatRequest {
+        let req = crate::ports::ChatRequest {
             message_id: format!("{}:{round_id}:fix-size", wf.workflow_id),
             project_id: wf.project_id.clone(),
             cwd: None,
             approval_policy: Default::default(),
             text: "Size the fix round".into(),
             prompt,
-            allowed_tools: Some(Vec::new()),
+            // Match `completion.rs` / `orc.rs` chat calls: `allowed_tools: Some([])` fails closed
+            // (`restrictions_unenforced`) on drivers without native tool allowlists (Codex, ACP),
+            // skipping the primary Orchestrator account or surfacing a fallback account's quota
+            // error. `cwd: None`, default approval policy, and `.filter(|r| r.tool_calls.is_empty())`
+            // keep this turn purely advisory.
+            allowed_tools: None,
             // Its own turn key: the project's chat key may be busy with a wake-up about this run.
             workflow_id: Some(format!("{}:fix-size", wf.workflow_id)),
             run_id: Some(wf.workflow_id.clone()),
@@ -8446,19 +8451,7 @@ impl Workflows {
             options: None,
             strict_pin: false,
         };
-        let reply = match self.cfg.ports.chat.reply(&req) {
-            Err(err)
-                if err.reason.as_deref() == Some(tamma_providers::hub::RESTRICTIONS_UNENFORCED) =>
-            {
-                // Drivers without a native tool allowlist (e.g. Codex, ACP) fail closed on
-                // `allowed_tools: Some([])`; retry once without the allowlist constraint (still
-                // no cwd, default policy, and any reply proposing tool calls is ignored below).
-                self.cfg.ports.chat.forget_turn(&req);
-                req.allowed_tools = None;
-                self.cfg.ports.chat.reply(&req)
-            }
-            other => other,
-        };
+        let reply = self.cfg.ports.chat.reply(&req);
         self.cfg.ports.chat.forget_turn(&req);
         let answer = reply
             .ok()

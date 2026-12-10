@@ -1857,11 +1857,11 @@ fn a_fix_round_the_orchestrator_sizes_small_fixes_directly() {
 }
 
 /// Drivers without native tool allowlists (Codex, ACP) fail closed on `allowed_tools: Some([])`
-/// with `provider_turn.restrictions_unenforced`. `size_check_fix` retries once without the
-/// allowlist constraint so small fix rounds still run directly instead of falling back to the
-/// full 5-stage loop.
+/// with `provider_turn.restrictions_unenforced` (or skip to a fallback account). `size_check_fix`
+/// uses `allowed_tools: None` (matching `completion.rs` / `orc.rs`) so the primary Orchestrator
+/// account answers directly on the first attempt without skipping or falling back to a 5-stage loop.
 #[test]
-fn a_fix_round_retries_sizing_without_tool_allowlist_when_driver_cannot_enforce_it() {
+fn a_fix_round_sizes_directly_without_requiring_driver_tool_allowlists() {
     let chat = Arc::new(SizesFix {
         answer: Some("direct"),
         reject_tool_restrictions: true,
@@ -1927,7 +1927,7 @@ fn a_fix_round_retries_sizing_without_tool_allowlist_when_driver_cannot_enforce_
     let wf_id = start_fast_path_workflow(&h, &wf, &repo, "ISSUE-SIZE-RETRY-1");
     let st = wf.workflow_status(json!({"workflow_id": wf_id})).unwrap();
     assert_eq!(st["status"], "completed", "{st}");
-    assert_eq!(chat.asked.lock().unwrap().len(), 2);
+    assert_eq!(chat.asked.lock().unwrap().len(), 1);
 
     let agent_stages: Vec<String> = agent.turns().into_iter().map(|t| t.stage).collect();
     assert_eq!(agent_stages, vec![coding::SESSION, coding::SESSION]);
