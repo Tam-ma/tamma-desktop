@@ -1130,6 +1130,7 @@ fn no_root_cause_waits_for_the_person_across_a_restart() {
             test_command: None,
             lint_command: None,
             base_oid: None,
+            single_session: false,
             direct_fix_reason: None,
         })
         .unwrap();
@@ -1264,6 +1265,7 @@ fn start_spec(f: &Fx, kind: Kind, test_command: Option<Vec<String>>) -> DevStart
         test_command,
         lint_command: None,
         base_oid: None,
+        single_session: false,
         direct_fix_reason: None,
     }
 }

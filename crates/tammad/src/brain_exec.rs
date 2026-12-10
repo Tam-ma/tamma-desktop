@@ -926,6 +926,7 @@ impl DaemonExecutor {
             lint_command: self.confirmed_command(&root, "lint", "lint_command"),
             // The child's own change is what it reviews: its base is where it starts.
             base_oid: head_oid(&root),
+            single_session: false,
             direct_fix_reason: None,
         };
         let directive = child.directive;
@@ -1511,6 +1512,7 @@ impl ChatPlanner {
             test_command: exec.confirmed_command(&root, "tests", "test_command"),
             lint_command: exec.confirmed_command(&root, "lint", "lint_command"),
             base_oid: head_oid(&root),
+            single_session: false,
             direct_fix_reason: None,
         })?;
         // Driven in the background; the cloud stage watches its status.

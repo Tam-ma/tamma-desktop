@@ -175,6 +175,7 @@ impl Fx {
                 test_command: Some(vec!["npm".into(), "test".into()]),
                 lint_command: None,
                 base_oid: None,
+                single_session: false,
                 direct_fix_reason: None,
             })
             .unwrap();

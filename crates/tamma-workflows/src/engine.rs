@@ -6471,10 +6471,13 @@ impl Workflows {
             ));
         }
         // What the person asked for, item by item: every later step delivers each one.
-        if let Some(line) = self
-            .read(|c| crate::asked::load(c, &wf.workflow_id))?
-            .and_then(|l| l.brief())
-        {
+        if let Some(line) = self.read(|c| {
+            let Some(ledger) = crate::asked::load(c, &wf.workflow_id)? else {
+                return Ok(None);
+            };
+            let requirements = crate::requirements::driver::approved_document(c, wf)?;
+            Ok(ledger.brief_with(requirements.as_deref()))
+        })? {
             answers.push(line);
             manifest.push((InputKind::Request, format!("asked:{}", wf.workflow_id)));
         }
@@ -8492,6 +8495,10 @@ impl Workflows {
                 test_command: argv.map(<[String]>::to_vec),
                 lint_command: lint.cloned(),
                 base_oid: base_oid.clone(),
+                single_session: kind == Kind::Coding
+                    && wf.params["fast_path"].as_bool() == Some(true)
+                    && !in_completion_remediation
+                    && (review_round == 0 || direct_fix_reason.is_some()),
                 direct_fix_reason,
             })
         };

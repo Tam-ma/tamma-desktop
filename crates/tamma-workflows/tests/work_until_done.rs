@@ -387,6 +387,7 @@ fn coding_and_debug_devruns_exceed_old_retry_and_debug_caps_until_green() {
             test_command: Some(vec!["cargo".into(), "test".into()]),
             lint_command: None,
             base_oid: None,
+            single_session: false,
             direct_fix_reason: None,
         })
         .unwrap();
@@ -1197,6 +1198,7 @@ fn devrun_unknown_instance_restarts_cleanly_and_forwards_escalation_answer() {
             test_command: Some(vec!["cargo".into(), "test".into()]),
             lint_command: None,
             base_oid: None,
+            single_session: false,
             direct_fix_reason: None,
         })
         .unwrap();
@@ -1846,6 +1848,7 @@ fn devrun_repeated_unknown_instance_after_start_accumulates_backoff() {
             test_command: Some(vec!["cargo".into(), "test".into()]),
             lint_command: None,
             base_oid: None,
+            single_session: false,
             direct_fix_reason: None,
         })
         .unwrap();
