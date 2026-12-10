@@ -511,7 +511,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             K::Review,
             "reviewer",
             "review-diff",
-            "Review the exact implementation diff against the plan and test spec.",
+            "Review the exact implementation diff against the plan and test spec. If you need to read repository files beyond the supplied diff, batch all needed reads in a single parallel turn rather than reading one file per turn, and keep the JSON verdict concise.",
             &["plan", "test_spec"],
             0,
         ),

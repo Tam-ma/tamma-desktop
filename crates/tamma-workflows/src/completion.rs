@@ -3074,7 +3074,7 @@ impl Workflows {
                         "Do not fail an earlier answer as a conflicting duplicate of an approved choice. ",
                         "Mark an item false only when a real requested capability, behavior, bug fix or ",
                         "explicit requirement is missing, broken or unverified in the landed result. ",
-                        "Split compound requests into items. For each source, in order, return a nonempty list ",
+                        "Group related points into 1–4 concise {{text,done}} items per source (3–8 word labels, no prose essays). For each source, in order, return a nonempty list ",
                         "of {{text,done}} items. Set landing_goal to local_merge, pr_open, or pr_merge according ",
                         "to the user’s requested outcome (default pr_merge if a pull request was merged, ",
                         "otherwise local_merge). For each plan task in order return a boolean. Missing, partial, ",
