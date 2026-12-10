@@ -294,7 +294,7 @@ impl Ledger {
             long
         } else {
             format!(
-                "\nExact strings the person gave: write, show and test each one character for character (the same spaces, quotes and symbols; no non-breaking or other spaces in place of ordinary ones). A test that normalises, trims or loosely matches one of them, or of the strings the acceptance criteria give, hides a difference: reviewing a change, report such a test as a finding.\n{}",
+                "\nExact strings the person gave: write, show and test each one character for character (the same spaces, quotes and symbols; no non-breaking or other spaces in place of ordinary ones). A test that normalises, trims or loosely matches one of them, or of the strings the acceptance criteria give, hides a difference: reviewing a change, report such a test as a finding. Before merging, Tamma changes each of these strings where the code writes it (its first character, its last character, and one inner space or symbol), one change at a time, and runs the tests: every change must make a test fail. So each one needs a test that checks the program's output against it, written as the expected value, not only fed in as the test's input.\n{}",
                 crate::inputs::fenced("tamma-exact-strings", &exact.join("\n"), 8 * 1024)
             ) + &long
         };
@@ -3554,6 +3554,20 @@ mod tests {
             ["We split a $0.05 tip and each of us paid 2 cents."]
         );
         assert!(unchecked_quotes(&l.items[0].quote).is_empty());
+    }
+
+    /// The coding run is told how the strings are checked before merge, so it writes the
+    /// tests that prove them in its first pass. Tabby i23t and i24t: the pre-merge check sent
+    /// the work back each time because no test failed when a listed string was changed.
+    #[test]
+    fn the_brief_says_how_exact_strings_are_checked() {
+        let l = build(&[message("m1", "Show each row as \"€50.00 → $54.25\".")]);
+        let brief = l.brief().unwrap();
+        assert!(
+            brief.contains("every change must make a test fail"),
+            "{brief}"
+        );
+        assert!(brief.contains("written as the expected value"), "{brief}");
     }
 
     /// A quote the person wrapped onto the next line is one string, read as one line: a
