@@ -159,6 +159,11 @@ pub struct CodingReceipt {
     pub fail_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_tests_sha256: Option<String>,
+    /// In one-session mode (`SESSION = "tdd"`), the hash of the guarded test files at `HEAD`
+    /// (after the implementation), compared against `red_tests_sha256` (hashed at the red
+    /// tree). Local only; omitted when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_red_tests_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub red_change_reason: Option<String>,
     /// Tamma's own, never the agent's: the new tests red declared that its run shows passing,
