@@ -854,11 +854,27 @@ fn test_scope(text: &str, lx: &Lexed, pairs: &[Pair], at: usize, lang: Lang) -> 
     None
 }
 
+/// Byte offsets of `exact` in expected-value positions of a test file, split into clean places
+/// (nothing in the same test or enclosing file holds `exact` as input/data) and places excluded
+/// only because the same test or enclosing file also holds `exact` as input/data (never direct
+/// tautologies where actual and expected both hold `exact`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExpectedPlaces {
+    pub(crate) clean: Vec<usize>,
+    pub(crate) tainted_by_input: Vec<usize>,
+}
+
 /// The byte offsets where a test file's `text` writes `exact` as the value an assertion
 /// expects, and nothing in the same test or outside every test writes it otherwise.
 pub(crate) fn expected_places(text: &str, lang: Lang, exact: &str) -> Vec<usize> {
+    expected_places_classified(text, lang, exact).clean
+}
+
+/// Like [`expected_places`], also reporting non-tautological expected-value assertions that
+/// were excluded solely because the same test or enclosing file holds `exact` as setup/input.
+pub(crate) fn expected_places_classified(text: &str, lang: Lang, exact: &str) -> ExpectedPlaces {
     if lang == Lang::Markup || exact.is_empty() {
-        return Vec::new();
+        return ExpectedPlaces::default();
     }
     let lx = lex(text, lang);
     let ps = pairs(text, &lx);
@@ -869,30 +885,39 @@ pub(crate) fn expected_places(text: &str, lang: Lang, exact: &str) -> Vec<usize>
         .collect();
     let holds = |from: usize, to: usize| holding.iter().any(|s| from <= s.start && s.end <= to);
     let mut expected = Vec::new();
-    let mut tainting = Vec::new();
+    let mut tautology_scopes = Vec::new();
+    let mut other_scopes = Vec::new();
     for s in &holding {
         match position(text, &lx, &ps, s, lang) {
             Pos::Title => {}
             // The actual side holds it too: a tautology.
             Pos::Expected(from, to) if holds(from, to) => {
-                tainting.push(test_scope(text, &lx, &ps, s.start, lang));
+                tautology_scopes.push(test_scope(text, &lx, &ps, s.start, lang));
             }
             Pos::Expected(..) => expected.push(*s),
-            Pos::Other => tainting.push(test_scope(text, &lx, &ps, s.start, lang)),
+            Pos::Other => other_scopes.push(test_scope(text, &lx, &ps, s.start, lang)),
         }
     }
-    let mut out = Vec::new();
+    let mut out = ExpectedPlaces::default();
     for s in expected {
         let scope = test_scope(text, &lx, &ps, s.start, lang);
-        // Outside every test (a helper's assertion), any other place taints it.
-        if tainting
-            .iter()
-            .any(|t| t.is_none() || scope.is_none() || *t == scope)
-        {
+        let hits = |scopes: &[Option<usize>]| {
+            scopes
+                .iter()
+                .any(|t| t.is_none() || scope.is_none() || *t == scope)
+        };
+        // A direct tautology in the same test (or helper) is never reported as input-tainted.
+        if hits(&tautology_scopes) {
             continue;
         }
         let (from, to) = s.inner;
-        out.extend(text[from..to].match_indices(exact).map(|(at, _)| from + at));
+        let matches = text[from..to].match_indices(exact).map(|(at, _)| from + at);
+        // Outside every test (a helper's assertion), any other place taints it.
+        if hits(&other_scopes) {
+            out.tainted_by_input.extend(matches);
+        } else {
+            out.clean.extend(matches);
+        }
     }
     out
 }
@@ -1146,5 +1171,26 @@ mod tests {
             rs("#[test]\nfn t() {\n    assert_eq!(parse(\"=SUM(A1:A4)\"), 20);\n}\n"),
             0
         );
+    }
+
+    /// Gridcalc run 10 (AC-12): a test whose fixture setup holds `=B4*C4` and whose assertion
+    /// checks `assert.equal(out.D4, '=B4*C4')` is reported in `tainted_by_input`, whereas a
+    /// direct tautology (`assert.equal('=B4*C4', '=B4*C4')`) stays excluded from both.
+    #[test]
+    fn expected_places_classified_separates_input_tainted_assertions_from_tautologies() {
+        let fixture = "test('ac12', () => {\n  const sheet = { D2: '=B2*C2', D4: '=B4*C4' };\n  const out = sort(sheet);\n  assert.equal(out.D4, '=B4*C4');\n});\n";
+        let classified = expected_places_classified(fixture, Lang::Js, "=B4*C4");
+        assert!(classified.clean.is_empty(), "{classified:?}");
+        assert_eq!(classified.tainted_by_input.len(), 1, "{classified:?}");
+
+        let tautology = "test('t', () => {\n  assert.equal('=B4*C4', '=B4*C4');\n});\n";
+        let classified = expected_places_classified(tautology, Lang::Js, "=B4*C4");
+        assert!(classified.clean.is_empty(), "{classified:?}");
+        assert!(classified.tainted_by_input.is_empty(), "{classified:?}");
+
+        let clean = "test('c', () => {\n  const out = sort({ D2: '=B2*C2' });\n  assert.equal(out.D4, '=B4*C4');\n});\n";
+        let classified = expected_places_classified(clean, Lang::Js, "=B4*C4");
+        assert_eq!(classified.clean.len(), 1, "{classified:?}");
+        assert!(classified.tainted_by_input.is_empty(), "{classified:?}");
     }
 }
