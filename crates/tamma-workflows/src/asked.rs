@@ -1732,8 +1732,14 @@ fn signs_first(text: &str) -> String {
 /// Whether `line` writes `exact` in another form: a run of it shows the same characters as
 /// the string, in the same order but with other spaces or invisible characters, or with a
 /// currency or unit sign on the other side of its number ("50.00 € → 54.25 $"). Where it is
-/// written exactly it is not looked at again.
+/// written exactly it is not looked at again. A string of one visible character (" → ") is
+/// told apart only by its spaces: that character alone ("no '→'", "135→1") names it or is
+/// shorthand, not the string written wrong. A longer given string holding it ("€50.00 →
+/// $54.25") still catches it written without the spaces.
 fn changed_form(exact: &str, line: &str) -> bool {
+    if marked(exact).len() < 2 {
+        return false;
+    }
     let line = line.replace(exact, "\u{1}");
     reads_as(&marked(exact), &marked(&line))
         || reads_as(&marked(&signs_first(exact)), &marked(&signs_first(&line)))
@@ -2882,6 +2888,25 @@ mod tests {
         assert!(changed_form("Grand total", "Grand\u{00A0}total"));
         assert!(changed_form("room 12 → 14", "room 12 → 1 4"));
         assert!(changed_form("1300", "a 1 300-cell chain"));
+    }
+
+    #[test]
+    fn a_lone_symbol_is_not_a_one_symbol_string_written_wrong() {
+        // tabby-currency, local run i23t: the requirements give " → ", and the brief was sent
+        // back four times for naming the arrow ("USD rows have no '→'", "with ordinary spaces
+        // around →.") and for shorthand in a test note ("usd 1 (135→1)").
+        let given = vec![
+            (" → ".to_owned(), "ASK-35".to_owned()),
+            ("€50.00 → $54.25".to_owned(), "ASK-6".to_owned()),
+        ];
+        let text = "USD rows have no '→'; hasRateControl false\n\
+                    usd 1 (135→1); each converts to 0\n\
+                    Row text: '€50.00 → $54.25' with ordinary spaces around →.";
+        assert!(exact_changes(&given, text, true).is_empty());
+        // The amounts run together are still the longer given string written wrong.
+        let wrong = exact_changes(&given, "Row text: '€50.00→$54.25'", true);
+        assert_eq!(wrong.len(), 1);
+        assert_eq!(wrong[0].1, "ASK-6");
     }
 
     #[test]
