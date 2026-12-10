@@ -242,7 +242,7 @@ fn acp_updates_collect_text_from_chunks_arrays_and_complete_messages_without_dup
 }
 
 #[test]
-fn antigravity_unpinned_high_default_prefers_listed_medium_sibling() {
+fn antigravity_unpinned_high_default_prefers_listed_lighter_sibling() {
     let opened = json!({
         "sessionId": "s-1",
         "models": {
@@ -255,11 +255,11 @@ fn antigravity_unpinned_high_default_prefers_listed_medium_sibling() {
         }
     });
     assert_eq!(
-        antigravity_default_medium(&opened, &[]).as_deref(),
-        Some("gemini-4-neon-medium")
+        antigravity_default_lighter_tier(&opened, &[]).as_deref(),
+        Some("gemini-4-neon-low")
     );
 
-    // Also works when models are advertised via ACP configOptions and for `-xhigh`.
+    // Falls back to `-medium` when `-low` is absent (also via ACP configOptions and `-xhigh`).
     let opened_cfg = json!({
         "sessionId": "s-2",
         "configOptions": [{
@@ -274,22 +274,22 @@ fn antigravity_unpinned_high_default_prefers_listed_medium_sibling() {
         }]
     });
     assert_eq!(
-        antigravity_default_medium(&opened_cfg, &[]).as_deref(),
+        antigravity_default_lighter_tier(&opened_cfg, &[]).as_deref(),
         Some("gemini-4-neon-medium")
     );
 
     // Falls back to instance catalog when session reply only carries currentModelId.
     let minimal = json!({"models": {"currentModelId": "gemini-4-neon-high"}});
     assert_eq!(
-        antigravity_default_medium(&minimal, &["gemini-4-neon-medium".into()]).as_deref(),
+        antigravity_default_lighter_tier(&minimal, &["gemini-4-neon-medium".into()]).as_deref(),
         Some("gemini-4-neon-medium")
     );
-    // Does not invent a model when no `-medium` sibling is advertised.
-    assert_eq!(antigravity_default_medium(&minimal, &[]), None);
+    // Does not invent a model when no lighter sibling is advertised.
+    assert_eq!(antigravity_default_lighter_tier(&minimal, &[]), None);
     // Leaves non-high defaults alone.
     let medium = json!({"models": {"currentModelId": "gemini-4-neon-medium"}});
     assert_eq!(
-        antigravity_default_medium(&medium, &["gemini-4-neon-medium".into()]),
+        antigravity_default_lighter_tier(&medium, &["gemini-4-neon-low".into()]),
         None
     );
 }

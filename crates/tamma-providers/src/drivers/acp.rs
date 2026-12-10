@@ -1019,18 +1019,19 @@ impl AcpDriver {
             }
         } else if self.kind == DriverKind::Antigravity {
             // When no model was pinned (e.g. reviewer failover with an empty model slot), avoid
-            // agy's unbounded `-high`/`-xhigh` default thinking tier if its `-medium` sibling is
-            // advertised in the session or account catalog. Best-effort so an explicit pin or an
-            // older agy build without `session/set_model` is never broken.
-            if let Some(medium) = antigravity_default_medium(&opened, &ctx.instance.models) {
+            // agy's unbounded `-high`/`-xhigh` default thinking tier by preferring a lighter
+            // `-low` (or `-medium`) sibling advertised in the session or account catalog.
+            // Best-effort so an explicit pin or an older agy build without `session/set_model`
+            // is never broken.
+            if let Some(lighter) = antigravity_default_lighter_tier(&opened, &ctx.instance.models) {
                 if call(
                     conn,
                     "session/set_model",
-                    json!({"sessionId": session_id, "modelId": medium}),
+                    json!({"sessionId": session_id, "modelId": lighter}),
                 )
                 .is_ok()
                 {
-                    effective_model = Some(medium);
+                    effective_model = Some(lighter);
                 }
             }
         }
@@ -1709,8 +1710,9 @@ fn current_session_model(opened: &Value) -> Option<String> {
 }
 
 /// For an unpinned Antigravity turn whose session defaults to a `-high` or `-xhigh` thinking tier,
-/// returns the `-medium` sibling when advertised in the session reply or the account catalog.
-fn antigravity_default_medium(opened: &Value, instance_models: &[String]) -> Option<String> {
+/// returns the lightest advertised sibling (`-low` first, else `-medium`) from the session reply
+/// or the account catalog.
+fn antigravity_default_lighter_tier(opened: &Value, instance_models: &[String]) -> Option<String> {
     let current = current_session_model(opened)?;
     let base = current
         .strip_suffix("-xhigh")
@@ -1718,12 +1720,19 @@ fn antigravity_default_medium(opened: &Value, instance_models: &[String]) -> Opt
     if base.is_empty() {
         return None;
     }
-    let candidate = format!("{base}-medium");
-    safe_token("model", &candidate).ok()?;
     let advertised = crate::probers::acp_session_models(opened);
-    let listed = advertised.iter().any(|m| m == &candidate)
-        || instance_models.iter().any(|m| m == &candidate);
-    listed.then_some(candidate)
+    for suffix in ["-low", "-medium"] {
+        let candidate = format!("{base}{suffix}");
+        if safe_token("model", &candidate).is_err() {
+            continue;
+        }
+        let listed = advertised.iter().any(|m| m == &candidate)
+            || instance_models.iter().any(|m| m == &candidate);
+        if listed {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 impl ProviderDriver for AcpDriver {
