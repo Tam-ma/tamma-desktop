@@ -1739,6 +1739,11 @@ pub fn passing_new_tests(inp: &RedInput) -> Vec<String> {
     let declared = declared_tests(inp.added_text);
     let existing = declared_tests(inp.before_text);
     let failing: Vec<&str> = inp.after_failing.iter().map(|n| leaf_of(n)).collect();
+    // When the run names the tests it ran, only a test it ran can pass: a test in a file that
+    // did not load never ran. Tabby i21t: red's note said "1 of the 26 new tests already
+    // passes" and named 31, most of them in a file that failed to import `repriceExpense`;
+    // the agent rewrote them all (26 new tests became 51) and the same one passed again.
+    let ran = inp.after_ran.filter(|r| !r.is_empty());
     let ran_before = |d: &str| {
         let one = Declared {
             names: BTreeSet::from([d.to_owned()]),
@@ -1756,13 +1761,14 @@ pub fn passing_new_tests(inp: &RedInput) -> Vec<String> {
         };
         !inp.guards.contains(*d)
             && !inp.after_failing.iter().any(|n| one.exact(n))
+            && ran.is_none_or(|r| r.iter().any(|n| one.exact(n)))
             && !ran_before(d)
             && declared_as_test(inp.after_text, d)
     });
-    let templates = declared
-        .templates
-        .iter()
-        .filter(|t| !failing.iter().any(|leaf| fits_template(t, leaf)));
+    let templates = declared.templates.iter().filter(|t| {
+        !failing.iter().any(|leaf| fits_template(t, leaf))
+            && ran.is_none_or(|r| r.iter().any(|n| fits_template(t, leaf_of(n))))
+    });
     names.chain(templates).cloned().collect()
 }
 
@@ -5766,6 +5772,32 @@ mod tests {
             red_note(&rc, &unnamed_before, &after_ran, &BTreeSet::new()),
             None
         );
+    }
+
+    /// Only a new test the run shows running can be one that already passes: a test in a file
+    /// that failed to load never ran (Tabby i21t).
+    #[test]
+    fn a_new_test_that_never_ran_is_not_named_as_already_passing() {
+        let base = counts(Some(2), Some(0), false);
+        let after = counts(Some(4), Some(1), false);
+        let failing = names(&["tests::subtracts"]);
+        let none = BTreeSet::new();
+        let after_ran = names(&["tests::old_a", "tests::adds", "tests::subtracts"]);
+        let inp = RedInput {
+            baseline_ran: Some(&none),
+            added_text: "fn adds() {}\nfn subtracts() {}\nfn reprices() {}",
+            after_text:
+                "#[test]\nfn adds() {}\n#[test]\nfn subtracts() {}\n#[test]\nfn reprices() {}",
+            after_ran: Some(&after_ran),
+            ..input(&base, &after, Some(&none), &failing)
+        };
+        assert_eq!(passing_new_tests(&inp), ["adds"]);
+        // A runner that names no test it ran leaves the old reading.
+        let unnamed = RedInput {
+            after_ran: None,
+            ..inp
+        };
+        assert_eq!(passing_new_tests(&unnamed), ["adds", "reprices"]);
     }
 
     /// The note names at most ten tests, then how many more; each name is one capped line.

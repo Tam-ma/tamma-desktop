@@ -1036,7 +1036,15 @@ fn ask_38_with_the_previous_folder_unknown_is_the_orchestrators() {
     let (decision, _, audit) = ask_on(&run, &turn, &exec, &req);
     let a = audit.unwrap_or_default();
     assert_ne!(decision, ApprovalDecision::AllowOnce, "{a}");
-    assert_eq!(judge.calls(), 0, "{a}");
+    // The model is never asked to map it; the held ask is put to it once, to refuse or hold
+    // (Tabby i13t), and it cannot allow it.
+    assert_eq!(judge.calls(), 1, "{a}");
+    assert!(
+        judge.seen.lock().unwrap()[0]
+            .prompt
+            .contains("You cannot allow it yourself"),
+        "{a}"
+    );
     assert!(!a["routing"].is_null(), "{a}");
 }
 
@@ -1205,6 +1213,9 @@ fn no_classifier_result_reaches_the_person_without_the_orchestrator() {
             // What would have gone to the person, the Orchestrator holds in a workflow step.
             let held = to == "person";
             let to = if held { json!("orchestrator") } else { to };
+            // A held ask is put to the Orchestrator's model once (Tabby i13t); this judge's
+            // reply is an action map, not a triage answer, so the ask stays held.
+            let calls = if held { 1 } else { calls };
             if held && a["routing"]["answer"] != "step_held" {
                 bad.push(format!(
                     "{line} (edits {edits}): not held for the Orchestrator {a}"

@@ -4416,6 +4416,7 @@ impl Workflows {
                             coding::DEBUG_ESCALATED
                                 | coding::REPEATING_DEBUG_HANDOFF
                                 | coding::DEBUG_ROUNDS_SPENT
+                                | coding::NON_DEBUGGABLE_FAILURE
                         )
                         && !message.trim().is_empty();
                     let detail = if loop_end {

@@ -327,6 +327,36 @@ fn format_chat_human(
     out
 }
 
+/// How often `tamma chat` looks for a tool call of the Orchestrator's turn waiting for the person.
+const APPROVAL_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The approvals in `now` that were not waiting `before` the message was sent.
+fn new_approvals(before: &[Value], now: Vec<Value>) -> Vec<Value> {
+    now.into_iter()
+        .filter(|r| !before.iter().any(|b| b["id"] == r["id"]))
+        .collect()
+}
+
+/// What `tamma chat` says when the Orchestrator's turn waits for the person's approval.
+fn waiting_human(project_id: &str, waiting: &[Value]) -> String {
+    let mut out = format!(
+        "The Orchestrator ({project_id}) is waiting for your approval before it can reply:\n"
+    );
+    for w in waiting {
+        let _ = writeln!(
+            out,
+            "  {}  {}",
+            w["id"].as_str().unwrap_or_default(),
+            w["tool"].as_str().unwrap_or("a tool call")
+        );
+    }
+    out.push_str(
+        "Answer it in Tamma Desktop, or with `tamma unattended approvals answer <ID> allow|deny` \
+         in an unattended folder. Its reply then shows in `tamma chat --history`.",
+    );
+    out
+}
+
 async fn send_message(ctx: &Ctx, args: &ChatArgs) -> Result<Outcome, CliError> {
     let text = resolve_message_text(args)?;
     let explicit_project = args
@@ -362,7 +392,45 @@ async fn send_message(ctx: &Ctx, args: &ChatArgs) -> Result<Outcome, CliError> {
         params["run_id"] = json!(rid);
     }
 
-    let raw = s.client.call("orc.chat", params).await?;
+    // The Orchestrator's turn may stop on a tool call only the person can allow. Desktop shows
+    // that card at once; this call would wait for the whole turn, so the person could never
+    // answer it until the approval timed out (Tabby i22t: 5 minutes, then denied). So: return
+    // as soon as a new approval waits in this project, and let the turn go on.
+    let waiting = async {
+        let Ok(mut poll) = ctx.session().await else {
+            return std::future::pending().await;
+        };
+        let before = crate::unattended::tool_approvals(&mut poll, Some(&project_id))
+            .await
+            .unwrap_or_default();
+        loop {
+            tokio::time::sleep(APPROVAL_POLL).await;
+            let new = new_approvals(
+                &before,
+                crate::unattended::tool_approvals(&mut poll, Some(&project_id))
+                    .await
+                    .unwrap_or_default(),
+            );
+            if !new.is_empty() {
+                return new;
+            }
+        }
+    };
+    let raw = tokio::select! {
+        raw = s.client.call("orc.chat", params) => raw?,
+        new = waiting => {
+            let human = waiting_human(&project_id, &new);
+            return Ok(Outcome::ok(
+                "chat",
+                json!({
+                    "project_id": project_id,
+                    "waiting_for_approval": new,
+                    "reply": Value::Null,
+                }),
+                human,
+            ));
+        }
+    };
     let chat = format::redacted(&raw);
     let reply = chat
         .get("reply")
@@ -454,6 +522,9 @@ fn history_entry(e: &StoredEvent, pending_proposal: &mut Option<String>) -> Valu
             if let Some(failure) = non_empty_str(&payload, "failure") {
                 item["failure"] = json!(failure);
             }
+            if payload.get("asks") == Some(&Value::Bool(true)) {
+                item["asks"] = json!(true);
+            }
         }
         "ORC.TOOL.APPROVAL_REQUIRED" => {
             let pid = non_empty_str(&payload, "proposalId").map(str::to_owned);
@@ -500,6 +571,62 @@ fn history_entry(e: &StoredEvent, pending_proposal: &mut Option<String>) -> Valu
         }
     }
     item
+}
+
+/// The Orchestrator's open questions to the person, one per project at most: the project's
+/// last chat question (an Orchestrator message with `asks`) that the person has not written
+/// after. Other Orchestrator messages (progress notes) neither open nor close a question.
+/// `tamma inbox` lists each as a pending item, so a client polling the inbox sees that a
+/// question waits on the person (Tabby i16t: a requirements question sat in chat for 5 minutes
+/// while the inbox showed nothing pending).
+pub(crate) fn open_questions(events: &[StoredEvent]) -> Vec<model::InboxItem> {
+    let mut last: std::collections::BTreeMap<&str, Option<&StoredEvent>> =
+        std::collections::BTreeMap::new();
+    for e in events {
+        let Some(project) = e.payload.get("projectId").and_then(Value::as_str) else {
+            continue;
+        };
+        match e.event_type.as_str() {
+            "ORC.MESSAGE.SUBMITTED" => {
+                last.insert(project, None);
+            }
+            "ORC.MESSAGE.APPENDED" if e.payload.get("asks") == Some(&Value::Bool(true)) => {
+                last.insert(project, Some(e));
+            }
+            _ => {}
+        }
+    }
+    last.into_values()
+        .flatten()
+        .map(|e| {
+            let text = e.payload.get("text").and_then(Value::as_str).unwrap_or("");
+            let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            let title: String = first.chars().take(160).collect();
+            model::InboxItem {
+                id: non_empty_str(&e.payload, "messageId")
+                    .map_or_else(|| format!("chat-{}", e.seq), str::to_owned),
+                kind: "question",
+                state: "pending".to_owned(),
+                pill: "pending",
+                title: format!("Orchestrator asks in chat: {}", format::clean(&title)),
+                workflow_id: non_empty_str(&e.payload, "workflowId").map(str::to_owned),
+                created_seq: e.seq,
+                last_seq: e.seq,
+                updated_at: e.recorded_at.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The events [`open_questions`] reads.
+pub(crate) fn question_filter() -> Result<EventFilter, CliError> {
+    Ok(EventFilter {
+        types: vec![
+            EventType::parse("ORC.MESSAGE.SUBMITTED")?,
+            EventType::parse("ORC.MESSAGE.APPENDED")?,
+        ],
+        tags: Vec::new(),
+    })
 }
 
 fn copy_history_tool_fields(payload: &Value, dst: &mut Value) {
@@ -782,7 +909,86 @@ async fn dismiss_proposal(
 
 #[cfg(test)]
 mod tests {
+    /// Only an approval that was not waiting before the message counts; the note names each
+    /// one and says where to answer it.
+    #[test]
+    fn a_new_approval_ends_the_wait_for_the_reply() {
+        let before = vec![json!({"id": "t1:r1", "tool": "Bash"})];
+        let now = vec![
+            json!({"id": "t1:r1", "tool": "Bash"}),
+            json!({"id": "t2:r9", "tool": "Bash"}),
+        ];
+        let new = super::new_approvals(&before, now);
+        assert_eq!(new, [json!({"id": "t2:r9", "tool": "Bash"})]);
+        assert!(super::new_approvals(&before, before.clone()).is_empty());
+        let text = super::waiting_human("default", &new);
+        assert!(text.contains("t2:r9  Bash"), "{text}");
+        assert!(text.contains("tamma unattended approvals answer"), "{text}");
+        assert!(text.contains("tamma chat --history"), "{text}");
+    }
+
     use super::*;
+
+    fn stored(seq: u64, ty: &str, payload: Value) -> StoredEvent {
+        serde_json::from_value(json!({
+            "seq": seq.to_string(),
+            "event_id": uuid_for(seq),
+            "type": ty,
+            "schema_version": 1,
+            "recorded_at": format!("2026-12-09T20:0{seq}:00.000Z"),
+            "correlation_id": uuid_for(seq),
+            "tags": [],
+            "payload": payload,
+        }))
+        .unwrap()
+    }
+
+    fn uuid_for(seq: u64) -> String {
+        format!("00000000-0000-7000-8000-{seq:012}")
+    }
+
+    #[test]
+    fn an_unanswered_chat_question_is_an_open_question() {
+        let asked = |seq, project: &str| {
+            stored(
+                seq,
+                "ORC.MESSAGE.APPENDED",
+                json!({"projectId": project, "asks": true,
+                "messageId": format!("m{seq}"), "text": "Before the run goes on, I need your call.\n1. Rate?"}),
+            )
+        };
+        let note = |seq, project: &str| {
+            stored(
+                seq,
+                "ORC.MESSAGE.APPENDED",
+                json!({"projectId": project, "text": "Working on it."}),
+            )
+        };
+        let reply = |seq, project: &str| {
+            stored(
+                seq,
+                "ORC.MESSAGE.SUBMITTED",
+                json!({"projectId": project, "text": "Use 1.085."}),
+            )
+        };
+        // Asked, then a progress note: still open.
+        let open = open_questions(&[asked(1, "p"), note(2, "p")]);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, "m1");
+        assert_eq!(open[0].pill, "pending");
+        assert_eq!(
+            open[0].title,
+            "Orchestrator asks in chat: Before the run goes on, I need your call."
+        );
+        // The person answered: closed. Another project's question stays open.
+        let open = open_questions(&[asked(1, "p"), asked(2, "q"), reply(3, "p")]);
+        assert_eq!(
+            open.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["m2"]
+        );
+        // A note that is not a question opens nothing.
+        assert!(open_questions(&[reply(1, "p"), note(2, "p")]).is_empty());
+    }
 
     #[test]
     fn extract_proposal_reads_tool_results_and_top_level() {
