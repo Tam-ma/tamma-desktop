@@ -346,7 +346,10 @@ pub fn edits(kind: Kind, stage: &str) -> bool {
             stage,
             debug::INSTRUMENT | debug::REPRODUCE | debug::EXPERIMENT | debug::FIX
         ),
-        Kind::Coding => matches!(stage, coding::RED | coding::GREEN | coding::REFACTOR),
+        Kind::Coding => matches!(
+            stage,
+            coding::SESSION | coding::RED | coding::GREEN | coding::REFACTOR
+        ),
     }
 }
 
@@ -506,7 +509,7 @@ pub fn stage_documents(
             (debug::VERIFY, "Verification", StageResult),
             (debug::REVIEW, "Your last review", ReviewHistory),
         ],
-        (Kind::Coding, coding::DESIGN) => &[],
+        (Kind::Coding, coding::DESIGN | coding::SESSION) => &[],
         (Kind::Coding, coding::RED_REVIEW) => {
             &[DESIGN_NOTES, (coding::RED, "Red tests report", Checks)]
         }
@@ -544,7 +547,7 @@ pub fn reads_lint(kind: Kind, stage: &str) -> bool {
     kind != Kind::Coding
         || matches!(
             stage,
-            coding::GREEN | coding::RED_REVIEW | coding::SELF_REVIEW
+            coding::SESSION | coding::GREEN | coding::RED_REVIEW | coding::SELF_REVIEW
         )
 }
 
@@ -563,7 +566,7 @@ fn fence(tag: &str, text: &str) -> String {
 }
 
 /// The reply contract of a stage (the JSON object the model returns).
-fn reply_contract(kind: Kind, stage: &str) -> String {
+fn reply_contract(kind: Kind, stage: &str, direct_fix: bool) -> String {
     let common = "\"status\": \"succeeded\" | \"failed\" | \"blocked\", \"document\": \"the stage's document as markdown (kept on this computer)\", \"notes\": \"anything the next attempt should know\", \"missing_tool\": {\"tool\": \"only with status blocked: the program this step needs that is not installed\", \"why\": \"why it could not be installed in this folder\"}";
     let extra = match (kind, stage) {
         (Kind::Debug, debug::INTAKE) => ", \"environment\": \"local\" | \"target_runtime\" | \"staging\" | \"prod\", \"verdict\": \"ready\" | \"clarify\", \"questions\": [{\"text\": \"...\", \"options\": [\"...\"]}]",
@@ -576,6 +579,8 @@ fn reply_contract(kind: Kind, stage: &str) -> String {
         (Kind::Debug, debug::ROOT_CAUSE_REVIEW | debug::REVIEW) => ", \"review_approved\": true | false",
         (Kind::Debug, debug::FIX) => ", \"repro_passed\": true | false, \"instrumentation\": \"removed\" | \"kept\", \"checks\": [{\"check\": \"error_handling\", \"status\": \"done\" | \"not_applicable\", \"commands\": [\"...\"]}]",
         (Kind::Debug, debug::VERIFY) => ", \"repro_passed\": true | false, \"matches_root_cause\": true | false, \"masking\": [\"catch_all\" | \"disabled_feature\" | \"skipped_test\" | \"weakened_test\" | \"symptom_suppressed\"], \"checks\": [{\"check\": \"repro\", \"status\": \"done\" | \"failed\", \"commands\": [\"...\"]}]",
+        (Kind::Coding, coding::SESSION) if direct_fix => ", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
+        (Kind::Coding, coding::SESSION) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\", \"na\": {\"kind\": \"no_write_or_fail_path\"} | {\"kind\": \"repo_rule\", \"file\": \"...\", \"quote\": \"...\"} (only for n/a on error_handling, logging, logs or data)}]",
         (Kind::Coding, coding::RED) => ", \"fail_reason\": \"assertion\" | \"missing_code\", \"checks\": [{\"id\": \"acceptance\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"the commands you ran and a short summary of their output (for n/a: the reason)\"}]",
         (Kind::Coding, coding::GREEN | coding::REFACTOR) => ", \"red_change_reason\": \"only when you had to change a red test: why\", \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
         (Kind::Coding, coding::RED_REVIEW) => ", \"review_approved\": true | false, \"checks\": [{\"id\": \"...\", \"status\": \"done\" | \"n/a\" | \"failed\", \"evidence\": \"...\"}]",
@@ -714,7 +719,9 @@ pub fn prompt(
     if kind == Kind::Coding {
         // Each step starts a fresh session, so the steps after red are told which files red
         // froze: they never saw red write them.
-        if matches!(stage, coding::GREEN | coding::REFACTOR) && !f.red_files.is_empty() {
+        if matches!(stage, coding::SESSION | coding::GREEN | coding::REFACTOR)
+            && !f.red_files.is_empty()
+        {
             context.push_str(&format!(
                 "\n### The red tests (frozen)\nThe failing tests written first are in these files. Leave them unchanged: Tamma hashes them itself after this step, so do not compute or report a hash. Test files the project already tracks are kept unchanged too; a new test file you add is not frozen.\n{}\n",
                 fence("tamma-red-files", &f.red_files.join("\n"))
@@ -754,7 +761,7 @@ pub fn prompt(
     }
     if let Some(out) = &inp.lint_output {
         // Green reads the lint run of the verify that sent it back, not of its own change.
-        let when = if stage == coding::GREEN {
+        let when = if matches!(stage, coding::SESSION | coding::GREEN) {
             " (from the last verify, before your changes)"
         } else {
             ""
@@ -779,7 +786,7 @@ pub fn prompt(
     }
     p.push_str(&format!(
         "\n## Reply\n\nWork in the current folder. Leave committing to Tamma. Tamma runs the project's tests itself and counts the results from that run; it does not read counts from your reply. Put documents in `document` instead of writing them to files. {MISSING_PROGRAM} Reply with ONLY one JSON object:\n{}\n",
-        reply_contract(kind, stage)
+        reply_contract(kind, stage, f.direct_fix_reason.is_some())
     ));
     if role_prompt.is_some_and(|r| !r.trim().is_empty()) {
         p.push_str(&guidance_mapping(kind, stage));
@@ -1279,7 +1286,35 @@ pub fn set_check(
     passed: bool,
     evidence: &str,
 ) {
-    let status = if passed { "done" } else { "failed" };
+    set_check_status(
+        receipt,
+        facts,
+        stage,
+        id,
+        if passed { "done" } else { "failed" },
+        evidence,
+    );
+}
+
+/// Sets (or adds) a coding checklist item as `n/a` when no command is configured for it.
+pub fn set_check_na(
+    receipt: &mut StepReceipt,
+    facts: &mut Facts,
+    stage: &str,
+    id: &str,
+    reason: &str,
+) {
+    set_check_status(receipt, facts, stage, id, "n/a", reason);
+}
+
+fn set_check_status(
+    receipt: &mut StepReceipt,
+    facts: &mut Facts,
+    stage: &str,
+    id: &str,
+    status: &str,
+    evidence: &str,
+) {
     let c = receipt.coding.get_or_insert_with(CodingReceipt::default);
     let checks = c.checks.get_or_insert_with(Vec::new);
     checks.retain(|x| x.id != id);

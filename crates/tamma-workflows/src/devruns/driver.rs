@@ -180,6 +180,13 @@ pub struct DevStart {
     pub test_command: Option<Vec<String>>,
     pub lint_command: Option<Vec<String>>,
     pub base_oid: Option<String>,
+    /// Start a local coding run in one-session mode (`SESSION = "tdd"`). Ignored on
+    /// non-local engines (fail-closed).
+    pub single_session: bool,
+    /// When set on a coding run, skip `design` and `red` and start directly at `green` (or
+    /// `SESSION` when `single_session` is set) for `"diff_review"` or `"person_revision"`.
+    /// Left `None` for first runs and `RUN.FIXING` / `"Not done"` completion remediation runs.
+    pub direct_fix_reason: Option<String>,
 }
 
 /// A run waiting on the person that the server no longer lists, as it was when its cancel was
@@ -599,7 +606,7 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
         }
         Kind::Coding => {
             let local = local_coding_state(row);
-            json!({
+            let mut out = json!({
                 "tests_written": facts.tests_written,
                 "tests_failed": facts.tests_failed,
                 "red_refused": facts.red_refused.as_ref().map(trusted::RedRefusal::code),
@@ -619,11 +626,33 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
                 // A revision (a review's or a done check's repair): its red may add no new tests,
                 // or tests that already pass, so the card does not read its counts as test-first.
                 "revision": local.as_ref().is_some_and(|s| s.is_revision_run),
+                "single_session": local.as_ref().is_some_and(|s| s.single_session),
                 // Why the run last handed the change to debugging (the policy's closed code, its
                 // stage dropped: `tests_not_passing`, `step_failed`, …), so the card says that and
                 // not that the tests kept failing.
-                "handoff_failure": local.and_then(|s| s.last_debug_failure),
-            })
+                "handoff_failure": local.as_ref().and_then(|s| s.last_debug_failure.clone()),
+            });
+            if row.engine == "local" {
+                if let Some(reason) = local
+                    .as_ref()
+                    .and_then(|s| s.direct_fix_reason.as_deref())
+                    .or(facts.direct_fix_reason.as_deref())
+                {
+                    let skipped: Vec<String> = local
+                        .as_ref()
+                        .filter(|s| !s.skipped_stages.is_empty())
+                        .map(|s| s.skipped_stages.clone())
+                        .unwrap_or_else(|| {
+                            coding::DIRECT_FIX_SKIPPED_STAGES
+                                .iter()
+                                .map(|st| (*st).to_owned())
+                                .collect()
+                        });
+                    out["skipped_stages"] = json!(skipped);
+                    out["sendback_reason"] = json!(reason);
+                }
+            }
+            out
         }
     }
 }
@@ -893,10 +922,29 @@ impl Workflows {
             .unwrap_or_else(|| project_thread(&start.project_id));
         let now_ms = self.now_ms();
         let now = self.now();
+        // Direct-fix (`skip design + red`) is a local-engine (`adl.coding`) policy only: a
+        // remote `brain` backend holds its own policy and still runs `design` + `red`, so
+        // non-local runs must fail closed to `None` here to keep events, summary, evidence, and
+        // `InputSet::enforce` honest.
+        let direct_fix_reason = (kind == Kind::Coding && backend.engine() == "local")
+            .then(|| {
+                start
+                    .direct_fix_reason
+                    .as_deref()
+                    .and_then(coding::valid_sendback_reason)
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let single_session = kind == Kind::Coding
+            && start.single_session
+            && backend.engine() == "local"
+            && (start.direct_fix_reason.is_none() || direct_fix_reason.is_some());
         let facts = Facts {
             test_command: start.test_command.clone(),
             lint_command: start.lint_command.clone(),
+            single_session,
             is_bug: kind == Kind::Debug || coding::is_bug_task(&start.labels),
+            direct_fix_reason: direct_fix_reason.clone(),
             base_oid: start.base_oid.clone(),
             ..Facts::default()
         };
@@ -971,10 +1019,17 @@ impl Workflows {
                 row.remote_run_id = Some(init.remote_run_id.clone());
                 store::save(tx, &row)?;
             }
-            devrun_event(tx, "DEVRUN.RUN.STARTED", &row, json!({"labels": start.labels.len()}))?;
+            let mut started_extra = json!({"labels": start.labels.len()});
+            if let Some(reason) = &direct_fix_reason {
+                started_extra["skippedStages"] = json!(coding::DIRECT_FIX_SKIPPED_STAGES);
+                started_extra["sendbackReason"] = json!(reason);
+            }
+            devrun_event(tx, "DEVRUN.RUN.STARTED", &row, started_extra)?;
             let note = match (kind, start.parent_run_id.is_some()) {
                 (Kind::Debug, true) => "The change did not get through its attempts. Tamma is debugging it before trying again.",
                 (Kind::Debug, false) => "The cause of this bug is not known yet. Tamma is debugging it step by step: evidence, reproduction, hypotheses, then the fix.",
+                (Kind::Coding, _) if direct_fix_reason.is_some() && single_session => "Tamma is fixing the send-back findings directly in one session (skipping design and red), then verifying.",
+                (Kind::Coding, _) if direct_fix_reason.is_some() => "Tamma is fixing the send-back findings directly (skipping design and red): fix, refactor, checks, then self-review.",
                 (Kind::Coding, _) => "Tamma is writing this change test-first: design notes, failing tests, the change, then checks.",
             };
             thread_note(tx, &row, note, &now)?;
@@ -1100,6 +1155,8 @@ impl Workflows {
                             labels: data.labels,
                             answered_tools: data.facts.answered_tools,
                             handoff: kind == Kind::Debug && row.parent_run_id.is_some(),
+                            single_session: row.engine == "local" && data.facts.single_session,
+                            direct_fix_reason: data.facts.direct_fix_reason,
                         },
                         now_ms,
                     )
@@ -1107,31 +1164,46 @@ impl Workflows {
                 phase::STEP => {
                     let receipt: StepReceipt = match &row.pending_receipt {
                         Some(sent) => serde_json::from_str(sent)?,
-                        None => match self.devrun_run_stage(&row) {
-                            Ok(Some(r)) => r,
-                            Ok(None) => continue,
-                            // Stopped by the shutdown: the step stays for the restart.
-                            Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => {
-                                return Ok(row.status);
-                            }
-                            Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
-                                self.devrun_error(&row, &e)?;
-                                if let Some(work_id) =
-                                    self.read(|c| devrun_root_work_id(c, &row))?
+                        None => {
+                            let deterministic_verify = kind == Kind::Coding
+                                && row.stage == coding::VERIFY
+                                && local_coding_state(&row).is_some_and(|s| s.single_session);
+                            let step = if deterministic_verify {
+                                self.devrun_verify_deterministic(&row)
+                            } else {
+                                self.devrun_run_stage(&row)
+                            };
+                            match step {
+                                Ok(Some(r)) => r,
+                                Ok(None) => continue,
+                                // Stopped by the shutdown: the step stays for the restart.
+                                Err(e)
+                                    if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) =>
                                 {
-                                    if let Ok(wf) =
-                                        self.read(|c| crate::engine::load_workflow(c, &work_id))
-                                    {
-                                        let _ = self.wait_for_limits(&wf, &e);
-                                    }
+                                    return Ok(row.status);
                                 }
-                                return Ok(row.status);
+                                Err(e)
+                                    if e.stable_code()
+                                        == Some(crate::ports::WAITING_FOR_LIMITS) =>
+                                {
+                                    self.devrun_error(&row, &e)?;
+                                    if let Some(work_id) =
+                                        self.read(|c| devrun_root_work_id(c, &row))?
+                                    {
+                                        if let Ok(wf) =
+                                            self.read(|c| crate::engine::load_workflow(c, &work_id))
+                                        {
+                                            let _ = self.wait_for_limits(&wf, &e);
+                                        }
+                                    }
+                                    return Ok(row.status);
+                                }
+                                Err(e) => {
+                                    self.devrun_error(&row, &e)?;
+                                    return Ok(row.status);
+                                }
                             }
-                            Err(e) => {
-                                self.devrun_error(&row, &e)?;
-                                return Ok(row.status);
-                            }
-                        },
+                        }
                     };
                     // The step's measured working time counts against the run's budget.
                     let work_ms = self
@@ -1262,7 +1334,21 @@ impl Workflows {
         })?;
         let Some(child) = child else {
             let data = self.read(|c| store::data(c, &row.run_id))?;
-            let design = self.read(|c| store::latest_doc(c, &row.run_id, coding::DESIGN, None))?;
+            let design = self.read(|c| {
+                let own = store::latest_doc(c, &row.run_id, coding::DESIGN, None)?;
+                if own.is_some() || data.facts.direct_fix_reason.is_none() {
+                    return Ok(own);
+                }
+                match row.work_workflow_id.as_deref() {
+                    Some(work_id) => store::latest_work_doc(
+                        c,
+                        work_id,
+                        coding::DESIGN,
+                        Some(DocKind::Plan.as_str()),
+                    ),
+                    None => Ok(None),
+                }
+            })?;
             let failing = data.facts.last_test_output.clone().unwrap_or_default();
             // The hand-off says what the card says: what failed, and what the tests showed.
             let what_failed = wait
@@ -1341,6 +1427,8 @@ impl Workflows {
                 test_command: data.facts.test_command.clone(),
                 lint_command: data.facts.lint_command.clone(),
                 base_oid: data.facts.base_oid.clone(),
+                single_session: false,
+                direct_fix_reason: None,
             };
             // What the person answered about missing programs holds in the debug run too.
             let answered = self
@@ -1552,6 +1640,175 @@ impl Workflows {
         })
     }
 
+    /// Drops a failed `SESSION`'s non-test production changes back to `facts.base_oid` while
+    /// preserving its test files (and any pre-existing `facts.dirty_before` files) before staged
+    /// `RED` runs, so `RED` never loops on `tests_already_pass` against leftover implementation.
+    fn reset_session_prod_for_red_fallback(
+        &self,
+        row: &DevRunRow,
+        root: &Path,
+        git: Option<&tamma_git::Git>,
+        facts: &mut Facts,
+    ) -> Result<()> {
+        let clear_and_save = |facts: &mut Facts| -> Result<()> {
+            facts.session_fallback_reset_pending = false;
+            let saved = facts.clone();
+            self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))
+        };
+        let (Some(git), Some(base)) = (git, facts.base_oid.clone()) else {
+            return clear_and_save(facts);
+        };
+        let base_ok = git
+            .cmd(root)
+            .args(["rev-parse", "--verify", &format!("{base}^{{commit}}")])
+            .run()
+            .is_ok();
+        if !base_ok {
+            return clear_and_save(facts);
+        }
+        // Unwind any commits the failed SESSION made back to `base` and unstage first, so
+        // pre-existing `dirty_before` files committed by SESSION still match `dirty_before` and
+        // are preserved, and any file modified then reverted to `base` is a true no-op.
+        let head = git
+            .cmd(root)
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .ok()
+            .map(|o| o.text());
+        if head.as_deref() != Some(base.as_str()) {
+            git.cmd(root)
+                .args(["reset", "--soft", &base])
+                .run()
+                .map_err(|e| {
+                    WorkflowError::internal(format!(
+                        "could not unwind session commits for RED fallback: {e}"
+                    ))
+                })?;
+        }
+        git.cmd(root).args(["reset", "HEAD"]).run().map_err(|e| {
+            WorkflowError::internal(format!("could not unstage index for RED fallback: {e}"))
+        })?;
+
+        let dirty_now = trusted::dirty_files(git, root);
+        let prod_files: Vec<String> = trusted::changed_between(&facts.dirty_before, &dirty_now)
+            .into_iter()
+            .filter(|rel| {
+                !trusted::is_test_path(rel)
+                    && !rel.is_empty()
+                    && !rel.contains('\0')
+                    && !rel.contains('\\')
+                    && Path::new(rel).components().all(|c| match c {
+                        std::path::Component::Normal(seg) => {
+                            !seg.to_string_lossy().eq_ignore_ascii_case(".git")
+                        }
+                        _ => false,
+                    })
+            })
+            .collect();
+
+        // Partition by exact blob existence in `base` (`cat-file -t == "blob"`): delete newly
+        // added production files FIRST (pruning empty parent directories), then restore base blobs
+        // SECOND so file<->directory replacements (e.g. file `src/foo` replaced by `src/foo/bar`)
+        // recover cleanly.
+        let mut to_delete = Vec::new();
+        let mut to_restore = Vec::new();
+        for rel in prod_files {
+            let is_base_blob = git
+                .cmd(root)
+                .args(["cat-file", "-t", &format!("{base}:{rel}")])
+                .run()
+                .ok()
+                .is_some_and(|o| o.text() == "blob");
+            if is_base_blob {
+                to_restore.push(rel);
+            } else {
+                to_delete.push(rel);
+            }
+        }
+
+        let mut dropped: Vec<(String, &'static str)> = Vec::new();
+        for rel in &to_delete {
+            let Some(target) = trusted::contained_file(root, rel) else {
+                continue;
+            };
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if !meta.is_dir() {
+                    match std::fs::remove_file(&target) {
+                        Ok(()) => {
+                            dropped.push((rel.clone(), "deleted"));
+                            let mut cur = target.parent();
+                            while let Some(dir) = cur {
+                                if dir == root || !dir.starts_with(root) {
+                                    break;
+                                }
+                                if std::fs::remove_dir(dir).is_err() {
+                                    break;
+                                }
+                                cur = dir.parent();
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(run_id = %row.run_id, path = %rel, error = %e, "could not remove added production file for RED fallback");
+                        }
+                    }
+                }
+            }
+            let _ = git
+                .cmd(root)
+                .args(["rm", "--cached", "--ignore-unmatch", "--", rel])
+                .run();
+        }
+        for rel in &to_restore {
+            let Some(target) = trusted::contained_file(root, rel) else {
+                continue;
+            };
+            let existed = std::fs::symlink_metadata(&target).is_ok();
+            let mut removed_symlink = false;
+            if trusted::is_symlink(&target) && std::fs::remove_file(&target).is_ok() {
+                removed_symlink = true;
+            }
+            match git.cmd(root).args(["checkout", &base, "--", rel]).run() {
+                Ok(_) => dropped.push((rel.clone(), if existed { "modified" } else { "added" })),
+                Err(e) => {
+                    if removed_symlink {
+                        dropped.push((rel.clone(), "deleted"));
+                    }
+                    tracing::warn!(run_id = %row.run_id, path = %rel, error = %e, "could not restore production file for RED fallback");
+                }
+            }
+        }
+        if !dropped.is_empty() {
+            let all_deleted = dropped.iter().all(|(_, kind)| *kind == "deleted");
+            let items: Vec<Value> = dropped
+                .iter()
+                .map(|(p, kind)| {
+                    json!({
+                        "path": tamma_core::act_events::clip(p, tamma_core::act_events::MAX_NAME_CHARS),
+                        "kind": kind,
+                    })
+                })
+                .collect();
+            let (files, more) = tamma_core::act_events::capped_within(
+                items,
+                tamma_core::act_events::MAX_PATHS,
+                tamma_core::act_events::MAX_LIST_BYTES,
+            );
+            let mut body = serde_json::Map::new();
+            body.insert("files".into(), Value::Array(files));
+            body.insert("count".into(), json!(dropped.len()));
+            body.insert("more".into(), json!(more));
+            body.insert("truncated".into(), json!(more > 0));
+            tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+                event_type: tamma_core::act_events::FILES_CHANGED,
+                action_id: if all_deleted { "fs.delete" } else { "fs.write" },
+                key: format!("session_fallback:{}", row.run_id),
+                body,
+                fold: true,
+            });
+        }
+        clear_and_save(facts)
+    }
+
     /// The approval policy of a stage turn: the work run's (the dial, its confirmed commands
     /// and the project's pinned checks, #256), with edits only for stages that edit, and a real
     /// per-run private temp folder (`scratch_dir`) even for standalone dev runs.
@@ -1738,44 +1995,42 @@ impl Workflows {
         guards
     }
 
-    /// The old tests' run once more at baseline: in a scratch checkout of `base` in the run's
-    /// private temp folder, never in the run worktree, with the worktree's dependency folders
-    /// cloned (APFS `cp -c`) or linked in. Any step that fails skips the re-run, with why.
-    /// The scratch checkout is removed after the run.
-    fn baseline_rerun(
+    /// Runs `cmd` in a scratch checkout of `rev` in the run's private temp folder, never in
+    /// the run worktree, with the worktree's dependency folders cloned (APFS `cp -c`) or
+    /// linked in. When `overlay` is given, only safe, confined test files from `root` are
+    /// overlaid onto the scratch checkout before running `cmd` (non-test files are ignored;
+    /// unsafe paths or symlinks are refused). `inspect` runs on the prepared scratch checkout
+    /// before it is removed.
+    #[allow(clippy::too_many_arguments)]
+    fn run_at<T>(
         &self,
         root: &Path,
         run_id: &str,
         step_seq: u32,
         git: Option<&tamma_git::Git>,
-        base: &str,
+        rev: &str,
+        overlay: Option<&[String]>,
         cmd: Option<&Vec<String>>,
-    ) -> trusted::BaselineRerun {
-        let skipped = |reason: &'static str, detail: String| trusted::BaselineRerun::Skipped {
-            reason,
-            detail,
-        };
+        inspect: impl FnOnce(&Path, &[String]) -> T,
+    ) -> std::result::Result<(crate::ports::CommandOutcome, Vec<String>, T), (&'static str, String)>
+    {
         let Some(cmd) = cmd.filter(|c| !c.is_empty()) else {
-            return skipped("no_test_command", "no test command".into());
+            return Err(("no_test_command", "no test command".into()));
         };
         let Some(git) = git else {
-            return skipped("no_git", "no git to check out the base commit".into());
+            return Err(("no_git", "no git to check out the commit".into()));
         };
         // A folder of Tamma's, outside the agent's scratch folder; the checkout is a fresh
         // directory made there exclusively, removed when it goes out of scope (a return or a
         // panic alike).
-        let parent = match self.run_baseline_dir(run_id) {
-            Ok(p) => p,
-            Err(e) => return skipped("no_scratch_folder", format!("no scratch folder: {e}")),
-        };
-        let scratch = match tempfile::Builder::new()
+        let parent = self
+            .run_baseline_dir(run_id)
+            .map_err(|e| ("no_scratch_folder", format!("no scratch folder: {e}")))?;
+        let scratch = tempfile::Builder::new()
             .prefix(&format!("baseline-{step_seq}-"))
             .tempdir_in(&parent)
-        {
-            Ok(t) => t,
-            Err(e) => return skipped("no_scratch_folder", format!("no scratch folder: {e}")),
-        };
-        let rerun = (|| {
+            .map_err(|e| ("no_scratch_folder", format!("no scratch folder: {e}")))?;
+        let result = (|| {
             let target = scratch.path().to_string_lossy().into_owned();
             git.cmd(root)
                 .args([
@@ -1794,16 +2049,22 @@ impl Workflows {
                     )
                 })?;
             git.cmd(scratch.path())
-                .args(["checkout", "--quiet", "--detach", base])
+                .args(["checkout", "--quiet", "--detach", rev])
                 .run()
                 .map_err(|e| {
                     (
                         "base_checkout_failed",
-                        format!("the base commit could not be checked out: {e}"),
+                        format!("the commit could not be checked out: {e}"),
                     )
                 })?;
+            let overlaid = match overlay {
+                Some(paths) => apply_test_overlay(root, scratch.path(), paths)
+                    .map_err(|e| ("overlay_failed", e))?,
+                None => Vec::new(),
+            };
             link_dependency_folders(root, scratch.path())
                 .map_err(|e| ("dependencies_not_linked", e))?;
+            let inspected = inspect(scratch.path(), &overlaid);
             let out = runner_report::run_with_report(
                 self.cfg.ports.runner.as_ref(),
                 scratch.path(),
@@ -1813,17 +2074,36 @@ impl Workflows {
             if !ran(&out) {
                 return Err((
                     "did_not_start",
-                    "the test command did not start at baseline".to_owned(),
+                    "the test command did not start in the scratch checkout".to_owned(),
                 ));
             }
-            Ok(trusted::BaselineRerun::from_outcome(&out))
+            Ok((out, overlaid, inspected))
         })();
         // Remove the checkout (a linked dependency folder is removed as a link, not followed).
         if let Err(e) = scratch.close() {
-            tracing::warn!(run_id, error = %e, "the baseline checkout could not be removed");
+            tracing::warn!(run_id, error = %e, "the scratch checkout could not be removed");
         }
         self.remove_run_baseline_dir(run_id);
-        rerun.unwrap_or_else(|(reason, detail)| skipped(reason, detail))
+        result
+    }
+
+    /// The old tests' run once more at baseline: in a scratch checkout of `base` in the run's
+    /// private temp folder, never in the run worktree, with the worktree's dependency folders
+    /// cloned (APFS `cp -c`) or linked in. Any step that fails skips the re-run, with why.
+    /// The scratch checkout is removed after the run.
+    fn baseline_rerun(
+        &self,
+        root: &Path,
+        run_id: &str,
+        step_seq: u32,
+        git: Option<&tamma_git::Git>,
+        base: &str,
+        cmd: Option<&Vec<String>>,
+    ) -> trusted::BaselineRerun {
+        match self.run_at(root, run_id, step_seq, git, base, None, cmd, |_, _| ()) {
+            Ok((out, _, ())) => trusted::BaselineRerun::from_outcome(&out),
+            Err((reason, detail)) => trusted::BaselineRerun::Skipped { reason, detail },
+        }
     }
 
     /// Keeps what Tamma read from one of its own test runs in the run's data, with `local` (what
@@ -1870,6 +2150,92 @@ impl Workflows {
         })
     }
 
+    /// Deterministic `VERIFY` for a one-session coding run: runs Tamma's own confirmed test,
+    /// lint, and build commands via [`Self::measure_coding`] with an empty receipt and makes
+    /// zero agent turns.
+    fn devrun_verify_deterministic(&self, row: &DevRunRow) -> Result<Option<StepReceipt>> {
+        let stage = row.stage.clone();
+        let data = self.read(|c| store::data(c, &row.run_id))?;
+        let root = data
+            .worktree
+            .clone()
+            .map(PathBuf::from)
+            .ok_or_else(|| WorkflowError::internal("the run has no worktree"))?;
+        if let Some(ws) = &self.cfg.ports.workspace {
+            if let Some(wt) = ws.worktree_containing(&root) {
+                ws.recheck_deps(&wt.worktree_id).map_err(|e| {
+                    WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.FAILED",
+                        e.to_string(),
+                    )
+                })?;
+            }
+        }
+        let work = match row.work_workflow_id.as_deref() {
+            Some(id) => self.read(|c| load_workflow(c, id)).ok(),
+            None => None,
+        };
+        let mut facts = data.facts.clone();
+        facts.held_red_sha256 = local_coding_state(row).and_then(|s| s.red_tests_sha256);
+        let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
+        // Cancelled before verification starts: nothing runs or is recorded.
+        if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
+            return Ok(None);
+        }
+        let started_ms = self.now_ms();
+        let mut receipt = StepReceipt::succeeded();
+        let mut docs = Vec::new();
+        self.measure_coding(
+            work.as_ref(),
+            local_coding_state(row).is_some_and(|s| s.is_revision_run),
+            true,
+            &row.run_id,
+            row.step_seq,
+            &stage,
+            &root,
+            git.as_ref(),
+            &mut facts,
+            &mut receipt,
+            &mut docs,
+            &[],
+        )?;
+        let now_ms = self.now_ms();
+        self.tx(|tx| {
+            let mut r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE
+                || r.phase != phase::STEP
+                || r.step_seq != row.step_seq
+                || r.pending_receipt.is_some()
+            {
+                return Ok(None);
+            }
+            for (doc_kind, body) in &docs {
+                let summary = DocSummary::of(*doc_kind, body);
+                store::add_doc(
+                    tx,
+                    &row.run_id,
+                    &LocalDoc {
+                        stage: stage.clone(),
+                        step_seq: row.step_seq,
+                        kind: doc_kind.as_str().into(),
+                        sha256: summary.sha256.clone(),
+                        byte_len: summary.byte_len,
+                        body: body.clone(),
+                    },
+                    now_ms,
+                )?;
+                receipt.documents.push(summary);
+            }
+            r.pending_receipt = Some(serde_json::to_string(&receipt)?);
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            facts.pending_work_ms = now_ms.saturating_sub(started_ms).max(0);
+            store::save_facts(tx, &row.run_id, &facts)?;
+            Ok(Some(receipt))
+        })
+    }
+
     /// Runs the current stage here and records its receipt before it is sent, so a retry
     /// sends the same receipt. `Ok(None)`: the run moved meanwhile.
     fn devrun_run_stage(&self, row: &DevRunRow) -> Result<Option<StepReceipt>> {
@@ -1906,8 +2272,24 @@ impl Workflows {
                 .and_then(|s| s.red_tests_sha256);
         }
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
-        // Red counts against the tests before red: measured once, before the first red turn.
-        if kind == Kind::Coding && stage == coding::RED && facts.baseline.is_none() {
+        // Red counts against the tests before red (or the first one-session run): measured once,
+        // before the first red or non-direct-fix session turn. Direct-fix send-backs skip red
+        // and measure HEAD directly.
+        if kind == Kind::Coding
+            && (stage == coding::RED
+                || (stage == coding::SESSION && facts.direct_fix_reason.is_none()))
+            && facts.baseline.is_none()
+        {
+            if stage == coding::SESSION && facts.base_oid.is_none() {
+                facts.base_oid = git.as_ref().and_then(|g| {
+                    g.cmd(&root)
+                        .args(["rev-parse", "HEAD"])
+                        .run()
+                        .ok()
+                        .map(|o| o.text())
+                        .filter(|s| !s.is_empty())
+                });
+            }
             let before = self.run_test_command(work.as_ref(), &root, &mut facts)?;
             facts.baseline = Some(
                 before
@@ -1928,10 +2310,21 @@ impl Workflows {
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
         }
-        // Green or refactor about to run with the red tests changed in a way nobody may accept
-        // (no reason, or a reason the reviewer rejected): Tamma puts them back first, so the
-        // step can match red's hash again instead of guessing what red wrote.
-        if kind == Kind::Coding && matches!(stage.as_str(), coding::GREEN | coding::REFACTOR) {
+        // Session fell back to staged RED after its red measurement was refused: drop the
+        // session's non-test production changes back to `base_oid` while keeping its test files
+        // so staged RED runs cleanly against base + tests instead of looping on `tests_already_pass`.
+        if kind == Kind::Coding && stage == coding::RED && facts.session_fallback_reset_pending {
+            self.reset_session_prod_for_red_fallback(row, &root, git.as_ref(), &mut facts)?;
+        }
+        // Session, green or refactor about to run with the red tests changed in a way nobody may
+        // accept (no reason, or a reason the reviewer rejected): Tamma puts them back first, so
+        // the step can match red's hash again instead of guessing what red wrote.
+        if kind == Kind::Coding
+            && matches!(
+                stage.as_str(),
+                coding::SESSION | coding::GREEN | coding::REFACTOR
+            )
+        {
             if let Some(restore) = self.restore_red_tests(row, &root, git.as_ref(), &facts) {
                 facts.red_restored = Some(restore);
                 let saved = facts.clone();
@@ -1954,20 +2347,41 @@ impl Workflows {
                 .cloned()
                 .unwrap_or_else(|| stages::default_brief(kind, &stage, &data.labels))
         };
-        let Some((role, action)) = stages::prompt_cell(kind, &stage, &brief, facts.is_bug) else {
-            return Err(WorkflowError::internal(format!(
-                "no {} stage {stage}",
-                kind.as_str()
-            )));
+        let (role, action) = match stages::prompt_cell(kind, &stage, &brief, facts.is_bug) {
+            Some((_, act))
+                if kind == Kind::Coding
+                    && stage == coding::SESSION
+                    && facts.direct_fix_reason.is_some()
+                    && act == "implement-tdd" =>
+            {
+                ("developer".to_owned(), "implement-fix".to_owned())
+            }
+            Some(cell) => cell,
+            None => {
+                return Err(WorkflowError::internal(format!(
+                    "no {} stage {stage}",
+                    kind.as_str()
+                )));
+            }
         };
         let repo = work
             .as_ref()
             .and_then(|w| w.params["repo_path"].as_str())
             .map(PathBuf::from);
         let source = lock(&self.role_prompts).clone();
-        let role_prompt = match source {
-            Some(src) => Some(src(repo.as_deref(), &role, &action)?),
-            None => None,
+        let role_prompt = match (crate::role_prompts::builtin_cell(&role, &action), source) {
+            (Some(builtin), Some(src)) => match src(repo.as_deref(), &role, &action) {
+                Ok(resolved)
+                    if resolved.contains("Implement the task test-first in a single session") =>
+                {
+                    Some(resolved)
+                }
+                Ok(resolved) => Some(format!("{resolved}\n\n{builtin}")),
+                Err(_) => Some(builtin.to_owned()),
+            },
+            (Some(builtin), None) => Some(builtin.to_owned()),
+            (None, Some(src)) => Some(src(repo.as_deref(), &role, &action)?),
+            (None, None) => None,
         };
         use crate::inputs::InputKind;
         let definition = match (kind, row.engine == "local") {
@@ -1981,8 +2395,17 @@ impl Workflows {
         let mut available = std::collections::BTreeSet::from([InputKind::Request]);
         set.add(InputKind::Request, &format!("request-{}", row.run_id));
         // Every coding step after design builds on the design notes: a step that needs them
-        // never runs without them.
-        if kind == Kind::Coding && stage != coding::DESIGN {
+        // never runs without them. On a local direct-fix send-back that skipped `design`, preserve
+        // the earlier coding run's design notes when present; if no earlier run wrote any (for
+        // example, a debug-routed first run or a one-session first run), do not mark `DesignNotes`
+        // as available. Runs started in one-session mode also skipped the separate `design` step,
+        // even if they later fell back from `SESSION` to `RED`.
+        let direct_fix = row.engine == "local" && facts.direct_fix_reason.is_some();
+        if kind == Kind::Coding
+            && !matches!(stage.as_str(), coding::DESIGN | coding::SESSION)
+            && !direct_fix
+            && !facts.single_session
+        {
             available.insert(InputKind::DesignNotes);
         }
         // The newest document of each earlier stage this stage reads (see
@@ -1995,14 +2418,31 @@ impl Workflows {
                 let doc = all
                     .iter()
                     .rev()
-                    .find(|d| d.stage == *st && d.kind != DocKind::Patch.as_str());
+                    .find(|d| d.stage == *st && d.kind != DocKind::Patch.as_str())
+                    .cloned();
+                let (doc, effective_label) = match doc {
+                    Some(d) => (Some(d), (*label).to_owned()),
+                    None if kind == Kind::Coding && *st == coding::DESIGN && direct_fix => {
+                        let earlier = match row.work_workflow_id.as_deref() {
+                            Some(work_id) => store::latest_work_doc(
+                                c,
+                                work_id,
+                                coding::DESIGN,
+                                Some(DocKind::Plan.as_str()),
+                            )?,
+                            None => None,
+                        };
+                        (earlier, format!("{label} (from earlier coding run)"))
+                    }
+                    None => (None, (*label).to_owned()),
+                };
                 if let Some(d) = doc {
                     available.insert(*input);
                     set.add(
                         *input,
                         &format!("{st}:{}", &d.sha256[..d.sha256.len().min(16)]),
                     );
-                    out.push(((*label).to_owned(), d.body.clone()));
+                    out.push((effective_label, d.body));
                 }
             }
             let patch = all
@@ -2341,10 +2781,17 @@ impl Workflows {
         }
         // The values the flows trust: measured here (a stopped turn left nothing to measure).
         match kind {
-            _ if stopped => {}
+            _ if stopped => {
+                // Clear any prior red refusal so a stopped SESSION/RED retry does not falsely
+                // tag its `turn_stopped` stepped event with a stale `redRefused`.
+                if matches!(stage.as_str(), coding::RED | coding::SESSION) {
+                    facts.red_refused = None;
+                }
+            }
             Kind::Coding => self.measure_coding(
                 work.as_ref(),
                 local_coding_state(row).is_some_and(|s| s.is_revision_run),
+                false,
                 &row.run_id,
                 row.step_seq,
                 &stage,
@@ -2525,6 +2972,8 @@ impl Workflows {
         work: Option<&crate::engine::WorkflowRow>,
         // A revision run (see [`coding::revision_accepts`]).
         revision: bool,
+        // Deterministic one-session VERIFY (no agent turn): populates build/tests/lint directly.
+        deterministic_verify: bool,
         run_id: &str,
         step_seq: u32,
         stage: &str,
@@ -2567,6 +3016,11 @@ impl Workflows {
             }
         };
         match stage {
+            coding::SESSION if facts.direct_fix_reason.is_none() => {
+                self.measure_session(
+                    work, revision, run_id, step_seq, stage, root, git, facts, receipt, docs,
+                )?;
+            }
             coding::RED => {
                 let after = self.run_test_command(work, root, facts)?;
                 let dirty = git
@@ -2875,7 +3329,11 @@ impl Workflows {
                     )?;
                 }
             }
-            coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
+            coding::SESSION
+            | coding::GREEN
+            | coding::REFACTOR
+            | coding::VERIFY
+            | coding::SELF_REVIEW => {
                 let run = self.run_test_command(work, root, facts)?;
                 // A pass or a failure is claimed only for a test command Tamma ran and saw
                 // end. With no command the agent's own report drives the gate, and the card
@@ -2926,7 +3384,7 @@ impl Workflows {
                     _ => Vec::new(),
                 };
                 if let Some(o) = &run {
-                    if matches!(stage, coding::GREEN | coding::VERIFY) {
+                    if matches!(stage, coding::SESSION | coding::GREEN | coding::VERIFY) {
                         self.record_measured(
                             run_id,
                             stage,
@@ -2947,6 +3405,11 @@ impl Workflows {
                     });
                 }
                 match stage {
+                    coding::SESSION => {
+                        let ok = passed && failing_guards.is_empty();
+                        stages::set_check(receipt, facts, stage, "red_tests_pass", ok, &output);
+                        stages::set_check(receipt, facts, stage, "behaviour_kept", ok, &output);
+                    }
                     coding::GREEN => stages::set_check(
                         receipt,
                         facts,
@@ -2959,7 +3422,16 @@ impl Workflows {
                         stages::set_check(receipt, facts, stage, "behaviour_kept", passed, &output)
                     }
                     coding::VERIFY => {
-                        stages::set_check(receipt, facts, stage, "tests", passed, &output);
+                        let tests_evidence = if output.trim().is_empty() {
+                            if passed {
+                                "tests passed"
+                            } else {
+                                "tests failed"
+                            }
+                        } else {
+                            &output
+                        };
+                        stages::set_check(receipt, facts, stage, "tests", passed, tests_evidence);
                         let before_lint = red_hash(facts);
                         // This verify's lint run replaces the last one, including when it
                         // cannot start: an earlier verify's output never stands in for it.
@@ -2975,7 +3447,7 @@ impl Workflows {
                         if !facts.lint_ran.unwrap_or(false) {
                             facts.lint_passed = None;
                         }
-                        if let Some(lint) = lint_run.filter(ran) {
+                        if let Some(lint) = lint_run.as_ref().filter(|o| ran(o)) {
                             let ok = lint.passed();
                             let lint_report = test_report::build_and_save(
                                 root,
@@ -2986,7 +3458,83 @@ impl Workflows {
                             facts.last_lint_output = Some(lint_report);
                             facts.lint_passed = Some(ok);
                             receipt.lint_passed = Some(ok);
-                            stages::set_check(receipt, facts, stage, "lint", ok, lint.full_text());
+                            let lint_ev = if lint.full_text().trim().is_empty() {
+                                if ok {
+                                    "lint passed"
+                                } else {
+                                    "lint failed"
+                                }
+                            } else {
+                                lint.full_text()
+                            };
+                            stages::set_check(receipt, facts, stage, "lint", ok, lint_ev);
+                        } else if deterministic_verify {
+                            if facts.lint_command.as_ref().is_some_and(|c| !c.is_empty()) {
+                                let msg = lint_run
+                                    .as_ref()
+                                    .map(|o| o.full_text().to_owned())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| "the lint command could not start".into());
+                                facts.last_lint_output = Some(clip(&msg, coding::MAX_NOTES_CHARS));
+                                facts.lint_passed = Some(false);
+                                receipt.lint_passed = Some(false);
+                                stages::set_check(receipt, facts, stage, "lint", false, &msg);
+                            } else {
+                                stages::set_check_na(
+                                    receipt,
+                                    facts,
+                                    stage,
+                                    "lint",
+                                    "no confirmed lint command",
+                                );
+                            }
+                        }
+                        if deterministic_verify {
+                            if let Some(build_cmd) = confirmed_build_command(work, facts) {
+                                let build_run = self.run_tests(work, root, Some(&build_cmd))?;
+                                if let Some(b) = build_run.as_ref().filter(|o| ran(o)) {
+                                    let ok = b.passed();
+                                    let ev = if b.full_text().trim().is_empty() {
+                                        if ok {
+                                            "build passed"
+                                        } else {
+                                            "build failed"
+                                        }
+                                    } else {
+                                        b.full_text()
+                                    };
+                                    stages::set_check(receipt, facts, stage, "build", ok, ev);
+                                    if !ok {
+                                        receipt.status = Status::NeedsRevision;
+                                        facts.notes = Some(clip(
+                                            &format!("Build failed:\n{ev}"),
+                                            coding::MAX_NOTES_CHARS,
+                                        ));
+                                    }
+                                } else {
+                                    let msg = build_run
+                                        .as_ref()
+                                        .map(|o| o.full_text().to_owned())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| {
+                                            "the build command could not start".into()
+                                        });
+                                    stages::set_check(receipt, facts, stage, "build", false, &msg);
+                                    receipt.status = Status::NeedsRevision;
+                                    facts.notes = Some(clip(
+                                        &format!("Build failed:\n{msg}"),
+                                        coding::MAX_NOTES_CHARS,
+                                    ));
+                                }
+                            } else {
+                                stages::set_check_na(
+                                    receipt,
+                                    facts,
+                                    stage,
+                                    "build",
+                                    "no confirmed build command",
+                                );
+                            }
                         }
                         if !output.trim().is_empty() {
                             docs.retain(|(k, _)| *k != DocKind::TestReport);
@@ -2998,6 +3546,517 @@ impl Workflows {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Measures a one-session TDD turn (`coding::SESSION`):
+    /// 1. Picks the red tree: commit A when `git diff base..A` touches only test or stub files,
+    ///    otherwise `base` with the run's test files overlaid via [`Self::run_at`].
+    /// 2. Runs the confirmed test command on that red tree in a scratch checkout and feeds the
+    ///    output through the existing [`trusted::RedInput`] / [`trusted::red_counts`] path.
+    /// 3. Hashes and snapshots the guarded test files at the red tree.
+    /// 4. If red is accepted, runs the existing green measurement on `HEAD` (`root`), verifying
+    ///    that tests pass, the red-test hash is unchanged, and plan guard tests pass.
+    #[allow(clippy::too_many_arguments)]
+    fn measure_session(
+        &self,
+        work: Option<&crate::engine::WorkflowRow>,
+        revision: bool,
+        run_id: &str,
+        step_seq: u32,
+        stage: &str,
+        root: &Path,
+        git: Option<&tamma_git::Git>,
+        facts: &mut Facts,
+        receipt: &mut StepReceipt,
+        docs: &mut Vec<(DocKind, String)>,
+    ) -> Result<()> {
+        let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
+        if facts.test_command.is_none() {
+            let candidates = git
+                .map(|g| session_changed_files(g, root, &base, &facts.dirty_before))
+                .unwrap_or_default();
+            let with_tests: Vec<String> = candidates
+                .iter()
+                .filter(|p| trusted::holds_tests(root, p))
+                .cloned()
+                .collect();
+            facts.red_files = if with_tests.is_empty() {
+                candidates
+            } else {
+                with_tests
+            };
+            let mut guarded = facts.red_files.clone();
+            guarded.extend(
+                git.map(|g| trusted::tracked_test_files(g, root))
+                    .unwrap_or_default(),
+            );
+            guarded.sort();
+            guarded.dedup();
+            facts.guarded_test_files = guarded;
+            if facts.held_red_sha256.is_none() {
+                facts.lint_red_hash = None;
+            }
+            facts.whole_file_red_hash = false;
+            let sha = red_hash(root, facts);
+            let head_sha = match &facts.lint_red_hash {
+                Some((linted, before)) if sha.as_ref() == Some(linted) => before.clone(),
+                _ => sha.clone(),
+            };
+            let c = receipt.coding.get_or_insert_with(Default::default);
+            c.red_tests_sha256.clone_from(&sha);
+            c.head_red_tests_sha256 = head_sha;
+            if facts.held_red_sha256.is_none() {
+                facts.red_tests_sha256 = sha;
+                keep_red_snapshot(git, root, facts, true);
+            }
+            if receipt.tests_passed.is_none() {
+                receipt.tests_passed = Some(true);
+            }
+            return Ok(());
+        }
+
+        self.gate_devrun_deps(work, root)?;
+
+        let prefer_overlay_on_test_edit = !facts.red_refusals.is_empty();
+        let tree = match git {
+            Some(g) => pick_red_tree(
+                g,
+                root,
+                &base,
+                &facts.dirty_before,
+                prefer_overlay_on_test_edit,
+            ),
+            None => RedTree::Overlay {
+                candidates: Vec::new(),
+            },
+        };
+        let (rev, overlay_vec, tree_kind, commit_a_files): (
+            String,
+            Option<Vec<String>>,
+            &'static str,
+            Option<Vec<String>>,
+        ) = match tree {
+            RedTree::CommitA { oid, changed } => (oid, None, "commit_a", Some(changed)),
+            RedTree::Overlay { candidates } => (base.clone(), Some(candidates), "overlay", None),
+        };
+
+        struct InspectedRed {
+            red_files: Vec<String>,
+            guarded: Vec<String>,
+            only_tests_changed: bool,
+            added_markers: u32,
+            marked_files: Vec<String>,
+            added_text: String,
+            before_text: String,
+            after_text: String,
+            red_tree_sha: Option<String>,
+            snapshot: Option<Vec<(String, Option<String>)>>,
+        }
+
+        let previously_guarded = facts.guarded_test_files.clone();
+        let has_held_red = facts.held_red_sha256.is_some();
+        let run_result = self.run_at(
+            root,
+            run_id,
+            step_seq,
+            git,
+            &rev,
+            overlay_vec.as_deref(),
+            facts.test_command.as_ref(),
+            |scratch, overlaid| {
+                let red_files: Vec<String> = match &commit_a_files {
+                    Some(changed) => {
+                        let with_tests: Vec<String> = changed
+                            .iter()
+                            .filter(|p| trusted::holds_tests(scratch, p))
+                            .cloned()
+                            .collect();
+                        if with_tests.is_empty() {
+                            changed.clone()
+                        } else {
+                            with_tests
+                        }
+                    }
+                    None => overlaid.to_vec(),
+                };
+                let only_tests_changed = match &commit_a_files {
+                    Some(changed) => {
+                        !changed.is_empty() && changed.iter().all(|p| trusted::is_test_path(p))
+                    }
+                    None => !overlaid.is_empty(),
+                };
+                let mut guarded = red_files.clone();
+                if has_held_red {
+                    guarded.extend(previously_guarded.iter().cloned());
+                }
+                guarded.extend(
+                    git.map(|g| trusted::tracked_test_files(g, scratch))
+                        .unwrap_or_default(),
+                );
+                guarded.sort();
+                guarded.dedup();
+
+                let mut added_markers = 0u32;
+                let mut added_text = String::new();
+                let mut before_text = String::new();
+                let mut after_text = String::new();
+                let mut marked_files = Vec::new();
+                for p in &red_files {
+                    let now = trusted::contained_file(scratch, p)
+                        .filter(|full| !trusted::is_symlink(full))
+                        .and_then(|full| std::fs::read_to_string(full).ok())
+                        .unwrap_or_default();
+                    let before = git
+                        .and_then(|g| {
+                            g.cmd(root)
+                                .args(["show", &format!("{base}:{p}")])
+                                .run()
+                                .ok()
+                        })
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    let markers =
+                        trusted::test_markers(&now).saturating_sub(trusted::test_markers(&before));
+                    if markers > 0 {
+                        marked_files.push(p.clone());
+                    }
+                    added_markers = added_markers.saturating_add(markers);
+                    let old: std::collections::HashSet<&str> = before.lines().collect();
+                    for line in now.lines().filter(|l| !old.contains(l)) {
+                        added_text.push_str(line);
+                        added_text.push('\n');
+                    }
+                    before_text.push_str(&before);
+                    before_text.push('\n');
+                    after_text.push_str(&now);
+                    after_text.push('\n');
+                }
+                let red_tree_sha =
+                    (!guarded.is_empty()).then(|| trusted::red_tests_sha256(scratch, &guarded));
+                let snapshot =
+                    git.and_then(|g| snapshot_files_from_scratch(g, root, scratch, &guarded));
+                InspectedRed {
+                    red_files,
+                    guarded,
+                    only_tests_changed,
+                    added_markers,
+                    marked_files,
+                    added_text,
+                    before_text,
+                    after_text,
+                    red_tree_sha,
+                    snapshot,
+                }
+            },
+        );
+
+        let (red_out, inspected) = match run_result {
+            Ok((out, _, inspected)) => (out, inspected),
+            Err((reason, detail)) => {
+                facts.red_refused = None;
+                facts.notes = Some(clip(
+                    &format!("Tamma could not measure the red tests ({reason}): {detail}"),
+                    coding::MAX_NOTES_CHARS,
+                ));
+                let c = receipt.coding.get_or_insert_with(Default::default);
+                c.tests_written = None;
+                c.tests_failed = None;
+                c.red_tests_sha256 = None;
+                return Ok(());
+            }
+        };
+
+        facts.red_files = inspected.red_files;
+        facts.guarded_test_files = inspected.guarded;
+        if !has_held_red {
+            facts.lint_red_hash = None;
+        }
+        facts.whole_file_red_hash = false;
+
+        let counts = trusted::parse_counts(&red_out);
+        let output = red_out.full_text();
+        let marked_refs: Vec<&str> = inspected.marked_files.iter().map(String::as_str).collect();
+        let output_names_red_file = trusted::output_names_missing_code_file(output, &marked_refs);
+        let after_failing = trusted::failing_tests(&red_out);
+        let baseline_failing: Option<std::collections::BTreeSet<String>> = facts
+            .baseline_failing
+            .clone()
+            .map(|v| v.into_iter().collect());
+        let baseline_ran: Option<std::collections::BTreeSet<String>> =
+            facts.baseline_ran.clone().map(|v| v.into_iter().collect());
+        let baseline = facts.baseline.clone().unwrap_or_default();
+        let guards = self.plan_guards(work);
+        let after_ran = Some(trusted::ran_tests(&red_out));
+        let red_input = trusted::RedInput {
+            baseline: &baseline,
+            after: &counts,
+            baseline_failing: baseline_failing.as_ref(),
+            baseline_ran: baseline_ran.as_ref(),
+            after_failing: &after_failing,
+            added_markers: inspected.added_markers,
+            added_text: &inspected.added_text,
+            before_text: &inspected.before_text,
+            after_text: &inspected.after_text,
+            only_tests_changed: inspected.only_tests_changed,
+            output_names_red_file,
+            baseline_rerun: None,
+            guards: &guards,
+            after_ran: after_ran.as_ref(),
+        };
+        let mut rc = trusted::red_counts(&red_input);
+        let old_failing = match &rc {
+            trusted::RedCounts::RerunNeeded { old_failing, .. } => old_failing.clone(),
+            _ => Vec::new(),
+        };
+        let rerun = matches!(rc, trusted::RedCounts::RerunNeeded { .. }).then(|| {
+            if facts.dirty_before.is_empty() {
+                self.baseline_rerun(
+                    root,
+                    run_id,
+                    step_seq,
+                    git,
+                    &base,
+                    facts.test_command.as_ref(),
+                )
+            } else {
+                trusted::BaselineRerun::Skipped {
+                    reason: "changed_before_red",
+                    detail:
+                        "the worktree had changes before red that the base commit does not hold"
+                            .into(),
+                }
+            }
+        });
+        let red_input = trusted::RedInput {
+            baseline_rerun: rerun.as_ref(),
+            ..red_input
+        };
+        if rerun.is_some() {
+            rc = trusted::red_counts(&red_input);
+        }
+
+        let c = receipt.coding.get_or_insert_with(Default::default);
+        c.already_passing = match rc {
+            trusted::RedCounts::Counted {
+                written, failed, ..
+            } if failed < written => Some(
+                trusted::report_passing_new(&red_out, &baseline, baseline_ran.as_ref(), &guards)
+                    .unwrap_or_else(|| trusted::passing_new_tests(&red_input)),
+            ),
+            _ => None,
+        };
+        c.tests_written = rc.tests_written();
+        c.tests_failed = rc.tests_failed();
+        c.fail_reason = Some(rc.receipt_reason().into());
+        let after_skipped = trusted::skipped_tests(&red_out);
+        let ran_after = after_ran.clone().unwrap_or_default();
+        if let Some(note) = trusted::red_note(&rc, &red_input, &ran_after, &after_skipped) {
+            facts.notes = Some(note);
+        }
+        c.red_tests_sha256.clone_from(&inspected.red_tree_sha);
+        if facts.held_red_sha256.is_none() {
+            facts.red_tests_sha256.clone_from(&inspected.red_tree_sha);
+            if let (Some(sha), Some(files)) = (inspected.red_tree_sha.clone(), inspected.snapshot) {
+                facts.red_snapshots.clear();
+                facts
+                    .red_snapshots
+                    .push(store::RedSnapshot { sha256: sha, files });
+            }
+        }
+        facts.tests_written = rc.tests_written();
+        facts.tests_failed = rc.tests_failed();
+
+        let red_report = test_report::build_and_save(
+            root,
+            git,
+            &test_report::test_output_filename(run_id, coding::RED, step_seq),
+            red_out.full_text(),
+        );
+        facts.last_test_output = Some(red_report.clone());
+        if !red_report.trim().is_empty() {
+            docs.retain(|(k, _)| *k != DocKind::TestReport);
+            docs.push((DocKind::TestReport, red_report));
+        }
+        let has_report = docs
+            .iter()
+            .any(|(k, body)| *k == DocKind::TestReport && !body.is_empty());
+        facts.red_refused = trusted::red_refusal(&rc, c.red_tests_sha256.is_some(), has_report)
+            .filter(|r| !(revision && coding::revision_accepts(r, c.red_tests_sha256.is_some())));
+        if let Some(refused) = &facts.red_refused {
+            let verdict = coding::red_verdict(
+                c.tests_written,
+                c.tests_failed,
+                c.fail_reason.as_deref(),
+                c.red_tests_sha256.is_some(),
+                has_report,
+            );
+            let note = [
+                coding::red_revise_note(&verdict, c),
+                trusted::refusal_note(&rc),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n\n");
+            let names = match refused {
+                trusted::RedRefusal::TestsAlreadyPass { .. } => {
+                    c.already_passing.clone().unwrap_or_default()
+                }
+                _ => rc.undeclared().to_vec(),
+            };
+            facts.red_refusals.push(store::RedRefusalRecord {
+                step_seq,
+                code: refused.code().into(),
+                note,
+                names,
+                output: tail_bytes(
+                    red_out.full_text(),
+                    store::RedRefusalRecord::MAX_OUTPUT_BYTES,
+                )
+                .into(),
+            });
+        }
+        let environment: Vec<&String> = match &rerun {
+            Some(trusted::BaselineRerun::Ran { failing }) => old_failing
+                .iter()
+                .filter(|n| failing.contains(*n))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let outcome = match &rerun {
+            Some(trusted::BaselineRerun::Ran { .. }) if rc.reason() != "old_test_broke" => {
+                "environment_failure"
+            }
+            _ => "old_test_broke",
+        };
+        let (rerun_local, rerun_codes) = match &rerun {
+            None => (Value::Null, Value::Null),
+            Some(trusted::BaselineRerun::Ran { failing }) => (
+                json!({"ran": true, "outcome": outcome, "failing": redacted_names(failing), "environmentFailure": redacted_names(environment.iter().copied())}),
+                json!({"ran": true, "outcome": outcome, "environmentFailureCount": environment.len()}),
+            ),
+            Some(trusted::BaselineRerun::Skipped { reason, detail }) => (
+                json!({"ran": false, "outcome": outcome, "skippedReason": reason, "detail": redacted(detail)}),
+                json!({"ran": false, "outcome": outcome, "skippedReason": reason}),
+            ),
+        };
+        let refused_code = facts.red_refused.as_ref().map(trusted::RedRefusal::code);
+        let reason = rc.reason();
+        let undeclared = rc.undeclared().to_vec();
+        self.record_measured(
+            run_id,
+            coding::RED,
+            step_seq,
+            &red_out,
+            root,
+            facts,
+            json!({
+                "reason": reason,
+                "refused": refused_code,
+                "redTree": tree_kind,
+                "undeclared": redacted_names(&undeclared),
+                "oldFailing": redacted_names(&old_failing),
+                "baselineRerun": rerun_local,
+            }),
+            json!({
+                "reason": reason,
+                "refused": refused_code,
+                "redTree": tree_kind,
+                "undeclaredCount": undeclared.len(),
+                "baselineRerun": rerun_codes,
+            }),
+        )?;
+
+        // When red is refused, return right away so advance_inner falls back to RED with the
+        // red refusal note and red test output intact.
+        if facts.red_refused.is_some() {
+            return Ok(());
+        }
+
+        // Red is accepted: now run the GREEN measurement on HEAD (`root`).
+        let run = self.run_test_command(work, root, facts)?;
+        facts.tests_ran = Some(run.as_ref().is_some_and(ran));
+        let head_sha = {
+            let now = red_hash(root, facts);
+            match &facts.lint_red_hash {
+                Some((linted, before)) if now.as_ref() == Some(linted) => before.clone(),
+                _ => now,
+            }
+        };
+        let c = receipt.coding.get_or_insert_with(Default::default);
+        c.head_red_tests_sha256 = head_sha;
+        if c.red_change_reason.is_some() {
+            keep_red_snapshot(git, root, facts, false);
+        }
+        if run.as_ref().is_some_and(|o| !ran(o)) {
+            facts.tests_passed = None;
+            receipt.tests_passed = None;
+            facts.last_test_output = run
+                .as_ref()
+                .map(|o| clip(o.full_text(), coding::MAX_NOTES_CHARS));
+            return Ok(());
+        }
+        let passed = match &run {
+            Some(o) => o.passed(),
+            None => receipt.tests_passed.unwrap_or(true),
+        };
+        let green_output = run
+            .as_ref()
+            .map(|o| {
+                test_report::build_and_save(
+                    root,
+                    git,
+                    &test_report::test_output_filename(run_id, stage, step_seq),
+                    o.full_text(),
+                )
+            })
+            .unwrap_or_default();
+        facts.last_test_output = Some(green_output.clone());
+        facts.tests_passed = run.is_some().then_some(passed);
+        receipt.tests_passed = Some(passed);
+        let failing_guards = match &run {
+            Some(o) if !guards.is_empty() => {
+                trusted::failing_guards(&guards, &trusted::failing_tests(o))
+            }
+            _ => Vec::new(),
+        };
+        if let Some(o) = &run {
+            self.record_measured(
+                run_id,
+                stage,
+                step_seq,
+                o,
+                root,
+                facts,
+                json!({"failingGuards": redacted_names(&failing_guards)}),
+                json!({"failingGuardCount": failing_guards.len()}),
+            )?;
+        }
+        if !failing_guards.is_empty() {
+            let note = trusted::failing_guards_note(&failing_guards);
+            facts.notes = Some(match facts.notes.take() {
+                Some(n) if !n.trim().is_empty() => format!("{n}\n\n{note}"),
+                _ => note,
+            });
+        }
+        let ok_green = passed && failing_guards.is_empty();
+        stages::set_check(
+            receipt,
+            facts,
+            stage,
+            "red_tests_pass",
+            ok_green,
+            &green_output,
+        );
+        stages::set_check(
+            receipt,
+            facts,
+            stage,
+            "behaviour_kept",
+            ok_green,
+            &green_output,
+        );
         Ok(())
     }
 
@@ -3167,12 +4226,21 @@ impl Workflows {
                     }
                     data.facts.retry_after_ms = None;
                     let moved = stage_id != row.stage || step_seq != row.step_seq;
-                    // Red runs again because Tamma did not accept its result: the event says why.
+                    // Red runs again (or session retries / falls back to red) because Tamma did
+                    // not accept its result: the event says why.
                     let red_refused = (kind == Kind::Coding
-                        && row.stage == coding::RED
-                        && stage_id == coding::RED)
+                        && matches!(row.stage.as_str(), coding::RED | coding::SESSION)
+                        && matches!(stage_id.as_str(), coding::RED | coding::SESSION))
                         .then(|| data.facts.red_refused.as_ref().map(trusted::RedRefusal::code))
                         .flatten();
+                    // Falling back from SESSION to staged RED must drop the session's production
+                    // code back to `base_oid` before RED starts.
+                    if kind == Kind::Coding
+                        && row.stage == coding::SESSION
+                        && stage_id == coding::RED
+                    {
+                        data.facts.session_fallback_reset_pending = true;
+                    }
                     if row.engine == "local" {
                         data.facts.brief = brief;
                         row.round = round;
@@ -3186,8 +4254,8 @@ impl Workflows {
                             row.round += 1;
                         }
                     }
-                    // Past red (accepted, or a revision that adds no tests), nothing is refused.
-                    if stage_id != coding::RED {
+                    // Past red/session (accepted, or a revision that adds no tests), nothing is refused.
+                    if !matches!(stage_id.as_str(), coding::RED | coding::SESSION) {
                         data.facts.red_refused = None;
                     }
                     row.stage = stage_id;
@@ -3206,16 +4274,27 @@ impl Workflows {
                             None => json!({}),
                         };
                         // A step that runs again says why (the local coding policy's closed
-                        // code), which step's result sent it back, and the attempt.
-                        if let Some(rerun) = (row.engine == "local" && kind == Kind::Coding)
-                            .then(|| serde_json::from_str::<super::coding::State>(&advance.token).ok())
+                        // code), which step's result sent it back, and the attempt. When the run
+                        // skipped `design` and `red` on a send-back, the initial step records
+                        // those skipped stages and the send-back reason.
+                        if let Some(state) = (row.engine == "local" && kind == Kind::Coding)
+                            .then(|| {
+                                serde_json::from_str::<super::coding::State>(&advance.token).ok()
+                            })
                             .flatten()
-                            .and_then(|s| s.rerun)
                         {
-                            payload["rerunReason"] = json!(rerun.reason);
-                            payload["attempt"] = json!(rerun.attempt);
-                            if let Some(of) = rerun.of {
-                                payload["rerunOf"] = json!(of);
+                            if let Some(rerun) = state.rerun {
+                                payload["rerunReason"] = json!(rerun.reason);
+                                payload["attempt"] = json!(rerun.attempt);
+                                if let Some(of) = rerun.of {
+                                    payload["rerunOf"] = json!(of);
+                                }
+                            }
+                            if from_start && !state.skipped_stages.is_empty() {
+                                payload["skippedStages"] = json!(state.skipped_stages);
+                                if let Some(reason) = state.direct_fix_reason {
+                                    payload["sendbackReason"] = json!(reason);
+                                }
                             }
                         }
                         devrun_event(tx, "DEVRUN.RUN.STEPPED", &row, payload)?;
@@ -3246,6 +4325,14 @@ impl Workflows {
                             && w.reason_code.as_deref() == Some(debug::REPEATING)
                     }) {
                         w.question = format!("The failing tests were not accepted: {why}. {}", w.question);
+                    }
+                    // Falling back from SESSION to staged RED via Await (e.g. MAX_STEPS) must
+                    // still drop the session's production code back to `base_oid` when resumed.
+                    if kind == Kind::Coding
+                        && row.stage == coding::SESSION
+                        && w.stage_id == coding::RED
+                    {
+                        data.facts.session_fallback_reset_pending = true;
                     }
                     row.stage = w.stage_id.clone();
                     row.phase = phase::HUMAN.into();
@@ -3303,6 +4390,9 @@ impl Workflows {
                     devrun_event(tx, "DEVRUN.RUN.COMPLETED", &row, json!({"documents": store::docs(tx, run_id)?.len()}))?;
                     let note = match kind {
                         Kind::Debug => "Debugging found the root cause, fixed it and checked the fix.",
+                        Kind::Coding if data.facts.direct_fix_reason.is_some() => {
+                            "The send-back fix is implemented, checked and self-reviewed."
+                        }
                         Kind::Coding => "The change is written test-first, checked and self-reviewed.",
                     };
                     thread_note(tx, &row, note, &now)?;
@@ -4419,6 +5509,729 @@ fn with_restored_note(brief: String, stage: &str, restore: &store::RedRestore) -
     out
 }
 
+/// Confirmed build command for deterministic `VERIFY`: either stored on `facts.build_command`
+/// or present in both `work.params["build_command"]` and `work.params["confirmed_commands"]`.
+fn confirmed_build_command(
+    work: Option<&crate::engine::WorkflowRow>,
+    facts: &Facts,
+) -> Option<Vec<String>> {
+    if let Some(cmd) = facts.build_command.as_ref().filter(|c| !c.is_empty()) {
+        return Some(cmd.clone());
+    }
+    let wf = work?;
+    let cmd: Vec<String> = serde_json::from_value(wf.params["build_command"].clone()).ok()?;
+    if cmd.is_empty() {
+        return None;
+    }
+    let confirmed: Vec<Vec<String>> =
+        serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
+    confirmed.contains(&cmd).then_some(cmd)
+}
+
+/// Which tree a one-session TDD run measures its red tests on.
+enum RedTree {
+    /// A commit `A` in `base..HEAD` whose diff from `base` touches only test or stub files.
+    CommitA { oid: String, changed: Vec<String> },
+    /// Fallback: `base` with the run's test files overlaid from the worktree.
+    Overlay { candidates: Vec<String> },
+}
+
+/// Files changed in `base..rev` (`--no-renames` so every affected path is listed plainly).
+fn changed_files_in_range(git: &tamma_git::Git, root: &Path, base: &str, rev: &str) -> Vec<String> {
+    let range = format!("{base}..{rev}");
+    let Ok(out) = git
+        .cmd(root)
+        .args(["diff", "--name-only", "-z", "--no-renames", &range])
+        .run()
+    else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_owned))
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Every file changed between `base` and the current worktree (committed in `base..HEAD` plus
+/// dirty/untracked files changed since `dirty_before`).
+fn session_changed_files(
+    git: &tamma_git::Git,
+    root: &Path,
+    base: &str,
+    dirty_before: &[(String, String)],
+) -> Vec<String> {
+    let mut files = changed_files_in_range(git, root, base, "HEAD");
+    let dirty = trusted::dirty_files(git, root);
+    files.extend(trusted::changed_between(dirty_before, &dirty));
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Whether the diff of a non-test file `path` in `base..commit` is purely an additive stub or
+/// module wiring (so a tests+stubs commit A can be measured directly instead of falling back to
+/// an overlay on `base`). Deletions, modifications of existing code, and real implementation
+/// lines fail closed (`false`).
+fn is_stub_diff_at_commit(
+    git: &tamma_git::Git,
+    root: &Path,
+    base: &str,
+    commit: &str,
+    path: &str,
+) -> bool {
+    let range = format!("{base}..{commit}");
+    let Ok(out) = git
+        .cmd(root)
+        .args([
+            "diff",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            &range,
+            "--",
+            path,
+        ])
+        .run()
+    else {
+        return false;
+    };
+    is_stub_diff_text(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Strips `//`, `/* ... */`, and non-attribute `#` comments from added diff lines while
+/// respecting single- and double-quoted string literals. Returns `None` on unterminated block
+/// comments so callers fail closed.
+fn strip_stub_comments(lines: &[&str]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for raw in lines {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        let mut quote: Option<u8> = None;
+        let mut buf = String::with_capacity(raw.len());
+        while i < bytes.len() {
+            if in_block {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    in_block = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(q) = quote {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    buf.push(bytes[i] as char);
+                    buf.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    quote = None;
+                }
+                buf.push(bytes[i] as char);
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                quote = Some(bytes[i]);
+                buf.push(bytes[i] as char);
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'#' {
+                let rest = &raw[i..];
+                let is_rust_attr = rest.starts_with("#[") || rest.starts_with("#![");
+                let preceded_by_dot = buf.trim_end().ends_with('.');
+                let is_private_ident = rest
+                    .as_bytes()
+                    .get(1)
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'$');
+                let looks_like_private_member = preceded_by_dot
+                    || (is_private_ident
+                        && (rest.contains('=')
+                            || rest.contains('(')
+                            || rest.contains('{')
+                            || rest.contains(';')));
+                if !is_rust_attr && !looks_like_private_member {
+                    break;
+                }
+            }
+            // Preserve UTF-8 characters safely.
+            let ch = raw[i..].chars().next()?;
+            buf.push(ch);
+            i += ch.len_utf8();
+        }
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    }
+    (!in_block).then_some(out)
+}
+
+/// Checks that `s` is a single call starting with `prefix` (which must end with `(`) whose
+/// matching `)` is the very last character of `s`.
+fn is_single_call(s: &str, prefix: &str) -> bool {
+    let Some(after) = s.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    let bytes = after.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1 == bytes.len();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_not_impl_text(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("not implemented") || lower.contains("unimplemented") || lower.contains("todo")
+}
+
+/// True only when the entire trimmed line (comments already stripped) is a pure stub body
+/// expression/statement.
+fn is_pure_stub_stmt(line: &str) -> bool {
+    let s = line.trim().trim_end_matches(';').trim();
+    if s.is_empty() || s.contains(';') {
+        return false;
+    }
+    s == "pass"
+        || s == "..."
+        || s == "return NotImplemented"
+        || s == "raise NotImplementedError"
+        || is_single_call(s, "todo!(")
+        || is_single_call(s, "unimplemented!(")
+        || is_single_call(s, "raise NotImplementedError(")
+        || is_single_call(s, "throw new NotImplementedError(")
+        || (is_single_call(s, "throw new Error(") && has_not_impl_text(s))
+        || (is_single_call(s, "panic(") && has_not_impl_text(s))
+}
+
+fn is_wiring_line(l: &str) -> bool {
+    // Strip at most one optional trailing `;` and reject any remaining `;` or `(` so
+    // multi-statement smuggling (`use x; fn f() {}`, `import "./x"; export function f() {}`,
+    // `from math import pi; def f(): ...`) always fails closed.
+    let s = l.trim();
+    let core = s.strip_suffix(';').map_or(s, str::trim_end);
+    if core.is_empty()
+        || core.contains(';')
+        || core.contains('(')
+        || core.contains("=>")
+        || core.contains('=')
+    {
+        return false;
+    }
+    // Inline `mod foo { ... }` / `pub mod foo { ... }` may contain real bodies; only
+    // out-of-line module declarations qualify as wiring.
+    if core.starts_with("pub mod ") || core.starts_with("mod ") {
+        return !core.contains('{') && !core.contains('}');
+    }
+    core.starts_with("pub use ")
+        || core.starts_with("use ")
+        || core.starts_with("import ")
+        || core.starts_with("from ")
+        || core.starts_with("export * from ")
+        || core.starts_with("export {")
+        || core.starts_with("export type {")
+        || core.starts_with("package ")
+        || core.starts_with("extern crate ")
+}
+
+fn strip_decl_modifiers(mut s: &str) -> &str {
+    loop {
+        let before = s;
+        for kw in [
+            "pub(crate) ",
+            "pub(super) ",
+            "pub ",
+            "export ",
+            "default ",
+            "async ",
+            "unsafe ",
+            "extern ",
+            "abstract ",
+            "declare ",
+            "readonly ",
+            "static ",
+        ] {
+            if let Some(rest) = s.strip_prefix(kw) {
+                s = rest.trim_start();
+            }
+        }
+        if let Some(rest) = s.strip_prefix("const ") {
+            let trimmed = rest.trim_start();
+            if trimmed.starts_with("fn ") {
+                s = trimmed;
+            }
+        }
+        if s == before {
+            return s;
+        }
+    }
+}
+
+fn is_typed_field_or_param(line: &str) -> bool {
+    if line.contains('=')
+        || line.contains('(')
+        || line.contains(')')
+        || line.contains('{')
+        || line.contains('}')
+        || line.contains("=>")
+    {
+        return false;
+    }
+    let mut s = line.trim();
+    for kw in [
+        "pub(crate) ",
+        "pub(super) ",
+        "pub ",
+        "readonly ",
+        "mut ",
+        "ref ",
+    ] {
+        if let Some(rest) = s.strip_prefix(kw) {
+            s = rest.trim_start();
+        }
+    }
+    let Some((lhs, rhs)) = s.split_once(':') else {
+        return false;
+    };
+    let name = lhs.trim().trim_end_matches('?');
+    if name.is_empty()
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || name.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let ty = rhs.trim().trim_end_matches([',', ';']).trim();
+    if ty.is_empty()
+        || matches!(ty, "break" | "continue" | "return" | "pass" | "yield")
+        || ty.starts_with("return ")
+        || ty.starts_with("throw ")
+        || ty.starts_with("raise ")
+        || ty.starts_with("yield ")
+    {
+        return false;
+    }
+    ty.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '_' | ':' | '<' | '>' | '[' | ']' | '&' | '\'' | '*' | '|' | '?' | '.' | ',' | ' '
+            )
+    })
+}
+
+/// Pure classifier for unified-0 diffs of non-test files in commit A. Fails closed on any
+/// deletion, modification, or non-stub executable line.
+fn is_stub_diff_text(diff: &str) -> bool {
+    let mut in_hunk = false;
+    let mut raw_added = Vec::new();
+    for line in diff.lines() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        // Any deletion or modification of existing production code fails closed.
+        if line.starts_with('-') {
+            return false;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            raw_added.push(added);
+        }
+    }
+    let Some(code_lines) = strip_stub_comments(&raw_added) else {
+        return false;
+    };
+    if code_lines.is_empty() {
+        return false;
+    }
+    if code_lines.iter().all(|l| is_wiring_line(l)) {
+        return true;
+    }
+
+    let mut saw_stub = false;
+    for line in &code_lines {
+        let l = line.as_str();
+        if is_pure_stub_stmt(l) {
+            saw_stub = true;
+            continue;
+        }
+        if is_wiring_line(l) {
+            continue;
+        }
+        if matches!(
+            l,
+            "{" | "}" | "};" | "}," | ")" | ");" | ")," | "]" | "];" | "],"
+        ) {
+            continue;
+        }
+        if (l.starts_with("#[") || l.starts_with("#![") || l.starts_with('@'))
+            && !l.contains(';')
+            && !l.contains('{')
+        {
+            continue;
+        }
+        if (l.starts_with(") -> ") || l.starts_with(") {") || l == ") {" || l.starts_with("where "))
+            && !l.contains(';')
+            && !l.contains('=')
+            && (!l.contains('{') || l.ends_with('{'))
+        {
+            continue;
+        }
+        // Arrow function stub declaration: `[export ]const name = (...) => { ... }`
+        let arrow_decl = l.strip_prefix("export ").unwrap_or(l);
+        if arrow_decl.starts_with("const ") && arrow_decl.contains("=>") {
+            let after_arrow = arrow_decl.split_once("=>").map_or("", |(_, r)| r.trim());
+            if after_arrow == "{" {
+                continue;
+            }
+            if let (Some(open), Some(close)) = (after_arrow.find('{'), after_arrow.rfind('}')) {
+                let trailing = after_arrow[close + 1..].trim();
+                let inside = after_arrow[open + 1..close].trim();
+                if open == 0
+                    && matches!(trailing, "" | ";" | ",")
+                    && (inside.is_empty() || is_pure_stub_stmt(inside))
+                {
+                    if is_pure_stub_stmt(inside) {
+                        saw_stub = true;
+                    }
+                    continue;
+                }
+            }
+            return false;
+        }
+
+        let decl = strip_decl_modifiers(l);
+        if decl.starts_with("fn ") || decl.starts_with("function ") || decl.starts_with("func ") {
+            if let Some(open) = decl.find('{') {
+                if let Some(close) = decl.rfind('}') {
+                    if close < open {
+                        return false;
+                    }
+                    let trailing = decl[close + 1..].trim();
+                    let inside = decl[open + 1..close].trim();
+                    if !matches!(trailing, "" | ";" | ",") {
+                        return false;
+                    }
+                    if !inside.is_empty() {
+                        if !is_pure_stub_stmt(inside) {
+                            return false;
+                        }
+                        saw_stub = true;
+                    }
+                } else if !decl.ends_with('{') {
+                    return false;
+                }
+            } else {
+                let core = decl.strip_suffix(';').map_or(decl, str::trim_end);
+                if core.contains(';') || core.contains('=') {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if decl.starts_with("def ") {
+            if let Some(rparen) = decl.rfind(')') {
+                let tail = &decl[rparen + 1..];
+                let Some((_, after_colon)) = tail.split_once(':') else {
+                    return false;
+                };
+                let body = after_colon.trim();
+                if !body.is_empty() {
+                    if !is_pure_stub_stmt(body) {
+                        return false;
+                    }
+                    saw_stub = true;
+                }
+                continue;
+            }
+            if (decl.ends_with('(') || decl.ends_with(','))
+                && !decl.contains('=')
+                && !decl.contains(';')
+                && !decl.contains('{')
+                && !decl.contains('}')
+            {
+                continue;
+            }
+            return false;
+        }
+        if decl.starts_with("type ") {
+            let core = decl.strip_suffix(';').map_or(decl, str::trim_end);
+            if !core.contains(';') && !core.contains("=>") && !core.contains('(') {
+                continue;
+            }
+            return false;
+        }
+        if decl.starts_with("struct ")
+            || decl.starts_with("enum ")
+            || decl.starts_with("trait ")
+            || decl.starts_with("impl ")
+            || decl.starts_with("class ")
+            || decl.starts_with("interface ")
+        {
+            if let Some(open) = decl.find('{') {
+                if let Some(close) = decl.rfind('}') {
+                    if close < open {
+                        return false;
+                    }
+                    let trailing = decl[close + 1..].trim();
+                    if !matches!(trailing, "" | ";" | ",") {
+                        return false;
+                    }
+                    let inside = decl[open + 1..close].trim();
+                    if inside.contains('=') || inside.contains('(') || inside.contains("=>") {
+                        return false;
+                    }
+                } else if !decl.ends_with('{') {
+                    return false;
+                }
+            } else {
+                let core = decl.strip_suffix(';').map_or(decl, str::trim_end);
+                if core.contains(';') || core.contains('=') {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if is_typed_field_or_param(l) {
+            continue;
+        }
+        return false;
+    }
+    saw_stub
+}
+
+/// Picks the red tree for a one-session TDD run: the latest commit `A` in `base..HEAD` whose
+/// diff from `base` touches at least one test file and only test or stub files; otherwise
+/// falls back to `base` with all changed files as overlay candidates (filtered to safe test
+/// paths by [`apply_test_overlay`]).
+fn pick_red_tree(
+    git: &tamma_git::Git,
+    root: &Path,
+    base: &str,
+    dirty_before: &[(String, String)],
+    prefer_overlay_on_test_edit: bool,
+) -> RedTree {
+    let range = format!("{base}..HEAD");
+    if let Ok(out) = git.cmd(root).args(["rev-list", "--reverse", &range]).run() {
+        let mut best: Option<(String, Vec<String>)> = None;
+        for oid in String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let changed = changed_files_in_range(git, root, base, oid);
+            if changed.is_empty() {
+                continue;
+            }
+            let has_test = changed.iter().any(|p| trusted::is_test_path(p));
+            if !has_test {
+                continue;
+            }
+            let all_test_or_stub = changed.iter().all(|p| {
+                trusted::is_test_path(p) || is_stub_diff_at_commit(git, root, base, oid, p)
+            });
+            if all_test_or_stub {
+                best = Some((oid.to_owned(), changed));
+            }
+        }
+        if let Some((oid, changed)) = best {
+            // Only bypass Commit A for Overlay after a prior red refusal (when the agent edited
+            // or added tests on top of Commit B to fix the refused red); on Turn 1 keep Commit A
+            // so unauthorized test edits in Commit B are still caught by `red_tests_edited`.
+            if prefer_overlay_on_test_edit {
+                let candidates = session_changed_files(git, root, base, dirty_before);
+                let commit_tests: Vec<&String> = changed
+                    .iter()
+                    .filter(|p| trusted::is_test_path(p))
+                    .collect();
+                let has_newer_test_file = candidates
+                    .iter()
+                    .filter(|p| trusted::is_test_path(p))
+                    .any(|p| !changed.contains(p));
+                let test_files_match_commit_a = !has_newer_test_file
+                    && !commit_tests.is_empty()
+                    && commit_tests.iter().all(|p| {
+                        let commit_bytes = git
+                            .cmd(root)
+                            .args(["show", &format!("{oid}:{p}")])
+                            .run()
+                            .ok()
+                            .map(|o| o.stdout);
+                        let worktree_bytes = trusted::contained_file(root, p)
+                            .filter(|full| !trusted::is_symlink(full))
+                            .and_then(|full| std::fs::read(full).ok());
+                        commit_bytes == worktree_bytes
+                    });
+                if !test_files_match_commit_a {
+                    return RedTree::Overlay { candidates };
+                }
+            }
+            return RedTree::CommitA { oid, changed };
+        }
+    }
+    RedTree::Overlay {
+        candidates: session_changed_files(git, root, base, dirty_before),
+    }
+}
+
+/// Stores the exact bytes of `files` from `scratch` as git blobs in `root`'s object store
+/// (never in `scratch`'s temporary object store), so [`Workflows::restore_red_tests`] can
+/// still restore them after `scratch` is removed.
+fn snapshot_files_from_scratch(
+    git: &tamma_git::Git,
+    root: &Path,
+    scratch: &Path,
+    files: &[String],
+) -> Option<Vec<(String, Option<String>)>> {
+    let mut out = Vec::new();
+    for path in files {
+        let full = trusted::contained_file(scratch, path)?;
+        if trusted::is_symlink(&full) {
+            return None;
+        }
+        let oid = if full.is_file() {
+            let bytes = std::fs::read(&full).ok()?;
+            let o = git
+                .cmd(root)
+                .args(["hash-object", "-w", "--no-filters", "--stdin"])
+                .stdin(bytes)
+                .run()
+                .ok()?;
+            Some(o.text())
+        } else {
+            None
+        };
+        out.push((path.clone(), oid));
+    }
+    Some(out)
+}
+
+/// Copies only safe, confined test files from `root` into `scratch`.
+///
+/// Non-test paths are ignored so implementation files are never overlaid onto a red tree.
+/// Unsafe paths (`..`, absolute paths, backslash traversal, symlinks, or paths escaping
+/// `root` or `scratch`) are refused. Returns the sorted, deduplicated relative paths overlaid.
+fn apply_test_overlay(
+    root: &Path,
+    scratch: &Path,
+    paths: &[String],
+) -> std::result::Result<Vec<String>, String> {
+    let mut applied = Vec::new();
+    for rel in paths {
+        if rel.is_empty()
+            || rel.contains('\0')
+            || rel.contains('\\')
+            || !Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("refused unsafe overlay path: {rel}"));
+        }
+        if !trusted::is_test_path(rel) {
+            continue;
+        }
+        let src = trusted::contained_file(root, rel)
+            .ok_or_else(|| format!("refused overlay path outside worktree: {rel}"))?;
+        if trusted::is_symlink(&src) {
+            return Err(format!("refused symlink in overlay: {rel}"));
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&src)
+            .map_err(|e| format!("could not read overlay test file {rel}: {e}"))?;
+        let dst = trusted::contained_file(scratch, rel)
+            .ok_or_else(|| format!("refused overlay target outside scratch checkout: {rel}"))?;
+        if trusted::is_symlink(&dst) {
+            return Err(format!("refused symlink target in scratch checkout: {rel}"));
+        }
+        if let Some(dir) = dst.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("could not create directory for overlay {rel}: {e}"))?;
+        }
+        let dst = trusted::contained_file(scratch, rel)
+            .ok_or_else(|| format!("refused overlay target outside scratch checkout: {rel}"))?;
+        if trusted::is_symlink(&dst) {
+            return Err(format!("refused symlink target in scratch checkout: {rel}"));
+        }
+        std::fs::write(&dst, &bytes)
+            .map_err(|e| format!("could not write overlay test file {rel}: {e}"))?;
+        applied.push(rel.clone());
+    }
+    applied.sort();
+    applied.dedup();
+    if !applied.is_empty() {
+        let mut body = serde_json::Map::new();
+        let files: Vec<Value> = applied
+            .iter()
+            .map(|p| json!({"path": p, "kind": "modified"}))
+            .collect();
+        body.insert("files".into(), Value::Array(files));
+        body.insert("count".into(), json!(applied.len()));
+        body.insert("more".into(), json!(0));
+        body.insert("truncated".into(), json!(false));
+        tamma_core::act_own::record(tamma_core::act_own::OwnAct {
+            event_type: tamma_core::act_events::FILES_CHANGED,
+            action_id: "fs.write",
+            key: format!("overlay:{}", scratch.display()),
+            body,
+            fold: true,
+        });
+    }
+    Ok(applied)
+}
+
 /// The guarded tests' hash as the run checks it: over the guarded files (a run recorded before
 /// they were kept is loaded with its red files as them), and the way its red hash was recorded
 /// (`Facts::whole_file_red_hash`).
@@ -4741,5 +6554,366 @@ mod tests {
             out.push(c);
         }
         out
+    }
+
+    #[test]
+    fn overlay_keeps_only_safe_confined_test_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        let scratch = tmp.path().join("scratch");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests/nested")).unwrap();
+        std::fs::create_dir_all(scratch.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(root.join("src/lib.rs"), "pub fn impl_code() {}").unwrap();
+        std::fs::write(
+            root.join("tests/nested/feature_test.rs"),
+            "#[test] fn t() {}",
+        )
+        .unwrap();
+        std::fs::write(scratch.join("src/lib.rs"), "// base impl").unwrap();
+        std::fs::write(outside.join("secret_test.rs"), "secret").unwrap();
+
+        // Non-test implementation paths are ignored; confined test paths are overlaid.
+        let paths = vec![
+            "src/lib.rs".to_owned(),
+            "tests/nested/feature_test.rs".to_owned(),
+        ];
+        let applied = apply_test_overlay(&root, &scratch, &paths).unwrap();
+        assert_eq!(applied, vec!["tests/nested/feature_test.rs"]);
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("tests/nested/feature_test.rs")).unwrap(),
+            "#[test] fn t() {}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("src/lib.rs")).unwrap(),
+            "// base impl",
+            "non-test implementation files must not be overlaid"
+        );
+
+        // Unsafe paths (`..`, absolute, backslash) are refused.
+        for unsafe_path in [
+            "../outside/secret_test.rs",
+            "/etc/passwd",
+            "tests\\..\\escape_test.rs",
+            "",
+        ] {
+            let err = apply_test_overlay(&root, &scratch, &[unsafe_path.to_owned()]).unwrap_err();
+            assert!(err.contains("refused"), "{unsafe_path}: {err}");
+        }
+
+        // Symlinked test files and symlinked parent directories are refused.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.join("secret_test.rs"),
+                root.join("tests/link_test.rs"),
+            )
+            .unwrap();
+            let err = apply_test_overlay(&root, &scratch, &["tests/link_test.rs".to_owned()])
+                .unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+
+            std::os::unix::fs::symlink(&outside, root.join("tests/linked_dir")).unwrap();
+            let err = apply_test_overlay(
+                &root,
+                &scratch,
+                &["tests/linked_dir/secret_test.rs".to_owned()],
+            )
+            .unwrap_err();
+            assert!(err.contains("refused"), "{err}");
+
+            std::os::unix::fs::symlink(
+                outside.join("secret_test.rs"),
+                scratch.join("tests/target_link_test.rs"),
+            )
+            .unwrap();
+            std::fs::write(root.join("tests/target_link_test.rs"), "new test").unwrap();
+            let err =
+                apply_test_overlay(&root, &scratch, &["tests/target_link_test.rs".to_owned()])
+                    .unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(outside.join("secret_test.rs")).unwrap(),
+                "secret",
+                "symlink target outside scratch must remain untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn run_at_checks_out_rev_and_overlays_only_test_files() {
+        #[derive(Debug)]
+        struct CaptureRunner {
+            seen: std::sync::Mutex<Option<(String, Option<String>)>>,
+        }
+        impl crate::ports::CommandRunner for CaptureRunner {
+            fn run(
+                &self,
+                cwd: &Path,
+                _argv: &[String],
+                _timeout: std::time::Duration,
+            ) -> crate::ports::CommandOutcome {
+                let impl_text = std::fs::read_to_string(cwd.join("src/lib.rs")).unwrap_or_default();
+                let test_text = std::fs::read_to_string(cwd.join("tests/feat_test.rs")).ok();
+                *self.seen.lock().unwrap() = Some((impl_text, test_text));
+                crate::ports::CommandOutcome {
+                    exit_code: Some(1),
+                    timed_out: false,
+                    output_tail: "test result: FAILED. 0 passed; 1 failed".into(),
+                    full_output: None,
+                    report: None,
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let workspace = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                tmp.path().join("worktrees"),
+            ))
+            .unwrap(),
+        );
+        let git = workspace.git();
+        let run_git = |args: &[&str]| git.cmd(&repo).args(args.iter().copied()).run().unwrap();
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("src/lib.rs"), "// base\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "base",
+        ]);
+        let base_oid = run_git(&["rev-parse", "HEAD"]).text();
+
+        // Worktree adds both an implementation change and a new test file.
+        std::fs::write(repo.join("src/lib.rs"), "// implemented\n").unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(repo.join("tests/feat_test.rs"), "#[test] fn feat() {}\n").unwrap();
+
+        let runner = Arc::new(CaptureRunner {
+            seen: std::sync::Mutex::new(None),
+        });
+        let mut config = crate::WorkflowsConfig::new(
+            tmp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        config.ports.workspace = Some(workspace.clone());
+        config.ports.runner = runner.clone();
+        let service = Workflows::open(config, Arc::new(|_| Ok(()))).unwrap();
+
+        let cmd = vec!["cargo".to_owned(), "test".to_owned()];
+        let overlay = vec!["src/lib.rs".to_owned(), "tests/feat_test.rs".to_owned()];
+        let (out, applied, ()) = service
+            .run_at(
+                &repo,
+                "cod-overlay-test",
+                1,
+                Some(git),
+                &base_oid,
+                Some(&overlay),
+                Some(&cmd),
+                |_, _| (),
+            )
+            .unwrap();
+        assert_eq!(out.exit_code, Some(1));
+        assert_eq!(applied, vec!["tests/feat_test.rs"]);
+        let (seen_impl, seen_test) = runner.seen.lock().unwrap().clone().unwrap();
+        assert_eq!(seen_impl.replace("\r\n", "\n"), "// base\n");
+        assert_eq!(
+            seen_test
+                .as_deref()
+                .map(|s| s.replace("\r\n", "\n"))
+                .as_deref(),
+            Some("#[test] fn feat() {}\n")
+        );
+    }
+
+    #[test]
+    fn is_stub_diff_text_fails_closed_on_deletions_comments_and_real_bodies() {
+        // Purely additive stubs and module wiring are accepted.
+        let rust_stub = "\
+diff --git a/src/greet.rs b/src/greet.rs
+--- /dev/null
++++ b/src/greet.rs
+@@ -0,0 +1,3 @@
++pub fn greet() -> &'static str {
++    todo!()
++}
+";
+        assert!(is_stub_diff_text(rust_stub));
+
+        let ts_stub = "\
+diff --git a/src/greet.ts b/src/greet.ts
+--- /dev/null
++++ b/src/greet.ts
+@@ -0,0 +1,3 @@
++export function greet(): string {
++  throw new Error(\"not implemented\");
++}
+";
+        assert!(is_stub_diff_text(ts_stub));
+
+        let py_stub = "\
+diff --git a/src/greet.py b/src/greet.py
+--- /dev/null
++++ b/src/greet.py
+@@ -0,0 +1,2 @@
++def greet() -> str:
++    raise NotImplementedError
+";
+        assert!(is_stub_diff_text(py_stub));
+
+        let wiring = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,0 +2 @@
++pub mod greet;
+";
+        assert!(is_stub_diff_text(wiring));
+
+        // Bug A: deleting/modifying existing production code MUST fail closed (`false`).
+        let deletes_prod = "\
+diff --git a/src/greet.rs b/src/greet.rs
+--- a/src/greet.rs
++++ b/src/greet.rs
+@@ -1 +1 @@
+-pub fn greet() -> &'static str { \"hi\" }
++pub fn greet() -> &'static str { todo!() }
+";
+        assert!(
+            !is_stub_diff_text(deletes_prod),
+            "deleting/modifying existing prod code must fail closed"
+        );
+
+        // Bug B1: commented-out stub marker in real implementation MUST fail closed.
+        let commented_todo = "\
+diff --git a/src/greet.rs b/src/greet.rs
+--- /dev/null
++++ b/src/greet.rs
+@@ -0,0 +1,4 @@
++pub fn greet(name: &str) -> String {
++    // todo!()
++    format!(\"hi {name}\")
++}
+";
+        assert!(
+            !is_stub_diff_text(commented_todo),
+            "commented todo!() must not qualify as stub"
+        );
+
+        // Bug B2: multi-line real implementation with a trailing stub marker MUST fail closed.
+        let multiline_impl_plus_todo = "\
+diff --git a/src/greet.rs b/src/greet.rs
+--- /dev/null
++++ b/src/greet.rs
+@@ -0,0 +1,6 @@
++pub fn greet(name: &str) -> String {
++    if !name.is_empty() {
++        return format!(\"hi {name}\");
++    }
++    todo!()
++}
+";
+        assert!(
+            !is_stub_diff_text(multiline_impl_plus_todo),
+            "multi-line real code mixed with todo!() must fail closed"
+        );
+
+        // Bug B3: normal `throw new Error(...)` validation error MUST fail closed.
+        let generic_throw = "\
+diff --git a/src/greet.ts b/src/greet.ts
+--- /dev/null
++++ b/src/greet.ts
+@@ -0,0 +1,6 @@
++export function greet(name: string): string {
++  if (!name) {
++    throw new Error(\"name is required\");
++  }
++  return `hi ${name}`;
++}
+";
+        assert!(
+            !is_stub_diff_text(generic_throw),
+            "generic throw new Error must not qualify as stub"
+        );
+
+        // Single-line statement smuggling alongside todo!() MUST fail closed.
+        let smuggled = "\
+diff --git a/src/greet.rs b/src/greet.rs
+--- /dev/null
++++ b/src/greet.rs
+@@ -0,0 +1,3 @@
++pub fn greet() -> &'static str {
++    do_real_work(); todo!()
++}
+";
+        assert!(!is_stub_diff_text(smuggled));
+
+        // Round 2 smuggling payloads: inline `mod { ... }`, multi-statement wiring, trailing
+        // tokens after `struct {}` / `class {}`, embedded `;` on no-`{` `function`, and JS/TS
+        // private `#field = ...` initializers MUST all fail closed.
+        for (label, diff) in [
+            (
+                "inline pub mod body",
+                "@@ -0,0 +1 @@\n+pub mod greet { pub fn greet() -> &'static str { \"hi\" } }\n",
+            ),
+            (
+                "use + fn on one line",
+                "@@ -0,0 +1 @@\n+use std::fmt; pub fn greet() -> &'static str { \"hi\" }\n",
+            ),
+            (
+                "import + export function on one line",
+                "@@ -0,0 +1 @@\n+import \"./x\"; export function greet() { return \"hi\"; }\n",
+            ),
+            (
+                "export {} + export function on one line",
+                "@@ -0,0 +1 @@\n+export { greet }; export function greet() { return \"hi\"; }\n",
+            ),
+            (
+                "from import + def on one line",
+                "@@ -0,0 +1 @@\n+from math import pi; def greet(): return \"hi\"\n",
+            ),
+            (
+                "struct {} + pub const trailing",
+                "@@ -0,0 +1,2 @@\n+struct Foo {} pub const ANSWER: i32 = 42;\n+pub fn f() { todo!() }\n",
+            ),
+            (
+                "class {} + export const trailing",
+                "@@ -0,0 +1,2 @@\n+class Foo {} export const ANSWER = 42;\n+export function f() { throw new Error(\"not implemented\"); }\n",
+            ),
+            (
+                "no-brace function + realCall",
+                "@@ -0,0 +1,2 @@\n+function f(); realCall()\n+export function g() { throw new Error(\"not implemented\"); }\n",
+            ),
+            (
+                "JS/TS private field initializer",
+                "@@ -0,0 +1,4 @@\n+export class Counter {\n+  #state = computeRealValue();\n+  run() { throw new Error(\"not implemented\"); }\n+}\n",
+            ),
+            (
+                "JS/TS private method",
+                "@@ -0,0 +1,4 @@\n+export class Counter {\n+  #helper() { return 42; }\n+  run() { throw new Error(\"not implemented\"); }\n+}\n",
+            ),
+            (
+                "type + trailing const",
+                "@@ -0,0 +1,2 @@\n+export type Id = string; export const ANSWER = 42;\n+export function f() { throw new Error(\"not implemented\"); }\n",
+            ),
+        ] {
+            assert!(
+                !is_stub_diff_text(diff),
+                "smuggling payload `{label}` must fail closed"
+            );
+        }
     }
 }

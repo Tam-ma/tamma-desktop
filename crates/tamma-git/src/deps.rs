@@ -1229,8 +1229,10 @@ pub enum NoMatchReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharePlan {
     pub ecosystem: Ecosystem,
-    pub lockfile_rel: String,
-    pub lockfile_sha256: String,
+    /// The lockfile both checkouts share; `None` for a `package.json` with no lockfile whose
+    /// checkout already holds a complete install ([`evaluate_match`]).
+    pub lockfile_rel: Option<String>,
+    pub lockfile_sha256: Option<String>,
     pub inputs_sha256: String,
     pub dep_entries: Vec<String>,
     pub project_root: PathBuf,
@@ -1248,9 +1250,10 @@ pub enum MatchEvaluation {
     },
 }
 
-/// Evaluates all four match conditions between `project_root` and `worktree_path`:
-/// 1. byte-identical lockfile (SHA-256) with the same package manager;
-/// 2. original checkout's install is complete by its marker;
+/// Evaluates match conditions between `project_root` and `worktree_path`:
+/// 1. same package manager and byte-identical lockfile (SHA-256), or a lockless JS project with
+///    matching manifest/config inputs and no lockfile (including symlinks) in either checkout;
+/// 2. original checkout's install is complete and validated by its marker;
 /// 3. same OS, architecture, and runtime major version;
 /// 4. no diff to the manifest or lockfile in the worktree.
 pub fn evaluate_match(
@@ -1270,12 +1273,14 @@ pub fn evaluate_match(
         };
     }
     let Some(wt_lock_rel) = wt.lockfile_rel.clone() else {
-        return MatchEvaluation::NoMatch {
-            ecosystem: wt.ecosystem,
-            reason: NoMatchReason::NotNeeded,
-            lockfile_rel: None,
-            lockfile_sha256: None,
-        };
+        return evaluate_lockless_match(
+            git,
+            project_root,
+            worktree_path,
+            base_oid,
+            runtime_probe,
+            &wt,
+        );
     };
     let wt_lock_sha = sha256_file(worktree_path, &wt_lock_rel);
 
@@ -1351,8 +1356,344 @@ pub fn evaluate_match(
     let canonical_project = canonical_project_path(project_root);
     MatchEvaluation::Matched(SharePlan {
         ecosystem: wt.ecosystem,
-        lockfile_rel: wt_lock_rel,
-        lockfile_sha256: wt_sha,
+        lockfile_rel: Some(wt_lock_rel),
+        lockfile_sha256: Some(wt_sha),
+        inputs_sha256,
+        dep_entries,
+        project_root: canonical_project,
+    })
+}
+
+/// All JavaScript/Node lockfile filenames watched by lockless sharing so a symlinked or
+/// non-regular lockfile can never silently fall through to the lockless path.
+const JS_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+];
+
+/// Returns `true` if any JS lockfile filename exists in `root` (including symlinks, directories,
+/// or unreadable entries — fail closed).
+fn has_any_js_lockfile_entry(root: &Path) -> bool {
+    JS_LOCKFILES
+        .iter()
+        .any(|name| match std::fs::symlink_metadata(root.join(name)) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        })
+}
+
+/// Validates that `name` is a safe npm package directory name (`pkg` or `@scope/pkg`) with no
+/// traversal, path separators, NUL bytes, leading dot segments, or `.git`.
+fn is_safe_npm_package_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('\\') || name.contains('\0') || name.contains(':') {
+        return false;
+    }
+    let valid_part = |part: &str, allow_at: bool| {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.starts_with('.')
+            || part.eq_ignore_ascii_case(".git")
+            || part.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        {
+            return false;
+        }
+        if allow_at {
+            part.starts_with('@') && part.len() > 1 && !part[1..].starts_with('.')
+        } else {
+            !part.starts_with('@')
+        }
+    };
+    let mut parts = name.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(pkg), None, None) => valid_part(pkg, false),
+        (Some(scope), Some(pkg), None) => valid_part(scope, true) && valid_part(pkg, false),
+        _ => false,
+    }
+}
+
+/// Validates marker integrity, on-disk consistency, manifest freshness, and declared
+/// `dependencies` / `devDependencies` for a lockless JS checkout before sharing.
+fn verify_lockless_install(
+    project_root: &Path,
+    ecosystem: Ecosystem,
+    manifest_rel: &str,
+    pkg_obj: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let mut declared_deps: Vec<&str> = Vec::new();
+    for section in ["dependencies", "devDependencies"] {
+        match pkg_obj.get(section) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(map)) => {
+                for dep in map.keys() {
+                    if !is_safe_npm_package_name(dep) {
+                        return false;
+                    }
+                    declared_deps.push(dep.as_str());
+                }
+            }
+            Some(_) => return false,
+        }
+    }
+    let has_declared_deps = !declared_deps.is_empty();
+
+    let marker_rel = match ecosystem {
+        Ecosystem::Npm => {
+            let Some(marker_bytes) = read_contained_file(
+                project_root,
+                "node_modules/.package-lock.json",
+                MAX_LOCKFILE_BYTES,
+            ) else {
+                return false;
+            };
+            let Ok(marker) = serde_json::from_slice::<serde_json::Value>(&marker_bytes) else {
+                return false;
+            };
+            let Some(marker_obj) = marker.as_object() else {
+                return false;
+            };
+            let Some(on_disk_keys) = collect_npm_installed_package_keys(project_root) else {
+                return false;
+            };
+            if let Some(marker_pkgs) = marker_obj
+                .get("packages")
+                .and_then(serde_json::Value::as_object)
+            {
+                for disk_key in &on_disk_keys {
+                    if !marker_pkgs.contains_key(disk_key) {
+                        return false;
+                    }
+                }
+                for (pkg_key, marker_entry) in marker_pkgs {
+                    if pkg_key.is_empty()
+                        || marker_entry
+                            .get("link")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                    {
+                        continue;
+                    }
+                    let is_optional = marker_entry
+                        .get("optional")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true);
+                    let pkg_dir = contained_dir(project_root, pkg_key);
+                    if pkg_dir.is_none() {
+                        if is_optional {
+                            continue;
+                        }
+                        return false;
+                    }
+                    if let Some(expected_ver) = marker_entry
+                        .get("version")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        let pkg_json_rel = format!("{pkg_key}/package.json");
+                        let Some(pkg_bytes) =
+                            read_contained_file(project_root, &pkg_json_rel, MAX_LOCKFILE_BYTES)
+                        else {
+                            return false;
+                        };
+                        let Ok(installed_pkg) =
+                            serde_json::from_slice::<serde_json::Value>(&pkg_bytes)
+                        else {
+                            return false;
+                        };
+                        if installed_pkg
+                            .get("version")
+                            .and_then(serde_json::Value::as_str)
+                            != Some(expected_ver)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            } else if marker_obj
+                .get("dependencies")
+                .and_then(serde_json::Value::as_object)
+                .is_none()
+            {
+                return false;
+            }
+            "node_modules/.package-lock.json"
+        }
+        Ecosystem::Pnpm => {
+            let Some(marker_bytes) = read_contained_file(
+                project_root,
+                "node_modules/.modules.yaml",
+                MAX_LOCKFILE_BYTES,
+            ) else {
+                return false;
+            };
+            let Ok(marker) = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&marker_bytes)
+            else {
+                return false;
+            };
+            let Some(marker_map) = marker.as_mapping() else {
+                return false;
+            };
+            if marker_map.is_empty() {
+                return false;
+            }
+            if let Some(pending) = marker
+                .get("pendingBuilds")
+                .and_then(serde_yaml_ng::Value::as_sequence)
+            {
+                if !pending.is_empty() {
+                    return false;
+                }
+            }
+            "node_modules/.modules.yaml"
+        }
+        Ecosystem::YarnClassic => {
+            let Some(marker_bytes) = read_contained_file(
+                project_root,
+                "node_modules/.yarn-integrity",
+                MAX_LOCKFILE_BYTES,
+            ) else {
+                return false;
+            };
+            let Ok(marker) = serde_json::from_slice::<serde_json::Value>(&marker_bytes) else {
+                return false;
+            };
+            if !marker.is_object() {
+                return false;
+            }
+            "node_modules/.yarn-integrity"
+        }
+        Ecosystem::YarnBerry => {
+            let Some(bytes) =
+                read_contained_file(project_root, ".yarn/install-state.gz", MAX_LOCKFILE_BYTES)
+            else {
+                return false;
+            };
+            if validate_non_empty_gzip(&bytes, MAX_YARN_INSTALL_STATE_DECOMPRESSED_BYTES)
+                != GzipValidation::Valid
+            {
+                return false;
+            }
+            ".yarn/install-state.gz"
+        }
+        Ecosystem::Bun => {
+            let Some(bun_dir) = contained_dir(project_root, "node_modules/.bun") else {
+                return false;
+            };
+            let has_entry = std::fs::read_dir(&bun_dir)
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some();
+            if !has_entry {
+                return false;
+            }
+            "node_modules/.bun"
+        }
+        _ => return false,
+    };
+
+    if has_declared_deps {
+        if lockfile_newer_than_marker(project_root, manifest_rel, marker_rel) {
+            return false;
+        }
+        if ecosystem != Ecosystem::YarnBerry
+            || contained_dir(project_root, "node_modules").is_some()
+        {
+            for dep in declared_deps {
+                if contained_dir(project_root, &format!("node_modules/{dep}")).is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A `package.json` with no lockfile. Tamma installs nothing for it, but when the project
+/// checkout already holds a complete, validated install (`node_modules` with a valid ecosystem
+/// marker), the worktree shares that install the way a lockfile project's does so project-local
+/// CLI binaries remain available. It shares only when `package.json` is valid JSON, the manifest
+/// and config inputs are byte-identical in both checkouts and unchanged in the worktree, neither
+/// checkout has any lockfile entry (including symlinks), the install passes marker/declared-dep
+/// validation and holds no escaping symlink, and the runtime matches. Anything else is
+/// [`NoMatchReason::NotNeeded`], which records the lockless outcome as before.
+fn evaluate_lockless_match(
+    git: &Git,
+    project_root: &Path,
+    worktree_path: &Path,
+    base_oid: Option<&str>,
+    runtime_probe: &dyn RuntimeProbe,
+    wt: &DetectedProject,
+) -> MatchEvaluation {
+    let not_needed = MatchEvaluation::NoMatch {
+        ecosystem: wt.ecosystem,
+        reason: NoMatchReason::NotNeeded,
+        lockfile_rel: None,
+        lockfile_sha256: None,
+    };
+    let Some(manifest) = wt.manifest_rel.as_deref() else {
+        return not_needed;
+    };
+    // Fail closed if any JS lockfile filename exists (even as a symlink or non-regular file) in
+    // either checkout, so a symlinked lockfile can never bypass lockfile verification.
+    if has_any_js_lockfile_entry(worktree_path) || has_any_js_lockfile_entry(project_root) {
+        return not_needed;
+    }
+    if worktree_has_manifest_or_lockfile_diff(git, worktree_path, base_oid, Some(manifest), None) {
+        return not_needed;
+    }
+    let proj = detect_ecosystem(project_root);
+    if proj.ecosystem != wt.ecosystem || proj.lockfile_rel.is_some() {
+        return not_needed;
+    }
+    // Both checkouts must have a parseable JSON object `package.json`.
+    let (Some(proj_pkg), Some(wt_pkg)) = (
+        read_package_json(project_root),
+        read_package_json(worktree_path),
+    ) else {
+        return not_needed;
+    };
+    let (Some(proj_pkg_obj), true) = (proj_pkg.as_object(), wt_pkg.is_object()) else {
+        return not_needed;
+    };
+    let Some(inputs_sha256) = compute_inputs_sha256(worktree_path, wt.ecosystem, None) else {
+        return not_needed;
+    };
+    if compute_inputs_sha256(project_root, wt.ecosystem, None).as_deref()
+        != Some(inputs_sha256.as_str())
+    {
+        return not_needed;
+    }
+    let Some(dep_entries) = complete_install_entries(project_root, wt.ecosystem) else {
+        return not_needed;
+    };
+    if !verify_lockless_install(project_root, wt.ecosystem, manifest, proj_pkg_obj) {
+        return not_needed;
+    }
+    let Ok(canonical_project) = tamma_core::paths::canonicalize(project_root) else {
+        return not_needed;
+    };
+    for rel in &dep_entries {
+        let Ok(Some(entry_path)) = resolve_contained_path_no_follow(&canonical_project, rel) else {
+            return not_needed;
+        };
+        if !tree_has_no_escaping_symlinks(&canonical_project, &entry_path, rel) {
+            return not_needed;
+        }
+    }
+    let current_rt = runtime_probe.current_runtime(wt.ecosystem);
+    if current_rt.is_none()
+        || current_rt != runtime_probe.checkout_runtime(project_root, wt.ecosystem)
+    {
+        return not_needed;
+    }
+    MatchEvaluation::Matched(SharePlan {
+        ecosystem: wt.ecosystem,
+        lockfile_rel: None,
+        lockfile_sha256: None,
         inputs_sha256,
         dep_entries,
         project_root: canonical_project,
@@ -3512,8 +3853,8 @@ pub fn execute_share(
             action_level: Some(DepsAction::Share.level()),
             script_packages: 0,
             project_config_escalation: false,
-            lockfile_rel: Some(plan.lockfile_rel.clone()),
-            lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+            lockfile_rel: plan.lockfile_rel.clone(),
+            lockfile_sha256: plan.lockfile_sha256.clone(),
             inputs_sha256: Some(plan.inputs_sha256.clone()),
             plan_digest: None,
             planned_argv: Vec::new(),
@@ -3586,8 +3927,8 @@ pub fn execute_share(
             action_level: Some(DepsAction::Share.level()),
             script_packages: 0,
             project_config_escalation: false,
-            lockfile_rel: Some(plan.lockfile_rel.clone()),
-            lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+            lockfile_rel: plan.lockfile_rel.clone(),
+            lockfile_sha256: plan.lockfile_sha256.clone(),
             inputs_sha256: Some(plan.inputs_sha256.clone()),
             plan_digest: None,
             planned_argv: Vec::new(),
@@ -3631,8 +3972,8 @@ pub fn execute_share(
         action_level: Some(DepsAction::Share.level()),
         script_packages: 0,
         project_config_escalation: false,
-        lockfile_rel: Some(plan.lockfile_rel.clone()),
-        lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+        lockfile_rel: plan.lockfile_rel.clone(),
+        lockfile_sha256: plan.lockfile_sha256.clone(),
         inputs_sha256: Some(plan.inputs_sha256.clone()),
         plan_digest: None,
         planned_argv: Vec::new(),
@@ -4319,6 +4660,11 @@ pub fn compute_inputs_sha256(
         | Ecosystem::YarnClassic
         | Ecosystem::YarnBerry
         | Ecosystem::Bun => {
+            // In lockless mode, fail closed if any JS lockfile filename appears (including a
+            // symlink or non-regular file) so `recheck_deps` drops the shared `node_modules`.
+            if lockfile_rel.is_none() && has_any_js_lockfile_entry(worktree_path) {
+                return None;
+            }
             files.extend_from_slice(&[
                 ".npmrc",
                 ".yarnrc",

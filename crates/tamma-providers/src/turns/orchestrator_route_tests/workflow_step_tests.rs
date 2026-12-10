@@ -351,3 +351,336 @@ fn what_a_workflow_step_may_do_still_runs() {
     }
     assert_eq!(run.approvals_requested(), 0);
 }
+
+/// Tabby i13t: the coding step's `npm install wrangler` (deps.add, 85, above the dial 75) was
+/// refused by rule in 59 ms, with no model asked. The Orchestrator now decides it with its
+/// model: a refusal carries the model's guidance to the agent; an escalation holds the step
+/// (it reports the blocker, the Orchestrator asks the person in the main chat). Either way no
+/// card is shown and the model was asked once.
+#[test]
+fn a_held_step_ask_is_decided_by_the_orchestrators_model() {
+    const GUIDANCE: &str =
+        "Use the wrangler already in node_modules/.bin; do not install packages.";
+    for (reply, answer, outcome) in [
+        (
+            format!(r#"{{"decision":"deny","guidance":"{GUIDANCE}"}}"#),
+            "guard_triaged",
+            "denied",
+        ),
+        (
+            r#"{"decision":"escalate","reason":"The request needs wrangler to run deploy:local."}"#
+                .to_owned(),
+            "step_held",
+            "escalated",
+        ),
+    ] {
+        let run = Run::new();
+        let judge = FakeJudge::new(&reply);
+        run.judged_by(judge.clone(), Duration::from_secs(5));
+        let (turn, exec) = run.workflow_step("wf-deps", "implement", true, true);
+        let install = bash(
+            "install",
+            "npm install --no-save --no-package-lock --ignore-scripts wrangler",
+        );
+        let ApprovalDecision::Deny { reason } = exec.decide(&install) else {
+            panic!("{answer}: the install ran");
+        };
+        assert_eq!(judge.calls(), 1, "{answer}");
+        assert!(turn.lock().pending.is_empty(), "{answer}");
+        assert_eq!(run.approvals_requested(), 0, "{answer}");
+        let a = run.audits().pop().unwrap();
+        assert_eq!(a["decider"], "orchestrator", "{a}");
+        assert_eq!(a["routing"]["answer"], answer, "{a}");
+        assert_eq!(a["routing"]["judge"]["outcome"], outcome, "{a}");
+        if answer == "guard_triaged" {
+            assert!(reason.contains(GUIDANCE), "{reason}");
+        } else {
+            assert_eq!(reason, STEP_HELD_REFUSAL);
+        }
+    }
+}
+
+/// A counting in-memory `ApprovalMemorySource` used to verify both person-remembered precedence
+/// and that automatic workflow-step approvals never touch the memory store on the hot path.
+#[derive(Debug)]
+struct CountingMemory {
+    rows: Mutex<
+        Vec<(
+            String,
+            tamma_decide::approval_memory::MemorySource,
+            tamma_decide::approval_memory::MemoryDecision,
+        )>,
+    >,
+    lookups: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingMemory {
+    fn new(
+        rows: Vec<(
+            String,
+            tamma_decide::approval_memory::MemorySource,
+            tamma_decide::approval_memory::MemoryDecision,
+        )>,
+    ) -> Self {
+        Self {
+            rows: Mutex::new(rows),
+            lookups: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn lookups(&self) -> usize {
+        self.lookups.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl tamma_decide::approval_memory::ApprovalMemorySource for CountingMemory {
+    fn lookup(
+        &self,
+        key: &str,
+        sources: &[tamma_decide::approval_memory::MemorySource],
+    ) -> Option<tamma_decide::approval_memory::Remembered> {
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rows = self.rows.lock().unwrap();
+        let (k, source, decision) = rows
+            .iter()
+            .find(|(k, s, _)| k == key && sources.contains(s))?
+            .clone();
+        Some(tamma_decide::approval_memory::Remembered {
+            entry_id: format!("mem-{k}"),
+            source,
+            decision,
+        })
+    }
+
+    fn remember(&self, _: &tamma_decide::approval_memory::NewMemory) -> Option<String> {
+        None
+    }
+}
+
+impl Run {
+    fn workflow_step_with_memory(
+        &self,
+        workflow: &str,
+        stage: &str,
+        edits: bool,
+        dial: u8,
+        memory: tamma_decide::approval_memory::ApprovalMemory,
+    ) -> (Arc<LiveTurn>, TurnExecutionContext) {
+        let mut spec = serde_json::from_value::<TurnStartSpec>(json!({
+            "workflow_id": workflow, "project_id": "proj", "input": "step",
+        }))
+        .unwrap()
+        .turn_spec();
+        spec.role = Some("implementer".into());
+        spec.stage_id = Some(stage.into());
+        spec.phase = Some(stage.into());
+        spec.cwd = Some(self.root.path().to_path_buf());
+        spec.approval_policy = crate::approvals::ReadPolicy {
+            dial,
+            worktree_edits: edits,
+            scratch_dir: Some(self.scratch.path().to_path_buf()),
+            workflow_step: true,
+            memory,
+            ..Default::default()
+        };
+        let (turn, exec) = self
+            .registry
+            .register(
+                self.engine.clone(),
+                &spec,
+                Some(&format!("{workflow}:{stage}")),
+                true,
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .unwrap();
+        turn.sandbox.arm_for_tests();
+        (turn, exec)
+    }
+}
+
+/// The person's remembered answer ("Always allow" or "Always deny") takes precedence over
+/// triaging a held workflow-step ask: the Orchestrator's model is not called (`calls() == 0`)
+/// and the person's remembered decision stands.
+#[test]
+fn person_remembered_answer_skips_model_and_wins_on_held_step_ask() {
+    use tamma_decide::approval_memory::{ApprovalMemory, MemoryDecision, MemorySource};
+    let req = bash("mkdir-mem", "mkdir -p build");
+    for (mem_decision, expect_allow) in
+        [(MemoryDecision::Allow, true), (MemoryDecision::Deny, false)]
+    {
+        let run = Run::new();
+        let policy = crate::approvals::ReadPolicy {
+            dial: 20,
+            worktree_edits: true,
+            sandbox_verified: true,
+            scratch_dir: Some(run.scratch.path().to_path_buf()),
+            workflow_step: true,
+            ..Default::default()
+        };
+        let classified = policy.classify("proj", "wf-mem", Some(run.root.path()), &req);
+        let key = policy
+            .memory_key(Some(run.root.path()), &req, &classified.request)
+            .expect("rememberable mkdir key");
+        let store = Arc::new(CountingMemory::new(vec![(
+            key.key.clone(),
+            MemorySource::Person,
+            mem_decision,
+        )]));
+        let judge = FakeJudge::new(r#"{"decision":"deny","guidance":"Do not create dirs."}"#);
+        run.judged_by(judge.clone(), Duration::from_secs(5));
+        let (turn, exec) = run.workflow_step_with_memory(
+            "wf-mem",
+            "implement",
+            true,
+            20,
+            ApprovalMemory::new(Some(store)),
+        );
+        let decision = exec.decide(&req);
+        assert_eq!(judge.calls(), 0, "remembered answer must skip the model");
+        assert_eq!(decision.is_allow(), expect_allow, "{decision:?}");
+        assert!(turn.lock().pending.is_empty());
+        assert_eq!(run.approvals_requested(), 0);
+    }
+}
+
+/// Automatic workflow-step approvals (e.g. `ReadOnlyStep`) never query SQLite approval memory on
+/// the hot path.
+#[test]
+fn automatic_workflow_step_approvals_do_not_query_person_memory() {
+    use tamma_decide::approval_memory::ApprovalMemory;
+    let run = Run::new();
+    let store = Arc::new(CountingMemory::new(Vec::new()));
+    let (_, exec) = run.workflow_step_with_memory(
+        "wf-hotpath",
+        "research",
+        false,
+        75,
+        ApprovalMemory::new(Some(store.clone())),
+    );
+    let decision = exec.decide(&bash("run-test", "npm run test"));
+    assert_eq!(decision, ApprovalDecision::AllowOnce);
+    assert_eq!(
+        store.lookups(),
+        0,
+        "automatic ReadOnlyStep approval must not query person memory"
+    );
+}
+
+/// The triage model physically cannot allow a held workflow-step ask: `{"decision":"allow"}`
+/// and malformed JSON both fail closed to `step_held`, and no judge attached fails closed too.
+#[test]
+fn held_step_triage_cannot_allow_and_fails_closed_without_judge_or_on_bad_reply() {
+    let install = bash(
+        "install-bad",
+        "npm install --no-save --no-package-lock --ignore-scripts wrangler",
+    );
+    for (reply, expected_outcome) in [
+        (r#"{"decision":"allow"}"#, "unreadable"),
+        ("not json at all", "unreadable"),
+    ] {
+        let run = Run::new();
+        let judge = FakeJudge::new(reply);
+        run.judged_by(judge.clone(), Duration::from_secs(5));
+        let (turn, exec) = run.workflow_step("wf-bad-reply", "implement", true, true);
+        assert_eq!(
+            exec.decide(&install),
+            ApprovalDecision::deny(STEP_HELD_REFUSAL)
+        );
+        assert_eq!(judge.calls(), 1);
+        assert!(turn.lock().pending.is_empty());
+        assert_eq!(run.approvals_requested(), 0);
+        let a = run.audits().pop().unwrap();
+        assert_eq!(a["routing"]["answer"], "step_held", "{a}");
+        assert_eq!(a["routing"]["judge"]["outcome"], expected_outcome, "{a}");
+    }
+    // No judge attached: fails closed to step_held with `unavailable`.
+    let run = Run::new();
+    let (turn, exec) = run.workflow_step("wf-no-judge", "implement", true, true);
+    assert_eq!(
+        exec.decide(&install),
+        ApprovalDecision::deny(STEP_HELD_REFUSAL)
+    );
+    assert!(turn.lock().pending.is_empty());
+    assert_eq!(run.approvals_requested(), 0);
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["routing"]["answer"], "step_held", "{a}");
+    assert_eq!(a["routing"]["judge"]["outcome"], "unavailable", "{a}");
+}
+
+/// Input that is too large or carries bidi/secret patterns is withheld before calling the model
+/// (`judge.calls() == 0`) and fails closed to `step_held`.
+#[test]
+fn held_step_triage_withholds_oversized_or_unsafe_input_before_calling_model() {
+    let big = format!("npm install {}", "a".repeat(20_000));
+    let bidi = "npm install foo\u{202E}bar";
+    let secret = format!("npm install {}{}", "ghp_", "0".repeat(36));
+    for (id, cmd, expected) in [
+        ("big", big.as_str(), "too_large"),
+        ("bidi", bidi, "withheld"),
+        ("secret", secret.as_str(), "withheld"),
+    ] {
+        let run = Run::new();
+        let judge = FakeJudge::new(r#"{"decision":"deny","guidance":"Nope."}"#);
+        run.judged_by(judge.clone(), Duration::from_secs(5));
+        let (_, exec) = run.workflow_step("wf-withhold", "implement", true, true);
+        assert_eq!(
+            exec.decide(&bash(id, cmd)),
+            ApprovalDecision::deny(STEP_HELD_REFUSAL)
+        );
+        assert_eq!(judge.calls(), 0, "{id} must not reach the model");
+        let a = run.audits().pop().unwrap();
+        assert_eq!(a["routing"]["answer"], "step_held", "{a}");
+        assert_eq!(a["routing"]["judge"]["outcome"], expected, "{a}");
+    }
+}
+
+/// An ask already judged by the Orchestrator's model (e.g. an unclear call that escalated or
+/// timed out) is never sent to the model a second time in the workflow-step hold block.
+#[test]
+fn an_already_judged_workflow_step_ask_is_never_asked_twice() {
+    let run = Run::new();
+    let judge = FakeJudge::new(ESCALATING);
+    run.judged_by(judge.clone(), Duration::from_secs(5));
+    let (turn, exec) = run.workflow_step("wf-once", "implement", true, true);
+    assert_eq!(
+        exec.decide(&bash("once", UNKNOWN_PROGRAM)),
+        ApprovalDecision::deny(STEP_HELD_REFUSAL)
+    );
+    assert_eq!(judge.calls(), 1, "model must be called only once");
+    assert!(turn.lock().pending.is_empty());
+    assert_eq!(run.approvals_requested(), 0);
+    let a = run.audits().pop().unwrap();
+    assert_eq!(a["routing"]["answer"], "step_held", "{a}");
+}
+
+/// Cancelling a turn while the step triage model is running cancels the judge and fails closed.
+#[test]
+fn cancelling_turn_during_step_triage_fails_closed() {
+    let run = Run::new();
+    let (judge, release) = FakeJudge::held(r#"{"decision":"deny","guidance":"Nope."}"#);
+    run.judged_by(judge.clone(), Duration::from_secs(5));
+    let (turn, exec) = run.workflow_step("wf-cancel", "implement", true, true);
+    let control = turn.control.clone();
+    let judge_watcher = judge.clone();
+    let cancel_thread = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while judge_watcher.calls() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        control.cancel();
+    });
+    let install = bash(
+        "install-cancel",
+        "npm install --no-save --no-package-lock --ignore-scripts wrangler",
+    );
+    let decision = exec.decide(&install);
+    cancel_thread.join().unwrap();
+    drop(release);
+    assert_eq!(decision, ApprovalDecision::deny(STEP_HELD_REFUSAL));
+    assert_eq!(judge.calls(), 1);
+    assert!(turn.lock().pending.is_empty());
+    assert_eq!(run.approvals_requested(), 0);
+}
