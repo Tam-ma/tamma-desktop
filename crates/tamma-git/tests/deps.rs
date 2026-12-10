@@ -629,6 +629,275 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
     }
 }
 
+/// Tabby (benchmark i12t/i13t): a `package.json` with no lockfile and no dependencies, whose
+/// checkout holds a complete npm install (`wrangler`, which `npm run deploy:local` runs). The
+/// run's worktree shares that install instead of starting with no `node_modules`; a worktree
+/// whose manifest differs, or a checkout with no complete install, still gets nothing.
+#[test]
+fn a_lockless_project_with_a_complete_install_shares_it_into_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    init_repo(&repo);
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"tabby","scripts":{"deploy:local":"wrangler dev --local"}}"#,
+    )
+    .unwrap();
+    commit_all(&repo, "init");
+    let open = |dir: &str| {
+        let ws = Workspace::open(WorkspaceConfig::new(base.join(dir))).unwrap();
+        ws.set_deps_hooks(DepsHooks {
+            runtime_probe: FakeRuntimeProbe::matching(),
+            share_backend: FakeShareBackend::no_cow(),
+            policy_allows: None,
+            sandbox_write_confined: false,
+        });
+        ws
+    };
+    let create = |ws: &Workspace, wf: &str| {
+        ws.create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: wf.into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap()
+    };
+
+    // No install in the checkout: nothing to share, the lockless outcome as before.
+    let bare = create(&open("home-bare/worktrees"), "wf-bare");
+    let deps = bare.deps.as_ref().unwrap();
+    assert_eq!(deps.mode, DepsMode::None);
+    assert_eq!(deps.outcome, DepsOutcome::NotNeeded);
+    assert!(!bare.worktree_path.join("node_modules").exists());
+
+    // A complete install (npm's marker present): shared, at deps.share (10).
+    std::fs::create_dir_all(repo.join("node_modules/.bin")).unwrap();
+    std::fs::create_dir_all(repo.join("node_modules/wrangler")).unwrap();
+    std::fs::write(
+        repo.join("node_modules/.package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"node_modules/wrangler":{"version":"4.0.0"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("node_modules/wrangler/package.json"),
+        r#"{"name":"wrangler","version":"4.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("node_modules/.bin/wrangler"), "#!/bin/sh\n").unwrap();
+    let ws = open("home-shared/worktrees");
+    let shared = create(&ws, "wf-shared");
+    let deps = shared.deps.as_ref().unwrap();
+    assert_eq!(deps.mode, DepsMode::Cloned);
+    assert_eq!(deps.outcome, DepsOutcome::Ready);
+    assert_eq!(deps.action_id.as_deref(), Some("deps.share"));
+    assert_eq!(deps.lockfile_rel, None);
+    assert!(shared
+        .worktree_path
+        .join("node_modules/.bin/wrangler")
+        .is_file());
+    // Re-checking unchanged inputs keeps the share.
+    assert!(matches!(
+        ws.recheck_deps(&shared.worktree_id).unwrap(),
+        DepsRecheck::Unchanged(_)
+    ));
+
+    // The checkout's manifest no longer matches the worktree's: nothing is shared.
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"tabby","scripts":{"deploy:local":"wrangler dev"}}"#,
+    )
+    .unwrap();
+    let differs = create(&open("home-differs/worktrees"), "wf-differs");
+    assert_eq!(
+        differs.deps.as_ref().unwrap().outcome,
+        DepsOutcome::NotNeeded
+    );
+    assert!(!differs.worktree_path.join("node_modules").exists());
+}
+
+#[test]
+fn lockless_share_rejects_symlinked_lockfile_corrupt_markers_malformed_manifest_and_stale_deps() {
+    let make_ws = |dir: &std::path::Path| {
+        let ws = Workspace::open(WorkspaceConfig::new(dir.to_path_buf())).unwrap();
+        ws.set_deps_hooks(DepsHooks {
+            runtime_probe: FakeRuntimeProbe::matching(),
+            share_backend: FakeShareBackend::no_cow(),
+            policy_allows: None,
+            sandbox_write_confined: false,
+        });
+        ws
+    };
+    let create = |ws: &Workspace, repo: &std::path::Path, wf: &str| {
+        ws.create(&CreateRequest {
+            repo_path: repo.to_path_buf(),
+            workflow_id: wf.into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap()
+    };
+
+    // 1. Corrupt / 0-byte npm marker fails closed.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        commit_all(&repo, "init");
+        std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+        std::fs::write(repo.join("node_modules/.package-lock.json"), "").unwrap();
+        let ws = make_ws(&base.join("wt"));
+        let res = create(&ws, &repo, "wf-empty-marker");
+        assert_eq!(res.deps.as_ref().unwrap().outcome, DepsOutcome::NotNeeded);
+        assert!(!res.worktree_path.join("node_modules").exists());
+    }
+
+    // 2. Malformed package.json fails closed (never silently falls back to npm share).
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(repo.join("package.json"), r#"{"name":"#).unwrap();
+        commit_all(&repo, "init");
+        std::fs::create_dir_all(repo.join("node_modules/wrangler")).unwrap();
+        std::fs::write(
+            repo.join("node_modules/.package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"node_modules/wrangler":{"version":"4.0.0"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("node_modules/wrangler/package.json"),
+            r#"{"name":"wrangler","version":"4.0.0"}"#,
+        )
+        .unwrap();
+        let ws = make_ws(&base.join("wt"));
+        let res = create(&ws, &repo, "wf-bad-json");
+        assert_eq!(res.deps.as_ref().unwrap().mode, DepsMode::None);
+        assert_eq!(res.deps.as_ref().unwrap().outcome, DepsOutcome::NoLockfile);
+        assert!(!res.worktree_path.join("node_modules").exists());
+    }
+
+    // 3. Declared dependency missing from node_modules or traversal package name fails closed.
+    for pkg_json in [
+        r#"{"name":"app","dependencies":{"zod":"^3.0.0"}}"#,
+        r#"{"name":"app","devDependencies":{"../escape":"1.0.0"}}"#,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(repo.join("package.json"), pkg_json).unwrap();
+        commit_all(&repo, "init");
+        std::fs::create_dir_all(repo.join("node_modules/wrangler")).unwrap();
+        std::fs::write(
+            repo.join("node_modules/.package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"node_modules/wrangler":{"version":"4.0.0"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("node_modules/wrangler/package.json"),
+            r#"{"name":"wrangler","version":"4.0.0"}"#,
+        )
+        .unwrap();
+        let ws = make_ws(&base.join("wt"));
+        let res = create(&ws, &repo, "wf-missing-dep");
+        assert_eq!(
+            res.deps.as_ref().unwrap().mode,
+            DepsMode::None,
+            "{pkg_json}"
+        );
+        assert_eq!(
+            res.deps.as_ref().unwrap().outcome,
+            DepsOutcome::NoLockfile,
+            "{pkg_json}"
+        );
+        assert!(!res.worktree_path.join("node_modules").exists());
+    }
+
+    // 4. Pnpm with non-empty pendingBuilds fails closed.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"app","packageManager":"pnpm@9.0.0"}"#,
+        )
+        .unwrap();
+        commit_all(&repo, "init");
+        std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+        std::fs::write(
+            repo.join("node_modules/.modules.yaml"),
+            "pendingBuilds:\n  - /esbuild@0.20.0\n",
+        )
+        .unwrap();
+        let ws = make_ws(&base.join("wt"));
+        let res = create(&ws, &repo, "wf-pnpm-pending");
+        assert_eq!(res.deps.as_ref().unwrap().outcome, DepsOutcome::NotNeeded);
+        assert!(!res.worktree_path.join("node_modules").exists());
+    }
+
+    // 5. Symlinked lockfile in project_root or dropped mid-run in worktree fails closed (Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let outside = base.join("outside-lock.json");
+        std::fs::write(&outside, r#"{"lockfileVersion":3,"packages":{}}"#).unwrap();
+        let repo = base.join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        commit_all(&repo, "init");
+        std::fs::create_dir_all(repo.join("node_modules/wrangler")).unwrap();
+        std::fs::write(
+            repo.join("node_modules/.package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"node_modules/wrangler":{"version":"4.0.0"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("node_modules/wrangler/package.json"),
+            r#"{"name":"wrangler","version":"4.0.0"}"#,
+        )
+        .unwrap();
+
+        // Symlinked package-lock.json in project checkout must NOT fall through to lockless share.
+        symlink(&outside, repo.join("package-lock.json")).unwrap();
+        let ws_sym = make_ws(&base.join("wt-sym"));
+        let res_sym = create(&ws_sym, &repo, "wf-sym-lock");
+        assert_eq!(
+            res_sym.deps.as_ref().unwrap().outcome,
+            DepsOutcome::NotNeeded
+        );
+        assert!(!res_sym.worktree_path.join("node_modules").exists());
+        std::fs::remove_file(repo.join("package-lock.json")).unwrap();
+
+        // Mid-run symlinked lockfile dropped into a shared worktree invalidates recheck_deps.
+        let ws_mid = make_ws(&base.join("wt-mid"));
+        let res_mid = create(&ws_mid, &repo, "wf-mid-lock");
+        assert_eq!(res_mid.deps.as_ref().unwrap().outcome, DepsOutcome::Ready);
+        symlink(&outside, res_mid.worktree_path.join("package-lock.json")).unwrap();
+        assert!(matches!(
+            ws_mid.recheck_deps(&res_mid.worktree_id).unwrap(),
+            DepsRecheck::Changed { .. }
+        ));
+        assert!(!res_mid.worktree_path.join("node_modules").exists());
+    }
+}
+
 #[test]
 fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1238,8 +1507,8 @@ fn symlink_ancestor_escape_fails_closed_during_provisioning_and_cleanup() {
 
     let yarn_plan = tamma_git::SharePlan {
         ecosystem: Ecosystem::YarnBerry,
-        lockfile_rel: "yarn.lock".into(),
-        lockfile_sha256: "deadbeef".into(),
+        lockfile_rel: Some("yarn.lock".into()),
+        lockfile_sha256: Some("deadbeef".into()),
         inputs_sha256: "cafebabe".into(),
         dep_entries: vec![".yarn/install-state.gz".into()],
         project_root: project.clone(),
@@ -1254,8 +1523,8 @@ fn symlink_ancestor_escape_fails_closed_during_provisioning_and_cleanup() {
 
     let bundler_plan = tamma_git::SharePlan {
         ecosystem: Ecosystem::Bundler,
-        lockfile_rel: "Gemfile.lock".into(),
-        lockfile_sha256: "deadbeef".into(),
+        lockfile_rel: Some("Gemfile.lock".into()),
+        lockfile_sha256: Some("deadbeef".into()),
         inputs_sha256: "cafebabe".into(),
         dep_entries: vec!["vendor/bundle".into()],
         project_root: project.clone(),
@@ -1481,8 +1750,8 @@ fn cow_clone_rejects_absolute_symlinks_pointing_back_into_project_root() {
     // Even calling `execute_share` directly MUST fail closed on an absolute symlink in source.
     let plan = tamma_git::SharePlan {
         ecosystem: Ecosystem::Npm,
-        lockfile_rel: "package-lock.json".into(),
-        lockfile_sha256: "abc".into(),
+        lockfile_rel: Some("package-lock.json".into()),
+        lockfile_sha256: Some("abc".into()),
         inputs_sha256: "def".into(),
         dep_entries: vec!["node_modules".into()],
         project_root: repo.clone(),
@@ -2849,8 +3118,8 @@ fn private_copy_post_check_and_venv_python_symlink_hardening() {
     // 1. Private-copy fallback MUST run post-copy destination symlink verification and clean up!
     let plan = tamma_git::SharePlan {
         ecosystem: Ecosystem::Npm,
-        lockfile_rel: "package-lock.json".into(),
-        lockfile_sha256: "abc".into(),
+        lockfile_rel: Some("package-lock.json".into()),
+        lockfile_sha256: Some("abc".into()),
         inputs_sha256: "def".into(),
         dep_entries: vec!["node_modules".into()],
         project_root: repo.clone(),

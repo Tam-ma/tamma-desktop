@@ -6471,10 +6471,13 @@ impl Workflows {
             ));
         }
         // What the person asked for, item by item: every later step delivers each one.
-        if let Some(line) = self
-            .read(|c| crate::asked::load(c, &wf.workflow_id))?
-            .and_then(|l| l.brief())
-        {
+        if let Some(line) = self.read(|c| {
+            let Some(ledger) = crate::asked::load(c, &wf.workflow_id)? else {
+                return Ok(None);
+            };
+            let requirements = crate::requirements::driver::approved_document(c, wf)?;
+            Ok(ledger.brief_with(requirements.as_deref()))
+        })? {
             answers.push(line);
             manifest.push((InputKind::Request, format!("asked:{}", wf.workflow_id)));
         }
@@ -9691,6 +9694,10 @@ impl Workflows {
                     .into_iter()
                     .flatten()
                     .any(|r| r["state"] != "passed" && r["state"] != "needs_confirmation"),
+                // Gridcalc run 10: when every open exact-string proof is `input_also_holds`,
+                // another auto-fix round cannot satisfy mutation testing; escalate once to the
+                // person instead of looping.
+                "exact_strings" => exact_strings_is_fixable(&result.local),
                 _ => true,
             }
         };
@@ -10699,4 +10706,33 @@ mod tests {
         assert_eq!(stage_title("visual_verify"), "Check app screens");
         assert_eq!(stage_title("diff_review"), "Review changes");
     }
+
+    #[test]
+    fn exact_strings_is_fixable_skips_auto_fix_when_only_input_also_holds_remains() {
+        assert!(!exact_strings_is_fixable(&json!({
+            "exact_proofs": [
+                {"exact": "=B2*C2", "verdict": "proven"},
+                {"exact": "=B4*C4", "verdict": "input_also_holds"}
+            ]
+        })));
+        assert!(exact_strings_is_fixable(&json!({
+            "exact_proofs": [
+                {"exact": "=B4*C4", "verdict": "input_also_holds"},
+                {"exact": "Total", "verdict": "not_found"}
+            ]
+        })));
+        assert!(exact_strings_is_fixable(&json!({})));
+    }
+}
+
+/// Whether a failed `exact_strings` pre-merge check should trigger an automatic fixing round.
+/// Returns `false` when every un-proven proof has verdict `input_also_holds` (so the run
+/// escalates once to the person instead of looping).
+fn exact_strings_is_fixable(local: &Value) -> bool {
+    let proofs = local["exact_proofs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let open: Vec<&Value> = proofs.iter().filter(|p| p["verdict"] != "proven").collect();
+    open.is_empty() || open.iter().any(|p| p["verdict"] != "input_also_holds")
 }
