@@ -211,6 +211,8 @@ fn devrun_turns_receive_matrix_env_facts_outside_flow_step_definitions() {
             test_command: Some(vec!["cargo".into(), "test".into()]),
             lint_command: None,
             base_oid: None,
+            single_session: false,
+            direct_fix_reason: None,
         })
         .unwrap();
     let _ = wf.drive(&run_id);

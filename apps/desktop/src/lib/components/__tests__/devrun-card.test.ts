@@ -405,4 +405,60 @@ describe("DevRunCard", () => {
     expect(screen.getByTestId("devrun-answer")).toBeEnabled();
     expect(screen.getAllByTestId("devrun-choice").every((b) => !(b as HTMLButtonElement).disabled)).toBe(true);
   });
+
+  it("keeps the 2-stage one-session pill bar during verify and after completion", async () => {
+    const base = {
+      run_id: "cod-single",
+      kind: "coding",
+      engine: "local",
+      project_id: "p",
+      thread_id: "t",
+      status: "active",
+      stage: "tdd",
+      round: 1,
+      waiting_for: "step",
+      waiting_for_you: false,
+      wait: null,
+      summary: {
+        single_session: true,
+        tests_written: 2,
+        tests_failed: 2,
+        tests_passed: true,
+        tests_ran: true,
+        checks: [],
+        debug_runs: [],
+        debug_rounds: 0,
+      },
+      started_at_ms: 1,
+      updated_at_ms: 2,
+    };
+    serve(() => ({ ...base, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+
+    const { rerender } = render(DevRunCard, { props: { run: normalizeRun(base)! } });
+    expect(screen.getAllByTestId("devrun-stage").map((el) => el.dataset["stage"])).toEqual(["tdd", "verify"]);
+
+    await rerender({ run: normalizeRun({ ...base, stage: "verify" })! });
+    expect(screen.getAllByTestId("devrun-stage").map((el) => el.dataset["stage"])).toEqual(["tdd", "verify"]);
+
+    await rerender({ run: normalizeRun({ ...base, status: "completed", stage: "verify" })! });
+    expect(screen.getAllByTestId("devrun-stage").map((el) => el.dataset["stage"])).toEqual(["tdd", "verify"]);
+
+    // After fallback (`single_session: false`) it switches back to the 7-stage bar.
+    await rerender({
+      run: normalizeRun({
+        ...base,
+        stage: "red",
+        summary: { ...base.summary, single_session: false },
+      })!,
+    });
+    expect(screen.getAllByTestId("devrun-stage").map((el) => el.dataset["stage"])).toEqual([
+      "design",
+      "red",
+      "green",
+      "red_review",
+      "refactor",
+      "verify",
+      "self_review",
+    ]);
+  });
 });
