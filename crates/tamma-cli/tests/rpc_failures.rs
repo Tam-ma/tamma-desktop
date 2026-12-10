@@ -198,6 +198,7 @@ async fn inbox_retains_one_authoritative_live_task_and_accepts_legacy_response_s
     let (code,text) = scripted::run(&["--json","inbox","--state","all"], vec![
         ok("events.subscribe",snapshot(&[table("tasks_inbox","task-1",json!({"title":"old"}))])),
         ok("task.inbox",json!({"tasks":[{"task_id":"task-1","title":"authoritative","state":"resolved","response":"accept"}]})),
+        ok("events.replay",page(&[])),
     ]).await;
     assert_eq!(code, 0);
     let data: Value = serde_json::from_str(&text).unwrap();
