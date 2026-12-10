@@ -1830,7 +1830,6 @@ fn a_saved_reply_to_tamma_stays_one_until_another_message_reaches_tamma() {
         "",
         vec![ask("Which test command should the checks run?")],
     );
-    tamma_says(&h, "", vec![]);
     person_says(&wf, "Let people export invoices");
     model.push("assess", vague());
     let (_, run) = start(&wf, "Let people export invoices");
@@ -1949,7 +1948,6 @@ fn a_message_not_from_the_person_neither_answers_the_run_nor_closes_tammas_quest
         "",
         vec![ask("Which test command should the checks run?")],
     );
-    tamma_says(&h, "", vec![]);
     person_says(&wf, "Let people export invoices");
     // With no run open, someone else's message is a Tamma turn as usual, but no reply to the
     // question Tamma asked the person.
