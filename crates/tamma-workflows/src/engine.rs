@@ -8431,7 +8431,7 @@ impl Workflows {
             ),
             findings
         );
-        let req = crate::ports::ChatRequest {
+        let mut req = crate::ports::ChatRequest {
             message_id: format!("{}:{round_id}:fix-size", wf.workflow_id),
             project_id: wf.project_id.clone(),
             cwd: None,
@@ -8446,7 +8446,19 @@ impl Workflows {
             options: None,
             strict_pin: false,
         };
-        let reply = self.cfg.ports.chat.reply(&req);
+        let reply = match self.cfg.ports.chat.reply(&req) {
+            Err(err)
+                if err.reason.as_deref() == Some(tamma_providers::hub::RESTRICTIONS_UNENFORCED) =>
+            {
+                // Drivers without a native tool allowlist (e.g. Codex, ACP) fail closed on
+                // `allowed_tools: Some([])`; retry once without the allowlist constraint (still
+                // no cwd, default policy, and any reply proposing tool calls is ignored below).
+                self.cfg.ports.chat.forget_turn(&req);
+                req.allowed_tools = None;
+                self.cfg.ports.chat.reply(&req)
+            }
+            other => other,
+        };
         self.cfg.ports.chat.forget_turn(&req);
         let answer = reply
             .ok()

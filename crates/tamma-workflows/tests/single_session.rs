@@ -769,6 +769,7 @@ impl ChatModel for AcceptAndComplete {
 #[derive(Debug, Default)]
 struct SizesFix {
     answer: Option<&'static str>,
+    reject_tool_restrictions: bool,
     asked: Mutex<Vec<String>>,
 }
 
@@ -778,6 +779,14 @@ impl ChatModel for SizesFix {
             return AcceptAndComplete.reply(req);
         }
         self.asked.lock().unwrap().push(req.message_id.clone());
+        if self.reject_tool_restrictions && req.allowed_tools.is_some() {
+            return Err(PortError {
+                reason: Some(tamma_providers::hub::RESTRICTIONS_UNENFORCED.into()),
+                retryable: false,
+                message: "driver cannot enforce allowed_tools".into(),
+                ..PortError::fatal("driver cannot enforce allowed_tools")
+            });
+        }
         let Some(fix) = self.answer else {
             return AcceptAndComplete.reply(req);
         };
@@ -1845,6 +1854,83 @@ fn a_fix_round_the_orchestrator_sizes_small_fixes_directly() {
     assert_eq!(view["summary"]["single_session"], true, "{view}");
     assert_eq!(view["summary"]["skipped_stages"], json!(["design", "red"]));
     assert_eq!(view["summary"]["sendback_reason"], json!("check_fix"));
+}
+
+/// Drivers without native tool allowlists (Codex, ACP) fail closed on `allowed_tools: Some([])`
+/// with `provider_turn.restrictions_unenforced`. `size_check_fix` retries once without the
+/// allowlist constraint so small fix rounds still run directly instead of falling back to the
+/// full 5-stage loop.
+#[test]
+fn a_fix_round_retries_sizing_without_tool_allowlist_when_driver_cannot_enforce_it() {
+    let chat = Arc::new(SizesFix {
+        answer: Some("direct"),
+        reject_tool_restrictions: true,
+        ..Default::default()
+    });
+    let (h, repo, agent, runner, wf) = setup_completable_with(chat.clone());
+
+    let runner_r0 = runner.clone();
+    agent.push(move |turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        git_commit(root, "test: add failing greet tests");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        git_commit(root, "feat: implement greet");
+        for (code, tail) in [
+            (1, RED2),
+            (0, PASS6),
+            (0, PASS6),
+            (
+                101,
+                "failures:\n    greet_test::greets\n\ntest result: FAILED. 5 passed; 1 failed; 0 ignored",
+            ),
+        ] {
+            runner_r0.push_test_override(CommandOutcome {
+                exit_code: Some(code),
+                timed_out: false,
+                output_tail: tail.into(),
+                full_output: None,
+                report: None,
+            });
+        }
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        assert_eq!(turn.action, "implement-fix");
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\".trim() }\n",
+        )
+        .unwrap();
+        Ok(json!({
+            "status": "succeeded",
+            "checks": json!(coding::DIRECT_FIX_SESSION_CHECKS
+                .iter()
+                .map(|id| json!({"id": id, "status": "done", "evidence": "checked against the project's test run"}))
+                .collect::<Vec<_>>()),
+        }))
+    });
+
+    let wf_id = start_fast_path_workflow(&h, &wf, &repo, "ISSUE-SIZE-RETRY-1");
+    let st = wf.workflow_status(json!({"workflow_id": wf_id})).unwrap();
+    assert_eq!(st["status"], "completed", "{st}");
+    assert_eq!(chat.asked.lock().unwrap().len(), 2);
+
+    let agent_stages: Vec<String> = agent.turns().into_iter().map(|t| t.stage).collect();
+    assert_eq!(agent_stages, vec![coding::SESSION, coding::SESSION]);
 }
 
 /// When `SESSION` red is refused on Turn 1 (e.g. a test passed on base even though the agent
