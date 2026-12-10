@@ -4988,7 +4988,11 @@ impl Workflows {
                         let base = crate::completion::comparison_base(wf, output)
                             .ok_or_else(|| WorkflowError::internal("Missing review base"))?;
                         use crate::inputs::InputKind;
-                        ctx.add_input(InputKind::Diff, &format!("diff:{head}"), format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}."));
+                        ctx.add_input(
+                            InputKind::Diff,
+                            &format!("diff:{head}"),
+                            build_review_diff_input(ws.git(), &cwd, base, head),
+                        );
                         // What Tamma's own test and lint run showed, what the implementer said
                         // it did, and on a re-review the issues it answers.
                         if let Some(checks) = implement_checks(output) {
@@ -10722,6 +10726,79 @@ mod tests {
             ]
         })));
         assert!(exact_strings_is_fixable(&json!({})));
+    }
+
+    #[test]
+    fn format_review_diff_input_inlines_fenced_diff_and_marks_truncation() {
+        let small = " src/app.js | 2 +-\n@@ -1 +1 @@\n-old\n+new\n";
+        let full = format_review_diff_input("base123", "head456", small, 1024);
+        assert!(full.contains("Complete `git diff --stat --patch base123 head456`"));
+        assert!(full.contains("<tamma-diff untrusted=\"true\">"));
+        assert!(full.contains("+new"));
+        assert!(!full.contains("truncated at"));
+
+        let big = "a".repeat(200);
+        let trunc = format_review_diff_input("base123", "head456", &big, 64);
+        assert!(trunc.contains("truncated at 64 bytes"));
+        assert!(trunc.contains("<tamma-diff untrusted=\"true\">"));
+
+        // Non-git / missing cwd falls back cleanly to the command hint.
+        let git = tamma_git::Git::system().expect("git");
+        let missing = std::path::Path::new("/nonexistent-tamma-review-diff-path");
+        let fallback = build_review_diff_input(&git, missing, "base123", "head456");
+        assert_eq!(
+            fallback,
+            "Review the exact commit head456 against base base123. Inspect git diff base123 head456."
+        );
+    }
+}
+
+/// Builds the `InputKind::Diff` payload for `diff_review`, inlining the bounded unified git diff
+/// directly from `cwd` so the reviewer can inspect normal-sized changes in a single turn without
+/// sequential shell/file-read round trips. Falls back cleanly to the command hint when `git diff`
+/// is unavailable or empty (for example in synthetic unit-test workspaces).
+fn build_review_diff_input(
+    git: &tamma_git::Git,
+    cwd: &std::path::Path,
+    base: &str,
+    head: &str,
+) -> String {
+    const DIFF_INLINE_MAX: usize = 48 * 1024;
+    if let Ok(out) = git
+        .cmd(cwd)
+        .args([
+            "diff",
+            "--stat",
+            "--patch",
+            "--unified=3",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            head,
+        ])
+        .run_allow_fail()
+    {
+        if out.success() {
+            let diff = String::from_utf8_lossy(&out.stdout);
+            if !diff.trim().is_empty() {
+                return format_review_diff_input(base, head, &diff, DIFF_INLINE_MAX);
+            }
+        }
+    }
+    format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}.")
+}
+
+fn format_review_diff_input(base: &str, head: &str, diff: &str, max_bytes: usize) -> String {
+    let fenced_diff = crate::inputs::fenced("tamma-diff", diff, max_bytes);
+    if diff.len() > max_bytes {
+        format!(
+            "Review the exact commit {head} against base {base}. `git diff --stat --patch {base} {head}` truncated at {max_bytes} bytes (inspect any omitted files with `git diff {base} {head} -- <path>`):\n{fenced_diff}"
+        )
+    } else {
+        format!(
+            "Review the exact commit {head} against base {base}. Complete `git diff --stat --patch {base} {head}` (review directly from this diff without running shell commands or reading repo files unless checking unchanged context):\n{fenced_diff}"
+        )
     }
 }
 
