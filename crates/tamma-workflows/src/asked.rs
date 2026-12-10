@@ -1569,6 +1569,7 @@ fn quoted(text: &str, any_shape: bool) -> Vec<String> {
         });
         // A quote wrapped onto the next line is one quote; one that runs on longer is not.
         if (shaped || any_shape)
+            && !is_template(&inner)
             && inner.chars().count() >= 2
             && inner.matches('\n').count() <= 1
             && !out.contains(&inner)
@@ -1578,6 +1579,33 @@ fn quoted(text: &str, any_shape: bool) -> Vec<String> {
         i = end + 1;
     }
     out
+}
+
+/// Whether quoted text is a format with named placeholders ("<CURRENCY> <amount with two
+/// decimals>"), not a string shown as written: no program prints the placeholder itself, so no
+/// test can hold it. A placeholder is `<…>` around a name of letters, digits, spaces, `_` or
+/// `-` that starts with a letter and has a space or `_` or no lower-case letter in it; an HTML
+/// tag (`<b>`, `<br/>`, `<a href="x">`) is not one. Tabby i15t: AC-18's
+/// "<CURRENCY> <amount with two decimals>" failed the exact-strings check twice (26 minutes).
+fn is_template(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('>') else {
+            return false;
+        };
+        let name = &after[..close];
+        let placeholder = name.chars().next().is_some_and(char::is_alphabetic)
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+            && (name.contains([' ', '_']) || !name.chars().any(char::is_lowercase));
+        if placeholder {
+            return true;
+        }
+        rest = &after[close + 1..];
+    }
+    false
 }
 
 /// Quoted text too long to be a string to show: over [`EXACT_MAX`] characters.
@@ -3334,6 +3362,18 @@ mod tests {
 
     /// A longer quoted string is still an exact string; one too long to be a string to show
     /// is named where the person and the completion check see it.
+    /// A quoted format with named placeholders is not an exact string; a quoted HTML tag,
+    /// and a string beside a format in the same text, still are.
+    #[test]
+    fn a_quoted_format_with_placeholders_is_not_an_exact_string() {
+        let text = "Each expense line shows \"<CURRENCY> <amount with two decimals>\" and then \"EUR 10.00 ($10.85)\".";
+        assert_eq!(exact_strings(text), ["EUR 10.00 ($10.85)"]);
+        assert!(exact_strings("Show it as \"<AMOUNT>%\".").is_empty());
+        assert!(exact_strings("Show it as \"<user_name>: 5\".").is_empty());
+        assert_eq!(exact_strings("Wrap it in \"<b>5</b>\"."), ["<b>5</b>"]);
+        assert_eq!(exact_strings("Write \"a < 5 > b\"."), ["a < 5 > b"]);
+    }
+
     #[test]
     fn a_long_quoted_string_is_kept_or_named() {
         let line = "Total: €1,234.56 for 3 people (€411.52 each), paid by card on 2026-01-05 at 14:30 in the Lisbon office, ref #A-77";
