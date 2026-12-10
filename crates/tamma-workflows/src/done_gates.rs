@@ -818,7 +818,10 @@ pub(crate) fn named_run_scripts(texts: &[&str], scripts: &BTreeMap<String, Strin
                 || lower.contains("deploy");
             let long_running = ["start", "dev", "serve", "preview", "watch"]
                 .iter()
-                .any(|p| lower == *p || lower.starts_with(&format!("{p}:")));
+                .any(|p| lower == *p || lower.starts_with(&format!("{p}:")))
+                || scripts
+                    .get(name)
+                    .is_some_and(|body| is_long_running_script_body(body));
             if run_like
                 && !long_running
                 && scripts.contains_key(name)
@@ -829,6 +832,125 @@ pub(crate) fn named_run_scripts(texts: &[&str], scripts: &BTreeMap<String, Strin
         }
     }
     out
+}
+
+/// Whether a `package.json` script body invokes a long-running local server or watch process
+/// (for example `"deploy:local": "wrangler dev --local"`), which never exits 0 on its own and
+/// therefore cannot be verified by the one-shot `run_command` gate.
+fn is_long_running_script_body(body: &str) -> bool {
+    for segment in body.split([';', '&', '|']) {
+        let raw_tokens: Vec<&str> = segment
+            .split_whitespace()
+            .map(|t| t.trim_matches(['"', '\'']))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if raw_tokens.is_empty() {
+            continue;
+        }
+        // Skip leading shell `KEY=VAL` env assignments and `env` / package-runner launchers.
+        let mut idx = 0;
+        while idx < raw_tokens.len() {
+            let tok = raw_tokens[idx];
+            if tok == "env" || (tok.contains('=') && !tok.starts_with('-')) {
+                idx += 1;
+                continue;
+            }
+            let base = tok
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(tok)
+                .to_ascii_lowercase();
+            let base = base
+                .strip_suffix(".cmd")
+                .or_else(|| base.strip_suffix(".exe"))
+                .unwrap_or(&base);
+            if matches!(base, "npx" | "pnpx" | "bunx") {
+                idx += 1;
+                while idx < raw_tokens.len()
+                    && (raw_tokens[idx].starts_with('-') || raw_tokens[idx] == "--")
+                {
+                    idx += 1;
+                }
+                continue;
+            }
+            if matches!(base, "npm" | "pnpm" | "yarn" | "bun")
+                && raw_tokens
+                    .get(idx + 1)
+                    .is_some_and(|next| next.eq_ignore_ascii_case("exec"))
+            {
+                idx += 2;
+                while idx < raw_tokens.len() && raw_tokens[idx] == "--" {
+                    idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let Some(prog_raw) = raw_tokens.get(idx) else {
+            continue;
+        };
+        let prog_lower = prog_raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(prog_raw)
+            .to_ascii_lowercase();
+        let prog = prog_lower
+            .strip_suffix(".cmd")
+            .or_else(|| prog_lower.strip_suffix(".exe"))
+            .unwrap_or(&prog_lower);
+        let rest = &raw_tokens[idx + 1..];
+        let first_positional = rest
+            .iter()
+            .copied()
+            .find(|t| !t.starts_with('-'))
+            .map(str::to_ascii_lowercase);
+        let has_watch_flag = rest
+            .iter()
+            .any(|t| matches!(t.to_ascii_lowercase().as_str(), "--watch" | "--serve"));
+        if has_watch_flag {
+            return true;
+        }
+        let is_server = match prog {
+            "wrangler" => matches!(first_positional.as_deref(), Some("dev")),
+            "next" => matches!(first_positional.as_deref(), Some("dev" | "start")),
+            "vite" => matches!(
+                first_positional.as_deref(),
+                None | Some("dev" | "preview" | "serve")
+            ),
+            "nuxt" | "astro" | "svelte-kit" => {
+                matches!(first_positional.as_deref(), Some("dev" | "preview"))
+            }
+            "remix" => matches!(first_positional.as_deref(), Some("dev")),
+            "gatsby" => matches!(first_positional.as_deref(), Some("develop" | "serve")),
+            "webpack" => matches!(first_positional.as_deref(), Some("serve")),
+            "tsx" => matches!(first_positional.as_deref(), Some("watch")),
+            "flask" => matches!(first_positional.as_deref(), Some("run")),
+            "rails" => matches!(first_positional.as_deref(), Some("s" | "server")),
+            "webpack-dev-server" | "nodemon" | "ts-node-dev" | "http-server" | "live-server"
+            | "json-server" | "serve" | "uvicorn" | "gunicorn" => true,
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                let script_arg = if first_positional.as_deref() == Some("run") {
+                    rest.iter()
+                        .copied()
+                        .filter(|t| !t.starts_with('-'))
+                        .nth(1)
+                        .map(str::to_ascii_lowercase)
+                } else {
+                    first_positional
+                };
+                script_arg.as_deref().is_some_and(|s| {
+                    ["start", "dev", "serve", "preview", "watch"]
+                        .iter()
+                        .any(|p| s == *p || s.starts_with(&format!("{p}:")))
+                })
+            }
+            _ => false,
+        };
+        if is_server {
+            return true;
+        }
+    }
+    false
 }
 
 /// The `package.json` scripts (`name → command text`), empty when there is none.
@@ -2924,6 +3046,29 @@ mod tests {
             .clone()
             .unwrap_err()
             .contains("missing"));
+    }
+
+    #[test]
+    fn named_run_scripts_skips_long_running_server_command_bodies() {
+        let scripts = package_scripts(Some(
+            r#"{
+                "scripts": {
+                    "deploy:local": "wrangler dev --local",
+                    "deploy:dry": "wrangler deploy --dry-run",
+                    "run:local": "NODE_ENV=dev npx vite preview --port 4173",
+                    "smoke": "vite build && node smoke.js",
+                    "run:watch": "node --watch src/server.js",
+                    "e2e:once": "vitest run --watch=false"
+                }
+            }"#,
+        ));
+        assert_eq!(
+            named_run_scripts(
+                &["Check `deploy:local`, `deploy:dry`, `run:local`, `smoke`, `run:watch`, and `e2e:once`."],
+                &scripts
+            ),
+            ["deploy:dry", "smoke", "e2e:once"]
+        );
     }
 
     #[test]
