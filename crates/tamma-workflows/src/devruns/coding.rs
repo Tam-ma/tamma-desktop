@@ -104,15 +104,19 @@ pub const REVISION_LABEL: &str = "tamma:revision";
 pub const SENDBACK_DIFF_REVIEW: &str = "diff_review";
 /// Send-back reason when a person requests a revision on a review / implementation card.
 pub const SENDBACK_PERSON_REVISION: &str = "person_revision";
+/// Send-back reason when the Orchestrator's model judged a done-check fix round (a pre-merge
+/// fix round or a "Not done" repair) small enough to fix directly.
+pub const SENDBACK_CHECK_FIX: &str = "check_fix";
 /// The stages skipped when a send-back coding run fixes directly from `green`.
 pub const DIRECT_FIX_SKIPPED_STAGES: &[&str] = &[DESIGN, RED];
 
-/// Normalises and validates a closed direct-fix send-back reason (`"diff_review"` or
-/// `"person_revision"`). Any other value returns `None` (fails closed to full test-first).
+/// Normalises and validates a closed direct-fix send-back reason (`"diff_review"`,
+/// `"person_revision"` or `"check_fix"`). Any other value returns `None` (fails closed to full test-first).
 pub fn valid_sendback_reason(reason: &str) -> Option<&'static str> {
     match reason.trim() {
         SENDBACK_DIFF_REVIEW => Some(SENDBACK_DIFF_REVIEW),
         SENDBACK_PERSON_REVISION => Some(SENDBACK_PERSON_REVISION),
+        SENDBACK_CHECK_FIX => Some(SENDBACK_CHECK_FIX),
         _ => None,
     }
 }

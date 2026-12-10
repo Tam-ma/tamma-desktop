@@ -764,7 +764,47 @@ impl ChatModel for AcceptAndComplete {
     }
 }
 
+/// The Orchestrator's model: sizes each done-check fix round with `answer` (no readable size
+/// when `None`), recording each round it was asked about; otherwise as [`AcceptAndComplete`].
+#[derive(Debug, Default)]
+struct SizesFix {
+    answer: Option<&'static str>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl ChatModel for SizesFix {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if !req.message_id.ends_with(":fix-size") {
+            return AcceptAndComplete.reply(req);
+        }
+        self.asked.lock().unwrap().push(req.message_id.clone());
+        let Some(fix) = self.answer else {
+            return AcceptAndComplete.reply(req);
+        };
+        assert!(req.prompt.contains("check-tests_on_head"), "{}", req.prompt);
+        Ok(ChatReply {
+            text: json!({"fix": fix, "reason": "One failing test on the change."}).to_string(),
+            tool_calls: vec![],
+            provider_instance_id: Some("orchestrator".into()),
+            models: tamma_workflows::ports::TurnModels::new(None, Some("orc-model"), None),
+            output_tokens: 16,
+        })
+    }
+}
+
 fn setup_completable() -> (
+    Harness,
+    PathBuf,
+    Arc<ActionAgent>,
+    Arc<InspectRunner>,
+    Workflows,
+) {
+    setup_completable_with(Arc::new(AcceptAndComplete))
+}
+
+fn setup_completable_with(
+    chat: Arc<dyn ChatModel>,
+) -> (
     Harness,
     PathBuf,
     Arc<ActionAgent>,
@@ -778,7 +818,7 @@ fn setup_completable() -> (
     let mut cfg = h.config();
     cfg.ports.dev_agent = Some(agent.clone());
     cfg.ports.forge = Arc::new(LocalMergeForge);
-    cfg.ports.chat = Arc::new(AcceptAndComplete);
+    cfg.ports.chat = chat;
     let events = h.events.clone();
     let wf = common::open_after_tutorial(
         cfg,
@@ -1494,13 +1534,14 @@ fn fast_path_diff_review_sendback_runs_direct_fix_session_and_zero_agent_verify(
 }
 
 /// C + F boundary:
-/// Even when `fast_path: true`, `WORKFLOW.RUN.FIXING` (pre-merge failure) and `"Not done"`
-/// (`completion_remediation`) MUST remain completely untouched on full test-first
+/// When the Orchestrator's model gives no size, `WORKFLOW.RUN.FIXING` (pre-merge failure) and
+/// `"Not done"` (`completion_remediation`) stay on full test-first even when `fast_path: true`
 /// (`single_session: false`, `direct_fix_reason: None`, running `design -> red -> green ->
 /// refactor -> verify -> self_review`).
 #[test]
 fn fast_path_run_fixing_and_completion_remediation_stay_full_test_first() {
-    let (h, repo, agent, runner, wf) = setup_completable();
+    let chat = Arc::new(SizesFix::default());
+    let (h, repo, agent, runner, wf) = setup_completable_with(chat.clone());
 
     // Round 0 (`fast_path: true`): single SESSION + deterministic VERIFY, then pre-merge check #1
     // fails tests -> triggers automatic `WORKFLOW.RUN.FIXING` (Round 1).
@@ -1667,6 +1708,12 @@ fn fast_path_run_fixing_and_completion_remediation_stay_full_test_first() {
     coding_runs.sort_by_key(|r| r["started_at_ms"].as_i64().unwrap_or(0));
     assert_eq!(coding_runs.len(), 3, "{coding_runs:?}");
 
+    // The model was asked once per fix round; with no readable size, each stayed full.
+    let asked = chat.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains(":done-check-1:"), "{asked:?}");
+    assert!(asked[1].contains(":completion-repair-"), "{asked:?}");
+
     for (idx, label) in [(1, "RUN.FIXING"), (2, "completion_remediation")] {
         let run_id = coding_runs[idx]["run_id"].as_str().unwrap().to_owned();
         let stages: Vec<String> = h
@@ -1698,6 +1745,106 @@ fn fast_path_run_fixing_and_completion_remediation_stay_full_test_first() {
             "{label}: {view}"
         );
     }
+}
+
+/// The size of a done-check fix round is the Orchestrator's call, made with its model. When
+/// the model answers `direct`, the pre-merge fix round (`WORKFLOW.RUN.FIXING`) skips `design`
+/// and `red`: one direct-fix `SESSION` (send-back reason `check_fix`) and the no-agent `VERIFY`.
+#[test]
+fn a_fix_round_the_orchestrator_sizes_small_fixes_directly() {
+    let chat = Arc::new(SizesFix {
+        answer: Some("direct"),
+        ..Default::default()
+    });
+    let (h, repo, agent, runner, wf) = setup_completable_with(chat.clone());
+
+    // Round 0: the change passes red, green and verify, then fails the pre-merge test run.
+    let runner_r0 = runner.clone();
+    agent.push(move |turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/greet_test.rs"), RED_TEST).unwrap();
+        git_commit(root, "test: add failing greet tests");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        git_commit(root, "feat: implement greet");
+        for (code, tail) in [
+            (1, RED2),
+            (0, PASS6),
+            (0, PASS6),
+            (
+                101,
+                "failures:\n    greet_test::greets\n\ntest result: FAILED. 5 passed; 1 failed; 0 ignored",
+            ),
+        ] {
+            runner_r0.push_test_override(CommandOutcome {
+                exit_code: Some(code),
+                timed_out: false,
+                output_tail: tail.into(),
+                full_output: None,
+                report: None,
+            });
+        }
+        Ok(json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks(coding::SESSION),
+        }))
+    });
+    // Round 1: the fix round the model sized as direct.
+    agent.push(|turn| {
+        assert_eq!(turn.stage, coding::SESSION);
+        assert_eq!(turn.action, "implement-fix");
+        assert!(
+            turn.prompt
+                .contains("direct fix round (skipping `design` and `red`)"),
+            "{}",
+            turn.prompt
+        );
+        let root = turn.cwd.as_ref().unwrap();
+        std::fs::write(
+            root.join("src/greet.rs"),
+            "pub fn greet() -> &'static str { \"hi\".trim() }\n",
+        )
+        .unwrap();
+        Ok(json!({
+            "status": "succeeded",
+            "checks": json!(coding::DIRECT_FIX_SESSION_CHECKS
+                .iter()
+                .map(|id| json!({"id": id, "status": "done", "evidence": "checked against the project's test run"}))
+                .collect::<Vec<_>>()),
+        }))
+    });
+
+    let wf_id = start_fast_path_workflow(&h, &wf, &repo, "ISSUE-SIZE-1");
+    let st = wf.workflow_status(json!({"workflow_id": wf_id})).unwrap();
+    assert_eq!(st["status"], "completed", "{st}");
+    assert!(!h.events_of("WORKFLOW.RUN.FIXING").is_empty());
+
+    assert_eq!(chat.asked.lock().unwrap().len(), 1);
+
+    let agent_stages: Vec<String> = agent.turns().into_iter().map(|t| t.stage).collect();
+    assert_eq!(agent_stages, vec![coding::SESSION, coding::SESSION]);
+    let mut coding_runs: Vec<Value> = wf.devruns_list(json!({"open_only": false})).unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "coding")
+        .cloned()
+        .collect();
+    coding_runs.sort_by_key(|r| r["started_at_ms"].as_i64().unwrap_or(0));
+    assert_eq!(coding_runs.len(), 2, "{coding_runs:?}");
+    let view = wf
+        .devruns_get(json!({"run_id": coding_runs[1]["run_id"]}))
+        .unwrap();
+    assert_eq!(view["summary"]["single_session"], true, "{view}");
+    assert_eq!(view["summary"]["skipped_stages"], json!(["design", "red"]));
+    assert_eq!(view["summary"]["sendback_reason"], json!("check_fix"));
 }
 
 /// When `SESSION` red is refused on Turn 1 (e.g. a test passed on base even though the agent
