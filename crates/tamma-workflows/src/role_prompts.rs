@@ -111,7 +111,10 @@ edit the red tests; if a red test is genuinely wrong, explain why in \
 4. Refactor: clean up the implementation for clarity without changing behaviour, keeping \
 every test green and leaving the red tests untouched.\n\
 5. Self-review (docs and config): update docs and comments where behaviour or usage changed, \
-and verify config or environment changes are documented with safe defaults.\n\
+and verify config or environment changes are documented with safe defaults. Once the project's \
+test suite and linter pass and docs/config are updated, finish promptly — do not launch dev \
+servers (such as `npm start` or `wrangler dev`) for manual loopback smoke checks or reorganize \
+already-passing test helpers.\n\
 \n\
 Do not push or open a pull request, and do not print secrets or environment variables.";
 
@@ -1031,6 +1034,7 @@ mod tests {
         assert!(!prompt.contains("commit A"));
         assert!(prompt.contains("Refactor"));
         assert!(prompt.contains("docs and config"));
+        assert!(prompt.contains("finish promptly"));
         assert_eq!(reply_block_problem(prompt), None);
 
         let composed = devrun_step(Kind::Coding, coding::SESSION, prompt);
