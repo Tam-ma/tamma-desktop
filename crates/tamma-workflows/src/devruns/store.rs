@@ -459,8 +459,24 @@ pub struct Facts {
     pub test_command: Option<Vec<String>>,
     #[serde(default)]
     pub lint_command: Option<Vec<String>>,
+    /// Confirmed build command for deterministic `VERIFY` in one-session mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_command: Option<Vec<String>>,
+    /// Start a local coding run in one-session mode (`SESSION = "tdd"`).
+    #[serde(default)]
+    pub single_session: bool,
+    /// Set when `SESSION` (`"tdd"`) fell back to staged `RED` after its red measurement was
+    /// refused: before staged `RED` runs, Tamma resets the session's non-test production changes
+    /// back to `base_oid` while preserving its test files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_fallback_reset_pending: bool,
     #[serde(default)]
     pub is_bug: bool,
+    /// When set, this coding run skipped `design` and `red` to fix reviewer or person-revision
+    /// send-back findings directly from `green`. Closed code: `"diff_review"` or
+    /// `"person_revision"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_fix_reason: Option<String>,
     /// The commit the run's change is measured against.
     #[serde(default)]
     pub base_oid: Option<String>,
@@ -762,6 +778,41 @@ pub(crate) fn latest_doc(
         .into_iter()
         .rev()
         .find(|d| d.stage == stage && kind.is_none_or(|k| d.kind == k)))
+}
+
+/// The newest document of `stage` from any root coding/debug run of `work_workflow_id`
+/// (excluding debug hand-off children). Used to preserve the earlier coding run's design notes
+/// on a direct-fix send-back round that skips `design`.
+pub(crate) fn latest_work_doc(
+    conn: &Connection,
+    work_workflow_id: &str,
+    stage: &str,
+    kind: Option<&str>,
+) -> Result<Option<LocalDoc>> {
+    Ok(conn
+        .query_row(
+            "SELECT d.stage, d.step_seq, d.kind, d.sha256, d.byte_len, d.body
+             FROM dev_run_docs d
+             JOIN dev_runs r ON r.run_id = d.run_id
+             WHERE r.work_workflow_id = ?1
+               AND r.parent_run_id IS NULL
+               AND d.stage = ?2
+               AND (?3 IS NULL OR d.kind = ?3)
+             ORDER BY d.doc_id DESC
+             LIMIT 1",
+            params![work_workflow_id, stage, kind],
+            |r| {
+                Ok(LocalDoc {
+                    stage: r.get(0)?,
+                    step_seq: r.get(1)?,
+                    kind: r.get(2)?,
+                    sha256: r.get(3)?,
+                    byte_len: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                    body: r.get(5)?,
+                })
+            },
+        )
+        .optional()?)
 }
 
 /// Writes every mutable column of `r`.
