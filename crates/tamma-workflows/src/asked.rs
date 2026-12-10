@@ -229,6 +229,15 @@ impl Ledger {
 
     /// The asked items as a brief for a later step (only the items, given as data).
     pub fn brief(&self) -> Option<String> {
+        self.brief_with(None)
+    }
+
+    /// [`Ledger::brief`], with the approved `requirements` text: its exact strings list every
+    /// string the done gate checks ([`exact_to_show`], which reads the accepted criteria and
+    /// quoted words such as "Currency" too) next to the ones the person gave
+    /// ([`exact_given`]). Tabby i18t: the pre-merge check failed on the "Currency" label, a
+    /// string the coding run was never listed.
+    pub fn brief_with(&self, requirements: Option<&str>) -> Option<String> {
         if self.items.is_empty() {
             return None;
         }
@@ -254,7 +263,13 @@ impl Ledger {
                 None => format!("- {}", i.line()),
             })
             .collect();
-        let exact: Vec<String> = exact_given(self, None)
+        let mut strings = exact_given(self, None);
+        for (e, origin) in exact_to_show(self, requirements) {
+            if !strings.iter().any(|(s, _)| *s == e) {
+                strings.push((e, origin));
+            }
+        }
+        let exact: Vec<String> = strings
             .into_iter()
             .map(|(e, origin)| format!("- {origin}: \"{e}\""))
             .collect();
@@ -3552,6 +3567,31 @@ mod tests {
     /// Gridcalc run 9: AC-16 says A1 "holds a formula that shows text (for example ="Name")".
     /// "Name" is sample data, not text the program shows; no change to the program could prove
     /// it, so the done check failed twice and escalated.
+    /// The coding brief lists every string the done gate checks: the person's shaped strings,
+    /// a quoted word the person asks to show ("Currency"), and a criterion's own strings.
+    /// Tabby i18t: the pre-merge check failed on the "Currency" label, which the brief, listing
+    /// only strings with a digit or a symbol, never named.
+    #[test]
+    fn the_brief_lists_every_string_the_done_gate_checks() {
+        let l = build(&[message(
+            "m1",
+            "Label the select \"Currency\" and show each row as \"€50.00 → $54.25\".",
+        )]);
+        let doc = "## Acceptance criteria\n- AC-7: The page shows the button text \"Save rate\".\n";
+        let checked: Vec<String> = exact_to_show(&l, Some(doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(checked.contains(&"Currency".to_owned()), "{checked:?}");
+        let brief = l.brief_with(Some(doc)).unwrap();
+        for s in &checked {
+            assert!(brief.contains(&format!("\"{s}\"")), "{s} missing:\n{brief}");
+        }
+        assert!(brief.contains("\"€50.00 → $54.25\""));
+        // Without the requirements, the person's own strings are still listed.
+        assert!(l.brief().unwrap().contains("\"€50.00 → $54.25\""));
+    }
+
     #[test]
     fn a_string_given_as_an_example_is_not_a_string_to_show() {
         let doc = "## Acceptance criteria\n- AC-16: Given the selection is A1:B5. A1 holds a formula that shows text (for example =\"Name\") and B1 is blank, and A2:B5 holds a number, when the user sorts, then row 1 counts as a header and stays in place, because the header test uses the values the cells show.\n";
