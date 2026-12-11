@@ -1653,18 +1653,43 @@ fn quoted(text: &str, any_shape: bool) -> Vec<String> {
     out
 }
 
+/// Whether `text` is a wildcard glob pattern (`notify.*`, `/api/*`, `event:*`, `room-*`,
+/// `*.csv`) rather than a literal string a program prints verbatim. Formulas (`=B2*C2`) and
+/// multiplication expressions (`amount * rate`) are not globs.
+fn is_wildcard_glob(text: &str) -> bool {
+    let t = text.trim();
+    if !t.contains('*') || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(ext) = t.strip_prefix("*.") {
+        return !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    }
+    if let Some(stem) = t.strip_suffix('*') {
+        let Some(sep) = stem.bytes().last() else {
+            return false;
+        };
+        if matches!(sep, b'.' | b'/' | b':' | b'_' | b'-') && stem.len() >= 2 {
+            let prev = stem.as_bytes()[stem.len() - 2];
+            return prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-');
+        }
+    }
+    false
+}
+
 /// Whether `text` is a pattern for many strings, not one: an ellipsis ("…" or "...") after a
-/// symbol, a digit, a space or the start holds the place of a value ("€… → $…"). One after a
-/// letter ("Saving…") is part of the text. Tabby i20t: AC-29's "€… → $…" was checked as a
-/// string to show, though no page could ever show it.
+/// symbol, a digit, a space or the start holds the place of a value ("€… → $…"), or a wildcard
+/// glob (`notify.*`, `*.csv`). An ellipsis after a letter ("Saving…") is part of the text.
+/// Tabby i20t: AC-29's "€… → $…" was checked as a string to show, though no page could ever
+/// show it.
 fn is_pattern(text: &str) -> bool {
-    [
-        text.match_indices('…').collect::<Vec<_>>(),
-        text.match_indices("...").collect(),
-    ]
-    .concat()
-    .into_iter()
-    .any(|(at, _)| !text[..at].ends_with(char::is_alphabetic))
+    is_wildcard_glob(text)
+        || [
+            text.match_indices('…').collect::<Vec<_>>(),
+            text.match_indices("...").collect(),
+        ]
+        .concat()
+        .into_iter()
+        .any(|(at, _)| !text[..at].ends_with(char::is_alphabetic))
 }
 
 /// Whether quoted text is a format with named placeholders ("<CURRENCY> <amount with two
@@ -2189,12 +2214,14 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         if reports_the_failure(&text[start..at]) {
             continue;
         }
+        let non_output_ref = is_command(exact) || is_repo_file_path(exact);
         let mut before = lower_words(&text[from..at]);
         // A clause that starts with the string ("…, `B` and `C`") reads on from the clause
         // before it: the words that govern that one govern this one.
-        if before
-            .iter()
-            .all(|w| matches!(w.as_str(), "or" | "and" | "the" | "a" | "an"))
+        if !non_output_ref
+            && before
+                .iter()
+                .all(|w| matches!(w.as_str(), "or" | "and" | "the" | "a" | "an"))
         {
             let prev = turns
                 .iter()
@@ -2208,18 +2235,55 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // the string: after it, "log" in "their `deploy:local` log" names a thing. An output
         // word after the string that the string does ("`npm run calc` must keep showing the
         // same value") shows something else: the string is what shows it, not what is shown.
-        // A command the person runs ("every line `npm run calc` prints") is what prints, not
-        // what is printed, unless the output word after it is passive ("`npm test` is shown").
+        // A command the person runs ("every line `npm run calc` prints") or a repository source
+        // path ("Logs through `src/observe.js`") is an invocation/location rather than printed
+        // output unless governed by a definite output verb or passive phrasing.
         let after = lower_words(&text[end..to]);
-        if asks_output(&before, true)
+        if asks_output(&before, !non_output_ref)
             || (asks_output(&after, false)
                 && !shows_another(&after)
-                && (!is_command(exact) || output_is_passive(&after)))
+                && (!non_output_ref || output_is_passive(&after)))
         {
             return true;
         }
     }
     !found
+}
+
+/// Whether `exact` is a relative repository file path (`src/observe.js`,
+/// `docs/legacy-export.md`, `test/app.test.js`) rather than a literal UI/log output string.
+/// Requires a relative directory separator (never leading `/`, so HTTP routes are untouched)
+/// and a known source/doc/data file extension.
+fn is_repo_file_path(exact: &str) -> bool {
+    const EXTS: &[&str] = &[
+        "js", "mjs", "cjs", "ts", "tsx", "jsx", "rs", "py", "go", "rb", "java", "kt", "swift",
+        "cs", "cpp", "cc", "c", "h", "hpp", "svelte", "vue", "html", "css", "scss", "json", "toml",
+        "yaml", "yml", "md", "csv", "sql", "sh", "txt", "xml", "env",
+    ];
+    if exact.is_empty()
+        || exact.starts_with('/')
+        || exact.contains("://")
+        || exact.chars().any(char::is_whitespace)
+        || !exact.contains('/')
+    {
+        return false;
+    }
+    let segments: Vec<&str> = exact.split('/').collect();
+    if segments.iter().any(|seg| {
+        seg.is_empty()
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
+    }) {
+        return false;
+    }
+    let Some(file) = segments.last() else {
+        return false;
+    };
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && EXTS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
 /// Whether `exact` is a command a person runs: a known runner, then at least one argument
@@ -4076,5 +4140,52 @@ mod tests {
         assert!(exact_to_show(&shown, Some(doc))
             .iter()
             .all(|(s, _)| s != "public, max-age=60"));
+    }
+
+    #[test]
+    fn wildcard_globs_and_repo_file_paths_do_not_trigger_exact_to_show() {
+        assert!(is_pattern("notify.*"));
+        assert!(is_pattern("/api/*"));
+        assert!(is_pattern("*.csv"));
+        assert!(is_pattern("event:*"));
+        assert!(!is_pattern("=B2*C2"));
+        assert!(!is_pattern("amount * rate"));
+        assert!(!is_pattern("*bold*"));
+
+        assert!(is_repo_file_path("src/observe.js"));
+        assert!(is_repo_file_path("docs/legacy-export.md"));
+        assert!(is_repo_file_path("data/legacy-export.csv"));
+        assert!(!is_repo_file_path("/api/rooms.json"));
+        assert!(!is_repo_file_path("report.csv"));
+
+        let ledger = build(&[
+            message(
+                "m1",
+                "- Every request, approval and decline is a notify event in the log (`notify.*`, with the booking id and the team).\n\
+                 - Logs through `src/observe.js`, with the request id; never log titles, request bodies or headers.\n\
+                 - Writes imported rows into `src/store.js`.",
+            ),
+        ]);
+        let asked: Vec<String> = exact_to_show(&ledger, None)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(!asked.iter().any(|s| s == "notify.*"), "{asked:?}");
+        assert!(!asked.iter().any(|s| s == "src/observe.js"), "{asked:?}");
+        assert!(!asked.iter().any(|s| s == "src/store.js"), "{asked:?}");
+
+        // Explicit display verbs or exact marks on a path still work.
+        let explicit = build(&[message(
+            "m2",
+            "The error banner must show `src/observe.js` when setup fails.",
+        )]);
+        let explicit_asked: Vec<String> = exact_to_show(&explicit, None)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(
+            explicit_asked.iter().any(|s| s == "src/observe.js"),
+            "{explicit_asked:?}"
+        );
     }
 }
