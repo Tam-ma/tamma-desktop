@@ -10793,6 +10793,19 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
     if i < argv.len() {
         out.extend(argv[i..].iter().cloned());
     }
+    // Run from inside a folder the run may read (`cd <project> && git log`), git reads there
+    // just as `git -C <project> log` does, with the same limits.
+    if cwd_override.is_none()
+        && !explicit_dir_outside
+        && ctx.cwd.as_deref().is_some_and(|c| {
+            matches!(
+                check_chdir(&c.to_string_lossy(), None, ctx).1,
+                GitChdirScope::ReadRoot
+            )
+        })
+    {
+        explicit_dir_in_read_root = true;
+    }
     PeeledGit {
         argv: out,
         cwd_override,
@@ -14637,11 +14650,26 @@ impl FormValidationHost for MatcherFormHost<'_> {
         }
     }
 
-    fn check_action_when(&self, action_id: &str) -> bool {
+    fn check_action_when(&self, action_id: &str, read_only: bool) -> bool {
         let Some(act) = self.matrix.action_by_id(action_id) else {
             return false;
         };
         let mut unknown = BTreeSet::new();
+        // A read-only form run from inside a folder the run may read (`cd <project> && ls`)
+        // reads there: that folder counts as the project, as it does when the read names it.
+        // Its operands already passed the same read-folder check.
+        if read_only
+            && self.facts.get("path.scope") == Some("outside")
+            && self
+                .eff_ctx
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| read_root_for_dir(cwd, self.eff_ctx).is_some())
+        {
+            let mut facts = self.facts.clone();
+            facts.set("path.scope", "project");
+            return evaluate_when(self.matrix, act, &facts, &mut unknown);
+        }
         evaluate_when(self.matrix, act, self.facts, &mut unknown)
     }
 }

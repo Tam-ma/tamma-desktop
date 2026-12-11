@@ -115,6 +115,10 @@ every test green and leaving the red tests untouched.\n\
 5. Self-review (docs and config): update docs and comments where behaviour or usage changed, \
 and verify config or environment changes are documented with safe defaults.\n\
 \n\
+Verify via the project's test suite, linter, and fast in-process checks. Do not leave background \
+servers running or spend turns probing external/browser MCP tools — Tamma runs automated visual \
+browser verification in its own stage right after implement.\n\
+\n\
 Do not push or open a pull request, and do not print secrets or environment variables.";
 
 /// Built-in Desktop-only prompt cell for `(role, action)`, when the cell is not part of the
@@ -1033,6 +1037,7 @@ mod tests {
         assert!(!prompt.contains("commit A"));
         assert!(prompt.contains("Refactor"));
         assert!(prompt.contains("docs and config"));
+        assert!(prompt.contains("automated visual browser verification"));
         assert!(prompt.contains("lean, fast, in-process failing tests"));
         assert_eq!(reply_block_problem(prompt), None);
 

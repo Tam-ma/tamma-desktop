@@ -928,7 +928,8 @@ impl AcpDriver {
         Self::rpc_failure(r)
     }
 
-    /// Creates or loads the native session; returns its id.
+    /// Creates or loads the native session; returns its id and any model Tamma actively selected
+    /// for an unpinned Antigravity default session.
     fn open_session(
         &self,
         conn: &mut RpcConn,
@@ -936,7 +937,7 @@ impl AcpDriver {
         req: &TurnRequest,
         cwd: &Path,
         exec: &TurnExecutionContext,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<(String, Option<String>), ProviderError> {
         let servers = merge_servers(&ctx.mcp_servers, &req.mcp_servers);
         validate_servers(&servers)?;
         let mcp = acp_mcp_servers(&servers);
@@ -961,7 +962,7 @@ impl AcpDriver {
             .pointer("/agentCapabilities/loadSession")
             .and_then(Value::as_bool)
             == Some(true);
-        let (session_id, models) = match resume {
+        let (session_id, opened) = match resume {
             Some(id) if req.mcp_servers.is_empty() && conn.sessions.contains(id) => {
                 (id.to_owned(), Value::Null)
             }
@@ -976,10 +977,7 @@ impl AcpDriver {
                     matches!(f, Frame::Notification { method, params }
                         if method == "session/update" && str_at(params, "sessionId") == Some(id))
                 });
-                (
-                    id.to_owned(),
-                    v.get("models").cloned().unwrap_or(Value::Null),
-                )
+                (id.to_owned(), v)
             }
             // Without `loadSession` the portable handoff carries the context.
             _ => {
@@ -995,16 +993,17 @@ impl AcpDriver {
                             .uncertain()
                     })?
                     .to_owned();
-                (id, v.get("models").cloned().unwrap_or(Value::Null))
+                (id, v)
             }
         };
         // A separate account's new process: its own log must say the sign-in came from the
         // account's file before anything is sent.
         Self::confirm_sign_in(conn)?;
         conn.sessions.insert(session_id.clone());
+        let mut effective_model = None;
         if let Some(model) = model {
-            let current = str_at(&models, "currentModelId");
-            if current != Some(model) {
+            let current = current_session_model(&opened);
+            if current.as_deref() != Some(model) {
                 call(
                     conn,
                     "session/set_model",
@@ -1018,8 +1017,25 @@ impl AcpDriver {
                     }
                 })?;
             }
+        } else if self.kind == DriverKind::Antigravity {
+            // When no model was pinned (e.g. reviewer failover with an empty model slot), avoid
+            // agy's unbounded `-high`/`-xhigh` default thinking tier by preferring a lighter
+            // `-low` (or `-medium`) sibling advertised in the session or account catalog.
+            // Best-effort so an explicit pin or an older agy build without `session/set_model`
+            // is never broken.
+            if let Some(lighter) = antigravity_default_lighter_tier(&opened, &ctx.instance.models) {
+                if call(
+                    conn,
+                    "session/set_model",
+                    json!({"sessionId": session_id, "modelId": lighter}),
+                )
+                .is_ok()
+                {
+                    effective_model = Some(lighter);
+                }
+            }
         }
-        Ok(session_id)
+        Ok((session_id, effective_model))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1114,7 +1130,9 @@ impl AcpDriver {
             if let Some(logged) = logged {
                 outcome.usage = logged.usage;
                 outcome.usage_reported = Some(logged.reported);
-                outcome.model = logged.model;
+                if logged.model.is_some() {
+                    outcome.model = logged.model;
+                }
                 outcome.usage_from_session_log = true;
             }
             return;
@@ -1159,8 +1177,8 @@ impl AcpDriver {
                 true,
             );
         }
-        let session_id = match self.open_session(conn, ctx, req, &cwd, exec) {
-            Ok(id) => id,
+        let (session_id, effective_model) = match self.open_session(conn, ctx, req, &cwd, exec) {
+            Ok(pair) => pair,
             Err(e) => {
                 let reusable = conn.alive();
                 return (Err(e), reusable);
@@ -1397,7 +1415,7 @@ impl AcpDriver {
                 reported_cost_micros: None,
                 headers: Vec::new(),
                 usage_id: None,
-                model: None,
+                model: effective_model,
                 usage_reported: Some(st.reported()),
                 usage_from_session_log: false,
                 single_request: false,
@@ -1666,6 +1684,55 @@ fn account_models(ctx: &DriverContext) -> Vec<String> {
     let mut models = ctx.instance.models.clone();
     models.extend(ctx.instance.default_model.clone());
     models
+}
+
+/// The currently active model reported by a `session/new` or `session/load` reply, checking both
+/// the legacy `models.currentModelId` shape and the newer `configOptions` select entry.
+fn current_session_model(opened: &Value) -> Option<String> {
+    if let Some(id) = opened
+        .pointer("/models/currentModelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    opened
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|opt| opt["category"] == "model" && opt["type"] == "select")
+        .and_then(|opt| opt.get("currentValue").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// For an unpinned Antigravity turn whose session defaults to a `-high` or `-xhigh` thinking tier,
+/// returns the lightest advertised sibling (`-low` first, else `-medium`) from the session reply
+/// or the account catalog.
+fn antigravity_default_lighter_tier(opened: &Value, instance_models: &[String]) -> Option<String> {
+    let current = current_session_model(opened)?;
+    let base = current
+        .strip_suffix("-xhigh")
+        .or_else(|| current.strip_suffix("-high"))?;
+    if base.is_empty() {
+        return None;
+    }
+    let advertised = crate::probers::acp_session_models(opened);
+    for suffix in ["-low", "-medium"] {
+        let candidate = format!("{base}{suffix}");
+        if safe_token("model", &candidate).is_err() {
+            continue;
+        }
+        let listed = advertised.iter().any(|m| m == &candidate)
+            || instance_models.iter().any(|m| m == &candidate);
+        if listed {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 impl ProviderDriver for AcpDriver {
