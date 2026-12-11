@@ -344,6 +344,7 @@ pub struct Workflows {
     pub(crate) design_in_flight: Mutex<std::collections::HashSet<String>>,
     models: Mutex<Option<Arc<dyn crate::tools::ModelsSource>>>,
     pub(crate) thread_history: Mutex<Option<Arc<dyn crate::tools::ThreadHistorySource>>>,
+    pub(crate) context_source: Mutex<Option<Arc<dyn crate::tools::ContextSource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
     /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
     pub(crate) requirements_brain: Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
@@ -421,6 +422,7 @@ impl Workflows {
             design_in_flight: Mutex::new(std::collections::HashSet::new()),
             models: Mutex::new(None),
             thread_history: Mutex::new(None),
+            context_source: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
             )),
@@ -601,6 +603,16 @@ impl Workflows {
     /// Installs the background driver used by non-waiting starts, responses and schedules.
     pub fn set_kicker(&self, kicker: Kicker) {
         *lock(&self.kicker) = Some(kicker);
+    }
+
+    /// Installs the Store B (`tamma-context`) read/search/recall port used by `context.search`,
+    /// `context.recall`, and cross-provider handoff enrichment.
+    pub fn set_context_source(&self, source: Arc<dyn crate::tools::ContextSource>) {
+        *lock(&self.context_source) = Some(source);
+    }
+
+    pub(crate) fn context_source(&self) -> Option<Arc<dyn crate::tools::ContextSource>> {
+        lock(&self.context_source).clone()
     }
 
     /// Installs a delayed wake scheduler used by cloud and devrun exponential backoff waits.

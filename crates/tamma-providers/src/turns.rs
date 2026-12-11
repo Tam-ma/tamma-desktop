@@ -596,6 +596,31 @@ impl ShellFolders {
     }
 }
 
+/// Structured snapshot of one finished provider turn, delivered to Store B (`tamma-context`)
+/// so every provider's turns are durably indexed for FTS5 search, incremental projections,
+/// and cross-provider context recall.
+#[derive(Debug, Clone)]
+pub struct FinishedTurnSnapshot {
+    pub turn_id: String,
+    pub workflow_id: String,
+    pub project_id: Option<String>,
+    pub stage_id: Option<String>,
+    pub sub_thread_id: Option<String>,
+    pub role: Option<String>,
+    pub cwd: Option<std::path::PathBuf>,
+    pub status: String,
+    pub prompt: String,
+    pub output: String,
+    pub provider_instance_id: Option<String>,
+    pub model: Option<String>,
+    pub tool_calls: Vec<Value>,
+    pub result: Value,
+}
+
+/// Optional host hook invoked once per finished turn with its redacted snapshot.
+pub type TurnFinishedHook = Arc<dyn Fn(FinishedTurnSnapshot) + Send + Sync>;
+type TurnFinishedSlot = Arc<Mutex<Option<TurnFinishedHook>>>;
+
 struct LiveTurn {
     decisions: Arc<dyn DecisionEngine>,
     cwd: Option<std::path::PathBuf>,
@@ -661,6 +686,8 @@ struct LiveTurn {
     /// The configuration each thread's turns last recorded, shared by the registry's turns.
     act_seen: act_log::SharedSeen,
     tools: Option<Arc<dyn ToolCallObserver>>,
+    prompt: String,
+    on_finished: TurnFinishedSlot,
 }
 
 /// What may be recorded or served from a live turn: secret values Tamma holds (or saved, by
@@ -2390,6 +2417,7 @@ pub struct ActiveTurnRegistry {
     /// The Orchestrator's model for unclear asks ([`Self::set_approval_judge`]).
     judge: JudgeSlot,
     act_seen: act_log::SharedSeen,
+    on_finished: TurnFinishedSlot,
 }
 
 impl std::fmt::Debug for ActiveTurnRegistry {
@@ -2415,7 +2443,14 @@ impl ActiveTurnRegistry {
             approvals_listener: Arc::new(Mutex::new(None)),
             judge: Arc::default(),
             act_seen: act_log::SharedSeen::default(),
+            on_finished: Arc::default(),
         }
+    }
+
+    /// Installs a host observer called whenever a turn finishes (used by `tammad` to persist
+    /// every provider's turns into Store B `tamma-context`).
+    pub fn set_on_turn_finished(&self, hook: TurnFinishedHook) {
+        *self.on_finished.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
     }
 
     /// Attaches the Orchestrator's model that judges unclear asks, and how long an asking
@@ -3007,6 +3042,8 @@ impl ActiveTurnRegistry {
             approvals_listener: self.approvals_listener.clone(),
             judge: self.judge.clone(),
             act_seen: self.act_seen.clone(),
+            prompt: spec.input.clone(),
+            on_finished: self.on_finished.clone(),
         });
         let sink = RegistrySink {
             turn: turn.clone(),
@@ -3130,6 +3167,73 @@ impl ActiveTurnRegistry {
         };
         flush();
         turn.push(json!({"type": "turn_finished", "consumed_steers": consumed, "status": status, "result": payload}));
+        if let Some(hook) = turn
+            .on_finished
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            let (output, tool_calls) = {
+                let st = turn.lock();
+                let mut text = String::new();
+                let mut calls = Vec::new();
+                for ev in &st.events {
+                    match ev.event.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => {
+                            if let Some(chunk) = ev.event.get("text").and_then(Value::as_str) {
+                                text.push_str(chunk);
+                            }
+                        }
+                        Some("tool_call" | "tool_result" | "tool_started" | "tool_completed") => {
+                            calls.push(ev.event.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if text.trim().is_empty() {
+                    if let Some(out) = payload
+                        .get("output")
+                        .or_else(|| payload.get("result").and_then(|r| r.get("output")))
+                        .and_then(Value::as_str)
+                    {
+                        text.push_str(out);
+                    }
+                }
+                (text, calls)
+            };
+            let status_str = match status {
+                LiveTurnStatus::Running => "running",
+                LiveTurnStatus::Completed => "completed",
+                LiveTurnStatus::Failed => "failed",
+                LiveTurnStatus::Cancelled => "cancelled",
+            }
+            .to_owned();
+            let provider_instance_id = payload
+                .get("instance_id")
+                .or_else(|| payload.get("provider_instance_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let model = payload
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            hook(FinishedTurnSnapshot {
+                turn_id: turn.turn_id.clone(),
+                workflow_id: turn.workflow_id.clone(),
+                project_id: turn.project_id.clone(),
+                stage_id: turn.stage_id.clone(),
+                sub_thread_id: turn.sub_thread_id.clone(),
+                role: turn.role.clone(),
+                cwd: turn.cwd.clone(),
+                status: status_str,
+                prompt: turn.prompt.clone(),
+                output,
+                provider_instance_id,
+                model,
+                tool_calls,
+                result: payload.clone(),
+            });
+        }
         flush();
         turn.notify.lock().unwrap_or_else(|p| p.into_inner()).take();
     }

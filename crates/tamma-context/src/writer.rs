@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 use crate::error::{ContextError, Result};
-use crate::names::{project_dir_name, ContextRef};
+use crate::names::{project_dir_name, ContextRef, ThreadKey};
 use crate::perms::Owner;
 use crate::project::{now_ms, Project, SegCache};
+use crate::projections::{ProjectionKind, RecallQuery, RecallResult};
 use crate::record::{Receipt, Record};
+use crate::search::{ReindexReport, SearchHit, SearchQuery, ThreadSummary};
 use crate::ContextConfig;
 
 pub(crate) type Reply<T> = oneshot::Sender<Result<T>>;
@@ -40,6 +42,17 @@ pub(crate) enum Msg {
 pub(crate) enum Control {
     Read(ContextRef, Reply<Record>),
     Blob(String, String, Reply<Vec<u8>>),
+    Search(SearchQuery, Reply<Vec<SearchHit>>),
+    Reindex(Option<String>, Reply<ReindexReport>),
+    ListThreads(String, usize, Reply<Vec<ThreadSummary>>),
+    Project {
+        project_id: String,
+        thread_key: ThreadKey,
+        kind: ProjectionKind,
+        rebuild: bool,
+        reply: Reply<serde_json::Value>,
+    },
+    Recall(RecallQuery, Reply<RecallResult>),
     Shutdown,
     /// Test only: the writer says it is held, then blocks until `release` is dropped.
     #[cfg(test)]
@@ -199,6 +212,58 @@ impl Writer {
                     let res = self.project(&project, false).and_then(|p| p.blob(&hash));
                     let _ = reply.send(res);
                 }
+                Control::Search(query, reply) => {
+                    let res = self.handle_search(&query);
+                    let _ = reply.send(res);
+                }
+                Control::Reindex(project_id, reply) => {
+                    let res = self.handle_reindex(project_id.as_deref());
+                    let _ = reply.send(res);
+                }
+                Control::ListThreads(project_id, limit, reply) => {
+                    let res = match self.project(&project_id, false) {
+                        Ok(p) => p.list_threads(limit),
+                        Err(ContextError::NotFound) => Ok(Vec::new()),
+                        Err(e) => Err(e),
+                    };
+                    let _ = reply.send(res);
+                }
+                Control::Project {
+                    project_id,
+                    thread_key,
+                    kind,
+                    rebuild,
+                    reply,
+                } => {
+                    let mut cache = self.cache.take();
+                    let res = self
+                        .project(&project_id, false)
+                        .and_then(|p| p.build_projection(&thread_key, kind, rebuild, &mut cache));
+                    self.cache = cache;
+                    let _ = reply.send(res);
+                }
+                Control::Recall(query, reply) => {
+                    let mut cache = self.cache.take();
+                    let res = match self.project(&query.project_id, false) {
+                        Ok(p) => p.recall(
+                            query.thread_key.as_deref(),
+                            query.include_parent,
+                            &mut cache,
+                        ),
+                        Err(ContextError::NotFound) => Ok(RecallResult {
+                            project_id: query.project_id.clone(),
+                            thread_key: None,
+                            chain: Vec::new(),
+                            markdown: crate::projections::format_recall_markdown(
+                                &query.project_id,
+                                &[],
+                            ),
+                        }),
+                        Err(e) => Err(e),
+                    };
+                    self.cache = cache;
+                    let _ = reply.send(res);
+                }
                 #[cfg(test)]
                 Control::Hold { held, release } => {
                     let _ = held.send(());
@@ -242,5 +307,92 @@ impl Writer {
                 }
             }
         }
+    }
+
+    fn all_project_dirs(&self) -> Vec<PathBuf> {
+        let Ok(rd) = std::fs::read_dir(&self.context) else {
+            return Vec::new();
+        };
+        rd.flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect()
+    }
+
+    fn handle_search(&mut self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
+        let limit = query.limit.clamp(1, 100);
+        if let Some(pid) = query.project_id.as_deref().filter(|s| !s.is_empty()) {
+            return match self.project(pid, false) {
+                Ok(p) => p.search(&query.query, limit),
+                Err(ContextError::NotFound) => Ok(Vec::new()),
+                Err(e) => Err(e),
+            };
+        }
+        let mut all_hits = Vec::new();
+        let mut visited_dirs = std::collections::HashSet::new();
+        for p in &self.projects {
+            visited_dirs.insert(project_dir_name(&p.id));
+            if let Ok(hits) = p.search(&query.query, limit) {
+                all_hits.extend(hits);
+            }
+        }
+        for dir in self.all_project_dirs() {
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if visited_dirs.contains(name) {
+                continue;
+            }
+            if let Ok(Some(p)) = Project::open_existing(dir, self.owner) {
+                if let Ok(hits) = p.search(&query.query, limit) {
+                    all_hits.extend(hits);
+                }
+            }
+        }
+        all_hits.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
+        all_hits.truncate(limit);
+        Ok(all_hits)
+    }
+
+    fn handle_reindex(&mut self, project_id: Option<&str>) -> Result<ReindexReport> {
+        let mut cache = self.cache.take();
+        let mut report = ReindexReport::default();
+        if let Some(pid) = project_id.filter(|s| !s.is_empty()) {
+            let res = match self.project(pid, false) {
+                Ok(p) => p.reindex_search(&mut cache).map(|n| {
+                    report.projects = 1;
+                    report.records_indexed = n;
+                    report
+                }),
+                Err(ContextError::NotFound) => Ok(report),
+                Err(e) => Err(e),
+            };
+            self.cache = cache;
+            return res;
+        }
+        let mut visited_dirs = std::collections::HashSet::new();
+        for p in &mut self.projects {
+            visited_dirs.insert(project_dir_name(&p.id));
+            if let Ok(n) = p.reindex_search(&mut cache) {
+                report.projects += 1;
+                report.records_indexed += n;
+            }
+        }
+        for dir in self.all_project_dirs() {
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if visited_dirs.contains(name) {
+                continue;
+            }
+            if let Ok(Some(mut p)) = Project::open_existing(dir, self.owner) {
+                if let Ok(n) = p.reindex_search(&mut cache) {
+                    report.projects += 1;
+                    report.records_indexed += n;
+                }
+            }
+        }
+        self.cache = cache;
+        Ok(report)
     }
 }

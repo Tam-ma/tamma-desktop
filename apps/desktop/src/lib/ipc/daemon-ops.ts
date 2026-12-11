@@ -103,6 +103,9 @@ export type DaemonOp =
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
   | { op: "provider_turn_list" }
+  | { op: "context_search"; project_id?: string; query: string; all_projects?: boolean; limit?: number }
+  | { op: "context_recall"; project_id: string; thread_key?: string; include_parent?: boolean; format?: "markdown" | "json" }
+  | { op: "context_reindex"; project_id?: string }
   | { op: "daemon_health_check" }
   | { op: "activity_list"; project_id: string; run_id?: string; agent?: string; kind?: "all" | "decisions" | "approvals" | "changes" | "errors"; only_tamma?: boolean; before_seq?: string; limit?: number }
   | { op: "activity_updates"; project_id: string; run_id?: string; agent?: string; kind?: "all" | "decisions" | "approvals" | "changes" | "errors"; only_tamma?: boolean; after_seq: string; limit?: number }

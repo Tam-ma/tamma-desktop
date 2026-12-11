@@ -1033,6 +1033,18 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "read",
         "Read a thread's full paged transcript (messages, attempt outputs, metadata, and provider-switch lineage) within this project. Args: thread_id (optional for agents to read predecessor), predecessor (bool), workflow_id (optional), before_ordinal, limit (1-100, default 50).",
     ),
+    (
+        "context.search",
+        Some("tool:context.search"),
+        "read",
+        "Full-text search across past provider turns, outputs, tool calls, and decisions stored in Tamma's local context store. Args: query (required), all_projects (optional bool), limit (1-50, default 15).",
+    ),
+    (
+        "context.recall",
+        Some("tool:context.recall"),
+        "read",
+        "Recover structured cross-provider context (working state, files touched, decisions/outcomes, and parent session chain) from recent or specific sessions. Args: thread_key (optional), include_parent (optional bool, default true), format (markdown|json, default markdown).",
+    ),
 ];
 
 /// Jev as a reasoning step (benchmark setups): listed and callable only when the project sets

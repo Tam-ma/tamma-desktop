@@ -23,6 +23,10 @@ const MAX_CONFIG: usize = 256 * 1024;
 const MAX_PTY_WRITE: usize = 64 * 1024;
 const MAX_COMMENTS: usize = 50;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DiffCursor {
@@ -337,6 +341,28 @@ pub enum DaemonOp {
         source_message_id: Option<String>,
     },
     ProviderTurnList,
+    ContextSearch {
+        #[serde(default)]
+        project_id: Option<String>,
+        query: String,
+        #[serde(default)]
+        all_projects: bool,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    ContextRecall {
+        project_id: String,
+        #[serde(default)]
+        thread_key: Option<String>,
+        #[serde(default = "default_true")]
+        include_parent: bool,
+        #[serde(default)]
+        format: Option<String>,
+    },
+    ContextReindex {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
     /// `daemon.health.check` (never `deep`, always `quiet`): Desktop reads
     /// `APPROVAL_RECORDS_PENDING` from it.
     DaemonHealthCheck,
@@ -2527,6 +2553,38 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "orc.steer_mirror"
         }
         DaemonOp::ProviderTurnList => "provider.turn.list",
+        DaemonOp::ContextSearch {
+            project_id,
+            query,
+            all_projects,
+            limit,
+        } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            m.insert("query".into(), json!(query.trim().chars().take(500).collect::<String>()));
+            m.insert("all_projects".into(), json!(*all_projects));
+            put(&mut m, "limit", limit.map(|n| n.clamp(1, 100)));
+            "context.search"
+        }
+        DaemonOp::ContextRecall {
+            project_id,
+            thread_key,
+            include_parent,
+            format,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            if let Some(tk) = thread_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                m.insert("thread_key".into(), json!(tk.chars().take(256).collect::<String>()));
+            }
+            m.insert("include_parent".into(), json!(*include_parent));
+            if let Some(fmt) = format.as_deref().filter(|f| matches!(*f, "markdown" | "json")) {
+                m.insert("format".into(), json!(fmt));
+            }
+            "context.recall"
+        }
+        DaemonOp::ContextReindex { project_id } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            "context.reindex"
+        }
         DaemonOp::DaemonHealthCheck => {
             // Desktop polls it: report only, never recorded as `DAEMON.HEALTH.DEGRADED`.
             m.insert("quiet".into(), json!(true));
@@ -7470,6 +7528,45 @@ mod tests {
         assert_eq!(pp["path"], "decisions.P3");
         assert_eq!(pp["value"]["mode"], "observe");
         assert!(pp.get("repo_path").is_none());
+    }
+
+    #[test]
+    fn context_ops_map_to_tammad_methods() {
+        let (sm, sp) = plan(
+            &op(json!({
+                "op": "context_search",
+                "query": "provider switch",
+                "all_projects": true,
+                "limit": 200,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sm, "context.search");
+        assert_eq!(sp["query"], "provider switch");
+        assert_eq!(sp["all_projects"], true);
+        assert_eq!(sp["limit"], 100);
+
+        let (rm, rp) = plan(
+            &op(json!({
+                "op": "context_recall",
+                "project_id": "proj-a",
+                "thread_key": "t:sub-1",
+                "format": "json",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rm, "context.recall");
+        assert_eq!(rp["project_id"], "proj-a");
+        assert_eq!(rp["thread_key"], "t:sub-1");
+        assert_eq!(rp["include_parent"], true);
+        assert_eq!(rp["format"], "json");
+
+        let (im, ip) = plan(&op(json!({ "op": "context_reindex", "project_id": "proj-a" })).unwrap())
+            .unwrap();
+        assert_eq!(im, "context.reindex");
+        assert_eq!(ip["project_id"], "proj-a");
     }
 }
 
