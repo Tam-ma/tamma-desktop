@@ -629,6 +629,17 @@ async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError
         }
         out.push(row);
     }
+    out.extend(tool_approvals(s, None).await?);
+    Ok(out)
+}
+
+/// The model turns' tool calls waiting for the person's answer (in `project_id`'s turns when
+/// given): each as an approvals row (`id` = `<turn>:<request>`). The tool's input is never in it.
+pub(crate) async fn tool_approvals(
+    s: &mut crate::session::Session,
+    project_id: Option<&str>,
+) -> Result<Vec<Value>, CliError> {
+    let mut out = Vec::new();
     if crate::ops::features(s).iter().any(|f| f == "providers") {
         let turns = s
             .client
@@ -640,6 +651,9 @@ async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError
                 continue;
             };
             if turn["pending_approvals"].as_u64().unwrap_or(0) == 0 {
+                continue;
+            }
+            if project_id.is_some_and(|p| turn["project_id"].as_str() != Some(p)) {
                 continue;
             }
             // Only what is waiting, never the event page (`after_seq` past the end).
