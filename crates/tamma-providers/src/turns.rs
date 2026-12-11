@@ -3349,8 +3349,8 @@ impl ActiveTurnRegistry {
                 }
                 if text.trim().is_empty() {
                     if let Some(out) = payload
-                        .get("result")
-                        .and_then(|r| r.get("output"))
+                        .get("output")
+                        .or_else(|| payload.get("result").and_then(|r| r.get("output")))
                         .and_then(Value::as_str)
                     {
                         text.push_str(out);
@@ -6089,6 +6089,57 @@ mod tests {
         assert_eq!(
             page["events"][0]["event"]["text"],
             "Planned 3 tasks cleanly."
+        );
+    }
+
+    #[test]
+    fn finish_archives_top_level_output_when_no_text_deltas_streamed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("turn-outputs.sqlite");
+        let reg = ActiveTurnRegistry::new(ev::null_sink()).with_archive(&db_path);
+        let spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf-2", "project_id": "proj-2", "input": "test"}),
+        )
+        .unwrap()
+        .turn_spec();
+        let (turn, _exec) = reg
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                Some("wf-2:review"),
+                true,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+        let turn_id = turn.turn_id.clone();
+        ActiveTurnRegistry::finish(
+            &turn,
+            &Ok(json!({
+                "workflow_id": "wf-2",
+                "status": "completed",
+                "output": "Top-level non-streamed output."
+            })),
+        );
+        drop(turn);
+        drop(reg);
+
+        // Fresh registry (simulating daemon restart) serves top-level `output` from archive.
+        let reloaded = ActiveTurnRegistry::new(ev::null_sink()).with_archive(&db_path);
+        let listed = reloaded.list();
+        assert_eq!(listed["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["turns"][0]["turn_id"], turn_id);
+        assert_eq!(listed["turns"][0]["sub_thread_id"], "wf-2:review");
+
+        let page = reloaded
+            .events(&turn_id, 0, 200, Duration::from_millis(0))
+            .unwrap();
+        assert_eq!(page["status"], "completed");
+        assert_eq!(page["events"][0]["event"]["type"], "text_delta");
+        assert_eq!(
+            page["events"][0]["event"]["text"],
+            "Top-level non-streamed output."
         );
     }
 }
