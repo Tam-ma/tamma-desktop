@@ -712,6 +712,10 @@ pub(crate) fn pool_slot(instance: &ProviderInstance, launch: &RpcLaunch) -> Stri
 #[derive(Debug, Clone, Copy)]
 pub struct RpcLimits {
     pub turn_timeout: Duration,
+    /// Bound on silence between `turn/start` and the first model/tool activity frame (ignoring
+    /// `userMessage` echoes). When exceeded with zero activity, the wedged peer is killed and
+    /// retried once on a fresh process. `Duration::ZERO` disables the check.
+    pub first_activity_timeout: Duration,
     /// Grace between the interrupt request and a kill.
     pub cancel_grace: Duration,
     /// Bound on setup requests (`initialize`, thread / session lifecycle).
@@ -729,6 +733,7 @@ impl Default for RpcLimits {
     fn default() -> Self {
         RpcLimits {
             turn_timeout: Duration::from_secs(30 * 60),
+            first_activity_timeout: Duration::from_secs(90),
             cancel_grace: Duration::from_secs(5),
             request_timeout: Duration::from_secs(30),
             exit_grace: Duration::from_secs(5),
@@ -1119,6 +1124,8 @@ struct CodexTurn {
     usage: TokenUsage,
     usage_reported: crate::driver::UsageReported,
     last_error: Option<String>,
+    /// True once the peer emits any non-user-echo model/tool/reasoning/usage frame for this turn.
+    saw_activity: bool,
 }
 
 /// What a frame meant for the turn.
@@ -1170,6 +1177,7 @@ impl CodexTurn {
         }
         match method {
             "item/agentMessage/delta" => {
+                self.saw_activity = true;
                 let id = str_at(params, "itemId").unwrap_or_default().to_owned();
                 if let Some(d) = str_at(params, "delta") {
                     self.note_message(&id);
@@ -1178,6 +1186,7 @@ impl CodexTurn {
                 }
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                self.saw_activity = true;
                 if let Some(d) = str_at(params, "delta") {
                     exec.sink
                         .on_event(TurnEvent::ThinkingDelta { text: d.into() });
@@ -1185,6 +1194,9 @@ impl CodexTurn {
             }
             "item/started" => {
                 let item = params.get("item").unwrap_or(&Value::Null);
+                if !str_at(item, "type").is_some_and(|t| t.eq_ignore_ascii_case("userMessage")) {
+                    self.saw_activity = true;
+                }
                 let id = str_at(item, "id").unwrap_or_default().to_owned();
                 if let Some((name, input)) = tool_identity(item) {
                     if name == "apply_patch" {
@@ -1205,6 +1217,9 @@ impl CodexTurn {
             }
             "item/completed" => {
                 let item = params.get("item").unwrap_or(&Value::Null);
+                if !str_at(item, "type").is_some_and(|t| t.eq_ignore_ascii_case("userMessage")) {
+                    self.saw_activity = true;
+                }
                 let id = str_at(item, "id").unwrap_or_default().to_owned();
                 self.file_changes.remove(&id);
                 match str_at(item, "type") {
@@ -1244,6 +1259,7 @@ impl CodexTurn {
                 }
             }
             "thread/tokenUsage/updated" => {
+                self.saw_activity = true;
                 if let Some(last) = params.pointer("/tokenUsage/last") {
                     self.usage = add_usage(self.usage, codex_usage(last));
                     self.usage_reported = self.usage_reported.union(codex_usage_reported(last));
@@ -1251,6 +1267,7 @@ impl CodexTurn {
                 }
             }
             "item/tool/requestUserInput" => {
+                self.saw_activity = true;
                 // The async (non-blocking) form arrives as a notification: it is answered later
                 // with a new user message, so nothing is pending on the wire.
                 exec.sink
@@ -1644,6 +1661,7 @@ impl CodexDriver {
                 .to_owned(),
             ..CodexTurn::default()
         };
+        let turn_started = Instant::now();
         let mut interrupted_at: Option<Instant> = None;
 
         let done = loop {
@@ -1660,6 +1678,19 @@ impl CodexDriver {
                     conn.kill();
                     return (Err(cancelled()), false);
                 }
+            }
+            if !st.saw_activity
+                && !self.limits.first_activity_timeout.is_zero()
+                && exec.working_time(now, turn_started) >= self.limits.first_activity_timeout
+            {
+                conn.kill();
+                return (
+                    Err(ProviderError::new(
+                        ErrorKind::Unavailable,
+                        "the Codex app-server stalled before producing any response",
+                    )),
+                    false,
+                );
             }
             if exec.working_time(now, started) >= self.limits.turn_timeout {
                 conn.kill();
@@ -1709,6 +1740,9 @@ impl CodexDriver {
                     }
                 }
                 Frame::Request { id, method, params } => {
+                    if !st.foreign(&params) {
+                        st.saw_activity = true;
+                    }
                     self.answer_request(conn, &st, &id, &method, &params, interrupted_at, exec);
                 }
                 // Responses to steer / interrupt requests carry nothing the turn needs.
@@ -1816,21 +1850,37 @@ impl CodexDriver {
             ));
         }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
-        let mut conn = match self.acquire(ctx, &exec.cancel)? {
-            Acquire::Ready(c) => c,
-            Acquire::NoAppServer(_) if transport == CodexTransport::Auto && !req.fork_session => {
-                return self.run_exec(ctx, req, exec);
+        for attempt in 0..2 {
+            let mut conn = match self.acquire(ctx, &exec.cancel)? {
+                Acquire::Ready(c) => c,
+                Acquire::NoAppServer(_)
+                    if transport == CodexTransport::Auto && !req.fork_session =>
+                {
+                    return self.run_exec(ctx, req, exec);
+                }
+                Acquire::NoAppServer(e) => return Err(e),
+            };
+            if let Some(pid) = conn.pid() {
+                exec.record_agent_pid(pid);
             }
-            Acquire::NoAppServer(e) => return Err(e),
-        };
-        if let Some(pid) = conn.pid() {
-            exec.record_agent_pid(pid);
+            let (result, reusable) = self.app_server_turn(&mut conn, ctx, req, exec);
+            if reusable {
+                self.release(ctx, conn);
+            }
+            let zero_activity_stall = !reusable
+                && matches!(
+                    &result,
+                    Err(e)
+                        if e.kind == ErrorKind::Unavailable
+                            && !e.outcome_uncertain
+                            && e.message.contains("stalled before producing any response")
+                );
+            if attempt == 0 && zero_activity_stall && !exec.cancel.is_cancelled() {
+                continue;
+            }
+            return result;
         }
-        let (result, reusable) = self.app_server_turn(&mut conn, ctx, req, exec);
-        if reusable {
-            self.release(ctx, conn);
-        }
-        result
+        unreachable!("loop returns on attempt 1")
     }
 
     /// `exec --json` argv. Untrusted text never reaches the option parser: values are bound with

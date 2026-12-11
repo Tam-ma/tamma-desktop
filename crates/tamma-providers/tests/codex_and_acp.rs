@@ -291,6 +291,7 @@ fn fixture_at(
 fn limits() -> RpcLimits {
     RpcLimits {
         turn_timeout: Duration::from_secs(30),
+        first_activity_timeout: Duration::from_secs(30),
         cancel_grace: Duration::from_millis(300),
         request_timeout: Duration::from_secs(5),
         exit_grace: Duration::from_secs(5),
@@ -3192,4 +3193,93 @@ fn recorded_agy_acp_denial_continuation_is_strictly_bounded() {
 
     assert_eq!(prompt_count.load(Ordering::SeqCst), 3);
     assert!(outcome.output.is_empty());
+}
+
+#[test]
+fn codex_stalled_before_first_activity_kills_process_and_retries_once_on_fresh_server() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![
+        // Peer 1: echoes userMessage then hangs silently forever until killed.
+        script(|a| {
+            codex_handshake(&a);
+            codex_open(&a, "thread/start", "th-stall", "tu-stall");
+            a.notify(
+                "item/completed",
+                json!({
+                    "threadId": "th-stall",
+                    "turnId": "tu-stall",
+                    "item": {"type": "userMessage", "id": "u-1"}
+                }),
+            );
+            a.wait_eof();
+        }),
+        // Peer 2: fresh app-server responds normally.
+        script(|a| {
+            codex_handshake(&a);
+            codex_open(&a, "thread/start", "th-ok", "tu-ok");
+            a.notify(
+                "item/agentMessage/delta",
+                json!({"threadId": "th-ok", "turnId": "tu-ok", "itemId": "m-1", "delta": "recovered"}),
+            );
+            a.notify(
+                "turn/completed",
+                json!({"threadId": "th-ok", "turn": {"id": "tu-ok", "status": "completed"}}),
+            );
+            a.wait_eof();
+        }),
+    ]);
+
+    let driver = CodexDriver::new()
+        .with_launcher(launcher.clone())
+        .with_limits(RpcLimits {
+            first_activity_timeout: Duration::from_millis(120),
+            ..limits()
+        });
+    let (_sink, exec) = collecting();
+    let outcome = driver
+        .run_turn_streaming(&f.ctx, &turn("gpt-6.2-astra", "ask questions"), &exec)
+        .expect("fresh retry should recover after zero-activity stall");
+    assert_eq!(outcome.output, "recovered");
+    assert_eq!(outcome.native_thread_id.as_deref(), Some("th-ok"));
+    assert_eq!(launcher.launches().len(), 2);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn codex_active_turn_past_first_activity_timeout_keeps_running_until_completion() {
+    let f = fixture("codex", json!({}));
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        codex_open(&a, "thread/start", "th-active", "tu-active");
+        a.notify(
+            "item/reasoning/summaryTextDelta",
+            json!({"threadId": "th-active", "turnId": "tu-active", "delta": "thinking..."}),
+        );
+        std::thread::sleep(Duration::from_millis(220));
+        a.notify(
+            "item/agentMessage/delta",
+            json!({"threadId": "th-active", "turnId": "tu-active", "itemId": "m-1", "delta": "finished"}),
+        );
+        a.notify(
+            "turn/completed",
+            json!({"threadId": "th-active", "turn": {"id": "tu-active", "status": "completed"}}),
+        );
+        a.wait_eof();
+    })]);
+
+    let driver = CodexDriver::new()
+        .with_launcher(launcher.clone())
+        .with_limits(RpcLimits {
+            first_activity_timeout: Duration::from_millis(120),
+            ..limits()
+        });
+    let (_sink, exec) = collecting();
+    let outcome = driver
+        .run_turn_streaming(&f.ctx, &turn("gpt-6.2-astra", "think then reply"), &exec)
+        .expect("active turn must not be killed by first_activity_timeout");
+    assert_eq!(outcome.output, "finished");
+    assert_eq!(launcher.launches().len(), 1);
+    drop(driver);
+    launcher.join();
 }
