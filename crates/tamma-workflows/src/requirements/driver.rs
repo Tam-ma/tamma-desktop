@@ -1270,9 +1270,12 @@ impl Workflows {
             // Why a write was sent back reaches the next attempt; a written document clears it.
             if row.stage == WRITE {
                 match &out.retry_note {
-                    Some(note) => {
-                        crate::inputs::keep(tx, RETRY_SCOPE, &row.run_id, &json!({"note": note}))?
-                    }
+                    Some(note) => crate::inputs::keep(
+                        tx,
+                        RETRY_SCOPE,
+                        &row.run_id,
+                        &json!({"note": note, "code": out.retry_code}),
+                    )?,
                     None if out.document.is_some() => {
                         crate::inputs::forget(tx, RETRY_SCOPE, &row.run_id)?
                     }
@@ -1386,7 +1389,18 @@ impl Workflows {
                     row.waiting_for = "step".into();
                     row.wait = None;
                     if moved {
-                        event(tx, "REQUIREMENTS.RUN.STEPPED", &row, json!({"stepSeq": step_seq}))?;
+                        // A write sent back runs again: its step says why, as a closed code.
+                        let sent_back = if row.stage == WRITE && prev_stage == WRITE {
+                            crate::inputs::kept(tx, RETRY_SCOPE, &row.run_id)?
+                                .and_then(|v| v["code"].as_str().map(str::to_owned))
+                        } else {
+                            None
+                        };
+                        let mut extra = json!({"stepSeq": step_seq});
+                        if let Some(code) = sent_back {
+                            extra["sentBack"] = json!(code);
+                        }
+                        event(tx, "REQUIREMENTS.RUN.STEPPED", &row, extra)?;
                     }
                 }
                 ReqDecision::Await(mut w) => {

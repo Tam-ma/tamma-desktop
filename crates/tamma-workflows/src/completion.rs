@@ -15,7 +15,7 @@ use crate::done_gates::DoneGate;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,14 @@ use crate::Workflows;
 /// Maximum age in seconds for a cached passing post-merge test result on the same
 /// `(revision, commands, env_fingerprint)`.
 pub(crate) const TEST_CACHE_TTL_SECS: i64 = 300;
+
+/// Per-mutation timeout cap for `exact_strings` proof runs so a hung mutated test cannot stall
+/// a workflow for the full 5-minute suite timeout (roombook i11r).
+pub(crate) const MAX_EXACT_PROOF_MUTATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn exact_proof_mutation_timeout(test_timeout: Duration) -> Duration {
+    test_timeout.min(MAX_EXACT_PROOF_MUTATION_TIMEOUT)
+}
 
 /// Canonical local DCB event recording Tamma's completion verdict.
 /// Stored locally only; omits raw source diffs and secrets, carrying check outcomes plus
@@ -1962,12 +1970,8 @@ impl Workflows {
         }
         self.ensure_deps_ready_for_path(dir)
             .map_err(|e| e.to_string())?;
-        let mut run = || {
-            self.cfg
-                .ports
-                .runner
-                .run(dir, test, self.cfg.limits.test_timeout)
-        };
+        let mutation_timeout = exact_proof_mutation_timeout(self.cfg.limits.test_timeout);
+        let mut run = || self.cfg.ports.runner.run(dir, test, mutation_timeout);
         // The runs are made once: an earlier check's verdict holds while the literal's file
         // has the same diff (the landed commit after the check before merge). The check before
         // merge keeps its proofs in the done evidence; a completion check, in its test cache.
@@ -3923,6 +3927,22 @@ mod tests {
         assert_eq!(
             reloaded.outputs["done_evidence"]["skipped_due_to_override"],
             json!(["tests_on_base"])
+        );
+    }
+
+    #[test]
+    fn exact_proof_mutation_timeout_caps_long_suite_timeouts_at_60s() {
+        assert_eq!(
+            exact_proof_mutation_timeout(Duration::from_secs(300)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            exact_proof_mutation_timeout(Duration::from_secs(60)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            exact_proof_mutation_timeout(Duration::from_secs(15)),
+            Duration::from_secs(15)
         );
     }
 

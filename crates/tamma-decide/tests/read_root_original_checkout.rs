@@ -531,3 +531,53 @@ fn recursive_search_via_symlink_alias_and_git_hardlink_stay_at_101() {
         ("fs.read.secrets", 101)
     );
 }
+
+#[test]
+fn reads_run_from_inside_the_original_checkout_are_reads() {
+    let fx = WorktreeFixture::new();
+    let ctx = fx.ctx(true, false).with_project_root(&fx.wt);
+    let o = fx.orig.display();
+    for (cmd, action, level) in [
+        (format!("cd '{o}' && ls"), "fs.read", 0),
+        (format!("cd '{o}' && ls && cat README.md"), "fs.read", 0),
+        (format!("cd '{o}'; ls -la src"), "fs.read", 0),
+        (format!("cd '{o}' && rg TODO"), "fs.read", 0),
+        (format!("cd '{o}' && git log --oneline -5"), "git.read", 0),
+        (
+            format!("cd '{o}' && git --no-optional-locks status"),
+            "git.read",
+            0,
+        ),
+        // `git status` may rewrite the person's index, as with `git -C`.
+        (format!("cd '{o}' && git status"), "fs.write.outside", 101),
+        (
+            format!("cd '{o}' && git commit -m x"),
+            "fs.write.outside",
+            101,
+        ),
+        (format!("cd '{o}' && touch x"), "fs.write.outside", 101),
+        (
+            format!("cd '{o}' && {} README.md", "rm"),
+            "fs.delete.outside",
+            101,
+        ),
+        (format!("cd '{o}' && echo x > y"), "fs.write.outside", 101),
+        (format!("cd '{o}' && cat .env"), "fs.read.secrets", 101),
+        (format!("cd '{o}' && npm test"), "shell.run", 85),
+        (format!("cd '{o}' && ./script.sh"), "shell.run", 85),
+    ] {
+        let got = classify_bash(&ctx, &cmd);
+        assert_eq!(got, (action.to_owned(), level), "{cmd}");
+    }
+    // Escaping out of the read root stays outside.
+    assert!(
+        classify_bash(
+            &ctx,
+            &format!("cd '{o}' && cat '../outside-host/secret.txt'")
+        )
+        .1 >= 85
+    );
+    // Without the read root the same reads stay outside.
+    let in_place = fx.ctx(false, false).with_project_root(&fx.wt);
+    assert!(classify_bash(&in_place, &format!("cd '{o}' && ls")).1 >= 85);
+}
