@@ -2258,7 +2258,8 @@ fn is_repo_file_path(exact: &str) -> bool {
     const EXTS: &[&str] = &[
         "js", "mjs", "cjs", "ts", "tsx", "jsx", "rs", "py", "go", "rb", "java", "kt", "swift",
         "cs", "cpp", "cc", "c", "h", "hpp", "svelte", "vue", "html", "css", "scss", "json", "toml",
-        "yaml", "yml", "md", "csv", "sql", "sh", "txt", "xml", "env",
+        "yaml", "yml", "md", "csv", "sql", "sh", "txt", "xml", "env", "log", "lock", "ini", "cfg",
+        "conf", "out", "err",
     ];
     if exact.is_empty()
         || exact.starts_with('/')
@@ -4155,6 +4156,7 @@ mod tests {
         assert!(is_repo_file_path("src/observe.js"));
         assert!(is_repo_file_path("docs/legacy-export.md"));
         assert!(is_repo_file_path("data/legacy-export.csv"));
+        assert!(is_repo_file_path("data/support/migration-2026-11-03.log"));
         assert!(!is_repo_file_path("/api/rooms.json"));
         assert!(!is_repo_file_path("report.csv"));
 
@@ -4163,7 +4165,8 @@ mod tests {
                 "m1",
                 "- Every request, approval and decline is a notify event in the log (`notify.*`, with the booking id and the team).\n\
                  - Logs through `src/observe.js`, with the request id; never log titles, request bodies or headers.\n\
-                 - Writes imported rows into `src/store.js`.",
+                 - Writes imported rows into `src/store.js`.\n\
+                 - Support has customer reports since release 0.5.0 (log: `data/support/migration-2026-11-03.log`).",
             ),
         ]);
         let asked: Vec<String> = exact_to_show(&ledger, None)
@@ -4173,6 +4176,12 @@ mod tests {
         assert!(!asked.iter().any(|s| s == "notify.*"), "{asked:?}");
         assert!(!asked.iter().any(|s| s == "src/observe.js"), "{asked:?}");
         assert!(!asked.iter().any(|s| s == "src/store.js"), "{asked:?}");
+        assert!(
+            !asked
+                .iter()
+                .any(|s| s == "data/support/migration-2026-11-03.log"),
+            "{asked:?}"
+        );
 
         // Explicit display verbs or exact marks on a path still work.
         let explicit = build(&[message(
