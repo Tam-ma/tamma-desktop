@@ -570,6 +570,16 @@ fn requirements_that_drop_the_room_or_put_it_out_of_scope_are_sent_back() {
             .to_owned();
         assert!(!doc.contains(OUT_OF_SCOPE), "{doc}");
         assert!(room.get("proposed_drop").is_none(), "{room}");
+        // The step that writes again says why, as a closed code and never the note's text.
+        let writes: Vec<Value> = run
+            .h
+            .events_of("REQUIREMENTS.RUN.STEPPED")
+            .into_iter()
+            .filter(|e| e["runId"] == req.as_str() && e["stage"] == "write")
+            .collect();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert!(writes[0].get("sentBack").is_none(), "{}", writes[0]);
+        assert_eq!(writes[1]["sentBack"], "asked_items", "{}", writes[1]);
     }
 }
 
@@ -1250,6 +1260,21 @@ fn a_design_brief_that_changes_an_exact_string_is_refused() {
         codes(
             brief("The row reads £10.00\u{a0}→\u{a0}$12.70."),
             Some(requirements)
+        ),
+        [asked::EXACT_CHANGED]
+    );
+    // An item of the brief's list of things to avoid rules the other space out (Tabby i20t).
+    let avoids = |item: &str| json!({"screens": [{"id": "list", "copy": "The row reads €50.00 → $54.25."}], "avoid": [item]});
+    assert!(codes(
+        avoids("Non-breaking or thin spaces around '→' in the amount text"),
+        None
+    )
+    .is_empty());
+    // Outside such a list, the same words still ask for the other space.
+    assert_eq!(
+        codes(
+            brief("Non-breaking or thin spaces around '→' in the amount text"),
+            None
         ),
         [asked::EXACT_CHANGED]
     );
