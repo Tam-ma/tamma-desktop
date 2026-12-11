@@ -2605,7 +2605,8 @@ fn resolve_app_under_test(
         return Ok((url, AppUnderTest::ExternalUrl));
     }
     if let Some(dir) = static_dir {
-        return start_static_server(dir).map_err(AppResolveError::StartFailed);
+        return start_static_server_with_fallback(dir, inspect_root.map(Path::to_path_buf))
+            .map_err(AppResolveError::StartFailed);
     }
     Err(AppResolveError::NoApp(
         "no preview URL, preview command, or built page found to open.".to_owned(),
@@ -2750,10 +2751,21 @@ fn probe_loopback_ready(url: &str) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
+#[cfg(test)]
 fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTest), String> {
+    start_static_server_with_fallback(root, None)
+}
+
+fn start_static_server_with_fallback(
+    root: PathBuf,
+    fallback_root: Option<PathBuf>,
+) -> std::result::Result<(String, AppUnderTest), String> {
     // Fixed now: a folder swapped for a link later can't move what is served.
     let root = std::fs::canonicalize(&root)
         .map_err(|e| format!("static preview folder unavailable: {e}"))?;
+    let fallback_root = fallback_root
+        .and_then(|fb| std::fs::canonicalize(&fb).ok())
+        .filter(|fb| root.starts_with(fb) && root != *fb);
     let listener = tamma_core::loopback_requests::bind_loopback()
         .map_err(|e| format!("failed to bind static preview server: {e}"))?;
     let addr = listener
@@ -2787,7 +2799,14 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
                 while !stop_flag.load(Ordering::SeqCst) {
                     let pass = pending.pass();
                     for request in pass.heads {
-                        answer_static_request(request, &root, &access, &refusals, own_thread);
+                        answer_static_request_with_fallback(
+                            request,
+                            &root,
+                            fallback_root.as_deref(),
+                            &access,
+                            &refusals,
+                            own_thread,
+                        );
                     }
                     if !pass.busy {
                         pending.wait(Duration::from_millis(5));
@@ -2863,9 +2882,21 @@ fn own_thread(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
 
 /// Refuses a request without the token at once; serves the browser's on a thread `spawn` starts.
 /// If the system refuses the thread, the connection is closed unanswered and the server goes on.
+#[cfg(test)]
 fn answer_static_request(
     request: RequestHead,
     root: &Path,
+    access: &PreviewAccess,
+    refusals: &RefusalLog,
+    spawn: Spawn,
+) {
+    answer_static_request_with_fallback(request, root, None, access, refusals, spawn);
+}
+
+fn answer_static_request_with_fallback(
+    request: RequestHead,
+    root: &Path,
+    fallback_root: Option<&Path>,
     access: &PreviewAccess,
     refusals: &RefusalLog,
     spawn: Spawn,
@@ -2886,7 +2917,10 @@ fn answer_static_request(
         return;
     }
     let root = root.to_owned();
-    if let Err(error) = spawn(Box::new(move || serve_static_request(stream, &head, &root))) {
+    let fallback_root = fallback_root.map(Path::to_path_buf);
+    if let Err(error) = spawn(Box::new(move || {
+        serve_static_request(stream, &head, &root, fallback_root.as_deref())
+    })) {
         tracing::warn!(%error, "screen-check preview server could not start a thread for a request; closed it");
     }
 }
@@ -2901,7 +2935,61 @@ fn log_refusals(refused: u64) {
     }
 }
 
-fn serve_static_request(mut stream: TcpStream, req: &str, root: &Path) {
+/// Safe web-asset file lookup for static preview fallback under the project root (when
+/// `public/index.html` references sibling `/src/*.js` ES modules): blocks hidden path segments
+/// (`.git`, `.env`, `..`) and serves only explicit static web asset extensions strictly within
+/// `fallback_root`.
+fn resolve_static_asset(root: &Path, fallback_root: Option<&Path>, rel: &str) -> Option<PathBuf> {
+    if let Some(found) = std::fs::canonicalize(root.join(rel))
+        .ok()
+        .filter(|f| f.starts_with(root) && f.is_file())
+    {
+        return Some(found);
+    }
+    let fb = fallback_root?;
+    if rel.is_empty()
+        || rel.contains(['\\', '\0'])
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg.starts_with('.'))
+    {
+        return None;
+    }
+    let candidate = std::fs::canonicalize(fb.join(rel))
+        .ok()
+        .filter(|f| f.starts_with(fb) && f.is_file())?;
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some(
+            "js" | "mjs"
+                | "css"
+                | "html"
+                | "htm"
+                | "svg"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "ico"
+                | "woff"
+                | "woff2"
+                | "map"
+        )
+    )
+    .then_some(candidate)
+}
+
+fn serve_static_request(
+    mut stream: TcpStream,
+    req: &str,
+    root: &Path,
+    fallback_root: Option<&Path>,
+) {
     let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
@@ -2912,9 +3000,7 @@ fn serve_static_request(mut stream: TcpStream, req: &str, root: &Path) {
         path_only.trim_start_matches('/')
     };
     // `root` is the served folder's real path, taken when the server started.
-    let allowed = std::fs::canonicalize(root.join(rel))
-        .ok()
-        .filter(|f| f.starts_with(root) && f.is_file());
+    let allowed = resolve_static_asset(root, fallback_root, rel);
     let (status, ct, body) = match allowed.and_then(|f| std::fs::read(&f).ok().map(|b| (f, b))) {
         Some((f, bytes)) => ("200 OK", content_type_for(&f), bytes),
         None if rel == "favicon.ico" => ("204 No Content", "image/x-icon", Vec::new()),
@@ -4147,6 +4233,41 @@ mod rev580r6 {
         assert!(
             !source.contains(printing_a_request),
             "an assert message prints each request in full, and 8 of them hold the preview token"
+        );
+    }
+
+    #[test]
+    fn static_preview_fallback_serves_sibling_web_assets_and_blocks_dotfiles_and_non_assets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let public = tmp.path().join("public");
+        let src = tmp.path().join("src");
+        let hidden = tmp.path().join(".git");
+        std::fs::create_dir_all(&public).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(public.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(src.join("app.js"), "console.log('ok');").unwrap();
+        std::fs::write(tmp.path().join("package.json"), "{}").unwrap();
+        std::fs::write(tmp.path().join(".env"), "SECRET=1").unwrap();
+        std::fs::write(hidden.join("config"), "[core]").unwrap();
+
+        let root = std::fs::canonicalize(&public).unwrap();
+        let fb = std::fs::canonicalize(tmp.path()).unwrap();
+
+        assert_eq!(
+            resolve_static_asset(&root, Some(&fb), "index.html"),
+            Some(root.join("index.html"))
+        );
+        assert_eq!(
+            resolve_static_asset(&root, Some(&fb), "src/app.js"),
+            Some(fb.join("src/app.js"))
+        );
+        assert_eq!(resolve_static_asset(&root, Some(&fb), ".env"), None);
+        assert_eq!(resolve_static_asset(&root, Some(&fb), ".git/config"), None);
+        assert_eq!(resolve_static_asset(&root, Some(&fb), "package.json"), None);
+        assert_eq!(
+            resolve_static_asset(&root, Some(&fb), "../src/app.js"),
+            None
         );
     }
 }
