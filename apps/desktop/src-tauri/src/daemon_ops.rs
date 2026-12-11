@@ -22,6 +22,20 @@ const MAX_DENY_REASON: usize = 2_000;
 const MAX_CONFIG: usize = 256 * 1024;
 const MAX_PTY_WRITE: usize = 64 * 1024;
 const MAX_COMMENTS: usize = 50;
+const MAX_CHAT_ATTACHMENTS: usize = 8;
+const MAX_CHAT_ATTACHMENT_BYTES: usize = 256 * 1024;
+const MAX_CHAT_ATTACHMENTS_TOTAL_BYTES: usize = 512 * 1024;
+const MAX_CHAT_ATTACHMENT_NAME: usize = 120;
+
+/// One pasted text file attached to a chat message.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatAttachment {
+    pub name: String,
+    pub content: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -287,7 +301,10 @@ pub enum DaemonOp {
     OrcChat {
         command_id: Option<String>,
         project_id: String,
+        #[serde(default)]
         text: String,
+        #[serde(default)]
+        attachments: Vec<ChatAttachment>,
         /// The account and model chosen in the message box for this one turn.
         #[serde(default)]
         model: Option<ChatModelPick>,
@@ -2179,6 +2196,57 @@ fn message(input: &str) -> Result<Value, CommandError> {
     Ok(json!(input))
 }
 
+fn chat_attachments(items: &[ChatAttachment]) -> Result<Option<Value>, CommandError> {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    if items.len() > MAX_CHAT_ATTACHMENTS {
+        return Err(bad(format!(
+            "At most {MAX_CHAT_ATTACHMENTS} attachments are allowed"
+        )));
+    }
+    let mut total_bytes = 0usize;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item.name.trim();
+        if name.is_empty() || name.chars().count() > MAX_CHAT_ATTACHMENT_NAME || name.contains('\0')
+        {
+            return Err(bad("Attachment name must contain 1 to 120 characters"));
+        }
+        if item.content.is_empty() || item.content.contains('\0') {
+            return Err(bad("Attachment content must not be empty or contain NUL"));
+        }
+        if item.content.len() > MAX_CHAT_ATTACHMENT_BYTES {
+            return Err(bad(format!(
+                "Attachment exceeds {MAX_CHAT_ATTACHMENT_BYTES} bytes"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(item.content.len());
+        if total_bytes > MAX_CHAT_ATTACHMENTS_TOTAL_BYTES {
+            return Err(bad(format!(
+                "Combined attachments exceed {MAX_CHAT_ATTACHMENTS_TOTAL_BYTES} bytes"
+            )));
+        }
+        let mut entry = json!({
+            "name": name,
+            "content": item.content,
+        });
+        if let Some(mime) = item
+            .mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if mime.len() > 100 || mime.contains('\0') {
+                return Err(bad("Invalid attachment mime_type"));
+            }
+            entry["mime_type"] = json!(mime);
+        }
+        out.push(entry);
+    }
+    Ok(Some(Value::Array(out)))
+}
+
 fn abs_path(field: &str, v: &str) -> Result<String, CommandError> {
     let p = text(field, v.trim(), MAX_PATH)?;
     let absolute = p.starts_with('/') || (p.len() > 2 && p.as_bytes()[1] == b':');
@@ -2396,12 +2464,23 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::OrcChat {
             project_id,
             text,
+            attachments,
             command_id,
             model,
             options,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
-            m.insert("text".into(), message(text)?);
+            let validated_attachments = chat_attachments(attachments)?;
+            if validated_attachments.is_some() {
+                let trimmed = text.trim();
+                if trimmed.chars().count() > 8000 || trimmed.contains('\0') {
+                    return Err(bad("Message must contain 0 to 8000 characters"));
+                }
+                m.insert("text".into(), json!(trimmed));
+            } else {
+                m.insert("text".into(), message(text)?);
+            }
+            put(&mut m, "attachments", validated_attachments);
             m.insert(
                 "command_id".into(),
                 json!(opt_id("command_id", command_id)?.unwrap_or_else(new_command_id)),
@@ -7078,6 +7157,46 @@ mod tests {
             json!({"op":"orc_chat","project_id":"shop","text":"hi","options":{"speed":"fast"}})
         )
         .is_err());
+    }
+
+    #[test]
+    fn orc_chat_carries_pasted_attachments_and_validates_limits() {
+        let (method, params) = plan(
+            &op(json!({
+                "op": "orc_chat",
+                "project_id": "shop",
+                "text": "",
+                "attachments": [{"name": "pasted-1.txt", "content": "hello\nworld", "mime_type": "text/plain"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(method, "orc.chat");
+        assert_eq!(params["text"], json!(""));
+        assert_eq!(
+            params["attachments"],
+            json!([{"name": "pasted-1.txt", "content": "hello\nworld", "mime_type": "text/plain"}])
+        );
+
+        let refused = |v: Value| plan(&op(v).unwrap()).is_err();
+        assert!(refused(json!({
+            "op": "orc_chat",
+            "project_id": "shop",
+            "text": "",
+            "attachments": [{"name": "pasted-1.txt", "content": ""}]
+        })));
+        assert!(refused(json!({
+            "op": "orc_chat",
+            "project_id": "shop",
+            "text": "",
+            "attachments": [{"name": "pasted-1.txt", "content": "a\0b"}]
+        })));
+        assert!(refused(json!({
+            "op": "orc_chat",
+            "project_id": "shop",
+            "text": "",
+            "attachments": [{"name": "pasted-1.txt", "content": "x".repeat(MAX_CHAT_ATTACHMENT_BYTES + 1)}]
+        })));
     }
 
     #[test]

@@ -56,6 +56,16 @@ use crate::service::{new_id, receipt_lookup, receipt_store, stable_id, Workflows
 
 /// Largest accepted chat / steer text (characters).
 pub const MAX_TEXT_CHARS: usize = 8_000;
+/// Largest number of pasted text files attached to one chat message.
+pub const MAX_CHAT_ATTACHMENTS: usize = 8;
+/// Largest single pasted text attachment (bytes).
+pub const MAX_CHAT_ATTACHMENT_BYTES: usize = 256 * 1024;
+/// Largest combined pasted text attachments in one chat message (bytes; stays well under IPC frame ceiling).
+pub const MAX_CHAT_ATTACHMENTS_TOTAL_BYTES: usize = 512 * 1024;
+/// Largest filename accepted for a pasted text attachment (characters).
+const MAX_ATTACHMENT_NAME_CHARS: usize = 120;
+/// Maximum preview characters emitted for each pasted attachment on `ORC.MESSAGE.SUBMITTED`.
+const ATTACHMENT_PREVIEW_CHARS: usize = 400;
 /// Actions (tool calls that change something) executed per chat turn. Lookups do not count.
 pub const MAX_TOOL_CALLS: usize = 4;
 /// Lookups (tool calls that only read) executed per chat turn.
@@ -1050,10 +1060,46 @@ const JEV_DECIDE_FULL_DESCRIPTION: &str = "Ask Jev, a fast decision model, a que
 /// `jev.decide` in `abstract` context mode (opt-in privacy).
 const JEV_DECIDE_DESCRIPTION: &str = "Ask Jev, a fast decision model, an abstract question and get its answer. Never include paths, file, repository or issue names, issue text, links or secrets: describe the situation in general terms. Args: question; optional context; optional options ({\"short_id\": \"abstract description\"}, 2-8; without options it is a yes/no question). If it fails, carry on without it.";
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatAttachmentInput {
+    name: String,
+    content: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SavedChatAttachment {
+    id: String,
+    name: String,
+    path: std::path::PathBuf,
+    size_bytes: usize,
+    line_count: usize,
+    preview: String,
+}
+
+impl SavedChatAttachment {
+    /// Event-safe metadata (no absolute host paths).
+    fn event_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "sizeBytes": self.size_bytes,
+            "lineCount": self.line_count,
+            "preview": self.preview,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatParams {
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    attachments: Vec<ChatAttachmentInput>,
     #[serde(default)]
     project_id: Option<String>,
     #[serde(default)]
@@ -1122,6 +1168,154 @@ fn bounded_text(text: &str) -> Result<String> {
         )));
     }
     Ok(text.to_owned())
+}
+
+fn bounded_chat_input(text: &str, attachments: &[ChatAttachmentInput]) -> Result<String> {
+    let trimmed = text.trim();
+    if trimmed.contains('\0') {
+        return Err(WorkflowError::invalid("`text` contains a NUL byte"));
+    }
+    if trimmed.chars().count() > MAX_TEXT_CHARS {
+        return Err(WorkflowError::invalid(format!(
+            "`text` exceeds {MAX_TEXT_CHARS} characters"
+        )));
+    }
+    if attachments.is_empty() {
+        if trimmed.is_empty() {
+            return Err(WorkflowError::invalid("`text` must not be empty"));
+        }
+        return Ok(trimmed.to_owned());
+    }
+    if attachments.len() > MAX_CHAT_ATTACHMENTS {
+        return Err(WorkflowError::invalid(format!(
+            "`attachments` exceeds {MAX_CHAT_ATTACHMENTS} files"
+        )));
+    }
+    let mut total_bytes: usize = 0;
+    for att in attachments {
+        let name = att.name.trim();
+        if name.is_empty()
+            || name.chars().count() > MAX_ATTACHMENT_NAME_CHARS
+            || name.contains('\0')
+        {
+            return Err(WorkflowError::invalid(
+                "attachment `name` must be 1 to 120 characters",
+            ));
+        }
+        if att.content.is_empty() || att.content.contains('\0') {
+            return Err(WorkflowError::invalid(
+                "attachment `content` must not be empty or contain NUL bytes",
+            ));
+        }
+        if att.content.len() > MAX_CHAT_ATTACHMENT_BYTES {
+            return Err(WorkflowError::invalid(format!(
+                "attachment `{name}` exceeds {MAX_CHAT_ATTACHMENT_BYTES} bytes"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(att.content.len());
+        if total_bytes > MAX_CHAT_ATTACHMENTS_TOTAL_BYTES {
+            return Err(WorkflowError::invalid(format!(
+                "combined attachments exceed {MAX_CHAT_ATTACHMENTS_TOTAL_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn safe_attachment_segment(raw: &str, fallback: &str, max_len: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(max_len)
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn chat_attachments_dir(state_dir: &Path, project: &str) -> std::path::PathBuf {
+    let proj = safe_attachment_segment(project, "_default", 96);
+    state_dir.join("attachments").join(proj)
+}
+
+fn count_lines(content: &str) -> usize {
+    if content.is_empty() {
+        0
+    } else {
+        content.lines().count().max(1)
+    }
+}
+
+fn save_chat_attachments(
+    state_dir: &Path,
+    project: &str,
+    batch_id: &str,
+    items: &[ChatAttachmentInput],
+) -> Result<Vec<SavedChatAttachment>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = chat_attachments_dir(state_dir, project);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| WorkflowError::internal(format!("could not create attachment folder: {e}")))?;
+    let batch = safe_attachment_segment(batch_id, "msg", 64);
+    let mut saved = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let ordinal = idx + 1;
+        let fallback_name = format!("pasted-{ordinal}.txt");
+        let display_name =
+            safe_attachment_segment(item.name.trim(), &fallback_name, MAX_ATTACHMENT_NAME_CHARS);
+        let id = format!("{batch}-{ordinal}");
+        let file_name = format!("{id}-{display_name}");
+        let path = dir.join(file_name);
+        std::fs::write(&path, item.content.as_bytes()).map_err(|e| {
+            WorkflowError::internal(format!("could not write attachment file: {e}"))
+        })?;
+        let preview_raw = tamma_core::redact::strip_control_and_bidi(&item.content);
+        let preview =
+            tamma_core::redact::sanitize_history_text(&preview_raw, ATTACHMENT_PREVIEW_CHARS);
+        saved.push(SavedChatAttachment {
+            id,
+            name: display_name,
+            path,
+            size_bytes: item.content.len(),
+            line_count: count_lines(&item.content),
+            preview,
+        });
+    }
+    Ok(saved)
+}
+
+fn chat_prompt_with_attachments(text: &str, attachments: &[SavedChatAttachment]) -> String {
+    if attachments.is_empty() {
+        return text.to_owned();
+    }
+    let mut manifest =
+        String::from("Attached pasted text files (read them directly with your file tools):\n");
+    for att in attachments {
+        manifest.push_str(&format!(
+            "- {} ({} lines, {} bytes): {}\n",
+            att.name,
+            att.line_count,
+            att.size_bytes,
+            att.path.display()
+        ));
+    }
+    let manifest = manifest.trim_end();
+    if text.trim().is_empty() {
+        manifest.to_owned()
+    } else {
+        format!("{text}\n\n{manifest}")
+    }
 }
 
 fn submitted_message_text(text: &str) -> String {
@@ -3152,7 +3346,7 @@ impl Workflows {
     ) -> Result<Value> {
         let normalized = raw.clone();
         let p: ChatParams = parse(raw)?;
-        let text = bounded_text(p.text.trim())?;
+        let text = bounded_chat_input(&p.text, &p.attachments)?;
         let project = p
             .project_id
             .clone()
@@ -3195,10 +3389,11 @@ impl Workflows {
         });
         let now = self.now();
         let person = person_verified && crate::done_gates::by_person(principal);
-        let (orc_id, message_id, replay, repair) = self.tx(|tx| {
+        let attachment_batch = new_id();
+        let (orc_id, message_id, saved_attachments, replay, repair) = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
                 if let (_, Some(previous)) = receipt_lookup(tx, "orc.chat", cid, &normalized)? {
-                    return Ok((String::new(), String::new(), Some(previous), None));
+                    return Ok((String::new(), String::new(), Vec::new(), Some(previous), None));
                 }
             }
             if let Some(cid) = &p.command_id {
@@ -3208,7 +3403,18 @@ impl Workflows {
                 if recorded { return Err(WorkflowError::conflict("This message has already been submitted.")); }
             }
             identity_check?;
+            let saved = save_chat_attachments(
+                &self.cfg.dir,
+                &project,
+                &attachment_batch,
+                &p.attachments,
+            )?;
+            let attachment_values: Vec<Value> = saved.iter().map(SavedChatAttachment::event_json).collect();
             let orc_id = ensure_orc(tx, &project, &now)?;
+            let mut body = json!({"text": text, "author": principal, "person": person});
+            if !attachment_values.is_empty() {
+                body["attachments"] = json!(attachment_values);
+            }
             let id = record_message(
                 tx,
                 &OrcMessage {
@@ -3216,12 +3422,13 @@ impl Workflows {
                     direction: "inbound",
                     project_id: &project,
                     kind: "user",
-                    body: json!({"text": text, "author": principal, "person": person}),
+                    body,
                     correlation_id: p.command_id.as_deref(),
                     causation_id: None,
                 },
                 &now,
             )?;
+            let completion_text = chat_prompt_with_attachments(&text, &saved);
             // Pin project chat into completion_inputs only when a single workflow is active
             // in this project; concurrent runs receive targeted steers instead of sharing chat.
             tx.execute(
@@ -3229,7 +3436,7 @@ impl Workflows {
                  SELECT workflow_id, ?2, ?3, ?4 FROM workflows
                  WHERE project_id = ?1 AND status IN ('running', 'waiting')
                    AND (SELECT COUNT(*) FROM workflows WHERE project_id = ?1 AND status IN ('running', 'waiting')) = 1",
-                params![project, id, text, now],
+                params![project, id, completion_text, now],
             )?;
             // A message to a thread with an open requirements run is an answer (or is held until
             // the person says). The submitted event is also the chat's visible message.
@@ -3243,6 +3450,9 @@ impl Workflows {
                 "projectId": project, "text": submitted_message_text(&text),
                 "author": "user", "messageId": id, "commandId": p.command_id,
             });
+            if !attachment_values.is_empty() {
+                submitted["attachments"] = json!(attachment_values);
+            }
             if let Some(run_id) = &requirements_run {
                 submitted["requirementsRunId"] = json!(run_id);
             }
@@ -3284,7 +3494,7 @@ impl Workflows {
             } else {
                 None
             };
-            Ok((orc_id, id, None, repair))
+            Ok((orc_id, id, saved, None, repair))
         })?;
         if let Some(mut previous) = replay {
             strip_chat_proposals(&mut previous);
@@ -3295,13 +3505,14 @@ impl Workflows {
             self.drive(&workflow_id)?;
             return Ok(response);
         }
+        let turn_text = chat_prompt_with_attachments(&text, &saved_attachments);
         // A thread that waits on its requirements questions takes the message as the answer,
         // or asks whether it is a new request: never a second flow, never a dropped answer.
         if let Some(routed) = self.requirements_chat(
             &project,
             &orc_id,
             &message_id,
-            &text,
+            &turn_text,
             crate::requirements::driver::ChatAuthor {
                 person,
                 device: self.device_of(principal),
@@ -3327,7 +3538,7 @@ impl Workflows {
             project: &project,
             orc_id: &orc_id,
             message_id: &message_id,
-            text: &text,
+            text: &turn_text,
             speaker: "User",
             command_id: p.command_id.as_deref(),
             normalized: Some(&normalized),
@@ -3592,6 +3803,10 @@ impl Workflows {
                     approval_policy.read_roots.push(orig);
                 }
             }
+        }
+        let attachments_dir = chat_attachments_dir(&self.cfg.dir, &project);
+        if attachments_dir.is_dir() && !approval_policy.read_roots.contains(&attachments_dir) {
+            approval_policy.read_roots.push(attachments_dir);
         }
         // Real per-turn private temp folder (`0700`), cleaned up when the turn ends.
         struct FallbackTurnTemp {
@@ -4897,5 +5112,80 @@ mod requirements_open_tests {
         assert!(!landed(
             json!({"tool": "workflow.start", "status": "denied"})
         ));
+    }
+}
+
+#[cfg(test)]
+mod chat_attachment_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_chat_input_accepts_attachment_only_and_enforces_limits() {
+        let valid = ChatAttachmentInput {
+            name: "pasted-1.txt".into(),
+            content: "line 1\nline 2\n".into(),
+            mime_type: Some("text/plain".into()),
+        };
+        assert_eq!(
+            bounded_chat_input("", std::slice::from_ref(&valid)).unwrap(),
+            ""
+        );
+        assert_eq!(
+            bounded_chat_input("Check this log", std::slice::from_ref(&valid)).unwrap(),
+            "Check this log"
+        );
+        assert!(bounded_chat_input("   ", &[]).is_err());
+
+        let too_many = vec![valid.clone(); MAX_CHAT_ATTACHMENTS + 1];
+        assert!(bounded_chat_input("", &too_many).is_err());
+
+        let oversized = ChatAttachmentInput {
+            name: "huge.txt".into(),
+            content: "x".repeat(MAX_CHAT_ATTACHMENT_BYTES + 1),
+            mime_type: None,
+        };
+        assert!(bounded_chat_input("", &[oversized]).is_err());
+
+        let with_nul = ChatAttachmentInput {
+            name: "bad.txt".into(),
+            content: "abc\0def".into(),
+            mime_type: None,
+        };
+        assert!(bounded_chat_input("", &[with_nul]).is_err());
+    }
+
+    #[test]
+    fn save_chat_attachments_persists_safely_and_builds_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let items = vec![ChatAttachmentInput {
+            name: "../secret/pasted-1.txt".into(),
+            content: "alpha\nbeta\ngamma\n".into(),
+            mime_type: Some("text/plain".into()),
+        }];
+        let saved = save_chat_attachments(dir.path(), "my-proj", "batch-1", &items).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].path.is_file());
+        assert!(saved[0]
+            .path
+            .starts_with(chat_attachments_dir(dir.path(), "my-proj")));
+        assert!(!saved[0].name.contains(".."));
+        assert!(!saved[0].name.contains('/'));
+        assert_eq!(saved[0].line_count, 3);
+        assert_eq!(saved[0].size_bytes, "alpha\nbeta\ngamma\n".len());
+        assert_eq!(
+            std::fs::read_to_string(&saved[0].path).unwrap(),
+            "alpha\nbeta\ngamma\n"
+        );
+        let ev_meta = saved[0].event_json();
+        assert!(ev_meta.get("path").is_none());
+        assert_eq!(ev_meta["lineCount"], 3);
+
+        let prompt = chat_prompt_with_attachments("Please review", &saved);
+        assert!(prompt.contains("Please review"));
+        assert!(prompt.contains("Attached pasted text files"));
+        assert!(prompt.contains(&saved[0].path.display().to_string()));
+
+        let prompt_only = chat_prompt_with_attachments("", &saved);
+        assert!(prompt_only.starts_with("Attached pasted text files"));
     }
 }

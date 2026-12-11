@@ -16,6 +16,7 @@
   import { codingStatusLines, limitsWaitNow, limitsWaitText, plainDecisionTitle, runApprovalCount, runChipText } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
   import { formatStatusLabel } from "../../workflows/completion";
+  import { formatAttachmentSize } from "../../chat/pasted-attachments";
   import AgentMessageBubble from "./AgentMessageBubble.svelte";
   import AgentMessageRow from "./AgentMessageRow.svelte";
   import InterventionCard from "./InterventionCard.svelte";
@@ -44,6 +45,7 @@
   const liveWait = (w: LimitsWait): LimitsWait => limitsWaitNow(w, usage.accounts);
   let actionText = $state("");
   let busy = $state(false);
+  let openAttachmentId = $state<string | null>(null);
   async function openAction() {
     if (item.kind !== "activity" || !item.runId || busy) return;
     busy = true;
@@ -116,7 +118,38 @@
 {:else if item.kind === "message" && item.role === "user"}
   <!-- Your message: a soft bubble on the end edge (visual system §5.2). -->
   <article class="group thread-col flex flex-col items-end pt-2" aria-label="{item.author} message" data-role={item.role}>
-    <p class="max-w-[min(85%,var(--thread-max-width))] rounded-bubble bg-bubble px-4 py-2.5 text-prose break-words whitespace-pre-wrap">{item.text}</p>
+    {#if item.attachments && item.attachments.length > 0}
+      {@const opened = openAttachmentId ? (item.attachments.find((a) => a.id === openAttachmentId) ?? null) : null}
+      <div class="mb-1.5 flex max-w-[min(85%,var(--thread-max-width))] flex-wrap justify-end gap-1.5" data-testid="user-message-attachments">
+        {#each item.attachments as att (att.id)}
+          {@const isOpen = openAttachmentId === att.id}
+          {@const hasPreview = Boolean(att.content || att.preview)}
+          <button
+            type="button"
+            class="inline-flex max-w-full items-center gap-1.5 rounded-control border px-2.5 py-1 text-2xs transition-colors {isOpen ? 'border-accent bg-accent/15 text-fg' : 'border-line bg-surface text-fg hover:bg-hover'}"
+            aria-expanded={hasPreview ? isOpen : undefined}
+            aria-label={i18n.t(isOpen ? "chat.attachment.hidePreview" : "chat.attachment.preview", { name: att.name })}
+            disabled={!hasPreview}
+            onclick={() => (openAttachmentId = isOpen ? null : att.id)}
+            data-testid="user-message-attachment-chip"
+            data-attachment={att.name}
+          >
+            <Icon name="paperclip" size={12} class="shrink-0 text-faint" />
+            <span class="truncate font-mono font-medium">{att.name}</span>
+            <span class="shrink-0 text-faint">· {i18n.t("chat.attachment.lines", { count: att.lineCount })} · {formatAttachmentSize(att.sizeBytes)}</span>
+          </button>
+        {/each}
+      </div>
+      {#if opened && (opened.content || opened.preview)}
+        <pre
+          class="mb-1.5 max-h-56 w-full max-w-[min(85%,var(--thread-max-width))] overflow-auto rounded-control border border-line bg-surface px-3 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-muted"
+          data-testid="user-message-attachment-preview"
+        >{opened.content ?? opened.preview}</pre>
+      {/if}
+    {/if}
+    {#if item.text.trim().length > 0}
+      <p class="max-w-[min(85%,var(--thread-max-width))] rounded-bubble bg-bubble px-4 py-2.5 text-prose break-words whitespace-pre-wrap">{item.text}</p>
+    {/if}
     <span class="mt-0.5 px-1 text-2xs text-faint opacity-0 transition-opacity duration-150 group-hover:opacity-100">{time(item.at)}</span>
   </article>
 {:else if item.kind === "message"}

@@ -52,6 +52,8 @@ import { arr, b, n, nOrNull, obj, s, sOrNull, type ChatModelPick, type DaemonOp,
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
+import type { DraftAttachment } from "../chat/pasted-attachments";
+import type { ChatAttachmentInput, MessageAttachment } from "../ipc/types";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -1055,10 +1057,40 @@ export class DaemonStore {
    * Sends one chat message. `pick` is the account, model and options chosen in the message box
    * for this turn; without it the project's own default model answers.
    */
-  async sendOrc(text: string, commandId?: string, pick?: ChatModelPick | null): Promise<string | null> {
+  async sendOrc(
+    text: string,
+    commandId?: string,
+    pick?: ChatModelPick | null,
+    attachments?: readonly DraftAttachment[] | null,
+  ): Promise<string | null> {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
-    if (commandId) pushThread(this.state, project_id, { kind: "message", id: commandId, at: Date.now(), role: "user", author: "you", streaming: false, text });
+    const staged = attachments && attachments.length > 0 ? attachments : null;
+    const echoAttachments: MessageAttachment[] | undefined = staged?.map((a) => ({
+      id: a.id,
+      name: a.name,
+      sizeBytes: a.sizeBytes,
+      lineCount: a.lineCount,
+      preview: a.preview,
+      content: a.content,
+    }));
+    const payloadAttachments: ChatAttachmentInput[] | undefined = staged?.map((a) => ({
+      name: a.name,
+      content: a.content,
+      mime_type: a.mimeType,
+    }));
+    if (commandId) {
+      pushThread(this.state, project_id, {
+        kind: "message",
+        id: commandId,
+        at: Date.now(),
+        role: "user",
+        author: "you",
+        streaming: false,
+        text,
+        ...(echoAttachments ? { attachments: echoAttachments } : {}),
+      });
+    }
     const echo = commandId ? this.state.threads[project_id]?.find(item => item.id === commandId) : undefined;
     this.chatInFlight[project_id] = (this.chatInFlight[project_id] ?? 0) + 1;
     this.wakeWatch?.();
@@ -1070,6 +1102,7 @@ export class DaemonStore {
           op: "orc_chat",
           project_id,
           text,
+          ...(payloadAttachments ? { attachments: payloadAttachments } : {}),
           ...(commandId ? { command_id: commandId } : {}),
           ...(pick ? { model: { instance_id: pick.instance_id, model: pick.model }, ...(options ? { options } : {}) } : {}),
         },

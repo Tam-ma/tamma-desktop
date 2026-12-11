@@ -9,6 +9,7 @@ import { KeybindingRegistry, type SetBindingResult, type ShortcutAction } from "
 import type { HandoffReceipt } from "../shell/handoff";
 import type { PolicyChange } from "../ipc/types";
 import type { ChatModelPick } from "../ipc/daemon-ops";
+import type { DraftAttachment } from "../chat/pasted-attachments";
 import type { RightTab } from "./reducer";
 
 import { resolveSettingsTarget, type LegacySettingsSection, type SettingsSectionId } from "../settings/pages";
@@ -203,6 +204,9 @@ export class UiStore {
 
   /** Composer drafts per project; only cleared on a committed receipt. */
   drafts = $state<Record<string, string>>({});
+
+  /** Pasted text file attachments staged in the composer, per project. */
+  draftAttachments = $state<Record<string, DraftAttachment[]>>({});
 
   /** The account, model and options chosen in the message box, per conversation. */
   chatPicks = $state<Record<string, ChatModelPick | null>>({});
@@ -567,6 +571,24 @@ export class UiStore {
 
   setDraft(projectId: string, text: string): void {
     this.drafts[projectId] = text;
+  }
+
+  attachmentsFor(projectId: string | null): DraftAttachment[] {
+    return projectId ? (this.draftAttachments[projectId] ?? []) : [];
+  }
+
+  setAttachments(projectId: string, attachments: DraftAttachment[]): void {
+    if (attachments.length) this.draftAttachments[projectId] = attachments;
+    else delete this.draftAttachments[projectId];
+  }
+
+  addAttachment(projectId: string, attachment: DraftAttachment): void {
+    this.draftAttachments[projectId] = [...(this.draftAttachments[projectId] ?? []), attachment];
+  }
+
+  removeAttachment(projectId: string, id: string): void {
+    const next = (this.draftAttachments[projectId] ?? []).filter((a) => a.id !== id);
+    this.setAttachments(projectId, next);
   }
 
   /** The model this conversation sends with; null follows the project's own default. */

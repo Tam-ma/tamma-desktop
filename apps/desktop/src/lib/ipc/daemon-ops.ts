@@ -76,7 +76,15 @@ export type DaemonOp =
   | { op: "project_tamma_model_set"; project_id: string; entries: SettingsEntry[]; expected_revision?: number }
   | { op: "project_tamma_model_clear"; project_id: string }
   | { op: "tamma_status"; project_id?: string }
-  | { op: "orc_chat"; project_id: string; text: string; command_id?: string; model?: ChatModelPick; options?: TurnOptions }
+  | {
+      op: "orc_chat";
+      project_id: string;
+      text: string;
+      attachments?: { name: string; content: string; mime_type?: string }[];
+      command_id?: string;
+      model?: ChatModelPick;
+      options?: TurnOptions;
+    }
   | { op: "orc_approve_start"; project_id: string; proposal_id: string; test_command?: string; lint_command?: string }
   | { op: "orc_dismiss_start"; project_id: string; proposal_id: string }
   | { op: "orc_start_proposal"; project_id: string; proposal_id: string }
