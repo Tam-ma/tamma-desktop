@@ -1089,6 +1089,11 @@ const FOLDER_FACTS_AGE: Duration = Duration::from_secs(10);
 struct FolderFacts {
     real: Option<PathBuf>,
     writable_by_others: bool,
+    /// True on Windows when the folder's only broad write ACE(s) are Windows' default NTFS
+    /// volume-root inherited `Authenticated Users` (`S-1-5-11`) / `Users` (`S-1-5-32-545`)
+    /// write ACEs on a trusted-owner directory. Callers checking an executable inside such a
+    /// folder also verify that the executable itself has a trusted owner.
+    inherited_volume_write: bool,
 }
 
 type FolderFactsCache =
@@ -1115,9 +1120,11 @@ fn folder_facts_in(dir: &Path, cache: &FolderFactsCache) -> FolderFacts {
     }
     // Read without the lock: a slow folder never holds up the others.
     note_disk_read();
+    let (writable_by_others, inherited_volume_write) = folder_write_status(dir);
     let facts = FolderFacts {
         real: std::fs::canonicalize(dir).ok(),
-        writable_by_others: anyone_can_write(dir),
+        writable_by_others,
+        inherited_volume_write,
     };
     // A folder that isn't there is read again next time: it may be created any moment.
     if facts.real.is_none() {
@@ -1141,11 +1148,25 @@ fn in_node_modules(path: &Path) -> bool {
 }
 
 /// Whether another account on this computer could add a program to `dir` (it is world-writable,
-/// or on Windows its access list lets Everyone, Users, Authenticated Users, INTERACTIVE, BATCH,
-/// SERVICE or ANONYMOUS LOGON add files): such a
+/// or on Windows its access list lets Everyone, INTERACTIVE, BATCH, SERVICE, ANONYMOUS LOGON,
+/// or an explicit/elevated/untrusted-owner Users or Authenticated Users entry add files): such a
 /// folder is never searched ([`usable_entry`]).
+///
+/// On Windows, default NTFS volume-root inheritance (`Authenticated Users` Modify or `Users`
+/// WriteData inherited all the way from `C:\`, `D:\`, `E:\`, … without `WriteDac`/`WriteOwner`/
+/// `GenericAll`) is accepted on directories owned by the current user, Administrators, SYSTEM, or
+/// TrustedInstaller; [`writable_by_others_for_file`] and [`usable_program`] additionally require
+/// that executables inside such folders have a trusted owner.
 pub fn writable_by_others(dir: &Path) -> bool {
     folder_facts(dir).writable_by_others
+}
+
+/// Like [`writable_by_others`], and when `dir` only passed via Windows' default volume-root
+/// inherited `Authenticated Users` / `Users` write ACE, also rejects `file` unless `file` itself
+/// is owned by the current user, Administrators, SYSTEM, or TrustedInstaller.
+pub fn writable_by_others_for_file(dir: &Path, file: &Path) -> bool {
+    let facts = folder_facts(dir);
+    facts.writable_by_others || (facts.inherited_volume_write && !has_trusted_owner(file))
 }
 
 /// Whether `path`, as written or with its links resolved, is inside one of `roots` (each also
@@ -1193,8 +1214,12 @@ pub fn usable_program(path: &Path) -> bool {
         && is_local_absolute(&real)
         && !not_the_persons(&real)
         && !inside_any_with(path, Some(&real), &excluded_roots())
-        && path.parent().is_some_and(|dir| !writable_by_others(dir))
-        && real.parent().is_some_and(|dir| !writable_by_others(dir))
+        && path
+            .parent()
+            .is_some_and(|dir| !writable_by_others_for_file(dir, path))
+        && real
+            .parent()
+            .is_some_and(|dir| !writable_by_others_for_file(dir, &real))
 }
 
 static EXCLUDED: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
@@ -1238,76 +1263,281 @@ pub fn sanitize(path: &str) -> String {
         .unwrap_or_default()
 }
 
-#[cfg(unix)]
-fn anyone_can_write(dir: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
+/// Broad Windows SIDs that are never forgiven as NTFS volume-root defaults:
+/// Everyone, INTERACTIVE (`C:\Users\Public`), BATCH, SERVICE, ANONYMOUS LOGON.
+#[cfg(any(windows, test))]
+const WINDOWS_ALWAYS_BROAD_SIDS: &[&str] = &["S-1-1-0", "S-1-5-4", "S-1-5-3", "S-1-5-6", "S-1-5-7"];
+
+/// Windows SIDs that default NTFS volume roots (`C:\`, `D:\`, `E:\`, …) propagate via
+/// inheritance to user-created subdirectories (`Authenticated Users` Modify, `Users` WriteData).
+#[cfg(any(windows, test))]
+const WINDOWS_VOLUME_DEFAULT_SIDS: &[&str] = &["S-1-5-11", "S-1-5-32-545"];
+
+/// Simplified, platform-independent view of a single Windows allow ACE used by
+/// [`classify_windows_dacl_records`] so the volume-root inheritance logic is tested on every OS.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsAllowAce {
+    sid: String,
+    inherit_only: bool,
+    inherited: bool,
+    container_inherit: bool,
+    /// `FILE_ADD_FILE` (bit 1), `GenericWrite`, `GenericAll`, `WriteDac`, or `WriteOwner`.
+    has_write: bool,
+    /// `GenericAll`, `WriteDac`, or `WriteOwner` (never forgiven as a benign volume default).
+    has_elevated: bool,
 }
 
-/// Whether the folder's access list lets a broad group (Everyone, Users, Authenticated Users,
-/// INTERACTIVE, BATCH, SERVICE, ANONYMOUS LOGON) add a file to
-/// it (or write to it, or change its access or owner): any account on this computer could put
-/// a program there. Deny entries are not subtracted, so a folder that allows such a group and
-/// denies it again is still skipped. A folder that isn't there has nothing to check; one that
-/// is there but whose access list can't be read is not trusted (counts as writable).
+/// Classification of one directory's DACL under [`classify_windows_dacl_records`].
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsDaclClass {
+    /// No broad write ACEs at all.
+    Clean,
+    /// Only inherited, non-elevated `Authenticated Users` / `Users` write ACEs (bitmask of
+    /// `[has_au, has_users]`). Safe only when the folder has a trusted owner and every ancestor
+    /// up to the volume root confirms the ACE came from the volume root's default inheritance.
+    InheritedVolumeCandidate { au: bool, users: bool },
+    /// Truly broad, explicit, or elevated write access.
+    WritableByOthers,
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_dacl_records(aces: &[WindowsAllowAce]) -> WindowsDaclClass {
+    let mut au = false;
+    let mut users = false;
+    for ace in aces {
+        if ace.inherit_only || !ace.has_write {
+            continue;
+        }
+        if WINDOWS_ALWAYS_BROAD_SIDS.contains(&ace.sid.as_str()) {
+            return WindowsDaclClass::WritableByOthers;
+        }
+        if WINDOWS_VOLUME_DEFAULT_SIDS.contains(&ace.sid.as_str()) {
+            if !ace.inherited || ace.has_elevated {
+                return WindowsDaclClass::WritableByOthers;
+            }
+            if ace.sid == "S-1-5-11" {
+                au = true;
+            } else {
+                users = true;
+            }
+        }
+    }
+    if au || users {
+        WindowsDaclClass::InheritedVolumeCandidate { au, users }
+    } else {
+        WindowsDaclClass::Clean
+    }
+}
+
+/// Checks an ancestor chain (from immediate parent up to volume root, where the last slice is
+/// the volume root) to prove that `au` / `users` inherited write ACEs came from the volume root
+/// rather than an explicit grant on an intermediate shared folder.
+#[cfg(any(windows, test))]
+fn ancestors_confirm_volume_default(
+    ancestors: &[Vec<WindowsAllowAce>],
+    need_au: bool,
+    need_users: bool,
+) -> bool {
+    let Some((root, intermediates)) = ancestors.split_last() else {
+        return false;
+    };
+    let check_sid = |sid: &str| -> bool {
+        // Every intermediate ancestor may only carry this SID's write ACE as an inherited,
+        // non-elevated ACE — an explicit (non-inherited) grant on an intermediate folder like
+        // `C:\Users\Alice\Shared` fails closed.
+        for level in intermediates {
+            for ace in level {
+                if ace.sid == sid && ace.has_write && (!ace.inherited || ace.has_elevated) {
+                    return false;
+                }
+            }
+        }
+        // The volume root itself must carry a ContainerInherit non-elevated write ACE for this
+        // SID (`InheritOnly` is allowed on the root: `C:\` uses `(OI)(CI)(IO)(M)` / `(CI)(IO)(WD)`).
+        root.iter().any(|ace| {
+            ace.sid == sid && ace.container_inherit && ace.has_write && !ace.has_elevated
+        })
+    };
+    (!need_au || check_sid("S-1-5-11")) && (!need_users || check_sid("S-1-5-32-545"))
+}
+
+#[cfg(unix)]
+fn folder_write_status(dir: &Path) -> (bool, bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let writable = std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o002 != 0);
+    (writable, false)
+}
+
+#[cfg(not(windows))]
+fn has_trusted_owner(_path: &Path) -> bool {
+    true
+}
+
 #[cfg(windows)]
-fn anyone_can_write(dir: &Path) -> bool {
-    use windows_permissions::constants::{
-        AccessRights, AceFlags, AceType, SeObjectType::SE_FILE_OBJECT, SecurityInformation,
+fn is_trusted_owner_sid(owner: &windows_permissions::Sid) -> bool {
+    use windows_permissions::{utilities, LocalBox, Sid};
+    static CURRENT_USER_SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let owner_str = owner.to_string();
+    if matches!(
+        owner_str.as_str(),
+        // BUILTIN\Administrators, NT AUTHORITY\SYSTEM, NT SERVICE\TrustedInstaller
+        "S-1-5-32-544"
+            | "S-1-5-18"
+            | "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    ) {
+        return true;
+    }
+    let current = CURRENT_USER_SID
+        .get_or_init(|| utilities::current_process_sid().ok().map(|s| s.to_string()));
+    if let Some(cur) = current.as_deref() {
+        if owner_str == cur {
+            return true;
+        }
+        if let Ok(cur_sid) = cur.parse::<LocalBox<Sid>>() {
+            return *owner == *cur_sid;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn has_trusted_owner(path: &Path) -> bool {
+    use windows_permissions::constants::{SeObjectType::SE_FILE_OBJECT, SecurityInformation};
+    use windows_permissions::wrappers;
+    let Ok(sd) = wrappers::GetNamedSecurityInfo(
+        path.as_os_str(),
+        SE_FILE_OBJECT,
+        SecurityInformation::Owner,
+    ) else {
+        return false;
     };
-    use windows_permissions::{wrappers, LocalBox, Sid};
-    let Ok(sd) =
-        wrappers::GetNamedSecurityInfo(dir.as_os_str(), SE_FILE_OBJECT, SecurityInformation::Dacl)
-    else {
-        return std::fs::symlink_metadata(dir).is_ok();
-    };
-    // Everyone, Users, Authenticated Users, and the logon groups any signed-in account (or a
-    // service, a batch job, or no account at all) belongs to: INTERACTIVE (`C:\Users\Public`
-    // lets it change files), BATCH, SERVICE and ANONYMOUS LOGON.
-    let broad: Vec<LocalBox<Sid>> = [
-        "S-1-1-0",
-        "S-1-5-32-545",
-        "S-1-5-11",
-        "S-1-5-4",
-        "S-1-5-3",
-        "S-1-5-6",
-        "S-1-5-7",
-    ]
-    .iter()
-    .filter_map(|s| s.parse().ok())
-    .collect();
-    // `FILE_ADD_FILE` (bit 1) puts a new program in the folder.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sd.owner().is_some_and(is_trusted_owner_sid)
+    }))
+    .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn read_windows_allow_aces(
+    sd: &windows_permissions::SecurityDescriptor,
+) -> Option<Vec<WindowsAllowAce>> {
+    use windows_permissions::constants::{AccessRights, AceFlags, AceType};
+    let acl = sd.dacl()?;
     let write = AccessRights::Bit1
         | AccessRights::GenericWrite
         | AccessRights::GenericAll
         | AccessRights::WriteDac
         | AccessRights::WriteOwner;
+    let elevated = AccessRights::GenericAll | AccessRights::WriteDac | AccessRights::WriteOwner;
+    let mut out = Vec::new();
+    for i in 0..acl.len() {
+        let Some(ace) = acl.get_ace(i) else {
+            continue;
+        };
+        if !matches!(
+            ace.ace_type(),
+            AceType::ACCESS_ALLOWED_ACE_TYPE
+                | AceType::ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+                | AceType::ACCESS_ALLOWED_OBJECT_ACE_TYPE
+                | AceType::ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
+        ) {
+            continue;
+        }
+        let Some(sid) = ace.sid() else {
+            continue;
+        };
+        let mask = ace.mask();
+        let flags = ace.flags();
+        out.push(WindowsAllowAce {
+            sid: sid.to_string(),
+            inherit_only: flags.contains(AceFlags::InheritOnly),
+            inherited: flags.contains(AceFlags::Inherited),
+            container_inherit: flags.contains(AceFlags::ContainerInherit),
+            has_write: mask.intersects(write),
+            has_elevated: mask.intersects(elevated),
+        });
+    }
+    Some(out)
+}
+
+#[cfg(windows)]
+fn came_from_volume_root(dir: &Path, need_au: bool, need_users: bool) -> bool {
+    use windows_permissions::constants::{SeObjectType::SE_FILE_OBJECT, SecurityInformation};
+    use windows_permissions::wrappers;
+    let Ok(real) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    let mut ancestors = Vec::new();
+    for ancestor in real.ancestors().skip(1) {
+        let Ok(sd) = wrappers::GetNamedSecurityInfo(
+            ancestor.as_os_str(),
+            SE_FILE_OBJECT,
+            SecurityInformation::Dacl,
+        ) else {
+            return false;
+        };
+        let Ok(Some(aces)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_windows_allow_aces(&sd)
+        })) else {
+            return false;
+        };
+        ancestors.push(aces);
+    }
+    ancestors_confirm_volume_default(&ancestors, need_au, need_users)
+}
+
+/// Whether the folder's access list lets a broad group (Everyone, INTERACTIVE, BATCH, SERVICE,
+/// ANONYMOUS LOGON, or an explicit/elevated/untrusted-owner Users or Authenticated Users entry)
+/// add a file to it (or write to it, or change its access or owner).
+///
+/// Returns `(writable_by_others, inherited_volume_write)`. Deny entries are not subtracted, so a
+/// folder that allows such a group and denies it again is still skipped. A folder that isn't
+/// there has nothing to check; one that is there but whose access list can't be read is not
+/// trusted (counts as writable).
+#[cfg(windows)]
+fn folder_write_status(dir: &Path) -> (bool, bool) {
+    use windows_permissions::constants::{SeObjectType::SE_FILE_OBJECT, SecurityInformation};
+    use windows_permissions::wrappers;
+    let Ok(sd) = wrappers::GetNamedSecurityInfo(
+        dir.as_os_str(),
+        SE_FILE_OBJECT,
+        SecurityInformation::Dacl | SecurityInformation::Owner,
+    ) else {
+        return (std::fs::symlink_metadata(dir).is_ok(), false);
+    };
     // The wrapper panics on an entry type it doesn't know; such a folder is not trusted.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // No access list at all: everyone has full access.
-        let Some(acl) = sd.dacl() else {
-            return true;
+        let Some(aces) = read_windows_allow_aces(&sd) else {
+            return (true, false);
         };
-        (0..acl.len()).filter_map(|i| acl.get_ace(i)).any(|ace| {
-            matches!(
-                ace.ace_type(),
-                AceType::ACCESS_ALLOWED_ACE_TYPE
-                    | AceType::ACCESS_ALLOWED_CALLBACK_ACE_TYPE
-                    | AceType::ACCESS_ALLOWED_OBJECT_ACE_TYPE
-                    | AceType::ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
-            ) && !ace.flags().contains(AceFlags::InheritOnly)
-                && ace.mask().intersects(write)
-                && ace
-                    .sid()
-                    .is_some_and(|sid| broad.iter().any(|b| **b == *sid))
-        })
+        match classify_windows_dacl_records(&aces) {
+            WindowsDaclClass::Clean => (false, false),
+            WindowsDaclClass::WritableByOthers => (true, false),
+            WindowsDaclClass::InheritedVolumeCandidate { au, users } => {
+                if sd.owner().is_some_and(is_trusted_owner_sid)
+                    && came_from_volume_root(dir, au, users)
+                {
+                    (false, true)
+                } else {
+                    (true, false)
+                }
+            }
+        }
     }))
-    .unwrap_or(true)
+    .unwrap_or((true, false))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn anyone_can_write(_dir: &Path) -> bool {
-    false
+fn folder_write_status(_dir: &Path) -> (bool, bool) {
+    (false, false)
+}
+
+#[cfg(all(test, windows))]
+fn anyone_can_write(dir: &Path) -> bool {
+    folder_write_status(dir).0
 }
 
 /// `path` with the folder of `program` first when that folder has its own Node (`node.exe` on
@@ -1775,6 +2005,11 @@ impl Resolver {
                     }
                 }
             }
+            if folders.fnm_dir.is_none() && !has_default_windows_fnm(&folders) {
+                if let Some(dir) = probe_windows_powershell_fnm_dir() {
+                    folders.fnm_dir = Some(dir);
+                }
+            }
             return windows_tool_dirs(&folders);
         }
         let var = |k: &str| {
@@ -1845,6 +2080,128 @@ fn read_login_shell(
 #[cfg(not(unix))]
 fn read_login_shell(_: &Path, _: &Path, _: &[(&str, String)], _: Duration) -> LoginShell {
     LoginShell::Skipped
+}
+
+#[cfg(any(windows, test))]
+const PS_FNM_BEGIN: &str = "__TAMMA_PS_FNM_DIR_BEGIN__";
+#[cfg(any(windows, test))]
+const PS_FNM_END: &str = "__TAMMA_PS_FNM_DIR_END__";
+
+/// Whether any of fnm's default Windows folders already contains a `node-versions` directory.
+fn has_default_windows_fnm(folders: &WindowsFolders) -> bool {
+    [
+        folders.app_data.as_ref().map(|d| d.join("fnm")),
+        folders.local_app_data.as_ref().map(|d| d.join("fnm")),
+        folders.user_profile.as_ref().map(|h| h.join(".fnm")),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|base| is_local_absolute(&base) && base.join("node-versions").is_dir())
+}
+
+/// Extracts a validated local absolute `FNM_DIR` printed by the PowerShell profile probe.
+/// Never accepts `fnm_multishells`, UNC paths, relative paths, or NUL bytes.
+#[cfg(any(windows, test))]
+fn extract_powershell_fnm_dir(output: &str) -> Option<PathBuf> {
+    let start = output.find(PS_FNM_BEGIN)? + PS_FNM_BEGIN.len();
+    let rest = &output[start..];
+    let end = rest.find(PS_FNM_END)?;
+    let raw = rest[..end].trim();
+    if raw.is_empty() || raw.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    let dir = local_folder(raw)?;
+    if temporary_shell_folder(&dir) {
+        return None;
+    }
+    Some(dir)
+}
+
+#[cfg(all(windows, not(test)))]
+fn probe_windows_powershell_fnm_dir() -> Option<PathBuf> {
+    use crate::process::Cmd;
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            const MAX_OUT: u64 = 64 * 1024;
+            let script = format!(
+                "$ErrorActionPreference='SilentlyContinue'; \
+                 $v = $env:FNM_DIR; \
+                 if ($v) {{ Write-Output ('{PS_FNM_BEGIN}' + $v + '{PS_FNM_END}') }}"
+            );
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(pf) = process_var("ProgramFiles").and_then(|v| local_folder(&v)) {
+                let pwsh = pf.join("PowerShell").join("7").join("pwsh.exe");
+                if pwsh.is_file() {
+                    candidates.push(pwsh);
+                }
+            }
+            if let Some(root) = process_var("SystemRoot").and_then(|v| local_folder(&v)) {
+                let ps = root
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe");
+                if ps.is_file() {
+                    candidates.push(ps);
+                }
+            }
+            for shell in candidates {
+                let mut cmd = Cmd::new(&shell);
+                cmd.args(["-NoLogo", "-NonInteractive", "-Command", &script])
+                    .env(crate::AGENT_SESSION_ENV, "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                let Ok(mut child) = cmd.spawn() else {
+                    continue;
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = std::thread::Builder::new()
+                        .name("windows-ps-fnm-dir".into())
+                        .spawn(move || {
+                            let mut buf = Vec::new();
+                            let _ = stdout.take(MAX_OUT).read_to_end(&mut buf);
+                            let _ = tx.send(buf);
+                        });
+                }
+                let deadline = Instant::now() + LOGIN_SHELL_TIMEOUT;
+                let exited = loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break true,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        _ => break false,
+                    }
+                };
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    continue;
+                }
+                if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(200)) {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        if let Some(dir) = extract_powershell_fnm_dir(&text) {
+                            return Some(dir);
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+#[cfg(not(all(windows, not(test))))]
+fn probe_windows_powershell_fnm_dir() -> Option<PathBuf> {
+    None
 }
 
 /// The latest resolved `PATH`, read again when asked and older than the given age.
@@ -3659,6 +4016,161 @@ mod windows_safety_tests {
                 .expect("run icacls");
             assert!(granted.status.success(), "{granted:?}");
             assert!(!usable_entry(&shared, &[]), "{sid}");
+        }
+    }
+
+    /// An intermediate folder explicitly granted `Authenticated Users: Modify` under `%TEMP%`
+    /// (whose parent `C:\Users\<user>` broke volume-root inheritance) must still reject its
+    /// children, even though the child's ACE carries `AceFlags::Inherited`.
+    #[test]
+    fn inherited_authenticated_users_from_an_explicit_intermediate_share_is_still_rejected() {
+        let tmp = neutral_tempdir();
+        let parent_share = tmp.path().join("explicit-share");
+        let child = parent_share.join("bin");
+        std::fs::create_dir_all(&child).unwrap();
+        let granted = std::process::Command::new("icacls")
+            .arg(&parent_share)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .expect("run icacls");
+        assert!(granted.status.success(), "{granted:?}");
+        assert!(!usable_entry(&parent_share, &[]));
+        assert!(!usable_entry(&child, &[]));
+    }
+}
+
+#[cfg(test)]
+mod windows_dacl_and_ps_probe_tests {
+    use super::*;
+
+    fn ace(
+        sid: &str,
+        inherited: bool,
+        inherit_only: bool,
+        container_inherit: bool,
+        has_write: bool,
+        has_elevated: bool,
+    ) -> WindowsAllowAce {
+        WindowsAllowAce {
+            sid: sid.to_owned(),
+            inherited,
+            inherit_only,
+            container_inherit,
+            has_write,
+            has_elevated,
+        }
+    }
+
+    #[test]
+    fn classifies_volume_default_inherited_au_and_users_vs_truly_open_acls() {
+        // Inherited Authenticated Users Modify (secondary NTFS drive E:\MEYWD\Roaming\npm)
+        assert_eq!(
+            classify_windows_dacl_records(&[ace("S-1-5-11", true, false, true, true, false)]),
+            WindowsDaclClass::InheritedVolumeCandidate {
+                au: true,
+                users: false
+            }
+        );
+        // Inherited Users WriteData (subfolder under C:\)
+        assert_eq!(
+            classify_windows_dacl_records(&[ace("S-1-5-32-545", true, false, true, true, false)]),
+            WindowsDaclClass::InheritedVolumeCandidate {
+                au: false,
+                users: true
+            }
+        );
+        // Explicit (non-inherited) Authenticated Users Modify is still rejected
+        assert_eq!(
+            classify_windows_dacl_records(&[ace("S-1-5-11", false, false, true, true, false)]),
+            WindowsDaclClass::WritableByOthers
+        );
+        // Inherited Authenticated Users Full Control (WriteDac/WriteOwner/GenericAll) is rejected
+        assert_eq!(
+            classify_windows_dacl_records(&[ace("S-1-5-11", true, false, true, true, true)]),
+            WindowsDaclClass::WritableByOthers
+        );
+        // Everyone, INTERACTIVE, BATCH, SERVICE, ANONYMOUS are always rejected even if inherited
+        for sid in ["S-1-1-0", "S-1-5-4", "S-1-5-3", "S-1-5-6", "S-1-5-7"] {
+            assert_eq!(
+                classify_windows_dacl_records(&[ace(sid, true, false, true, true, false)]),
+                WindowsDaclClass::WritableByOthers,
+                "{sid}"
+            );
+        }
+        // Read-only and InheritOnly ACEs are clean
+        assert_eq!(
+            classify_windows_dacl_records(&[
+                ace("S-1-5-32-545", true, false, true, false, false),
+                ace("S-1-5-11", false, true, true, true, false),
+            ]),
+            WindowsDaclClass::Clean
+        );
+    }
+
+    #[test]
+    fn ancestors_distinguish_volume_root_default_from_intermediate_explicit_share() {
+        // E:\MEYWD\Roaming\npm -> ancestors: [E:\MEYWD\Roaming, E:\MEYWD, E:\]
+        let volume_chain = vec![
+            vec![ace("S-1-5-11", true, false, true, true, false)],
+            vec![ace("S-1-5-11", true, false, true, true, false)],
+            // Volume root E:\ has explicit ContainerInherit Modify for AU
+            vec![ace("S-1-5-11", false, false, true, true, false)],
+        ];
+        assert!(ancestors_confirm_volume_default(&volume_chain, true, false));
+
+        // C:\nvm4w\nodejs -> C:\ uses InheritOnly ContainerInherit for Users WD
+        let c_drive_chain = vec![
+            vec![ace("S-1-5-32-545", true, false, true, true, false)],
+            vec![ace("S-1-5-32-545", false, true, true, true, false)],
+        ];
+        assert!(ancestors_confirm_volume_default(
+            &c_drive_chain,
+            false,
+            true
+        ));
+
+        // Intermediate explicit share C:\Users\Alice\Shared\bin -> rejected!
+        let intermediate_share = vec![
+            vec![ace("S-1-5-11", false, false, true, true, false)], // explicit on Shared!
+            vec![],                                                 // C:\Users\Alice
+            vec![ace("S-1-5-11", false, true, true, true, false)],  // C:\
+        ];
+        assert!(!ancestors_confirm_volume_default(
+            &intermediate_share,
+            true,
+            false
+        ));
+
+        // Empty ancestors (volume root itself) -> rejected!
+        assert!(!ancestors_confirm_volume_default(&[], true, false));
+    }
+
+    #[test]
+    fn extracts_validated_fnm_dir_from_powershell_profile_output() {
+        let valid = if cfg!(windows) {
+            r"E:\Tools\fnm"
+        } else {
+            "/opt/tools/fnm"
+        };
+        let noisy =
+            format!("Welcome to PowerShell\r\n{PS_FNM_BEGIN}{valid}{PS_FNM_END}\r\nDone\r\n");
+        assert_eq!(
+            extract_powershell_fnm_dir(&noisy),
+            Some(PathBuf::from(valid))
+        );
+        // Rejects volatile fnm_multishells, UNC, relative, and empty values
+        let multishell = if cfg!(windows) {
+            r"C:\Users\dev\AppData\Local\fnm_multishells\123_456"
+        } else {
+            "/Users/dev/fnm_multishells/123_456"
+        };
+        for bad in [
+            format!("{PS_FNM_BEGIN}{multishell}{PS_FNM_END}"),
+            format!(r"{PS_FNM_BEGIN}\\host\share\fnm{PS_FNM_END}"),
+            format!("{PS_FNM_BEGIN}relative\\fnm{PS_FNM_END}"),
+            format!("{PS_FNM_BEGIN}   {PS_FNM_END}"),
+        ] {
+            assert_eq!(extract_powershell_fnm_dir(&bad), None, "{bad}");
         }
     }
 }
