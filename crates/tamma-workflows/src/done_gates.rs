@@ -250,6 +250,113 @@ fn is_criterion_id(s: &str) -> bool {
         && s.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// Whether a criterion states *only* that the project's test suite and/or lint command passes
+/// (for example `` "`npm test` exits successfully. [CONTRIBUTING.md:6] [asks ASK-25]" ``).
+/// Such meta-criteria are verified directly by Tamma's passing test/lint run rather than
+/// requiring a recursive unit test named after the criterion id. Any criterion that also
+/// describes functional behaviour returns `false`.
+fn is_suite_pass_criterion(text: &str) -> bool {
+    // Strip trailing provenance/ask tags like `[CONTRIBUTING.md:6]` or `[asks ASK-25]`.
+    let mut s = text.trim();
+    while let Some(before) = s.strip_suffix(']') {
+        let Some((head, _tag)) = before.rsplit_once('[') else {
+            break;
+        };
+        s = head.trim_end();
+    }
+    let words: Vec<String> = s
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '-')
+        .map(|w| w.trim_matches(['-', ':']).to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 20 {
+        return false;
+    }
+    const SUBJECT_WORDS: &[&str] = &[
+        "test", "tests", "lint", "linter", "clippy", "pytest", "vitest", "jest", "suite",
+    ];
+    const PASS_WORDS: &[&str] = &[
+        "pass",
+        "passes",
+        "passing",
+        "succeed",
+        "succeeds",
+        "succeeding",
+        "exit",
+        "exits",
+        "exiting",
+        "clean",
+        "cleanly",
+        "successfully",
+        "0",
+    ];
+    const ALLOWED_WORDS: &[&str] = &[
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "cargo",
+        "go",
+        "dotnet",
+        "uv",
+        "run",
+        "test",
+        "tests",
+        "lint",
+        "linter",
+        "clippy",
+        "pytest",
+        "vitest",
+        "jest",
+        "suite",
+        "check",
+        "checks",
+        "command",
+        "commands",
+        "script",
+        "scripts",
+        "pass",
+        "passes",
+        "passing",
+        "succeed",
+        "succeeds",
+        "succeeding",
+        "exit",
+        "exits",
+        "exiting",
+        "code",
+        "status",
+        "0",
+        "zero",
+        "no",
+        "without",
+        "error",
+        "errors",
+        "warning",
+        "warnings",
+        "clean",
+        "cleanly",
+        "successfully",
+        "and",
+        "both",
+        "all",
+        "the",
+        "with",
+        "on",
+        "of",
+        "existing",
+        "new",
+        "automated",
+        "project",
+        "landed",
+        "commit",
+        "main",
+    ];
+    let has_subject = words.iter().any(|w| SUBJECT_WORDS.contains(&w.as_str()));
+    let has_pass = words.iter().any(|w| PASS_WORDS.contains(&w.as_str()));
+    has_subject && has_pass && words.iter().all(|w| ALLOWED_WORDS.contains(&w.as_str()))
+}
+
 /// Matches a criterion's id in test code: `AC-1`, `ac_1`, `ac1` (any case), never `ac10`.
 fn criterion_pattern(id: &str) -> Option<Regex> {
     // Runs of letters and of digits: "AC-1" and "AC1" are both ["AC", "1"].
@@ -1695,10 +1802,13 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
             let mut missing = Vec::new();
             for c in &criteria {
                 // A new test whose name names the criterion, in a suite that passed and
-                // whose runner reported the tests it ran.
-                let by_test = inp.tests_passed
-                    && inp.tests_counted.is_some_and(|n| n > 0)
-                    && d.added_cases.iter().any(|l| names_criterion(&c.id, l));
+                // whose runner reported the tests it ran — or a pure meta criterion that
+                // only asserts the test/lint suite itself passes, which `tests_passed`
+                // already proved on this checkout.
+                let suite_verified = inp.tests_passed && inp.tests_counted.is_some_and(|n| n > 0);
+                let by_test = suite_verified
+                    && (d.added_cases.iter().any(|l| names_criterion(&c.id, l))
+                        || is_suite_pass_criterion(&c.text));
                 let by_hand = inp.answers.manual.iter().any(|(id, _, _)| *id == c.id);
                 if !by_test && !by_hand {
                     missing.push(c.id.clone());
@@ -3025,6 +3135,36 @@ mod tests {
         assert_eq!(
             check(&evaluate(&inputs(&one, "Export", None)), "acceptance"),
             &Ok(())
+        );
+    }
+
+    #[test]
+    fn pure_test_and_lint_pass_criteria_are_verified_by_passing_suite() {
+        let doc = "\
+## Acceptance criteria
+
+- AC-1: A CSV downloads.
+- AC-2: `npm test` exits successfully. [CONTRIBUTING.md:6] [asks ASK-25]
+- AC-3: `npm run lint` exits successfully. [CONTRIBUTING.md:6] [asks ASK-25]
+- AC-4: EUR expenses convert half-up and `npm test` passes.
+";
+        let only_ac1 = diff(
+            "tests/export.rs",
+            false,
+            &["#[test]", "fn ac1_downloads() {}"],
+            &[],
+        );
+        // AC-2 and AC-3 are covered by the passing suite; AC-4 has functional behaviour so it
+        // still requires its own named test.
+        let o = evaluate(&inputs(&only_ac1, "Export", Some(doc)));
+        assert_eq!(o.criteria_missing, ["AC-4"]);
+
+        // If the suite itself failed, meta test/lint criteria are NOT satisfied.
+        let mut failing = inputs(&only_ac1, "Export", Some(doc));
+        failing.tests_passed = false;
+        assert_eq!(
+            evaluate(&failing).criteria_missing,
+            ["AC-1", "AC-2", "AC-3", "AC-4"]
         );
     }
 
