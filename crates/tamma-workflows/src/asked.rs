@@ -1169,6 +1169,34 @@ const LEAVES_OUT: &[&str] = &[
     "deferred",
 ];
 
+/// Whether "unsupported" at this place describes input the program refuses ("rejects an
+/// unsupported currency with 400"), not something left out: the word is followed by the
+/// thing it describes and no list ("unsupported features: …" still leaves them out). Tabby
+/// i29n: a test spec case "rejects USD with non-empty rate and unsupported currencies
+/// (ASK-10, ASK-11, ASK-17, ASK-31)" sent the brief back for dropping those four items.
+fn names_what_is_refused(after: &str, phrase: &str) -> bool {
+    if phrase != "unsupported" {
+        return false;
+    }
+    let starts_word =
+        after.starts_with(' ') && after.trim_start().starts_with(|c: char| c.is_alphabetic());
+    starts_word && list_after(after).is_none()
+}
+
+/// The list a left-out phrase heads: what follows a colon that comes right after the phrase
+/// ("Not supported: A, B", "Out of scope, per the approved requirements: A"), within five
+/// words. A colon further on
+/// starts something else: "… unsupported currency … Decisions settled here: (1) …" is not a
+/// list of what is left out.
+fn list_after(after: &str) -> Option<&str> {
+    let (lead, list) = after.split_once(':')?;
+    let words = lead
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .count();
+    (words <= 5 && !lead.contains(['(', ')', '.', ';'])).then_some(list)
+}
+
 /// The sentences of `text`, with a paragraph's wrapped lines joined first (a list item, a
 /// heading, a table row or a blank line starts a new paragraph).
 fn prose_sentences(text: &str) -> Vec<String> {
@@ -1228,7 +1256,8 @@ fn left_out_clauses(text: &str) -> Vec<String> {
         let lower = sentence.to_lowercase();
         let Some((at, phrase)) = LEAVES_OUT
             .iter()
-            .filter_map(|p| lower.find(p).map(|at| (at, *p)))
+            .flat_map(|p| lower.match_indices(p).map(|(at, _)| (at, *p)))
+            .filter(|(at, p)| !names_what_is_refused(&lower[at + p.len()..], p))
             .min_by_key(|(at, _)| *at)
         else {
             continue;
@@ -1245,7 +1274,7 @@ fn left_out_clauses(text: &str) -> Vec<String> {
         }
         let before = &sentence[..at];
         let after = &sentence[at + phrase.len()..];
-        if let Some((_, list)) = after.split_once(':') {
+        if let Some(list) = list_after(after) {
             out.extend(
                 list.split([',', ';'])
                     .flat_map(|p| p.split(" and "))
@@ -1297,11 +1326,17 @@ fn about(clause: &str, item: &Item) -> Option<(bool, usize, usize)> {
     }
     // "Currencies other than USD, EUR and GBP" leaves out everything except what it names,
     // so the words after "other than" are what is kept, not what it is about.
-    let clause = without_kept(&clause);
-    let c = terms(&clause);
+    let kept = without_kept(&clause);
+    // What is left after the kept part is cut is a broad kind ("editing expense fields" from
+    // "Editing expense fields other than rate"): it is about an item only when it says most
+    // of the item. Tabby i29n: that clause sent the requirements back for dropping "`POST
+    // /api/groups/:id/expenses` takes two optional fields" over the words "expense fields".
+    let broad = kept != clause;
+    let c = terms(&kept);
     let own = terms(&item.quote);
     let shared = c.intersection(&own).count();
-    (shared >= 2 && shared * 5 >= c.len() * 3).then(|| (false, shared, shared * 1000 / own.len()))
+    (shared >= 2 && shared * 5 >= c.len() * 3 && (!broad || shared * 2 >= own.len()))
+        .then(|| (false, shared, shared * 1000 / own.len()))
 }
 
 /// Words that introduce what a left-out clause keeps: "anything other than X", "all
@@ -3062,6 +3097,53 @@ mod tests {
         let wrong = exact_changes(&given, "Row text: '€50.00→$54.25'", true);
         assert_eq!(wrong.len(), 1);
         assert_eq!(wrong[0].1, "ASK-6");
+    }
+
+    #[test]
+    fn a_refused_unsupported_input_and_a_far_colon_leave_nothing_out() {
+        // tabby-currency, local run i29n: the brief was sent back for twelve asked items it
+        // only cited, after "unsupported currencies" (input the program refuses) and a colon
+        // far after "unsupported" ("Decisions settled here: (1) …").
+        let l = build(&[message(
+            "m1",
+            "## Goals\n- `POST /api/groups/:id/expenses` takes two optional fields:\n- `currency`: `\"USD\"`, `\"EUR\"` or `\"GBP\"`. The default is `\"USD\"`.\n- `400` for an invalid rate or a USD expense;\n- `404` for an unknown group or expense.\n",
+        )]);
+        let ids: Vec<String> = l.live().iter().map(|i| i.id.clone()).collect();
+        assert_eq!(ids.len(), 4, "{ids:?}");
+        let cited = ids.join(", ");
+        let refused = format!(
+            "AC-2 POST /api/groups/:id/expenses rejects USD with non-empty rate and unsupported currencies ({cited})."
+        );
+        assert!(contradictions(&l, &refused, &[]).is_empty());
+        let far = format!(
+            "Live rates are not supported, and the architecture decisions settled here: (1) 400 invalid rate or USD expense, 404 unknown group or expense; (2) {cited}."
+        );
+        assert!(contradictions(&l, &far, &[]).is_empty());
+        // A list right after the phrase, or "unsupported" said of the items, still counts.
+        let listed = "Unsupported for now: the GBP currency choice.";
+        assert_eq!(contradictions(&l, listed, &[]).len(), 1);
+        let said = format!("The currency field is unsupported ({}).", ids[1]);
+        assert_eq!(contradictions(&l, &said, &[]).len(), 1);
+    }
+
+    #[test]
+    fn a_broad_kind_left_after_the_kept_part_is_not_an_item_it_shares_two_words_with() {
+        // tabby-currency, local run i29n: "Editing expense fields other than rate" was taken
+        // as leaving out "`POST …/expenses` takes two optional fields" (words "expense fields").
+        let l = build(&[message(
+            "m1",
+            "## Goals\n- `POST /api/groups/:id/expenses` takes two optional fields:\n",
+        )]);
+        let scope = vec![
+            "Editing expense fields other than rate (such as description, amount, paidBy, currency, or split) via PATCH.".to_owned(),
+        ];
+        assert!(contradictions(&l, "", &scope).is_empty());
+        // The same kind of clause still leaves out an item it says most of.
+        let l = build(&[message(
+            "m1",
+            "## Goals\n- Expense fields can be edited after saving.\n",
+        )]);
+        assert_eq!(contradictions(&l, "", &scope).len(), 1);
     }
 
     #[test]
