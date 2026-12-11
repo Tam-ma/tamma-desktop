@@ -1,7 +1,10 @@
 <!--
   Interactive question card for Tamma's `chat.ask` prompts: renders Markdown-formatted
-  questions with clickable suggested answers plus an open-text box, and keeps both the
-  formatted question(s) and the user's answer visible on the same card once answered.
+  questions with clickable suggested answers plus an open-text box. When multiple structured
+  questions are asked, presents them as a step-by-step tabbed wizard (one question per step
+  with Back/Next and clickable step tabs so answers can be revised until final submit).
+  Once answered, keeps both the formatted question(s) and the user's answer visible on the
+  same card.
 -->
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
@@ -19,6 +22,7 @@
   const questions = $derived(message.askQuestions ?? []);
   const options = $derived(message.askOptions ?? []);
   const answered = $derived(Boolean(message.answeredText && message.answeredText.trim().length > 0));
+  const multiStep = $derived(questions.length > 1);
 
   const synthesized = $derived(
     questions.length === 1
@@ -31,6 +35,7 @@
 
   let singleDraft = $state("");
   let multiDrafts = $state<Record<string, string>>({});
+  let activeStep = $state(0);
   let sending = $state(false);
   let error = $state<string | null>(null);
 
@@ -40,9 +45,17 @@
       lastMessageId = message.id;
       singleDraft = "";
       multiDrafts = {};
+      activeStep = 0;
       error = null;
     }
   });
+
+  const clampedStep = $derived(
+    questions.length > 0 ? Math.min(Math.max(0, activeStep), questions.length - 1) : 0,
+  );
+  const currentQuestion = $derived(questions[clampedStep] ?? null);
+  const isFirstStep = $derived(clampedStep === 0);
+  const isLastStep = $derived(questions.length <= 1 || clampedStep === questions.length - 1);
 
   function composeAnswer(): string {
     if (questions.length > 0) {
@@ -70,6 +83,12 @@
     error = null;
   }
 
+  function goToStep(index: number): void {
+    if (index < 0 || index >= questions.length) return;
+    activeStep = index;
+    error = null;
+  }
+
   async function submit(): Promise<void> {
     const text = composeAnswer();
     if (!text || sending || answered) return;
@@ -91,7 +110,8 @@
   function onKeydown(e: KeyboardEvent): void {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
-      void submit();
+      if (multiStep && !isLastStep) goToStep(clampedStep + 1);
+      else void submit();
     }
   }
 </script>
@@ -113,6 +133,11 @@
       <h3 id="{uid}-title" class="truncate text-xs font-semibold text-fg">
         {i18n.t("chat.question.title")}
       </h3>
+      {#if !answered && multiStep}
+        <span class="text-2xs text-muted" data-testid="question-card-step-counter">
+          {i18n.t("chat.question.stepOf", { current: clampedStep + 1, total: questions.length })}
+        </span>
+      {/if}
     </div>
     <div class="flex shrink-0 items-center gap-2">
       <span
@@ -133,19 +158,121 @@
     </div>
   {/if}
 
-  {#if questions.length > 0}
-    <ol class="mt-2.5 space-y-2.5" data-testid="question-card-list">
+  {#if questions.length > 0 && !answered}
+    {#if multiStep}
+      <div
+        class="mt-2.5 flex flex-wrap items-center gap-1.5"
+        role="tablist"
+        aria-label={i18n.t("chat.question.title")}
+        data-testid="question-card-steps"
+      >
+        {#each questions as q, i (q.id)}
+          {@const active = i === clampedStep}
+          {@const hasAnswer = (multiDrafts[q.id] ?? "").trim().length > 0}
+          <button
+            type="button"
+            role="tab"
+            id="{uid}-tab-{i}"
+            aria-selected={active}
+            aria-controls="{uid}-panel"
+            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-2xs transition-colors {active
+              ? 'border-accent bg-accent/15 font-semibold text-fg'
+              : hasAnswer
+                ? 'border-ok/40 bg-ok/10 text-ok hover:border-ok'
+                : 'border-line bg-surface text-muted hover:text-fg'}"
+            disabled={sending}
+            onclick={() => goToStep(i)}
+            data-testid="question-card-step-tab"
+            data-step={i}
+            data-question={q.id}
+            data-step-answered={hasAnswer ? "true" : "false"}
+          >
+            {#if hasAnswer}
+              <Icon name="check" size={11} />
+            {/if}
+            <span>{i18n.t("chat.question.stepTab", { number: i + 1 })}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if currentQuestion}
+      {@const q = currentQuestion}
+      <div
+        id="{uid}-panel"
+        role={multiStep ? "tabpanel" : undefined}
+        aria-labelledby={multiStep ? `${uid}-tab-${clampedStep}` : undefined}
+        class="mt-2.5 rounded-md border border-line/70 bg-surface px-3.5 py-3"
+        data-testid="question-card-item"
+        data-question={q.id}
+        data-step={clampedStep}
+      >
+        <div class="min-w-0">
+          <MarkdownText class="text-sm leading-relaxed" text={q.text} />
+        </div>
+
+        {#if q.options.length > 0}
+          <div class="mt-2.5">
+            <p class="mb-1.5 text-2xs font-medium text-muted">{i18n.t("chat.question.suggestedHeading")}</p>
+            <div
+              class="flex flex-wrap gap-1.5"
+              role="group"
+              aria-label={i18n.t("requirements.answerLabel", { question: q.text })}
+            >
+              {#each q.options as option (option)}
+                {@const selected = (multiDrafts[q.id] ?? "") === option}
+                <button
+                  type="button"
+                  class="btn btn-sm h-auto py-1 text-left whitespace-normal {selected
+                    ? 'border-accent bg-accent/15 font-medium text-fg'
+                    : ''}"
+                  aria-pressed={selected}
+                  disabled={sending}
+                  onclick={() => pickMultiOption(q.id, option)}
+                  data-testid="question-card-option"
+                  data-question={q.id}
+                  data-option={option}
+                >
+                  {option}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        <textarea
+          {...plainText}
+          id="{uid}-q{clampedStep}"
+          class="field mt-2.5 min-h-12 w-full text-xs"
+          aria-label={i18n.t("requirements.answerLabel", { question: q.text })}
+          placeholder={i18n.t(
+            q.options.length > 0
+              ? "chat.question.openOrPickPlaceholder"
+              : "chat.question.openPlaceholder",
+          )}
+          value={multiDrafts[q.id] ?? ""}
+          oninput={(e) => {
+            multiDrafts = { ...multiDrafts, [q.id]: (e.currentTarget as HTMLTextAreaElement).value };
+            error = null;
+          }}
+          onkeydown={onKeydown}
+          disabled={sending}
+          data-testid="question-card-input"
+          data-question={q.id}
+        ></textarea>
+      </div>
+    {/if}
+  {:else if questions.length > 0 && answered}
+    <ol class="mt-2.5 space-y-2" data-testid="question-card-list">
       {#each questions as q, i (q.id)}
         <li
-          class="rounded-md border border-line/70 bg-surface px-3 py-2.5"
+          class="rounded-md border border-line/60 bg-surface px-3 py-2"
           data-testid="question-card-item"
           data-question={q.id}
         >
           <div class="flex items-start gap-2">
-            {#if questions.length > 1}
-              <span
-                class="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-surface-2 text-2xs font-semibold text-muted"
-              >
+            {#if multiStep}
+              <span class="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-surface-2 text-2xs font-semibold text-muted">
                 {i + 1}
               </span>
             {/if}
@@ -153,58 +280,6 @@
               <MarkdownText class="text-sm leading-relaxed" text={q.text} />
             </div>
           </div>
-
-          {#if !answered}
-            {#if q.options.length > 0}
-              <div class="mt-2">
-                <p class="mb-1 text-2xs font-medium text-muted">{i18n.t("chat.question.suggestedHeading")}</p>
-                <div
-                  class="flex flex-wrap gap-1.5"
-                  role="group"
-                  aria-label={i18n.t("requirements.answerLabel", { question: q.text })}
-                >
-                  {#each q.options as option (option)}
-                    {@const selected = (multiDrafts[q.id] ?? "") === option}
-                    <button
-                      type="button"
-                      class="btn btn-sm h-auto py-1 text-left whitespace-normal {selected
-                        ? 'border-accent bg-accent/15 font-medium text-fg'
-                        : ''}"
-                      aria-pressed={selected}
-                      disabled={sending}
-                      onclick={() => pickMultiOption(q.id, option)}
-                      data-testid="question-card-option"
-                      data-question={q.id}
-                      data-option={option}
-                    >
-                      {option}
-                    </button>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <textarea
-              {...plainText}
-              id="{uid}-q{i}"
-              class="field mt-2 min-h-10 w-full text-xs"
-              aria-label={i18n.t("requirements.answerLabel", { question: q.text })}
-              placeholder={i18n.t(
-                q.options.length > 0
-                  ? "chat.question.openOrPickPlaceholder"
-                  : "chat.question.openPlaceholder",
-              )}
-              value={multiDrafts[q.id] ?? ""}
-              oninput={(e) => {
-                multiDrafts = { ...multiDrafts, [q.id]: (e.currentTarget as HTMLTextAreaElement).value };
-                error = null;
-              }}
-              onkeydown={onKeydown}
-              disabled={sending}
-              data-testid="question-card-input"
-              data-question={q.id}
-            ></textarea>
-          {/if}
         </li>
       {/each}
     </ol>
@@ -254,18 +329,45 @@
   {/if}
 
   {#if !answered}
-    <div class="mt-2.5 flex items-center justify-end gap-2">
-      <button
-        type="button"
-        class="btn btn-sm btn-primary"
-        disabled={!canSend}
-        onclick={() => void submit()}
-        data-testid="question-card-send"
-      >
-        <Icon name="send" size={12} />{sending
-          ? i18n.t("chat.question.sending")
-          : i18n.t("chat.question.send")}
-      </button>
+    <div class="mt-2.5 flex items-center justify-between gap-2">
+      <div>
+        {#if multiStep && !isFirstStep}
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={sending}
+            onclick={() => goToStep(clampedStep - 1)}
+            data-testid="question-card-back"
+          >
+            <Icon name="arrowLeft" size={12} />{i18n.t("chat.question.back")}
+          </button>
+        {/if}
+      </div>
+      <div class="flex items-center gap-2">
+        {#if multiStep && !isLastStep}
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={sending}
+            onclick={() => goToStep(clampedStep + 1)}
+            data-testid="question-card-next"
+          >
+            {i18n.t("chat.question.next")}<Icon name="arrowRight" size={12} />
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={!canSend}
+            onclick={() => void submit()}
+            data-testid="question-card-send"
+          >
+            <Icon name="send" size={12} />{sending
+              ? i18n.t("chat.question.sending")
+              : i18n.t("chat.question.send")}
+          </button>
+        {/if}
+      </div>
     </div>
     {#if error}
       <p class="mt-1.5 text-xs text-danger" role="alert" data-testid="question-card-error">{error}</p>

@@ -71,7 +71,7 @@ describe("QuestionCard and chat.ask projection", () => {
     expect(sendSpy.mock.calls[0]?.[0]).toBe("PDF with summary header");
   });
 
-  it("renders structured multi-question cards with per-question suggestions and open text", async () => {
+  it("renders multi-question cards as a step-by-step tabbed wizard with back/next and answer revision", async () => {
     const sendSpy = vi.spyOn(daemon, "sendOrc").mockResolvedValue(null);
     const msg: MessageItem = {
       kind: "message",
@@ -90,22 +90,48 @@ describe("QuestionCard and chat.ask projection", () => {
 
     render(OrcRow, { props: { item: msg } });
 
-    // Synthesized fallback text should not duplicate the structured list.
+    // Synthesized fallback text should not duplicate the wizard questions.
     expect(screen.queryByTestId("question-card-prompt")).toBeNull();
-    const items = screen.getAllByTestId("question-card-item");
-    expect(items).toHaveLength(2);
-    expect(items[0]?.querySelector("strong")?.textContent).toBe("export");
-    expect(items[1]?.querySelector("code")?.textContent).toBe("archived");
+    expect(screen.getByTestId("question-card-step-counter")).toHaveTextContent("Question 1 of 2");
 
-    const options = screen.getAllByTestId("question-card-option");
-    await fireEvent.click(options[0]!); // Admins only
+    // Step 1 shows ONLY question 1, with clickable step tabs and Next (not Send yet).
+    const tabs = screen.getAllByTestId("question-card-step-tab");
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0]).toHaveAttribute("aria-selected", "true");
+    expect(tabs[1]).toHaveAttribute("aria-selected", "false");
+    expect(screen.getAllByTestId("question-card-item")).toHaveLength(1);
+    expect(screen.getByTestId("question-card-item").querySelector("strong")?.textContent).toBe("export");
+    expect(screen.queryByTestId("question-card-back")).toBeNull();
+    expect(screen.queryByTestId("question-card-send")).toBeNull();
 
-    const inputs = screen.getAllByTestId("question-card-input") as HTMLTextAreaElement[];
-    await fireEvent.input(inputs[1]!, { target: { value: "Only when toggled on" } });
+    // Pick a suggested answer on step 1 and advance to step 2.
+    const step1Options = screen.getAllByTestId("question-card-option");
+    await fireEvent.click(step1Options[0]!); // Admins only
+    expect(tabs[0]).toHaveAttribute("data-step-answered", "true");
 
+    await fireEvent.click(screen.getByTestId("question-card-next"));
+    expect(screen.getByTestId("question-card-step-counter")).toHaveTextContent("Question 2 of 2");
+    expect(tabs[1]).toHaveAttribute("aria-selected", "true");
+    expect(screen.getAllByTestId("question-card-item")).toHaveLength(1);
+    expect(screen.getByTestId("question-card-item").querySelector("code")?.textContent).toBe("archived");
+    expect(screen.getByTestId("question-card-back")).toBeEnabled();
+
+    // Type an open-text answer on step 2.
+    const step2Input = screen.getByTestId("question-card-input") as HTMLTextAreaElement;
+    await fireEvent.input(step2Input, { target: { value: "Only when toggled on" } });
+
+    // Go back to step 1, verify prior answer is preserved, and revise it.
+    await fireEvent.click(screen.getByTestId("question-card-back"));
+    expect(screen.getByTestId("question-card-step-counter")).toHaveTextContent("Question 1 of 2");
+    expect((screen.getByTestId("question-card-input") as HTMLTextAreaElement).value).toBe("Admins only");
+    await fireEvent.click(screen.getAllByTestId("question-card-option")[1]!); // All members
+
+    // Jump back to step 2 via tab click and submit.
+    await fireEvent.click(tabs[1]!);
+    expect((screen.getByTestId("question-card-input") as HTMLTextAreaElement).value).toBe("Only when toggled on");
     await fireEvent.click(screen.getByTestId("question-card-send"));
     await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
-    expect(sendSpy.mock.calls[0]?.[0]).toBe("1. Admins only\n2. Only when toggled on");
+    expect(sendSpy.mock.calls[0]?.[0]).toBe("1. All members\n2. Only when toggled on");
   });
 
   it("projects asks + reply onto the same QuestionCard and hides the duplicate user bubble", () => {
@@ -200,5 +226,65 @@ describe("RequirementsCard formatted Q&A history", () => {
     expect(history.querySelector("strong")?.textContent).toBe("currency");
     expect(screen.getByTestId("requirements-qa-answer")).toHaveTextContent("Symbol (€50.00)");
     expect(screen.getByTestId("requirements-qa-note")).toHaveTextContent("Keep 2 decimals");
+  });
+
+  it("steps through multiple requirement questions one tab at a time with back/next revision", async () => {
+    const row = {
+      run_id: "req-wizard",
+      project_id: "repo",
+      thread_id: "orc:repo",
+      stage: "ask",
+      status: "active",
+      waiting_for_you: true,
+      wait: {
+        wait_id: "w-1",
+        kind: "question",
+        options: [{ id: "answer", label: "answer" }],
+        questions: [
+          { id: "q1", text: "First **question**?", options: ["Alpha", "Beta"] },
+          { id: "q2", text: "Second `question`?", options: ["Yes", "No"] },
+        ],
+      },
+    };
+    const ops: DaemonOp[] = [];
+    vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const { op } = args as { op: DaemonOp };
+      ops.push(op);
+      if (op.op === "requirements_get") return { ...row, questions: row.wait.questions, answers: [], held_messages: [] };
+      return { runs: [] };
+    });
+
+    render(RequirementsCard, { run: normalizeRun(row)! });
+
+    const tabs = screen.getAllByTestId("requirements-step-tab");
+    expect(tabs).toHaveLength(2);
+    expect(screen.getByTestId("requirements-step-counter")).toHaveTextContent("Question 1 of 2");
+    expect(screen.getAllByTestId("requirements-question")).toHaveLength(1);
+    expect(screen.queryByTestId("requirements-send")).toBeNull();
+
+    // Answer step 1 and click Next.
+    await fireEvent.click(screen.getAllByTestId("requirements-suggested")[0]!); // Alpha
+    await fireEvent.click(screen.getByTestId("requirements-next"));
+    expect(screen.getByTestId("requirements-step-counter")).toHaveTextContent("Question 2 of 2");
+
+    // Answer step 2, go Back to revise step 1, then return to step 2 and submit.
+    await fireEvent.click(screen.getAllByTestId("requirements-suggested")[1]!); // No
+    await fireEvent.click(screen.getByTestId("requirements-back"));
+    await fireEvent.click(screen.getAllByTestId("requirements-suggested")[1]!); // Beta
+    await fireEvent.click(tabs[1]!);
+    await fireEvent.click(screen.getByTestId("requirements-send"));
+
+    await waitFor(() =>
+      expect(ops.filter((op) => op.op === "requirements_respond")).toEqual([
+        expect.objectContaining({
+          op: "requirements_respond",
+          choice: "answer",
+          answers: [
+            { question_id: "q1", answer: "Beta" },
+            { question_id: "q2", answer: "No" },
+          ],
+        }),
+      ]),
+    );
   });
 });
