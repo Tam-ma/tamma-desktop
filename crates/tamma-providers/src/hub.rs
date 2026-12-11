@@ -973,7 +973,16 @@ fn default_role_turn_options(
 ) -> Option<TurnOptions> {
     if !matches!(
         role,
-        Some("orchestrator" | "product_owner" | "planner" | "reviewer")
+        Some(
+            "orchestrator"
+                | "product_owner"
+                | "planner"
+                | "reviewer"
+                | "researcher"
+                | "analyst"
+                | "architect"
+                | "ux_designer"
+        )
     ) {
         return None;
     }
@@ -12981,7 +12990,16 @@ mod r17_findings {
     #[test]
     fn default_role_turn_options_sets_low_for_non_coding_roles_only_when_supported() {
         let codex_opts = model_options(&DriverKind::Codex, &json!({}), "gpt-6.2-astra");
-        for role in ["orchestrator", "product_owner", "planner", "reviewer"] {
+        for role in [
+            "orchestrator",
+            "product_owner",
+            "planner",
+            "reviewer",
+            "researcher",
+            "analyst",
+            "architect",
+            "ux_designer",
+        ] {
             assert_eq!(
                 default_role_turn_options(Some(role), &codex_opts),
                 Some(TurnOptions {
