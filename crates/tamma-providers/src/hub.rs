@@ -11489,7 +11489,11 @@ fn known_models(driver: &crate::ids::DriverKind) -> &'static [&'static str] {
         Codex => &["gpt-6.2-sol", "gpt-6.2-astra"],
         // https://geminicli.com/docs/cli/model/
         Gemini => &["gemini-2.5-pro", "gemini-2.5-flash"],
-        Antigravity => &["gemini-4-neon-high", "gemini-4-carbon-medium"],
+        Antigravity => &[
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-carbon-medium",
+        ],
         OpenCode => &["opencode/big-pickle", "opencode/beam-free"],
         _ => &[],
     }
