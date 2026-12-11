@@ -1263,6 +1263,21 @@ fn a_design_brief_that_changes_an_exact_string_is_refused() {
         ),
         [asked::EXACT_CHANGED]
     );
+    // An item of the brief's list of things to avoid rules the other space out (Tabby i20t).
+    let avoids = |item: &str| json!({"screens": [{"id": "list", "copy": "The row reads €50.00 → $54.25."}], "avoid": [item]});
+    assert!(codes(
+        avoids("Non-breaking or thin spaces around '→' in the amount text"),
+        None
+    )
+    .is_empty());
+    // Outside such a list, the same words still ask for the other space.
+    assert_eq!(
+        codes(
+            brief("Non-breaking or thin spaces around '→' in the amount text"),
+            None
+        ),
+        [asked::EXACT_CHANGED]
+    );
     let v = asked::document_violations(&l, K::UxSpec, &brief(said), None);
     assert!(
         v[0].message.contains(TABBY_ROW) && v[0].message.contains("U+00A0"),

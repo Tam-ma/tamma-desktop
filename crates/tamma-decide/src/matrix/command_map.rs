@@ -553,7 +553,9 @@ pub(crate) trait FormValidationHost {
         positionals: &[&str],
         read_only: bool,
     ) -> bool;
-    fn check_action_when(&self, action_id: &str) -> bool;
+    /// `read_only` is the form's: its operands were already checked against the folders the
+    /// run may read.
+    fn check_action_when(&self, action_id: &str, read_only: bool) -> bool;
 }
 
 /// Known subcommand-oriented CLIs whose first literal token may be recorded in [`CommandShape`]
@@ -1033,7 +1035,7 @@ impl FormValidationHost for LexicalHost {
     ) -> bool {
         true
     }
-    fn check_action_when(&self, _action_id: &str) -> bool {
+    fn check_action_when(&self, _action_id: &str, _read_only: bool) -> bool {
         true
     }
 }
@@ -2789,7 +2791,7 @@ fn match_compiled_form(
     }
 
     // 6. Evaluate matrix `when` facts on `form.action_id`.
-    if !host.check_action_when(&form.action_id) {
+    if !host.check_action_when(&form.action_id, form.read_only) {
         return Err(MapRejectionReason::WhenFactFailed);
     }
 
