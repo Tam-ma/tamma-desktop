@@ -3175,30 +3175,85 @@ impl ActiveTurnRegistry {
         {
             let (output, tool_calls) = {
                 let st = turn.lock();
-                let mut text = String::new();
-                let mut calls = Vec::new();
+                let mut delta_text = String::new();
+                let mut calls: Vec<Value> = Vec::new();
+                let mut by_call_id: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
                 for ev in &st.events {
                     match ev.event.get("type").and_then(Value::as_str) {
                         Some("text_delta") => {
                             if let Some(chunk) = ev.event.get("text").and_then(Value::as_str) {
-                                text.push_str(chunk);
+                                delta_text.push_str(chunk);
                             }
                         }
-                        Some("tool_call" | "tool_result" | "tool_started" | "tool_completed") => {
+                        Some("tool_call_started") => {
+                            let call_id = ev
+                                .event
+                                .get("call_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let entry = json!({
+                                "call_id": call_id,
+                                "name": ev.event.get("name").cloned().unwrap_or(Value::Null),
+                                "input": ev.event.get("input").cloned().unwrap_or(Value::Null),
+                            });
+                            let idx = calls.len();
+                            calls.push(entry);
+                            if !call_id.is_empty() {
+                                by_call_id.insert(call_id, idx);
+                            }
+                        }
+                        Some("tool_call_completed") => {
+                            let call_id = ev
+                                .event
+                                .get("call_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let is_error = ev
+                                .event
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let exit_code = ev.event.get("exit_code").cloned();
+                            let output_val = ev.event.get("output").cloned().unwrap_or(Value::Null);
+                            if let Some(&idx) = by_call_id.get(call_id) {
+                                if let Some(obj) = calls.get_mut(idx).and_then(Value::as_object_mut)
+                                {
+                                    obj.insert("output".into(), output_val);
+                                    obj.insert("is_error".into(), Value::Bool(is_error));
+                                    obj.insert("success".into(), Value::Bool(!is_error));
+                                    if let Some(code) = exit_code.filter(|v| !v.is_null()) {
+                                        obj.insert("exit_code".into(), code);
+                                    }
+                                }
+                            } else {
+                                calls.push(json!({
+                                    "call_id": call_id,
+                                    "output": output_val,
+                                    "is_error": is_error,
+                                    "success": !is_error,
+                                    "exit_code": exit_code,
+                                }));
+                            }
+                        }
+                        Some("tool_call" | "tool_result") => {
                             calls.push(ev.event.clone());
                         }
                         _ => {}
                     }
                 }
-                if text.trim().is_empty() {
-                    if let Some(out) = payload
-                        .get("output")
-                        .or_else(|| payload.get("result").and_then(|r| r.get("output")))
-                        .and_then(Value::as_str)
-                    {
-                        text.push_str(out);
-                    }
-                }
+                // Prefer the full top-level output from the finished turn payload over
+                // `st.events` deltas (which evict early chunks on long turns past 10,000 events).
+                let top_output = payload
+                    .get("output")
+                    .or_else(|| payload.get("result").and_then(|r| r.get("output")))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let text = match top_output {
+                    Some(out) => out.to_owned(),
+                    None => delta_text,
+                };
                 (text, calls)
             };
             let status_str = match status {
@@ -3209,12 +3264,16 @@ impl ActiveTurnRegistry {
             }
             .to_owned();
             let provider_instance_id = payload
-                .get("instance_id")
+                .pointer("/selected/instance_id")
+                .or_else(|| payload.get("instance_id"))
                 .or_else(|| payload.get("provider_instance_id"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let model = payload
-                .get("model")
+                .get("model_reported")
+                .or_else(|| payload.get("model_resolved"))
+                .or_else(|| payload.pointer("/selected/model"))
+                .or_else(|| payload.get("model"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             hook(FinishedTurnSnapshot {
@@ -5903,6 +5962,70 @@ mod tests {
         assert_eq!(started_own["payload"]["level"], 0);
         assert_eq!(started_own["payload"]["decision"], "auto");
         assert_eq!(started_own["payload"]["decidedBy"], "tamma");
+    }
+
+    #[test]
+    fn on_turn_finished_extracts_selected_provider_model_paired_tools_and_full_output() {
+        let reg = ActiveTurnRegistry::new(Arc::new(|_| {}));
+        let captured: Arc<Mutex<Vec<FinishedTurnSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        reg.set_on_turn_finished(Arc::new(move |snap| {
+            sink.lock().unwrap().push(snap);
+        }));
+        let mut spec = serde_json::from_value::<TurnStartSpec>(json!({
+            "workflow_id": "wf-1",
+            "project_id": "proj-1",
+            "input": "Fix bug"
+        }))
+        .unwrap()
+        .turn_spec();
+        spec.stage_id = Some("implement".into());
+        let (turn, _exec) = reg
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                None,
+                true,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+        turn.push(json!({"type": "text_delta", "text": "partial delta"}));
+        turn.push(json!({
+            "type": "tool_call_started",
+            "call_id": "call-1",
+            "name": "run_command",
+            "input": {"command": "cargo test"}
+        }));
+        turn.push(json!({
+            "type": "tool_call_completed",
+            "call_id": "call-1",
+            "output": "test failed",
+            "is_error": true,
+            "exit_code": 1
+        }));
+        ActiveTurnRegistry::finish(
+            &turn,
+            &Ok(json!({
+                "workflow_id": "wf-1",
+                "status": "completed",
+                "selected": { "instance_id": "codex-work", "model": "gpt-5.4" },
+                "model_reported": "gpt-5.4-codex",
+                "output": "Full untruncated final output",
+            })),
+        );
+        let snaps = captured.lock().unwrap();
+        assert_eq!(snaps.len(), 1);
+        let s = &snaps[0];
+        assert_eq!(s.provider_instance_id.as_deref(), Some("codex-work"));
+        assert_eq!(s.model.as_deref(), Some("gpt-5.4-codex"));
+        assert_eq!(s.output, "Full untruncated final output");
+        assert_eq!(s.tool_calls.len(), 1);
+        assert_eq!(s.tool_calls[0]["name"], "run_command");
+        assert_eq!(s.tool_calls[0]["is_error"], true);
+        assert_eq!(s.tool_calls[0]["success"], false);
+        assert_eq!(s.tool_calls[0]["output"], "test failed");
     }
 }
 

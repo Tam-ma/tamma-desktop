@@ -47,11 +47,11 @@
 
   $effect(() => {
     const q = searchInput.trim();
+    const seq = ++searchSeq;
     if (!ui.paletteOpen || !daemon.isLive || q.length < 2) {
       contextHits = [];
       return;
     }
-    const seq = ++searchSeq;
     const timer = setTimeout(() => {
       void daemon
         .call({
@@ -187,7 +187,18 @@
   }
 </script>
 
-<Dialog.Root bind:open={ui.paletteOpen} onOpenChange={(open) => { if (open) ui.rememberFocus(); }}>
+<Dialog.Root
+  bind:open={ui.paletteOpen}
+  onOpenChange={(open) => {
+    if (open) {
+      ui.rememberFocus();
+    } else {
+      ++searchSeq;
+      searchInput = "";
+      contextHits = [];
+    }
+  }}
+>
   <Dialog.Portal>
     <Dialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
     <Dialog.Content
@@ -208,8 +219,8 @@
                 <Command.GroupItems>
                   {#each items.filter((i) => i.group === group) as item (item.id)}
                     <Command.Item data-testid="palette-item-{item.id}" value={`${group} ${item.label}`} keywords={item.keywords?.split(" ") ?? []} onSelect={() => run(item)} class="flex h-8 cursor-default items-center rounded-control px-2.5 text-[13px] data-selected:bg-active">
-                      <span>{item.label}</span>
-                      {#if item.hint}<span class="ms-auto ps-3 font-mono text-2xs text-faint">{item.hint}</span>{/if}
+                      <span class="min-w-0 truncate">{item.label}</span>
+                      {#if item.hint}<span class="ms-auto shrink-0 ps-3 font-mono text-2xs text-faint">{item.hint}</span>{/if}
                     </Command.Item>
                   {/each}
                 </Command.GroupItems>

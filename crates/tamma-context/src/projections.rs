@@ -121,6 +121,10 @@ pub struct SessionMeta {
     pub record_count: u64,
     pub providers_used: Vec<String>,
     pub models_used: Vec<String>,
+    #[serde(default)]
+    pub last_provider: Option<String>,
+    #[serde(default)]
+    pub last_model: Option<String>,
     pub parent_thread_key: Option<String>,
 }
 
@@ -274,6 +278,8 @@ pub struct SummaryProjection {
     pub record_count: u64,
     pub providers_used: Vec<String>,
     pub models_used: Vec<String>,
+    #[serde(default)]
+    pub files_touched: Vec<String>,
     pub files_touched_count: usize,
     pub tool_calls_count: usize,
     pub failed_tool_calls: usize,
@@ -283,12 +289,31 @@ pub struct SummaryProjection {
     pub last_at_ms: i64,
 }
 
-/// Loads an existing projection JSON if its `_projection_version` matches.
-pub(crate) fn load_cached(path: &Path) -> Option<(u64, Value)> {
+/// Loads an existing projection JSON if its `_projection_version` matches and it deserializes
+/// cleanly into the concrete projection type for `kind`.
+pub(crate) fn load_cached(path: &Path, kind: ProjectionKind) -> Option<(u64, Value)> {
     let raw = std::fs::read_to_string(path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     let ver = val.get("_projection_version").and_then(Value::as_u64)?;
     if ver != u64::from(PROJECTION_VERSION) {
+        return None;
+    }
+    let valid = match kind {
+        ProjectionKind::ContextSnapshot => {
+            serde_json::from_value::<ContextSnapshot>(val.clone()).is_ok()
+        }
+        ProjectionKind::Decisions => {
+            serde_json::from_value::<DecisionsProjection>(val.clone()).is_ok()
+        }
+        ProjectionKind::FilesTouched => {
+            serde_json::from_value::<FilesTouchedProjection>(val.clone()).is_ok()
+        }
+        ProjectionKind::Timeline => {
+            serde_json::from_value::<TimelineProjection>(val.clone()).is_ok()
+        }
+        ProjectionKind::Summary => serde_json::from_value::<SummaryProjection>(val.clone()).is_ok(),
+    };
+    if !valid {
         return None;
     }
     let last_seq = val
@@ -386,8 +411,16 @@ fn fold_context_snapshot(state: &mut ContextSnapshot, records: &[Record], now_ms
         .drain(..)
         .map(|f| (f.path.clone(), f))
         .collect();
-    let mut last_provider = state.session.providers_used.last().cloned();
-    let mut last_model = state.session.models_used.last().cloned();
+    let mut last_provider = state
+        .session
+        .last_provider
+        .clone()
+        .or_else(|| state.session.providers_used.last().cloned());
+    let mut last_model = state
+        .session
+        .last_model
+        .clone()
+        .or_else(|| state.session.models_used.last().cloned());
 
     for rec in records {
         state._last_sequence = state._last_sequence.max(rec.seq);
@@ -476,6 +509,8 @@ fn fold_context_snapshot(state: &mut ContextSnapshot, records: &[Record], now_ms
         });
     }
 
+    state.session.last_provider = last_provider;
+    state.session.last_model = last_model;
     let mut files: Vec<FileTouchEntry> = files_map.into_values().collect();
     files.sort_by_key(|a| std::cmp::Reverse(a.last_seq));
     state.files_modified = files;
@@ -576,7 +611,7 @@ fn fold_timeline(state: &mut TimelineProjection, records: &[Record], now_ms: i64
 }
 
 fn fold_summary(state: &mut SummaryProjection, records: &[Record], now_ms: i64) {
-    let mut files: BTreeSet<String> = BTreeSet::new();
+    let mut files: BTreeSet<String> = state.files_touched.iter().cloned().collect();
     for rec in records {
         state._last_sequence = state._last_sequence.max(rec.seq);
         state.record_count += 1;
@@ -612,6 +647,7 @@ fn fold_summary(state: &mut SummaryProjection, records: &[Record], now_ms: i64) 
         }
     }
     state.files_touched_count = state.files_touched_count.max(files.len());
+    state.files_touched = files.into_iter().take(256).collect();
     state._projection_version = PROJECTION_VERSION;
     state._rebuilt_at_ms = now_ms;
 }
@@ -779,9 +815,48 @@ fn extract_output_summary(data: &Value) -> String {
 }
 
 fn extract_tool_calls(rec: &Record) -> Vec<ToolCallEntry> {
-    let mut out = Vec::new();
+    let mut out: Vec<ToolCallEntry> = Vec::new();
+    let mut by_call_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     if let Some(calls) = rec.data.get("tool_calls").and_then(Value::as_array) {
-        for c in calls.iter().take(64) {
+        for c in calls.iter().take(128) {
+            let call_id = c
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let ev_type = c.get("type").and_then(Value::as_str);
+            let output_summary = c
+                .get("output_summary")
+                .or_else(|| c.get("output"))
+                .or_else(|| c.get("result"))
+                .or_else(|| c.get("error"))
+                .filter(|v| !v.is_null())
+                .map(|v| summarize_if_large(&compact_json(v)));
+            let success = c
+                .get("success")
+                .and_then(Value::as_bool)
+                .or_else(|| c.get("is_error").and_then(Value::as_bool).map(|e| !e))
+                .or_else(|| {
+                    c.get("status")
+                        .and_then(Value::as_str)
+                        .map(|s| s == "completed" || s == "ok")
+                });
+            if ev_type == Some("tool_call_completed") {
+                if let Some(cid) = call_id.as_deref() {
+                    if let Some(&idx) = by_call_id.get(cid) {
+                        if let Some(existing) = out.get_mut(idx) {
+                            if output_summary.is_some() {
+                                existing.output_summary = output_summary;
+                            }
+                            if success.is_some() {
+                                existing.success = success;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             let name = c
                 .get("tool_name")
                 .or_else(|| c.get("name"))
@@ -795,17 +870,7 @@ fn extract_tool_calls(rec: &Record) -> Vec<ToolCallEntry> {
                 .or_else(|| c.get("args"))
                 .map(compact_json)
                 .unwrap_or_default();
-            let output_summary = c
-                .get("output_summary")
-                .or_else(|| c.get("output"))
-                .or_else(|| c.get("result"))
-                .or_else(|| c.get("error"))
-                .map(|v| summarize_if_large(&compact_json(v)));
-            let success = c.get("success").and_then(Value::as_bool).or_else(|| {
-                c.get("status")
-                    .and_then(Value::as_str)
-                    .map(|s| s == "completed" || s == "ok")
-            });
+            let idx = out.len();
             out.push(ToolCallEntry {
                 seq: rec.seq,
                 at_ms: rec.at_ms,
@@ -814,6 +879,9 @@ fn extract_tool_calls(rec: &Record) -> Vec<ToolCallEntry> {
                 output_summary,
                 success,
             });
+            if let Some(cid) = call_id {
+                by_call_id.entry(cid).or_insert(idx);
+            }
         }
     }
     out

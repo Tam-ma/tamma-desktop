@@ -1794,6 +1794,14 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-context/src/project.rs",
+      "function": "invalidate_projections",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::remove_dir_all(&proj_dir);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
       "function": "keep_named",
       "kind": "fs_write",
       "site": "perms::write_atomic(&tmp, &qdir, name, bytes)?;"
@@ -1941,6 +1949,14 @@
       "function": "seal",
       "kind": "fs_write",
       "site": "std::fs::remove_file(&seg)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-context/src/project.rs",
+      "function": "search_readonly",
+      "kind": "durable_state",
+      "site": "let conn = Connection::open_with_flags(&index, flags)?;"
     },
     {
       "count": 1,

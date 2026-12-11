@@ -282,4 +282,78 @@ async fn incremental_projections_track_provider_switches_files_decisions_and_rec
     assert!(recall
         .markdown
         .contains("Previous Session (`t:thread-parent`)"));
+
+    let summary_before = store
+        .project(
+            "proj-x",
+            ThreadKey::thread("thread-child"),
+            ProjectionKind::Summary,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary_before["files_touched_count"], 2);
+
+    // Verify A -> B -> A provider switch detection + cumulative summary files + tool_call_started/completed pairing + large blobbing + workflow stage recall fallback.
+    let mut child3 = TurnOutput::new(
+        Some("proj-x"),
+        ThreadKey::thread("thread-child"),
+        json!({
+            "prompt": "Switch back to claude and verify",
+            "output": "x".repeat(6_000),
+            "tool_calls": [
+                {"type": "tool_call_started", "call_id": "c-1", "name": "edit_file", "input": {"file_path": "src/new_file.rs"}},
+                {"type": "tool_call_completed", "call_id": "c-1", "output": "failed patch", "is_error": true}
+            ]
+        }),
+    );
+    child3.provider_instance_id = Some("claude".into());
+    child3.model = Some("claude-opus-4-6".into());
+    store.submit_turn_output(child3).await.unwrap();
+
+    let snap3 = store
+        .project(
+            "proj-x",
+            ThreadKey::thread("thread-child"),
+            ProjectionKind::ContextSnapshot,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap3["provider_switches"].as_array().unwrap().len(), 2);
+    assert_eq!(snap3["provider_switches"][1]["from_provider"], "codex");
+    assert_eq!(snap3["provider_switches"][1]["to_provider"], "claude");
+
+    let summary = store
+        .project(
+            "proj-x",
+            ThreadKey::thread("thread-child"),
+            ProjectionKind::Summary,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary["files_touched_count"], 3);
+    assert_eq!(summary["failed_tool_calls"], 2);
+
+    // Staged workflow record recalled by bare workflow prefix `w:wf-42`.
+    let mut staged = TurnOutput::new(
+        Some("proj-x"),
+        ThreadKey::stage("wf-42", "implement"),
+        json!({"prompt": "Implement feature", "output": "Done."}),
+    );
+    staged.workflow_id = Some("wf-42".into());
+    staged.stage_id = Some("implement".into());
+    store.submit_turn_output(staged).await.unwrap();
+    let wf_recall = store
+        .recall(RecallQuery {
+            project_id: "proj-x".into(),
+            thread_key: Some("w:wf-42".into()),
+            include_parent: false,
+            format: "json".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(wf_recall.chain.len(), 1);
+    assert_eq!(wf_recall.chain[0].thread_key, "w:wf-42:implement");
 }

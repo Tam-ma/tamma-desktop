@@ -1037,7 +1037,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "context.search",
         Some("tool:context.search"),
         "read",
-        "Full-text search across past provider turns, outputs, tool calls, and decisions stored in Tamma's local context store. Args: query (required), all_projects (optional bool), limit (1-50, default 15).",
+        "Full-text search across past provider turns, outputs, tool calls, and decisions stored in this project's local context store. Args: query (required), limit (1-50, default 15).",
     ),
     (
         "context.recall",

@@ -28,7 +28,15 @@ pub(crate) const INDEX: &str = "index.sqlite";
 const ZSTD_LEVEL: i32 = 3;
 
 /// The `data` fields that move to a blob once they reach [`BLOB_MIN`] bytes after redaction.
-pub(crate) const BLOB_FIELDS: [&str; 4] = ["text", "input", "result", "error"];
+pub(crate) const BLOB_FIELDS: [&str; 7] = [
+    "text",
+    "input",
+    "result",
+    "error",
+    "prompt",
+    "output",
+    "tool_calls",
+];
 pub(crate) const BLOB_MIN: usize = 4096;
 /// A value above this is cut to it before hashing.
 pub(crate) const BLOB_CAP: usize = 32 << 20;
@@ -258,6 +266,45 @@ impl Project {
         Self::finish(dir, id.to_owned(), conn, owner)
     }
 
+    /// Searches a closed project's `index.sqlite` read-only without running recovery.
+    pub(crate) fn search_readonly(dir: &Path, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let index = dir.join(INDEX);
+        if !index.is_file() {
+            return Ok(Vec::new());
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&index, flags)?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        let id: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'project_id'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(Vec::new());
+        };
+        let has_fts: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'search_fts'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_fts {
+            return Ok(Vec::new());
+        }
+        search::search_project(&conn, &id, query, limit)
+    }
+
+    fn invalidate_projections(&self, dir: &str) {
+        let proj_dir = self.dir.join("projections").join(dir);
+        if proj_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&proj_dir);
+        }
+    }
+
     /// Opens a project folder found on disk, naming it from its index. `None` when the folder
     /// never got as far as recording its project id, so it holds no records.
     pub(crate) fn open_existing(dir: PathBuf, owner: Owner) -> Result<Option<Self>> {
@@ -423,6 +470,7 @@ impl Project {
             params![dir, first],
         )?;
         tx.commit()?;
+        self.invalidate_projections(dir);
         Ok(())
     }
 
@@ -653,6 +701,7 @@ impl Project {
         delete_from(&tx, dir, first, raw_len)?;
         recount(&tx, &touched)?;
         tx.commit()?;
+        self.invalidate_projections(dir);
         Ok(())
     }
 
@@ -1168,7 +1217,7 @@ impl Project {
         let file_path = proj_dir.join(file_name);
 
         let (start_after, existing) = if !rebuild {
-            if let Some((last_seq, cached)) = projections::load_cached(&file_path) {
+            if let Some((last_seq, cached)) = projections::load_cached(&file_path, kind) {
                 if last_seq >= highest {
                     return Ok(cached);
                 }
@@ -1217,7 +1266,21 @@ impl Project {
         let threads = self.list_threads(50)?;
         let ordered: Vec<String> = threads.iter().map(|t| t.thread_key.clone()).collect();
         let start_key = match thread_key.filter(|k| !k.trim().is_empty()) {
-            Some(k) => k.trim().to_owned(),
+            Some(k) => {
+                let requested = k.trim();
+                let exact = ThreadKey::from_stored(requested.to_owned());
+                if self.highest_seq(&exact)? > 0 {
+                    requested.to_owned()
+                } else {
+                    // Staged workflow runs are stored as `w:<workflow_id>:<stage>`; resolve a
+                    // `w:<workflow_id>` query to the most recent stage thread for that workflow.
+                    let prefix = format!("{requested}:");
+                    match ordered.iter().find(|t| t.starts_with(&prefix)) {
+                        Some(matched) => matched.clone(),
+                        None => requested.to_owned(),
+                    }
+                }
+            }
             None => match ordered.first() {
                 Some(latest) => latest.clone(),
                 None => {

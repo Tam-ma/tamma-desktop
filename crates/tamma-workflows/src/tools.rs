@@ -207,7 +207,7 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
         action_id: "tool:context.search",
         read_only: true,
         step: "Search stored context",
-        description: "Full-text search across past provider turns, outputs, tool calls, and decisions stored in Tamma's local context store. Args: query (required), all_projects (optional bool, default false), limit (1-50, default 15).",
+        description: "Full-text search across past provider turns, outputs, tool calls, and decisions stored in this project's local context store. Args: query (required), limit (1-50, default 15).",
     },
     BuiltinTool {
         name: "context.recall",
@@ -486,8 +486,6 @@ struct ThreadHistoryArgs {
 struct ContextSearchArgs {
     query: String,
     #[serde(default)]
-    all_projects: Option<bool>,
-    #[serde(default)]
     limit: Option<u64>,
 }
 
@@ -534,7 +532,6 @@ enum Planned {
     },
     ContextSearch {
         query: String,
-        all_projects: bool,
         limit: usize,
     },
     ContextRecall {
@@ -970,11 +967,7 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
                 Some(n) if (1..=50).contains(&n) => n as usize,
                 Some(_) => return Err(WorkflowError::invalid("`limit` must be 1-50")),
             };
-            Planned::ContextSearch {
-                query,
-                all_projects: a.all_projects.unwrap_or(false),
-                limit,
-            }
+            Planned::ContextSearch { query, limit }
         }
         "context.recall" => {
             let a: ContextRecallArgs = parse(args)?;
@@ -1798,11 +1791,7 @@ impl Workflows {
                 self.tool_event(caller, tool, json!({"found": found, "count": count}))?;
                 Ok(out)
             }
-            Planned::ContextSearch {
-                query,
-                all_projects,
-                limit,
-            } => {
+            Planned::ContextSearch { query, limit } => {
                 let Some(src) = self.context_source() else {
                     return Ok(json!({
                         "hits": [],
@@ -1810,8 +1799,8 @@ impl Workflows {
                         "note": "Local context store is not attached.",
                     }));
                 };
-                let project = (!all_projects).then_some(caller.project_id());
-                let out = src.search(project, &query, limit)?;
+                // Always scope agent/tool search to the caller's own project (never cross-project).
+                let out = src.search(Some(caller.project_id()), &query, limit)?;
                 let count = out["hits"].as_array().map_or(0, Vec::len);
                 self.tool_event(caller, tool, json!({"count": count}))?;
                 Ok(out)
@@ -2336,22 +2325,17 @@ mod tests {
         assert_eq!(search.action_id, "tool:context.search");
         assert!(plan(search, json!({"query": ""}), 0).is_err());
         assert!(plan(search, json!({"query": "fts5", "extra": 1}), 0).is_err());
+        assert!(plan(search, json!({"query": "fts5", "all_projects": true}), 0).is_err());
         assert!(plan(search, json!({"query": "fts5", "limit": 500}), 0).is_err());
-        let Planned::ContextSearch {
-            query,
-            all_projects,
-            limit,
-        } = plan(
+        let Planned::ContextSearch { query, limit } = plan(
             search,
-            json!({"query": "  provider handoff  ", "all_projects": true, "limit": 25}),
+            json!({"query": "  provider handoff  ", "limit": 25}),
             0,
         )
-        .expect("valid context.search")
-        else {
+        .expect("valid context.search") else {
             panic!("expected Planned::ContextSearch");
         };
         assert_eq!(query, "provider handoff");
-        assert!(all_projects);
         assert_eq!(limit, 25);
 
         let recall = builtin_tool("context.recall").expect("context.recall registered");

@@ -343,10 +343,10 @@ impl Writer {
             if visited_dirs.contains(name) {
                 continue;
             }
-            if let Ok(Some(p)) = Project::open_existing(dir, self.owner) {
-                if let Ok(hits) = p.search(&query.query, limit) {
-                    all_hits.extend(hits);
-                }
+            // Read-only query on closed projects: avoids running full segment recovery on
+            // every debounced Command Palette keystroke.
+            if let Ok(hits) = Project::search_readonly(&dir, &query.query, limit) {
+                all_hits.extend(hits);
             }
         }
         all_hits.sort_by_key(|a| std::cmp::Reverse(a.at_ms));

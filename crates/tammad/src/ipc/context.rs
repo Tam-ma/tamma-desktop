@@ -220,6 +220,14 @@ pub(crate) fn turn_finished_hook(
                 }
                 _ => ThreadKey::workflow(&snap.workflow_id),
             };
+            // Avoid duplicating `output` inside `result`: keep structured metadata only.
+            let mut result_meta = snap.result;
+            if let Some(obj) = result_meta.as_object_mut() {
+                obj.remove("output");
+                if let Some(nested) = obj.get_mut("result").and_then(Value::as_object_mut) {
+                    nested.remove("output");
+                }
+            }
             let mut out = TurnOutput::new(
                 snap.project_id.as_deref(),
                 key,
@@ -229,7 +237,7 @@ pub(crate) fn turn_finished_hook(
                     "status": snap.status,
                     "role": snap.role,
                     "tool_calls": snap.tool_calls,
-                    "result": snap.result,
+                    "result": result_meta,
                 }),
             );
             out.workflow_id = Some(snap.workflow_id);
@@ -258,16 +266,27 @@ impl DaemonContextSource {
         Self { ctx, rt }
     }
 
-    fn run_blocking<F: std::future::Future>(&self, fut: F) -> F::Output {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if matches!(
-                handle.runtime_flavor(),
-                tokio::runtime::RuntimeFlavor::MultiThread
-            ) {
-                return tokio::task::block_in_place(|| self.rt.block_on(fut));
+    fn run_blocking<F>(&self, fut: F) -> F::Output
+    where
+        F: std::future::Future + Send,
+        F::Output: Send,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle)
+                if matches!(
+                    handle.runtime_flavor(),
+                    tokio::runtime::RuntimeFlavor::MultiThread
+                ) =>
+            {
+                tokio::task::block_in_place(|| self.rt.block_on(fut))
             }
+            Ok(_) => std::thread::scope(|s| {
+                s.spawn(|| self.rt.block_on(fut))
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            }),
+            Err(_) => self.rt.block_on(fut),
         }
-        self.rt.block_on(fut)
     }
 }
 
