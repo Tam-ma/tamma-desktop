@@ -1629,16 +1629,25 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
         ),
         (Some(proofs), true) => {
             use crate::exact_proof::Verdict;
+            let mut only_input_also_holds = true;
             let open: Vec<String> = proofs
                 .iter()
                 .filter_map(|p| {
                     let why = match p.verdict {
                         Verdict::Proven => return None,
-                        Verdict::NotProven => "no test failed when it was changed",
+                        Verdict::NotProven => {
+                            only_input_also_holds = false;
+                            "no test failed when it was changed"
+                        }
                         Verdict::NotFound => {
+                            only_input_also_holds = false;
                             "neither the change's added code nor its added test lines hold it as written"
                         }
+                        Verdict::InputAlsoHolds => {
+                            "the test's own setup or input also holds it, so mutating it could not prove the program produced it"
+                        }
                         Verdict::BaselineFailed => {
+                            only_input_also_holds = false;
                             "the tests did not pass on this commit, so changing it proved nothing"
                         }
                     };
@@ -1647,6 +1656,11 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
                 .collect();
             if open.is_empty() {
                 Ok(())
+            } else if only_input_also_holds {
+                Err(format!(
+                    "Could not prove exact automatically because the test's own setup holds the literal: {}. Confirm as is if the passing tests already verify the rendered output, or add a separate test whose setup does not hold the literal.",
+                    open.join("; ")
+                ))
             } else {
                 Err(format!(
                     "Not shown exact: add an enabled test that asserts the produced output equals or contains {}, so that it fails when any character of the string changes.",
@@ -2281,7 +2295,26 @@ pub(crate) fn resume(
     let visual_resolved = gates == [DoneGate::VisualVerify]
         && wf.outputs.contains_key("visual_verify")
         && crate::visual_verify::completion_blocker(wf).is_none();
-    let verification = confirms || manual || confirms_done || waiting_to_land || visual_resolved;
+    // Tabby i12t: when the only open gate is a run command waiting for the person's
+    // confirmation (not failed or missing) and the person gave no code-change instructions,
+    // "Check again" re-verifies back to the confirmation card instead of launching a code
+    // revision round that cannot confirm a command.
+    let run_command_has_code_failure = wf_local_evidence(tx, &wf.workflow_id)?["run_commands"]
+        .as_array()
+        .is_some_and(|cmds| {
+            cmds.iter()
+                .any(|r| r["state"] != "passed" && r["state"] != "needs_confirmation")
+        });
+    let only_awaiting_confirmation = needs_command_confirmation(request)
+        && gates == [DoneGate::RunCommand]
+        && !run_command_has_code_failure
+        && feedback.is_none_or(|note| remediation_feedback(request, note).is_empty());
+    let verification = confirms
+        || manual
+        || confirms_done
+        || waiting_to_land
+        || visual_resolved
+        || only_awaiting_confirmation;
     // After a round that left the same work open, only the person's own direction starts
     // another. No plan on record is no work for a repair round at all.
     let stalled = request["no_plan"] == true
@@ -3175,6 +3208,29 @@ mod tests {
                 "{err}"
             );
         }
+        inp.exact_proofs = Some(vec![proof(Verdict::InputAlsoHolds)]);
+        let err = check(&evaluate(&inp), "exact_strings").clone().unwrap_err();
+        assert!(
+            err.starts_with("Could not prove exact automatically because the test's own setup holds the literal:")
+                && err.contains("the test's own setup or input also holds it"),
+            "{err}"
+        );
+        // When mixed with a real missing literal, the standard Not shown exact message applies.
+        inp.exact = vec![
+            ("€50.00 → $54.25".to_owned(), "ASK-1".to_owned()),
+            ("Total".to_owned(), "ASK-2".to_owned()),
+        ];
+        inp.exact_proofs = Some(vec![
+            proof(Verdict::InputAlsoHolds),
+            Proof {
+                exact: "Total".to_owned(),
+                origin: "ASK-2".to_owned(),
+                ..proof(Verdict::NotFound)
+            },
+        ]);
+        let mixed = check(&evaluate(&inp), "exact_strings").clone().unwrap_err();
+        assert!(mixed.starts_with("Not shown exact:"), "{mixed}");
+        inp.exact = exact.clone();
         inp.exact_proofs = None;
         assert!(check(&evaluate(&inp), "exact_strings")
             .clone()
@@ -3846,6 +3902,95 @@ mod tests {
         assert_eq!(
             reloaded.outputs["completion_overrides"][0]["note"],
             json!("fallback reason kept")
+        );
+    }
+
+    /// Tabby i12t: when the only open gate is `run_command` waiting on the person's confirmation
+    /// (no failed/missing script) and the person answers "Check again" (`revise`) without
+    /// code-change feedback, `resume` re-verifies instead of launching a code revision round.
+    /// When a script actually failed, or when the person gives code-change feedback, remediation
+    /// still starts.
+    #[test]
+    fn check_again_on_confirmation_only_run_command_skips_code_remediation() {
+        let graph =
+            serde_json::to_string(&crate::engine::definition("adl.issue-to-pr").unwrap().stages)
+                .unwrap();
+        let run_case = |wf_id: &str, state: &str, feedback: Option<&str>| -> i64 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut conn =
+                crate::db::open(&dir.path().join("workflows.sqlite"), "2026-01-01").unwrap();
+            let tx = conn.transaction().unwrap();
+            let outputs = json!({
+                "completion_check": {"verdict": "not_done"},
+                "completion_test_cache": {"passed": true},
+                "done_evidence": {
+                    "run_commands": [
+                        {"script": "deploy:local", "state": state}
+                    ]
+                }
+            });
+            tx.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, created_at, updated_at)
+                 VALUES (?1, 'adl.issue-to-pr', 1, 'local-1', 'proj', 'c', 'running', 9, 0,
+                    0, '{}', ?2, '{}', ?3, '2026-01-01', '2026-01-01')",
+                params![wf_id, graph, outputs.to_string()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO bookmarks (bookmark_id, workflow_id, generation, gate, subject_id,
+                    subject_revision, attempt, request, response_schema, opened_at, closed_at,
+                    consumed_by, response)
+                 VALUES ('bm-1', ?1, 0, ?2, ?3, 'check', 1, ?4, 'not-done/v1',
+                    '2026-01-01', '2026-01-02', 'local-uid:501', ?5)",
+                params![
+                    wf_id,
+                    GATE,
+                    NOT_DONE,
+                    json!({
+                        "kind": NOT_DONE,
+                        "stage": "completion",
+                        "failed_checks": ["run_command"],
+                        "needs_confirmation": ["digest-deploy-local"],
+                        "revision": "rev-1",
+                    })
+                    .to_string(),
+                    json!({"decision": "request_revision"}).to_string(),
+                ],
+            )
+            .unwrap();
+            let wf = crate::engine::load_workflow(&tx, wf_id).unwrap();
+            let bm = crate::tasks::get_bookmark(&tx, "bm-1").unwrap().unwrap();
+            resume(
+                &tx,
+                &wf,
+                &bm,
+                "local-uid:501",
+                feedback,
+                false,
+                "2026-01-02",
+            )
+            .unwrap();
+            let reloaded = crate::engine::load_workflow(&tx, wf_id).unwrap();
+            if reloaded.generation == 0 {
+                assert!(reloaded.outputs.get("completion_check").is_none());
+                assert!(reloaded.outputs.get("completion_test_cache").is_none());
+            }
+            reloaded.generation
+        };
+        // Confirmation-only + empty feedback: re-verify (no code remediation round).
+        assert_eq!(run_case("wf-confirm-only", "needs_confirmation", None), 0);
+        // Script actually failed: starts remediation round.
+        assert_eq!(run_case("wf-failed", "failed", None), 1);
+        // Explicit code-change feedback: starts remediation round.
+        assert_eq!(
+            run_case(
+                "wf-with-feedback",
+                "needs_confirmation",
+                Some("Fix deploy:local to bind localhost:8787")
+            ),
+            1
         );
     }
 }
