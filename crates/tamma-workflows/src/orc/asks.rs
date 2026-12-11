@@ -201,6 +201,20 @@ pub(crate) fn held(conn: &Connection, kind: &str, id: &str, wait_id: &str) -> Re
         .is_some_and(|e| e["wait_id"].as_str() == Some(wait_id)))
 }
 
+/// Whether the wait `wait_id` of `(kind, id)` is currently shown to the person (either not held
+/// for the Orchestrator, or held while the Orchestrator awaits their reply in chat).
+pub(crate) fn awaiting_person(
+    conn: &Connection,
+    kind: &str,
+    id: &str,
+    wait_id: &str,
+) -> Result<bool> {
+    Ok(match crate::inputs::kept(conn, SCOPE, &key(kind, id))? {
+        Some(e) if e["wait_id"].as_str() == Some(wait_id) => e["awaiting_chat"] == true,
+        _ => true,
+    })
+}
+
 /// Drops the hold on `(kind, id)`: it was answered.
 pub(crate) fn settled(conn: &Connection, kind: &str, id: &str) -> Result<()> {
     crate::inputs::forget(conn, SCOPE, &key(kind, id))
@@ -382,8 +396,17 @@ impl Workflows {
             };
             if asked_in_chat {
                 for (k, mut e) in entries {
+                    let already = e["awaiting_chat"] == true;
                     e["awaiting_chat"] = json!(true);
                     crate::inputs::keep(tx, SCOPE, &k, &e)?;
+                    if !already {
+                        crate::engine::set_stage_waiting_on_person(
+                            tx,
+                            e["workflow_id"].as_str(),
+                            true,
+                            "requirements",
+                        )?;
+                    }
                 }
                 return Ok(0);
             }

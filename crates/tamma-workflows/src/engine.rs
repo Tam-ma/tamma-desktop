@@ -1774,6 +1774,50 @@ fn sub_thread_wait_status(gate: &str, waiting_on: Option<&str>) -> &'static str 
     }
 }
 
+/// Updates the active stage sub-thread when a waiting workflow begins or stops waiting on the
+/// person outside a bookmark/coding-run transition (a requirements wait shown to the person, or
+/// an Orchestrator `chat.ask` holding a run's wait while awaiting the person's reply in chat).
+pub(crate) fn set_stage_waiting_on_person(
+    conn: &Connection,
+    workflow_id: Option<&str>,
+    waiting_on_person: bool,
+    resumed_waiting_on: &str,
+) -> Result<()> {
+    let Some(workflow_id) = workflow_id.filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    let Some(wf) = conn
+        .query_row(
+            &format!("{SELECT_WORKFLOW} WHERE workflow_id = ?1"),
+            [workflow_id],
+            row_to_workflow,
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if wf.status != "waiting" || wf.dry_run {
+        return Ok(());
+    }
+    let Some(stage) = wf.graph.get(wf.stage_index) else {
+        return Ok(());
+    };
+    let (status, waiting_on) = if waiting_on_person {
+        ("waiting", "person")
+    } else {
+        ("running", resumed_waiting_on)
+    };
+    sub_thread_waiting_on(
+        conn,
+        &wf,
+        stage,
+        "SUBTHREAD.STATUS.CHANGED",
+        status,
+        None,
+        Some(waiting_on),
+    )
+}
+
 /// A stopped run's card held for the Orchestrator reached the person ([`crate::orc::asks`]):
 /// the run and its stage now wait on them.
 pub(crate) fn escalation_released(
