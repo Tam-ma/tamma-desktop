@@ -438,7 +438,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             }
             change_context(&mut findings);
             contract.push_str(&format!(
-                "Score the requirement below. Reply with one JSON object: \"score\" and \"confidence\" (each a decimal from 0.0 to 1.0), \"rationale\" (not empty) and \"ambiguities\" (a list, empty when there are none; each entry has \"type\" as the guidance says, \"description\" (what is unclear), \"severity\" (\"low\", \"medium\" or \"high\") and \"recommendation\" (the question to ask or the decision to make that resolves it)). Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. Add \"causeUnknown\": true only for a bug that nothing in the report lets an engineer reproduce or locate: it happens now and then, it has no steps, inputs or expected result, or the report says nobody can make it happen. A bug the report gives steps, inputs or an expected result for is not one, even when the report does not say which code is wrong: test-first coding reproduces it with a failing test. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}. Give each ambiguity a severity: low only when every reasonable reading leads to the same tested behaviour; medium or high when the answer changes what is built or what the acceptance criteria would test. Tamma asks the person about every medium or high ambiguity, whatever the score.\n"
+                "Score the requirement below. Reply with one JSON object: \"score\" and \"confidence\" (each a decimal from 0.0 to 1.0), \"rationale\" (not empty) and \"ambiguities\" (a list, empty when there are none; each entry has \"type\" as the guidance says, \"description\" (what is unclear), \"severity\" (\"low\", \"medium\" or \"high\") and \"recommendation\" (the question to ask or the decision to make that resolves it)). Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. Add \"causeUnknown\": true only for a bug that nothing in the report lets an engineer reproduce or locate: it happens now and then, it has no steps, inputs or expected result, or the report says nobody can make it happen. A bug the report gives steps, inputs or an expected result for is not one, even when the report does not say which code is wrong: test-first coding reproduces it with a failing test. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}. Give each ambiguity a severity: low only when every reasonable reading leads to the same tested behaviour; medium or high when the answer changes what is built or what the acceptance criteria would test. Do not manufacture cross-feature restrictions as ambiguities when a section already states its own rules or rejection list (for example, do not ask whether a limit for new user actions also rejects items in a separate bulk import or migration whose rejection cases are already listed). Tamma asks the person about every medium or high ambiguity, whatever the score.\n"
             ));
         }
         policy::ASK => {
@@ -1563,5 +1563,19 @@ mod open_point_regression {
             }),
         );
         assert_eq!(open_points(&output.document.unwrap()), questions);
+    }
+
+    #[test]
+    fn assess_prompt_discourages_invented_cross_feature_restrictions() {
+        let inputs = StageInputs {
+            request: "Add feature A limits and feature B bulk import with explicit rejection list."
+                .into(),
+            ..Default::default()
+        };
+        let prompt = prompt(policy::ASSESS, None, &inputs);
+        assert!(
+            prompt.contains("Do not manufacture cross-feature restrictions as ambiguities"),
+            "{prompt}"
+        );
     }
 }
