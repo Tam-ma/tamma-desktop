@@ -235,6 +235,8 @@ pub struct StageOutput {
     pub local_questions: Vec<ReqQuestion>,
     /// Why the reply was sent back, for the next attempt (local only).
     pub retry_note: Option<String>,
+    /// The same reason as a closed code, for the run's events (never the note's text).
+    pub retry_code: Option<&'static str>,
     /// Asked items the document still leaves out after a repair round, with what it says
     /// instead: the person is asked to keep or drop each one before planning.
     pub asked_proposals: Vec<(String, String)>,
@@ -249,6 +251,7 @@ impl StageOutput {
             document: None,
             local_questions: Vec::new(),
             retry_note: None,
+            retry_code: None,
             asked_proposals: Vec::new(),
         }
     }
@@ -600,6 +603,7 @@ pub fn read_reply(stage: &str, inp: &StageInputs, reply: Result<String, PortErro
     };
     let Some(body) = extract_json_object(&raw) else {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_code = Some("not_json");
         out.retry_note =
             Some("it was not one JSON object. Reply with only the JSON object.".into());
         return out;
@@ -1021,6 +1025,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         .collect();
     if criteria.is_empty() {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_code = Some("no_criteria");
         out.retry_note = Some(
             "it had no acceptance criteria. Give at least one criterion, each with its id.".into(),
         );
@@ -1043,6 +1048,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         .is_some_and(|n| n.starts_with(DEFERRED_NOTE));
     if !deferred.is_empty() && !repairing {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_code = Some("deferred_assumptions");
         out.retry_note = Some(format!(
             "{DEFERRED_NOTE} {}. Write each as a concrete decision of what the system does (for example: \"a rate sent with USD is rejected with 400\", \"no page control for rate correction; PATCH only\"), or, when only the person can decide it, move it to openPoints.",
             deferred
@@ -1096,6 +1102,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         open = fallback;
     } else if inp.assumed && !skipped && point_keys(&open).len() < point_keys(&fallback).len() {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_code = Some("open_points_omitted");
         out.retry_note = Some(format!(
             "openPoints omitted unsettled questions. Include one entry per supplied point ({} total), even if you rephrase them.",
             point_keys(&fallback).len()
@@ -1123,6 +1130,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         .is_some_and(|n| n.starts_with(crate::asked::RETRY_NOTE));
     if !problems.is_empty() && !asked_repairing {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_code = Some("asked_items");
         out.retry_note = Some(crate::asked::retry_note(&problems));
         return out;
     }
@@ -1132,6 +1140,7 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         .collect();
     if document.len() > MAX_DOCUMENT_BYTES {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_code = Some("too_long");
         out.retry_note = Some(format!(
             "the document came to {} KiB, over the {} KiB limit. Write it shorter: one short statement per criterion and no repetition.",
             document.len().div_ceil(1024),

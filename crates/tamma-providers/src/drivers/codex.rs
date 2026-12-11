@@ -79,8 +79,43 @@ pub trait RpcProcess: Send {
 
 /// A running peer: writable stdin, a channel of stdout lines (disconnect = EOF), process control
 /// and an optional bounded stderr capture.
-/// The sandbox Codex uses on a person's own Codex folder (normal sign-in or a chosen folder).
+/// The sandbox Codex uses on a person's own Codex folder (normal sign-in or a chosen folder), for
+/// a Codex without permission profiles.
 pub(crate) const SHARED_FOLDER_SANDBOX: &str = "workspace-write";
+
+/// The permission profile Tamma selects on a person's own Codex folder: Codex's `:workspace`
+/// (writes only inside the project) plus network, so the agent can start the app on a local port
+/// (`npm start`, `wrangler dev`) and install packages. Codex only allows local ports when network
+/// is on. A thread's `sandbox` field would replace the profile, so it is left out.
+pub(crate) const SHARED_FOLDER_PROFILE: &str = "tamma-workspace";
+
+fn shared_folder_profile() -> [(String, Value); 4] {
+    let key = |k: &str| format!("permissions.{SHARED_FOLDER_PROFILE}.{k}");
+    [
+        ("default_permissions".into(), json!(SHARED_FOLDER_PROFILE)),
+        (key("extends"), json!(":workspace")),
+        (key("network.enabled"), json!(true)),
+        (key("network.allow_local_binding"), json!(true)),
+    ]
+}
+
+fn uses_shared_folder_profile(params: &Value) -> bool {
+    params.pointer("/config/default_permissions") == Some(&json!(SHARED_FOLDER_PROFILE))
+}
+
+/// `params` with the permission profile swapped for the plain shared-folder sandbox.
+fn legacy_sandbox(mut params: Value) -> Value {
+    if let Some(config) = params.get_mut("config").and_then(Value::as_object_mut) {
+        for (k, _) in shared_folder_profile() {
+            config.remove(&k);
+        }
+        if config.is_empty() {
+            params.as_object_mut().map(|p| p.remove("config"));
+        }
+    }
+    params["sandbox"] = json!(SHARED_FOLDER_SANDBOX);
+    params
+}
 
 pub struct RpcChannel {
     writer: Option<Box<dyn Write + Send>>,
@@ -1504,15 +1539,15 @@ impl CodexDriver {
         no_native_agents: bool,
     ) -> Value {
         let mut p = json!({ "model": (!model.is_empty()).then_some(model), "approvalPolicy": Self::approval_policy(&ctx.instance) });
-        // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
-        // example to `danger-full-access`): Tamma says which one applies.
-        if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
-            p["sandbox"] = json!(SHARED_FOLDER_SANDBOX);
-        }
         if let Some(cwd) = &ctx.cwd {
             p["cwd"] = json!(cwd.to_string_lossy());
         }
         let mut config = codex_mcp_config(servers);
+        // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
+        // example to `danger-full-access`): Tamma says which permission profile applies.
+        if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
+            config.extend(shared_folder_profile());
+        }
         if let Some(level) = options.and_then(|o| o.reasoning_effort.as_deref()) {
             config.insert("model_reasoning_effort".into(), json!(level));
         }
@@ -1572,9 +1607,23 @@ impl CodexDriver {
             }
             None => "thread/start",
         };
-        let v = conn
-            .call(method, params, self.limits.request_timeout, &exec.cancel)
-            .map_err(|e| call_error(method, e, conn))?;
+        let v = match conn.call(
+            method,
+            params.clone(),
+            self.limits.request_timeout,
+            &exec.cancel,
+        ) {
+            // A Codex without permission profiles refuses the profile settings: it gets the
+            // plain `workspace-write` sandbox instead (no local ports).
+            Err(CallError::Rpc(_)) if uses_shared_folder_profile(&params) => conn.call(
+                method,
+                legacy_sandbox(params),
+                self.limits.request_timeout,
+                &exec.cancel,
+            ),
+            other => other,
+        }
+        .map_err(|e| call_error(method, e, conn))?;
         let id = v
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -2369,14 +2418,48 @@ mod shared_folder_tests {
         ] {
             let (_tmp, ctx) = ctx(home.clone());
             let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
-            assert_eq!(p["sandbox"], SHARED_FOLDER_SANDBOX, "{home:?}");
+            let config = &p["config"];
+            assert_eq!(
+                config["default_permissions"], SHARED_FOLDER_PROFILE,
+                "{home:?}"
+            );
+            let key = |k: &str| format!("permissions.{SHARED_FOLDER_PROFILE}.{k}");
+            assert_eq!(config[key("extends")], ":workspace", "{p}");
+            assert_eq!(config[key("network.allow_local_binding")], true, "{p}");
+            // A `sandbox` field would replace the profile.
+            assert!(p.get("sandbox").is_none(), "{p}");
             assert_eq!(p["approvalPolicy"], "on-request");
         }
         // A separate sign-in keeps the settings Tamma gave it.
         let (_tmp, ctx) = ctx(AccountHome::Isolated);
-        assert!(CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false)
-            .get("sandbox")
-            .is_none());
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        assert!(
+            p.get("sandbox").is_none() && p.get("config").is_none(),
+            "{p}"
+        );
+    }
+
+    #[test]
+    fn a_codex_without_permission_profiles_gets_the_plain_sandbox() {
+        let (_tmp, ctx) = ctx(AccountHome::System);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true);
+        assert!(uses_shared_folder_profile(&p));
+        let legacy = legacy_sandbox(p);
+        assert_eq!(legacy["sandbox"], SHARED_FOLDER_SANDBOX, "{legacy}");
+        assert!(
+            legacy["config"].get("default_permissions").is_none(),
+            "{legacy}"
+        );
+        assert!(!legacy["config"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with("permissions.")));
+        // Other settings stay.
+        assert_eq!(legacy["config"]["features.multi_agent"], false, "{legacy}");
+        // With nothing else set, no empty `config` is sent.
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        assert!(legacy_sandbox(p).get("config").is_none());
     }
 
     #[test]
