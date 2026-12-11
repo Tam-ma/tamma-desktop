@@ -438,7 +438,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             }
             change_context(&mut findings);
             contract.push_str(&format!(
-                "Score the requirement below. Reply with one JSON object: \"score\" and \"confidence\" (each a decimal from 0.0 to 1.0), \"rationale\" (not empty) and \"ambiguities\" (a list, empty when there are none; each entry has \"type\" as the guidance says, \"description\" (what is unclear), \"severity\" (\"low\", \"medium\" or \"high\") and \"recommendation\" (the question to ask or the decision to make that resolves it)). Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. Add \"causeUnknown\": true only for a bug that nothing in the report lets an engineer reproduce or locate: it happens now and then, it has no steps, inputs or expected result, or the report says nobody can make it happen. A bug the report gives steps, inputs or an expected result for is not one, even when the report does not say which code is wrong: test-first coding reproduces it with a failing test. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}. Give each ambiguity a severity: low only when every reasonable reading leads to the same tested behaviour; medium or high when the answer changes what is built or what the acceptance criteria would test. Tamma asks the person about every medium or high ambiguity, whatever the score.\n"
+                "Score the requirement below. Reply with one JSON object: \"score\" and \"confidence\" (each a decimal from 0.0 to 1.0), \"rationale\" (not empty) and \"ambiguities\" (a list, empty when there are none; each entry has \"type\" as the guidance says, \"description\" (what is unclear), \"severity\" (\"low\", \"medium\" or \"high\") and \"recommendation\" (the question to ask or the decision to make that resolves it)). Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. Add \"causeUnknown\": true only when the request is solely a bug investigation whose cause nothing in the report lets an engineer reproduce or locate: it happens now and then, it has no steps, inputs or expected result, or the report says nobody can make it happen. Never set \"causeUnknown\": true when the request also asks for new features or capabilities alongside a bug (because \"causeUnknown\" routes the entire run to pure bug debugging instead of feature implementation), or when the report gives steps, inputs, expected results, or diagnostic clues that test-first coding can reproduce with a failing test. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}. Give each ambiguity a severity: low only when every reasonable reading leads to the same tested behaviour; medium or high when the answer changes what is built or what the acceptance criteria would test. Tamma asks the person about every medium or high ambiguity, whatever the score.\n"
             ));
         }
         policy::ASK => {
@@ -1563,5 +1563,21 @@ mod open_point_regression {
             }),
         );
         assert_eq!(open_points(&output.document.unwrap()), questions);
+    }
+
+    #[test]
+    fn assess_prompt_reserves_cause_unknown_for_bug_only_investigations() {
+        let inputs = StageInputs {
+            request: "Add new features and fix an intermittent bug.".into(),
+            is_bug: true,
+            ..Default::default()
+        };
+        let p = prompt(policy::ASSESS, None, &inputs);
+        assert!(
+            p.contains(
+                "Never set \"causeUnknown\": true when the request also asks for new features"
+            ),
+            "{p}"
+        );
     }
 }
