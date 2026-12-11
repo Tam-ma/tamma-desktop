@@ -4287,6 +4287,46 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-providers/src/turns.rs",
+      "function": "open",
+      "kind": "durable_state",
+      "site": "conn.execute_batch("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/turns.rs",
+      "function": "open",
+      "kind": "durable_state",
+      "site": "let conn = rusqlite::Connection::open(path)?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/turns.rs",
+      "function": "open",
+      "kind": "fs_write",
+      "site": "let _ = std::fs::create_dir_all(parent);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/turns.rs",
+      "function": "save_fields",
+      "kind": "durable_state",
+      "site": "let _ = conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/turns.rs",
+      "function": "save_fields",
+      "kind": "durable_state",
+      "site": "let res = conn.execute("
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-providers/src/turns/store_writer.rs",
       "function": "open",
       "kind": "fs_write",
@@ -6328,6 +6368,26 @@
         "(event via helper)"
       ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "apply_test_overlay",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "apply_test_overlay",
+      "kind": "fs_write",
+      "site": "std::fs::write(&dst, &bytes)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
       "function": "devrun_after",
       "kind": "durable_state",
       "site": "let changed = tx.execute("
@@ -6386,6 +6446,36 @@
       "function": "link_dependency_folders",
       "kind": "fs_write",
       "site": "std::fs::remove_dir_all(&to).map_err(|e| {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "reset_session_prod_for_red_fallback",
+      "kind": "fs_write",
+      "site": "if std::fs::remove_dir(dir).is_err() {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "reset_session_prod_for_red_fallback",
+      "kind": "fs_write",
+      "site": "if trusted::is_symlink(&target) && std::fs::remove_file(&target).is_ok() {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "reset_session_prod_for_red_fallback",
+      "kind": "fs_write",
+      "site": "match std::fs::remove_file(&target) {"
     },
     {
       "count": 1,
@@ -6583,6 +6673,16 @@
         "(event via helper)"
       ],
       "file": "crates/tamma-workflows/src/done_gates.rs",
+      "function": "record_override",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/done_gates.rs",
       "function": "release",
       "kind": "durable_state",
       "site": "tx.execute("
@@ -6604,6 +6704,16 @@
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "apply_diff_verdict",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKFLOW.RUN.WAITING"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "apply_failure_triage",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -6933,16 +7043,6 @@
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "start_workflow",
-      "kind": "durable_state",
-      "site": "tx.execute("
-    },
-    {
-      "count": 1,
-      "events": [
-        "WORKFLOW.RUN.WAITING"
-      ],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "triage_failure",
       "kind": "durable_state",
       "site": "tx.execute("
     },
