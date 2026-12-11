@@ -1,7 +1,8 @@
 //! Structured in-page visual UI audit evaluated inside a headless browser session.
 //!
 //! Checks:
-//! - broken layout (overflow, overlap, off-screen elements, zero-size or invisible interactive elements),
+//! - broken layout (overflow, overlap, off-screen elements, zero-size or invisible interactive elements,
+//!   elements marked `hidden` that a CSS `display` rule still shows),
 //!   explicitly excluding intentional accessibility/CSS patterns (`.sr-only` / visually hidden,
 //!   focus-revealed skip links, `text-overflow: ellipsis` / line-clamp truncation, `aria-hidden` / `inert`);
 //! - broken links (empty/invalid href, missing fragment anchors, bounded same-origin loopback HTTP >= 400);
@@ -16,7 +17,8 @@ use crate::error::{CuError, Result};
 /// One layout defect observed on the rendered page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayoutIssue {
-    /// `"overflow"` | `"overlap"` | `"offscreen"` | `"zero_size_interactive"` | `"invisible_interactive"`.
+    /// `"overflow"` | `"overlap"` | `"offscreen"` | `"zero_size_interactive"` | `"invisible_interactive"`
+    /// | `"hidden_shown"` (marked `hidden` but a CSS `display` rule still shows it).
     pub kind: String,
     pub selector: String,
     pub detail: String,
@@ -274,6 +276,18 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
   // 1a. Document-level horizontal overflow.
   if (vw > 0 && sw > vw + 1) {
     pushLayout('overflow', 'html', `page horizontal overflow (${Math.round(sw)}px > viewport ${Math.round(vw)}px)`);
+  }
+
+  // 1a2. An element marked `hidden` that a style rule still shows: an author `display` rule
+  // (`label { display: block }`) beats the browser's own `[hidden] { display: none }`.
+  for (const el of Array.from(document.querySelectorAll('body [hidden]')).slice(0, 200)) {
+    if ((el.getAttribute('hidden') || '').toLowerCase() === 'until-found') continue;
+    if (el.parentElement && !isDisplayed(el.parentElement)) continue;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    pushLayout('hidden_shown', describeEl(el), `element is marked hidden but still shown (display=${st.display}): a CSS display rule overrides the hidden attribute`);
   }
 
   // 1b. Zero-size or invisible interactive elements & off-screen checks.

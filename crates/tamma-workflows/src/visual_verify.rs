@@ -1303,15 +1303,10 @@ impl Workflows {
     /// otherwise opens a dedicated headless runtime with `HeadlessChromiumBackend::auto()` so
     /// generic `browser.*` RPC callers cannot bypass workflow governance.
     fn resolve_headless_broker(&self) -> Result<HeadlessBrokerHandle<'_>> {
+        // Use the host's runtime only when it was given a headless backend. The daemon gives
+        // it none on purpose, and the stand-in it answers with reads like a missing Chrome.
         if let Some(rt) = self.cfg.ports.native.as_ref() {
-            let caps = rt
-                .browser
-                .backend_capabilities(BackendKind::HeadlessChromium);
-            let explicitly_configured_unavailable = caps
-                .reason
-                .as_deref()
-                .is_some_and(|r| r.contains("no Chromium-based browser binary"));
-            if caps.available || explicitly_configured_unavailable {
+            if rt.browser.has_backend(BackendKind::HeadlessChromium) {
                 return Ok(HeadlessBrokerHandle::Borrowed(&rt.browser));
             }
         }

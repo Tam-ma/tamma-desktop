@@ -2287,3 +2287,63 @@ fn a_step_s_waits_count_against_the_run_s_time() {
         t.wall_ms
     );
 }
+
+#[test]
+fn a_requirements_write_sent_back_is_a_repair_with_its_code() {
+    let write = |seq: u64, end: u32, dur: u32, step: &str| {
+        let mut t = turn(seq, end, dur, &format!("t-{step}"));
+        t.payload["step_id"] = json!(step);
+        t.payload["role"] = json!("product_owner");
+        t
+    };
+    let events = vec![
+        ev(1, "WORKFLOW.RUN.STARTED", 0, json!({"workflow_id": "wf-x"})),
+        ev(
+            2,
+            "REQUIREMENTS.RUN.STARTED",
+            1,
+            json!({"workId": "wf-x", "runId": "req-1", "stage": "write"}),
+        ),
+        ev(
+            3,
+            "REQUIREMENTS.RUN.STEPPED",
+            1,
+            json!({"workId": "wf-x", "runId": "req-1", "stage": "write", "stepSeq": 1}),
+        ),
+        write(4, 20, 19, "write-1"),
+        ev(
+            5,
+            "REQUIREMENTS.RUN.STEPPED",
+            20,
+            json!({"workId": "wf-x", "runId": "req-1", "stage": "write", "stepSeq": 2,
+                   "sentBack": "asked_items"}),
+        ),
+        write(6, 35, 15, "write-2"),
+        ev(
+            7,
+            "WORKFLOW.RUN.COMPLETED",
+            40,
+            json!({"workflow_id": "wf-x", "status": "completed"}),
+        ),
+    ];
+    let t = build("wf-x", &events).unwrap();
+    assert_eq!(t.buckets.total(), t.wall_ms);
+    let first = t
+        .turns
+        .iter()
+        .find(|x| x.step.as_deref() == Some("write-1"))
+        .unwrap();
+    assert_eq!(first.repair, None);
+    let again = t
+        .turns
+        .iter()
+        .find(|x| x.step.as_deref() == Some("write-2"))
+        .unwrap();
+    assert_eq!(
+        again.repair.as_deref(),
+        Some("requirements sent back: asked_items")
+    );
+    assert_eq!(t.buckets.repair_ms, 15_000);
+    let delay = t.delays.iter().find(|d| d.kind == "repair").unwrap();
+    assert_eq!(delay.cause, "requirements sent back: asked_items");
+}
