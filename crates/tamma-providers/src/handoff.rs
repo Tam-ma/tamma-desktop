@@ -1250,7 +1250,7 @@ mod tests {
 
     #[test]
     fn supplied_context_with_recall_snapshot_merges_and_redacts() {
-        let fake_secret = format!("{}{}", "sk-ant-api03-", "secretvalue1234567890abcdef");
+        let fake_secret = format!("{}{}{}", "sk-", "ant-api03-", "secretvalue1234567890abcdef");
         let supplied = SuppliedContext {
             summary: Some("Switch from Claude to Codex.".into()),
             ..SuppliedContext::default()

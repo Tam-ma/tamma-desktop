@@ -2563,7 +2563,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 return Err(bad("query must not contain control characters"));
             }
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
-            m.insert("query".into(), json!(query.trim().chars().take(500).collect::<String>()));
+            m.insert(
+                "query".into(),
+                json!(query.trim().chars().take(500).collect::<String>()),
+            );
             m.insert("all_projects".into(), json!(*all_projects));
             put(&mut m, "limit", limit.map(|n| n.clamp(1, 100)));
             "context.search"
@@ -2575,14 +2578,24 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             format,
         } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
-            if let Some(tk) = thread_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(tk) = thread_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if tk.contains('\0') || tk.chars().any(char::is_control) {
                     return Err(bad("thread_key must not contain control characters"));
                 }
-                m.insert("thread_key".into(), json!(tk.chars().take(256).collect::<String>()));
+                m.insert(
+                    "thread_key".into(),
+                    json!(tk.chars().take(256).collect::<String>()),
+                );
             }
             m.insert("include_parent".into(), json!(*include_parent));
-            if let Some(fmt) = format.as_deref().filter(|f| matches!(*f, "markdown" | "json")) {
+            if let Some(fmt) = format
+                .as_deref()
+                .filter(|f| matches!(*f, "markdown" | "json"))
+            {
                 m.insert("format".into(), json!(fmt));
             }
             "context.recall"
@@ -7569,8 +7582,8 @@ mod tests {
         assert_eq!(rp["include_parent"], true);
         assert_eq!(rp["format"], "json");
 
-        let (im, ip) = plan(&op(json!({ "op": "context_reindex", "project_id": "proj-a" })).unwrap())
-            .unwrap();
+        let (im, ip) =
+            plan(&op(json!({ "op": "context_reindex", "project_id": "proj-a" })).unwrap()).unwrap();
         assert_eq!(im, "context.reindex");
         assert_eq!(ip["project_id"], "proj-a");
     }
