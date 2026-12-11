@@ -2618,7 +2618,7 @@ pub fn exact_changes(
             let masked = hiding
                 .iter()
                 .fold((*line).to_owned(), |l, o| l.replace(o, "\u{1}"));
-            let loose_or_space = prose_sentences(line).iter().any(|sent| {
+            let loose_or_space = full_sentences(line).iter().any(|sent| {
                 let s_lower = sent.to_lowercase();
                 about(sent)
                     && ((spaced && says(&s_lower, OTHER_SPACE)) || (tests && loosens(&s_lower)))
@@ -2628,6 +2628,36 @@ pub fn exact_changes(
                 out.push((exact.clone(), origin.clone(), (*line).to_owned()));
             }
         }
+    }
+    out
+}
+
+/// Splits a single line into full sentences on `.`, `!`, or `?` (past any closing quotes or
+/// brackets, followed by whitespace), keeping `;`-linked clauses in the same sentence.
+fn full_sentences(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut start = 0;
+    for (k, &(_, c)) in chars.iter().enumerate() {
+        if matches!(c, '.' | '!' | '?') {
+            let mut n = k + 1;
+            while chars.get(n).is_some_and(|&(_, ch)| "\"'”’`)]".contains(ch)) {
+                n += 1;
+            }
+            if let Some(&(ws_at, ch)) = chars.get(n) {
+                if ch.is_whitespace() {
+                    let seg = line[start..ws_at].trim();
+                    if !seg.is_empty() {
+                        out.push(seg);
+                    }
+                    start = ws_at;
+                }
+            }
+        }
+    }
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
     }
     out
 }
@@ -4093,5 +4123,10 @@ mod tests {
         // Loose comparison in the SAME sentence as "=B2*C2" is still caught.
         let bad_spec = "Compare =B2*C2 case-insensitive against the cell formula.";
         assert_eq!(exact_changes(&given, bad_spec, true).len(), 1);
+        // Semicolon-linked clauses stay in the same sentence so loose comparisons after `;`
+        // still flag the exact string named before `;`.
+        let row = vec![("€50.00 → $54.25".to_owned(), "ASK-1".to_owned())];
+        let semi_spec = "AC-1: the expense row reads '€50.00 → $54.25'; the test compares plain(row), which normalises the spaces.";
+        assert_eq!(exact_changes(&row, semi_spec, true).len(), 1);
     }
 }
