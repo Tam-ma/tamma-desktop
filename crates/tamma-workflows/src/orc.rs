@@ -1041,9 +1041,71 @@ const JEV_DECIDE: &str = "jev.decide";
 /// Tamma asks the person a question in chat. The question is stored with `asks: true`, so the
 /// person's next chat message goes back to Tamma even while a requirements run is open.
 const CHAT_ASK: &str = "chat.ask";
-const CHAT_ASK_DESCRIPTION: &str = "Ask the person something you need answered before you go on: a confirmation, a choice, or a fact only they know. Args: question (plain text, as the person should read it). Tamma posts the question in the chat, so don't repeat it in your reply. The person's next chat message comes back to you as the answer.";
+const CHAT_ASK_DESCRIPTION: &str = "Ask the person something you need answered before you go on: a confirmation, a choice, or a fact only they know. Args: question (readable Markdown, as the person should read it; use short headings or bullets when asking more than one point); optional options (array of 2-6 concise suggested answer strings for a single question); optional questions (array of {id?, text, options?} when asking multiple structured questions, each with 2-6 concise suggested answers). Always provide realistic suggested answers whenever choices exist—the person also gets an open-text box. Tamma renders this as an interactive question card in chat, so don't repeat it in your reply. The person's next chat message comes back to you as the answer.";
 /// Longest question `chat.ask` posts (characters).
 const MAX_QUESTION_CHARS: usize = 2_000;
+/// Maximum suggested options on a `chat.ask` card or structured question.
+const MAX_ASK_OPTIONS: usize = 6;
+/// Maximum characters per suggested option on `chat.ask`.
+const MAX_ASK_OPTION_CHARS: usize = 256;
+/// Maximum structured questions in a single `chat.ask` card.
+const MAX_ASK_QUESTIONS: usize = 8;
+
+/// Sanitizes suggested answer strings passed to `chat.ask`.
+fn parse_ask_options(raw: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw.as_array().into_iter().flatten() {
+        let Some(s) = item.as_str() else { continue };
+        let trimmed: String = s.trim().chars().take(MAX_ASK_OPTION_CHARS).collect();
+        if trimmed.is_empty() || out.iter().any(|existing: &String| existing == &trimmed) {
+            continue;
+        }
+        out.push(trimmed);
+        if out.len() >= MAX_ASK_OPTIONS {
+            break;
+        }
+    }
+    out
+}
+
+/// Sanitizes structured questions (`[{id?, text, options?}]`) passed to `chat.ask`.
+fn parse_ask_questions(raw: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for item in raw.as_array().into_iter().flatten() {
+        let Some(text_raw) = item.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let text: String = text_raw.trim().chars().take(MAX_QUESTION_CHARS).collect();
+        if text.is_empty() {
+            continue;
+        }
+        let default_id = format!("q{}", out.len() + 1);
+        let raw_id: String = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
+        let id = if !raw_id.is_empty() && !seen_ids.contains(&raw_id) {
+            raw_id
+        } else {
+            default_id
+        };
+        seen_ids.insert(id.clone());
+        let options = item
+            .get("options")
+            .map(parse_ask_options)
+            .unwrap_or_default();
+        out.push(json!({"id": id, "text": text, "options": options}));
+        if out.len() >= MAX_ASK_QUESTIONS {
+            break;
+        }
+    }
+    out
+}
 const JEV_REASONING_KEY: &str = "jev_reasoning";
 /// `jev.decide` in `full` context mode (the default): real text, never secrets.
 const JEV_DECIDE_FULL_DESCRIPTION: &str = "Ask Jev, a fast decision model, a question and get its answer. You may include the real code and text it needs, but never secrets, keys or the content of secret files such as .env or ~/.ssh. Args: question; optional context; optional options ({\"short_id\": \"description\"}, 2-8; without options it is a yes/no question). If it fails, carry on without it.";
@@ -2290,7 +2352,9 @@ impl Workflows {
     }
 
     /// `chat.ask`: posts Tamma's question in the project chat as a Tamma message marked
-    /// `asks`, caused by the person message this turn answers.
+    /// `asks`, caused by the person message this turn answers. Carries optional suggested
+    /// `options` and structured `questions` (`[{id, text, options}]`) so Desktop renders an
+    /// interactive question card with suggested answers plus open-text input.
     fn orc_chat_ask(
         &self,
         orc_id: &str,
@@ -2299,17 +2363,51 @@ impl Workflows {
         command_id: Option<&str>,
         call: &ToolCall,
     ) -> Result<Value> {
-        let question: String = call.args["question"]
+        let options = parse_ask_options(&call.args["options"]);
+        let questions = parse_ask_questions(&call.args["questions"]);
+        let mut question: String = call.args["question"]
             .as_str()
             .unwrap_or_default()
             .trim()
             .chars()
             .take(MAX_QUESTION_CHARS)
             .collect();
+        if question.is_empty() && !questions.is_empty() {
+            question = if questions.len() == 1 {
+                questions[0]["text"].as_str().unwrap_or_default().to_owned()
+            } else {
+                questions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, q)| format!("{}. {}", i + 1, q["text"].as_str().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .chars()
+                    .take(MAX_QUESTION_CHARS)
+                    .collect()
+            };
+        }
         if question.is_empty() {
             return Ok(
                 json!({"tool": CHAT_ASK, "status": "failed", "reason": "chat.ask needs a question."}),
             );
+        }
+        let mut body = json!({"text": question, "asks": true});
+        let mut payload = json!({
+            "projectId": project,
+            "text": question,
+            "author": "orc",
+            "failure": Value::Null,
+            "inReplyTo": message_id,
+            "asks": true,
+        });
+        if !options.is_empty() {
+            body["options"] = json!(options);
+            payload["options"] = json!(options);
+        }
+        if !questions.is_empty() {
+            body["questions"] = json!(questions);
+            payload["questions"] = json!(questions);
         }
         let id = self.tx(|tx| {
             let id = record_message(
@@ -2319,19 +2417,17 @@ impl Workflows {
                     direction: "outbound",
                     project_id: project,
                     kind: "orc",
-                    body: json!({"text": question, "asks": true}),
+                    body,
                     correlation_id: command_id,
                     causation_id: Some(message_id),
                 },
                 &self.now(),
             )?;
-            ev(
-                "ORC.MESSAGE.APPENDED",
-                json!({"projectId": project, "text": question, "author": "orc", "failure": Value::Null, "messageId": id, "inReplyTo": message_id, "asks": true}),
-            )
-            .tag("projectId", project)
-            .tag("orcId", orc_id)
-            .emit(tx)?;
+            payload["messageId"] = json!(id);
+            ev("ORC.MESSAGE.APPENDED", payload)
+                .tag("projectId", project)
+                .tag("orcId", orc_id)
+                .emit(tx)?;
             Ok(id)
         })?;
         Ok(
@@ -4897,5 +4993,38 @@ mod requirements_open_tests {
         assert!(!landed(
             json!({"tool": "workflow.start", "status": "denied"})
         ));
+    }
+
+    #[test]
+    fn parse_ask_options_and_questions_deduplicate_trim_and_bound() {
+        let opts = parse_ask_options(&json!([
+            "  Option A  ",
+            "",
+            "Option B",
+            "Option A",
+            123,
+            "Option C",
+            "Option D",
+            "Option E",
+            "Option F",
+            "Option G"
+        ]));
+        assert_eq!(
+            opts,
+            vec!["Option A", "Option B", "Option C", "Option D", "Option E", "Option F"]
+        );
+
+        let qs = parse_ask_questions(&json!([
+            {"id": "scope", "text": "  Which scope?  ", "options": ["Only admins", "Everyone", "Only admins"]},
+            {"id": "scope", "text": "Fallback id on collision", "options": ["Yes", "No"]},
+            {"text": "   "}
+        ]));
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[0]["id"], "scope");
+        assert_eq!(qs[0]["text"], "Which scope?");
+        assert_eq!(qs[0]["options"], json!(["Only admins", "Everyone"]));
+        assert_eq!(qs[1]["id"], "q2");
+        assert_eq!(qs[1]["text"], "Fallback id on collision");
+        assert_eq!(qs[1]["options"], json!(["Yes", "No"]));
     }
 }

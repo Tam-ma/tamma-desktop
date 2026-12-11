@@ -1,0 +1,289 @@
+<!--
+  Interactive question card for Tamma's `chat.ask` prompts: renders Markdown-formatted
+  questions with clickable suggested answers plus an open-text box, and keeps both the
+  formatted question(s) and the user's answer visible on the same card once answered.
+-->
+<script lang="ts">
+  import { i18n } from "../../i18n/i18n.svelte";
+  import type { MessageItem } from "../../ipc/types";
+  import { daemon } from "../../stores/daemon.svelte";
+  import { plainText } from "../../text-entry";
+  import Icon from "../primitives/Icon.svelte";
+  import MarkdownText from "../primitives/MarkdownText.svelte";
+
+  let { message }: { message: MessageItem } = $props();
+
+  const uid = $props.id();
+  const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+  const questions = $derived(message.askQuestions ?? []);
+  const options = $derived(message.askOptions ?? []);
+  const answered = $derived(Boolean(message.answeredText && message.answeredText.trim().length > 0));
+
+  const synthesized = $derived(
+    questions.length === 1
+      ? (questions[0]?.text.trim() ?? "")
+      : questions.map((q, i) => `${i + 1}. ${q.text.trim()}`).join("\n"),
+  );
+  const showIntro = $derived(
+    questions.length === 0 || (message.text.trim().length > 0 && message.text.trim() !== synthesized),
+  );
+
+  let singleDraft = $state("");
+  let multiDrafts = $state<Record<string, string>>({});
+  let sending = $state(false);
+  let error = $state<string | null>(null);
+
+  let lastMessageId = "";
+  $effect(() => {
+    if (message.id !== lastMessageId) {
+      lastMessageId = message.id;
+      singleDraft = "";
+      multiDrafts = {};
+      error = null;
+    }
+  });
+
+  function composeAnswer(): string {
+    if (questions.length > 0) {
+      const answeredParts = questions
+        .map((q, idx) => {
+          const val = (multiDrafts[q.id] ?? "").trim();
+          if (!val) return null;
+          return questions.length === 1 ? val : `${idx + 1}. ${val}`;
+        })
+        .filter((part): part is string => part !== null);
+      return answeredParts.join("\n");
+    }
+    return singleDraft.trim();
+  }
+
+  const canSend = $derived(!answered && !sending && composeAnswer().length > 0);
+
+  function pickSingleOption(option: string): void {
+    singleDraft = option;
+    error = null;
+  }
+
+  function pickMultiOption(questionId: string, option: string): void {
+    multiDrafts = { ...multiDrafts, [questionId]: option };
+    error = null;
+  }
+
+  async function submit(): Promise<void> {
+    const text = composeAnswer();
+    if (!text || sending || answered) return;
+    sending = true;
+    error = null;
+    try {
+      const commandId =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `ask-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      await daemon.sendOrc(text, commandId);
+    } catch {
+      error = i18n.t("chat.question.sendFailed");
+    } finally {
+      sending = false;
+    }
+  }
+
+  function onKeydown(e: KeyboardEvent): void {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      void submit();
+    }
+  }
+</script>
+
+<section
+  class="my-1.5 rounded-lg border {answered ? 'border-line bg-surface-2/80' : 'border-accent/40 bg-surface-2'} px-4 py-3 text-sm"
+  aria-labelledby="{uid}-title"
+  data-testid="question-card"
+  data-message-id={message.id}
+  data-answered={answered ? "true" : "false"}
+>
+  <div class="flex min-w-0 items-center justify-between gap-2">
+    <div class="flex min-w-0 items-center gap-2">
+      <Icon
+        name={answered ? "checkCircle" : "message"}
+        size={15}
+        class="shrink-0 {answered ? 'text-ok' : 'text-accent'}"
+      />
+      <h3 id="{uid}-title" class="truncate text-xs font-semibold text-fg">
+        {i18n.t("chat.question.title")}
+      </h3>
+    </div>
+    <div class="flex shrink-0 items-center gap-2">
+      <span
+        class="chip !h-5 text-2xs {answered ? 'border-ok/40 bg-ok/10 text-ok' : 'border-accent/40 bg-accent/10 text-accent'}"
+        data-testid="question-card-status"
+      >
+        {#if answered}<Icon name="check" size={11} />{/if}{i18n.t(
+          answered ? "chat.question.answered" : "chat.question.waiting",
+        )}
+      </span>
+      <span class="text-2xs text-faint">{time(message.at)}</span>
+    </div>
+  </div>
+
+  {#if showIntro}
+    <div class="mt-2.5" data-testid="question-card-prompt">
+      <MarkdownText class="text-sm leading-relaxed" text={message.text} />
+    </div>
+  {/if}
+
+  {#if questions.length > 0}
+    <ol class="mt-2.5 space-y-2.5" data-testid="question-card-list">
+      {#each questions as q, i (q.id)}
+        <li
+          class="rounded-md border border-line/70 bg-surface px-3 py-2.5"
+          data-testid="question-card-item"
+          data-question={q.id}
+        >
+          <div class="flex items-start gap-2">
+            {#if questions.length > 1}
+              <span
+                class="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-surface-2 text-2xs font-semibold text-muted"
+              >
+                {i + 1}
+              </span>
+            {/if}
+            <div class="min-w-0 flex-1">
+              <MarkdownText class="text-sm leading-relaxed" text={q.text} />
+            </div>
+          </div>
+
+          {#if !answered}
+            {#if q.options.length > 0}
+              <div class="mt-2">
+                <p class="mb-1 text-2xs font-medium text-muted">{i18n.t("chat.question.suggestedHeading")}</p>
+                <div
+                  class="flex flex-wrap gap-1.5"
+                  role="group"
+                  aria-label={i18n.t("requirements.answerLabel", { question: q.text })}
+                >
+                  {#each q.options as option (option)}
+                    {@const selected = (multiDrafts[q.id] ?? "") === option}
+                    <button
+                      type="button"
+                      class="btn btn-sm h-auto py-1 text-left whitespace-normal {selected
+                        ? 'border-accent bg-accent/15 font-medium text-fg'
+                        : ''}"
+                      aria-pressed={selected}
+                      disabled={sending}
+                      onclick={() => pickMultiOption(q.id, option)}
+                      data-testid="question-card-option"
+                      data-question={q.id}
+                      data-option={option}
+                    >
+                      {option}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <textarea
+              {...plainText}
+              id="{uid}-q{i}"
+              class="field mt-2 min-h-10 w-full text-xs"
+              aria-label={i18n.t("requirements.answerLabel", { question: q.text })}
+              placeholder={i18n.t(
+                q.options.length > 0
+                  ? "chat.question.openOrPickPlaceholder"
+                  : "chat.question.openPlaceholder",
+              )}
+              value={multiDrafts[q.id] ?? ""}
+              oninput={(e) => {
+                multiDrafts = { ...multiDrafts, [q.id]: (e.currentTarget as HTMLTextAreaElement).value };
+                error = null;
+              }}
+              onkeydown={onKeydown}
+              disabled={sending}
+              data-testid="question-card-input"
+              data-question={q.id}
+            ></textarea>
+          {/if}
+        </li>
+      {/each}
+    </ol>
+  {:else if !answered}
+    {#if options.length > 0}
+      <div class="mt-2.5">
+        <p class="mb-1.5 text-2xs font-medium text-muted">{i18n.t("chat.question.suggestedHeading")}</p>
+        <div
+          class="flex flex-wrap gap-1.5"
+          role="group"
+          aria-label={i18n.t("chat.question.suggestedHeading")}
+        >
+          {#each options as option (option)}
+            {@const selected = singleDraft === option}
+            <button
+              type="button"
+              class="btn btn-sm h-auto py-1 text-left whitespace-normal {selected
+                ? 'border-accent bg-accent/15 font-medium text-fg'
+                : ''}"
+              aria-pressed={selected}
+              disabled={sending}
+              onclick={() => pickSingleOption(option)}
+              data-testid="question-card-option"
+              data-option={option}
+            >
+              {option}
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    <textarea
+      {...plainText}
+      id="{uid}-answer"
+      class="field mt-2.5 min-h-12 w-full text-xs"
+      aria-label={i18n.t("chat.question.yourAnswer")}
+      placeholder={i18n.t(
+        options.length > 0 ? "chat.question.openOrPickPlaceholder" : "chat.question.openPlaceholder",
+      )}
+      bind:value={singleDraft}
+      oninput={() => (error = null)}
+      onkeydown={onKeydown}
+      disabled={sending}
+      data-testid="question-card-input"
+    ></textarea>
+  {/if}
+
+  {#if !answered}
+    <div class="mt-2.5 flex items-center justify-end gap-2">
+      <button
+        type="button"
+        class="btn btn-sm btn-primary"
+        disabled={!canSend}
+        onclick={() => void submit()}
+        data-testid="question-card-send"
+      >
+        <Icon name="send" size={12} />{sending
+          ? i18n.t("chat.question.sending")
+          : i18n.t("chat.question.send")}
+      </button>
+    </div>
+    {#if error}
+      <p class="mt-1.5 text-xs text-danger" role="alert" data-testid="question-card-error">{error}</p>
+    {/if}
+  {:else if message.answeredText}
+    <div
+      class="mt-3 rounded-md border border-ok/30 bg-bubble/70 px-3 py-2"
+      data-testid="question-card-answer"
+    >
+      <div class="flex items-center justify-between gap-2 text-2xs font-medium text-muted">
+        <span>{i18n.t("chat.question.yourAnswer")}</span>
+        {#if message.answeredAt}
+          <span class="text-faint">{time(message.answeredAt)}</span>
+        {/if}
+      </div>
+      <div class="mt-1 text-fg">
+        <MarkdownText class="text-sm leading-relaxed" text={message.answeredText} />
+      </div>
+    </div>
+  {/if}
+</section>
