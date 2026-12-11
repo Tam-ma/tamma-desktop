@@ -1129,9 +1129,9 @@ fn submitted_message_text(text: &str) -> String {
     tamma_core::redact::sanitize_history_text(&text, MAX_TEXT_CHARS)
 }
 
-/// Where the Orchestrator's shell runs. Without it, the model cd'd into the person's folder from
-/// the prompt, and every read-only command there asked for approval.
-pub(crate) const ORC_CHECKOUT_NOTE: &str = "\nYour shell and file tools start in your own checkout of this project. Read and run things there with relative paths; do not cd to the project folder above, because commands outside your checkout need the person's approval.";
+/// Where the Orchestrator's shell runs. Reads in the person's folder need no approval; changes
+/// and commands that run programs there do, so the model works in its own checkout.
+pub(crate) const ORC_CHECKOUT_NOTE: &str = "\nYour shell and file tools start in your own checkout of this project. Work there with relative paths. Reading the project folder above is fine, but changing files or running programs there needs the person's approval.";
 
 /// What a start's `context` takes, added to every refusal of it.
 const CONTEXT_SHAPE: &str = "`context` takes summary, conversation and work_state as plain text, findings as a list of texts and documents as [{id?, title, content}], and nothing else.";
