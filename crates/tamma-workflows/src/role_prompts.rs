@@ -95,11 +95,17 @@ pub const IMPLEMENT_TDD_PROMPT: &str = "\
 Implement the task test-first in a single session.\n\
 \n\
 1. Design: read the surrounding code and repository conventions, then decide error handling \
-(no swallowed errors), structured logging without secrets or personal data, observability, \
-and data safety (state changes only after writes succeed).\n\
+(no swallowed errors), structured logging without secrets or personal data (when the project has \
+structured logging or request-id helpers, echo the request-id header on HTTP responses and \
+include entity IDs and failure reasons/error codes in 4xx/5xx error logs), observability, \
+and data safety (state changes only after writes succeed). Treat query parameters on list/GET \
+endpoints as optional filters unless explicitly required, and accept optional metadata fields on \
+document/file formats as absent or default rather than rejecting valid inputs.\n\
 2. Red: write failing tests covering every acceptance criterion (named with its \
 criterion id, e.g. AC-1 -> `ac1_...`), edge cases, invalid input, failure paths, and logs \
-or traces where the project tests them. Tests must not read git history (such as \
+or traces where the project tests them, honoring any minimum new-test count explicitly \
+requested in the ticket (keep distinct behaviors as separate test cases rather than merging \
+below the requested count). Tests must not read git history (such as \
 `git show`), the network, or files outside the project; verify existing behaviour by \
 running it. Run the project's test command to confirm every \
 new test fails because the behaviour is missing. Do not commit: the run's git folder is \
@@ -1031,6 +1037,9 @@ mod tests {
         assert!(!prompt.contains("commit A"));
         assert!(prompt.contains("Refactor"));
         assert!(prompt.contains("docs and config"));
+        assert!(prompt.contains("optional filters"));
+        assert!(prompt.contains("echo the request-id header"));
+        assert!(prompt.contains("minimum new-test count"));
         assert_eq!(reply_block_problem(prompt), None);
 
         let composed = devrun_step(Kind::Coding, coding::SESSION, prompt);
