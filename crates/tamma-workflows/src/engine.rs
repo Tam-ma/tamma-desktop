@@ -511,7 +511,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             K::Review,
             "reviewer",
             "review-diff",
-            "Review the exact implementation diff against the plan and test spec.",
+            "Review the exact implementation diff against the plan and test spec. When verdict is request_changes, every entry in issues must include severity (blocking | major | minor | nit).",
             &["plan", "test_spec"],
             0,
         ),
