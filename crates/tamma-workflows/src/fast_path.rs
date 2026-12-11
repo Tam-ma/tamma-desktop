@@ -25,7 +25,7 @@ pub const MAX_BRIEF_CHARS: usize = 4_000;
 /// Maximum tracked file count in the repository eligible for the automatic heuristic.
 pub const MAX_TRACKED_FILES: usize = 300;
 
-const BRIEF_PROMPT: &str = "Produce one combined `work-brief` JSON document with `findings`, `ambiguity`, `plan`, `testSpec`, and (whenever `plan.tasks[].files` touches frontend/UI files) a grounded `ux` design brief. Score `ambiguity` from 0.0 to 1.0 against the internal threshold 0.5 (never ask the person for a threshold); set `recommendation` to `clarify` or `escalate` if genuine ambiguities block implementation. Bind every `testSpec.cases[].taskId` to a task id in `plan.tasks`. Give each `plan.tasks[].title` a short name of at most 200 characters; put the detail in its `testIntent` (at most 2,000) or in `plan.summary`. When approved requirements have acceptance criteria, cover every criterion in `plan.acceptanceTests` and deliver every asked item, keeping asked exact strings byte for byte. Do not edit project files.";
+const BRIEF_PROMPT: &str = "Produce one combined `work-brief` JSON document with `findings`, `ambiguity`, `plan`, `testSpec`, and (whenever `plan.tasks[].files` touches frontend/UI files) a grounded `ux` design brief. Score `ambiguity` from 0.0 to 1.0 against the internal threshold 0.5 (never ask the person for a threshold); set `recommendation` to `clarify` or `escalate` if genuine ambiguities block implementation. Bind every `testSpec.cases[].taskId` to a task id in `plan.tasks`. Give each `plan.tasks[].title` a short name of at most 200 characters; put the detail in its `testIntent` (at most 2,000) or in `plan.summary`. When approved requirements have acceptance criteria, cover every criterion in `plan.acceptanceTests` and deliver every asked item, keeping asked exact strings byte for byte. Keep every field crisp and concise without repeating the requirements verbatim. Do not edit project files.";
 
 /// Builds the single `brief` stage replacing `research`, `ambiguity`, `plan`, and `test_spec`.
 pub fn stage() -> StageDef {
@@ -192,6 +192,7 @@ mod tests {
             BRIEF_PROMPT.contains("`plan.tasks[].title` a short name of at most 200 characters")
         );
         assert!(BRIEF_PROMPT.contains("put the detail in its `testIntent`"));
+        assert!(BRIEF_PROMPT.contains("Keep every field crisp and concise"));
     }
 
     #[test]
