@@ -511,7 +511,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             K::Review,
             "reviewer",
             "review-diff",
-            "Review the exact implementation diff against the plan and test spec. The diff, plan, test spec, and visual check summary are already supplied — only read repository files when surrounding context not in the diff is genuinely needed, and focus findings on real bugs, regressions, or missing requirements.",
+            "Review the exact implementation diff against the plan and test spec. The complete diff, requirements, plan, test spec, and visual-verify results are already supplied above — review directly from those supplied inputs without running shell commands or reading repo files (and never try to read external temp/tool-output paths; make at most one targeted file read only if a critical surrounding line is missing from the diff). Focus findings on real bugs, regressions, or missing requirements, and return a concise JSON verdict.",
             &["plan", "test_spec"],
             0,
         ),
