@@ -11174,6 +11174,37 @@ impl ProviderHub {
             .ok_or_else(crate::cli_install::no_recipe)
     }
 
+    /// Whether direct verified installation for `driver` requires terms-on-install confirmation.
+    /// Fails closed (`true`) if the recipe table cannot be read for this platform.
+    pub fn cli_install_direct_terms_on_install(driver: &str) -> Result<bool, HubError> {
+        let parsed = crate::ids::DriverKind::parse(driver)?;
+        if !crate::direct_install::is_supported(&parsed) {
+            return Err(HubError::not_found(
+                "Direct verified installation is only available for Antigravity and Codex.",
+            ));
+        }
+        Ok(Self::cli_install_recipe(driver)
+            .map(|r| r.terms_on_install)
+            .unwrap_or(true))
+    }
+
+    /// Downloads, verifies (SHA-512/SHA-256), and installs the official CLI binary for `driver`
+    /// (`antigravity` or `codex`) into the standard per-user tool directory.
+    pub fn cli_install_direct(
+        &self,
+        driver: &str,
+    ) -> Result<crate::direct_install::DirectInstallResult, HubError> {
+        let parsed = crate::ids::DriverKind::parse(driver)?;
+        let target =
+            crate::direct_install::DirectDriver::from_driver(&parsed).ok_or_else(|| {
+                HubError::not_found(
+                    "Direct verified installation is only available for Antigravity and Codex.",
+                )
+            })?;
+        let env = self.ambient_vars();
+        crate::direct_install::install(target, &env)
+    }
+
     /// Prepares an isolated PTY launch for running an instance's official CLI login command.
     pub fn login_terminal_launch(&self, id: &str) -> Result<LoginTerminalLaunch, HubError> {
         self.prepare_login_terminal(id)?

@@ -5321,6 +5321,7 @@ dependencies = [
 name = "tamma-providers"
 version = "0.1.64"
 dependencies = [
+ "flate2",
  "futures-util",
  "getrandom 0.2.17",
  "hex",
@@ -5342,6 +5343,7 @@ dependencies = [
  "tamma-sandbox",
  "tamma-secrets",
  "tamma-sensitive-paths",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "time",

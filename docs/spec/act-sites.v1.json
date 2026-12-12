@@ -3543,6 +3543,182 @@
     {
       "count": 1,
       "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "build_http_client",
+      "kind": "network",
+      "site": ") -> Result<reqwest::blocking::Client, HubError> {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "build_http_client",
+      "kind": "network",
+      "site": "RedirectMode::None => reqwest::redirect::Policy::none(),"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "build_http_client",
+      "kind": "network",
+      "site": "reqwest::blocking::Client::builder()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "build_http_client",
+      "kind": "network",
+      "site": "reqwest::redirect::Policy::custom(move |attempt| {"
+    },
+    {
+      "count": 3,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "download_verified_file",
+      "kind": "fs_write",
+      "site": "let _ = fs::remove_file(dest);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "download_verified_file",
+      "kind": "fs_write",
+      "site": "let mut file = OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "download_verified_file",
+      "kind": "network",
+      "site": "reqwest::Url::parse(url).map_err(|_| HubError::invalid(\"invalid official download URL\"))?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "extract_tar_gz_safely",
+      "kind": "fs_write",
+      "site": "fs::create_dir_all(&target)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "extract_tar_gz_safely",
+      "kind": "fs_write",
+      "site": "fs::create_dir_all(parent)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "extract_tar_gz_safely",
+      "kind": "fs_write",
+      "site": "let mut out = OpenOptions::new()"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "fetch_bounded",
+      "kind": "network",
+      "site": "reqwest::Url::parse(url).map_err(|_| HubError::invalid(\"invalid official download URL\"))?;"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "install_agy_from",
+      "kind": "fs_write",
+      "site": "fs::create_dir_all(&unpacked)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "install_agy_from",
+      "kind": "fs_write",
+      "site": "fs::create_dir_all(bin_dir)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "install_codex_from",
+      "kind": "fs_write",
+      "site": "fs::create_dir_all(&unpacked)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "install_codex_from",
+      "kind": "fs_write",
+      "site": "fs::create_dir_all(bin_dir)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "install_codex_from",
+      "kind": "fs_write",
+      "site": "fs::create_dir_all(parent)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "install_codex_from",
+      "kind": "fs_write",
+      "site": "if let Err(e) = fs::rename(&tmp_link, &link) {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "install_codex_from",
+      "kind": "fs_write",
+      "site": "let _ = fs::remove_file(&tmp_link);"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "install_codex_from",
+      "kind": "fs_write",
+      "site": "std::os::unix::fs::symlink(&installed_exe, &tmp_link)"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "is_allowed_download_url",
+      "kind": "network",
+      "site": "fn is_allowed_download_url(url: &reqwest::Url, allowed_hosts: &[&str]) -> bool {"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "mark_executable",
+      "kind": "fs_write",
+      "site": "fs::set_permissions(path, fs::Permissions::from_mode(0o755))"
+    },
+    {
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "rename_with_windows_retry",
+      "kind": "fs_write",
+      "site": "match fs::rename(from, to) {"
+    },
+    {
+      "count": 1,
+      "events": [],
       "file": "crates/tamma-providers/src/drivers/acp.rs",
       "function": "antigravity_launch_env",
       "kind": "fs_write",
@@ -6328,6 +6504,26 @@
         "(event via helper)"
       ],
       "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "apply_test_overlay",
+      "kind": "fs_write",
+      "site": "std::fs::create_dir_all(dir)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "apply_test_overlay",
+      "kind": "fs_write",
+      "site": "std::fs::write(&dst, &bytes)"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
       "function": "devrun_after",
       "kind": "durable_state",
       "site": "let changed = tx.execute("
@@ -6386,6 +6582,36 @@
       "function": "link_dependency_folders",
       "kind": "fs_write",
       "site": "std::fs::remove_dir_all(&to).map_err(|e| {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "reset_session_prod_for_red_fallback",
+      "kind": "fs_write",
+      "site": "if std::fs::remove_dir(dir).is_err() {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "reset_session_prod_for_red_fallback",
+      "kind": "fs_write",
+      "site": "if trusted::is_symlink(&target) && std::fs::remove_file(&target).is_ok() {"
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/devruns/driver.rs",
+      "function": "reset_session_prod_for_red_fallback",
+      "kind": "fs_write",
+      "site": "match std::fs::remove_file(&target) {"
     },
     {
       "count": 1,
@@ -6583,6 +6809,16 @@
         "(event via helper)"
       ],
       "file": "crates/tamma-workflows/src/done_gates.rs",
+      "function": "record_override",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "(event via helper)"
+      ],
+      "file": "crates/tamma-workflows/src/done_gates.rs",
       "function": "release",
       "kind": "durable_state",
       "site": "tx.execute("
@@ -6604,6 +6840,16 @@
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "apply_diff_verdict",
+      "kind": "durable_state",
+      "site": "tx.execute("
+    },
+    {
+      "count": 1,
+      "events": [
+        "WORKFLOW.RUN.WAITING"
+      ],
+      "file": "crates/tamma-workflows/src/engine.rs",
+      "function": "apply_failure_triage",
       "kind": "durable_state",
       "site": "tx.execute("
     },
@@ -6933,16 +7179,6 @@
       ],
       "file": "crates/tamma-workflows/src/engine.rs",
       "function": "start_workflow",
-      "kind": "durable_state",
-      "site": "tx.execute("
-    },
-    {
-      "count": 1,
-      "events": [
-        "WORKFLOW.RUN.WAITING"
-      ],
-      "file": "crates/tamma-workflows/src/engine.rs",
-      "function": "triage_failure",
       "kind": "durable_state",
       "site": "tx.execute("
     },

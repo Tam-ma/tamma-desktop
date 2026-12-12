@@ -74,6 +74,16 @@ pub(crate) struct PlanParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct DirectInstallParams {
+    pub driver: String,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub allow_elevation: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct InstallParams {
     pub driver: String,
     /// The person confirmed the command shown to them (needed above the dial).
@@ -225,6 +235,36 @@ pub(crate) fn start(
         "argv": argv,
         "terminal": terminal,
     }))
+}
+
+/// `provider.cli.install.direct`: checks the exact same `provider.cli.install` governance gate,
+/// then downloads, verifies checksum, and installs the official CLI binary directly.
+pub(crate) fn start_direct(
+    hub: &ProviderHub,
+    gate: Gate,
+    elevated: bool,
+    p: DirectInstallParams,
+) -> Result<Value, RpcError> {
+    let terms_on_install =
+        ProviderHub::cli_install_direct_terms_on_install(&p.driver).map_err(hub_error)?;
+    authorize(
+        gate,
+        Consent {
+            terms_on_install,
+            elevated,
+            confirmed: p.confirmed,
+            allow_elevation: p.allow_elevation,
+        },
+    )?;
+    let result = hub.cli_install_direct(&p.driver).map_err(hub_error)?;
+    let _ = crate::tool_path::refresh(true);
+    tracing::info!(
+        driver = %result.driver,
+        version = %result.version,
+        action = ACTION_ID,
+        "provider tool direct verified install completed"
+    );
+    Ok(serde_json::to_value(result).unwrap_or(Value::Null))
 }
 
 #[cfg(test)]

@@ -192,6 +192,7 @@ export type DaemonOp =
   | { op: "provider_agy_update"; instance_id: string }
   | { op: "provider_cli_install_plan"; driver: string }
   | { op: "provider_cli_install"; driver: string; confirmed?: boolean; allow_elevation?: boolean; rows?: number; cols?: number }
+  | { op: "provider_cli_install_direct"; driver: string; confirmed?: boolean; allow_elevation?: boolean }
   | { op: "provider_models_refresh"; instance_id: string }
   | { op: "provider_turn_start"; workflow_id: string; input: string; project_id?: string; role?: string; task?: string; max_output_tokens?: number; interactive?: boolean; approval_timeout_ms?: number }
   | { op: "provider_turn_steer"; turn_id: string; input: string }

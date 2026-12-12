@@ -52,8 +52,10 @@ pub fn call_timeout(method: &str) -> Duration {
     match method {
         // A quota read may start a CLI and wait for its handshake and quota reply.
         "provider.quota.probe" | "provider.limits.try_again" => Duration::from_secs(75),
-        // `agy update` may run for 5 minutes, then agy is asked its version.
-        "provider.account.agy.update" => Duration::from_secs(6 * 60),
+        // `agy update` and direct verified CLI installs may run for up to 5 minutes.
+        "provider.account.agy.update" | "provider.cli.install.direct" => {
+            Duration::from_secs(6 * 60)
+        }
         // agy is asked its version (8 s, and 30 s more on a first start that waits for the
         // antivirus scan), then the updater service and, when it doesn't answer, the public
         // changelog are read (10 s at most each).
@@ -875,6 +877,10 @@ pub(crate) mod tests {
         use tamma_providers::drivers::agy_updates::{HINT_TIMEOUT, UPDATE_TIMEOUT};
         // Longer than tammad's own limit, so its answer (or its own timeout) arrives.
         assert!(call_timeout("provider.account.agy.update") > UPDATE_TIMEOUT);
+        assert!(
+            call_timeout("provider.cli.install.direct")
+                > tamma_providers::direct_install::DIRECT_INSTALL_TIMEOUT
+        );
         use tamma_core::first_start::FIRST_START_TIMEOUT;
         use tamma_providers::detect::{AUTH_PROBE_TIMEOUT, VERSION_PROBE_TIMEOUT};
         // A version check, tried again once on a program's first start.

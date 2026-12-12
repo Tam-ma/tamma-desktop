@@ -195,6 +195,10 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             json!({"driver": "claudeAgent", "confirmed": true, "allow_elevation": true}),
         ),
         (
+            "provider.cli.install.direct",
+            json!({"driver": "antigravity", "confirmed": true, "allow_elevation": true}),
+        ),
+        (
             "provider.cli.install.plan",
             json!({"driver": "claudeAgent"}),
         ),
@@ -791,6 +795,7 @@ elif mode == "install":
     out = {{}}
     for method, params in [
         ("provider.cli.install", {{"driver": "claudeAgent", "confirmed": True, "allow_elevation": True}}),
+        ("provider.cli.install.direct", {{"driver": "antigravity", "confirmed": True, "allow_elevation": True}}),
         ("provider.cli.install.plan", {{"driver": "claudeAgent"}}),
     ]:
         out[method] = attempt(None, method, params)
@@ -962,7 +967,11 @@ print(json.dumps({{
         );
     }
 
-    for method in ["provider.cli.install", "provider.cli.install.plan"] {
+    for method in [
+        "provider.cli.install",
+        "provider.cli.install.direct",
+        "provider.cli.install.plan",
+    ] {
         assert_eq!(
             report["install"][method]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
             "an agent may never install software as the person, or read the install plan: {method} {report}"

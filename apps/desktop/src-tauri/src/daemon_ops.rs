@@ -649,6 +649,14 @@ pub enum DaemonOp {
         #[serde(default)]
         cols: Option<u16>,
     },
+    /// Downloads, verifies checksum, and installs the official Antigravity or Codex CLI directly.
+    ProviderCliInstallDirect {
+        driver: String,
+        #[serde(default)]
+        confirmed: bool,
+        #[serde(default)]
+        allow_elevation: bool,
+    },
     ProviderModelsRefresh {
         instance_id: String,
     },
@@ -3110,6 +3118,16 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "rows", rows.map(|r| r.clamp(4, 200)));
             put(&mut m, "cols", cols.map(|c| c.clamp(20, 500)));
             "provider.cli.install"
+        }
+        DaemonOp::ProviderCliInstallDirect {
+            driver,
+            confirmed,
+            allow_elevation,
+        } => {
+            m.insert("driver".into(), json!(id("driver", driver)?));
+            m.insert("confirmed".into(), json!(confirmed));
+            m.insert("allow_elevation".into(), json!(allow_elevation));
+            "provider.cli.install.direct"
         }
         DaemonOp::ProviderModelsRefresh { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
@@ -5676,6 +5694,10 @@ mod tests {
             (
                 json!({"op": "provider_cli_install", "driver": "claudeAgent", "confirmed": true, "rows": 24, "cols": 88}),
                 "provider.cli.install",
+            ),
+            (
+                json!({"op": "provider_cli_install_direct", "driver": "antigravity", "confirmed": true}),
+                "provider.cli.install.direct",
             ),
             (
                 json!({"op": "provider_models_refresh", "instance_id": "a"}),

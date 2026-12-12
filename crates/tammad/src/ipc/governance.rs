@@ -287,7 +287,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // `account.credentials.change`: signing in is something only the person does.
         "provider.account.login.submit_code" => Some("sign in to an account"),
         // `provider.cli.install`: installs software for the person, who sees the command first.
-        "provider.cli.install" => Some("install a provider's command-line tool"),
+        "provider.cli.install" | "provider.cli.install.direct" => {
+            Some("install a provider's command-line tool")
+        }
         // Its plan says whether Tamma runs as an administrator, where npm is and how the dial
         // decides: only Settings shows it, never an agent.
         "provider.cli.install.plan" => Some("see a provider tool's install command"),
@@ -1114,6 +1116,7 @@ mod tests {
             "provider.account.login.submit_code",
             "provider.account.agy.update",
             "provider.cli.install",
+            "provider.cli.install.direct",
             "provider.cli.install.plan",
             "provider.account.env.set",
             "provider.account.env.remove",
