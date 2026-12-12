@@ -24,7 +24,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tamma_core::loopback_requests::{RefusalLog, RequestHead, RequestHeads};
 use tamma_core::process::Cmd;
@@ -1027,6 +1027,8 @@ pub enum AppUnderTest {
         handle: Option<std::thread::JoinHandle<()>>,
         /// The header only the screen check's browser sends it.
         secret: OriginSecret,
+        /// Request paths this static preview server answered with 404 Not Found.
+        missing_paths: Arc<Mutex<Vec<String>>>,
         /// Tamma's own port while it serves: a turn starting meanwhile keeps commands off it.
         _registered: tamma_core::tamma_ports::TammaPortGuard,
     },
@@ -1038,6 +1040,17 @@ impl AppUnderTest {
     pub fn origin_secret(&self) -> Option<OriginSecret> {
         match self {
             AppUnderTest::StaticServer { secret, .. } => Some(secret.clone()),
+            AppUnderTest::ExternalUrl | AppUnderTest::PreviewProcess(_) => None,
+        }
+    }
+
+    /// The 404 request paths observed by the built-in static preview server, or `None` when the
+    /// preview is backed by an external URL or configured `preview_command`.
+    pub fn static_missing_paths(&self) -> Option<Vec<String>> {
+        match self {
+            AppUnderTest::StaticServer { missing_paths, .. } => {
+                Some(missing_paths.lock().map(|g| g.clone()).unwrap_or_default())
+            }
             AppUnderTest::ExternalUrl | AppUnderTest::PreviewProcess(_) => None,
         }
     }
@@ -1809,6 +1822,9 @@ impl Workflows {
         )?;
 
         // Start or locate the app under test.
+        let is_public_static_dir = static_dir
+            .as_deref()
+            .is_some_and(|d| d.file_name().and_then(|n| n.to_str()) == Some("public"));
         let (target_url, app_guard) = match resolve_app_under_test(
             preview_url,
             preview_command,
@@ -1828,7 +1844,7 @@ impl Workflows {
             }
         };
 
-        let result = self.execute_headless_checks(
+        let mut result = self.execute_headless_checks(
             wf,
             stage_id,
             broker,
@@ -1841,6 +1857,25 @@ impl Workflows {
             has_preview_command,
             app_guard.origin_secret(),
         )?;
+        if let Some(paths) = app_guard
+            .static_missing_paths()
+            .filter(|paths| !paths.is_empty())
+        {
+            if !result.passed
+                && static_preview_needs_backend(is_public_static_dir, inspect_root, &paths)
+            {
+                result = VisualVerifyResult::skipped_result(
+                    &wf.workflow_id,
+                    "backend_server_required",
+                    &format!(
+                        "Static preview only (no preview_command or preview_url configured): page load requested server/API route(s) ({}) that require running the project's backend server. Verify UI and API flows via automated tests or configure preview_command in project settings.",
+                        paths.join(", ")
+                    ),
+                );
+            } else {
+                annotate_static_404_findings(&mut result.findings, &paths);
+            }
+        }
         drop(app_guard);
         self.finish_visual_verify(wf, stage_id, result)
     }
@@ -2780,6 +2815,8 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
         .map_err(|e| format!("static preview server: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
+    let missing_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let missing_paths_srv = missing_paths.clone();
     // The server logs where whoever started it logs.
     let logger = tracing::dispatcher::get_default(Clone::clone);
     let handle = std::thread::Builder::new()
@@ -2790,7 +2827,14 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
                 while !stop_flag.load(Ordering::SeqCst) {
                     let pass = pending.pass();
                     for request in pass.heads {
-                        answer_static_request(request, &root, &access, &refusals, own_thread);
+                        answer_static_request_recording(
+                            request,
+                            &root,
+                            &access,
+                            &refusals,
+                            Some(missing_paths_srv.clone()),
+                            own_thread,
+                        );
                     }
                     if !pass.busy {
                         pending.wait(Duration::from_millis(5));
@@ -2806,6 +2850,7 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
             stop,
             handle: Some(handle),
             secret,
+            missing_paths,
             _registered: registered,
         },
     ))
@@ -2866,11 +2911,23 @@ fn own_thread(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
 
 /// Refuses a request without the token at once; serves the browser's on a thread `spawn` starts.
 /// If the system refuses the thread, the connection is closed unanswered and the server goes on.
+#[cfg(test)]
 fn answer_static_request(
     request: RequestHead,
     root: &Path,
     access: &PreviewAccess,
     refusals: &RefusalLog,
+    spawn: Spawn,
+) {
+    answer_static_request_recording(request, root, access, refusals, None, spawn);
+}
+
+fn answer_static_request_recording(
+    request: RequestHead,
+    root: &Path,
+    access: &PreviewAccess,
+    refusals: &RefusalLog,
+    missing_paths: Option<Arc<Mutex<Vec<String>>>>,
     spawn: Spawn,
 ) {
     let RequestHead { mut stream, head } = request;
@@ -2889,7 +2946,9 @@ fn answer_static_request(
         return;
     }
     let root = root.to_owned();
-    if let Err(error) = spawn(Box::new(move || serve_static_request(stream, &head, &root))) {
+    if let Err(error) = spawn(Box::new(move || {
+        serve_static_request(stream, &head, &root, missing_paths.as_ref())
+    })) {
         tracing::warn!(%error, "screen-check preview server could not start a thread for a request; closed it");
     }
 }
@@ -2904,7 +2963,12 @@ fn log_refusals(refused: u64) {
     }
 }
 
-fn serve_static_request(mut stream: TcpStream, req: &str, root: &Path) {
+fn serve_static_request(
+    mut stream: TcpStream,
+    req: &str,
+    root: &Path,
+    missing_paths: Option<&Arc<Mutex<Vec<String>>>>,
+) {
     let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
@@ -2921,11 +2985,20 @@ fn serve_static_request(mut stream: TcpStream, req: &str, root: &Path) {
     let (status, ct, body) = match allowed.and_then(|f| std::fs::read(&f).ok().map(|b| (f, b))) {
         Some((f, bytes)) => ("200 OK", content_type_for(&f), bytes),
         None if rel == "favicon.ico" => ("204 No Content", "image/x-icon", Vec::new()),
-        None => (
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            b"Not Found".to_vec(),
-        ),
+        None => {
+            if let Some(missing) = missing_paths {
+                if let Ok(mut list) = missing.lock() {
+                    if list.len() < 20 && !list.iter().any(|p| p == path_only) {
+                        list.push(path_only.to_owned());
+                    }
+                }
+            }
+            (
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                b"Not Found".to_vec(),
+            )
+        }
     };
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2934,6 +3007,96 @@ fn serve_static_request(mut stream: TcpStream, req: &str, root: &Path) {
     let _ = stream.write_all(header.as_bytes());
     if method != "HEAD" {
         let _ = stream.write_all(&body);
+    }
+}
+
+/// Whether `path` looks like a dynamic backend/API route that a static file server cannot satisfy.
+fn is_backend_route(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower == "/api"
+        || lower.starts_with("/api/")
+        || lower == "/graphql"
+        || lower.starts_with("/graphql/")
+        || lower.starts_with("/trpc/")
+        || lower.starts_with("/rpc/")
+        || lower == "/ws"
+        || lower.starts_with("/socket.io/")
+}
+
+/// Whether `inspect_root` appears to contain a backend HTTP server that serves dynamic routes or
+/// custom-mapped assets alongside `public/index.html`.
+fn repo_has_backend_server(inspect_root: Option<&Path>) -> bool {
+    let Some(root) = inspect_root else {
+        return false;
+    };
+    const SERVER_FILES: &[&str] = &[
+        "src/server.js",
+        "src/server.mjs",
+        "src/server.ts",
+        "server.js",
+        "server.mjs",
+        "server.ts",
+    ];
+    if SERVER_FILES.iter().any(|rel| root.join(rel).is_file()) {
+        return true;
+    }
+    let pkg_path = root.join("package.json");
+    if let Ok(bytes) = std::fs::read(&pkg_path) {
+        if let Ok(pkg) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(scripts) = pkg["scripts"].as_object() {
+                if scripts
+                    .get("start")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return true;
+                }
+                for name in ["dev", "serve"] {
+                    if let Some(cmd) = scripts.get(name).and_then(Value::as_str) {
+                        let lower = cmd.to_ascii_lowercase();
+                        if [
+                            "node ", "wrangler", "nodemon", "tsx ", "ts-node", "next ", "python",
+                            "flask", "uvicorn", "gunicorn", "rails",
+                        ]
+                        .iter()
+                        .any(|kw| lower.contains(kw))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a failed static-only fallback preview is caused by missing backend server routes
+/// (rather than a broken pure-static asset), so visual verification should skip cleanly with
+/// `backend_server_required` instead of blocking review on synthetic static-server 404s or
+/// unhydrated DOM elements.
+fn static_preview_needs_backend(
+    is_public_static_dir: bool,
+    inspect_root: Option<&Path>,
+    missing_paths: &[String],
+) -> bool {
+    !missing_paths.is_empty()
+        && (missing_paths.iter().any(|p| is_backend_route(p))
+            || (is_public_static_dir && repo_has_backend_server(inspect_root)))
+}
+
+/// Appends the exact 404 path(s) observed by the static preview server to any 404 console error
+/// finding so developers and reviewers see which asset actually failed to load.
+fn annotate_static_404_findings(findings: &mut [VisualFinding], missing_paths: &[String]) {
+    if missing_paths.is_empty() {
+        return;
+    }
+    let suffix = format!(" (static preview 404: {})", missing_paths.join(", "));
+    for f in findings {
+        if f.check == "console_errors" && f.message.contains("404") && !f.message.contains(&suffix)
+        {
+            f.message.push_str(&suffix);
+        }
     }
 }
 
@@ -4151,6 +4314,86 @@ mod rev580r6 {
             !source.contains(printing_a_request),
             "an assert message prints each request in full, and 8 of them hold the preview token"
         );
+    }
+
+    #[test]
+    fn static_preview_records_404_paths_and_detects_backend_server_requirement() {
+        let send = |addr: &str, request: &str| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            let _ = s.read_to_string(&mut answer);
+            answer
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let public = tmp.path().join("public");
+        std::fs::create_dir_all(&public).unwrap();
+        std::fs::write(public.join("index.html"), "<h1>App</h1>").unwrap();
+        let (url, app) = start_static_server(public).unwrap();
+        let addr = url.trim_start_matches("http://").trim_end_matches('/');
+        let token = app.origin_secret().unwrap().value;
+
+        let ok = send(
+            addr,
+            &format!("GET / HTTP/1.1\r\n{PREVIEW_HEADER}: {token}\r\n\r\n"),
+        );
+        assert!(ok.starts_with("HTTP/1.1 200"));
+        assert!(app.static_missing_paths().unwrap().is_empty());
+
+        let fav = send(
+            addr,
+            &format!("GET /favicon.ico HTTP/1.1\r\n{PREVIEW_HEADER}: {token}\r\n\r\n"),
+        );
+        assert!(fav.starts_with("HTTP/1.1 204"));
+        assert!(app.static_missing_paths().unwrap().is_empty());
+
+        let miss = send(
+            addr,
+            &format!("GET /time.js HTTP/1.1\r\n{PREVIEW_HEADER}: {token}\r\n\r\n"),
+        );
+        assert!(miss.starts_with("HTTP/1.1 404"));
+        assert_eq!(app.static_missing_paths().unwrap(), vec!["/time.js"]);
+
+        // Without a backend server and without an /api/* path (even if a client-side src/app.js
+        // exists), static_preview_needs_backend is false so broken static asset paths stay blocking.
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/app.js"), "console.log('client');").unwrap();
+        assert!(!static_preview_needs_backend(
+            true,
+            Some(tmp.path()),
+            &["/time.js".to_owned()]
+        ));
+        // An /api/* 404 always signals a backend requirement under static-only preview.
+        assert!(static_preview_needs_backend(
+            false,
+            Some(tmp.path()),
+            &["/api/rooms".to_owned()]
+        ));
+        // A repo with package.json scripts.start + public/ static fallback signals backend needed.
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"scripts":{"start":"node src/server.js"}}"#,
+        )
+        .unwrap();
+        assert!(static_preview_needs_backend(
+            true,
+            Some(tmp.path()),
+            &["/time.js".to_owned()]
+        ));
+
+        let mut findings = vec![VisualFinding {
+            id: "vf-1".into(),
+            check: "console_errors".into(),
+            severity: "blocking".into(),
+            message: "[initial] console error: Failed to load resource: 404 (Not Found)".into(),
+            accepted: false,
+            accepted_by: None,
+            accepted_reason: None,
+        }];
+        annotate_static_404_findings(&mut findings, &["/missing.js".to_owned()]);
+        assert!(findings[0]
+            .message
+            .contains("(static preview 404: /missing.js)"));
     }
 
     #[test]
