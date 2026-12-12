@@ -35,7 +35,7 @@ Required checklist:
 - accessibility: contrast AA, focus order and keyboard behavior, plus screen-specific accessibility details.
 - responsive: explicit breakpoints, ranges and layout changes.
 - avoid: at least three specific, non-placeholder entries. Name generic AI patterns to avoid, including purple gradients by default, emoji icons and centred hero cliches, unless the project already uses them.
-- checkableItems: at least three meaningful, observable checks for later visual testing. Also cover design_system, accessibility and responsive globally, and layout, copy, empty, loading, error and longContent for every screen; cover rtl when supported. Each item needs a stable id, section and expected result; add screenId when relevant.
+- checkableItems: at least three meaningful, observable checks for later visual testing. Also cover design_system, accessibility and responsive globally, and layout, copy, empty, loading, error and long_content for every screen; cover rtl when supported. Each item needs a stable id, exact snake_case section (design_system, layout, components, empty, loading, error, long_content, rtl, copy, accessibility, responsive, or avoid) and one crisp expected result; add screenId when relevant.
 
 Derive every choice from the issue, plan and project evidence rather than a generic style. The complete serialized brief must be at most 32768 bytes. Return only the JSON document body."#;
 
@@ -2693,6 +2693,22 @@ mod vanilla_markup_tests {
         assert!(
             out[0].message.contains("component file you cite"),
             "{out:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_names_snake_case_long_content_section_for_checkable_items() {
+        let checkable_line = PROMPT
+            .lines()
+            .find(|line| line.starts_with("- checkableItems:"))
+            .expect("checkableItems bullet in PROMPT");
+        assert!(
+            checkable_line.contains("long_content"),
+            "checkableItems guidance must name snake_case `long_content`: {checkable_line}"
+        );
+        assert!(
+            !checkable_line.contains("longContent"),
+            "checkableItems guidance must not ask for camelCase `longContent`: {checkable_line}"
         );
     }
 }
