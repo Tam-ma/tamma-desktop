@@ -196,6 +196,7 @@ cases! {
     ProviderAgyUpdate "provider_agy_update" => "provider.account.agy.update", r#"{"instance_id":"a"}"#;
     ProviderCliInstallPlan "provider_cli_install_plan" => "provider.cli.install.plan", r#"{"driver":"acpRegistry:kimi-code"}"#;
     ProviderCliInstall "provider_cli_install" => "provider.cli.install", r#"{"driver":"claudeAgent","rows":24,"cols":88}"# => r#"{"driver":"claudeAgent","confirmed":false,"allow_elevation":false,"rows":24,"cols":88}"#;
+    ProviderCliInstallDirect "provider_cli_install_direct" => "provider.cli.install.direct", r#"{"driver":"antigravity"}"# => r#"{"driver":"antigravity","confirmed":false,"allow_elevation":false}"#;
     ProviderModelsRefresh "provider_models_refresh" => "provider.account.models.refresh", r#"{"instance_id":"a"}"#;
     ProviderTurnStart "provider_turn_start" => "provider.turn.start", r#"{"workflow_id":"wf","input":"go"}"#;
     ProviderTurnSteer "provider_turn_steer" => "provider.turn.steer", r#"{"turn_id":"t","input":"faster"}"#;

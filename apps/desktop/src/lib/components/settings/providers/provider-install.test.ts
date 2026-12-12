@@ -58,6 +58,10 @@ function fakeDaemon(
         fake.installs.push(op);
         fake.exited = true;
         return { driver: op.driver, command: "cmd", terminal: { terminal_id: "t1", epoch: "e1" } };
+      case "provider_cli_install_direct":
+        fake.installs.push(op);
+        fake.exited = true;
+        return { driver: op.driver, version: "1.6.0", executable_path: "/local/bin/agy", verified: true };
       case "pty_lease_acquire":
         return { fence: 1, holder: 7, ttl_ms: 30_000 };
       case "pty_read":
@@ -307,6 +311,24 @@ describe("what the person sees around the install", () => {
     expect(onExit).not.toHaveBeenCalled();
     const reads = vi.mocked(daemon.request).mock.calls.filter(([, a]) => (a as { op?: Op }).op?.op === "pty_list").length;
     expect(reads).toBe(3);
+  });
+
+  it("offers direct verified install when supported and honors terms confirmation", async () => {
+    const fake = fakeDaemon(plan({ driver: "antigravity", terms_on_install: true, direct_supported: true }));
+    const onInstalled = vi.fn(async () => {});
+    render(ToolNotFound, { detection: { ...missing, driver: "antigravity" }, toolLabel: "Antigravity", onInstalled });
+    const directBtn = await screen.findByTestId("provider-install-direct-btn");
+    await fireEvent.click(directBtn);
+    expect(await screen.findByTestId("provider-install-direct-confirm")).toHaveTextContent("Download the official Antigravity binary");
+    expect(screen.getByTestId("provider-install-terms-notice")).toBeVisible();
+    await fireEvent.click(screen.getByTestId("provider-install-run"));
+    await waitFor(() => expect(onInstalled).toHaveBeenCalledTimes(1));
+    expect(fake.installs).toContainEqual({
+      op: "provider_cli_install_direct",
+      driver: "antigravity",
+      confirmed: true,
+      allow_elevation: false,
+    });
   });
 });
 

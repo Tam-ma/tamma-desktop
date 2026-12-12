@@ -27,6 +27,8 @@ export interface InstallPlan {
   readonly elevated: boolean;
   /** Installing is accepting the provider's terms: the person always confirms. */
   readonly termsOnInstall: boolean;
+  /** True when Tamma can directly download, verify checksum, and install the official binary. */
+  readonly directSupported: boolean;
   readonly decision: InstallDecision;
 }
 
@@ -50,6 +52,7 @@ export function normalizeInstallPlan(raw: unknown): InstallPlan | null {
     node: missing === "node_too_old" ? normalizeNode(o["node"]) : null,
     elevated: o["elevated"] === true,
     termsOnInstall: o["terms_on_install"] === true,
+    directSupported: o["direct_supported"] === true,
     // An unknown answer is treated as the strictest one that still lets the person act.
     decision: decision === "run" || decision === "refuse" ? decision : "ask",
   };
@@ -86,5 +89,19 @@ export function installRequest(
     allow_elevation: plan.elevated && allowElevation,
     rows: 22,
     cols: 88,
+  };
+}
+
+/** What `provider.cli.install.direct` is sent for checksum-verified direct install. */
+export function directInstallRequest(
+  plan: InstallPlan,
+  confirmed: boolean,
+  allowElevation: boolean,
+): { op: "provider_cli_install_direct"; driver: string; confirmed: boolean; allow_elevation: boolean } {
+  return {
+    op: "provider_cli_install_direct",
+    driver: plan.driver,
+    confirmed,
+    allow_elevation: plan.elevated && allowElevation,
   };
 }

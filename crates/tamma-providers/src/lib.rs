@@ -46,6 +46,7 @@ mod continuation;
 pub mod cost;
 pub mod credits;
 pub mod detect;
+pub mod direct_install;
 pub mod driver;
 pub mod drivers;
 mod env_access;
