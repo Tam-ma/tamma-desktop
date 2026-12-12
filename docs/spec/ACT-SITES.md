@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 456 | 436 |
-| network | 120 | 120 |
+| fs_write | 454 | 434 |
+| network | 121 | 121 |
 | durable_state | 664 | 261 |
-| **all** | **1243** | **817** |
+| **all** | **1242** | **816** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -101,7 +101,7 @@ acts **Tamma itself** performs outside a turn.
 |---|---|---|
 | `acp_catalog.rs` | `catalog`: 1 fs_write; `fetch`: 2 network; `url`: 1 network | none |
 | `codex_overlay.rs` | `link_directory`: 1 fs_write; `prepare`: 1 fs_write; `remove_link`: 2 fs_write | none |
-| `direct_install.rs` | `build_http_client`: 3 network; `download_verified_file`: 3 fs_write, 1 network; `extract_tar_gz_safely`: 4 fs_write; `fetch_bounded`: 1 network; `install_agy_from`: 2 fs_write; `install_codex_from`: 7 fs_write; `is_allowed_download_host`: 1 network; `mark_executable`: 1 fs_write; `rename_with_windows_retry`: 2 fs_write | none |
+| `direct_install.rs` | `build_http_client`: 4 network; `download_verified_file`: 4 fs_write, 1 network; `extract_tar_gz_safely`: 3 fs_write; `fetch_bounded`: 1 network; `install_agy_from`: 2 fs_write; `install_codex_from`: 6 fs_write; `is_allowed_download_url`: 1 network; `mark_executable`: 1 fs_write; `rename_with_windows_retry`: 1 fs_write | none |
 | `hub.rs` | `load_identity_salt`: 3 fs_write; `save`: 1 fs_write | none |
 | `lease.rs` | `collect`: 1 fs_write; `install_and_promote`: 4 fs_write; `open`: 1 fs_write; `save`: 1 fs_write | none |
 | `mcp_config.rs` | `drop`: 1 fs_write; `write_with_internal_tamma_env`: 2 fs_write | none |

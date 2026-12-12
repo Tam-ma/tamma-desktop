@@ -80,6 +80,9 @@
 
   async function startDirect(confirmed: boolean): Promise<void> {
     if (!plan) return;
+    terminalId = null;
+    lost = null;
+    exitCode = null;
     phase = "direct_running";
     error = null;
     try {

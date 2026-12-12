@@ -11175,6 +11175,7 @@ impl ProviderHub {
     }
 
     /// Whether direct verified installation for `driver` requires terms-on-install confirmation.
+    /// Fails closed (`true`) if the recipe table cannot be read for this platform.
     pub fn cli_install_direct_terms_on_install(driver: &str) -> Result<bool, HubError> {
         let parsed = crate::ids::DriverKind::parse(driver)?;
         if !crate::direct_install::is_supported(&parsed) {
@@ -11184,7 +11185,7 @@ impl ProviderHub {
         }
         Ok(Self::cli_install_recipe(driver)
             .map(|r| r.terms_on_install)
-            .unwrap_or(false))
+            .unwrap_or(true))
     }
 
     /// Downloads, verifies (SHA-512/SHA-256), and installs the official CLI binary for `driver`

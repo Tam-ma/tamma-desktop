@@ -3554,7 +3554,7 @@
       "file": "crates/tamma-providers/src/direct_install.rs",
       "function": "build_http_client",
       "kind": "network",
-      "site": "let policy = reqwest::redirect::Policy::custom(move |attempt| {"
+      "site": "RedirectMode::None => reqwest::redirect::Policy::none(),"
     },
     {
       "count": 1,
@@ -3565,7 +3565,15 @@
       "site": "reqwest::blocking::Client::builder()"
     },
     {
-      "count": 2,
+      "count": 1,
+      "events": [],
+      "file": "crates/tamma-providers/src/direct_install.rs",
+      "function": "build_http_client",
+      "kind": "network",
+      "site": "reqwest::redirect::Policy::custom(move |attempt| {"
+    },
+    {
+      "count": 3,
       "events": [],
       "file": "crates/tamma-providers/src/direct_install.rs",
       "function": "download_verified_file",
@@ -3578,7 +3586,7 @@
       "file": "crates/tamma-providers/src/direct_install.rs",
       "function": "download_verified_file",
       "kind": "fs_write",
-      "site": "let mut file = File::create(dest)"
+      "site": "let mut file = OpenOptions::new()"
     },
     {
       "count": 1,
@@ -3610,15 +3618,7 @@
       "file": "crates/tamma-providers/src/direct_install.rs",
       "function": "extract_tar_gz_safely",
       "kind": "fs_write",
-      "site": "let _ = fs::set_permissions(&target, perms);"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/direct_install.rs",
-      "function": "extract_tar_gz_safely",
-      "kind": "fs_write",
-      "site": "let mut out = File::create(&target)"
+      "site": "let mut out = OpenOptions::new()"
     },
     {
       "count": 1,
@@ -3677,7 +3677,7 @@
       "site": "if let Err(e) = fs::rename(&tmp_link, &link) {"
     },
     {
-      "count": 2,
+      "count": 1,
       "events": [],
       "file": "crates/tamma-providers/src/direct_install.rs",
       "function": "install_codex_from",
@@ -3696,9 +3696,9 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-providers/src/direct_install.rs",
-      "function": "is_allowed_download_host",
+      "function": "is_allowed_download_url",
       "kind": "network",
-      "site": "fn is_allowed_download_host(url: &reqwest::Url, allowed_hosts: &[&str]) -> bool {"
+      "site": "fn is_allowed_download_url(url: &reqwest::Url, allowed_hosts: &[&str]) -> bool {"
     },
     {
       "count": 1,
@@ -3707,14 +3707,6 @@
       "function": "mark_executable",
       "kind": "fs_write",
       "site": "fs::set_permissions(path, fs::Permissions::from_mode(0o755))"
-    },
-    {
-      "count": 1,
-      "events": [],
-      "file": "crates/tamma-providers/src/direct_install.rs",
-      "function": "rename_with_windows_retry",
-      "kind": "fs_write",
-      "site": "let _ = fs::remove_file(to);"
     },
     {
       "count": 1,

@@ -3,15 +3,16 @@
 //!
 //! Each download fetches the vendor's official release metadata, verifies its cryptographic hash
 //! (`SHA-512` for `agy` from Google's updater manifest; `SHA-256` for `codex` from OpenAI's
-//! `codex-package_SHA256SUMS`), safely extracts into a staging directory (rejecting path
-//! traversal, symlinks, and oversized payloads), and atomically installs into the tool's own
-//! standard per-user bin directory (outside Tamma's `state_root`, already searched by
-//! `tamma_core::tool_path`).
+//! `codex-package_SHA256SUMS`), safely extracts into a staging directory (with bounded compressed
+//! and decompressed sizes, entry-count caps, traversal/symlink/ADS/reserved-name rejection), and
+//! atomically installs into the tool's own standard per-user bin directory (outside Tamma's
+//! `state_root`, already searched by `tamma_core::tool_path`).
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256, Sha512};
@@ -20,22 +21,31 @@ use crate::drivers::agy_updates::{platform_file, UPDATER_BASE};
 use crate::ids::DriverKind;
 use crate::HubError;
 
-fn unavailable(message: impl Into<String>) -> HubError {
-    HubError::internal(message)
-}
-
-/// Maximum wall-clock duration for a direct verified CLI download and unpack.
+/// Maximum total wall-clock duration across metadata fetch, download, verification, and unpack.
 pub const DIRECT_INSTALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_METADATA_BYTES: u64 = 256 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+/// Extra slack on the decompressed tar stream for tar headers and zero-block padding.
+const TAR_HEADER_SLACK: u64 = 32 * 1024 * 1024;
+const MAX_TAR_ENTRIES: usize = 4096;
 const MAX_REDIRECTS: usize = 5;
 const USER_AGENT: &str = "Tamma";
 
+/// Minimum Codex semver floor matching the official `codex-package-*.tar.gz` release layout.
+const CODEX_MIN_VERSION: (u64, u64, u64) = (0, 150, 0);
+
 const CODEX_NPM_LATEST_URL: &str = "https://registry.npmjs.org/@openai/codex/latest";
 const CODEX_RELEASES_BASE: &str = "https://github.com/openai/codex/releases/download";
+
+static AGY_INSTALL_LOCK: Mutex<()> = Mutex::new(());
+static CODEX_INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
+fn unavailable(message: impl Into<String>) -> HubError {
+    HubError::internal(message)
+}
 
 /// Providers that support direct checksum-verified binary installation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +67,13 @@ impl DirectDriver {
         match self {
             Self::Antigravity => "antigravity",
             Self::Codex => "codex",
+        }
+    }
+
+    fn lock(self) -> &'static Mutex<()> {
+        match self {
+            Self::Antigravity => &AGY_INSTALL_LOCK,
+            Self::Codex => &CODEX_INSTALL_LOCK,
         }
     }
 }
@@ -156,7 +173,6 @@ pub fn parse_agy_manifest(body: &[u8], os: &str, arch: &str) -> Option<AgyReleas
     if !is_hex_of_len(sha512, 128) {
         return None;
     }
-    // Validate exact URL prefix outside loopback unit-test fixtures.
     let expected_suffix = format!("/{folder}/{file_name}");
     let valid_url = if let Some(rest) = url.strip_prefix(&format!(
         "https://storage.googleapis.com/antigravity-public/antigravity-cli/{version}-"
@@ -187,11 +203,16 @@ pub fn parse_agy_manifest(body: &[u8], os: &str, arch: &str) -> Option<AgyReleas
     })
 }
 
-/// Parses `{"version": "X.Y.Z"}` from npm's `@openai/codex/latest` endpoint.
+/// Parses `{"version": "X.Y.Z"}` from npm's `@openai/codex/latest` endpoint and enforces a
+/// minimum known-good semver floor (`>= 0.150.0`).
 pub fn parse_codex_npm_latest(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let version = value.as_object()?.get("version")?.as_str()?;
-    parse_semver(version).map(|_| version.to_owned())
+    let parsed = parse_semver(version)?;
+    if parsed < CODEX_MIN_VERSION {
+        return None;
+    }
+    Some(version.to_owned())
 }
 
 /// Extracts the 64-hex SHA-256 digest for `target_file` from a GNU `SHA256SUMS` file.
@@ -202,8 +223,14 @@ pub fn parse_sha256sums(body: &str, target_file: &str) -> Option<String> {
             continue;
         }
         let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let name = raw_name.trim_start_matches('*');
+        let name = name.strip_prefix("./").unwrap_or(name);
         if name == target_file && is_hex_of_len(hash, 64) {
             return Some(hash.to_ascii_lowercase());
         }
@@ -211,7 +238,18 @@ pub fn parse_sha256sums(body: &str, target_file: &str) -> Option<String> {
     None
 }
 
-fn is_allowed_download_host(url: &reqwest::Url, allowed_hosts: &[&str]) -> bool {
+fn remaining_budget(deadline: Instant, cap: Duration) -> Result<Duration, HubError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(unavailable("direct installation timed out"));
+    }
+    Ok(deadline.saturating_duration_since(now).min(cap))
+}
+
+fn is_allowed_download_url(url: &reqwest::Url, allowed_hosts: &[&str]) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -220,53 +258,68 @@ fn is_allowed_download_host(url: &reqwest::Url, allowed_hosts: &[&str]) -> bool 
         return true;
     }
     url.scheme() == "https"
+        && url.port().is_none_or(|p| p == 443)
         && allowed_hosts
             .iter()
             .any(|allowed| host.eq_ignore_ascii_case(allowed))
 }
 
+#[derive(Clone, Copy)]
+enum RedirectMode {
+    None,
+    AllowHosts(&'static [&'static str]),
+}
+
 fn build_http_client(
     timeout: Duration,
-    allowed_hosts: &'static [&'static str],
+    redirects: RedirectMode,
     https_only: bool,
 ) -> Result<reqwest::blocking::Client, HubError> {
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            return attempt.stop();
+    let policy = match redirects {
+        RedirectMode::None => reqwest::redirect::Policy::none(),
+        RedirectMode::AllowHosts(allowed_hosts) => {
+            reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= MAX_REDIRECTS {
+                    return attempt.error("too many redirects");
+                }
+                if is_allowed_download_url(attempt.url(), allowed_hosts) {
+                    attempt.follow()
+                } else {
+                    attempt.error("refused redirect to untrusted host")
+                }
+            })
         }
-        if is_allowed_download_host(attempt.url(), allowed_hosts) {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    });
+    };
     reqwest::blocking::Client::builder()
         .timeout(timeout)
-        .connect_timeout(METADATA_TIMEOUT)
+        .connect_timeout(timeout.min(METADATA_TIMEOUT))
         .redirect(policy)
         .https_only(https_only)
         .user_agent(USER_AGENT)
         .build()
-        .map_err(|e| unavailable(format!("could not create HTTP client: {e}")))
+        .map_err(|e| unavailable(format!("could not create HTTP client: {}", e.without_url())))
 }
 
 fn fetch_bounded(
     url: &str,
-    timeout: Duration,
+    deadline: Instant,
+    max_timeout: Duration,
     max_bytes: u64,
-    allowed_hosts: &'static [&'static str],
+    initial_hosts: &'static [&'static str],
+    redirects: RedirectMode,
 ) -> Result<Vec<u8>, HubError> {
     let parsed =
         reqwest::Url::parse(url).map_err(|_| HubError::invalid("invalid official download URL"))?;
-    if !is_allowed_download_host(&parsed, allowed_hosts) {
+    if !is_allowed_download_url(&parsed, initial_hosts) {
         return Err(HubError::invalid("refused download from untrusted host"));
     }
+    let timeout = remaining_budget(deadline, max_timeout)?;
     let https_only = cfg!(not(test)) || parsed.scheme() == "https";
-    let client = build_http_client(timeout, allowed_hosts, https_only)?;
+    let client = build_http_client(timeout, redirects, https_only)?;
     let resp = client
         .get(parsed)
         .send()
-        .map_err(|e| unavailable(format!("download failed: {e}")))?;
+        .map_err(|e| unavailable(format!("download failed: {}", e.without_url())))?;
     if !resp.status().is_success() {
         return Err(unavailable(format!(
             "release server returned HTTP {}",
@@ -294,32 +347,43 @@ fn download_verified_file(
     dest: &Path,
     expected_hex: &str,
     kind: HashKind,
-    allowed_hosts: &'static [&'static str],
+    deadline: Instant,
+    initial_hosts: &'static [&'static str],
+    redirects: RedirectMode,
 ) -> Result<(), HubError> {
     let parsed =
         reqwest::Url::parse(url).map_err(|_| HubError::invalid("invalid official download URL"))?;
-    if !is_allowed_download_host(&parsed, allowed_hosts) {
+    if !is_allowed_download_url(&parsed, initial_hosts) {
         return Err(HubError::invalid("refused download from untrusted host"));
     }
+    let timeout = remaining_budget(deadline, DIRECT_INSTALL_TIMEOUT)?;
     let https_only = cfg!(not(test)) || parsed.scheme() == "https";
-    let client = build_http_client(DIRECT_INSTALL_TIMEOUT, allowed_hosts, https_only)?;
+    let client = build_http_client(timeout, redirects, https_only)?;
     let mut resp = client
         .get(parsed)
         .send()
-        .map_err(|e| unavailable(format!("download failed: {e}")))?;
+        .map_err(|e| unavailable(format!("download failed: {}", e.without_url())))?;
     if !resp.status().is_success() {
         return Err(unavailable(format!(
             "download server returned HTTP {}",
             resp.status().as_u16()
         )));
     }
-    let mut file = File::create(dest)
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
         .map_err(|e| unavailable(format!("could not create staging file: {e}")))?;
     let mut sha256 = Sha256::new();
     let mut sha512 = Sha512::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
+        if Instant::now() >= deadline {
+            drop(file);
+            let _ = fs::remove_file(dest);
+            return Err(unavailable("download timed out"));
+        }
         let n = resp
             .read(&mut buf)
             .map_err(|e| unavailable(format!("download stream failed: {e}")))?;
@@ -328,6 +392,7 @@ fn download_verified_file(
         }
         total = total.saturating_add(n as u64);
         if total > MAX_ARCHIVE_BYTES {
+            drop(file);
             let _ = fs::remove_file(dest);
             return Err(unavailable("download exceeded maximum allowed size"));
         }
@@ -354,47 +419,129 @@ fn download_verified_file(
     Ok(())
 }
 
-/// Safely extracts regular files and directories from a `.tar.gz` into `dest_dir`, rejecting
-/// absolute paths, `..`, symlinks, hardlinks, special files, and excessive unpacked sizes.
-fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), HubError> {
+/// Rejects Windows Alternate Data Streams (`:`), trailing dots/spaces, and reserved DOS device
+/// names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without extension).
+fn is_safe_archive_component(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    if s.is_empty()
+        || s.contains([':', '\\', '/', '\0', '*', '?', '"', '<', '>', '|'])
+        || s.ends_with(['.', ' '])
+    {
+        return false;
+    }
+    let stem = s.split('.').next().unwrap_or(s);
+    let upper = stem.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Safely extracts regular files and directories from a `.tar.gz` into `dest_dir`, bounding the
+/// decompressed stream and entry count and rejecting traversal, symlinks, hardlinks, special
+/// files, duplicate file overwrites, Windows ADS, and reserved device names.
+fn extract_tar_gz_safely(
+    archive_path: &Path,
+    dest_dir: &Path,
+    deadline: Instant,
+) -> Result<(), HubError> {
     let file = File::open(archive_path)
         .map_err(|e| unavailable(format!("could not open archive: {e}")))?;
-    let gz = flate2::read::GzDecoder::new(file);
+    // Cap the decompressed stream itself to prevent gzip-bomb / header-flood DoS.
+    let gz = flate2::read::GzDecoder::new(file).take(MAX_EXTRACTED_BYTES + TAR_HEADER_SLACK);
     let mut archive = tar::Archive::new(gz);
     let mut extracted_bytes: u64 = 0;
+    let mut entry_count: usize = 0;
 
     let entries = archive
         .entries()
         .map_err(|e| unavailable(format!("invalid tar archive: {e}")))?;
     for entry in entries {
+        if Instant::now() >= deadline {
+            return Err(unavailable("archive extraction timed out"));
+        }
+        entry_count += 1;
+        if entry_count > MAX_TAR_ENTRIES {
+            return Err(HubError::conflict("archive exceeded maximum entry count"));
+        }
         let mut entry = entry.map_err(|e| unavailable(format!("corrupt tar entry: {e}")))?;
         let entry_type = entry.header().entry_type();
+        if matches!(
+            entry_type,
+            tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
+        ) {
+            continue;
+        }
         let rel_path = entry
             .path()
             .map_err(|e| unavailable(format!("invalid tar path: {e}")))?
             .into_owned();
-        if rel_path.is_absolute()
-            || !rel_path
-                .components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-        {
+        if rel_path.is_absolute() {
             return Err(HubError::conflict(
-                "refused archive entry with unsafe path traversal",
+                "refused archive entry with unsafe absolute path",
             ));
+        }
+        let mut normal_count = 0usize;
+        for comp in rel_path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) if is_safe_archive_component(seg) => {
+                    normal_count += 1;
+                }
+                _ => {
+                    return Err(HubError::conflict(
+                        "refused archive entry with unsafe path component",
+                    ));
+                }
+            }
         }
         let target = dest_dir.join(&rel_path);
         if entry_type.is_dir() {
-            fs::create_dir_all(&target)
-                .map_err(|e| unavailable(format!("could not create directory: {e}")))?;
+            if normal_count > 0 {
+                fs::create_dir_all(&target)
+                    .map_err(|e| unavailable(format!("could not create directory: {e}")))?;
+            }
         } else if entry_type.is_file() {
+            if normal_count == 0 {
+                return Err(HubError::conflict("refused file entry with empty path"));
+            }
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| unavailable(format!("could not create parent directory: {e}")))?;
             }
-            let mut out = File::create(&target)
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
                 .map_err(|e| unavailable(format!("could not create extracted file: {e}")))?;
             let mut buf = [0u8; 64 * 1024];
             loop {
+                if Instant::now() >= deadline {
+                    return Err(unavailable("archive extraction timed out"));
+                }
                 let n = entry
                     .read(&mut buf)
                     .map_err(|e| unavailable(format!("failed unpacking file: {e}")))?;
@@ -413,7 +560,7 @@ fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), Hub
                 use std::os::unix::fs::PermissionsExt;
                 let perms =
                     fs::Permissions::from_mode(if mode & 0o111 != 0 { 0o755 } else { 0o644 });
-                let _ = fs::set_permissions(&target, perms);
+                let _ = out.set_permissions(perms);
             }
         } else {
             return Err(HubError::conflict(
@@ -435,15 +582,13 @@ fn mark_executable(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Retries a filesystem rename briefly on Windows where antivirus scanners can hold a short lock
-/// on freshly written executables.
+/// Retries an atomic filesystem rename briefly on Windows where antivirus scanners can hold a
+/// short lock on freshly written executables. Never pre-deletes `to`, so a failed rename leaves
+/// any existing installation intact (`std::fs::rename` uses `MOVEFILE_REPLACE_EXISTING`).
 fn rename_with_windows_retry(from: &Path, to: &Path) -> io::Result<()> {
     let attempts = if cfg!(windows) { 20 } else { 1 };
     let mut last_err = None;
     for i in 0..attempts {
-        if cfg!(windows) && to.is_file() {
-            let _ = fs::remove_file(to);
-        }
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
             Err(e) => {
@@ -529,11 +674,21 @@ fn codex_install_paths(
 }
 
 /// Installs the official verified binary for `driver` (`Antigravity` or `Codex`) into the user's
-/// standard tool folder for the current platform.
+/// standard tool folder for the current platform. Serialized per driver so concurrent install
+/// requests never race on the target directory or symlink.
 pub fn install(
     driver: DirectDriver,
     env: &[(String, String)],
 ) -> Result<DirectInstallResult, HubError> {
+    let _guard = match driver.lock().try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(HubError::conflict(
+                "An installation for this provider is already in progress.",
+            ));
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let is_windows = cfg!(windows);
@@ -562,10 +717,11 @@ pub fn install_agy_from(
     arch: &str,
     bin_dir: &Path,
 ) -> Result<DirectInstallResult, HubError> {
-    const AGY_HOSTS: &[&str] = &[
-        "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
-        "storage.googleapis.com",
-    ];
+    const AGY_MANIFEST_HOSTS: &[&str] =
+        &["antigravity-cli-auto-updater-974169037036.us-central1.run.app"];
+    const AGY_ARCHIVE_HOSTS: &[&str] = &["storage.googleapis.com"];
+    let deadline = Instant::now() + DIRECT_INSTALL_TIMEOUT;
+
     let manifest_file = platform_file(os, arch)
         .ok_or_else(|| HubError::invalid("Antigravity CLI is not published for this platform"))?;
     let manifest_url = format!(
@@ -574,9 +730,11 @@ pub fn install_agy_from(
     );
     let manifest_bytes = fetch_bounded(
         &manifest_url,
+        deadline,
         METADATA_TIMEOUT,
         MAX_METADATA_BYTES,
-        AGY_HOSTS,
+        AGY_MANIFEST_HOSTS,
+        RedirectMode::None,
     )?;
     let asset = parse_agy_manifest(&manifest_bytes, os, arch)
         .ok_or_else(|| unavailable("official Antigravity release manifest was invalid"))?;
@@ -600,7 +758,9 @@ pub fn install_agy_from(
                 &staged_exe,
                 &asset.sha512,
                 HashKind::Sha512,
-                AGY_HOSTS,
+                deadline,
+                AGY_ARCHIVE_HOSTS,
+                RedirectMode::None,
             )?;
             mark_executable(&staged_exe)
                 .map_err(|e| unavailable(format!("could not set permissions: {e}")))?;
@@ -614,12 +774,14 @@ pub fn install_agy_from(
                 &archive_path,
                 &asset.sha512,
                 HashKind::Sha512,
-                AGY_HOSTS,
+                deadline,
+                AGY_ARCHIVE_HOSTS,
+                RedirectMode::None,
             )?;
             let unpacked = stage.path().join("unpacked");
             fs::create_dir_all(&unpacked)
                 .map_err(|e| unavailable(format!("could not create unpack folder: {e}")))?;
-            extract_tar_gz_safely(&archive_path, &unpacked)?;
+            extract_tar_gz_safely(&archive_path, &unpacked, deadline)?;
             let extracted_bin = find_extracted_agy_binary(&unpacked, is_windows)
                 .ok_or_else(|| unavailable("downloaded archive did not contain agy binary"))?;
             mark_executable(&extracted_bin)
@@ -645,19 +807,23 @@ pub fn install_codex_from(
     install_root: &Path,
     unix_bin_dir: Option<&Path>,
 ) -> Result<DirectInstallResult, HubError> {
-    const CODEX_HOSTS: &[&str] = &[
-        "registry.npmjs.org",
+    const CODEX_NPM_HOSTS: &[&str] = &["registry.npmjs.org"];
+    const CODEX_GITHUB_HOSTS: &[&str] = &[
         "github.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
     ];
+    let deadline = Instant::now() + DIRECT_INSTALL_TIMEOUT;
+
     let target = codex_target_triple(os, arch)
         .ok_or_else(|| HubError::invalid("Codex CLI is not published for this platform"))?;
     let latest_bytes = fetch_bounded(
         npm_latest_url,
+        deadline,
         METADATA_TIMEOUT,
         MAX_METADATA_BYTES,
-        CODEX_HOSTS,
+        CODEX_NPM_HOSTS,
+        RedirectMode::None,
     )?;
     let version = parse_codex_npm_latest(&latest_bytes)
         .ok_or_else(|| unavailable("could not read latest Codex version"))?;
@@ -666,9 +832,11 @@ pub fn install_codex_from(
     let file_name = format!("codex-package-{target}.tar.gz");
     let sums_bytes = fetch_bounded(
         &format!("{release_prefix}/codex-package_SHA256SUMS"),
+        deadline,
         METADATA_TIMEOUT,
         MAX_METADATA_BYTES,
-        CODEX_HOSTS,
+        CODEX_GITHUB_HOSTS,
+        RedirectMode::AllowHosts(CODEX_GITHUB_HOSTS),
     )?;
     let sums_text = std::str::from_utf8(&sums_bytes)
         .map_err(|_| unavailable("Codex checksum file was not valid UTF-8"))?;
@@ -691,12 +859,14 @@ pub fn install_codex_from(
         &archive_path,
         &sha256,
         HashKind::Sha256,
-        CODEX_HOSTS,
+        deadline,
+        CODEX_GITHUB_HOSTS,
+        RedirectMode::AllowHosts(CODEX_GITHUB_HOSTS),
     )?;
     let unpacked = stage.path().join("pkg");
     fs::create_dir_all(&unpacked)
         .map_err(|e| unavailable(format!("could not create unpack folder: {e}")))?;
-    extract_tar_gz_safely(&archive_path, &unpacked)?;
+    extract_tar_gz_safely(&archive_path, &unpacked, deadline)?;
 
     let ext = if os == "windows" { ".exe" } else { "" };
     let required_rel = [
@@ -714,9 +884,9 @@ pub fn install_codex_from(
         mark_executable(&p).map_err(|e| unavailable(format!("could not set permissions: {e}")))?;
     }
 
-    // Swap into `install_root` cleanly (backup old directory while renaming so failure rolls back).
+    // Swap into `install_root` cleanly (`symlink_metadata` also catches dangling symlinks).
     let backup = stage.path().join("previous");
-    let had_existing = install_root.exists();
+    let had_existing = fs::symlink_metadata(install_root).is_ok();
     if had_existing {
         rename_with_windows_retry(install_root, &backup)
             .map_err(|e| unavailable(format!("could not replace existing Codex install: {e}")))?;
@@ -736,8 +906,7 @@ pub fn install_codex_from(
         fs::create_dir_all(bin_dir)
             .map_err(|e| unavailable(format!("could not create bin folder: {e}")))?;
         let link = bin_dir.join("codex");
-        let tmp_link = bin_dir.join(format!(".codex-link-{}", std::process::id()));
-        let _ = fs::remove_file(&tmp_link);
+        let tmp_link = bin_dir.join(format!(".codex-link-{}", uuid::Uuid::new_v4()));
         std::os::unix::fs::symlink(&installed_exe, &tmp_link)
             .map_err(|e| unavailable(format!("could not link codex binary: {e}")))?;
         if let Err(e) = fs::rename(&tmp_link, &link) {
@@ -837,7 +1006,6 @@ mod tests {
         let parsed = parse_agy_manifest(win.to_string().as_bytes(), "windows", "x86_64").unwrap();
         assert_eq!(parsed.format, AgyFormat::Executable);
 
-        // Wrong host rejected
         let evil = serde_json::json!({
             "version": "1.6.0",
             "url": "https://evil.example/windows-x64/cli_windows_x64.exe",
@@ -845,7 +1013,6 @@ mod tests {
         });
         assert!(parse_agy_manifest(evil.to_string().as_bytes(), "windows", "x86_64").is_none());
 
-        // Version below 1.5.0 rejected
         let old = serde_json::json!({
             "version": "1.4.9",
             "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.9-1/darwin-arm/cli_mac_arm64.tar.gz",
@@ -855,11 +1022,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_codex_sha256sums_lines() {
+    fn parses_codex_version_floor_and_sha256sums_lines() {
+        assert_eq!(
+            parse_codex_npm_latest(br#"{"version":"0.177.0"}"#).as_deref(),
+            Some("0.177.0")
+        );
+        assert_eq!(parse_codex_npm_latest(br#"{"version":"0.149.9"}"#), None);
+
         let h1 = "0".repeat(64);
         let h2 = "f".repeat(64);
         let text = format!(
-            "# comment\n{h1}  codex-package-x86_64-pc-windows-msvc.tar.gz\n{h2} *codex-package-aarch64-apple-darwin.tar.gz\n"
+            "# comment\nsingle-token-line\n{h1}  ./codex-package-x86_64-pc-windows-msvc.tar.gz\n{h2} *codex-package-aarch64-apple-darwin.tar.gz\n"
         );
         assert_eq!(
             parse_sha256sums(&text, "codex-package-x86_64-pc-windows-msvc.tar.gz").as_deref(),
@@ -873,34 +1046,32 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unsafe_download_urls_and_archive_components() {
+        let hosts = &["github.com"];
+        assert!(is_allowed_download_url(
+            &reqwest::Url::parse("https://github.com/openai/codex").unwrap(),
+            hosts
+        ));
+        assert!(!is_allowed_download_url(
+            &reqwest::Url::parse("https://github.com:8443/openai/codex").unwrap(),
+            hosts
+        ));
+        assert!(!is_allowed_download_url(
+            &reqwest::Url::parse("https://user:pass@github.com/openai/codex").unwrap(),
+            hosts
+        ));
+        assert!(!is_safe_archive_component(std::ffi::OsStr::new("file:ads")));
+        assert!(!is_safe_archive_component(std::ffi::OsStr::new("NUL.txt")));
+        assert!(!is_safe_archive_component(std::ffi::OsStr::new("COM1")));
+        assert!(is_safe_archive_component(std::ffi::OsStr::new("codex.exe")));
+    }
+
+    #[test]
     fn installs_verified_agy_archive_and_rejects_tampered_sha512() {
         let archive = make_tar_gz(&[("antigravity", b"#!/bin/sh\necho 1.5.22\n")]);
         let sha512 = hex::encode(Sha512::digest(&archive));
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
-
-        // 1. Valid install
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base = format!("http://{addr}");
-        let manifest = serde_json::json!({
-            "version": "1.5.22",
-            "url": format!("{base}/darwin-arm/cli_mac_arm64.tar.gz"),
-            "sha512": sha512,
-        })
-        .to_string()
-        .into_bytes();
-        drop(listener);
-        let (base, handle) = spawn_fixture_server(vec![
-            ("/manifests/darwin_arm64.json".to_owned(), manifest),
-            (
-                "/darwin-arm/cli_mac_arm64.tar.gz".to_owned(),
-                archive.clone(),
-            ),
-        ]);
-        // Re-create with the actual bound port in the manifest URL.
-        drop(handle);
-        let _ = base;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -946,7 +1117,7 @@ mod tests {
         assert!(res.verified);
         assert!(bin_dir.join("agy").is_file());
 
-        // 2. Tampered SHA-512 must fail closed without overwriting
+        // Tampered SHA-512 must fail closed without touching destination
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
