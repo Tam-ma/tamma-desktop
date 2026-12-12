@@ -809,7 +809,11 @@ pub fn launch_target(
                     REFUSED_NPM_SHIM,
                 ));
             }
-            NpmShimTarget::NotNpmShim => {}
+            NpmShimTarget::NotNpmShim => {
+                if let Some(target) = claude_known_shim_target(&resolved) {
+                    return Ok((target, args_os().collect()));
+                }
+            }
         }
         if args.iter().any(|a| a.contains(['\n', '\r'])) {
             return Err(std::io::Error::new(
@@ -978,7 +982,9 @@ fn npm_shim_checked_target(
     is_windows: bool,
     allow_open_folder: bool,
 ) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
-    use tamma_core::tool_path::{inside_any_with, is_local_absolute, writable_by_others};
+    use tamma_core::tool_path::{
+        inside_any_with, is_local_absolute, writable_by_others, writable_by_others_for_file,
+    };
     let rel = match &parsed {
         NpmShim::Node(rel) | NpmShim::Direct(rel) => rel,
     };
@@ -996,7 +1002,10 @@ fn npm_shim_checked_target(
         || !real.starts_with(&modules)
         || !real.is_file()
         || inside_any_with(&file, Some(&real), &excluded)
-        || (!allow_target_open && real.parent().is_none_or(writable_by_others))
+        || (!allow_target_open
+            && real
+                .parent()
+                .is_none_or(|parent| writable_by_others_for_file(parent, &real)))
     {
         return None;
     }
@@ -1031,6 +1040,169 @@ fn npm_shim_checked_target(
             Some((node, vec![file.into_os_string()]))
         }
     }
+}
+
+/// Parses a simple single-command Windows `claude.cmd` / `claude.bat` forwarder (such as
+/// WinGet's `Links\claude.cmd` or a minimal npm `.cmd` wrapper) that only runs a package's
+/// `claude.exe` with `%*` and sets no custom env vars, flags, or extra commands.
+///
+/// Returns `Some(relative_path)` when the entire file consists solely of optional `@echo off` /
+/// `rem` comment lines followed by a single quoted `"%~dp0<rel>" %*` invocation pointing to
+/// `claude.exe`. Any custom wrapper (e.g. `SET ANTHROPIC_BASE_URL=...`, extra flags, multiple
+/// commands) returns `None` so Tamma never silently bypasses user-configured wrappers.
+fn parse_simple_claude_cmd_forwarder(text: &str) -> Option<&str> {
+    let mut exec_line: Option<&str> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.eq_ignore_ascii_case("@echo off")
+            || line.eq_ignore_ascii_case("echo off")
+            || line.to_ascii_lowercase().starts_with("rem ")
+            || line.starts_with("::")
+        {
+            continue;
+        }
+        if exec_line.is_some() {
+            // Multiple commands (e.g. SET env var + invoke) — do not bypass custom wrapper.
+            return None;
+        }
+        exec_line = Some(line);
+    }
+    let line = exec_line?;
+    // Match `"%~dp0<rel>" %*` (optionally prefixed with `call ` or `@`).
+    let line = line.strip_prefix('@').unwrap_or(line).trim_start();
+    let rest = line.strip_prefix('"')?;
+    let (target, tail) = rest.split_once('"')?;
+    if tail.trim() != "%*" {
+        return None;
+    }
+    // Accept `%~dp0\...` or `%~dp0...` (WinGet writes `%~dp0..\Packages\...\claude.exe`).
+    let after_dp0 = if target.len() >= 5 && target[..5].eq_ignore_ascii_case("%~dp0") {
+        &target[5..]
+    } else {
+        return None;
+    };
+    let rel = after_dp0.trim_start_matches('\\');
+    if rel.is_empty() || rel.contains(['%', '/', ':', '*', '?', '<', '>', '|', '"', '\0']) {
+        return None;
+    }
+    Some(rel)
+}
+
+/// Resolves a verified simple Windows `claude.cmd`/`claude.bat` forwarder to its canonical
+/// `claude.exe` so `cmd.exe` never sees the arguments (preventing `MULTILINE_THROUGH_BATCH`):
+///
+/// 1. WinGet: `...\WinGet\Links\claude.cmd` whose body forwards directly to
+///    `..\Packages\<package-dir>\claude.exe`.
+/// 2. Minimal npm forwarder whose body forwards directly to
+///    `node_modules\@anthropic-ai\claude-code\bin\claude.exe`.
+///
+/// Enforces strict lexical checks on `shim`, shim-file content verification (never bypassing
+/// custom wrappers), canonical containment under `WinGet\Packages` or `node_modules`, exclusion
+/// of Tamma's state/worktrees, and safe folder/file permissions on both `dir` and target.
+pub fn claude_known_shim_target(shim: &Path) -> Option<PathBuf> {
+    use tamma_core::tool_path::{
+        inside_any_with, is_local_absolute, lexically_usable, writable_by_others,
+        writable_by_others_for_file,
+    };
+    const MAX_SHIM: u64 = 64 * 1024;
+    if !lexically_usable(shim) {
+        return None;
+    }
+    let name = shim.file_name()?.to_str()?;
+    if !(name.eq_ignore_ascii_case("claude.cmd") || name.eq_ignore_ascii_case("claude.bat")) {
+        return None;
+    }
+    let dir = shim.parent().filter(|d| is_local_absolute(d))?;
+    let real_dir = std::fs::canonicalize(dir).ok()?;
+    if !is_local_absolute(&real_dir) || writable_by_others(dir) || writable_by_others(&real_dir) {
+        return None;
+    }
+    let meta = std::fs::metadata(shim).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SHIM {
+        return None;
+    }
+    let bytes = std::fs::read(shim).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let rel = parse_simple_claude_cmd_forwarder(text)?;
+
+    let excluded = tamma_core::tool_path::excluded_roots();
+    let validate = |file: PathBuf, expected_root: PathBuf| -> Option<PathBuf> {
+        let real_root = std::fs::canonicalize(&expected_root).ok()?;
+        let real = std::fs::canonicalize(&file).ok()?;
+        if !is_local_absolute(&real_root)
+            || !is_local_absolute(&real)
+            || !real.starts_with(&real_root)
+            || !real.is_file()
+            || !real
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("claude.exe"))
+            || inside_any_with(&file, Some(&real), &excluded)
+            || file
+                .parent()
+                .is_none_or(|parent| writable_by_others_for_file(parent, &file))
+            || real
+                .parent()
+                .is_none_or(|parent| writable_by_others_for_file(parent, &real))
+        {
+            return None;
+        }
+        Some(real)
+    };
+
+    // 1. Minimal npm forwarder pointing to `node_modules\@anthropic-ai\claude-code\bin\claude.exe`.
+    if rel.eq_ignore_ascii_case(r"node_modules\@anthropic-ai\claude-code\bin\claude.exe") {
+        let npm_modules = dir.join("node_modules");
+        let real_modules = std::fs::canonicalize(&npm_modules).ok()?;
+        if real_modules.starts_with(&real_dir) {
+            let candidate = npm_modules
+                .join("@anthropic-ai")
+                .join("claude-code")
+                .join("bin")
+                .join("claude.exe");
+            return validate(candidate, npm_modules);
+        }
+        return None;
+    }
+
+    // 2. WinGet `Links\claude.cmd` forwarding to `..\Packages\<plain-pkg-dir>\claude.exe`.
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Links"))
+    {
+        let winget_dir = dir.parent()?;
+        if winget_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("WinGet"))
+        {
+            let parts: Vec<&str> = rel.split('\\').collect();
+            // Exactly `..\Packages\<pkg>\claude.exe` with a plain single package directory name.
+            if parts.len() == 4
+                && parts[0] == ".."
+                && parts[1].eq_ignore_ascii_case("Packages")
+                && !parts[2].trim_end_matches(['.', ' ']).is_empty()
+                && parts[2] != "."
+                && parts[2] != ".."
+                && parts[3].eq_ignore_ascii_case("claude.exe")
+            {
+                let real_winget = std::fs::canonicalize(winget_dir).ok()?;
+                if !real_dir.starts_with(&real_winget) {
+                    return None;
+                }
+                let packages = winget_dir.join("Packages");
+                let real_packages = std::fs::canonicalize(&packages).ok()?;
+                if real_packages.starts_with(&real_winget) {
+                    let candidate = packages.join(parts[2]).join("claude.exe");
+                    return validate(candidate, packages);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1900,7 +2072,8 @@ fn launch_file(program: PathBuf, env: &[(String, String)], is_windows: bool) -> 
     }
     match npm_shim_target(&program, env, is_windows) {
         NpmShimTarget::Run(target, leading) => leading.first().map_or(target, PathBuf::from),
-        NpmShimTarget::Refused | NpmShimTarget::NotNpmShim => program,
+        NpmShimTarget::NotNpmShim => claude_known_shim_target(&program).unwrap_or(program),
+        NpmShimTarget::Refused => program,
     }
 }
 
@@ -3963,5 +4136,69 @@ example   small-model  16K      4K       no        no";
         );
         assert_eq!(path_of(&shim), Some(shim.clone()));
         assert_eq!(path_of(&exe), Some(exe));
+    }
+
+    #[test]
+    fn resolves_winget_and_native_npm_claude_cmd_shims_for_multiline_launches() {
+        let tmp = neutral_tempdir().unwrap();
+        // 1. WinGet Links\claude.cmd -> ..\Packages\Anthropic.ClaudeCode_...\claude.exe
+        let winget = tmp.path().join("Microsoft").join("WinGet");
+        let links = winget.join("Links");
+        let pkg = winget
+            .join("Packages")
+            .join("Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe");
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        let shim = links.join("claude.cmd");
+        let exe = pkg.join("claude.exe");
+        std::fs::write(&shim, "@echo off\r\n\"%~dp0..\\Packages\\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\\claude.exe\" %*\r\n").unwrap();
+        std::fs::write(&exe, b"MZ").unwrap();
+        let canonical_exe = std::fs::canonicalize(&exe).unwrap();
+
+        assert_eq!(claude_known_shim_target(&shim), Some(canonical_exe.clone()));
+        let env = vec![("PATHEXT".to_owned(), ".EXE;.CMD;.BAT".to_owned())];
+        let (target, args) = launch_target(
+            &shim.to_string_lossy(),
+            &["line1\nline2".to_owned()],
+            &env,
+            true,
+        )
+        .expect("WinGet claude.cmd unwraps to claude.exe and accepts multi-line args");
+        assert_eq!(target, canonical_exe);
+        assert_eq!(args, vec![std::ffi::OsString::from("line1\nline2")]);
+
+        // 2. Minimal npm forwarder beside node_modules\@anthropic-ai\claude-code\bin\claude.exe
+        let npm_dir = tmp.path().join("npm");
+        let npm_bin = npm_dir
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code")
+            .join("bin");
+        std::fs::create_dir_all(&npm_bin).unwrap();
+        let npm_shim = npm_dir.join("claude.cmd");
+        let npm_exe = npm_bin.join("claude.exe");
+        std::fs::write(
+            &npm_shim,
+            "@echo off\r\n\"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*\r\n",
+        )
+        .unwrap();
+        std::fs::write(&npm_exe, b"MZ").unwrap();
+        assert_eq!(
+            claude_known_shim_target(&npm_shim),
+            Some(std::fs::canonicalize(&npm_exe).unwrap())
+        );
+
+        // 3. A user-customized wrapper setting env vars or extra flags is NEVER bypassed
+        std::fs::write(
+            &npm_shim,
+            "@echo off\r\nSET ANTHROPIC_BASE_URL=https://proxy.example\r\n\"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*\r\n",
+        )
+        .unwrap();
+        assert_eq!(claude_known_shim_target(&npm_shim), None);
+
+        // 4. Unrelated .cmd name is ignored
+        let other = links.join("other.cmd");
+        std::fs::write(&other, "@echo off\r\n").unwrap();
+        assert_eq!(claude_known_shim_target(&other), None);
     }
 }
