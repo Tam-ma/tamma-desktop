@@ -511,7 +511,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             K::Review,
             "reviewer",
             "review-diff",
-            "Review the exact implementation diff against the plan and test spec.",
+            "Review the exact implementation diff against the plan and test spec. The diff, plan, test spec, and visual check summary are already supplied — only read repository files when surrounding context not in the diff is genuinely needed, and focus findings on real bugs, regressions, or missing requirements.",
             &["plan", "test_spec"],
             0,
         ),
@@ -8438,7 +8438,12 @@ impl Workflows {
             approval_policy: Default::default(),
             text: "Size the fix round".into(),
             prompt,
-            allowed_tools: Some(Vec::new()),
+            // Match `completion.rs` / `orc.rs` chat calls: `allowed_tools: Some([])` fails closed
+            // (`restrictions_unenforced`) on drivers without native tool allowlists (Codex, ACP),
+            // skipping the primary Orchestrator account or surfacing a fallback account's quota
+            // error. `cwd: None`, default approval policy, and `.filter(|r| r.tool_calls.is_empty())`
+            // keep this turn purely advisory.
+            allowed_tools: None,
             // Its own turn key: the project's chat key may be busy with a wake-up about this run.
             workflow_id: Some(format!("{}:fix-size", wf.workflow_id)),
             run_id: Some(wf.workflow_id.clone()),

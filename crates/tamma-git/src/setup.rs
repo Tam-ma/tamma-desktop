@@ -118,6 +118,39 @@ impl Workspace {
         self.deps_hooks_snapshot().sandbox_write_confined
     }
 
+    /// Shares a verified, isolated copy (CoW clone or private copy — never symlinks) of
+    /// `project_root`'s installed dependencies into an ephemeral checkout (such as a
+    /// verification worktree) when the checkout's manifest, lockfile, and runtime inputs
+    /// match `project_root`.
+    ///
+    /// Returns the relative dependency paths created inside `checkout_path` so the caller can
+    /// exclude them from clean-checkout checks and remove them before tearing down the
+    /// checkout. Best-effort: returns an empty list when sharing is unneeded, does not match,
+    /// or fails.
+    pub fn share_deps_into_checkout(
+        &self,
+        project_root: &Path,
+        checkout_path: &Path,
+    ) -> Vec<String> {
+        let hooks = self.deps_hooks_snapshot();
+        let canonical_project = deps::canonical_project_path(project_root);
+        let MatchEvaluation::Matched(plan) = deps::evaluate_match(
+            &self.git,
+            &canonical_project,
+            checkout_path,
+            None,
+            hooks.runtime_probe.as_ref(),
+        ) else {
+            return Vec::new();
+        };
+        // Always pass `sandbox_write_confined = false` so verification commands run against
+        // an isolated CoW clone or private copy and can never write through to `project_root`.
+        match deps::execute_share(&plan, checkout_path, hooks.share_backend.as_ref(), false) {
+            Ok(record) => record.dep_entries,
+            Err(_) => Vec::new(),
+        }
+    }
+
     fn deps_hooks_snapshot(&self) -> DepsHooks {
         self.deps_hooks
             .lock()

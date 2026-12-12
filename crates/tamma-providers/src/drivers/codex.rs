@@ -40,7 +40,8 @@ use crate::driver::{
     TurnOptions, TurnOutcome, TurnRequest, UserQuestionRequest,
 };
 use crate::drivers::harness::{
-    classify_text, parse_codex_events, safe_token, HarnessDriver, HarnessSpec,
+    assemble_codex_messages, classify_text, parse_codex_events, safe_token, HarnessDriver,
+    HarnessSpec,
 };
 use crate::ids::DriverKind;
 use crate::mcp_config::{merge_servers, validate_servers};
@@ -78,8 +79,43 @@ pub trait RpcProcess: Send {
 
 /// A running peer: writable stdin, a channel of stdout lines (disconnect = EOF), process control
 /// and an optional bounded stderr capture.
-/// The sandbox Codex uses on a person's own Codex folder (normal sign-in or a chosen folder).
+/// The sandbox Codex uses on a person's own Codex folder (normal sign-in or a chosen folder), for
+/// a Codex without permission profiles.
 pub(crate) const SHARED_FOLDER_SANDBOX: &str = "workspace-write";
+
+/// The permission profile Tamma selects on a person's own Codex folder: Codex's `:workspace`
+/// (writes only inside the project) plus network, so the agent can start the app on a local port
+/// (`npm start`, `wrangler dev`) and install packages. Codex only allows local ports when network
+/// is on. A thread's `sandbox` field would replace the profile, so it is left out.
+pub(crate) const SHARED_FOLDER_PROFILE: &str = "tamma-workspace";
+
+fn shared_folder_profile() -> [(String, Value); 4] {
+    let key = |k: &str| format!("permissions.{SHARED_FOLDER_PROFILE}.{k}");
+    [
+        ("default_permissions".into(), json!(SHARED_FOLDER_PROFILE)),
+        (key("extends"), json!(":workspace")),
+        (key("network.enabled"), json!(true)),
+        (key("network.allow_local_binding"), json!(true)),
+    ]
+}
+
+fn uses_shared_folder_profile(params: &Value) -> bool {
+    params.pointer("/config/default_permissions") == Some(&json!(SHARED_FOLDER_PROFILE))
+}
+
+/// `params` with the permission profile swapped for the plain shared-folder sandbox.
+fn legacy_sandbox(mut params: Value) -> Value {
+    if let Some(config) = params.get_mut("config").and_then(Value::as_object_mut) {
+        for (k, _) in shared_folder_profile() {
+            config.remove(&k);
+        }
+        if config.is_empty() {
+            params.as_object_mut().map(|p| p.remove("config"));
+        }
+    }
+    params["sandbox"] = json!(SHARED_FOLDER_SANDBOX);
+    params
+}
 
 pub struct RpcChannel {
     writer: Option<Box<dyn Write + Send>>,
@@ -1113,6 +1149,8 @@ struct CodexTurn {
     message_order: Vec<String>,
     deltas: HashMap<String, String>,
     finals: HashMap<String, String>,
+    /// Optional Codex `phase` tag per agentMessage item (`"commentary"`, `"final_answer"`).
+    phases: HashMap<String, String>,
     tools_started: HashSet<String>,
     file_changes: HashMap<String, Value>,
     tools_done: HashSet<String>,
@@ -1129,18 +1167,21 @@ enum Step {
 
 impl CodexTurn {
     fn output(&self) -> String {
-        self.message_order
-            .iter()
-            .filter_map(|id| self.finals.get(id).or_else(|| self.deltas.get(id)))
-            .filter(|t| !t.is_empty())
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
+        assemble_codex_messages(self.message_order.iter().filter_map(|id| {
+            let text = self.finals.get(id).or_else(|| self.deltas.get(id))?;
+            Some((text.as_str(), self.phases.get(id).map(String::as_str)))
+        }))
     }
 
     fn note_message(&mut self, id: &str) {
         if !self.message_order.iter().any(|m| m == id) {
             self.message_order.push(id.to_owned());
+        }
+    }
+
+    fn note_phase(&mut self, id: &str, item: &Value) {
+        if let Some(phase) = str_at(item, "phase") {
+            self.phases.insert(id.to_owned(), phase.to_owned());
         }
     }
 
@@ -1201,6 +1242,7 @@ impl CodexTurn {
                     }
                 } else if str_at(item, "type") == Some("agentMessage") {
                     self.note_message(&id);
+                    self.note_phase(&id, item);
                 }
             }
             "item/completed" => {
@@ -1211,6 +1253,7 @@ impl CodexTurn {
                     Some("agentMessage") => {
                         let text = str_at(item, "text").unwrap_or_default().to_owned();
                         self.note_message(&id);
+                        self.note_phase(&id, item);
                         if !self.deltas.contains_key(&id) && !text.is_empty() {
                             exec.sink
                                 .on_event(TurnEvent::TextDelta { text: text.clone() });
@@ -1496,15 +1539,15 @@ impl CodexDriver {
         no_native_agents: bool,
     ) -> Value {
         let mut p = json!({ "model": (!model.is_empty()).then_some(model), "approvalPolicy": Self::approval_policy(&ctx.instance) });
-        // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
-        // example to `danger-full-access`): Tamma says which one applies.
-        if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
-            p["sandbox"] = json!(SHARED_FOLDER_SANDBOX);
-        }
         if let Some(cwd) = &ctx.cwd {
             p["cwd"] = json!(cwd.to_string_lossy());
         }
         let mut config = codex_mcp_config(servers);
+        // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
+        // example to `danger-full-access`): Tamma says which permission profile applies.
+        if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
+            config.extend(shared_folder_profile());
+        }
         if let Some(level) = options.and_then(|o| o.reasoning_effort.as_deref()) {
             config.insert("model_reasoning_effort".into(), json!(level));
         }
@@ -1564,9 +1607,23 @@ impl CodexDriver {
             }
             None => "thread/start",
         };
-        let v = conn
-            .call(method, params, self.limits.request_timeout, &exec.cancel)
-            .map_err(|e| call_error(method, e, conn))?;
+        let v = match conn.call(
+            method,
+            params.clone(),
+            self.limits.request_timeout,
+            &exec.cancel,
+        ) {
+            // A Codex without permission profiles refuses the profile settings: it gets the
+            // plain `workspace-write` sandbox instead (no local ports).
+            Err(CallError::Rpc(_)) if uses_shared_folder_profile(&params) => conn.call(
+                method,
+                legacy_sandbox(params),
+                self.limits.request_timeout,
+                &exec.cancel,
+            ),
+            other => other,
+        }
+        .map_err(|e| call_error(method, e, conn))?;
         let id = v
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -2361,14 +2418,48 @@ mod shared_folder_tests {
         ] {
             let (_tmp, ctx) = ctx(home.clone());
             let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
-            assert_eq!(p["sandbox"], SHARED_FOLDER_SANDBOX, "{home:?}");
+            let config = &p["config"];
+            assert_eq!(
+                config["default_permissions"], SHARED_FOLDER_PROFILE,
+                "{home:?}"
+            );
+            let key = |k: &str| format!("permissions.{SHARED_FOLDER_PROFILE}.{k}");
+            assert_eq!(config[key("extends")], ":workspace", "{p}");
+            assert_eq!(config[key("network.allow_local_binding")], true, "{p}");
+            // A `sandbox` field would replace the profile.
+            assert!(p.get("sandbox").is_none(), "{p}");
             assert_eq!(p["approvalPolicy"], "on-request");
         }
         // A separate sign-in keeps the settings Tamma gave it.
         let (_tmp, ctx) = ctx(AccountHome::Isolated);
-        assert!(CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false)
-            .get("sandbox")
-            .is_none());
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        assert!(
+            p.get("sandbox").is_none() && p.get("config").is_none(),
+            "{p}"
+        );
+    }
+
+    #[test]
+    fn a_codex_without_permission_profiles_gets_the_plain_sandbox() {
+        let (_tmp, ctx) = ctx(AccountHome::System);
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, true);
+        assert!(uses_shared_folder_profile(&p));
+        let legacy = legacy_sandbox(p);
+        assert_eq!(legacy["sandbox"], SHARED_FOLDER_SANDBOX, "{legacy}");
+        assert!(
+            legacy["config"].get("default_permissions").is_none(),
+            "{legacy}"
+        );
+        assert!(!legacy["config"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with("permissions.")));
+        // Other settings stay.
+        assert_eq!(legacy["config"]["features.multi_agent"], false, "{legacy}");
+        // With nothing else set, no empty `config` is sent.
+        let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
+        assert!(legacy_sandbox(p).get("config").is_none());
     }
 
     #[test]
@@ -2379,6 +2470,99 @@ mod shared_folder_tests {
         assert_eq!(p["config"]["features.multi_agent_v2"], false, "{p}");
         let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None, false);
         assert!(p.get("config").is_none(), "{p}");
+    }
+
+    #[test]
+    fn ui_directives_and_commentary_never_corrupt_final_json_reply() {
+        let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+        let mut st = CodexTurn {
+            thread_id: "th-1".into(),
+            turn_id: "tu-1".into(),
+            ..CodexTurn::default()
+        };
+        // Intermediate commentary with braces AND a Codex UI leaf directive.
+        st.on_notification(
+            "item/completed",
+            &json!({
+                "threadId": "th-1",
+                "turnId": "tu-1",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "m1",
+                    "phase": "commentary",
+                    "text": "Checked /api/groups/{id}\n::browser-complete{title=\"Could not access browser\"}"
+                }
+            }),
+            &exec,
+        );
+        // Terminal answer, even with a stray UI directive before the JSON object.
+        st.on_notification(
+            "item/completed",
+            &json!({
+                "threadId": "th-1",
+                "turnId": "tu-1",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "m2",
+                    "phase": "final_answer",
+                    "text": "::browser-complete{title=\"Confirmed browser access unavailable\"}\n{\"status\":\"succeeded\"}"
+                }
+            }),
+            &exec,
+        );
+        assert_eq!(st.output(), "{\"status\":\"succeeded\"}");
+
+        // Legacy/phaseless messages still join in order, with UI directives dropped.
+        let mut legacy = CodexTurn {
+            thread_id: "th-2".into(),
+            turn_id: "tu-2".into(),
+            ..CodexTurn::default()
+        };
+        legacy.on_notification(
+            "item/completed",
+            &json!({
+                "threadId": "th-2",
+                "turnId": "tu-2",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "m1",
+                    "text": "Tests passed.\n::browser-complete{title=\"Attempted local browser verification\"}"
+                }
+            }),
+            &exec,
+        );
+        legacy.on_notification(
+            "item/completed",
+            &json!({
+                "threadId": "th-2",
+                "turnId": "tu-2",
+                "item": {
+                    "type": "agentMessage",
+                    "id": "m2",
+                    "text": "{\"status\":\"succeeded\"}"
+                }
+            }),
+            &exec,
+        );
+        assert_eq!(legacy.output(), "Tests passed.\n{\"status\":\"succeeded\"}");
+
+        // Fenced code blocks and Rust paths are untouched.
+        let fenced = "```md\n::browser-complete{title=\"example\"}\n```\n::std::fmt::Result";
+        assert_eq!(
+            crate::drivers::harness::strip_codex_ui_directives(fenced),
+            fenced
+        );
+
+        // `codex exec --json` uses the exact same phase + directive assembly.
+        let jsonl = [
+            json!({"type": "thread.started", "thread_id": "th-3"}).to_string(),
+            json!({"type": "item.completed", "item": {"type": "agent_message", "phase": "commentary", "text": "::browser-complete{title=\"x\"}\nWorking on {id}"}}).to_string(),
+            json!({"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": "::browser-complete{title=\"y\"}\n{\"status\":\"succeeded\"}"}}).to_string(),
+            json!({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}).to_string(),
+        ]
+        .join("\n");
+        let parsed = parse_codex_events(&jsonl).unwrap();
+        assert_eq!(parsed.output, "{\"status\":\"succeeded\"}");
     }
 }
 

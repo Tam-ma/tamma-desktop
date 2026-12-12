@@ -2145,7 +2145,7 @@ pub fn resolve_program(program: &str, cwd: &Path, path: &str) -> Result<PathBuf,
         }
         if candidate
             .parent()
-            .is_some_and(tool_path::writable_by_others)
+            .is_some_and(|parent| tool_path::writable_by_others_for_file(parent, candidate))
         {
             return Err(format!(
                 "refused: `{program}` is in a folder anyone can write to"

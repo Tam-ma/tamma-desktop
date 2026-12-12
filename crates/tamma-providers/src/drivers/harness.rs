@@ -851,10 +851,86 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
     })
 }
 
+/// Whether `line` is a standalone Codex UI leaf directive such as
+/// `::browser-complete{title="Could not access browser"}`.
+fn is_codex_ui_directive_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix("::") else {
+        return false;
+    };
+    let Some((name, attrs)) = rest.split_once('{') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && attrs.ends_with('}')
+}
+
+/// Drops standalone Codex UI leaf directives (`::browser-complete{...}`, etc.)
+/// outside fenced code blocks so they never pollute a turn's reply or break
+/// downstream JSON extraction.
+pub(crate) fn strip_codex_ui_directives(text: &str) -> String {
+    let mut in_fence: Option<char> = None;
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(fence) = in_fence {
+            if trimmed.starts_with(fence)
+                && trimmed.chars().take_while(|&c| c == fence).count() >= 3
+                && trimmed.trim_start_matches(fence).trim().is_empty()
+            {
+                in_fence = None;
+            }
+            kept.push(line);
+            continue;
+        }
+        if let Some(first) = trimmed.chars().next() {
+            if (first == '`' || first == '~')
+                && trimmed.chars().take_while(|&c| c == first).count() >= 3
+            {
+                in_fence = Some(first);
+                kept.push(line);
+                continue;
+            }
+        }
+        if is_codex_ui_directive_line(line) {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
+/// Assembles Codex `agentMessage` items into a turn's final reply: strips
+/// standalone UI directive lines from every item and, when the model tagged
+/// any non-empty item with `phase: "final_answer"`, returns only those
+/// terminal items rather than prepending intermediate `commentary` updates.
+pub(crate) fn assemble_codex_messages<'a>(
+    items: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> String {
+    let cleaned: Vec<(String, Option<&'a str>)> = items
+        .into_iter()
+        .map(|(text, phase)| (strip_codex_ui_directives(text), phase))
+        .filter(|(text, _)| !text.trim().is_empty())
+        .collect();
+    let has_final = cleaned
+        .iter()
+        .any(|(_, phase)| *phase == Some("final_answer"));
+    cleaned
+        .into_iter()
+        .filter(|(_, phase)| !has_final || *phase == Some("final_answer"))
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Parses Codex `exec --json` JSONL events.
 pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
     let mut thread = None;
-    let mut messages = Vec::new();
+    let mut messages: Vec<(String, Option<String>)> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut reported = crate::driver::UsageReported::default();
     let mut completed = false;
@@ -873,7 +949,8 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
                 let item = v.get("item").cloned().unwrap_or(Value::Null);
                 if item.get("type").and_then(Value::as_str) == Some("agent_message") {
                     if let Some(t) = item.get("text").and_then(Value::as_str) {
-                        messages.push(t.to_owned());
+                        let phase = item.get("phase").and_then(Value::as_str).map(str::to_owned);
+                        messages.push((t.to_owned(), phase));
                     }
                 }
             }
@@ -916,8 +993,13 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
                 .uncertain(),
         );
     }
+    let output = assemble_codex_messages(
+        messages
+            .iter()
+            .map(|(text, phase)| (text.as_str(), phase.as_deref())),
+    );
     Ok(TurnOutcome {
-        output: messages.join("\n"),
+        output,
         native_thread_id: thread,
         usage,
         reported_cost_micros: None,

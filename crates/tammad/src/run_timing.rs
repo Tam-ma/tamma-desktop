@@ -1264,6 +1264,27 @@ pub fn build(workflow_id: &str, events: &[StoredEvent]) -> Option<RunTiming> {
             turns[i].repair = Some(cause);
         }
     }
+    // A requirements write sent back: the turn of the step that writes again is a repair,
+    // caused by the step's closed code.
+    if let Some(run) = req_run.as_deref() {
+        for e in evs
+            .iter()
+            .filter(|e| e.ty == "REQUIREMENTS.RUN.STEPPED" && e.s("runId") == Some(run))
+        {
+            let (Some(code), Some(seq)) =
+                (e.s("sentBack"), e.p.get("stepSeq").and_then(Value::as_u64))
+            else {
+                continue;
+            };
+            let step = format!("{}-{seq}", e.s("stage").unwrap_or("write"));
+            if let Some(t) = turns
+                .iter_mut()
+                .find(|t| t.repair.is_none() && t.step.as_deref() == Some(step.as_str()))
+            {
+                t.repair = Some(format!("requirements sent back: {}", clip(code)));
+            }
+        }
+    }
     // A failed `workflow.start` for the request: the next chat turn is the retry.
     if let Some(msg) = trigger {
         for e in evs.iter().filter(|e| {
