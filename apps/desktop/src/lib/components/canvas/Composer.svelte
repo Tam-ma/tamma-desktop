@@ -18,6 +18,16 @@
   import LimitsSnapshot from "../usage/LimitsSnapshot.svelte";
   import ComposerModelPicker from "./ComposerModelPicker.svelte";
   import { findModel } from "../../chat/model-picker";
+  import {
+    MAX_PASTED_ATTACHMENTS,
+    MAX_PASTED_ATTACHMENT_BYTES,
+    MAX_PASTED_ATTACHMENTS_TOTAL_BYTES,
+    createPastedAttachment,
+    formatAttachmentSize,
+    normalizePastedText,
+    shouldConvertPasteToFile,
+    utf8ByteLength,
+  } from "../../chat/pasted-attachments";
   import { isMacPlatform } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
@@ -31,6 +41,8 @@
   let { placeholder }: { placeholder?: string } = $props();
   const projectId = $derived(daemon.chatProjectId);
   const draft = $derived(ui.draftFor(projectId));
+  const attachments = $derived(ui.attachmentsFor(projectId));
+  let previewAttachmentId = $state<string | null>(null);
   let sending = $state(false);
   let error = $state<string | null>(null);
   let menuIndex = $state(0);
@@ -97,13 +109,54 @@
     return true;
   }
 
+  const previewAttachment = $derived(
+    previewAttachmentId ? (attachments.find((a) => a.id === previewAttachmentId) ?? null) : null,
+  );
+  const hasPayload = $derived(draft.trim().length > 0 || attachments.length > 0);
+
+  function onPaste(e: ClipboardEvent): void {
+    const pid = projectId;
+    if (!pid) return;
+    const raw = e.clipboardData?.getData("text/plain") ?? "";
+    if (!shouldConvertPasteToFile(raw)) return;
+    e.preventDefault();
+    const current = ui.attachmentsFor(pid);
+    if (current.length >= MAX_PASTED_ATTACHMENTS) {
+      error = i18n.t("chat.attachment.tooMany");
+      return;
+    }
+    const normalized = normalizePastedText(raw);
+    const bytes = utf8ByteLength(normalized);
+    const existingBytes = current.reduce((sum, a) => sum + a.sizeBytes, 0);
+    if (bytes > MAX_PASTED_ATTACHMENT_BYTES || existingBytes + bytes > MAX_PASTED_ATTACHMENTS_TOTAL_BYTES) {
+      error = i18n.t("chat.attachment.tooLarge");
+      return;
+    }
+    const att = createPastedAttachment(normalized, current);
+    ui.addAttachment(pid, att);
+    error = null;
+  }
+
+  function removeAttachment(id: string): void {
+    const pid = projectId;
+    if (!pid) return;
+    if (previewAttachmentId === id) previewAttachmentId = null;
+    ui.removeAttachment(pid, id);
+    error = null;
+  }
+
+  function togglePreview(id: string): void {
+    previewAttachmentId = previewAttachmentId === id ? null : id;
+  }
+
   let consentFor = $state<string | null>(null);
 
   async function send(acceptConsent = false): Promise<void> {
     const pid = projectId;
     const text = draft.trim();
-    if (!pid || !text || sending || session) return;
-    if (runLocal(text.toLowerCase())) return;
+    const staged = [...attachments];
+    if (!pid || (!text && staged.length === 0) || sending || session) return;
+    if (staged.length === 0 && runLocal(text.toLowerCase())) return;
     ui.usageCard = false;
     sending = true;
     error = null;
@@ -125,11 +178,18 @@
         await tammaAi.refresh();
       }
       consentFor = null;
-      if (projectId !== pid || draft.trim() !== text) return;
+      if (projectId !== pid || draft.trim() !== text || ui.attachmentsFor(pid).length !== staged.length) return;
       ui.setDraft(pid, "");
-      await daemon.sendOrc(text, crypto.randomUUID(), modelPick);
+      ui.setAttachments(pid, []);
+      previewAttachmentId = null;
+      if (staged.length > 0) {
+        await daemon.sendOrc(text, crypto.randomUUID(), modelPick, staged);
+      } else {
+        await daemon.sendOrc(text, crypto.randomUUID(), modelPick);
+      }
     } catch (cause) {
-      if (!ui.draftFor(pid)) ui.setDraft(pid, text);
+      if (!ui.draftFor(pid) && text) ui.setDraft(pid, text);
+      if (ui.attachmentsFor(pid).length === 0 && staged.length > 0) ui.setAttachments(pid, staged);
       // No account is chosen for Chat yet: ask who does the work instead of showing an error.
       if (rolesPrompt.handle(cause, pid)) return;
       error = startFailureMessage(cause, i18n.t("chat.uncertain"));
@@ -195,7 +255,7 @@
       {#if consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent}
         <section class="card p-3 text-sm" aria-live="polite">
           <TammaAiSentNotice place="composer-consent" />
-          <button class="btn btn-sm mt-2" type="button" disabled={sending || !draft.trim()} onclick={() => void send(true)} data-testid="composer-accept-send">{i18n.t("tammaAi.acceptSend")}</button>
+          <button class="btn btn-sm mt-2" type="button" disabled={sending || !hasPayload} onclick={() => void send(true)} data-testid="composer-accept-send">{i18n.t("tammaAi.acceptSend")}</button>
         </section>
       {/if}
       {#if ui.usageCard}
@@ -232,6 +292,48 @@
         {/each}
       </div>
     {/if}
+    {#if attachments.length > 0}
+      <div class="px-3 pt-2.5" data-testid="composer-attachments">
+        <div class="flex flex-wrap items-center gap-1.5" role="list" aria-label={i18n.t("chat.attachment.listLabel")}>
+          {#each attachments as att (att.id)}
+            {@const isOpen = previewAttachmentId === att.id}
+            <div
+              role="listitem"
+              class="inline-flex max-w-full items-center gap-1 rounded-control border px-2 py-1 text-2xs transition-colors {isOpen ? 'border-accent bg-accent/10 text-fg' : 'border-line bg-surface-2 text-fg'}"
+              data-testid="composer-attachment-chip"
+              data-attachment={att.name}
+            >
+              <button
+                type="button"
+                class="inline-flex min-w-0 items-center gap-1.5 text-start focus:outline-none"
+                aria-expanded={isOpen}
+                aria-label={i18n.t(isOpen ? "chat.attachment.hidePreview" : "chat.attachment.preview", { name: att.name })}
+                onclick={() => togglePreview(att.id)}
+                data-testid="composer-attachment-preview-toggle"
+              >
+                <Icon name="paperclip" size={12} class="shrink-0 text-faint" />
+                <span class="truncate font-mono font-medium">{att.name}</span>
+                <span class="shrink-0 text-faint">· {i18n.t("chat.attachment.lines", { count: att.lineCount })} · {formatAttachmentSize(att.sizeBytes)}</span>
+              </button>
+              <button
+                type="button"
+                class="ms-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded text-faint transition-colors hover:bg-hover hover:text-fg"
+                aria-label={i18n.t("chat.attachment.remove", { name: att.name })}
+                disabled={sending}
+                onclick={() => removeAttachment(att.id)}
+                data-testid="composer-attachment-remove"
+              ><Icon name="x" size={11} /></button>
+            </div>
+          {/each}
+        </div>
+        {#if previewAttachment}
+          <pre
+            class="mt-2 max-h-40 overflow-auto rounded-control border border-line bg-bg px-2.5 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-muted"
+            data-testid="composer-attachment-preview"
+          >{previewAttachment.content}</pre>
+        {/if}
+      </div>
+    {/if}
       <textarea {...plainText}
         bind:this={box}
         id="workflow-composer"
@@ -242,11 +344,12 @@
         aria-label={i18n.t("chat.message")}
         value={draft}
         oninput={(e) => onInput(e.currentTarget.value)}
+        onpaste={onPaste}
         onkeydown={onKeydown}
         disabled={!projectId}
       ></textarea>
       <div class="flex items-center gap-1 pb-2 text-2xs text-muted">
-        <button type="button" class="icon-btn" aria-label="Commands" title={draft ? "Clear the message to use a command" : "Commands · type /"} disabled={!projectId || draft.length > 0} onclick={openCommands} data-testid="composer-commands"><Icon name="slash" size={15} /></button>
+        <button type="button" class="icon-btn" aria-label="Commands" title={draft ? "Clear the message to use a command" : "Commands · type /"} disabled={!projectId || draft.length > 0 || attachments.length > 0} onclick={openCommands} data-testid="composer-commands"><Icon name="slash" size={15} /></button>
         <ComposerModelPicker {projectId} fallbackLabel={providerLabel || i18n.t("chat.chooseProvider")} disabled={!projectId || sending} />
         {#if error}<span class="ms-1 min-w-0 truncate text-danger" role="alert">{error}</span>{/if}
         <span class="ms-auto hidden shrink-0 sm:inline"><span class="kbd">{SEND_HINT}</span> to send</span>
@@ -258,7 +361,7 @@
           aria-busy={sending}
           data-testid="composer-send"
           title="{i18n.t("chat.send")} · {SEND_HINT}"
-          disabled={!draft.trim() || sending || !!session || !projectId}
+          disabled={!hasPayload || sending || !!session || !projectId}
         ><Icon name="arrowUp" size={16} stroke={2.25} /></button>
       </div>
   </div>

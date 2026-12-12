@@ -30,6 +30,7 @@ import {
   type FailoverEntry,
   type FailoverReason,
   type LawhDecision,
+  type MessageAttachment,
   type OrcItem,
   type PeerMessageItem,
   type PeerMessageStatus,
@@ -1382,13 +1383,39 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const submittedText = str(p, "text");
       const existing = projectId ? state.threads[projectId]?.find((row) => row.id === id) : undefined;
       const existingText = existing?.kind === "message" && existing.text.trim() ? existing.text : null;
+      const existingAttachments = existing?.kind === "message" ? existing.attachments : undefined;
+      const parsedAttachments: MessageAttachment[] | undefined = !orc && Array.isArray(p["attachments"])
+        ? p["attachments"].flatMap((raw, idx): MessageAttachment[] => {
+            if (!raw || typeof raw !== "object") return [];
+            const r = raw as Payload;
+            const name = str(r, "name");
+            if (!name) return [];
+            const attId = str(r, "id") ?? `${id}-att-${idx + 1}`;
+            const sizeBytes = typeof r["sizeBytes"] === "number" && Number.isFinite(r["sizeBytes"]) ? Math.max(0, r["sizeBytes"]) : 0;
+            const lineCount = typeof r["lineCount"] === "number" && Number.isFinite(r["lineCount"]) ? Math.max(0, r["lineCount"]) : 0;
+            const preview = str(r, "preview");
+            const localMatch = existingAttachments?.[idx]?.name === name ? existingAttachments[idx] : existingAttachments?.find((a) => a.name === name);
+            return [{
+              id: attId,
+              name,
+              sizeBytes,
+              lineCount,
+              ...(preview !== null ? { preview } : {}),
+              ...(localMatch?.content ? { content: localMatch.content } : {}),
+            }];
+          })
+        : undefined;
+      const attachments = parsedAttachments && parsedAttachments.length > 0 ? parsedAttachments : (!orc ? existingAttachments : undefined);
+      const hasAttachments = Boolean(attachments && attachments.length > 0);
       const text = submittedText?.trim()
         ? submittedText
         : answered
           ? (existingText ?? i18n.t("requirements.thread.sentAnswer"))
-          : null;
+          : hasAttachments
+            ? ""
+            : null;
       if (projectId && answered) effects.push({ type: "requirements.refresh", projectId });
-      if (!projectId || !text) return;
+      if (!projectId || (text === null && !hasAttachments)) return;
       // A provider notice from the Orchestrator reads in the person's language.
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
       pushThread(state, projectId, {
@@ -1398,7 +1425,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
-        text: health ?? text,
+        text: health ?? text ?? "",
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
         at: at(ev),
         streaming: false,
       });
