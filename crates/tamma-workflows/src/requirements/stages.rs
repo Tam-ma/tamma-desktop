@@ -474,7 +474,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             if inp.is_change {
                 change_context(&mut findings);
             }
-            contract.push_str("Reply with one JSON object: {\"phase\": \"resolution\", \"clarifiedRequirement\": \"the whole requirement with the answers folded in\", \"remainingAmbiguities\": [\"a point still unclear\"], \"resolved\": true | false}. List in remainingAmbiguities only real new questions the answers opened that change how the work is done; a question already asked is never one.\n");
+            contract.push_str("Reply with one JSON object: {\"phase\": \"resolution\", \"clarifiedRequirement\": \"a concise 2–5 bullet summary of the requirement with the answers folded in, preserving every rule and exact string without padding\", \"remainingAmbiguities\": [\"a point still unclear\"], \"resolved\": true | false}. List in remainingAmbiguities only real new questions the answers opened that change how the work is done; a question already asked is never one.\n");
         }
         policy::WRITE => {
             let qa = asked_with_answers();
@@ -518,10 +518,10 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     crate::inputs::fenced("tamma-retry-note", note, DATA_MAX)
                 ));
             }
-            contract.push_str("Give every criterion \"asks\": the ids (ASK-n) of the asked items it delivers (an empty list when the work item gives no asked items). Every asked item that is not dropped is listed by at least one criterion. Never put an asked item, or part of one, in outOfScope: only the person drops an asked item.\n");
+            contract.push_str("Give every criterion \"asks\": the ids (ASK-n) of the asked items it delivers (an empty list when the work item gives no asked items). Every asked item that is not dropped is listed by at least one criterion. Group related ASK-n items into cohesive, non-overlapping criteria (one criterion per distinct behaviour listing all ASK-n ids it covers, typically 6–8 criteria unless the work genuinely has more distinct behaviours) rather than splitting into one criterion per sentence. Never put an asked item, or part of one, in outOfScope: only the person drops an asked item.\n");
             contract.push_str("Reply with one JSON object: \"issueId\" (the issue identity given in the work item, or \"local\" when none is given) and \"criteria\": a list of at least one criterion, each with a unique \"id\" (\"AC-1\", \"AC-2\", …), \"form\" (\"given-when-then\" or \"checklist\"), and \"verifiable\": true; a given-when-then criterion has non-empty \"given\", \"when\" and \"then\", and a checklist criterion has a non-empty \"statement\" (a criterion missing them is dropped). Add \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope) and \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none) and \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none).\n");
             contract.push_str(&format!(
-                "Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
+                "Prefer the compact \"checklist\" form (one crisp sentence per criterion) and target roughly 6–8 cohesive criteria unless the work genuinely has more distinct behaviours. Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
                 MAX_DOCUMENT_BYTES / 1024
             ));
         }
@@ -1621,5 +1621,14 @@ mod open_point_regression {
             .expect("write needsPerson must explain how to recover");
         assert!(note.contains("openPoints"), "{note}");
         assert!(note.contains("What issue ID should I use?"), "{note}");
+    }
+
+    #[test]
+    fn write_prompt_guides_grouping_related_asks_into_cohesive_criteria() {
+        let rendered = prompt(policy::WRITE, None, &StageInputs::default());
+        assert!(
+            rendered.contains("Group related ASK-n items into cohesive, non-overlapping criteria"),
+            "WRITE prompt should guide grouping related ASK-n items:\n{rendered}"
+        );
     }
 }

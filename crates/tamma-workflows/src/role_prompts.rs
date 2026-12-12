@@ -101,23 +101,32 @@ include entity IDs and failure reasons/error codes in 4xx/5xx error logs), obser
 and data safety (state changes only after writes succeed). Treat query parameters on list/GET \
 endpoints as optional filters unless explicitly required, and accept optional metadata fields on \
 document/file formats as absent or default rather than rejecting valid inputs.\n\
-2. Red: write failing tests covering every acceptance criterion (named with its \
-criterion id, e.g. AC-1 -> `ac1_...`), edge cases, invalid input, failure paths, and logs \
-or traces where the project tests them, honoring any minimum new-test count explicitly \
-requested in the ticket (keep distinct behaviors as separate test cases rather than merging \
-below the requested count). Tests must not read git history (such as \
-`git show`), the network, or files outside the project; verify existing behaviour by \
-running it. Run the project's test command to confirm every \
-new test fails because the behaviour is missing. Do not commit: the run's git folder is \
-read-only to you. Tamma measures red on the base code plus your new test files and makes \
-the commits itself.\n\
+2. Red: write lean, fast, in-process failing tests matching the project's existing test style \
+covering every acceptance criterion (named with its criterion id, e.g. AC-1 -> `ac1_...`), edge \
+cases, invalid input, failure paths, and logs or traces where the project tests them, honoring \
+any minimum new-test count explicitly requested in the ticket (keep distinct behaviors as \
+separate test cases rather than merging below the requested count). Test \
+modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls \
+or lightweight stubs instead of writing custom headless-browser/CDP harnesses or spawning dev \
+servers (`wrangler dev`, `vite`, etc.) inside unit tests. Tests must not read git history (such \
+as `git show`), the network, or files outside the project; verify existing behaviour by running \
+it. Run the project's test command to confirm every new test fails because the behaviour is \
+missing. Do not commit: the run's git folder is read-only to you. Tamma measures red on the base \
+code plus your new test files and makes the commits itself.\n\
 3. Green: implement the change against your design decisions so every test passes. Do not \
 edit the red tests; if a red test is genuinely wrong, explain why in \
 `red_change_reason` so a reviewer can decide.\n\
 4. Refactor: clean up the implementation for clarity without changing behaviour, keeping \
 every test green and leaving the red tests untouched.\n\
 5. Self-review (docs and config): update docs and comments where behaviour or usage changed, \
-and verify config or environment changes are documented with safe defaults.\n\
+and verify config or environment changes are documented with safe defaults. Once the project's \
+test suite and linter pass and docs/config are updated, finish promptly — do not launch dev \
+servers (such as `npm start` or `wrangler dev`) for manual loopback smoke checks or reorganize \
+already-passing test helpers.\n\
+\n\
+Verify via the project's test suite, linter, and fast in-process checks. Do not leave background \
+servers running or spend turns probing external/browser MCP tools — Tamma runs automated visual \
+browser verification in its own stage right after implement.\n\
 \n\
 Do not push or open a pull request, and do not print secrets or environment variables.";
 
@@ -1040,6 +1049,9 @@ mod tests {
         assert!(prompt.contains("optional filters"));
         assert!(prompt.contains("echo the request-id header"));
         assert!(prompt.contains("minimum new-test count"));
+        assert!(prompt.contains("automated visual browser verification"));
+        assert!(prompt.contains("lean, fast, in-process failing tests"));
+        assert!(prompt.contains("finish promptly"));
         assert_eq!(reply_block_problem(prompt), None);
 
         let composed = devrun_step(Kind::Coding, coding::SESSION, prompt);
