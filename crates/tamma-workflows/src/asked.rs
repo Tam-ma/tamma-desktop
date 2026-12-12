@@ -294,7 +294,7 @@ impl Ledger {
             long
         } else {
             format!(
-                "\nExact strings the person gave: write, show and test each one character for character (the same spaces, quotes and symbols; no non-breaking or other spaces in place of ordinary ones). A test that normalises, trims or loosely matches one of them, or of the strings the acceptance criteria give, hides a difference: reviewing a change, report such a test as a finding.\n{}",
+                "\nExact strings the person gave: write, show and test each one character for character (the same spaces, quotes and symbols; no non-breaking or other spaces in place of ordinary ones). A test that normalises, trims or loosely matches one of them, or of the strings the acceptance criteria give, hides a difference: reviewing a change, report such a test as a finding. Before merging, Tamma changes each of these strings where the code writes it (its first character, its last character, and one inner space or symbol), one change at a time, and runs the tests: every change must make a test fail. So each one needs a test that checks the program's output against it, written as the expected value, not only fed in as the test's input.\n{}",
                 crate::inputs::fenced("tamma-exact-strings", &exact.join("\n"), 8 * 1024)
             ) + &long
         };
@@ -1169,6 +1169,34 @@ const LEAVES_OUT: &[&str] = &[
     "deferred",
 ];
 
+/// Whether "unsupported" at this place describes input the program refuses ("rejects an
+/// unsupported currency with 400"), not something left out: the word is followed by the
+/// thing it describes and no list ("unsupported features: …" still leaves them out). Tabby
+/// i29n: a test spec case "rejects USD with non-empty rate and unsupported currencies
+/// (ASK-10, ASK-11, ASK-17, ASK-31)" sent the brief back for dropping those four items.
+fn names_what_is_refused(after: &str, phrase: &str) -> bool {
+    if phrase != "unsupported" {
+        return false;
+    }
+    let starts_word =
+        after.starts_with(' ') && after.trim_start().starts_with(|c: char| c.is_alphabetic());
+    starts_word && list_after(after).is_none()
+}
+
+/// The list a left-out phrase heads: what follows a colon that comes right after the phrase
+/// ("Not supported: A, B", "Out of scope, per the approved requirements: A"), within five
+/// words. A colon further on
+/// starts something else: "… unsupported currency … Decisions settled here: (1) …" is not a
+/// list of what is left out.
+fn list_after(after: &str) -> Option<&str> {
+    let (lead, list) = after.split_once(':')?;
+    let words = lead
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .count();
+    (words <= 5 && !lead.contains(['(', ')', '.', ';'])).then_some(list)
+}
+
 /// The sentences of `text`, with a paragraph's wrapped lines joined first (a list item, a
 /// heading, a table row or a blank line starts a new paragraph).
 fn prose_sentences(text: &str) -> Vec<String> {
@@ -1228,7 +1256,8 @@ fn left_out_clauses(text: &str) -> Vec<String> {
         let lower = sentence.to_lowercase();
         let Some((at, phrase)) = LEAVES_OUT
             .iter()
-            .filter_map(|p| lower.find(p).map(|at| (at, *p)))
+            .flat_map(|p| lower.match_indices(p).map(|(at, _)| (at, *p)))
+            .filter(|(at, p)| !names_what_is_refused(&lower[at + p.len()..], p))
             .min_by_key(|(at, _)| *at)
         else {
             continue;
@@ -1245,7 +1274,7 @@ fn left_out_clauses(text: &str) -> Vec<String> {
         }
         let before = &sentence[..at];
         let after = &sentence[at + phrase.len()..];
-        if let Some((_, list)) = after.split_once(':') {
+        if let Some(list) = list_after(after) {
             out.extend(
                 list.split([',', ';'])
                     .flat_map(|p| p.split(" and "))
@@ -1297,11 +1326,17 @@ fn about(clause: &str, item: &Item) -> Option<(bool, usize, usize)> {
     }
     // "Currencies other than USD, EUR and GBP" leaves out everything except what it names,
     // so the words after "other than" are what is kept, not what it is about.
-    let clause = without_kept(&clause);
-    let c = terms(&clause);
+    let kept = without_kept(&clause);
+    // What is left after the kept part is cut is a broad kind ("editing expense fields" from
+    // "Editing expense fields other than rate"): it is about an item only when it says most
+    // of the item. Tabby i29n: that clause sent the requirements back for dropping "`POST
+    // /api/groups/:id/expenses` takes two optional fields" over the words "expense fields".
+    let broad = kept != clause;
+    let c = terms(&kept);
     let own = terms(&item.quote);
     let shared = c.intersection(&own).count();
-    (shared >= 2 && shared * 5 >= c.len() * 3).then(|| (false, shared, shared * 1000 / own.len()))
+    (shared >= 2 && shared * 5 >= c.len() * 3 && (!broad || shared * 2 >= own.len()))
+        .then(|| (false, shared, shared * 1000 / own.len()))
 }
 
 /// Words that introduce what a left-out clause keeps: "anything other than X", "all
@@ -1811,8 +1846,14 @@ fn signs_first(text: &str) -> String {
 /// Whether `line` writes `exact` in another form: a run of it shows the same characters as
 /// the string, in the same order but with other spaces or invisible characters, or with a
 /// currency or unit sign on the other side of its number ("50.00 € → 54.25 $"). Where it is
-/// written exactly it is not looked at again.
+/// written exactly it is not looked at again. A string of one visible character (" → ") is
+/// told apart only by its spaces: that character alone ("no '→'", "135→1") names it or is
+/// shorthand, not the string written wrong. A longer given string holding it ("€50.00 →
+/// $54.25") still catches it written without the spaces.
 fn changed_form(exact: &str, line: &str) -> bool {
+    if marked(exact).len() < 2 {
+        return false;
+    }
     let line = line.replace(exact, "\u{1}");
     reads_as(&marked(exact), &marked(&line))
         || reads_as(&marked(&signs_first(exact)), &marked(&signs_first(&line)))
@@ -3062,6 +3103,72 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_symbol_is_not_a_one_symbol_string_written_wrong() {
+        // tabby-currency, local run i23t: the requirements give " → ", and the brief was sent
+        // back four times for naming the arrow ("USD rows have no '→'", "with ordinary spaces
+        // around →.") and for shorthand in a test note ("usd 1 (135→1)").
+        let given = vec![
+            (" → ".to_owned(), "ASK-35".to_owned()),
+            ("€50.00 → $54.25".to_owned(), "ASK-6".to_owned()),
+        ];
+        let text = "USD rows have no '→'; hasRateControl false\n\
+                    usd 1 (135→1); each converts to 0\n\
+                    Row text: '€50.00 → $54.25' with ordinary spaces around →.";
+        assert!(exact_changes(&given, text, true).is_empty());
+        // The amounts run together are still the longer given string written wrong.
+        let wrong = exact_changes(&given, "Row text: '€50.00→$54.25'", true);
+        assert_eq!(wrong.len(), 1);
+        assert_eq!(wrong[0].1, "ASK-6");
+    }
+
+    #[test]
+    fn a_refused_unsupported_input_and_a_far_colon_leave_nothing_out() {
+        // tabby-currency, local run i29n: the brief was sent back for twelve asked items it
+        // only cited, after "unsupported currencies" (input the program refuses) and a colon
+        // far after "unsupported" ("Decisions settled here: (1) …").
+        let l = build(&[message(
+            "m1",
+            "## Goals\n- `POST /api/groups/:id/expenses` takes two optional fields:\n- `currency`: `\"USD\"`, `\"EUR\"` or `\"GBP\"`. The default is `\"USD\"`.\n- `400` for an invalid rate or a USD expense;\n- `404` for an unknown group or expense.\n",
+        )]);
+        let ids: Vec<String> = l.live().iter().map(|i| i.id.clone()).collect();
+        assert_eq!(ids.len(), 4, "{ids:?}");
+        let cited = ids.join(", ");
+        let refused = format!(
+            "AC-2 POST /api/groups/:id/expenses rejects USD with non-empty rate and unsupported currencies ({cited})."
+        );
+        assert!(contradictions(&l, &refused, &[]).is_empty());
+        let far = format!(
+            "Live rates are not supported, and the architecture decisions settled here: (1) 400 invalid rate or USD expense, 404 unknown group or expense; (2) {cited}."
+        );
+        assert!(contradictions(&l, &far, &[]).is_empty());
+        // A list right after the phrase, or "unsupported" said of the items, still counts.
+        let listed = "Unsupported for now: the GBP currency choice.";
+        assert_eq!(contradictions(&l, listed, &[]).len(), 1);
+        let said = format!("The currency field is unsupported ({}).", ids[1]);
+        assert_eq!(contradictions(&l, &said, &[]).len(), 1);
+    }
+
+    #[test]
+    fn a_broad_kind_left_after_the_kept_part_is_not_an_item_it_shares_two_words_with() {
+        // tabby-currency, local run i29n: "Editing expense fields other than rate" was taken
+        // as leaving out "`POST …/expenses` takes two optional fields" (words "expense fields").
+        let l = build(&[message(
+            "m1",
+            "## Goals\n- `POST /api/groups/:id/expenses` takes two optional fields:\n",
+        )]);
+        let scope = vec![
+            "Editing expense fields other than rate (such as description, amount, paidBy, currency, or split) via PATCH.".to_owned(),
+        ];
+        assert!(contradictions(&l, "", &scope).is_empty());
+        // The same kind of clause still leaves out an item it says most of.
+        let l = build(&[message(
+            "m1",
+            "## Goals\n- Expense fields can be edited after saving.\n",
+        )]);
+        assert_eq!(contradictions(&l, "", &scope).len(), 1);
+    }
+
+    #[test]
     fn leaving_out_everything_other_than_the_asked_choices_does_not_drop_them() {
         // tabby-currency, local run i11t: the requirements put "Currencies other than USD,
         // EUR and GBP" out of scope, and Tamma asked the person to drop the currency choice.
@@ -3551,6 +3658,20 @@ mod tests {
             ["We split a $0.05 tip and each of us paid 2 cents."]
         );
         assert!(unchecked_quotes(&l.items[0].quote).is_empty());
+    }
+
+    /// The coding run is told how the strings are checked before merge, so it writes the
+    /// tests that prove them in its first pass. Tabby i23t and i24t: the pre-merge check sent
+    /// the work back each time because no test failed when a listed string was changed.
+    #[test]
+    fn the_brief_says_how_exact_strings_are_checked() {
+        let l = build(&[message("m1", "Show each row as \"€50.00 → $54.25\".")]);
+        let brief = l.brief().unwrap();
+        assert!(
+            brief.contains("every change must make a test fail"),
+            "{brief}"
+        );
+        assert!(brief.contains("written as the expected value"), "{brief}");
     }
 
     /// A quote the person wrapped onto the next line is one string, read as one line: a
