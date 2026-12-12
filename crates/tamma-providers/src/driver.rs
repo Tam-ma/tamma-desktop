@@ -614,6 +614,13 @@ pub struct TurnRequest {
     /// agents): an Orchestrator turn, whose sub-agents run on threads of their own.
     #[serde(default)]
     pub no_native_agents: bool,
+    /// The turn loads only Tamma's MCP servers ([`DriverContext::mcp_servers`] and
+    /// [`Self::mcp_servers`]), none of the harness's own: a workflow stage (reviewer,
+    /// implementer, ...), not the person's chat. The person's servers and connectors are theirs
+    /// to use in their chat; a stage has no use for them, and a harness waits for each one to
+    /// connect before the turn starts.
+    #[serde(default)]
+    pub own_mcp_only: bool,
 }
 
 impl TurnRequest {
@@ -638,6 +645,7 @@ impl TurnRequest {
             max_turns: None,
             options: None,
             no_native_agents: false,
+            own_mcp_only: false,
         }
     }
 
