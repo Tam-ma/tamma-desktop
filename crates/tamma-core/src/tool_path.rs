@@ -146,7 +146,7 @@ pub fn known_tool_dirs_with(
         fnm_bases.push(home.join(".fnm"));
     }
     for base in fnm_bases {
-        if let Some(dir) = fnm_node_dir(&base, false) {
+        for dir in fnm_node_dirs(&base, false) {
             push_once(&mut dirs, dir);
         }
     }
@@ -168,6 +168,52 @@ fn push_once(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
     }
 }
 
+/// All installed Node program folders under fnm's `base`: `aliases/default` first (only when it
+/// leads into fnm's own `node-versions`), followed by every installed version in
+/// `node-versions/<v>/installation` from newest to oldest (capped at 16, deduped against the
+/// default alias). Does not filter out folders other accounts can write to: `merge`, `resolve_in`,
+/// and `watched_dirs` still apply `usable_entry`, while lookup logs and `found_in_open_folder`
+/// can report tools installed in an open folder (such as a redirected `%APPDATA%` on a secondary
+/// Windows drive) instead of silently omitting them.
+pub fn fnm_node_dirs(base: &Path, windows: bool) -> Vec<PathBuf> {
+    if !is_local_absolute(base) {
+        return Vec::new();
+    }
+    let programs = |root: PathBuf| if windows { root } else { root.join("bin") };
+    let versions = base.join("node-versions");
+    let Ok(real_versions) = std::fs::canonicalize(&versions) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen_real: Vec<PathBuf> = Vec::new();
+    let alias_root = base.join("aliases").join("default");
+    if let Ok(real_alias_root) = std::fs::canonicalize(&alias_root) {
+        if real_alias_root.starts_with(&real_versions) {
+            let alias = programs(alias_root);
+            if alias.is_dir() {
+                if let Ok(real_alias) = std::fs::canonicalize(&alias) {
+                    seen_real.push(real_alias);
+                }
+                out.push(alias);
+            }
+        }
+    }
+    for name in versions_newest_first(&versions).into_iter().take(16) {
+        let dir = programs(versions.join(name).join("installation"));
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Ok(real_dir) = std::fs::canonicalize(&dir) {
+            if seen_real.iter().any(|r| r == &real_dir) {
+                continue;
+            }
+            seen_real.push(real_dir);
+        }
+        push_once(&mut out, dir);
+    }
+    out
+}
+
 /// The folder fnm's Node keeps its programs in, for fnm's folder `base`: its default alias
 /// (`aliases/default`), else the newest installed version (`node-versions/<v>/installation`).
 /// On Windows npm puts global programs (`claude.cmd`) beside `node.exe` at that root; elsewhere
@@ -180,24 +226,35 @@ fn push_once(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
 /// searched ([`usable_entry`]); else the versions are tried from the highest down, and the
 /// first that may be searched is used.
 pub fn fnm_node_dir(base: &Path, windows: bool) -> Option<PathBuf> {
-    if !is_local_absolute(base) {
-        return None;
-    }
-    let programs = |root: PathBuf| if windows { root } else { root.join("bin") };
     let excluded = excluded_roots();
-    let versions = base.join("node-versions");
-    let alias_root = base.join("aliases").join("default");
-    let real_versions = std::fs::canonicalize(&versions).ok()?;
-    let alias = programs(alias_root.clone());
-    if std::fs::canonicalize(&alias_root).is_ok_and(|real| real.starts_with(&real_versions))
-        && usable_entry(&alias, &excluded)
-    {
-        return Some(alias);
-    }
-    versions_newest_first(&versions)
+    fnm_node_dirs(base, windows)
         .into_iter()
-        .map(|name| programs(versions.join(name).join("installation")))
         .find(|dir| usable_entry(dir, &excluded))
+}
+
+/// All installed nvm-windows version folders under `nvm_home`: the version `%NVM_SYMLINK%`
+/// points at (`nvm use`) first, followed by all other version folders newest-first (capped at 16).
+/// Open-folder filtering happens later in `merge`/`resolve_in` so lookup logs and
+/// `found_in_open_folder` still see tools installed on secondary drives.
+pub fn nvm_windows_dirs(nvm_home: &Path, symlink: Option<&Path>) -> Vec<PathBuf> {
+    if !is_local_absolute(nvm_home) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(current) = symlink
+        .filter(|s| is_local_absolute(s))
+        .and_then(|s| std::fs::read_link(s).ok())
+        .and_then(|target| target.file_name().map(|n| n.to_os_string()))
+        .filter(|name| name.to_str().and_then(parse_version).is_some())
+        .map(|name| nvm_home.join(name))
+        .filter(|dir| dir.is_dir())
+    {
+        out.push(current);
+    }
+    for name in versions_newest_first(nvm_home).into_iter().take(16) {
+        push_once(&mut out, nvm_home.join(name));
+    }
+    out
 }
 
 /// nvm-windows' Node in its folder `nvm_home` (`%NVM_HOME%`, `v22.1.0` folders): the version
@@ -205,23 +262,10 @@ pub fn fnm_node_dir(base: &Path, windows: bool) -> Option<PathBuf> {
 /// is found even when the link is in a folder others can change (`C:\nvm4w\nodejs`).
 /// Only a version folder that may be searched ([`usable_entry`]) is used.
 pub fn nvm_windows_dir(nvm_home: &Path, symlink: Option<&Path>) -> Option<PathBuf> {
-    if !is_local_absolute(nvm_home) {
-        return None;
-    }
     let excluded = excluded_roots();
-    let current = symlink
-        .filter(|s| is_local_absolute(s))
-        .and_then(|s| std::fs::read_link(s).ok())
-        .and_then(|target| target.file_name().map(|n| n.to_os_string()))
-        .filter(|name| name.to_str().and_then(parse_version).is_some())
-        .map(|name| nvm_home.join(name))
-        .filter(|dir| usable_entry(dir, &excluded));
-    current.or_else(|| {
-        versions_newest_first(nvm_home)
-            .into_iter()
-            .map(|name| nvm_home.join(name))
-            .find(|dir| usable_entry(dir, &excluded))
-    })
+    nvm_windows_dirs(nvm_home, symlink)
+        .into_iter()
+        .find(|dir| usable_entry(dir, &excluded))
 }
 
 /// The folder in `dir` named for the highest version (`v22.11.0`, `22.1`): versions compare as
@@ -382,11 +426,10 @@ pub fn windows_tool_dirs(folders: &WindowsFolders) -> Vec<PathBuf> {
     }
     let nvm_home =
         (folders.nvm_home.clone()).or_else(|| folders.app_data.as_ref().map(|d| d.join("nvm")));
-    if let Some(dir) = nvm_home
-        .as_deref()
-        .and_then(|h| nvm_windows_dir(h, folders.nvm_symlink.as_deref()))
-    {
-        push_once(&mut dirs, dir);
+    if let Some(h) = nvm_home.as_deref() {
+        for dir in nvm_windows_dirs(h, folders.nvm_symlink.as_deref()) {
+            push_once(&mut dirs, dir);
+        }
     }
     let fnm_bases = [
         folders.fnm_dir.clone(),
@@ -395,7 +438,7 @@ pub fn windows_tool_dirs(folders: &WindowsFolders) -> Vec<PathBuf> {
         home.map(|h| h.join(".fnm")),
     ];
     for base in fnm_bases.into_iter().flatten() {
-        if let Some(dir) = fnm_node_dir(&base, true) {
+        for dir in fnm_node_dirs(&base, true) {
             push_once(&mut dirs, dir);
         }
     }
@@ -3530,6 +3573,44 @@ mod manager_tests {
         assert_eq!(fnm_node_dir(&plain, true), Some(plain_newest));
         // A relative or network folder is never read.
         assert_eq!(fnm_node_dir(Path::new("fnm"), true), None);
+    }
+
+    #[test]
+    fn fnm_node_dirs_lists_default_then_all_other_versions_without_duplicating() {
+        let tmp = neutral_tempdir();
+        let base = tmp.path().join("fnm");
+        let versions = base.join("node-versions");
+        let v18 = dir(&versions.join("v18.20.0").join("installation"));
+        let v20 = dir(&versions.join("v20.11.0").join("installation"));
+        let v22 = dir(&versions.join("v22.12.0").join("installation"));
+        let alias = link_folder(&v20, &base.join("aliases").join("default"));
+        assert_eq!(fnm_node_dirs(&base, true), vec![alias, v22, v18]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_tool_dirs_keeps_open_fnm_folders_visible_for_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = neutral_tempdir();
+        let roaming = tmp.path().join("roaming");
+        let install = dir(&roaming
+            .join("fnm")
+            .join("node-versions")
+            .join("v22.12.0")
+            .join("installation"));
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let folders = WindowsFolders {
+            app_data: Some(roaming),
+            ..WindowsFolders::default()
+        };
+        let dirs = windows_tool_dirs(&folders);
+        assert!(
+            dirs.contains(&install),
+            "open fnm folder must remain in windows_tool_dirs so lookup logs and found_in_open_folder can report it"
+        );
+        // Automatic merge still skips the open folder.
+        assert!(!merge(None, None, &dirs, &[]).contains(&install));
+        let _ = std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o755));
     }
 
     #[test]

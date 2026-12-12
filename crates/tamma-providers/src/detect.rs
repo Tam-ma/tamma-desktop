@@ -796,9 +796,10 @@ pub fn launch_target(
             format!("`{}` was not found", program.trim()),
         )
     })?;
+    let chosen_by_path = !tamma_core::tool_path::is_bare_program_name(program.trim());
     let args_os = || args.iter().map(std::ffi::OsString::from);
     if is_windows && is_windows_batch_shim(&resolved) {
-        match npm_shim_target(&resolved, env, is_windows) {
+        match npm_shim_target_with(&resolved, env, is_windows, chosen_by_path) {
             NpmShimTarget::Run(target, leading) => {
                 return Ok((target, leading.into_iter().chain(args_os()).collect()));
             }
@@ -932,6 +933,15 @@ pub enum NpmShimTarget {
 /// [`NpmShimTarget::NotNpmShim`] for a hand-written `.cmd`; [`NpmShimTarget::Refused`] for an
 /// npm shim that fails any check, or a `.cmd` that can't be read.
 pub fn npm_shim_target(shim: &Path, env: &[(String, String)], is_windows: bool) -> NpmShimTarget {
+    npm_shim_target_with(shim, env, is_windows, false)
+}
+
+fn npm_shim_target_with(
+    shim: &Path,
+    env: &[(String, String)],
+    is_windows: bool,
+    allow_open_folder: bool,
+) -> NpmShimTarget {
     use NpmShimTarget::{NotNpmShim, Refused, Run};
     const MAX_SHIM: u64 = 64 * 1024;
     let Some(dir) = shim
@@ -956,17 +966,25 @@ pub fn npm_shim_target(shim: &Path, env: &[(String, String)], is_windows: bool) 
     else {
         return NotNpmShim;
     };
-    npm_shim_checked_target(dir, parsed, env, is_windows).map_or(Refused, |(p, a)| Run(p, a))
+    npm_shim_checked_target(dir, parsed, env, is_windows, allow_open_folder)
+        .map_or(Refused, |(p, a)| Run(p, a))
 }
 
 /// [`npm_shim_target`]'s checks for a shim npm wrote, in `dir`; `None` when one fails.
+/// When `allow_open_folder` is true (the person explicitly chose this shim by full path, e.g.
+/// inside a redirected `%APPDATA%` on a secondary Windows drive), `node_modules` containment,
+/// local-absolute, and excluded-root checks stay strictly enforced while the open-folder ACL
+/// check matches [`resolve_chosen_program`].
 fn npm_shim_checked_target(
     dir: &Path,
     parsed: NpmShim,
     env: &[(String, String)],
     is_windows: bool,
+    allow_open_folder: bool,
 ) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
-    use tamma_core::tool_path::{inside_any_with, is_local_absolute, writable_by_others_for_file};
+    use tamma_core::tool_path::{
+        inside_any_with, is_local_absolute, writable_by_others, writable_by_others_for_file,
+    };
     let rel = match &parsed {
         NpmShim::Node(rel) | NpmShim::Direct(rel) => rel,
     };
@@ -976,6 +994,7 @@ fn npm_shim_checked_target(
     let real_dir = std::fs::canonicalize(dir).ok()?;
     let modules = std::fs::canonicalize(dir.join("node_modules")).ok()?;
     let real = std::fs::canonicalize(&file).ok()?;
+    let allow_target_open = allow_open_folder && writable_by_others(dir);
     if !is_local_absolute(&real_dir)
         || !is_local_absolute(&modules)
         || !is_local_absolute(&real)
@@ -983,9 +1002,10 @@ fn npm_shim_checked_target(
         || !real.starts_with(&modules)
         || !real.is_file()
         || inside_any_with(&file, Some(&real), &excluded)
-        || real
-            .parent()
-            .is_none_or(|parent| writable_by_others_for_file(parent, &real))
+        || (!allow_target_open
+            && real
+                .parent()
+                .is_none_or(|parent| writable_by_others_for_file(parent, &real)))
     {
         return None;
     }
@@ -998,13 +1018,21 @@ fn npm_shim_checked_target(
             program.then_some((file, Vec::new()))
         }
         NpmShim::Node(_) => {
-            // The Node beside the shim only in a folder others can't change (a shim may sit in
-            // an open folder such as `C:\Users\Public`); else the one found like any tool.
+            // The Node beside the shim only in a folder others can't change (unless the person
+            // explicitly chose this shim by path, in which case `beside` must still stay local
+            // and outside Tamma's excluded folders); else the one found like any tool.
             let beside = dir.join(if is_windows { "node.exe" } else { "node" });
-            let node = if beside.is_file()
-                && tamma_core::tool_path::usable_entry(dir, &excluded)
-                && tamma_core::tool_path::usable_program(&beside)
-            {
+            let beside_ok = beside.is_file()
+                && if allow_open_folder {
+                    std::fs::canonicalize(&beside).is_ok_and(|real_node| {
+                        is_local_absolute(&real_node)
+                            && !inside_any_with(&beside, Some(&real_node), &excluded)
+                    })
+                } else {
+                    tamma_core::tool_path::usable_entry(dir, &excluded)
+                        && tamma_core::tool_path::usable_program(&beside)
+                };
+            let node = if beside_ok {
                 beside
             } else {
                 resolve_executable_in_env("node", env, is_windows)?
@@ -2470,6 +2498,45 @@ example   small-model  16K      4K       no        no";
             npm_shim_target(&shim, &env, true),
             NpmShimTarget::Run(node_dir.join("node.exe"), vec![script.into_os_string()])
         );
+    }
+
+    /// A person who explicitly chooses an npm `.cmd` shim in an open folder (such as a redirected
+    /// `%APPDATA%\fnm` on a secondary Windows drive) can still run its in-folder package and
+    /// beside `node.exe`, while `npm_shim_target` for automatic discovery stays strict.
+    #[cfg(unix)]
+    #[test]
+    fn chosen_npm_shim_in_open_folder_runs_package_and_beside_node() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = neutral_tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (shim, script) = npm_folder(&root, GEMINI_SHIM, true);
+        let dir = shim.parent().unwrap().to_path_buf();
+        let pkg_dir = script.parent().unwrap().to_path_buf();
+        let beside_node = dir.join("node.exe");
+        std::fs::write(&beside_node, b"MZ").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&pkg_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let env = vec![("PATHEXT".to_owned(), ".COM;.EXE;.BAT;.CMD".to_owned())];
+        // Automatic discovery stays strict.
+        assert_eq!(npm_shim_target(&shim, &env, true), NpmShimTarget::Refused);
+        // Explicit path chosen by the person succeeds using the shim's own package and Node.
+        let (prog, args) = launch_target(
+            &shim.display().to_string(),
+            &["--version".to_owned()],
+            &env,
+            true,
+        )
+        .expect("chosen shim in open folder should launch");
+        assert_eq!(prog, beside_node);
+        assert_eq!(
+            args,
+            vec![
+                script.into_os_string(),
+                std::ffi::OsString::from("--version")
+            ]
+        );
+        let _ = std::fs::set_permissions(&pkg_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
     }
 
     /// `launch_target` refuses the npm shim `shim` for a one-line `--version` too, with
