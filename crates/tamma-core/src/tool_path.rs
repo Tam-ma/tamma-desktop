@@ -1334,6 +1334,14 @@ fn classify_windows_dacl_records(aces: &[WindowsAllowAce]) -> WindowsDaclClass {
 /// Checks an ancestor chain (from immediate parent up to volume root, where the last slice is
 /// the volume root) to prove that `au` / `users` inherited write ACEs came from the volume root
 /// rather than an explicit grant on an intermediate shared folder.
+///
+/// Security note: Windows' default secondary-drive NTFS ACL (`Authenticated Users:(OI)(CI)(M)`)
+/// grants Object Inherit + Modify on `D:`/`E:` volumes (on a multi-user Windows host another
+/// authenticated account could overwrite an existing file in place while preserving its owner).
+/// On personal single-user Windows hosts where `%APPDATA%` or tools live on `D:`/`E:` or
+/// `C:\<tool>`, requiring volume-root provenance + trusted directory/ancestor/file ownership +
+/// rejecting any explicit/elevated/broad intermediate ACEs preserves protection against public
+/// folders, explicit shares, and untrusted-owner drops without breaking standard Windows setups.
 #[cfg(any(windows, test))]
 fn ancestors_confirm_volume_default(
     ancestors: &[Vec<WindowsAllowAce>],
@@ -1343,6 +1351,18 @@ fn ancestors_confirm_volume_default(
     let Some((root, intermediates)) = ancestors.split_last() else {
         return false;
     };
+    // Reject any intermediate ancestor carrying an explicit or broad write/delete ACE
+    // (Everyone, INTERACTIVE, BATCH, SERVICE, ANONYMOUS LOGON), even if non-inheriting.
+    for level in intermediates {
+        for ace in level {
+            if !ace.inherit_only
+                && ace.has_write
+                && WINDOWS_ALWAYS_BROAD_SIDS.contains(&ace.sid.as_str())
+            {
+                return false;
+            }
+        }
+    }
     let check_sid = |sid: &str| -> bool {
         // Every intermediate ancestor may only carry this SID's write ACE as an inherited,
         // non-elevated ACE — an explicit (non-inherited) grant on an intermediate folder like
@@ -1404,8 +1424,19 @@ fn is_trusted_owner_sid(owner: &windows_permissions::Sid) -> bool {
 
 #[cfg(windows)]
 fn has_trusted_owner(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
     use windows_permissions::constants::{SeObjectType::SE_FILE_OBJECT, SecurityInformation};
     use windows_permissions::wrappers;
+    // `GetNamedSecurityInfoW` follows symlinks/reparse points; reject them first so another user
+    // cannot point a symlink at a SYSTEM- or victim-owned file to pass the owner check.
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    {
+        return false;
+    }
     let Ok(sd) = wrappers::GetNamedSecurityInfo(
         path.as_os_str(),
         SE_FILE_OBJECT,
@@ -1471,14 +1502,20 @@ fn came_from_volume_root(dir: &Path, need_au: bool, need_users: bool) -> bool {
     };
     let mut ancestors = Vec::new();
     for ancestor in real.ancestors().skip(1) {
-        let Ok(sd) = wrappers::GetNamedSecurityInfo(
-            ancestor.as_os_str(),
-            SE_FILE_OBJECT,
-            SecurityInformation::Dacl,
-        ) else {
+        let is_root = ancestor.parent().is_none();
+        let info = if is_root {
+            SecurityInformation::Dacl
+        } else {
+            SecurityInformation::Dacl | SecurityInformation::Owner
+        };
+        let Ok(sd) = wrappers::GetNamedSecurityInfo(ancestor.as_os_str(), SE_FILE_OBJECT, info)
+        else {
             return false;
         };
         let Ok(Some(aces)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !is_root && !sd.owner().is_some_and(is_trusted_owner_sid) {
+                return None;
+            }
             read_windows_allow_aces(&sd)
         })) else {
             return false;
@@ -1549,7 +1586,11 @@ pub fn with_own_node_first(path: &str, program: &Path, excluded: &[PathBuf]) -> 
         return path.to_owned();
     };
     let node = if cfg!(windows) { "node.exe" } else { "node" };
-    if !dir.join(node).is_file() || !usable_entry(dir, excluded) {
+    let node_path = dir.join(node);
+    if !node_path.is_file()
+        || !usable_entry(dir, excluded)
+        || writable_by_others_for_file(dir, &node_path)
+    {
         return path.to_owned();
     }
     let mut entries = vec![dir.to_path_buf()];
@@ -2100,18 +2141,19 @@ fn has_default_windows_fnm(folders: &WindowsFolders) -> bool {
 }
 
 /// Extracts a validated local absolute `FNM_DIR` printed by the PowerShell profile probe.
-/// Never accepts `fnm_multishells`, UNC paths, relative paths, or NUL bytes.
+/// Uses the last marker pair so noisy profile output cannot shadow our line, and never accepts
+/// `fnm_multishells`, `.`/`..` components, UNC paths, relative paths, or NUL bytes.
 #[cfg(any(windows, test))]
 fn extract_powershell_fnm_dir(output: &str) -> Option<PathBuf> {
-    let start = output.find(PS_FNM_BEGIN)? + PS_FNM_BEGIN.len();
-    let rest = &output[start..];
-    let end = rest.find(PS_FNM_END)?;
-    let raw = rest[..end].trim();
+    let end = output.rfind(PS_FNM_END)?;
+    let before_end = &output[..end];
+    let start = before_end.rfind(PS_FNM_BEGIN)? + PS_FNM_BEGIN.len();
+    let raw = before_end[start..].trim();
     if raw.is_empty() || raw.contains(['\0', '\r', '\n']) {
         return None;
     }
     let dir = local_folder(raw)?;
-    if temporary_shell_folder(&dir) {
+    if !lexically_usable(&dir) || temporary_shell_folder(&dir) {
         return None;
     }
     Some(dir)
@@ -2129,8 +2171,12 @@ fn probe_windows_powershell_fnm_dir() -> Option<PathBuf> {
     CACHED
         .get_or_init(|| {
             const MAX_OUT: u64 = 64 * 1024;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            // Force UTF-8 stdout on Windows PowerShell 5.1 so non-ASCII usernames or Oh-My-Posh /
+            // Starship prompt glyphs never corrupt `FNM_DIR` in OEM codepage output.
             let script = format!(
                 "$ErrorActionPreference='SilentlyContinue'; \
+                 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
                  $v = $env:FNM_DIR; \
                  if ($v) {{ Write-Output ('{PS_FNM_BEGIN}' + $v + '{PS_FNM_END}') }}"
             );
@@ -2151,13 +2197,18 @@ fn probe_windows_powershell_fnm_dir() -> Option<PathBuf> {
                     candidates.push(ps);
                 }
             }
+            let home = process_var("USERPROFILE").and_then(|v| local_folder(&v));
             for shell in candidates {
                 let mut cmd = Cmd::new(&shell);
                 cmd.args(["-NoLogo", "-NonInteractive", "-Command", &script])
                     .env(crate::AGENT_SESSION_ENV, "1")
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                if let Some(home) = home.as_deref().filter(|h| h.is_dir()) {
+                    cmd.current_dir(home);
+                }
                 let Ok(mut child) = cmd.spawn() else {
                     continue;
                 };
@@ -2187,10 +2238,9 @@ fn probe_windows_powershell_fnm_dir() -> Option<PathBuf> {
                     continue;
                 }
                 if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(200)) {
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        if let Some(dir) = extract_powershell_fnm_dir(&text) {
-                            return Some(dir);
-                        }
+                    let text = String::from_utf8_lossy(&bytes);
+                    if let Some(dir) = extract_powershell_fnm_dir(&text) {
+                        return Some(dir);
                     }
                 }
             }
@@ -4141,6 +4191,20 @@ mod windows_dacl_and_ps_probe_tests {
             false
         ));
 
+        // Intermediate ancestor with non-inheriting Everyone write -> rejected!
+        let intermediate_everyone = vec![
+            vec![
+                ace("S-1-5-11", true, false, true, true, false),
+                ace("S-1-1-0", false, false, false, true, false),
+            ],
+            vec![ace("S-1-5-11", false, false, true, true, false)],
+        ];
+        assert!(!ancestors_confirm_volume_default(
+            &intermediate_everyone,
+            true,
+            false
+        ));
+
         // Empty ancestors (volume root itself) -> rejected!
         assert!(!ancestors_confirm_volume_default(&[], true, false));
     }
@@ -4152,20 +4216,27 @@ mod windows_dacl_and_ps_probe_tests {
         } else {
             "/opt/tools/fnm"
         };
-        let noisy =
-            format!("Welcome to PowerShell\r\n{PS_FNM_BEGIN}{valid}{PS_FNM_END}\r\nDone\r\n");
+        let noisy = format!(
+            "Welcome\r\n{PS_FNM_BEGIN}bogus{PS_FNM_END}\r\n{PS_FNM_BEGIN}{valid}{PS_FNM_END}\r\nDone\r\n"
+        );
         assert_eq!(
             extract_powershell_fnm_dir(&noisy),
             Some(PathBuf::from(valid))
         );
-        // Rejects volatile fnm_multishells, UNC, relative, and empty values
+        // Rejects volatile fnm_multishells, dot segments, UNC, relative, and empty values
         let multishell = if cfg!(windows) {
             r"C:\Users\dev\AppData\Local\fnm_multishells\123_456"
         } else {
             "/opt/dev/fnm_multishells/123_456"
         };
+        let dot_path = if cfg!(windows) {
+            r"E:\Tools\..\fnm"
+        } else {
+            "/opt/tools/../fnm"
+        };
         for bad in [
             format!("{PS_FNM_BEGIN}{multishell}{PS_FNM_END}"),
+            format!("{PS_FNM_BEGIN}{dot_path}{PS_FNM_END}"),
             format!(r"{PS_FNM_BEGIN}\\host\share\fnm{PS_FNM_END}"),
             format!("{PS_FNM_BEGIN}relative\\fnm{PS_FNM_END}"),
             format!("{PS_FNM_BEGIN}   {PS_FNM_END}"),
