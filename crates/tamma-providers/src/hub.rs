@@ -962,6 +962,40 @@ fn pin_option_name(id: &str) -> &'static str {
     }
 }
 
+/// Default reasoning effort for non-coding structured-JSON/routing roles when the caller did not
+/// pin explicit `TurnOptions`: choose `"low"` whenever the selected model advertises `"low"` so
+/// orchestrator chat, requirements, planning briefs, and diff reviews stay responsive instead of
+/// spending heavy default reasoning budgets on small structured turns. Coding and testing roles
+/// (`developer`, `tester`, etc.) keep the model's full default reasoning effort.
+fn default_role_turn_options(
+    role: Option<&str>,
+    supported: &[crate::driver::ModelOption],
+) -> Option<TurnOptions> {
+    if !matches!(
+        role,
+        Some(
+            "orchestrator"
+                | "product_owner"
+                | "planner"
+                | "reviewer"
+                | "researcher"
+                | "analyst"
+                | "architect"
+                | "ux_designer"
+        )
+    ) {
+        return None;
+    }
+    let has_low = supported
+        .iter()
+        .find(|opt| opt.id == "reasoning_effort")
+        .is_some_and(|opt| opt.choice_ids().contains(&"low"));
+    has_low.then(|| TurnOptions {
+        reasoning_effort: Some("low".into()),
+        fast_mode: None,
+    })
+}
+
 /// Key of one `(account, model)` entry in a turn's exclusion set (an account alone is its
 /// fold key).
 fn entry_key(inst: &ProviderInstance, model: &str) -> String {
@@ -8658,12 +8692,11 @@ impl ProviderHub {
                         }
                         kept
                     }
-                    other => {
-                        if let Some(options) = other {
-                            check_turn_options(options, &supported).map_err(HubError::invalid)?;
-                        }
-                        other.clone()
+                    Some(options) => {
+                        check_turn_options(options, &supported).map_err(HubError::invalid)?;
+                        Some(options.clone())
                     }
+                    None => default_role_turn_options(spec.role.as_deref(), &supported),
                 };
                 let fence = inner.attempts.begin(
                     &spec.workflow_id,
@@ -12956,5 +12989,41 @@ mod r17_findings {
                 s.detail
             );
         }
+    }
+
+    #[test]
+    fn default_role_turn_options_sets_low_for_non_coding_roles_only_when_supported() {
+        let codex_opts = model_options(&DriverKind::Codex, &json!({}), "gpt-6.2-astra");
+        for role in [
+            "orchestrator",
+            "product_owner",
+            "planner",
+            "reviewer",
+            "researcher",
+            "analyst",
+            "architect",
+            "ux_designer",
+        ] {
+            assert_eq!(
+                default_role_turn_options(Some(role), &codex_opts),
+                Some(TurnOptions {
+                    reasoning_effort: Some("low".into()),
+                    fast_mode: None,
+                }),
+                "role={role}"
+            );
+        }
+        for role in [Some("developer"), Some("tester"), Some("coder"), None] {
+            assert_eq!(
+                default_role_turn_options(role, &codex_opts),
+                None,
+                "role={role:?}"
+            );
+        }
+        let unsupported = model_options(&DriverKind::Codex, &json!({}), "gpt-4o");
+        assert_eq!(
+            default_role_turn_options(Some("orchestrator"), &unsupported),
+            None
+        );
     }
 }
