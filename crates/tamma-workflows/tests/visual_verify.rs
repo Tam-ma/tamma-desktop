@@ -91,6 +91,30 @@ const CLEAN_HTML: &str = r##"<!doctype html>
 </body>
 </html>"##;
 
+const HIDDEN_SHOWN_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Hidden Fixture</title>
+  <style>
+    body { margin: 0; padding: 24px; font-family: sans-serif; background: #ffffff; color: #111111; }
+    label { display: block; margin: 8px 0; }
+    .kept-hidden[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Add expense</h1>
+    <label>Currency <select id="currency"><option>USD</option><option>EUR</option></select></label>
+    <label id="rate-field" hidden>Exchange rate <input id="rate" /></label>
+    <label id="note-field" class="kept-hidden" hidden>Note <input id="note" /></label>
+    <p hidden>Plain hidden paragraph.</p>
+    <div hidden><label id="inner-field">Inside a hidden box</label></div>
+    <div hidden="until-found">Found by search.</div>
+  </main>
+</body>
+</html>"##;
+
 const NEXT_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -498,6 +522,11 @@ fn serve_fixture(mut stream: TcpStream) {
     let (status, ct, body): (&str, &str, &[u8]) = match path {
         "/clean" | "/" => ("200 OK", "text/html; charset=utf-8", CLEAN_HTML.as_bytes()),
         "/next" => ("200 OK", "text/html; charset=utf-8", NEXT_HTML.as_bytes()),
+        "/hidden-shown" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            HIDDEN_SHOWN_HTML.as_bytes(),
+        ),
         "/excluded" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -1700,6 +1729,36 @@ fn headless_overflow_ancestors_catch_offscreen_controls_without_focusing_them() 
         vv["checks"]["console_errors"]["issue_count"], 0,
         "audit must NOT call .focus() on off-screen buttons: {vv}"
     );
+}
+
+/// A field marked `hidden` that a `label { display: block }` rule still shows (Tabby: the
+/// exchange rate stayed visible for USD) is a layout problem; one that stays hidden is not.
+#[test]
+fn an_element_marked_hidden_that_css_still_shows_is_a_layout_problem() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
+        return;
+    };
+    let server = FixtureServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = RuntimeConfig::new(tmp.path().to_path_buf());
+    cfg.backends.browser = vec![Arc::new(HeadlessChromiumBackend::auto())];
+    let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+    let sess = rt
+        .browser
+        .open_headless_session("t-hidden", Some(server.url("/hidden-shown")))
+        .unwrap();
+    let audit = rt
+        .browser
+        .visual_audit("t-hidden", &sess.session_id)
+        .unwrap();
+    let _ = rt.browser.close_session("t-hidden", &sess.session_id);
+    let shown: Vec<&str> = audit
+        .layout_issues
+        .iter()
+        .filter(|i| i.kind == "hidden_shown")
+        .map(|i| i.selector.as_str())
+        .collect();
+    assert_eq!(shown, vec!["label#rate-field"], "{:?}", audit.layout_issues);
 }
 
 #[test]
