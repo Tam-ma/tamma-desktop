@@ -1,15 +1,17 @@
 # Tamma
 
-Tamma is a desktop app that runs your coding tools on your own projects. It can plan changes, edit files, run checks, review diffs, and prepare pull requests. You choose how often it asks before acting.
+Tamma is a desktop app that runs your own local coding tools on your own projects. It can gather requirements, plan changes, implement with TDD, run verification and visual checks, review diffs, and prepare pull requests — while keeping you in control of every approval threshold.
 
 ## What you can do
 
-- **Start work from a conversation.** Choose a project and describe the change. Tamma works in its own working copy and shows progress, requests, and results in the conversation.
-- **Recover interrupted work.** Tamma saves failed runs as checkpoints. Resuming restores the checkout so you can inspect and continue the work.
-- **Review with context.** Reviewers see the accepted plan, the exact changes, and requests you add during the run. Review cards show verdicts, numbered comments, replies, and later verdicts.
-- **Reduce repeated approvals.** At autonomy 75 and above, Tamma can edit its own working copy and run declared tests. Safe read-only commands and pipelines can also run without asking.
-- **Read requests clearly.** Edit requests show a diff instead of raw tool data. Card titles use plain step names. Decision actions stay visible while you scroll, and brief approval flickers are suppressed.
-- **Choose optional online features.** Tamma works on this computer without a Tamma account. Tamma AI and experimental fast decisions (**Settings → Agents → Fast decisions (TypeSafe Jev)**) are separate opt-in features, off by default.
+- **Use your own subscriptions and multiple accounts.** Connect Claude Code, Codex, Gemini CLI, Google Antigravity (`agy`), OpenCode, Cursor, Pi, and ACP agents (Kimi Code, GLM, Qwen, Goose) in **Settings → AI accounts → Accounts**. Reuse existing sign-ins or isolate separate account folders, configure per-role model rankings (**Roles**), monitor usage limits, and automatically fail over when an account hits a quota limit (**When one runs out**).
+- **Start work from a conversation.** Add a local Git repository (or start a scratch thread without a project) and describe the change. Small, clear tasks take a lean fast path; larger work runs structured requirements, planning, one-session TDD coding, deterministic verification, and diff review inside an isolated Git worktree.
+- **Answer structured questions cleanly.** When requirements or agents need clarification, Tamma renders formatted interactive question cards with clickable suggestions, an open-text option, and step-by-step tabs for multi-question flows.
+- **Keep and search full cross-provider context.** Every turn stream is preserved on disk in per-project files with an FTS5 search index, incremental projections (`context-snapshot`, `decisions`, `files-touched`, `timeline`, `summary`), and tiered recall for cross-provider handoffs. Search past sessions from the Command Palette (`⌘K` / `Ctrl+K`) or `tamma context search|recall|reindex|threads`.
+- **Recover interrupted work.** Tamma saves interrupted runs and checkpoints so resuming or failing over to another provider continues from the existing working copy without redoing finished work.
+- **Control approvals and reduce noise.** At autonomy **75** and above, Tamma can edit its own working copy, run confirmed test/lint checks, and execute safe read-only commands without interrupting you, while showing clean diffs and plain-language cards when a decision is needed.
+- **Connect tools and trackers safely.** Configure GitHub, Linear, Jira, Lawh decision pages, Juice visual design, and custom MCP servers (**Settings → Connectors → MCP servers**) with OS keychain or 1Password secret references — agents only reach external tools through Tamma's governed gateway.
+- **Choose optional online features.** Tamma works locally without a Tamma account. Tamma AI, hosted Lawh sync, mobile companion pairing, and experimental fast decisions (**Settings → Automation → Fast decisions (TypeSafe Jev)**) are separate opt-in features, off by default.
 
 ## Install
 
@@ -26,35 +28,23 @@ Each release includes `SHA256SUMS.txt` so you can verify the download.
 
 ## Getting started
 
-1. **Add a project.** Add a local Git folder as a project, then choose it in the project picker. Tamma lists only folders you add. It does not scan your disk.
-2. **Connect your coding tools.** Open **Settings → Providers → Accounts**. Check a tool and sign in through its official flow. Tamma uses your own subscriptions and never sees your password or token.
-3. **Set the autonomy dial.** The range is **0–100** (default **75**). At **0**, nothing is automatic and every action asks. Higher numbers let Tamma do more without asking. Some actions always need you.
-4. **Send a request.** Use the main message box to describe what you want. Tamma shows plans, reviews, and approval requests as needed. You can send more requests while work is running.
+1. **Add a project.** Add an existing local Git folder, create a new project, or clone a repository from the main window, the File menu, or **Settings → Projects**. Tamma lists only folders you add — it does not scan your disk.
+2. **Connect your coding tools.** Open **Settings → AI accounts → Accounts**. Detect installed CLIs (or pick a binary with **Choose the file…**), reuse an existing sign-in or sign in through the tool's official flow. Tamma uses your own subscriptions and never sees your password or token.
+3. **Set the autonomy dial.** The range is **0–100** (default **75**). At **0**, nothing is automatic and every action asks. Higher numbers let Tamma do more without asking; critical actions always ask.
+4. **Send a request.** Use the main message box to describe what you want. Tamma streams progress, questions, plans, reviews, and approval requests in order. You can steer or queue follow-ups while work is running.
 
 Read the full [Getting started guide](docs/user-guide/getting-started.md) and [Coding tools and accounts](docs/user-guide/coding-tools-and-accounts.md).
 
 ## Autonomy at a glance
 
-These are the default rules. Custom approval settings can make more actions ask.
+These are the default rules. Custom approval settings and environment labels can make more actions ask.
 
 - **0:** Nothing is automatic; every action asks.
-- **75:** Tamma can edit its own working copy, run declared tests, and perform safe reads. It still asks to accept plans and reviews, push branches, update issues, open pull requests, run arbitrary commands, send external messages, and merge pull requests.
+- **75:** Tamma can edit its own working copy, run declared/confirmed tests and linters, and perform safe reads. It still asks to accept plans and reviews, push branches, update issues, open pull requests, run arbitrary commands, send external messages, and merge pull requests.
 - **94:** Tamma still asks to merge pull requests and for actions that always need approval.
 - **95–100:** Tamma can merge pull requests without asking. Actions that always need approval still ask.
 
 Force-pushes, deleting a repository or branch, production deploys, revealing or rotating secrets, and calls to dynamic external tools always ask. See [Autonomy and approvals](docs/user-guide/autonomy-and-approvals.md) for the command rules and thresholds.
-
-## Coming in v0.1.10
-
-These items are separate from the merged features described above:
-
-- Account folders and more than one account per coding tool.
-- Per-account model choices and automatic model discovery.
-- Automatic limit checks.
-- ACP agents, including Kimi Code, GLM, Qwen, and Goose.
-- Starting Tamma AI from the message box, with a one-time data notice.
-- Connectors from Settings.
-- Add project from the main window, the File menu, and the Projects settings page.
 
 ## User guide
 
