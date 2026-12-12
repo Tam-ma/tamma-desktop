@@ -1990,6 +1990,67 @@ fn chat_ask_needs_a_question() {
         .all(|e| e.payload["asks"] != true));
 }
 
+/// `chat.ask` forwards suggested `options` and structured `questions` in `ORC.MESSAGE.APPENDED`,
+/// and synthesizes readable fallback text when called with structured `questions` alone.
+#[test]
+fn chat_ask_forwards_suggested_options_and_structured_questions() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    tamma_says(
+        &h,
+        "",
+        vec![tamma_workflows::ports::ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({
+                "question": "Which format should exports use?",
+                "options": ["CSV", "PDF", "CSV"],
+            }),
+        }],
+    );
+    let r = person_says(&wf, "Let people export invoices");
+    assert_eq!(r["tool_results"][0]["status"], "completed", "{r}");
+    let asked: Vec<_> = events(&h, "ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|e| e.payload["asks"] == true)
+        .collect();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].payload["text"], "Which format should exports use?");
+    assert_eq!(asked[0].payload["options"], json!(["CSV", "PDF"]));
+    assert!(asked[0].payload.get("questions").is_none());
+
+    // Structured `questions` without a separate `question` string still succeeds with readable fallback text.
+    tamma_says(
+        &h,
+        "",
+        vec![tamma_workflows::ports::ToolCall {
+            tool: "chat.ask".into(),
+            args: json!({
+                "questions": [
+                    {"id": "audience", "text": "Who can export?", "options": ["Admins only", "All users"]},
+                    {"id": "format", "text": "Default file format?", "options": ["CSV", "PDF"]},
+                ]
+            }),
+        }],
+    );
+    let r2 = person_says(&wf, "CSV");
+    assert_eq!(r2["tool_results"][0]["status"], "completed", "{r2}");
+    let asked2: Vec<_> = events(&h, "ORC.MESSAGE.APPENDED")
+        .into_iter()
+        .filter(|e| e.payload["asks"] == true)
+        .collect();
+    assert_eq!(asked2.len(), 2);
+    assert_eq!(
+        asked2[1].payload["text"],
+        "1. Who can export?\n2. Default file format?"
+    );
+    assert_eq!(asked2[1].payload["questions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        asked2[1].payload["questions"][0]["options"],
+        json!(["Admins only", "All users"])
+    );
+}
+
 #[test]
 fn an_answer_given_in_time_is_replayed_as_of_when_it_was_given() {
     let h = Harness::new();

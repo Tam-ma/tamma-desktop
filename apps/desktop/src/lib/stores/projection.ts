@@ -19,6 +19,7 @@ import { escalationTitle, readEscalation } from "../lawh/escalation";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AccountStatus,
+  type AskQuestionItem,
   type ChatQuotaOffer,
   type CompletionAskedItem,
   type CompletionCheck,
@@ -976,6 +977,92 @@ export function pushThread(state: DaemonState, projectId: string, item: OrcItem)
   else placeNewRow(thread, item);
 }
 
+function parseAskOptions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim().slice(0, 256);
+    if (!trimmed || out.includes(trimmed)) continue;
+    out.push(trimmed);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function parseAskQuestions(raw: unknown): AskQuestionItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AskQuestionItem[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const q = item as Payload;
+    const text = typeof q["text"] === "string" ? q["text"].trim().slice(0, 2000) : "";
+    if (!text) continue;
+    const rawId = typeof q["id"] === "string" ? q["id"].trim().slice(0, 64) : "";
+    const id = rawId && !seen.has(rawId) ? rawId : `q${out.length + 1}`;
+    seen.add(id);
+    out.push({ id, text, options: parseAskOptions(q["options"]) });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+/**
+ * Pairs a user's reply with the latest open unanswered `asks: true` question card in the
+ * project thread so both the question and the answer display on that same card.
+ */
+export function attachOpenAskAnswer(
+  state: DaemonState,
+  projectId: string,
+  messageId: string,
+  text: string,
+  answeredAt: number,
+  knownAskId?: string | null,
+): string | null {
+  const thread = state.threads[projectId];
+  if (!thread) return null;
+  if (knownAskId) {
+    const idx = thread.findIndex(
+      (row) => row.kind === "message" && row.role === "orc" && row.asks && row.id === knownAskId,
+    );
+    if (idx >= 0) {
+      const ask = thread[idx];
+      if (ask && ask.kind === "message") {
+        thread[idx] = { ...ask, answeredText: text, answeredAt };
+        return ask.id;
+      }
+    }
+  }
+  for (let i = thread.length - 1; i >= 0; i--) {
+    const row = thread[i];
+    if (!row || row.id === messageId) continue;
+    if (row.kind !== "message") continue;
+    if (row.role === "orc" && row.asks) {
+      if (row.answeredText) return null;
+      thread[i] = { ...row, answeredText: text, answeredAt };
+      return row.id;
+    }
+    if (row.role === "orc" || row.role === "user") return null;
+  }
+  return null;
+}
+
+/** Rolls back an optimistic answer attachment when sending fails. */
+export function detachOpenAskAnswer(state: DaemonState, projectId: string, askId: string): void {
+  const thread = state.threads[projectId];
+  if (!thread) return;
+  const idx = thread.findIndex(
+    (row) => row.kind === "message" && row.role === "orc" && row.asks && row.id === askId,
+  );
+  if (idx >= 0) {
+    const ask = thread[idx];
+    if (ask && ask.kind === "message") {
+      thread[idx] = { ...ask, answeredText: null, answeredAt: null };
+    }
+  }
+}
+
 /**
  * Posts `item` at the end of the project's timeline, removing an earlier row with its id: a
  * row updated by a later event (the start card going from "Approve and start" to "Tamma started
@@ -1391,15 +1478,34 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!projectId || !text) return;
       // A provider notice from the Orchestrator reads in the person's language.
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
+      const asks = orc && p["asks"] === true;
+      const askOptions = asks ? parseAskOptions(p["options"]) : [];
+      const askQuestions = asks ? parseAskQuestions(p["questions"]) : [];
+      const existingMsg = existing?.kind === "message" ? existing : null;
+      const timestamp = at(ev);
+      const replyToAskId = !orc
+        ? attachOpenAskAnswer(state, projectId, id, text, timestamp, existingMsg?.replyToAskId)
+        : null;
       pushThread(state, projectId, {
         kind: "message",
         id,
         failure: str(p, "failure"),
         ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
+        ...(asks
+          ? {
+              asks: true,
+              ...(askOptions.length ? { askOptions } : {}),
+              ...(askQuestions.length ? { askQuestions } : {}),
+              ...(existingMsg?.answeredText
+                ? { answeredText: existingMsg.answeredText, answeredAt: existingMsg.answeredAt ?? null }
+                : {}),
+            }
+          : {}),
+        ...(replyToAskId ? { replyToAskId } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         text: health ?? text,
-        at: at(ev),
+        at: timestamp,
         streaming: false,
       });
       return;

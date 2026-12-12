@@ -17,6 +17,7 @@
     type RequirementsRun,
   } from "../../requirements/requirements.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import MarkdownText from "../primitives/MarkdownText.svelte";
 
   let { run }: { run: RequirementsRun } = $props();
 
@@ -34,10 +35,22 @@
   let routing = $state<string | null>(null);
 
   let answers = $state<Record<string, string>>({});
+  let activeStep = $state(0);
   let note = $state("");
   let change = $state("");
   let changing = $state(false);
   let sending = $state<string | null>(null);
+  let submittedQa = $state<{ key: string; question: string; answer: string }[]>([]);
+  let submittedNote = $state<string | null>(null);
+
+  let lastRunId = "";
+  $effect(() => {
+    if (run.runId !== lastRunId) {
+      lastRunId = run.runId;
+      submittedQa = [];
+      submittedNote = null;
+    }
+  });
 
   // A new wait (or another run) starts with empty answers.
   let lastWait = "";
@@ -46,11 +59,26 @@
     if (id !== lastWait) {
       lastWait = id;
       answers = {};
+      activeStep = 0;
       note = "";
       change = "";
       changing = false;
     }
   });
+
+  const waitQuestions = $derived(wait?.questions ?? []);
+  const multiStep = $derived(waitQuestions.length > 1);
+  const clampedStep = $derived(
+    waitQuestions.length > 0 ? Math.min(Math.max(0, activeStep), waitQuestions.length - 1) : 0,
+  );
+  const currentQuestion = $derived(waitQuestions[clampedStep] ?? null);
+  const isFirstStep = $derived(clampedStep === 0);
+  const isLastStep = $derived(waitQuestions.length <= 1 || clampedStep === waitQuestions.length - 1);
+
+  function goToStep(index: number): void {
+    if (index < 0 || index >= waitQuestions.length) return;
+    activeStep = index;
+  }
 
   // Read the run's questions and document once per wait (and again when it moves on).
   let loaded = "";
@@ -104,18 +132,58 @@
 
   async function send(choice: "answer" | "proceed" | "escalate" | "approve" | "change"): Promise<void> {
     sending = choice;
+    const snapshotWait = wait;
+    const snapshotAnswers = { ...answers };
+    const snapshotNote = note.trim();
     try {
       await requirements.respond(run, choice, {
-        answers: Object.entries(answers).map(([questionId, answer]) => ({ questionId, answer })),
-        note,
+        answers: Object.entries(snapshotAnswers).map(([questionId, answer]) => ({ questionId, answer })),
+        note: snapshotNote,
         change,
       });
+      if (choice === "answer" && snapshotWait) {
+        const pairs = snapshotWait.questions
+          .map((q) => ({ key: `${snapshotWait.waitId}:${q.id}`, question: q.text, answer: (snapshotAnswers[q.id] ?? "").trim() }))
+          .filter((entry) => entry.answer.length > 0);
+        if (pairs.length > 0) submittedQa = pairs;
+        submittedNote = snapshotNote || null;
+      }
     } finally {
       sending = null;
     }
   }
 
   const canAnswer = $derived(Object.values(answers).some((a) => a.trim().length > 0) || note.trim().length > 0);
+
+  /** Answered Q&A rounds from daemon detail (falling back to local snapshot while refreshing). */
+  const qaHistory = $derived.by(() => {
+    const qMap = new Map<string, string>();
+    for (const q of detail?.questions ?? []) qMap.set(q.id, q.text);
+    for (const q of wait?.questions ?? []) qMap.set(q.id, q.text);
+    const items: { key: string; question: string; answer: string }[] = [];
+    const notes: { key: string; text: string }[] = [];
+    for (const round of detail?.answers ?? []) {
+      for (const ans of round.answers) {
+        const trimmed = ans.answer.trim();
+        if (!trimmed) continue;
+        items.push({
+          key: `r${round.round}:${ans.questionId}`,
+          question: qMap.get(ans.questionId) ?? ans.questionId,
+          answer: trimmed,
+        });
+      }
+      if (round.note && round.note.trim()) {
+        notes.push({ key: `r${round.round}:note`, text: round.note.trim() });
+      }
+    }
+    if (items.length === 0 && notes.length === 0 && (submittedQa.length > 0 || submittedNote)) {
+      return {
+        items: submittedQa,
+        notes: submittedNote ? [{ key: "local:note", text: submittedNote }] : [],
+      };
+    }
+    return { items, notes };
+  });
 </script>
 
 <section bind:this={section} class="my-1.5 rounded-lg border border-accent/40 bg-surface-2 px-3 py-2 text-xs" aria-labelledby="{uid}-status" data-testid="requirements-card" data-run={run.runId}>
@@ -131,42 +199,153 @@
   {/if}
 
   {#if asking && wait}
-    <h3 class="mt-2 font-medium">{i18n.t("requirements.questions.title")}</h3>
+    <div class="mt-2.5 flex items-center justify-between gap-2">
+      <h3 class="font-medium">{i18n.t("requirements.questions.title")}</h3>
+      {#if multiStep}
+        <span class="text-2xs text-muted" data-testid="requirements-step-counter">
+          {i18n.t("chat.question.stepOf", { current: clampedStep + 1, total: waitQuestions.length })}
+        </span>
+      {/if}
+    </div>
     <p class="text-2xs text-faint">{i18n.t("requirements.questions.hint")}</p>
-    <ol class="mt-1.5 space-y-2">
-      {#each wait.questions as q, i (q.id)}
-        <li data-testid="requirements-question" data-question={q.id}>
-          <label class="block whitespace-pre-wrap break-words text-fg" for="{uid}-q{i}">{q.text}</label>
-          {#if q.options.length}
-            <div class="mt-1 flex flex-wrap gap-1" role="group" aria-label={i18n.t("requirements.answerLabel", { question: q.text })}>
+    {#if multiStep}
+      <div
+        class="mt-2 flex flex-wrap items-center gap-1.5"
+        role="tablist"
+        aria-label={i18n.t("requirements.questions.title")}
+        data-testid="requirements-steps"
+      >
+        {#each waitQuestions as q, i (q.id)}
+          {@const activeTab = i === clampedStep}
+          {@const hasAnswer = (answers[q.id] ?? "").trim().length > 0}
+          <button
+            type="button"
+            role="tab"
+            id="{uid}-req-tab-{i}"
+            aria-selected={activeTab}
+            aria-controls="{uid}-req-panel"
+            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-2xs transition-colors {activeTab
+              ? 'border-accent bg-accent/15 font-semibold text-fg'
+              : hasAnswer
+                ? 'border-ok/40 bg-ok/10 text-ok hover:border-ok'
+                : 'border-line bg-surface text-muted hover:text-fg'}"
+            disabled={sending !== null}
+            onclick={() => goToStep(i)}
+            data-testid="requirements-step-tab"
+            data-step={i}
+            data-question={q.id}
+            data-step-answered={hasAnswer ? "true" : "false"}
+          >
+            {#if hasAnswer}
+              <Icon name="check" size={11} />
+            {/if}
+            <span>{i18n.t("chat.question.stepTab", { number: i + 1 })}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if currentQuestion}
+      {@const q = currentQuestion}
+      <div
+        id="{uid}-req-panel"
+        role={multiStep ? "tabpanel" : undefined}
+        aria-labelledby={multiStep ? `${uid}-req-tab-${clampedStep}` : undefined}
+        class="mt-2 rounded-md border border-line/70 bg-surface px-3 py-2.5"
+        data-testid="requirements-question"
+        data-question={q.id}
+        data-step={clampedStep}
+      >
+        <div class="min-w-0">
+          <MarkdownText class="text-xs leading-relaxed" text={q.text} />
+        </div>
+        {#if q.options.length}
+          <div class="mt-2">
+            <p class="mb-1 text-2xs font-medium text-muted">{i18n.t("chat.question.suggestedHeading")}</p>
+            <div class="flex flex-wrap gap-1.5" role="group" aria-label={i18n.t("requirements.answerLabel", { question: q.text })}>
               {#each q.options as option (option)}
-                <button type="button" class="btn btn-sm" aria-pressed={answers[q.id] === option} aria-label={i18n.t("requirements.suggestedLabel", { option })} onclick={() => (answers = { ...answers, [q.id]: option })} data-testid="requirements-suggested" data-option={option}>{option}</button>
+                {@const selected = answers[q.id] === option}
+                <button
+                  type="button"
+                  class="btn btn-sm h-auto py-1 text-left whitespace-normal {selected ? 'border-accent bg-accent/15 font-medium text-fg' : ''}"
+                  aria-pressed={selected}
+                  aria-label={i18n.t("requirements.suggestedLabel", { option })}
+                  onclick={() => (answers = { ...answers, [q.id]: option })}
+                  data-testid="requirements-suggested"
+                  data-option={option}
+                >{option}</button>
               {/each}
             </div>
-          {/if}
-          <textarea {...plainText}
-            id="{uid}-q{i}"
-            class="field mt-1 min-h-10 w-full text-xs"
-            aria-label={i18n.t("requirements.answerLabel", { question: q.text })}
-            maxlength={MAX_REQUIREMENTS_ANSWER}
-            value={answers[q.id] ?? ""}
-            oninput={(e) => (answers = { ...answers, [q.id]: (e.currentTarget as HTMLTextAreaElement).value })}
-            disabled={sending !== null}
-            data-testid="requirements-answer"
-          ></textarea>
-        </li>
+          </div>
+        {/if}
+        <textarea {...plainText}
+          id="{uid}-q{clampedStep}"
+          class="field mt-2 min-h-10 w-full text-xs"
+          aria-label={i18n.t("requirements.answerLabel", { question: q.text })}
+          placeholder={i18n.t(q.options.length ? "chat.question.openOrPickPlaceholder" : "chat.question.openPlaceholder")}
+          maxlength={MAX_REQUIREMENTS_ANSWER}
+          value={answers[q.id] ?? ""}
+          oninput={(e) => (answers = { ...answers, [q.id]: (e.currentTarget as HTMLTextAreaElement).value })}
+          disabled={sending !== null}
+          data-testid="requirements-answer"
+        ></textarea>
+      </div>
+    {/if}
+
+    {#if isLastStep}
+      <label class="mt-2.5 block text-2xs text-muted" for="{uid}-note">{i18n.t("requirements.note")}</label>
+      <textarea {...plainText} id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_REQUIREMENTS_ANSWER} bind:value={note} disabled={sending !== null} data-testid="requirements-note"></textarea>
+    {/if}
+    <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        {#if multiStep && !isFirstStep}
+          <button type="button" class="btn btn-sm" disabled={sending !== null} onclick={() => goToStep(clampedStep - 1)} data-testid="requirements-back">
+            <Icon name="arrowLeft" size={12} />{i18n.t("chat.question.back")}
+          </button>
+        {/if}
+        {#if offers.has("proceed")}
+          <button type="button" class="btn btn-sm" disabled={sending !== null} onclick={() => void send("proceed")} data-testid="requirements-proceed">{i18n.t("requirements.proceed")}</button>
+        {/if}
+        {#if offers.has("escalate")}
+          <button type="button" class="btn btn-sm" disabled={sending !== null} onclick={() => void send("escalate")} data-testid="requirements-escalate">{i18n.t("requirements.escalate")}</button>
+        {/if}
+      </div>
+      <div>
+        {#if multiStep && !isLastStep}
+          <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null} onclick={() => goToStep(clampedStep + 1)} data-testid="requirements-next">
+            {i18n.t("chat.question.next")}<Icon name="arrowRight" size={12} />
+          </button>
+        {:else}
+          <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || !canAnswer} onclick={() => void send("answer")} data-testid="requirements-send">{sending === "answer" ? i18n.t("requirements.sending") : i18n.t("requirements.send")}</button>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  {#if qaHistory.items.length > 0 || qaHistory.notes.length > 0}
+    <div class="mt-2.5 rounded-md border border-line/70 bg-surface px-3 py-2" data-testid="requirements-qa-history">
+      <h4 class="text-2xs font-semibold text-muted">{i18n.t("requirements.qa.title")}</h4>
+      {#if qaHistory.items.length > 0}
+        <dl class="mt-1.5 space-y-2">
+          {#each qaHistory.items as qa (qa.key)}
+            <div class="rounded border border-line/50 bg-surface-2/60 px-2.5 py-2" data-testid="requirements-qa-item">
+              <dt class="text-fg">
+                <MarkdownText class="text-xs leading-relaxed" text={qa.question} />
+              </dt>
+              <dd class="mt-1.5 rounded border border-ok/30 bg-bubble/60 px-2.5 py-1.5 text-fg" data-testid="requirements-qa-answer">
+                <span class="block text-2xs font-medium text-muted">{i18n.t("requirements.qa.yourAnswer")}</span>
+                <MarkdownText class="mt-0.5 text-xs leading-relaxed" text={qa.answer} />
+              </dd>
+            </div>
+          {/each}
+        </dl>
+      {/if}
+      {#each qaHistory.notes as n (n.key)}
+        <div class="mt-1.5 rounded border border-ok/30 bg-bubble/60 px-2.5 py-1.5 text-fg" data-testid="requirements-qa-note">
+          <span class="block text-2xs font-medium text-muted">{i18n.t("requirements.qa.note")}</span>
+          <p class="mt-0.5 whitespace-pre-wrap break-words text-xs">{n.text}</p>
+        </div>
       {/each}
-    </ol>
-    <label class="mt-2 block text-2xs text-muted" for="{uid}-note">{i18n.t("requirements.note")}</label>
-    <textarea {...plainText} id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_REQUIREMENTS_ANSWER} bind:value={note} disabled={sending !== null} data-testid="requirements-note"></textarea>
-    <div class="mt-2 flex flex-wrap items-center gap-2">
-      <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || !canAnswer} onclick={() => void send("answer")} data-testid="requirements-send">{sending === "answer" ? i18n.t("requirements.sending") : i18n.t("requirements.send")}</button>
-      {#if offers.has("proceed")}
-        <button type="button" class="btn btn-sm" disabled={sending !== null} onclick={() => void send("proceed")} data-testid="requirements-proceed">{i18n.t("requirements.proceed")}</button>
-      {/if}
-      {#if offers.has("escalate")}
-        <button type="button" class="btn btn-sm" disabled={sending !== null} onclick={() => void send("escalate")} data-testid="requirements-escalate">{i18n.t("requirements.escalate")}</button>
-      {/if}
     </div>
   {/if}
 
