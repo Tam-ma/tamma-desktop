@@ -234,19 +234,20 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn rev580r5_a_link_opened_on_macos_is_recorded_as_the_persons_act() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-        let counted = seen.clone();
-        let guard = tamma_core::act_own::install(
-            std::sync::Arc::new(move |batch| {
-                *counted.lock().unwrap() += batch.len();
-                Ok(())
-            }),
-            |_| Some(1),
-        );
+        // The sink is process-wide and other tests in this binary start programs while it is
+        // in, so count only this test's `open` act.
+        let _l = tamma_core::act_own::test_lock();
+        let (guard, seen) = tamma_core::act_own::collect();
         let _ = open_recorded("this is not a link, so nothing opens".to_owned());
         assert!(tamma_core::act_own::flush());
         drop(guard);
-        assert_eq!(*seen.lock().unwrap(), 1, "an opened link was not recorded");
+        let opened = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.payload["program"] == "open")
+            .count();
+        assert_eq!(opened, 1, "an opened link was not recorded");
     }
 
     #[test]

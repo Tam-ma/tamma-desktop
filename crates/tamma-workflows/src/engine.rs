@@ -511,7 +511,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             K::Review,
             "reviewer",
             "review-diff",
-            "Review the exact implementation diff against the plan and test spec. Keep the review pass direct and brief: check correctness, regressions, and acceptance coverage against the supplied diff, then immediately emit the concise JSON verdict (1–2 sentence summary, no verbose narration).",
+            "Review the exact implementation diff against the plan and test spec. The diff, plan, test spec, and visual check summary are already supplied — only read repository files when surrounding context not in the diff is genuinely needed, and focus findings on real bugs, regressions, or missing requirements. Keep the review pass direct and brief: check correctness, regressions, and acceptance coverage against the supplied diff, then immediately emit the concise JSON verdict (1–2 sentence summary, no verbose narration).",
             &["plan", "test_spec"],
             0,
         ),
