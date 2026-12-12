@@ -2615,17 +2615,49 @@ pub fn exact_changes(
             .filter(|o| *o != exact.as_str() && changed_form(exact, o))
             .collect();
         for line in &lines {
-            let lower = line.to_lowercase();
             let masked = hiding
                 .iter()
                 .fold((*line).to_owned(), |l, o| l.replace(o, "\u{1}"));
-            let wrong = changed_form(exact, &masked)
-                || (about(line)
-                    && ((spaced && says(&lower, OTHER_SPACE)) || (tests && loosens(&lower))));
+            let loose_or_space = full_sentences(line).iter().any(|sent| {
+                let s_lower = sent.to_lowercase();
+                about(sent)
+                    && ((spaced && says(&s_lower, OTHER_SPACE)) || (tests && loosens(&s_lower)))
+            });
+            let wrong = changed_form(exact, &masked) || loose_or_space;
             if wrong {
                 out.push((exact.clone(), origin.clone(), (*line).to_owned()));
             }
         }
+    }
+    out
+}
+
+/// Splits a single line into full sentences on `.`, `!`, or `?` (past any closing quotes or
+/// brackets, followed by whitespace), keeping `;`-linked clauses in the same sentence.
+fn full_sentences(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut start = 0;
+    for (k, &(_, c)) in chars.iter().enumerate() {
+        if matches!(c, '.' | '!' | '?') {
+            let mut n = k + 1;
+            while chars.get(n).is_some_and(|&(_, ch)| "\"'”’`)]".contains(ch)) {
+                n += 1;
+            }
+            if let Some(&(ws_at, ch)) = chars.get(n) {
+                if ch.is_whitespace() {
+                    let seg = line[start..ws_at].trim();
+                    if !seg.is_empty() {
+                        out.push(seg);
+                    }
+                    start = ws_at;
+                }
+            }
+        }
+    }
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
     }
     out
 }
@@ -4076,5 +4108,25 @@ mod tests {
         assert!(exact_to_show(&shown, Some(doc))
             .iter()
             .all(|(s, _)| s != "public, max-age=60"));
+    }
+
+    #[test]
+    fn exact_changes_scopes_loose_comparison_check_to_the_sentence_about_the_string() {
+        let given = vec![("=B2*C2".to_owned(), "ASK-14".to_owned())];
+        // "case-insensitive" in sentence 1 describes text sorting, NOT comparing "=B2*C2" in sentence 2.
+        let ok_spec = "Ascending gives numbers, case-insensitive text, FALSE, TRUE, blanks. Selected segments move intact and =B2*C2 shifts with its row.";
+        assert!(
+            exact_changes(&given, ok_spec, true).is_empty(),
+            "{:?}",
+            exact_changes(&given, ok_spec, true)
+        );
+        // Loose comparison in the SAME sentence as "=B2*C2" is still caught.
+        let bad_spec = "Compare =B2*C2 case-insensitive against the cell formula.";
+        assert_eq!(exact_changes(&given, bad_spec, true).len(), 1);
+        // Semicolon-linked clauses stay in the same sentence so loose comparisons after `;`
+        // still flag the exact string named before `;`.
+        let row = vec![("€50.00 → $54.25".to_owned(), "ASK-1".to_owned())];
+        let semi_spec = "AC-1: the expense row reads '€50.00 → $54.25'; the test compares plain(row), which normalises the spaces.";
+        assert_eq!(exact_changes(&row, semi_spec, true).len(), 1);
     }
 }

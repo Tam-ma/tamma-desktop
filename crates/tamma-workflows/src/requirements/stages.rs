@@ -445,6 +445,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             if inp.round > 0 || answered {
                 findings.push_str("Questions already asked and answered:\n");
                 findings.push_str(&asked_with_answers());
+                findings.push_str("The person already answered the questions from the previous round. Only report a medium or high ambiguity if one of those answers left a previous question genuinely unanswered or introduced a direct contradiction — do not invent brand-new secondary edge-case questions that were not raised earlier (score minor unspecified edge cases as low severity or omit them so requirements proceed to writing with concrete assumptions).\n");
             }
             change_context(&mut findings);
             contract.push_str(&format!(
@@ -1585,6 +1586,27 @@ mod open_point_regression {
             }),
         );
         assert_eq!(open_points(&output.document.unwrap()), questions);
+    }
+
+    #[test]
+    fn assess_follow_up_round_discourages_inventing_new_secondary_edge_case_questions() {
+        let round0 = prompt(policy::ASSESS, None, &StageInputs::default());
+        assert!(
+            !round0.contains("do not invent brand-new secondary edge-case questions"),
+            "{round0}"
+        );
+        let round1 = prompt(
+            policy::ASSESS,
+            None,
+            &StageInputs {
+                round: 1,
+                ..Default::default()
+            },
+        );
+        assert!(
+            round1.contains("do not invent brand-new secondary edge-case questions"),
+            "{round1}"
+        );
     }
 
     #[test]
