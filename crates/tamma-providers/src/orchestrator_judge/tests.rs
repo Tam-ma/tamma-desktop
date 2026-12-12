@@ -179,6 +179,63 @@ fn every_named_action_within_the_dial_runs() {
     assert_eq!(mapped.actions[1].targets[0].target, "example.com");
 }
 
+/// The rules classify a path the list names twice, once as the read the action says and once as
+/// the write that would touch it, and never again: when no write probe is held, the first
+/// probe's classing is the one the record keeps, not a second look at the same call. A replay of
+/// a remembered shape (Layer 3) is this classing alone, so each extra one is time the answer
+/// takes (the replay must stay within 10 ms on the slowest test machine).
+#[test]
+fn a_named_path_is_classed_once_as_a_read_and_once_as_a_write() {
+    let f = Fixture::new();
+    std::fs::write(f.root.path().join("src/b.txt"), "b").unwrap();
+    let classed = |req: &ApprovalRequest, reply: &str| {
+        let audit = rules(&f.policy, f.root.path(), req);
+        let ask = ask_for(&f, req, &audit);
+        let before = crate::orchestrator_route::CLASSED.with(std::cell::Cell::get);
+        let mapped = map_reply(&ask, reply);
+        let after = crate::orchestrator_route::CLASSED.with(std::cell::Cell::get);
+        (mapped, after - before)
+    };
+    let (mapped, n) = classed(
+        &bash("frobnicate src/a.txt src/b.txt"),
+        &list(&[&[("fs.read", &["src/a.txt", "src/b.txt"], &[])]]),
+    );
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+    assert_eq!(n, 4, "two paths, each as a read and as a write");
+    // The record is as it was: the read, then the write named by the path the model wrote.
+    let targets = &mapped.actions[0].targets;
+    let kept = targets
+        .iter()
+        .map(|t| (t.target.as_str(), t.action.as_str(), t.allowed))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kept,
+        [
+            ("src/a.txt", "fs.read", true),
+            ("src/a.txt", "fs.write", true),
+            ("src/b.txt", "fs.read", true),
+            ("src/b.txt", "fs.write", true),
+        ]
+    );
+    // A glob is classed as one search, then once for the folder it searches and each file it
+    // reaches as a write probe, and the first of those is the one the record keeps.
+    let (mapped, n) = classed(
+        &bash("frobnicate src/*.txt"),
+        &list(&[&[("fs.read", &["src/*.txt"], &[])]]),
+    );
+    assert_eq!(mapped.outcome, JudgeOutcome::Allowed, "{mapped:?}");
+    assert_eq!(
+        n, 4,
+        "one search, and a write probe each for `src` and its two files"
+    );
+    let kept = mapped.actions[0]
+        .targets
+        .iter()
+        .map(|t| (t.target.as_str(), t.action.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(kept, [("src/*.txt", "fs.read"), ("src/*.txt", "fs.write")]);
+}
+
 #[test]
 fn a_list_with_an_action_above_the_dial_goes_to_the_person() {
     let f = Fixture::new();
