@@ -1739,8 +1739,13 @@ impl Workflows {
         // Only once everything measured in code passes: Tamma reads the change for each asked
         // item, so a gap goes back to the implementer before the merge instead of after it.
         if checks.iter().all(|c| c.ok) {
+            // The run's own checkout holds the change; the person's checkout does not yet.
+            let checkout = implementation["worktree_id"]
+                .as_str()
+                .and_then(|id| ws.active_path(id).ok());
             if let Some(ask) = self.asked_before_merge(
                 wf,
+                checkout,
                 git,
                 repo,
                 parent,
@@ -1777,6 +1782,7 @@ impl Workflows {
     fn asked_before_merge(
         &self,
         wf: &WorkflowRow,
+        checkout: Option<PathBuf>,
         git: &tamma_git::Git,
         repo: &Path,
         parent: &str,
@@ -1824,7 +1830,9 @@ impl Workflows {
         let reply = self.cfg.ports.chat.reply(&ChatRequest {
             message_id: wf.workflow_id.clone(),
             project_id: project_id_of(wf).to_owned(),
-            cwd: wf.params["repo_path"].as_str().map(Into::into),
+            // Read-only in the run's checkout, so any file it opens is the change's; with no
+            // known checkout it reads only the evidence (never the person's older files).
+            cwd: checkout,
             approval_policy: self.person_checkout_policy(wf)?,
             text: "Check before merge".into(),
             prompt: format!("{PREMERGE_ASK_PROMPT}{data}"),
