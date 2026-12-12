@@ -2211,6 +2211,13 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // A command the person runs ("every line `npm run calc` prints") is what prints, not
         // what is printed, unless the output word after it is passive ("`npm test` is shown").
         let after = lower_words(&text[end..to]);
+        // Bare numeric literals ("1.085", "200", "400", "1.09") are status codes or numeric
+        // field/input values rather than formatted display strings (see `exact_to_show`'s
+        // contract), so incidental output verbs ("returns '1.085'", "responds '400'") do not
+        // make them exact-string mutation targets unless explicitly marked verbatim/exact above.
+        if is_bare_number(exact) {
+            continue;
+        }
         if asks_output(&before, true)
             || (asks_output(&after, false)
                 && !shows_another(&after)
@@ -2220,6 +2227,29 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         }
     }
     !found
+}
+
+/// Whether `exact` is a bare numeric literal (optional leading `-`, ASCII digits, at most one
+/// `.`, and no currency signs, units, commas, or letters): status codes (`200`, `400`, `404`)
+/// and raw numeric input/field values (`1.085`, `1.09`, `0.05`). Formatted numbers (`$54.25`,
+/// `1,300`, `10%`, `€50.00 → $54.25`) are not bare numbers.
+fn is_bare_number(exact: &str) -> bool {
+    let s = exact.strip_prefix('-').unwrap_or(exact);
+    let mut digits = 0usize;
+    let mut dots = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' {
+            dots += 1;
+            if dots > 1 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    digits > 0
 }
 
 /// Whether `exact` is a command a person runs: a known runner, then at least one argument
@@ -4076,5 +4106,36 @@ mod tests {
         assert!(exact_to_show(&shown, Some(doc))
             .iter()
             .all(|(s, _)| s != "public, max-age=60"));
+    }
+
+    #[test]
+    fn bare_numbers_are_not_exact_to_show_unless_marked_verbatim() {
+        let doc = concat!(
+            "# Requirements\n\n## Acceptance criteria\n",
+            "- AC-1: POST returns '200' with rate '1.085' and rejects invalid rates with '400', while the list shows '€50.00 → $54.25' and '$54.25'. [asks ASK-1]\n",
+            "- AC-2: The banner prints '1.085' verbatim and displays '1,300' and '10%'. [asks ASK-1]\n",
+        );
+        let ledger = build(&[]);
+        let asked: Vec<String> = exact_to_show(&ledger, Some(doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        for not in ["200", "400"] {
+            assert!(!asked.contains(&not.to_owned()), "{not}: {asked:?}");
+        }
+        // AC-2 explicitly marks '1.085' verbatim; formatted amounts/percentages also stay asked.
+        for want in ["€50.00 → $54.25", "$54.25", "1.085", "1,300", "10%"] {
+            assert!(asked.contains(&want.to_owned()), "{want}: {asked:?}");
+        }
+        // Without a verbatim mark, bare numeric field values like '1.085' are skipped.
+        let plain_doc = "# Requirements\n\n## Acceptance criteria\n- AC-1: API returns rate '1.085' and status '200' and displays '€50.00 → $54.25'. [asks ASK-1]\n";
+        let plain: Vec<String> = exact_to_show(&ledger, Some(plain_doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(plain, ["€50.00 → $54.25"]);
+        assert!(is_bare_number("1.085") && is_bare_number("200") && is_bare_number("-0.05"));
+        assert!(!is_bare_number("$54.25") && !is_bare_number("1,300") && !is_bare_number("10%"));
+        assert!(!is_bare_number("1.2.3") && !is_bare_number(""));
     }
 }
