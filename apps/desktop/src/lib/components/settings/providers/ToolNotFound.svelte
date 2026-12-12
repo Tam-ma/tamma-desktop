@@ -29,6 +29,19 @@
 
   const docs = $derived(installDocsFor(detection.driver));
   let docsError = $state<string | null>(null);
+  const specificDetail = $derived.by(() => {
+    if (detection.appInstalled) return null;
+    const detail = detection.authDetail.trim();
+    if (
+      !detail
+      || detail.includes("wasn't found on this computer")
+      || detail.includes("Tamma looked in")
+      || detail.includes("CLI not found on PATH")
+    ) {
+      return null;
+    }
+    return detail;
+  });
 
   async function openDocs(url: string): Promise<void> {
     docsError = null;
@@ -44,6 +57,10 @@
   {#if detection.appInstalled}
     <p class="text-xs text-fg" data-testid="provider-app-without-cli">
       {i18n.t("provider.tool.appWithoutCli", { app: toolLabel, tool: detection.binaryName })}
+    </p>
+  {:else if specificDetail}
+    <p class="text-xs text-warn" data-testid="provider-not-found-detail">
+      {specificDetail}
     </p>
   {/if}
   <div class="flex flex-wrap items-center gap-2">
