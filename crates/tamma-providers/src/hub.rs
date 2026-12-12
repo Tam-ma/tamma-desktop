@@ -8925,6 +8925,7 @@ impl ProviderHub {
                     max_turns: spec.max_turns,
                     options,
                     no_native_agents: spec.role.as_deref() == Some(ORCHESTRATOR_ROLE),
+                    own_mcp_only: crate::roles::work_role_id(spec.role.as_deref()) != "chat",
                 };
                 if exec.is_some_and(|e| e.cancel.is_cancelled()) {
                     let _ = inner.attempts.finish(&fence);
