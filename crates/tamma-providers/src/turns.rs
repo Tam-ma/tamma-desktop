@@ -56,7 +56,9 @@ pub const MAX_RUNNING_TURNS: usize = 16;
 /// Live-turn slots beyond [`MAX_RUNNING_TURNS`] only the person's messages to the Orchestrator
 /// may take ([`crate::hub::is_person_chat_key`]).
 pub const ORCHESTRATOR_RESERVE: usize = 2;
-/// Finished turns kept for late `events` / `status` reads.
+/// Finished turns kept in memory for hot `events` / `status` reads.
+/// Full turn event streams are persisted without count-based eviction as append-only per-project
+/// JSONL files (`<state_root>/turns/<project>/<turn_id>.jsonl`) indexed by SQLite metadata.
 const MAX_FINISHED_TURNS: usize = 64;
 /// Longest `provider.turn.events` long-poll.
 pub const MAX_EVENTS_WAIT: Duration = Duration::from_secs(30);
@@ -661,6 +663,293 @@ struct LiveTurn {
     /// The configuration each thread's turns last recorded, shared by the registry's turns.
     act_seen: act_log::SharedSeen,
     tools: Option<Arc<dyn ToolCallObserver>>,
+    archive: Option<Arc<TurnArchive>>,
+}
+
+/// File-backed turn archive inspired by `Hamza-Labs-Core/Global-Context`:
+/// each finished turn's full scrubbed event stream is stored as an immutable JSONL file under
+/// `<state_root>/turns/<project_id>/<turn_id>.jsonl` with **no turn-count eviction**, while
+/// SQLite serves strictly as the fast metadata & lookup index pointing to each file.
+struct TurnArchive {
+    turns_dir: std::path::PathBuf,
+    conn: Mutex<rusqlite::Connection>,
+}
+
+/// Sanitizes an identifier into a single safe filesystem segment (no separators, no leading dot).
+fn safe_path_segment(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+impl TurnArchive {
+    fn open(path: &std::path::Path) -> rusqlite::Result<Self> {
+        let root_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let turns_dir = root_dir.join("turns");
+        let _ = std::fs::create_dir_all(&turns_dir);
+        let conn = rusqlite::Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS persisted_turns (
+                 turn_id TEXT PRIMARY KEY,
+                 workflow_id TEXT NOT NULL,
+                 project_id TEXT,
+                 sub_thread_id TEXT,
+                 status TEXT NOT NULL,
+                 started_at_ms INTEGER NOT NULL,
+                 finished_at_ms INTEGER NOT NULL,
+                 file_path TEXT NOT NULL DEFAULT '',
+                 output_text TEXT NOT NULL DEFAULT '',
+                 result_json TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_persisted_turns_started
+                 ON persisted_turns (started_at_ms DESC);
+             CREATE INDEX IF NOT EXISTS idx_persisted_turns_subthread
+                 ON persisted_turns (project_id, sub_thread_id, started_at_ms DESC);",
+        )?;
+        // Upgrade older databases created before `file_path` existed.
+        let has_file_path = conn
+            .prepare("PRAGMA table_info(persisted_turns)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .flatten()
+            .any(|col| col == "file_path");
+        if !has_file_path {
+            let _ = conn.execute(
+                "ALTER TABLE persisted_turns ADD COLUMN file_path TEXT NOT NULL DEFAULT ''",
+                [],
+            );
+        }
+        Ok(Self {
+            turns_dir,
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn save(
+        &self,
+        turn: &LiveTurn,
+        status: LiveTurnStatus,
+        finished_at_ms: i64,
+        events: &[BufferedEvent],
+        result: &Value,
+    ) {
+        self.save_record(
+            &turn.turn_id,
+            &turn.workflow_id,
+            turn.project_id.as_deref(),
+            turn.sub_thread_id.as_deref(),
+            status,
+            turn.started_at_ms,
+            finished_at_ms,
+            events,
+            result,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_record(
+        &self,
+        turn_id: &str,
+        workflow_id: &str,
+        project_id: Option<&str>,
+        sub_thread_id: Option<&str>,
+        status: LiveTurnStatus,
+        started_at_ms: i64,
+        finished_at_ms: i64,
+        events: &[BufferedEvent],
+        result: &Value,
+    ) {
+        let status_str = match status {
+            LiveTurnStatus::Running => "running",
+            LiveTurnStatus::Completed => "completed",
+            LiveTurnStatus::Failed => "failed",
+            LiveTurnStatus::Cancelled => "cancelled",
+        };
+        let proj_seg = project_id
+            .map(|p| safe_path_segment(p, "_global"))
+            .unwrap_or_else(|| "_global".to_owned());
+        let turn_seg = safe_path_segment(turn_id, "turn");
+        let rel_path = format!("{proj_seg}/{turn_seg}.jsonl");
+        let project_dir = self.turns_dir.join(&proj_seg);
+        let full_path = project_dir.join(format!("{turn_seg}.jsonl"));
+        let tmp_path = project_dir.join(format!("{turn_seg}.jsonl.tmp"));
+
+        let mut jsonl = String::new();
+        for ev in events {
+            let cleaned = recordable(json!({
+                "seq": ev.seq,
+                "at_ms": ev.at_ms,
+                "event": ev.event,
+            }));
+            if let Ok(line) = serde_json::to_string(&cleaned) {
+                jsonl.push_str(&line);
+                jsonl.push('\n');
+            }
+        }
+        let wrote_file = std::fs::create_dir_all(&project_dir)
+            .and_then(|()| std::fs::write(&tmp_path, jsonl.as_bytes()))
+            .and_then(|()| std::fs::rename(&tmp_path, &full_path));
+        if let Err(e) = wrote_file {
+            tracing::warn!(
+                turn_id = %turn_id,
+                path = %full_path.display(),
+                error = %e,
+                "could not write finished turn jsonl file"
+            );
+            let _ = std::fs::remove_file(&tmp_path);
+            return;
+        }
+
+        let result_json = serde_json::to_string(&recordable(result.clone())).unwrap_or_default();
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let res = conn.execute(
+            "INSERT OR REPLACE INTO persisted_turns
+             (turn_id, workflow_id, project_id, sub_thread_id, status, started_at_ms, finished_at_ms, file_path, output_text, result_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9)",
+            rusqlite::params![
+                turn_id,
+                workflow_id,
+                project_id,
+                sub_thread_id,
+                status_str,
+                started_at_ms,
+                finished_at_ms,
+                rel_path,
+                result_json,
+            ],
+        );
+        if let Err(e) = res {
+            tracing::warn!(turn_id = %turn_id, error = %e, "could not index finished turn output");
+        }
+    }
+
+    fn list(&self) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT turn_id, workflow_id, status, project_id, sub_thread_id, started_at_ms, finished_at_ms
+             FROM persisted_turns ORDER BY started_at_ms ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(json!({
+                "turn_id": r.get::<_, String>(0)?,
+                "workflow_id": r.get::<_, String>(1)?,
+                "status": r.get::<_, String>(2)?,
+                "project_id": r.get::<_, Option<String>>(3)?,
+                "sub_thread_id": r.get::<_, Option<String>>(4)?,
+                "started_at_ms": r.get::<_, i64>(5)?,
+                "finished_at_ms": r.get::<_, i64>(6)?,
+                "pending_approvals": 0,
+            }))
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    fn events(&self, turn_id: &str, after_seq: u64, limit: usize) -> Option<Value> {
+        let row: Option<(String, String, i64, String, String, String)> = {
+            let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+            conn.query_row(
+                "SELECT workflow_id, status, finished_at_ms, file_path, output_text, result_json
+                 FROM persisted_turns WHERE turn_id = ?1",
+                rusqlite::params![turn_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .ok()
+        };
+        let (workflow_id, status, finished_at_ms, file_path, output_text, result_json) = row?;
+        let result: Value = serde_json::from_str(&result_json).unwrap_or(Value::Null);
+        let limit = limit.clamp(1, MAX_EVENTS_PAGE);
+
+        let (events, next_seq, has_more) = if !file_path.is_empty() {
+            let full_path = self.turns_dir.join(&file_path);
+            let mut page = Vec::new();
+            let mut next = after_seq;
+            let mut more = false;
+            if let Ok(file) = std::fs::File::open(&full_path) {
+                use std::io::BufRead as _;
+                for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                    if seq <= after_seq {
+                        continue;
+                    }
+                    if page.len() < limit {
+                        next = seq;
+                        page.push(val);
+                    } else {
+                        more = true;
+                        break;
+                    }
+                }
+            }
+            (page, next, more)
+        } else if after_seq == 0 && !output_text.is_empty() {
+            (
+                vec![json!({
+                    "seq": 1,
+                    "at_ms": finished_at_ms,
+                    "event": { "type": "text_delta", "text": output_text },
+                })],
+                1u64,
+                false,
+            )
+        } else {
+            (
+                Vec::new(),
+                after_seq.max(u64::from(!output_text.is_empty())),
+                false,
+            )
+        };
+
+        Some(recordable(json!({
+            "turn_id": turn_id,
+            "workflow_id": workflow_id,
+            "status": status,
+            "events": events,
+            "next_after_seq": next_seq,
+            "has_more": has_more,
+            "gap": false,
+            "dropped": 0,
+            "pending_approvals": [],
+            "result": result,
+        })))
+    }
 }
 
 /// What may be recorded or served from a live turn: secret values Tamma holds (or saved, by
@@ -2390,6 +2679,7 @@ pub struct ActiveTurnRegistry {
     /// The Orchestrator's model for unclear asks ([`Self::set_approval_judge`]).
     judge: JudgeSlot,
     act_seen: act_log::SharedSeen,
+    archive: Option<Arc<TurnArchive>>,
 }
 
 impl std::fmt::Debug for ActiveTurnRegistry {
@@ -2415,7 +2705,22 @@ impl ActiveTurnRegistry {
             approvals_listener: Arc::new(Mutex::new(None)),
             judge: Arc::default(),
             act_seen: act_log::SharedSeen::default(),
+            archive: None,
         }
+    }
+
+    /// Persists finished turn outputs in a local SQLite archive at `path` so sub-agent outputs
+    /// stay readable across restarts and beyond the in-memory finished-turn cap.
+    pub fn with_archive(mut self, path: &std::path::Path) -> Self {
+        match TurnArchive::open(path) {
+            Ok(archive) => self.archive = Some(Arc::new(archive)),
+            Err(e) => tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "could not open turn output archive; finished turns stay in memory only"
+            ),
+        }
+        self
     }
 
     /// Attaches the Orchestrator's model that judges unclear asks, and how long an asking
@@ -3007,6 +3312,7 @@ impl ActiveTurnRegistry {
             approvals_listener: self.approvals_listener.clone(),
             judge: self.judge.clone(),
             act_seen: self.act_seen.clone(),
+            archive: self.archive.clone(),
         });
         let sink = RegistrySink {
             turn: turn.clone(),
@@ -3130,6 +3436,40 @@ impl ActiveTurnRegistry {
         };
         flush();
         turn.push(json!({"type": "turn_finished", "consumed_steers": consumed, "status": status, "result": payload}));
+        if let Some(archive) = &turn.archive {
+            let (finished_at_ms, mut archived_events) = {
+                let st = turn.lock();
+                let mut evs: Vec<BufferedEvent> = st.events.iter().cloned().collect();
+                let has_text_delta = evs.iter().any(|ev| {
+                    ev.event.get("type").and_then(Value::as_str) == Some("text_delta")
+                        && ev
+                            .event
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                });
+                let finished = st.finished_at_ms.unwrap_or_else(now_ms);
+                if !has_text_delta {
+                    if let Some(out) = payload
+                        .get("output")
+                        .or_else(|| payload.get("result").and_then(|r| r.get("output")))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        let next_seq = evs.last().map_or(1, |e| e.seq.saturating_add(1));
+                        evs.push(BufferedEvent {
+                            seq: next_seq,
+                            at_ms: finished,
+                            event: json!({ "type": "text_delta", "text": out }),
+                        });
+                    }
+                }
+                (finished, evs)
+            };
+            // Ensure sequential order even if a synthetic text_delta was appended.
+            archived_events.sort_by_key(|e| e.seq);
+            archive.save(turn, status, finished_at_ms, &archived_events, &payload);
+        }
         flush();
         turn.notify.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
@@ -3408,7 +3748,19 @@ impl ActiveTurnRegistry {
         limit: usize,
         wait: Duration,
     ) -> Result<Value, HubError> {
-        let turn = self.get(turn_id)?;
+        let turn = match self.get(turn_id) {
+            Ok(turn) => turn,
+            Err(err) => {
+                if let Some(archived) = self
+                    .archive
+                    .as_ref()
+                    .and_then(|a| a.events(turn_id, after_seq, limit))
+                {
+                    return Ok(archived);
+                }
+                return Err(err);
+            }
+        };
         let limit = limit.clamp(1, MAX_EVENTS_PAGE);
         let deadline = Instant::now() + wait.min(MAX_EVENTS_WAIT);
         let mut st = turn.lock();
@@ -3455,21 +3807,33 @@ impl ActiveTurnRegistry {
         })))
     }
 
-    /// Live and recently finished turns.
+    /// Live, recently finished, and archived turns.
     pub fn list(&self) -> Value {
-        let map = self.lock();
-        let mut turns: Vec<Value> = map
-            .values()
-            .map(|t| {
-                let st = t.lock();
-                json!({
-                    "turn_id": t.turn_id, "workflow_id": t.workflow_id, "status": st.status,
-                    "project_id": t.project_id, "sub_thread_id": t.sub_thread_id,
-                    "started_at_ms": t.started_at_ms, "finished_at_ms": st.finished_at_ms,
-                    "pending_approvals": st.pending.len(),
+        let mut seen = std::collections::HashSet::new();
+        let mut turns: Vec<Value> = {
+            let map = self.lock();
+            map.values()
+                .map(|t| {
+                    seen.insert(t.turn_id.clone());
+                    let st = t.lock();
+                    json!({
+                        "turn_id": t.turn_id, "workflow_id": t.workflow_id, "status": st.status,
+                        "project_id": t.project_id, "sub_thread_id": t.sub_thread_id,
+                        "started_at_ms": t.started_at_ms, "finished_at_ms": st.finished_at_ms,
+                        "pending_approvals": st.pending.len(),
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
+        if let Some(archive) = &self.archive {
+            for archived in archive.list() {
+                if let Some(id) = archived["turn_id"].as_str() {
+                    if seen.insert(id.to_owned()) {
+                        turns.push(archived);
+                    }
+                }
+            }
+        }
         turns.sort_by_key(|v| v["started_at_ms"].as_i64().unwrap_or(0));
         json!({"turns": turns})
     }
@@ -5799,6 +6163,124 @@ mod tests {
         assert_eq!(started_own["payload"]["level"], 0);
         assert_eq!(started_own["payload"]["decision"], "auto");
         assert_eq!(started_own["payload"]["decidedBy"], "tamma");
+    }
+
+    #[test]
+    fn archived_turn_output_survives_registry_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("turn-outputs.sqlite");
+        let archive = TurnArchive::open(&db_path).unwrap();
+        archive.save_record(
+            "turn-archived-1",
+            "wf-1",
+            Some("proj-1"),
+            Some("wf-1:brief"),
+            LiveTurnStatus::Completed,
+            1_000,
+            2_000,
+            &[
+                BufferedEvent {
+                    seq: 1,
+                    at_ms: 1_500,
+                    event: json!({"type": "text_delta", "text": "Planned 3 tasks "}),
+                },
+                BufferedEvent {
+                    seq: 2,
+                    at_ms: 1_900,
+                    event: json!({"type": "text_delta", "text": "cleanly."}),
+                },
+            ],
+            &json!({"status": "ok"}),
+        );
+        drop(archive);
+
+        // Turn events live as an immutable JSONL file under `<root>/turns/<project>/<turn_id>.jsonl`.
+        let jsonl_path = tmp
+            .path()
+            .join("turns")
+            .join("proj-1")
+            .join("turn-archived-1.jsonl");
+        assert!(
+            jsonl_path.is_file(),
+            "expected JSONL at {}",
+            jsonl_path.display()
+        );
+
+        // Fresh registry (simulating daemon restart) reads the archived turn in list() & events().
+        let reg = ActiveTurnRegistry::new(ev::null_sink()).with_archive(&db_path);
+        let listed = reg.list();
+        assert_eq!(listed["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["turns"][0]["turn_id"], "turn-archived-1");
+        assert_eq!(listed["turns"][0]["sub_thread_id"], "wf-1:brief");
+
+        let page1 = reg
+            .events("turn-archived-1", 0, 1, Duration::from_millis(0))
+            .unwrap();
+        assert_eq!(page1["status"], "completed");
+        assert_eq!(page1["has_more"], true);
+        assert_eq!(page1["next_after_seq"], 1);
+        assert_eq!(page1["events"][0]["event"]["text"], "Planned 3 tasks ");
+
+        let page2 = reg
+            .events("turn-archived-1", 1, 200, Duration::from_millis(0))
+            .unwrap();
+        assert_eq!(page2["has_more"], false);
+        assert_eq!(page2["next_after_seq"], 2);
+        assert_eq!(page2["events"][0]["event"]["text"], "cleanly.");
+    }
+
+    #[test]
+    fn finish_archives_top_level_output_when_no_text_deltas_streamed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("turn-outputs.sqlite");
+        let reg = ActiveTurnRegistry::new(ev::null_sink()).with_archive(&db_path);
+        let spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf-2", "project_id": "proj-2", "input": "test"}),
+        )
+        .unwrap()
+        .turn_spec();
+        let (turn, _exec) = reg
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                Some("wf-2:review"),
+                true,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+        let turn_id = turn.turn_id.clone();
+        ActiveTurnRegistry::finish(
+            &turn,
+            &Ok(json!({
+                "workflow_id": "wf-2",
+                "status": "completed",
+                "output": "Top-level non-streamed output."
+            })),
+        );
+        drop(turn);
+        drop(reg);
+
+        // Fresh registry (simulating daemon restart) serves top-level `output` from JSONL archive.
+        let reloaded = ActiveTurnRegistry::new(ev::null_sink()).with_archive(&db_path);
+        let listed = reloaded.list();
+        assert_eq!(listed["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["turns"][0]["turn_id"], turn_id);
+        assert_eq!(listed["turns"][0]["sub_thread_id"], "wf-2:review");
+
+        let page = reloaded
+            .events(&turn_id, 0, 200, Duration::from_millis(0))
+            .unwrap();
+        assert_eq!(page["status"], "completed");
+        let texts: Vec<&str> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"]["type"] == "text_delta")
+            .filter_map(|e| e["event"]["text"].as_str())
+            .collect();
+        assert_eq!(texts, vec!["Top-level non-streamed output."]);
     }
 }
 
