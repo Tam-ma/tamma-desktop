@@ -2185,8 +2185,13 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
             .unwrap_or(stop);
         // A failure stated before a colon, then what the program shows ("The last half hour
         // can never be booked: the page says "…""): that string is the bug as it is now, not
-        // an ask. An imperative or a modal after the colon still asks ("…: show `…`").
-        if reports_the_failure(&text[start..at]) {
+        // an ask. Similarly, bullets under a failure-describing lead-in ("… goes wrong …:") or
+        // diagnostic observation lines ("What we checked: …; the logs show `…`") quote current
+        // symptoms rather than asked outputs unless governed by an asking modal.
+        if reports_the_failure(&text[start..at])
+            || lead.is_some_and(|l| lead_reports_failure(l, &text[start..at]))
+            || is_diagnostic_observation(text, &text[start..at])
+        {
             continue;
         }
         let mut before = lower_words(&text[from..at]);
@@ -2396,6 +2401,54 @@ fn reports_the_failure(head: &str) -> bool {
     let verb = after.iter().position(|w| output_word(w));
     failure.iter().any(|w| FAILURE.contains(&w.as_str()))
         && verb.is_some_and(|v| v > 0 && !after[..v].iter().any(|w| ASKING.contains(&w.as_str())))
+}
+
+/// Whether `lead` introduces a list of bug symptoms ("… goes wrong a few times a week:",
+/// "What breaks:", "Current failures:") and the item's `head` before the quote does not ask
+/// for new output with a modal ("must", "should", "please", "instead").
+fn lead_reports_failure(lead: &str, head: &str) -> bool {
+    const FAILURE_WORDS: &[&str] = &[
+        "wrong", "broken", "breaks", "fails", "failed", "failing", "failure", "failures", "bug",
+        "bugs", "symptoms",
+    ];
+    const ASKING: &[&str] = &[
+        "must", "should", "shall", "will", "needs", "need", "please", "instead",
+    ];
+    let lead_ws = lower_words(lead);
+    if asks_output(&lead_ws, true) || lead_ws.iter().any(|w| ASKING.contains(&w.as_str())) {
+        return false;
+    }
+    if !lead_ws.iter().any(|w| FAILURE_WORDS.contains(&w.as_str())) {
+        return false;
+    }
+    let head_ws = lower_words(head);
+    !head_ws.iter().any(|w| ASKING.contains(&w.as_str()))
+}
+
+/// Whether `text` is a diagnostic observation ("What we checked: …; the logs show `…`") rather
+/// than an output ask, and `head` before the quote does not ask for output with a modal.
+fn is_diagnostic_observation(text: &str, head: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "what we checked:",
+        "we checked:",
+        "what we saw:",
+        "we saw:",
+        "what we observed:",
+        "we observed:",
+        "observed:",
+        "what happened:",
+        "symptoms:",
+        "diagnosis:",
+    ];
+    const ASKING: &[&str] = &[
+        "must", "should", "shall", "will", "needs", "need", "please", "instead",
+    ];
+    let lower = text.trim_start().to_ascii_lowercase();
+    if !PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+    let head_ws = lower_words(head);
+    !head_ws.iter().any(|w| ASKING.contains(&w.as_str()))
 }
 
 /// The byte index of the last ": " in `text` that is outside a quoted string: `"…"`, `“…”`,
@@ -4076,5 +4129,30 @@ mod tests {
         assert!(exact_to_show(&shown, Some(doc))
             .iter()
             .all(|(s, _)| s != "public, max-age=60"));
+    }
+
+    #[test]
+    fn bug_symptom_bullets_and_diagnostic_observations_are_not_exact_to_show() {
+        let msg = concat!(
+            "Since the new offices moved in, the Monday rush goes wrong a few times a week:\n",
+            "- meetings that people cancelled come back an hour later, and then cancelling them again says \"no such booking\" or the slot can't be booked.\n",
+            "- if a room is missing it should say \"Room not found\" instead.\n",
+            "\n",
+            "What we checked: `npm run load` passes on a fresh server; the logs show `store.write.slow` warnings at those times, so we suspected the disk.\n",
+            "Show the utilization CSV header `room_id,room_name,week`.\n",
+        );
+        let ledger = build(&[message("m1", msg)]);
+        let asked: Vec<String> = exact_to_show(&ledger, None)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        for not in ["no such booking", "store.write.slow", "npm run load"] {
+            assert!(!asked.contains(&not.to_owned()), "{not}: {asked:?}");
+        }
+        assert!(asked.contains(&"Room not found".to_owned()), "{asked:?}");
+        assert!(
+            asked.contains(&"room_id,room_name,week".to_owned()),
+            "{asked:?}"
+        );
     }
 }
