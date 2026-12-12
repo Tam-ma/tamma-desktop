@@ -4063,7 +4063,7 @@ mod windows_dacl_and_ps_probe_tests {
 
     #[test]
     fn classifies_volume_default_inherited_au_and_users_vs_truly_open_acls() {
-        // Inherited Authenticated Users Modify (secondary NTFS drive E:\MEYWD\Roaming\npm)
+        // Inherited Authenticated Users Modify (secondary NTFS drive E:\user\Roaming\npm)
         assert_eq!(
             classify_windows_dacl_records(&[ace("S-1-5-11", true, false, true, true, false)]),
             WindowsDaclClass::InheritedVolumeCandidate {
@@ -4109,7 +4109,7 @@ mod windows_dacl_and_ps_probe_tests {
 
     #[test]
     fn ancestors_distinguish_volume_root_default_from_intermediate_explicit_share() {
-        // E:\MEYWD\Roaming\npm -> ancestors: [E:\MEYWD\Roaming, E:\MEYWD, E:\]
+        // E:\user\Roaming\npm -> ancestors: [E:\user\Roaming, E:\user, E:\]
         let volume_chain = vec![
             vec![ace("S-1-5-11", true, false, true, true, false)],
             vec![ace("S-1-5-11", true, false, true, true, false)],
@@ -4162,7 +4162,7 @@ mod windows_dacl_and_ps_probe_tests {
         let multishell = if cfg!(windows) {
             r"C:\Users\dev\AppData\Local\fnm_multishells\123_456"
         } else {
-            "/Users/dev/fnm_multishells/123_456"
+            "/opt/dev/fnm_multishells/123_456"
         };
         for bad in [
             format!("{PS_FNM_BEGIN}{multishell}{PS_FNM_END}"),
