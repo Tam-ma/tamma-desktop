@@ -103,6 +103,24 @@ async fn wait_for(svc: &BrainService, login: &Value, want: &str) -> Value {
     }
 }
 
+/// Waits until the client itself has rotated and stored the retried sign-in: the login is
+/// pending again and carries the denial `reason`. Waiting on the mock's request count instead
+/// races the client, which only stores the new pending view after the start response returns.
+async fn wait_for_retried(svc: &BrainService, login: &Value, reason: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let v = svc.login_status(id(login)).unwrap();
+        if v["status"] == "pending" && v["reason"] == reason {
+            return v;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected automatic retry after {reason}; status={v}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn run_params() -> RunStartParams {
     serde_json::from_value(json!({
         "workflow_id": "feature.v1",
@@ -537,22 +555,8 @@ async fn revoked_device_poll_rotates_and_retries_sign_in_once_without_looping() 
     assert!(r.auth.approve_latest());
 
     // The poll receives {status:"denied", reason:"device_revoked"}; client rotates and retries ONCE.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if r.auth.count(auth_paths::DEVICE_START) >= 2 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "expected automatic retry after device_revoked; status={}",
-            r.svc.login_status(id(&login)).unwrap()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    let pending = r.svc.login_status(id(&login)).unwrap();
-    assert_eq!(pending["status"], "pending", "{pending}");
-    assert_eq!(pending["reason"], "device_revoked", "{pending}");
+    let pending = wait_for_retried(&r.svc, &login, "device_revoked").await;
+    assert_eq!(r.auth.count(auth_paths::DEVICE_START), 2);
     assert_ne!(pending["user_code"].as_str().unwrap(), first_code);
 
     let rotated_id = r.svc.status().unwrap()["device_id"]
@@ -578,14 +582,8 @@ async fn revoked_device_poll_rotates_and_retries_sign_in_once_without_looping() 
     let login2 = r.svc.login_start(start(None)).await.unwrap();
     assert!(r.auth.deny_latest_with_reason("device_key_conflict"));
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if r.auth.count(auth_paths::DEVICE_START) >= starts_before + 2 {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_retried(&r.svc, &login2, "device_key_conflict").await;
+    assert_eq!(r.auth.count(auth_paths::DEVICE_START), starts_before + 2);
     assert!(r.auth.deny_latest_with_reason("device_key_conflict"));
     let denied = wait_for(&r.svc, &login2, "denied").await;
     assert_eq!(denied["reason"], "device_key_conflict", "{denied}");
