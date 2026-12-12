@@ -121,6 +121,9 @@ pub struct Answer {
 /// Everything a stage reads (local data; never sent anywhere but the model turn).
 #[derive(Debug, Clone, Default)]
 pub struct StageInputs {
+    /// Issue identity for the work item (from the parent work workflow when present; falls back
+    /// to `"local"` in `[work_item]` so the writer never stalls on a missing `issueId`).
+    pub issue_id: Option<String>,
     pub request: String,
     pub clarified: Option<String>,
     /// Open points from the last assessment or incorporation.
@@ -354,7 +357,14 @@ const DATA_MAX: usize = 64 * 1024;
 
 pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> String {
     let requirement = inp.clarified.as_deref().unwrap_or(&inp.request);
+    let issue_id = inp
+        .issue_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
     let mut work_item = json!({
+        "issueId": issue_id,
         "kind": if inp.is_bug { "bug" } else { "request" },
         "requirement": requirement,
     });
@@ -438,7 +448,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             }
             change_context(&mut findings);
             contract.push_str(&format!(
-                "Score the requirement below. Reply with one JSON object: \"score\" and \"confidence\" (each a decimal from 0.0 to 1.0), \"rationale\" (not empty) and \"ambiguities\" (a list, empty when there are none; each entry has \"type\" as the guidance says, \"description\" (what is unclear), \"severity\" (\"low\", \"medium\" or \"high\") and \"recommendation\" (the question to ask or the decision to make that resolves it)). Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. Add \"causeUnknown\": true only for a bug that nothing in the report lets an engineer reproduce or locate: it happens now and then, it has no steps, inputs or expected result, or the report says nobody can make it happen. A bug the report gives steps, inputs or an expected result for is not one, even when the report does not say which code is wrong: test-first coding reproduces it with a failing test. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}. Give each ambiguity a severity: low only when every reasonable reading leads to the same tested behaviour; medium or high when the answer changes what is built or what the acceptance criteria would test. Tamma asks the person about every medium or high ambiguity, whatever the score.\n"
+                "Score the requirement below. Reply with one JSON object: \"score\" and \"confidence\" (each a decimal from 0.0 to 1.0), \"rationale\" (not empty; 1–2 short sentences) and \"ambiguities\" (a list, empty when there are none; at most 5 genuine ambiguities; each entry has \"type\" as the guidance says, \"description\" (what is unclear, one concise phrase), \"severity\" (\"low\", \"medium\" or \"high\") and \"recommendation\" (the question to ask or the decision to make that resolves it, one concise phrase)). Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. Add \"causeUnknown\": true only for a bug that nothing in the report lets an engineer reproduce or locate: it happens now and then, it has no steps, inputs or expected result, or the report says nobody can make it happen. A bug the report gives steps, inputs or an expected result for is not one, even when the report does not say which code is wrong: test-first coding reproduces it with a failing test. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}. Give each ambiguity a severity: low only when every reasonable reading leads to the same tested behaviour; medium or high when the answer changes what is built or what the acceptance criteria would test. Tamma asks the person about every medium or high ambiguity, whatever the score.\n"
             ));
         }
         policy::ASK => {
@@ -454,7 +464,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 findings.push_str(&asked_with_answers());
             }
             contract.push_str(&format!(
-                "Ask only what changes the work, in plain words, one thing per question. Reply with one JSON object: {{\"phase\": \"questions\", \"questions\": [{{\"text\": \"the question\", \"options\": [\"a short suggested answer\"]}}]}}, with 1 to {MAX_QUESTIONS} questions and up to {} suggested answers each.\n",
+                "Ask only what changes the work, in plain words, one thing per question (one short phrase per question and option). Reply with one JSON object: {{\"phase\": \"questions\", \"questions\": [{{\"text\": \"the question\", \"options\": [\"a short suggested answer\"]}}]}}, with 1 to {MAX_QUESTIONS} questions and up to {} suggested answers each.\n",
                 MAX_OPTIONS - 1
             ));
         }
@@ -464,7 +474,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             if inp.is_change {
                 change_context(&mut findings);
             }
-            contract.push_str("Reply with one JSON object: {\"phase\": \"resolution\", \"clarifiedRequirement\": \"the whole requirement with the answers folded in\", \"remainingAmbiguities\": [\"a point still unclear\"], \"resolved\": true | false}. List in remainingAmbiguities only real new questions the answers opened that change how the work is done; a question already asked is never one.\n");
+            contract.push_str("Reply with one JSON object: {\"phase\": \"resolution\", \"clarifiedRequirement\": \"a concise 2–5 bullet summary of the requirement with the answers folded in, preserving every rule and exact string without padding\", \"remainingAmbiguities\": [\"a point still unclear\"], \"resolved\": true | false}. List in remainingAmbiguities only real new questions the answers opened that change how the work is done; a question already asked is never one.\n");
         }
         policy::WRITE => {
             let qa = asked_with_answers();
@@ -508,10 +518,10 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     crate::inputs::fenced("tamma-retry-note", note, DATA_MAX)
                 ));
             }
-            contract.push_str("Give every criterion \"asks\": the ids (ASK-n) of the asked items it delivers (an empty list when the work item gives no asked items). Every asked item that is not dropped is listed by at least one criterion. Never put an asked item, or part of one, in outOfScope: only the person drops an asked item.\n");
-            contract.push_str("Reply with one JSON object: \"issueId\" (the issue identity given in the work item) and \"criteria\": a list of at least one criterion, each with a unique \"id\" (\"AC-1\", \"AC-2\", …), \"form\" (\"given-when-then\" or \"checklist\"), and \"verifiable\": true; a given-when-then criterion has non-empty \"given\", \"when\" and \"then\", and a checklist criterion has a non-empty \"statement\" (a criterion missing them is dropped). Add \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope) and \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none) and \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none).\n");
+            contract.push_str("Give every criterion \"asks\": the ids (ASK-n) of the asked items it delivers (an empty list when the work item gives no asked items). Every asked item that is not dropped is listed by at least one criterion. Group related ASK-n items into cohesive, non-overlapping criteria (one criterion per distinct behaviour listing all ASK-n ids it covers, typically 5–8 criteria unless the work genuinely has more distinct behaviours) rather than splitting into one criterion per sentence. Never put an asked item, or part of one, in outOfScope: only the person drops an asked item.\n");
+            contract.push_str("Reply with one JSON object: \"issueId\" (the issue identity given in the work item, or \"local\" when none is given) and \"criteria\": a list of at least one criterion, each with a unique \"id\" (\"AC-1\", \"AC-2\", …), \"form\" (\"given-when-then\" or \"checklist\"), and \"verifiable\": true; a given-when-then criterion has non-empty \"given\", \"when\" and \"then\", and a checklist criterion has a non-empty \"statement\" (a criterion missing them is dropped). Add \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope) and \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none) and \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none).\n");
             contract.push_str(&format!(
-                "Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
+                "Use the compact \"checklist\" form (a single concise 1-sentence \"statement\" per criterion — do not emit multi-field given-when-then blocks) and write 5–8 cohesive criteria covering all ASK-n ids unless the work genuinely has more distinct behaviours. Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
                 MAX_DOCUMENT_BYTES / 1024
             ));
         }
@@ -524,7 +534,11 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
         "Follow the repository's own conventions (AGENTS.md, CLAUDE.md and existing code).",
     ));
     contract.push_str("Reply with only the JSON object.\n");
-    contract.push_str(STOP_RULE);
+    if stage == policy::WRITE {
+        contract.push_str("If any point can only be settled by the person and has not been answered yet, still reply with the JSON requirements object and list that question in \"openPoints\" (do not reply with {\"needsPerson\": ...}).\n");
+    } else {
+        contract.push_str(STOP_RULE);
+    }
     crate::role_prompts::compose(role_prompt, contract)
 }
 
@@ -614,7 +628,15 @@ pub fn read_reply(stage: &str, inp: &StageInputs, reply: Result<String, PortErro
         policy::ASK => read_ask(inp, &body, stop),
         policy::INCORPORATE => read_incorporate(inp, &body, stop),
         policy::WRITE => match stop {
-            Some(_) => StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision)),
+            Some(question) => {
+                let mut out =
+                    StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+                out.retry_note = Some(format!(
+                    "you replied with needsPerson (\"{}\"). At the write stage, reply with the requirements JSON object (\"issueId\", \"criteria\", \"summary\", \"outOfScope\", \"assumptions\", \"openPoints\") and list any question only the person can settle in \"openPoints\" instead.",
+                    clip(&question, 300)
+                ));
+                out
+            }
             None => read_write(inp, &body),
         },
         _ => StageOutput::failed(),
@@ -1563,5 +1585,50 @@ mod open_point_regression {
             }),
         );
         assert_eq!(open_points(&output.document.unwrap()), questions);
+    }
+
+    #[test]
+    fn write_prompt_always_supplies_issue_id_and_routes_needs_person_with_retry_note() {
+        let default_prompt = prompt(policy::WRITE, None, &StageInputs::default());
+        assert!(
+            default_prompt.contains("\"issueId\":\"local\""),
+            "{default_prompt}"
+        );
+        assert!(
+            !default_prompt.contains("reply with only {\"needsPerson\""),
+            "{default_prompt}"
+        );
+        assert!(default_prompt.contains("openPoints"), "{default_prompt}");
+
+        let explicit = prompt(
+            policy::WRITE,
+            None,
+            &StageInputs {
+                issue_id: Some("local-123".into()),
+                ..Default::default()
+            },
+        );
+        assert!(explicit.contains("\"issueId\":\"local-123\""), "{explicit}");
+
+        let retry = read_reply(
+            policy::WRITE,
+            &StageInputs::default(),
+            Ok(r#"{"needsPerson":"What issue ID should I use?"}"#.into()),
+        );
+        assert_eq!(retry.receipt.status, ReceiptStatus::NeedsRevision);
+        let note = retry
+            .retry_note
+            .expect("write needsPerson must explain how to recover");
+        assert!(note.contains("openPoints"), "{note}");
+        assert!(note.contains("What issue ID should I use?"), "{note}");
+    }
+
+    #[test]
+    fn write_prompt_guides_grouping_related_asks_into_cohesive_criteria() {
+        let rendered = prompt(policy::WRITE, None, &StageInputs::default());
+        assert!(
+            rendered.contains("Group related ASK-n items into cohesive, non-overlapping criteria"),
+            "WRITE prompt should guide grouping related ASK-n items:\n{rendered}"
+        );
     }
 }
