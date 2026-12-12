@@ -2270,7 +2270,8 @@ fn before_listed(head: &str) -> &str {
         let Some(open) = listed.rfind(QUOTES) else {
             return h;
         };
-        h = &listed[..=open];
+        let open_end = open + listed[open..].chars().next().map_or(0, char::len_utf8);
+        h = &listed[..open_end];
         if h.is_empty() {
             return h;
         }
@@ -4076,5 +4077,30 @@ mod tests {
         assert!(exact_to_show(&shown, Some(doc))
             .iter()
             .all(|(s, _)| s != "public, max-age=60"));
+    }
+
+    #[test]
+    fn before_listed_handles_multibyte_curly_quotes_without_panicking() {
+        assert_eq!(before_listed("Show “this one” or “"), "Show “");
+        assert_eq!(before_listed("Show ‘alpha’, ‘beta’ and ‘"), "Show ‘");
+        let ledger = build(&[message(
+            "m1",
+            "Show “this one” or “this and following” when moving a recurring meeting.",
+        )]);
+        let shown: Vec<String> = exact_to_show(&ledger, None)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(shown.contains(&"this one".to_owned()), "{shown:?}");
+        assert!(
+            shown.contains(&"this and following".to_owned()),
+            "{shown:?}"
+        );
+        // Also ensure example-list stripping works with curly quotes without panicking.
+        let example_ledger = build(&[message(
+            "m2",
+            "Show a currency (for example “JPY” or “eur”) in the picker.",
+        )]);
+        assert!(exact_to_show(&example_ledger, None).is_empty());
     }
 }
