@@ -7,7 +7,7 @@
 //! tab and origin and revoke it on any change. Mutating operations commit an admission event
 //! before the backend is touched.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,8 @@ pub struct BrowserCounts {
 pub struct BrowserBroker {
     profiles: Arc<ProfileRegistry>,
     backends: BTreeMap<BackendKind, Arc<dyn BrowserBackend>>,
+    /// Kinds a real backend was given for; every other kind holds an unattached stand-in.
+    registered: BTreeSet<BackendKind>,
     auditor: Auditor,
     state: Mutex<BrokerState>,
 }
@@ -174,12 +176,15 @@ impl BrowserBroker {
         for kind in BackendKind::ALL {
             map.insert(kind, Arc::new(UnattachedBackend::new(kind)));
         }
+        let mut registered = BTreeSet::new();
         for b in backends {
+            registered.insert(b.kind());
             map.insert(b.kind(), b);
         }
         BrowserBroker {
             profiles,
             backends: map,
+            registered,
             auditor,
             state: Mutex::new(BrokerState::default()),
         }
@@ -200,6 +205,12 @@ impl BrowserBroker {
     /// Capability discovery for every backend.
     pub fn capabilities(&self) -> Vec<BackendCapabilities> {
         self.backends.values().map(|b| b.capabilities()).collect()
+    }
+
+    /// Whether a real backend was given for `kind`, available or not. A kind nobody gave a
+    /// backend for answers with an unattached stand-in instead.
+    pub fn has_backend(&self, kind: BackendKind) -> bool {
+        self.registered.contains(&kind)
     }
 
     /// Capabilities of one specific backend kind.

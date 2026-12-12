@@ -535,6 +535,25 @@ fn generic_agent_rpc_cannot_open_headless_chromium_without_governance() {
     assert_eq!(err.code, codes::CONSENT_REQUIRED);
 }
 
+#[test]
+fn only_backends_given_to_the_runtime_count_as_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(0);
+    let headless = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    let rt = runtime(dir.path(), &clock, std::slice::from_ref(&headless));
+    assert!(rt.browser.has_backend(BackendKind::HeadlessChromium));
+    assert!(!rt.browser.has_backend(BackendKind::WryChild));
+
+    let bare = runtime(&dir.path().join("bare"), &clock, &[]);
+    for kind in BackendKind::ALL {
+        assert!(!bare.browser.has_backend(kind), "{kind:?}");
+        assert!(
+            !bare.browser.backend_capabilities(kind).available,
+            "{kind:?}"
+        );
+    }
+}
+
 #[path = "browser/session_artifacts.rs"]
 mod session_artifacts;
 
