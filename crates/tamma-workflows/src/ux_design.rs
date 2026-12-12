@@ -805,7 +805,7 @@ pub(crate) fn work_brief_context(cwd: Option<&Path>) -> Option<Vec<String>> {
         return None;
     }
     Some(vec![
-        format!("When the work brief needs its `ux` part, write it to these rules:\n{PROMPT}"),
+        format!("When the work brief needs its `ux` part, write it to these rules (keep every `ux` field ultra-concise — one short phrase per token, layout, copy, state, flow, and checkableItem, targeting ~2–3 KiB for `ux`):\n{PROMPT}"),
         project_context(Some(root)),
     ])
 }
