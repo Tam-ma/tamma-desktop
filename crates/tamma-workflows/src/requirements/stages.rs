@@ -503,6 +503,8 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     findings.push_str("Open points the person has not settled. Do not settle them: list each under openPoints, in words the person can answer. Tamma asks the person before any planning.\n");
                 }
                 open_points(&mut findings);
+            } else if !inp.assumed {
+                findings.push_str("Assessment found no blocking open points remaining: leave \"openPoints\" empty ([]) unless a genuine contradiction prevents writing criteria, and state any minor edge-case defaults concretely under \"assumptions\" (never invent new low-impact questions in \"openPoints\").\n");
             }
             if change.is_some() {
                 findings.push_str("Rewrite the document with the change applied; keep everything the change does not touch.\n");
@@ -1629,6 +1631,28 @@ mod open_point_regression {
         assert!(
             rendered.contains("Group related ASK-n items into cohesive, non-overlapping criteria"),
             "WRITE prompt should guide grouping related ASK-n items:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn write_prompt_keeps_open_points_empty_when_assessment_settled_all_questions() {
+        let settled = prompt(policy::WRITE, None, &StageInputs::default());
+        assert!(
+            settled.contains("Assessment found no blocking open points remaining"),
+            "{settled}"
+        );
+        let with_seeds = prompt(
+            policy::WRITE,
+            None,
+            &StageInputs {
+                seeds: vec!["Which timezone?".into()],
+                assumed: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !with_seeds.contains("Assessment found no blocking open points remaining"),
+            "{with_seeds}"
         );
     }
 }
