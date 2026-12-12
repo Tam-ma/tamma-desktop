@@ -477,12 +477,7 @@ fn map_list(ask: &Ask<'_>, list: &ActionList, listings_covered: bool) -> Result<
                         .ok_or_else(|| "a path the engine cannot read".to_owned())?,
                     (true, None) => Vec::new(),
                 };
-                if let Some(held) = first_held_write(ask, &probes) {
-                    targets.push(held);
-                } else if let Some(probe) = probes.first() {
-                    let write = fixed_path_call(&[ActionVerb::Write], probe);
-                    targets.push(classify_target(ask, true, "path", path, &write));
-                }
+                targets.extend(write_target(ask, path, &probes));
             }
             for host in &named.hosts {
                 let Some(call) = host_call(host, sends(&entry.verb, &entry.where_)) else {
@@ -1465,13 +1460,24 @@ fn fixed_path_call(verbs: &[ActionVerb], path: &str) -> Synthetic {
     }
 }
 
-/// The first of `probes` (paths a write would touch) the rules would not run as an edit, as a
-/// target: a glob stands for every file it reaches, and one protected file among them holds it.
-fn first_held_write(ask: &Ask<'_>, probes: &[String]) -> Option<JudgedTarget> {
-    probes.iter().find_map(|probe| {
+/// What the rules make of a write to `path`, from the `probes` (paths that write would touch):
+/// the first probe the rules would not run as an edit, as a target (a glob stands for every file
+/// it reaches, and one protected file among them holds it), or, when none is held, the first
+/// probe's classing, named by `path`. Each probe is classed once: the record keeps the classing
+/// already made, not a second look at the same call.
+fn write_target(ask: &Ask<'_>, path: &str, probes: &[String]) -> Option<JudgedTarget> {
+    let mut first = None;
+    for probe in probes {
         let write = fixed_path_call(&[ActionVerb::Write], probe);
         let target = classify_target(ask, true, "path", probe, &write);
-        (!target.allowed).then_some(target)
+        if !target.allowed {
+            return Some(target);
+        }
+        first.get_or_insert(target);
+    }
+    first.map(|target| JudgedTarget {
+        target: shown(path),
+        ..target
     })
 }
 
@@ -1543,14 +1549,17 @@ fn classify_target(
     let audit = ask.policy.decide(&call.tool_name, &call.input, editing);
     JudgedTarget {
         kind: kind.to_owned(),
-        target: tamma_core::redact::strip_control_and_bidi(&tamma_core::redact::redact(
-            target.trim(),
-        )),
+        target: shown(target),
         allowed: audit.outcome == DecisionOutcome::Proceed
             && audit.choice == Some(ChoiceId::allow_once()),
         action: audit.action_id,
         level: audit.level,
     }
+}
+
+/// A path or host as the record shows it: redacted, with no control or direction characters.
+fn shown(target: &str) -> String {
+    tamma_core::redact::strip_control_and_bidi(&tamma_core::redact::redact(target.trim()))
 }
 
 /// The model's action id, when it is safe to record: a plain id, or "an action".

@@ -1169,6 +1169,34 @@ const LEAVES_OUT: &[&str] = &[
     "deferred",
 ];
 
+/// Whether "unsupported" at this place describes input the program refuses ("rejects an
+/// unsupported currency with 400"), not something left out: the word is followed by the
+/// thing it describes and no list ("unsupported features: …" still leaves them out). Tabby
+/// i29n: a test spec case "rejects USD with non-empty rate and unsupported currencies
+/// (ASK-10, ASK-11, ASK-17, ASK-31)" sent the brief back for dropping those four items.
+fn names_what_is_refused(after: &str, phrase: &str) -> bool {
+    if phrase != "unsupported" {
+        return false;
+    }
+    let starts_word =
+        after.starts_with(' ') && after.trim_start().starts_with(|c: char| c.is_alphabetic());
+    starts_word && list_after(after).is_none()
+}
+
+/// The list a left-out phrase heads: what follows a colon that comes right after the phrase
+/// ("Not supported: A, B", "Out of scope, per the approved requirements: A"), within five
+/// words. A colon further on
+/// starts something else: "… unsupported currency … Decisions settled here: (1) …" is not a
+/// list of what is left out.
+fn list_after(after: &str) -> Option<&str> {
+    let (lead, list) = after.split_once(':')?;
+    let words = lead
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .count();
+    (words <= 5 && !lead.contains(['(', ')', '.', ';'])).then_some(list)
+}
+
 /// The sentences of `text`, with a paragraph's wrapped lines joined first (a list item, a
 /// heading, a table row or a blank line starts a new paragraph).
 fn prose_sentences(text: &str) -> Vec<String> {
@@ -1228,7 +1256,8 @@ fn left_out_clauses(text: &str) -> Vec<String> {
         let lower = sentence.to_lowercase();
         let Some((at, phrase)) = LEAVES_OUT
             .iter()
-            .filter_map(|p| lower.find(p).map(|at| (at, *p)))
+            .flat_map(|p| lower.match_indices(p).map(|(at, _)| (at, *p)))
+            .filter(|(at, p)| !names_what_is_refused(&lower[at + p.len()..], p))
             .min_by_key(|(at, _)| *at)
         else {
             continue;
@@ -1245,7 +1274,7 @@ fn left_out_clauses(text: &str) -> Vec<String> {
         }
         let before = &sentence[..at];
         let after = &sentence[at + phrase.len()..];
-        if let Some((_, list)) = after.split_once(':') {
+        if let Some(list) = list_after(after) {
             out.extend(
                 list.split([',', ';'])
                     .flat_map(|p| p.split(" and "))
@@ -1297,11 +1326,17 @@ fn about(clause: &str, item: &Item) -> Option<(bool, usize, usize)> {
     }
     // "Currencies other than USD, EUR and GBP" leaves out everything except what it names,
     // so the words after "other than" are what is kept, not what it is about.
-    let clause = without_kept(&clause);
-    let c = terms(&clause);
+    let kept = without_kept(&clause);
+    // What is left after the kept part is cut is a broad kind ("editing expense fields" from
+    // "Editing expense fields other than rate"): it is about an item only when it says most
+    // of the item. Tabby i29n: that clause sent the requirements back for dropping "`POST
+    // /api/groups/:id/expenses` takes two optional fields" over the words "expense fields".
+    let broad = kept != clause;
+    let c = terms(&kept);
     let own = terms(&item.quote);
     let shared = c.intersection(&own).count();
-    (shared >= 2 && shared * 5 >= c.len() * 3).then(|| (false, shared, shared * 1000 / own.len()))
+    (shared >= 2 && shared * 5 >= c.len() * 3 && (!broad || shared * 2 >= own.len()))
+        .then(|| (false, shared, shared * 1000 / own.len()))
 }
 
 /// Words that introduce what a left-out clause keeps: "anything other than X", "all
@@ -2154,12 +2189,19 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         if reports_the_failure(&text[start..at]) {
             continue;
         }
+        // Commands (`npm run settle`) and HTTP routes (`PATCH /api/groups/:id/expenses/:expenseId`)
+        // are invocations / endpoints rather than program output (see `exact_to_show`'s contract):
+        // do not inherit an output verb from an earlier clause, require a definite output verb
+        // (not `maybe_output` like "writes"/"puts") when governed from before, and require passive
+        // phrasing (`\`npm test\` is shown`) when governed from after.
+        let invocation_or_route = is_command(exact) || is_http_route(exact);
         let mut before = lower_words(&text[from..at]);
         // A clause that starts with the string ("…, `B` and `C`") reads on from the clause
         // before it: the words that govern that one govern this one.
-        if before
-            .iter()
-            .all(|w| matches!(w.as_str(), "or" | "and" | "the" | "a" | "an"))
+        if !invocation_or_route
+            && before
+                .iter()
+                .all(|w| matches!(w.as_str(), "or" | "and" | "the" | "a" | "an"))
         {
             let prev = turns
                 .iter()
@@ -2173,13 +2215,14 @@ fn asks_to_show(lead: Option<&str>, text: &str, exact: &str) -> bool {
         // the string: after it, "log" in "their `deploy:local` log" names a thing. An output
         // word after the string that the string does ("`npm run calc` must keep showing the
         // same value") shows something else: the string is what shows it, not what is shown.
-        // A command the person runs ("every line `npm run calc` prints") is what prints, not
-        // what is printed, unless the output word after it is passive ("`npm test` is shown").
+        // A command the person runs ("every line `npm run calc` prints") or an HTTP route
+        // ("`PATCH /api/...` returns 200") is what acts, not what is printed, unless the output
+        // word after it is passive ("`npm test` is shown").
         let after = lower_words(&text[end..to]);
-        if asks_output(&before, true)
+        if asks_output(&before, !invocation_or_route)
             || (asks_output(&after, false)
                 && !shows_another(&after)
-                && (!is_command(exact) || output_is_passive(&after)))
+                && (!invocation_or_route || output_is_passive(&after)))
         {
             return true;
         }
@@ -2196,6 +2239,20 @@ fn is_command(exact: &str) -> bool {
     ];
     let mut words = exact.split_whitespace();
     words.next().is_some_and(|w| RUNNERS.contains(&w)) && words.next().is_some()
+}
+
+/// Whether `exact` is an HTTP method + path route (`POST /api/groups/:id/expenses`,
+/// `PATCH /api/groups/:id/expenses/:expenseId`), not a display string.
+fn is_http_route(exact: &str) -> bool {
+    const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+    let mut parts = exact.split_whitespace();
+    let Some(method) = parts.next() else {
+        return false;
+    };
+    let Some(path) = parts.next() else {
+        return false;
+    };
+    METHODS.contains(&method) && path.starts_with('/') && parts.next().is_none()
 }
 
 /// Whether the first output word in `after` is passive ("is shown", "gets printed").
@@ -3062,6 +3119,53 @@ mod tests {
         let wrong = exact_changes(&given, "Row text: '€50.00→$54.25'", true);
         assert_eq!(wrong.len(), 1);
         assert_eq!(wrong[0].1, "ASK-6");
+    }
+
+    #[test]
+    fn a_refused_unsupported_input_and_a_far_colon_leave_nothing_out() {
+        // tabby-currency, local run i29n: the brief was sent back for twelve asked items it
+        // only cited, after "unsupported currencies" (input the program refuses) and a colon
+        // far after "unsupported" ("Decisions settled here: (1) …").
+        let l = build(&[message(
+            "m1",
+            "## Goals\n- `POST /api/groups/:id/expenses` takes two optional fields:\n- `currency`: `\"USD\"`, `\"EUR\"` or `\"GBP\"`. The default is `\"USD\"`.\n- `400` for an invalid rate or a USD expense;\n- `404` for an unknown group or expense.\n",
+        )]);
+        let ids: Vec<String> = l.live().iter().map(|i| i.id.clone()).collect();
+        assert_eq!(ids.len(), 4, "{ids:?}");
+        let cited = ids.join(", ");
+        let refused = format!(
+            "AC-2 POST /api/groups/:id/expenses rejects USD with non-empty rate and unsupported currencies ({cited})."
+        );
+        assert!(contradictions(&l, &refused, &[]).is_empty());
+        let far = format!(
+            "Live rates are not supported, and the architecture decisions settled here: (1) 400 invalid rate or USD expense, 404 unknown group or expense; (2) {cited}."
+        );
+        assert!(contradictions(&l, &far, &[]).is_empty());
+        // A list right after the phrase, or "unsupported" said of the items, still counts.
+        let listed = "Unsupported for now: the GBP currency choice.";
+        assert_eq!(contradictions(&l, listed, &[]).len(), 1);
+        let said = format!("The currency field is unsupported ({}).", ids[1]);
+        assert_eq!(contradictions(&l, &said, &[]).len(), 1);
+    }
+
+    #[test]
+    fn a_broad_kind_left_after_the_kept_part_is_not_an_item_it_shares_two_words_with() {
+        // tabby-currency, local run i29n: "Editing expense fields other than rate" was taken
+        // as leaving out "`POST …/expenses` takes two optional fields" (words "expense fields").
+        let l = build(&[message(
+            "m1",
+            "## Goals\n- `POST /api/groups/:id/expenses` takes two optional fields:\n",
+        )]);
+        let scope = vec![
+            "Editing expense fields other than rate (such as description, amount, paidBy, currency, or split) via PATCH.".to_owned(),
+        ];
+        assert!(contradictions(&l, "", &scope).is_empty());
+        // The same kind of clause still leaves out an item it says most of.
+        let l = build(&[message(
+            "m1",
+            "## Goals\n- Expense fields can be edited after saving.\n",
+        )]);
+        assert_eq!(contradictions(&l, "", &scope).len(), 1);
     }
 
     #[test]
@@ -3994,5 +4098,42 @@ mod tests {
         assert!(exact_to_show(&shown, Some(doc))
             .iter()
             .all(|(s, _)| s != "public, max-age=60"));
+    }
+
+    #[test]
+    fn commands_and_http_routes_are_not_exact_to_show_unless_passive_or_verbatim() {
+        let doc = concat!(
+            "# Requirements\n\n## Acceptance criteria\n",
+            "- AC-5: Expense rows display '€50.00 → $54.25' and '£50.00 → $54.25', and 'npm run settle' prints matching US-dollar balances and settle-up. [asks ASK-1]\n",
+            "- AC-6: 'PATCH /api/groups/:id/expenses/:expenseId' returns 200 with the updated expense or 400 and shows an error on an invalid rate, and SPEC.md writes 'POST /api/groups/:id/expenses' and 'npm run deploy:local'. [asks ASK-1]\n",
+            "- AC-7: The help banner ensures '`npm test`' is shown and prints 'Saved!' verbatim. [asks ASK-1]\n",
+        );
+        let ledger = build(&[]);
+        let asked: Vec<String> = exact_to_show(&ledger, Some(doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(asked.contains(&"€50.00 → $54.25".to_owned()), "{asked:?}");
+        assert!(asked.contains(&"£50.00 → $54.25".to_owned()), "{asked:?}");
+        assert!(asked.contains(&"Saved!".to_owned()), "{asked:?}");
+        for not in [
+            "npm run settle",
+            "npm run deploy:local",
+            "PATCH /api/groups/:id/expenses/:expenseId",
+            "POST /api/groups/:id/expenses",
+        ] {
+            assert!(!asked.contains(&not.to_owned()), "{not}: {asked:?}");
+        }
+        assert!(is_http_route("PATCH /api/groups/:id/expenses/:expenseId"));
+        assert!(is_http_route("GET /health"));
+        assert!(!is_http_route("GET /health 200 OK"));
+        assert!(!is_http_route("POST something"));
+        // Passive output phrasing for a command still counts.
+        let passive_doc = "# Requirements\n\n## Acceptance criteria\n- AC-1: `npm test` is shown in the help dialog. [asks ASK-1]\n";
+        let passive: Vec<String> = exact_to_show(&ledger, Some(passive_doc))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(passive, ["npm test"]);
     }
 }
