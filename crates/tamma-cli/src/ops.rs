@@ -11,9 +11,9 @@ use serde_json::{json, Value};
 use tamma_core::CommandId;
 
 use crate::cli::{
-    AccountsAction, AiAction, AiDeviceAction, AiRunAction, ConfigAction, CostArgs, DevicesAction,
-    ImportArgs, LawhAction, PairArgs, QuotasArgs, RespondOption, RunArgs, StopArgs, StorageAction,
-    StorageArgs, ThreadsAction,
+    AccountsAction, AiAction, AiDeviceAction, AiRunAction, ConfigAction, ContextAction, CostArgs,
+    DevicesAction, ImportArgs, LawhAction, PairArgs, QuotasArgs, RespondOption, RunArgs, StopArgs,
+    StorageAction, StorageArgs, ThreadsAction,
 };
 use crate::commands::{Ctx, Outcome};
 use crate::exit::{CliError, Exit};
@@ -1912,6 +1912,115 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                 Ok(Outcome::ok("ai.run.events", v, human))
             }
         },
+    }
+}
+
+pub async fn context(ctx: &Ctx, action: &ContextAction) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    match action {
+        ContextAction::Search {
+            query,
+            project,
+            all_projects,
+            limit,
+        } => {
+            let v = s
+                .client
+                .call(
+                    "context.search",
+                    json!({
+                        "project_id": if *all_projects { Value::Null } else { json!(project) },
+                        "query": query,
+                        "all_projects": all_projects,
+                        "limit": limit,
+                    }),
+                )
+                .await?;
+            let hits = v["hits"].as_array().cloned().unwrap_or_default();
+            let human = if hits.is_empty() {
+                format!("No context matches for \"{query}\".")
+            } else {
+                hits.iter()
+                    .map(|h| {
+                        let proj = h["project_id"].as_str().unwrap_or("-");
+                        let thread = h["thread_key"].as_str().unwrap_or("-");
+                        let prov = h["provider_instance_id"].as_str().unwrap_or("");
+                        let model = h["model"].as_str().unwrap_or("");
+                        let who = match (prov.is_empty(), model.is_empty()) {
+                            (false, false) => format!(" [{prov}/{model}]"),
+                            (false, true) => format!(" [{prov}]"),
+                            _ => String::new(),
+                        };
+                        let snip = h["snippet"].as_str().unwrap_or("");
+                        format!("- {proj} · {thread}{who}: {snip}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok(Outcome::ok("context.search", v, human))
+        }
+        ContextAction::Recall {
+            project,
+            thread,
+            no_parent,
+        } => {
+            let v = s
+                .client
+                .call(
+                    "context.recall",
+                    json!({
+                        "project_id": project,
+                        "thread_key": thread,
+                        "include_parent": !no_parent,
+                        "format": "markdown",
+                    }),
+                )
+                .await?;
+            let human = v["markdown"]
+                .as_str()
+                .unwrap_or("No stored context found.")
+                .to_owned();
+            Ok(Outcome::ok("context.recall", v, human))
+        }
+        ContextAction::Reindex { project } => {
+            let v = s
+                .client
+                .call("context.reindex", json!({ "project_id": project }))
+                .await?;
+            let projects = v["projects"].as_u64().unwrap_or(0);
+            let records = v["records_indexed"].as_u64().unwrap_or(0);
+            Ok(Outcome::ok(
+                "context.reindex",
+                v,
+                format!("Reindexed {records} record(s) across {projects} project(s)."),
+            ))
+        }
+        ContextAction::Threads { project, limit } => {
+            let v = s
+                .client
+                .call(
+                    "context.threads",
+                    json!({ "project_id": project, "limit": limit }),
+                )
+                .await?;
+            let threads = v["threads"].as_array().cloned().unwrap_or_default();
+            let human = if threads.is_empty() {
+                format!("No context threads recorded for project `{project}`.")
+            } else {
+                threads
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "- {} ({} records)",
+                            t["thread_key"].as_str().unwrap_or("-"),
+                            t["record_count"].as_u64().unwrap_or(0)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok(Outcome::ok("context.threads", v, human))
+        }
     }
 }
 

@@ -202,6 +202,20 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
         step: "Read thread history",
         description: "Read a thread's full paged transcript (messages, attempt outputs, metadata, and provider-switch lineage) in this project. Omit thread_id or set predecessor=true to read your predecessor/parent thread. Args: thread_id, predecessor, workflow_id, before_ordinal, limit (1-100, default 50).",
     },
+    BuiltinTool {
+        name: "context.search",
+        action_id: "tool:context.search",
+        read_only: true,
+        step: "Search stored context",
+        description: "Full-text search across past provider turns, outputs, tool calls, and decisions stored in this project's local context store. Args: query (required), limit (1-50, default 15).",
+    },
+    BuiltinTool {
+        name: "context.recall",
+        action_id: "tool:context.recall",
+        read_only: true,
+        step: "Recall session context",
+        description: "Recover structured cross-provider context (working state, files touched, decisions/outcomes, and parent session chain) from recent or specific sessions. Args: thread_key (optional), include_parent (optional bool, default true), format (markdown|json, default markdown).",
+    },
 ];
 
 /// The built-in tool called `name`.
@@ -467,6 +481,25 @@ struct ThreadHistoryArgs {
     limit: Option<u64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextSearchArgs {
+    query: String,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextRecallArgs {
+    #[serde(default)]
+    thread_key: Option<String>,
+    #[serde(default)]
+    include_parent: Option<bool>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
 const DEFAULT_HISTORY_LIMIT: usize = 50;
 const MAX_HISTORY_LIMIT: usize = 100;
 const CHAT_MESSAGE_BUDGET: usize = 16 * 1024;
@@ -497,6 +530,15 @@ enum Planned {
         before_ordinal: Option<i64>,
         limit: u32,
     },
+    ContextSearch {
+        query: String,
+        limit: usize,
+    },
+    ContextRecall {
+        thread_key: Option<String>,
+        include_parent: bool,
+        format: String,
+    },
 }
 
 impl Planned {
@@ -511,11 +553,13 @@ impl Planned {
             Planned::Watch(_, label) => Some(label.clone()),
             Planned::Switch(args) => args.thread_id.clone().or_else(|| args.workflow_id.clone()),
             Planned::ThreadHistory { thread_id, .. } => thread_id.clone(),
+            Planned::ContextRecall { thread_key, .. } => thread_key.clone(),
             Planned::List
             | Planned::Limits
             | Planned::Models(_)
             | Planned::IssueFind(_)
-            | Planned::ChatHistory { .. } => None,
+            | Planned::ChatHistory { .. }
+            | Planned::ContextSearch { .. } => None,
         }
     }
 
@@ -909,6 +953,43 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
                 limit,
             }
         }
+        "context.search" => {
+            let a: ContextSearchArgs = parse(args)?;
+            let query = a.query.trim().to_owned();
+            if query.is_empty() {
+                return Err(WorkflowError::invalid("`query` must not be empty"));
+            }
+            if query.chars().count() > 500 {
+                return Err(WorkflowError::invalid("`query` exceeds 500 characters"));
+            }
+            let limit = match a.limit {
+                None => 15,
+                Some(n) if (1..=50).contains(&n) => n as usize,
+                Some(_) => return Err(WorkflowError::invalid("`limit` must be 1-50")),
+            };
+            Planned::ContextSearch { query, limit }
+        }
+        "context.recall" => {
+            let a: ContextRecallArgs = parse(args)?;
+            let thread_key = a
+                .thread_key
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let format = match a.format.as_deref().map(str::trim) {
+                None | Some("") | Some("markdown") => "markdown".to_owned(),
+                Some("json") => "json".to_owned(),
+                Some(_) => {
+                    return Err(WorkflowError::invalid(
+                        "`format` must be `markdown` or `json`",
+                    ))
+                }
+            };
+            Planned::ContextRecall {
+                thread_key,
+                include_parent: a.include_parent.unwrap_or(true),
+                format,
+            }
+        }
         other => return Err(WorkflowError::invalid(format!("unknown tool `{other}`"))),
     })
 }
@@ -1104,6 +1185,58 @@ impl Workflows {
                 }
                 Ok(())
             })?;
+        }
+        // Enrich provider-switch handoff with structured Store B recall (working state, files
+        // touched, failed attempts to avoid) whenever available for this project/workflow.
+        if let Some(ctx_src) = self.context_source() {
+            let thread_key = args
+                .thread_id
+                .as_deref()
+                .map(|id| format!("t:{id}"))
+                .or_else(|| args.workflow_id.as_deref().map(|id| format!("w:{id}")));
+            if let Ok(recall) = ctx_src.recall(project, thread_key.as_deref(), true, "json") {
+                let md = recall.get("markdown").and_then(Value::as_str);
+                let mut files: Vec<String> = Vec::new();
+                let mut failed: Vec<String> = Vec::new();
+                if let Some(first) = recall
+                    .get("chain")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                {
+                    if let Some(fm) = first
+                        .pointer("/snapshot/files_modified")
+                        .and_then(Value::as_array)
+                    {
+                        for f in fm.iter().take(25) {
+                            if let Some(p) = f.get("path").and_then(Value::as_str) {
+                                files.push(p.to_owned());
+                            }
+                        }
+                    }
+                    if let Some(groups) =
+                        first.pointer("/decisions/groups").and_then(Value::as_array)
+                    {
+                        for g in groups {
+                            if g.get("all_succeeded").and_then(Value::as_bool) == Some(false) {
+                                let p = g.get("prompt").and_then(Value::as_str).unwrap_or("");
+                                let o = g
+                                    .get("outcome_summary")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if !p.is_empty() || !o.is_empty() {
+                                    failed.push(format!("{p}: {o}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                if md.is_some_and(|s| !s.contains("No stored context found"))
+                    || !files.is_empty()
+                    || !failed.is_empty()
+                {
+                    context = context.with_recall_snapshot(md, &files, &failed);
+                }
+            }
         }
         Ok(Some(context.sanitize_and_bound()))
     }
@@ -1658,6 +1791,42 @@ impl Workflows {
                 self.tool_event(caller, tool, json!({"found": found, "count": count}))?;
                 Ok(out)
             }
+            Planned::ContextSearch { query, limit } => {
+                let Some(src) = self.context_source() else {
+                    return Ok(json!({
+                        "hits": [],
+                        "available": false,
+                        "note": "Local context store is not attached.",
+                    }));
+                };
+                // Always scope agent/tool search to the caller's own project (never cross-project).
+                let out = src.search(Some(caller.project_id()), &query, limit)?;
+                let count = out["hits"].as_array().map_or(0, Vec::len);
+                self.tool_event(caller, tool, json!({"count": count}))?;
+                Ok(out)
+            }
+            Planned::ContextRecall {
+                thread_key,
+                include_parent,
+                format,
+            } => {
+                let Some(src) = self.context_source() else {
+                    return Ok(json!({
+                        "available": false,
+                        "markdown": "Local context store is not attached.",
+                        "chain": [],
+                    }));
+                };
+                let out = src.recall(
+                    caller.project_id(),
+                    thread_key.as_deref(),
+                    include_parent,
+                    &format,
+                )?;
+                let depth = out["chain"].as_array().map_or(0, Vec::len);
+                self.tool_event(caller, tool, json!({"chain_depth": depth}))?;
+                Ok(out)
+            }
         }
     }
 
@@ -1940,6 +2109,19 @@ pub trait ThreadHistorySource: Send + Sync + std::fmt::Debug {
     fn thread_history(&self, query: &ThreadHistoryQuery) -> Result<Value>;
 }
 
+/// Read-only port from [`Workflows`] into Store B (`tamma-context`) for FTS5 search,
+/// incremental projections, and cross-provider session recall.
+pub trait ContextSource: Send + Sync + std::fmt::Debug {
+    fn search(&self, project_id: Option<&str>, query: &str, limit: usize) -> Result<Value>;
+    fn recall(
+        &self,
+        project_id: &str,
+        thread_key: Option<&str>,
+        include_parent: bool,
+        format: &str,
+    ) -> Result<Value>;
+}
+
 /// Extracts and redacts message text from an `orc_messages.body` JSON string.
 pub(crate) fn extract_chat_text(raw_body: &str) -> String {
     let parsed: Value = serde_json::from_str(raw_body).unwrap_or_else(|_| json!(raw_body));
@@ -2135,5 +2317,45 @@ mod tests {
             0
         )
         .is_err());
+    }
+
+    #[test]
+    fn context_search_and_recall_tools_plan_and_reject_bad_args() {
+        let search = builtin_tool("context.search").expect("context.search registered");
+        assert_eq!(search.action_id, "tool:context.search");
+        assert!(plan(search, json!({"query": ""}), 0).is_err());
+        assert!(plan(search, json!({"query": "fts5", "extra": 1}), 0).is_err());
+        assert!(plan(search, json!({"query": "fts5", "all_projects": true}), 0).is_err());
+        assert!(plan(search, json!({"query": "fts5", "limit": 500}), 0).is_err());
+        let Planned::ContextSearch { query, limit } = plan(
+            search,
+            json!({"query": "  provider handoff  ", "limit": 25}),
+            0,
+        )
+        .expect("valid context.search") else {
+            panic!("expected Planned::ContextSearch");
+        };
+        assert_eq!(query, "provider handoff");
+        assert_eq!(limit, 25);
+
+        let recall = builtin_tool("context.recall").expect("context.recall registered");
+        assert_eq!(recall.action_id, "tool:context.recall");
+        assert!(plan(recall, json!({"format": "xml"}), 0).is_err());
+        let Planned::ContextRecall {
+            thread_key,
+            include_parent,
+            format,
+        } = plan(
+            recall,
+            json!({"thread_key": "t:sub-1", "include_parent": false, "format": "json"}),
+            0,
+        )
+        .expect("valid context.recall")
+        else {
+            panic!("expected Planned::ContextRecall");
+        };
+        assert_eq!(thread_key.as_deref(), Some("t:sub-1"));
+        assert!(!include_parent);
+        assert_eq!(format, "json");
     }
 }

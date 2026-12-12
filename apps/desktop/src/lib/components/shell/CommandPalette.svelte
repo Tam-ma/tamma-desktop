@@ -31,6 +31,59 @@
     run: () => void;
   }
 
+  interface ContextHit {
+    project_id: string;
+    thread_key: string;
+    seq: number;
+    provider_instance_id?: string | null;
+    model?: string | null;
+    snippet: string;
+    context_ref: string;
+  }
+
+  let searchInput = $state("");
+  let contextHits = $state<ContextHit[]>([]);
+  let searchSeq = 0;
+
+  $effect(() => {
+    const q = searchInput.trim();
+    const seq = ++searchSeq;
+    if (!ui.paletteOpen || !daemon.isLive || q.length < 2) {
+      contextHits = [];
+      return;
+    }
+    const timer = setTimeout(() => {
+      void daemon
+        .call({
+          op: "context_search",
+          query: q,
+          all_projects: true,
+          limit: 8,
+        })
+        .then((res) => {
+          if (seq !== searchSeq) return;
+          const raw = (res as { hits?: unknown })?.hits;
+          if (!Array.isArray(raw)) {
+            contextHits = [];
+            return;
+          }
+          contextHits = raw
+            .filter(
+              (h): h is ContextHit =>
+                typeof h === "object" &&
+                h !== null &&
+                typeof (h as Record<string, unknown>)["context_ref"] === "string" &&
+                typeof (h as Record<string, unknown>)["snippet"] === "string",
+            )
+            .slice(0, 8);
+        })
+        .catch(() => {
+          if (seq === searchSeq) contextHits = [];
+        });
+    }, 150);
+    return () => clearTimeout(timer);
+  });
+
   const items = $derived.by((): PaletteItem[] => {
     const out: PaletteItem[] = [
       ...(daemon.isLive
@@ -100,6 +153,22 @@
     for (const p of daemon.state.projects) {
       out.push({ id: `proj-${p.id}`, group: "Switch project", label: p.name, hint: p.id === active ? "current" : undefined, run: () => daemon.selectProject(p.id) });
     }
+    for (const hit of contextHits) {
+      const providerHint = [hit.provider_instance_id, hit.model].filter(Boolean).join("/") || hit.project_id;
+      out.push({
+        id: `ctx-${hit.context_ref}`,
+        group: "Context history",
+        label: hit.snippet.slice(0, 96),
+        hint: providerHint,
+        keywords: `${searchInput} ${hit.project_id} ${hit.thread_key} ${hit.snippet}`,
+        run: () => {
+          if (hit.project_id && hit.project_id !== "_none") {
+            daemon.selectProject(hit.project_id);
+          }
+          ui.openView("activity");
+        },
+      });
+    }
     return out;
   });
 
@@ -118,7 +187,18 @@
   }
 </script>
 
-<Dialog.Root bind:open={ui.paletteOpen} onOpenChange={(open) => { if (open) ui.rememberFocus(); }}>
+<Dialog.Root
+  bind:open={ui.paletteOpen}
+  onOpenChange={(open) => {
+    if (open) {
+      ui.rememberFocus();
+    } else {
+      ++searchSeq;
+      searchInput = "";
+      contextHits = [];
+    }
+  }}
+>
   <Dialog.Portal>
     <Dialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
     <Dialog.Content
@@ -129,7 +209,7 @@
       class="pop-surface fixed top-[14%] left-1/2 z-50 w-[560px] max-w-[90vw] -translate-x-1/2 overflow-hidden">
       <Dialog.Title class="sr-only">Command palette</Dialog.Title>
       <Command.Root class="flex flex-col" label="Command palette" filter={(value, search, keywords) => Math.max(fuzzyScore(search, value), keywordScore(search, keywords))}>
-        <Command.Input {...plainText} class="h-11 border-b border-line bg-transparent px-4 text-sm outline-none placeholder:text-faint" placeholder="Type a command, project or setting…" />
+        <Command.Input {...plainText} bind:value={searchInput} class="h-11 border-b border-line bg-transparent px-4 text-sm outline-none placeholder:text-faint" placeholder="Type a command, project or setting…" />
         <Command.List class="max-h-[22rem] overflow-y-auto p-1.5">
           <Command.Viewport>
             <Command.Empty class="px-3 py-8 text-center text-[13px] text-muted">Nothing matches that.</Command.Empty>
@@ -139,8 +219,8 @@
                 <Command.GroupItems>
                   {#each items.filter((i) => i.group === group) as item (item.id)}
                     <Command.Item data-testid="palette-item-{item.id}" value={`${group} ${item.label}`} keywords={item.keywords?.split(" ") ?? []} onSelect={() => run(item)} class="flex h-8 cursor-default items-center rounded-control px-2.5 text-[13px] data-selected:bg-active">
-                      <span>{item.label}</span>
-                      {#if item.hint}<span class="ms-auto ps-3 font-mono text-2xs text-faint">{item.hint}</span>{/if}
+                      <span class="min-w-0 truncate">{item.label}</span>
+                      {#if item.hint}<span class="ms-auto shrink-0 ps-3 font-mono text-2xs text-faint">{item.hint}</span>{/if}
                     </Command.Item>
                   {/each}
                 </Command.GroupItems>

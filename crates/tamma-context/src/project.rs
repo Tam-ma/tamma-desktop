@@ -17,13 +17,26 @@ use crate::error::{ContextError, Result};
 use crate::frame::{self, FRAME_HEAD, HEADER_LEN, MAX_BODY};
 use crate::names::{pad, thread_dir_name, ThreadKey};
 use crate::perms::{self, Owner};
+use crate::projections::{
+    self, ContextSnapshot, DecisionsProjection, ProjectionKind, RecallChainEntry, RecallResult,
+    SummaryProjection, MAX_CHAIN_DEPTH,
+};
 use crate::record::{redact_record, Receipt, Record};
+use crate::search::{self, SearchHit, ThreadSummary};
 
 pub(crate) const INDEX: &str = "index.sqlite";
 const ZSTD_LEVEL: i32 = 3;
 
 /// The `data` fields that move to a blob once they reach [`BLOB_MIN`] bytes after redaction.
-pub(crate) const BLOB_FIELDS: [&str; 4] = ["text", "input", "result", "error"];
+pub(crate) const BLOB_FIELDS: [&str; 7] = [
+    "text",
+    "input",
+    "result",
+    "error",
+    "prompt",
+    "output",
+    "tool_calls",
+];
 pub(crate) const BLOB_MIN: usize = 4096;
 /// A value above this is cut to it before hashing.
 pub(crate) const BLOB_CAP: usize = 32 << 20;
@@ -127,6 +140,7 @@ fn open_index(dir: &Path) -> Result<Connection> {
     // its `.seg` is unlinked, and a receipt never outlives its index row.
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(search::SEARCH_SCHEMA)?;
     Ok(conn)
 }
 
@@ -154,6 +168,7 @@ fn delete_from(tx: &Transaction<'_>, dir: &str, first: u64, offset: u64) -> Resu
         let rows = stmt.query_map(params![dir, first, offset], |r| r.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
     };
+    search::delete_search_for_segment(tx, dir, first, offset)?;
     tx.execute(
         &format!(
             "DELETE FROM record_blobs WHERE (thread_key, seq) IN
@@ -210,6 +225,7 @@ struct Row {
     offset: u64,
     len: u32,
     hashes: BTreeSet<String>,
+    record: Record,
 }
 
 #[derive(Debug, Default)]
@@ -248,6 +264,45 @@ impl Project {
             [id],
         )?;
         Self::finish(dir, id.to_owned(), conn, owner)
+    }
+
+    /// Searches a closed project's `index.sqlite` read-only without running recovery.
+    pub(crate) fn search_readonly(dir: &Path, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let index = dir.join(INDEX);
+        if !index.is_file() {
+            return Ok(Vec::new());
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&index, flags)?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        let id: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'project_id'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(Vec::new());
+        };
+        let has_fts: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'search_fts'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_fts {
+            return Ok(Vec::new());
+        }
+        search::search_project(&conn, &id, query, limit)
+    }
+
+    fn invalidate_projections(&self, dir: &str) {
+        let proj_dir = self.dir.join("projections").join(dir);
+        if proj_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&proj_dir);
+        }
     }
 
     /// Opens a project folder found on disk, naming it from its index. `None` when the folder
@@ -415,6 +470,7 @@ impl Project {
             params![dir, first],
         )?;
         tx.commit()?;
+        self.invalidate_projections(dir);
         Ok(())
     }
 
@@ -622,6 +678,7 @@ impl Project {
             )?;
             // A frame that was synced but never committed: count its blobs back in.
             let refs = if added == 1 {
+                search::index_record(&tx, rec)?;
                 blob_refs(&rec.data)
             } else {
                 BTreeMap::new()
@@ -644,6 +701,7 @@ impl Project {
         delete_from(&tx, dir, first, raw_len)?;
         recount(&tx, &touched)?;
         tx.commit()?;
+        self.invalidate_projections(dir);
         Ok(())
     }
 
@@ -789,9 +847,10 @@ impl Project {
         live.len += framed.len() as u64;
         append.len_after = live.len;
         append.buf.extend_from_slice(&framed);
+        let seq = record.seq;
         batch.rows.push(Row {
             key: key.clone(),
-            seq: record.seq,
+            seq,
             kind: record.kind.clone(),
             at_ms: record.at_ms,
             turn_id: record.turn_id.clone(),
@@ -801,11 +860,12 @@ impl Project {
             offset,
             len: body.len() as u32,
             hashes,
+            record,
         });
         Ok(Ok(Receipt {
             project_id: self.id.clone(),
             thread_key: key,
-            seq: record.seq,
+            seq,
         }))
     }
 
@@ -899,6 +959,7 @@ impl Project {
                     row.len
                 ],
             )?;
+            search::index_record(&tx, &row.record)?;
             for hash in &row.hashes {
                 tx.execute(
                     "INSERT OR IGNORE INTO record_blobs (thread_key, seq, hash) VALUES (?1, ?2, ?3)",
@@ -1042,6 +1103,259 @@ impl Project {
             )));
         }
         Ok(raw)
+    }
+
+    // ---- search, reindex, projections & recall -----------------------------------------
+
+    pub(crate) fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        search::search_project(&self.conn, &self.id, query, limit)
+    }
+
+    /// Rebuilds the entire FTS5 search index for this project directly from its on-disk
+    /// live and sealed segment files (source of truth).
+    pub(crate) fn reindex_search(&mut self, cache: &mut SegCache) -> Result<usize> {
+        let keys_seqs: Vec<(String, u64)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT thread_key, seq FROM records ORDER BY thread_key ASC, seq ASC")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut loaded = Vec::with_capacity(keys_seqs.len());
+        for (raw_key, seq) in keys_seqs {
+            let key = ThreadKey::from_stored(raw_key);
+            if let Ok(rec) = self.read(&key, seq, cache) {
+                loaded.push(rec);
+            }
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM search_fts", [])?;
+        tx.execute("DELETE FROM search_meta", [])?;
+        for rec in &loaded {
+            search::index_record(&tx, rec)?;
+        }
+        tx.commit()?;
+        Ok(loaded.len())
+    }
+
+    pub(crate) fn list_threads(&self, limit: usize) -> Result<Vec<ThreadSummary>> {
+        let limit = limit.clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_key, workflow_id, thread_id, stage_id, next_seq, created_ms, last_ms
+             FROM threads
+             ORDER BY last_ms DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], |r| {
+            let next_seq: u64 = r.get(4)?;
+            Ok(ThreadSummary {
+                project_id: self.id.clone(),
+                thread_key: r.get(0)?,
+                workflow_id: r.get(1)?,
+                thread_id: r.get(2)?,
+                stage_id: r.get(3)?,
+                record_count: next_seq.saturating_sub(1),
+                created_ms: r.get(5)?,
+                last_ms: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn highest_seq(&self, key: &ThreadKey) -> Result<u64> {
+        let max_seq: Option<u64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(seq) FROM records WHERE thread_key = ?1",
+                [key.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(max_seq.unwrap_or(0))
+    }
+
+    pub(crate) fn read_thread_after(
+        &self,
+        key: &ThreadKey,
+        after_seq: u64,
+        limit: usize,
+        cache: &mut SegCache,
+    ) -> Result<Vec<Record>> {
+        let seqs: Vec<u64> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT seq FROM records WHERE thread_key = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![key.as_str(), after_seq, limit.clamp(1, 2_000) as i64],
+                |r| r.get::<_, u64>(0),
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut out = Vec::with_capacity(seqs.len());
+        for seq in seqs {
+            out.push(self.read(key, seq, cache)?);
+        }
+        Ok(out)
+    }
+
+    /// Builds or incrementally updates one materialized projection for `key`.
+    pub(crate) fn build_projection(
+        &mut self,
+        key: &ThreadKey,
+        kind: ProjectionKind,
+        rebuild: bool,
+        cache: &mut SegCache,
+    ) -> Result<Value> {
+        let highest = self.highest_seq(key)?;
+        if highest == 0 {
+            return Err(ContextError::NotFound);
+        }
+        let dir_name = thread_dir_name(key);
+        let proj_dir = self.ensure_sub("projections", &dir_name)?;
+        let file_name = kind.file_name();
+        let file_path = proj_dir.join(file_name);
+
+        let (start_after, existing) = if !rebuild {
+            if let Some((last_seq, cached)) = projections::load_cached(&file_path, kind) {
+                if last_seq >= highest {
+                    return Ok(cached);
+                }
+                (last_seq, Some(cached))
+            } else {
+                (0, None)
+            }
+        } else {
+            (0, None)
+        };
+
+        let mut records = Vec::new();
+        let mut cursor = start_after;
+        loop {
+            let page = self.read_thread_after(key, cursor, 1_000, cache)?;
+            if page.is_empty() {
+                break;
+            }
+            cursor = page.last().map_or(cursor, |r| r.seq);
+            records.extend(page);
+            if cursor >= highest {
+                break;
+            }
+        }
+        let updated = projections::apply_projection(
+            &self.id,
+            key.as_str(),
+            kind,
+            existing,
+            &records,
+            now_ms(),
+        );
+        let tmp = self.tmp_path();
+        projections::save_cached(&tmp, &proj_dir, file_name, &updated)?;
+        Ok(updated)
+    }
+
+    /// Recalls structured context for `thread_key` (or the latest thread in this project),
+    /// walking parent/preceding threads up to [`MAX_CHAIN_DEPTH`] with tiered detail.
+    pub(crate) fn recall(
+        &mut self,
+        thread_key: Option<&str>,
+        include_parent: bool,
+        cache: &mut SegCache,
+    ) -> Result<RecallResult> {
+        let threads = self.list_threads(50)?;
+        let ordered: Vec<String> = threads.iter().map(|t| t.thread_key.clone()).collect();
+        let start_key = match thread_key.filter(|k| !k.trim().is_empty()) {
+            Some(k) => {
+                let requested = k.trim();
+                let exact = ThreadKey::from_stored(requested.to_owned());
+                if self.highest_seq(&exact)? > 0 {
+                    requested.to_owned()
+                } else {
+                    // Staged workflow runs are stored as `w:<workflow_id>:<stage>`; resolve a
+                    // `w:<workflow_id>` query to the most recent stage thread for that workflow.
+                    let prefix = format!("{requested}:");
+                    match ordered.iter().find(|t| t.starts_with(&prefix)) {
+                        Some(matched) => matched.clone(),
+                        None => requested.to_owned(),
+                    }
+                }
+            }
+            None => match ordered.first() {
+                Some(latest) => latest.clone(),
+                None => {
+                    return Ok(RecallResult {
+                        project_id: self.id.clone(),
+                        thread_key: None,
+                        chain: Vec::new(),
+                        markdown: projections::format_recall_markdown(&self.id, &[]),
+                    });
+                }
+            },
+        };
+
+        let mut visited = std::collections::HashSet::new();
+        let mut current = Some(start_key.clone());
+        let mut chain = Vec::new();
+        let mut depth = 0usize;
+
+        while let Some(key_str) = current.take() {
+            if depth >= MAX_CHAIN_DEPTH || !visited.insert(key_str.clone()) {
+                break;
+            }
+            let key = ThreadKey::from_stored(key_str.clone());
+            if self.highest_seq(&key)? == 0 {
+                break;
+            }
+            if depth == 0 {
+                let snap_val =
+                    self.build_projection(&key, ProjectionKind::ContextSnapshot, false, cache)?;
+                let dec_val =
+                    self.build_projection(&key, ProjectionKind::Decisions, false, cache)?;
+                let snap: ContextSnapshot = serde_json::from_value(snap_val)?;
+                let dec: DecisionsProjection = serde_json::from_value(dec_val)?;
+                let parent_hint = snap.session.parent_thread_key.clone();
+                chain.push(RecallChainEntry {
+                    depth,
+                    detail: "full".to_owned(),
+                    thread_key: key_str.clone(),
+                    snapshot: Some(snap),
+                    decisions: Some(dec),
+                    summary: None,
+                });
+                if include_parent {
+                    current = projections::next_chain_key(
+                        &key_str,
+                        parent_hint.as_deref(),
+                        &ordered,
+                        &visited,
+                    );
+                }
+            } else {
+                let sum_val = self.build_projection(&key, ProjectionKind::Summary, false, cache)?;
+                let sum: SummaryProjection = serde_json::from_value(sum_val)?;
+                chain.push(RecallChainEntry {
+                    depth,
+                    detail: if depth == 1 { "compact" } else { "oneliner" }.to_owned(),
+                    thread_key: key_str.clone(),
+                    snapshot: None,
+                    decisions: None,
+                    summary: Some(sum),
+                });
+                if include_parent {
+                    current = projections::next_chain_key(&key_str, None, &ordered, &visited);
+                }
+            }
+            depth += 1;
+        }
+
+        let markdown = projections::format_recall_markdown(&self.id, &chain);
+        Ok(RecallResult {
+            project_id: self.id.clone(),
+            thread_key: Some(start_key),
+            chain,
+            markdown,
+        })
     }
 }
 

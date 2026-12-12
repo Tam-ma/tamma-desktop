@@ -5,6 +5,7 @@ mod brain;
 mod cli_install;
 pub mod codec;
 mod connectors;
+pub(crate) mod context;
 mod environments;
 pub(crate) mod gateway;
 pub mod governance;

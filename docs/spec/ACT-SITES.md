@@ -58,10 +58,10 @@ acts **Tamma itself** performs outside a turn.
 | Kind | Sites | In a function with no event (listed gaps) |
 |---|---:|---:|
 | spawn | 3 | 0 |
-| fs_write | 432 | 417 |
+| fs_write | 439 | 419 |
 | network | 114 | 114 |
-| durable_state | 663 | 261 |
-| **all** | **1212** | **792** |
+| durable_state | 674 | 271 |
+| **all** | **1230** | **804** |
 
 ## Provider drivers: start the agent CLI, its MCP config, skills and session files
 
@@ -158,7 +158,9 @@ acts **Tamma itself** performs outside a turn.
 | File | Function: sites | Event today |
 |---|---|---|
 | `perms.rs` | `private_options`: 1 fs_write; `tighten`: 1 fs_write; `write_atomic`: 2 fs_write | none |
-| `project.rs` | `commit`: 5 durable_state; `delete_from`: 2 durable_state; `drop_segment_rows`: 1 durable_state; `index_frames`: 6 durable_state; `keep_named`: 2 fs_write; `open`: 1 durable_state; `open_index`: 2 durable_state; `put_blob`: 1 fs_write; `quarantine`: 2 fs_write; `recount`: 1 durable_state; `recover`: 1 durable_state, 1 fs_write; `recover_segment`: 3 fs_write; `seal`: 1 durable_state, 2 fs_write | none |
+| `project.rs` | `commit`: 5 durable_state; `delete_from`: 2 durable_state; `drop_segment_rows`: 1 durable_state; `index_frames`: 6 durable_state; `invalidate_projections`: 1 fs_write; `keep_named`: 2 fs_write; `open`: 1 durable_state; `open_index`: 3 durable_state; `put_blob`: 1 fs_write; `quarantine`: 2 fs_write; `recount`: 1 durable_state; `recover`: 1 durable_state, 1 fs_write; `recover_segment`: 3 fs_write; `reindex_search`: 2 durable_state; `seal`: 1 durable_state, 2 fs_write; `search_readonly`: 1 durable_state | none |
+| `projections.rs` | `save_cached`: 1 fs_write | none |
+| `search.rs` | `delete_search_for_segment`: 2 durable_state; `index_record`: 4 durable_state | none |
 
 ## Workflow read models written with their events
 
@@ -174,7 +176,7 @@ acts **Tamma itself** performs outside a turn.
 
 | File | Function: sites | Event today |
 |---|---|---|
-| `devruns/driver.rs` | `devrun_after`: 1 durable_state; `devrun_error`: 1 durable_state; `devruns_answer`: 1 durable_state; `devruns_retry`: 1 durable_state; `link_dependency_folders`: 3 fs_write; `restore_red_tests`: 4 fs_write | (event via helper), DEVRUN.RED.RESTORED, DEVRUN.RUN.ANSWERED, DEVRUN.RUN.RETRIED, DEVRUN.RUN.STALLED, IMPLEMENT.DEPS.PENDING [DEVRUN.AGENT.RECONCILE_REQUIRED, DEVRUN.AGENT.UNAVAILABLE, DEVRUN.CHILD.LOST, DEVRUN.CHILD.PROTOCOL, DEVRUN.CHILD.STOPPED, DEVRUN.HANDOFF.STALE, …] |
+| `devruns/driver.rs` | `apply_test_overlay`: 2 fs_write; `devrun_after`: 1 durable_state; `devrun_error`: 1 durable_state; `devruns_answer`: 1 durable_state; `devruns_retry`: 1 durable_state; `link_dependency_folders`: 3 fs_write; `reset_session_prod_for_red_fallback`: 3 fs_write; `restore_red_tests`: 4 fs_write | (event via helper), DEVRUN.RED.RESTORED, DEVRUN.RUN.ANSWERED, DEVRUN.RUN.RETRIED, DEVRUN.RUN.STALLED, IMPLEMENT.DEPS.PENDING [DEVRUN.AGENT.RECONCILE_REQUIRED, DEVRUN.AGENT.UNAVAILABLE, DEVRUN.CHILD.LOST, DEVRUN.CHILD.PROTOCOL, DEVRUN.CHILD.STOPPED, DEVRUN.HANDOFF.STALE, …] |
 | `devruns/stages.rs` | `turn`: 2 fs_write | none |
 | `devruns/store.rs` | `add_doc`: 1 durable_state; `forget_token`: 1 durable_state; `insert`: 2 durable_state; `save`: 1 durable_state; `save_facts`: 1 durable_state | none |
 | `devruns/test_report.rs` | `save_full_output_non_unix`: 1 fs_write; `write_atomic_non_unix`: 6 fs_write | none |
@@ -191,8 +193,8 @@ acts **Tamma itself** performs outside a turn.
 | `design_snapshot.rs` | `acquire`: 2 fs_write; `clear_readonly`: 1 fs_write; `create_symlink`: 1 fs_write; `make_removable`: 1 fs_write; `remove_path`: 2 fs_write; `set_executable`: 1 fs_write; `write_entry`: 2 fs_write | none |
 | `design_tools.rs` | `save_design`: 4 fs_write | none |
 | `docs.rs` | `insert_document`: 4 durable_state; `set_state`: 2 durable_state | none [DOCUMENT.REGISTER.RECORDED, DOCUMENT.REVISION.EXISTS, DOCUMENT.VALIDATE.FAILED] |
-| `done_gates.rs` | `ask_person`: 2 durable_state; `hold_advised`: 2 durable_state; `hold_for_orchestrator`: 1 durable_state; `release`: 1 durable_state; `resume`: 1 durable_state | (event via helper), WORKFLOW.RUN.NOT_DONE |
-| `engine.rs` | `apply_diff_verdict`: 1 durable_state; `auto_continue_stopped`: 1 durable_state; `close_reviewer_question`: 1 durable_state; `cloud_deliver`: 1 durable_state; `drive_cloud`: 1 durable_state; `drive_step`: 17 durable_state; `fail_workflow`: 3 durable_state; `finish_occurrence`: 1 durable_state; `implement_via_devrun`: 1 durable_state; `premerge_gate`: 4 durable_state; `release_stage_limits_wait`: 1 durable_state; `resume_cloud_backoff`: 1 durable_state; `resume_failed`: 3 durable_state; `revisit_implementation_tx`: 1 durable_state; `run_effect_for`: 2 durable_state; `save_stage_state`: 1 durable_state; `set_escalation_field`: 1 durable_state; `settle_diff_review`: 1 durable_state; `stage_started`: 1 durable_state; `start_completion_remediation`: 1 durable_state; `start_workflow`: 1 durable_state; `triage_failure`: 1 durable_state; `wait_for_limits`: 1 durable_state; `workflow_cancel`: 2 durable_state; `workflow_resume`: 5 durable_state | (event via helper), CHECKPOINT.CAPTURE.SUCCEEDED, EFFECT.DISPATCH.FAILED, LAWH.DECISION.LOCKED, SUBTHREAD.SPAWN.RECORDED, SUBTHREAD.STATUS.CHANGED, TASK.GATE.RESOLVED, WORKFLOW.ACCEPTANCE.REQUESTED, WORKFLOW.DEFINITION.UNKNOWN, WORKFLOW.EFFECT.COMPLETED, WORKFLOW.PREMERGE.CHECKED, WORKFLOW.RUN.CANCELLED, WORKFLOW.RUN.COMPLETED, WORKFLOW.RUN.ESCALATED, WORKFLOW.RUN.FAILED, WORKFLOW.RUN.FIXING, WORKFLOW.RUN.REJECTED, WORKFLOW.RUN.RESUMED, WORKFLOW.RUN.STARTED, WORKFLOW.RUN.WAITING, WORKFLOW.STAGE.COMPLETED, WORKFLOW.STAGE.FAILED, WORKFLOW.STAGE.STARTED, WORKFLOW.STATE.TERMINAL [IMPLEMENT.AGENT.FAILED, IMPLEMENT.BOUNDARY.VIOLATION, IMPLEMENT.DEPS.DECLINED, IMPLEMENT.DEPS.FAILED, IMPLEMENT.DEPS.PENDING, IMPLEMENT.GIT.FAILED, …] |
+| `done_gates.rs` | `ask_person`: 2 durable_state; `hold_advised`: 2 durable_state; `hold_for_orchestrator`: 1 durable_state; `record_override`: 1 durable_state; `release`: 1 durable_state; `resume`: 1 durable_state | (event via helper), WORKFLOW.RUN.NOT_DONE [COMPLETION.OVERRIDE.PERSON_ONLY, WORKFLOW.COMPLETION.OVERRIDDEN] |
+| `engine.rs` | `apply_diff_verdict`: 1 durable_state; `apply_failure_triage`: 1 durable_state; `auto_continue_stopped`: 1 durable_state; `close_reviewer_question`: 1 durable_state; `cloud_deliver`: 1 durable_state; `drive_cloud`: 1 durable_state; `drive_step`: 17 durable_state; `fail_workflow`: 3 durable_state; `finish_occurrence`: 1 durable_state; `implement_via_devrun`: 1 durable_state; `premerge_gate`: 4 durable_state; `release_stage_limits_wait`: 1 durable_state; `resume_cloud_backoff`: 1 durable_state; `resume_failed`: 3 durable_state; `revisit_implementation_tx`: 1 durable_state; `run_effect_for`: 2 durable_state; `save_stage_state`: 1 durable_state; `set_escalation_field`: 1 durable_state; `settle_diff_review`: 1 durable_state; `stage_started`: 1 durable_state; `start_completion_remediation`: 1 durable_state; `start_workflow`: 1 durable_state; `wait_for_limits`: 1 durable_state; `workflow_cancel`: 2 durable_state; `workflow_resume`: 5 durable_state | (event via helper), CHECKPOINT.CAPTURE.SUCCEEDED, EFFECT.DISPATCH.FAILED, LAWH.DECISION.LOCKED, SUBTHREAD.SPAWN.RECORDED, SUBTHREAD.STATUS.CHANGED, TASK.GATE.RESOLVED, WORKFLOW.ACCEPTANCE.REQUESTED, WORKFLOW.DEFINITION.UNKNOWN, WORKFLOW.EFFECT.COMPLETED, WORKFLOW.PREMERGE.CHECKED, WORKFLOW.RUN.CANCELLED, WORKFLOW.RUN.COMPLETED, WORKFLOW.RUN.ESCALATED, WORKFLOW.RUN.FAILED, WORKFLOW.RUN.FIXING, WORKFLOW.RUN.REJECTED, WORKFLOW.RUN.RESUMED, WORKFLOW.RUN.STARTED, WORKFLOW.RUN.WAITING, WORKFLOW.STAGE.COMPLETED, WORKFLOW.STAGE.FAILED, WORKFLOW.STAGE.STARTED, WORKFLOW.STATE.TERMINAL [DOCUMENT.ACCEPT.RECORDED, IMPLEMENT.AGENT.FAILED, IMPLEMENT.BOUNDARY.VIOLATION, IMPLEMENT.DEPS.DECLINED, IMPLEMENT.DEPS.FAILED, IMPLEMENT.DEPS.PENDING, …] |
 | `events.rs` | `emit_keyed`: 1 durable_state; `mark_delivered`: 1 durable_state | (event via helper) |
 | `evidence.rs` | `fill`: 1 fs_write; `real_dir`: 1 fs_write; `remove_tree`: 5 fs_write; `seal`: 2 fs_write; `write_folder`: 3 fs_write | none |
 | `exact_proof.rs` | `prove`: 2 fs_write | none |

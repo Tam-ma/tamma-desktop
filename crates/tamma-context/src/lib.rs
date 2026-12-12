@@ -25,7 +25,9 @@ mod frame;
 mod names;
 mod perms;
 mod project;
+pub mod projections;
 mod record;
+pub mod search;
 mod writer;
 
 #[cfg(test)]
@@ -43,7 +45,12 @@ use tokio::sync::oneshot;
 
 pub use error::{ContextError, Result};
 pub use names::{project_dir_name, thread_dir_name, ContextRef, ThreadKey, NO_PROJECT};
+pub use projections::{
+    ContextSnapshot, DecisionsProjection, FilesTouchedProjection, ProjectionKind, RecallChainEntry,
+    RecallQuery, RecallResult, SummaryProjection, TimelineProjection, PROJECTION_VERSION,
+};
 pub use record::{Receipt, Record, TurnOutput, RECORD_VERSION, TURN_OUTPUT};
+pub use search::{ReindexReport, SearchHit, SearchQuery, ThreadSummary};
 
 use perms::Owner;
 use project::{now_ms, Project};
@@ -265,6 +272,63 @@ impl ContextStore {
         let hash = hash.to_owned();
         self.request(move |reply| Ok(Msg::Control(Control::Blob(project?, hash, reply))))
     }
+
+    /// Full-text FTS5 search across one project (or all projects when `project_id` is `None`).
+    pub fn search(
+        &self,
+        query: SearchQuery,
+    ) -> impl Future<Output = Result<Vec<SearchHit>>> + Send + 'static {
+        self.request(move |reply| Ok(Msg::Control(Control::Search(query, reply))))
+    }
+
+    /// Rebuilds the SQLite FTS5 search index directly from Store B's immutable segment files.
+    pub fn reindex(
+        &self,
+        project_id: Option<&str>,
+    ) -> impl Future<Output = Result<ReindexReport>> + Send + 'static {
+        let pid = project_id.map(str::to_owned);
+        self.request(move |reply| Ok(Msg::Control(Control::Reindex(pid, reply))))
+    }
+
+    /// Lists threads recorded in `project_id`, most recently active first.
+    pub fn list_threads(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<ThreadSummary>>> + Send + 'static {
+        let project = names::project_id(Some(project_id));
+        self.request(move |reply| Ok(Msg::Control(Control::ListThreads(project?, limit, reply))))
+    }
+
+    /// Builds or incrementally updates one materialized projection (`context-snapshot`,
+    /// `decisions`, `files-touched`, `timeline`, or `summary`) for `(project_id, thread_key)`.
+    pub fn project(
+        &self,
+        project_id: &str,
+        thread_key: ThreadKey,
+        kind: ProjectionKind,
+        rebuild: bool,
+    ) -> impl Future<Output = Result<serde_json::Value>> + Send + 'static {
+        let project = names::project_id(Some(project_id));
+        self.request(move |reply| {
+            Ok(Msg::Control(Control::Project {
+                project_id: project?,
+                thread_key,
+                kind,
+                rebuild,
+                reply,
+            }))
+        })
+    }
+
+    /// Recalls structured multi-provider context for a thread (or the latest thread in
+    /// `project_id`), optionally following parent/preceding threads with tiered compression.
+    pub fn recall(
+        &self,
+        query: RecallQuery,
+    ) -> impl Future<Output = Result<RecallResult>> + Send + 'static {
+        self.request(move |reply| Ok(Msg::Control(Control::Recall(query, reply))))
+    }
 }
 
 impl ContextStore {
@@ -332,5 +396,51 @@ impl ContextHandle {
     ) -> impl Future<Output = Result<Receipt>> + Send + 'static {
         let submitted = self.store().map(|s| s.submit_turn_output(out));
         async move { submitted?.await }
+    }
+
+    pub fn search(
+        &self,
+        query: SearchQuery,
+    ) -> impl Future<Output = Result<Vec<SearchHit>>> + Send + 'static {
+        let fut = self.store().map(|s| s.search(query));
+        async move { fut?.await }
+    }
+
+    pub fn reindex(
+        &self,
+        project_id: Option<&str>,
+    ) -> impl Future<Output = Result<ReindexReport>> + Send + 'static {
+        let fut = self.store().map(|s| s.reindex(project_id));
+        async move { fut?.await }
+    }
+
+    pub fn list_threads(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<ThreadSummary>>> + Send + 'static {
+        let fut = self.store().map(|s| s.list_threads(project_id, limit));
+        async move { fut?.await }
+    }
+
+    pub fn project(
+        &self,
+        project_id: &str,
+        thread_key: ThreadKey,
+        kind: ProjectionKind,
+        rebuild: bool,
+    ) -> impl Future<Output = Result<serde_json::Value>> + Send + 'static {
+        let fut = self
+            .store()
+            .map(|s| s.project(project_id, thread_key, kind, rebuild));
+        async move { fut?.await }
+    }
+
+    pub fn recall(
+        &self,
+        query: RecallQuery,
+    ) -> impl Future<Output = Result<RecallResult>> + Send + 'static {
+        let fut = self.store().map(|s| s.recall(query));
+        async move { fut?.await }
     }
 }

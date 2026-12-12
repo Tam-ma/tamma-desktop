@@ -49,6 +49,8 @@ pub const SIDE_QUEST_TOOLS: &[&str] = &[
     "providers.models",
     "chat.history",
     "thread.history",
+    "context.search",
+    "context.recall",
 ];
 
 /// The tool that starts a background agent: a sub-agent on its own thread and provider session.

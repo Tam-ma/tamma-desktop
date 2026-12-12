@@ -520,6 +520,8 @@ aliases  = [
             "tool:providers.models",
             "tool:chat.history",
             "tool:thread.history",
+            "tool:context.search",
+            "tool:context.recall",
         ]
 
 [[action]]
