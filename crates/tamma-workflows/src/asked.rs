@@ -2289,10 +2289,15 @@ fn before_listed(head: &str) -> &str {
         let Some(listed) = t.strip_suffix(QUOTES) else {
             return h;
         };
-        let Some(open) = listed.rfind(QUOTES) else {
+        let Some((open, quote)) = listed
+            .char_indices()
+            .rev()
+            .find(|(_, c)| QUOTES.contains(c))
+        else {
             return h;
         };
-        h = &listed[..=open];
+        // A curly quote is more than one byte: keep all of it.
+        h = &listed[..open + quote.len_utf8()];
         if h.is_empty() {
             return h;
         }
@@ -4084,6 +4089,14 @@ mod tests {
         assert!(is_pattern("€… → $…") && is_pattern("$... total") && !is_pattern("Saving…"));
         assert_eq!(before_listed("for example \"JPY\" or \""), "for example \"");
         assert_eq!(before_listed("shows \""), "shows \"");
+        // Curly quotes take more than one byte; listing them must not cut one in half.
+        assert_eq!(before_listed("for example “JPY” or “"), "for example “");
+        assert_eq!(before_listed("ask: ‘this one’, ‘"), "ask: ‘");
+        let _ = build(&[message(
+            "m1",
+            "For a recurring meeting, ask: “this one” or “this and following”. \
+             “This and following” shifts every later meeting by the same amount.",
+        )]);
         // The asked item alone asks for the header; the criterion that says none carries it
         // takes it away.
         let shown = build(&[message(
