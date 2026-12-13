@@ -10879,6 +10879,13 @@ mod tests {
             ]
         })));
         assert!(exact_strings_is_fixable(&json!({})));
+        // A proof without its literal is still only input_also_holds: a person decides.
+        assert!(!exact_strings_is_fixable(&json!({
+            "exact_proofs": [{"exact": "", "verdict": "input_also_holds"}]
+        })));
+        assert!(!exact_strings_is_fixable(&json!({
+            "exact_proofs": [{"verdict": "input_also_holds"}]
+        })));
     }
 
     #[test]
@@ -10959,5 +10966,10 @@ fn format_review_diff_input(base: &str, head: &str, diff: &str, max_bytes: usize
 /// Returns `false` when every un-proven proof has verdict `input_also_holds` (so the run
 /// escalates once to the person instead of looping).
 fn exact_strings_is_fixable(local: &Value) -> bool {
-    crate::done_gates::input_also_holds(local).is_none()
+    let proofs = local["exact_proofs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let open: Vec<&Value> = proofs.iter().filter(|p| p["verdict"] != "proven").collect();
+    open.is_empty() || open.iter().any(|p| p["verdict"] != "input_also_holds")
 }
