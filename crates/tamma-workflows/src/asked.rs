@@ -1611,16 +1611,21 @@ pub fn delivered_contradictions<'a>(
 /// and the completion check see it ([`Ledger::brief`], [`Item::exact_note`]), not checked.
 pub const EXACT_MAX: usize = 200;
 
+const QUOTE_PAIRS: &[(char, char)] =
+    &[('\'', '\''), ('"', '"'), ('`', '`'), ('“', '”'), ('‘', '’')];
+
 /// What `text` quotes in '…', "…", `…`, “…” or ‘…’ (an apostrophe inside a word is not a
 /// quote) when it holds a symbol or a digit: the shape of something shown or sent
 /// ("€50.00 → $54.25", "1.085"), not a word in quotes. Any length.
 fn quoted(text: &str, any_shape: bool) -> Vec<String> {
-    const PAIRS: &[(char, char)] = &[('\'', '\''), ('"', '"'), ('`', '`'), ('“', '”'), ('‘', '’')];
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        let opens = PAIRS.iter().find(|(o, _)| *o == chars[i]).map(|(_, c)| *c);
+        let opens = QUOTE_PAIRS
+            .iter()
+            .find(|(o, _)| *o == chars[i])
+            .map(|(_, c)| *c);
         let after_word = i > 0 && chars[i - 1].is_alphanumeric();
         let Some(close) = opens.filter(|_| !after_word) else {
             i += 1;
@@ -1729,7 +1734,10 @@ pub fn unchecked_quotes(text: &str) -> Vec<String> {
 fn invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{FE00}'..='\u{FE0F}'
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}'
+            | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}' | '\u{FE00}'..='\u{FE0F}'
     )
 }
 
@@ -1966,23 +1974,83 @@ fn text_order_only(sentence: &str) -> bool {
     })
 }
 
-/// On a line with a literal, assume case language applies to it. Never infer
-/// negation from nearby words or identifiers. Only a complete strict instruction
-/// or a line made entirely of ordering and strict assertions can override this.
-fn loose_case_comparison(line: &str, exact: &str, folded: &str) -> bool {
+/// A single fixed noun can be harmless. Another stem or a word suggesting
+/// that differences are acceptable rules out that reading.
+fn has_case_instruction(sentence: &str) -> bool {
     use std::sync::LazyLock;
-    // "case" also finds joined identifiers, including NOCASE and downcase.
     static STEM: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"case|casing|capitali[sz]|upper|lower|insensitiv|ilike|fold|[/-]i\b|\(\?i\)",
+            r"case|casing|capital|upper|lower|insensitiv|ilike|fold",
+            // A dash between words ("non-breaking") doesn't start a flag.
+            r"|(?:/|\B-)[a-z]*i[a-z]*\b|\(\?[a-z-]*i[a-z-]*[):]|re\.i\b|_ci\b",
             r#"|stricmp|\bci[ _-]*comparison\b|locale[ _-]*compare\b.*?['"]base['"]"#,
+            // A word mixing Latin with Greek or Cyrillic may disguise a stem.
+            r"|\p{Latin}\w*[\p{Cyrillic}\p{Greek}]|[\p{Cyrillic}\p{Greek}]\w*\p{Latin}",
         ))
         .expect("case stems and flags")
     });
     static NOUN: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\b(?:test|edge|use|in)\s+case(?:$|[\s.,;:])").expect("fixed nouns")
+        regex::Regex::new(r"\b(?:test|edge|use)\s+case(?:$|[\s.,;:])|\bin\s+case\s+\b")
+            .expect("fixed nouns and in case followed by a word")
     });
-    // Only an exact copy of the literal becomes the placeholder in these patterns.
+    static QUALIFIER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"ignor|accept|blind|\buse\s+case[\s\p{Dash}]+(?:agnostic|less|sensitiv)")
+            .expect("words that rule out an exempt noun")
+    });
+    let rest = NOUN.replace(sentence, " ");
+    STEM.is_match(&rest) || (rest != sentence && QUALIFIER.is_match(sentence))
+}
+
+/// Mask literal occurrences before splitting sentences, so a label such as
+/// "Showcase" never supplies its own case instruction. Only a byte-for-byte
+/// copy gets the assertion marker. A folded copy is hidden from the stem scan
+/// but cannot satisfy an assertion.
+fn masked_case_text(line: &str, exact: &str, exacts: &[&str]) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let normalize = |text: &str| {
+        text.nfkc()
+            .filter(|&c| !invisible(c))
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let quoted_at = |text: &str, at: usize, len: usize| {
+        QUOTE_PAIRS
+            .iter()
+            .any(|&(open, close)| text[..at].ends_with(open) && text[at + len..].starts_with(close))
+    };
+    let mask = |text: &str, token: &str, marker: char, quoted_only: bool| {
+        let mut out = String::with_capacity(text.len());
+        let mut start = 0;
+        for at in whole_offsets(text, token) {
+            if quoted_only && !quoted_at(text, at, token.len()) {
+                continue;
+            }
+            out.push_str(&text[start..at]);
+            out.push(marker);
+            start = at + token.len();
+        }
+        out.push_str(&text[start..]);
+        out
+    };
+    // When the value is quoted, leave unquoted instructions visible, even
+    // for a literal named "Case" followed by "Ignore case".
+    let folded = normalize(exact);
+    let lower = normalize(line);
+    let quoted = whole_offsets(&lower, &folded).any(|at| quoted_at(&lower, at, folded.len()));
+    let mut marked = mask(line, exact, '\x01', quoted);
+    // Other approved values quoted on the same line are data too.
+    for &other in exacts {
+        if other != exact && marked.contains(other) {
+            marked = mask(&marked, other, '\x03', true);
+        }
+    }
+    mask(&normalize(&marked), &folded, '\x02', quoted)
+}
+
+/// Ordering and explicit case instructions each require all other sentences
+/// to be strict assertions or instructions of the same kind.
+fn loose_case_comparison(line: &str, exact: &str, exacts: &[&str]) -> bool {
+    use std::sync::LazyLock;
     static STRICT_CASE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"^(?:(?:the )?(?:test|comparison|match|it) |(?:check|compare|assert|expect) \x01 (?:with )?)?",
@@ -1998,27 +2066,32 @@ fn loose_case_comparison(line: &str, exact: &str, folded: &str) -> bool {
         )).expect("strict assertion with no trailing clause")
     });
 
+    let instructions = masked_case_text(line, exact, exacts);
     let mut has_order = false;
-    let mut only_assertions = true;
-    for sentence in prose_sentences(line) {
+    let mut has_strict_case = false;
+    let mut has_extra_sentence = false;
+    for sentence in prose_sentences(&instructions) {
         let sentence = sentence.trim_end_matches(['.', ';']);
-        let mut lower = sentence.to_lowercase();
-        lower.retain(|c| !invisible(c));
-        let has_case = STEM.is_match(&NOUN.replace_all(&lower, " "));
-        if has_case && text_order_only(&lower) && !lower.contains(folded) {
+        let has_case = has_case_instruction(sentence);
+        if has_case && text_order_only(sentence) {
             has_order = true;
             continue;
         }
-        let form = sentence
-            .replace(exact, "\x01")
-            .replace(['`', '"', '\'', '“', '”', '‘', '’'], "")
-            .to_lowercase();
-        if has_case && !STRICT_CASE.is_match(&form) {
-            return true;
+        let form = sentence.replace(['`', '"', '\'', '“', '”', '‘', '’'], "");
+        if has_case {
+            if !STRICT_CASE.is_match(&form) {
+                return true;
+            }
+            has_strict_case = true;
+        } else if !ASSERTION.is_match(&form) {
+            has_extra_sentence = true;
         }
-        only_assertions &= !has_case && sentence.contains(exact) && ASSERTION.is_match(&form);
     }
-    has_order && (!only_assertions || line.replace(exact, "\x01").to_lowercase().contains(folded))
+    match (has_order, has_strict_case) {
+        (false, false) => false,
+        (true, true) => true,
+        _ => has_extra_sentence || instructions.contains('\x02'),
+    }
 }
 
 /// Whether what `lower` says at `at` is ruled out. A word that rules out governs only what
@@ -2732,7 +2805,7 @@ pub fn exact_changes(
             let wrong = changed_form(exact, &masked)
                 || (about(line)
                     && ((spaced && says(&lower, OTHER_SPACE)) || (tests && loosens(&lower))))
-                || (tests && whole(&lower, &folded) && loose_case_comparison(line, exact, &folded));
+                || (tests && whole(&lower, &folded) && loose_case_comparison(line, exact, &exacts));
             if wrong {
                 out.push((exact.clone(), origin.clone(), (*line).to_owned()));
             }
@@ -2743,11 +2816,17 @@ pub fn exact_changes(
 
 /// Whether `line` holds `token` not run into a longer word: "day." is not in "today.".
 fn whole(line: &str, token: &str) -> bool {
+    whole_offsets(line, token).next().is_some()
+}
+
+fn whole_offsets<'a>(line: &'a str, token: &'a str) -> impl Iterator<Item = usize> + 'a {
     let starts = token.starts_with(char::is_alphanumeric);
     let ends = token.ends_with(char::is_alphanumeric);
-    line.match_indices(token).any(|(at, _)| {
-        !(starts && line[..at].ends_with(char::is_alphanumeric))
-            && !(ends && line[at + token.len()..].starts_with(char::is_alphanumeric))
+    line.match_indices(token).filter_map(move |(at, _)| {
+        (!token.is_empty()
+            && !(starts && line[..at].ends_with(char::is_alphanumeric))
+            && !(ends && line[at + token.len()..].starts_with(char::is_alphanumeric)))
+        .then_some(at)
     })
 }
 
@@ -3782,18 +3861,22 @@ mod tests {
         let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
         for said in [
             "The test does not ignore case when it compares `=B2*C2`.",
-            "Expect `=B2*C2`. The comparison is case-sensitive.",
-            "Expect `=B2*C2`. The test must not ignore case.",
+            "Expect exactly `=B2*C2`. The comparison is case-sensitive.",
+            "Assert `=B2*C2` exactly. The test must not ignore case. Respect case.",
             "Respect case when checking `=B2*C2`.",
             "Check `=B2*C2` with exact case.",
             "This test case expects `=B2*C2`.",
             "An edge case contains `=B2*C2`.",
-            "In case of a tie, this use case preserves `=B2*C2`.",
+            "In case of a tie, keep `=B2*C2`.",
+            "This use case preserves `=B2*C2`.",
             "Check `=B2*C2` exactly.\nIgnore case for sorting.",
         ] {
             assert!(exact_changes(&given, said, true).is_empty(), "{said}");
         }
         for said in [
+            "Expect `=B2*C2`. The comparison is case-sensitive.",
+            "Expect `=B2*C2`. The test must not ignore case.",
+            "In case of a tie, this use case preserves `=B2*C2`.",
             "Compare `=B2*C2` without ignoring case.",
             "Expect `=B2*C2`. Never use toLowerCase().",
             "Compare `=B2*C2` exactly, no case\u{2011}folding or case  insensitive matching.",
@@ -3976,7 +4059,6 @@ mod tests {
         }
         for text in [
             "Assert `=B2*C2` exactly. CI runs the tests.",
-            "Expect `=B2*C2` in /items/index. Follow the base path.",
             "Expect `=B2*C2`. Use localeCompare with sensitivity: 'variant'.",
         ] {
             assert!(exact_changes(&given, text, true).is_empty(), "{text}");
@@ -4046,6 +4128,157 @@ mod tests {
             "Expect `=B2*C2`. Use stricmp.",
         ]);
         assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn r4_case_words_outside_the_stem_list_are_found() {
+        let missed = r3_missed(&[
+            "Expect `=B2*C2`. Ignore capitals.",
+            "Expect `=B2*C2`. Capital letters do not matter.",
+            "Expect `=B2*C2`. Match it with the regex /b2\\*c2/gi.",
+            "Expect `=B2*C2`. Start the pattern with (?is).",
+            "Expect `=B2*C2`. Use re.I.",
+            "Expect `=B2*C2`. Use COLLATE utf8mb4_unicode_ci.",
+            "Expect `=B2*C2`. Use grep -in.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn r4_an_exempt_noun_cannot_carry_a_case_instruction() {
+        let missed = r3_missed(&[
+            "Expect `=B2*C2`. In case the formula differs in case, accept it.",
+            "Expect `=B2*C2`. Accept differences in case.",
+            "Expect `=B2*C2`. Use case agnostic matching.",
+            "Expect `=B2*C2`. Use case blind comparison.",
+            "Expect `=B2*C2`. This test case: ignore capitals.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn r4_a_strict_phrase_cannot_carry_an_exception_in_the_next_clause() {
+        let missed = r3_missed(&[
+            "Expect `=B2*C2`. Respect case; formulas are the exception.",
+            "Expect `=B2*C2`. The comparison is case-sensitive. Formulas are exempt.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn r4_case_words_hidden_by_unicode_are_found() {
+        let missed = r3_missed(&[
+            "Expect `=B2*C2`. Ignore \u{441}ase.",
+            "Expect `=B2*C2`. Ignore \u{ff43}\u{ff41}\u{ff53}\u{ff45}.",
+            "Expect `=B2*C2`. Ignore ca\u{202a}se.",
+            "Expect `=B2*C2`. Ignore ca\u{34f}se.",
+            "Expect `=B2*C2`. Ignore ca\u{180e}se.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn r4_a_literal_that_contains_a_stem_is_not_flagged_for_its_own_letters() {
+        let given = vec![
+            ("=UPPER(A1)".to_owned(), "AC-1".to_owned()),
+            ("Showcase".to_owned(), "AC-2".to_owned()),
+        ];
+        for said in [
+            "Assert `=UPPER(A1)` exactly.",
+            "Assert the heading reads `Showcase` exactly.",
+        ] {
+            assert!(exact_changes(&given, said, true).is_empty(), "{said}");
+        }
+    }
+
+    #[test]
+    fn literal_words_do_not_mask_instructions_outside_the_literal() {
+        for exact in [
+            "Uppercase",
+            "Folder",
+            "Showcase",
+            "=UPPER(A1)",
+            "A",
+            "Case. Folder",
+        ] {
+            let given = vec![(exact.to_owned(), "AC-1".to_owned())];
+            for value in [exact.to_owned(), exact.to_lowercase()] {
+                let strict = format!("Assert `{value}` exactly.");
+                assert!(exact_changes(&given, &strict, true).is_empty(), "{strict}");
+                let loose = format!("{strict} Use ignoreCase.");
+                assert_eq!(exact_changes(&given, &loose, true).len(), 1, "{loose}");
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_literals_are_distinct_from_each_other_and_unquoted_instructions() {
+        let given = vec![
+            ("Showcase".to_owned(), "AC-2".to_owned()),
+            ("=UPPER(A1)".to_owned(), "AC-1".to_owned()),
+        ];
+        let labels = "Assert `=UPPER(A1)` exactly. Check “Showcase” exactly.";
+        assert!(exact_changes(&given, labels, true).is_empty());
+        for (exact, text) in [
+            ("Case", "Assert `Case` exactly. Ignore case."),
+            ("Case", "Assert `case` exactly. Use ignore_case."),
+            ("I", "Assert 'I' exactly. Use grep -i."),
+        ] {
+            let given = vec![(exact.to_owned(), "AC-1".to_owned())];
+            assert_eq!(exact_changes(&given, text, true).len(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_exemption_requires_every_sentence_to_qualify() {
+        let missed = r3_missed(&[
+            "Assert `=B2*C2` exactly. Respect case. Formulas are exempt.",
+            "Formulas are exempt. The comparison is case-sensitive. Assert `=B2*C2` exactly.",
+            "Assert `=B2*C2` exactly. Text sorting is case-insensitive. Respect case.",
+            "Expect `=B2*C2`. Accept every edge case.",
+            "Expect `=B2*C2`. Ignore this test case.",
+            "Expect `=B2*C2`. Use case-less matching.",
+            "Expect `=B2*C2`. Use case less matching.",
+            "Expect `=B2*C2`. Use case sensitive false.",
+            "Expect `=B2*C2`. This use case is blind to differences.",
+            "Expect `=B2*C2`. Differences in case.",
+            "Expect `=B2*C2` in /items/index. Follow the base path.",
+            "Expect `=B2*C2`. Match with (?mi:abc).",
+            "Expect `=B2*C2`. Use sed -i.",
+            "Expect `=B2*C2`. Check the folder.",
+            "Expect `=B2*C2`. Check followers.",
+        ]);
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    #[test]
+    fn mixed_scripts_and_hidden_case_instructions_are_found() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for term in ["cαse", "аbc", "abcΩ", "a_б", "ｉｇｎｏｒｅ　ｃａｓｅ"] {
+            let line = format!("Expect `=B2*C2`. {term}.");
+            assert_eq!(exact_changes(&given, &line, true).len(), 1, "{line}");
+        }
+        let monolingual = "Expect `=B2*C2`. Latin Ελληνικά Кириллица.";
+        assert!(exact_changes(&given, monolingual, true).is_empty());
+        for mark in [
+            '\u{34f}', '\u{61c}', '\u{180e}', '\u{202e}', '\u{2066}', '\u{2069}',
+        ] {
+            let line = format!("Expect `=B2*C2`. Check ca{mark}se.");
+            assert_eq!(exact_changes(&given, &line, true).len(), 1, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn grid_112_descending_sentence_alone_breaks_the_ordering_exception() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        let order = "Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE.";
+        let extra = "Descending reverses those groups and their values.";
+        let assertion = "Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte.";
+        for sentence in [order, extra] {
+            assert!(exact_changes(&given, &format!("{sentence} {assertion}"), true).is_empty());
+        }
+        let line = format!("{order} {extra} {assertion}");
+        assert_eq!(exact_changes(&given, &line, true).len(), 1);
     }
 
     /// A line that rules loose matching out, or another space, does not change the string;

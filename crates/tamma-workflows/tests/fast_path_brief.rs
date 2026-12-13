@@ -240,6 +240,15 @@ fn brief_puts_sorting_in_behavior_and_accepts_the_exact_formula_in_one_call() {
 }
 
 #[test]
+fn brief_repairs_a_gridcalc_order_with_an_extra_sentence_without_case_words() {
+    // Without "case-only ties" or a trailing clause, the extra sentence alone
+    // disqualifies this otherwise strict ordering and formula assertion.
+    check_gridcalc_brief(Some(
+        "Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE. Descending reverses those groups and their values. Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte."
+    ));
+}
+
+#[test]
 fn brief_repairs_the_recorded_mixed_gridcalc_expectation_once() {
     // GRID-112, run 20261213T015802, PROVIDER_RUN.TURN.STREAMED event 676, T3.expected.
     check_gridcalc_brief(Some(
