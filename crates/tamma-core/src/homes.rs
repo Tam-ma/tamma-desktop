@@ -3210,30 +3210,29 @@ mod tests {
         let text_of = |unit: &str, bytes: usize| {
             [unit.repeat(bytes / unit.len()), "/home/al1".into()].concat()
         };
-        // The fastest of a few runs: the least disturbed by other work on the machine.
-        let fastest = |text: &str| {
-            (0..3)
-                .map(|_| {
-                    let started = std::time::Instant::now();
-                    std::hint::black_box(scrub_with_homes(text, &["/home/al"]));
-                    started.elapsed()
-                })
-                .min()
-                .unwrap_or_default()
+        let time = |text: &str| {
+            let started = std::time::Instant::now();
+            std::hint::black_box(scrub_with_homes(text, &["/home/al"]));
+            started.elapsed()
         };
         for unit in units {
-            let small = fastest(&text_of(unit, 64 * 1024));
-            let large = fastest(&text_of(unit, 256 * 1024));
+            let (small_text, large_text) = (text_of(unit, 64 * 1024), text_of(unit, 256 * 1024));
+            // The fastest of three runs of each size, least disturbed by other work on the
+            // machine. The sizes take turns, so a burst of load slows both rather than one.
+            let (mut small, mut large) = (std::time::Duration::MAX, std::time::Duration::MAX);
+            for _ in 0..3 {
+                small = small.min(time(&small_text));
+                large = large.min(time(&large_text));
+            }
             assert!(
                 large < small * 8 + std::time::Duration::from_millis(50),
                 "{unit:?}: 64 KiB took {small:?}, 256 KiB took {large:?}"
             );
             // `/home/al1` is not this computer's home (`/home/al`); after a quote it is another
             // user's, so it may go, but nothing before it changes.
-            let text = text_of(unit, 256 * 1024);
-            let out = scrub_with_homes(&text, &["/home/al"]);
+            let out = scrub_with_homes(&large_text, &["/home/al"]);
             assert!(
-                out.starts_with(&text[..256 * 1024 - unit.len()]),
+                out.starts_with(&large_text[..256 * 1024 - unit.len()]),
                 "{unit:?}"
             );
         }
