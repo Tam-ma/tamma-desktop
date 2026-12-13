@@ -359,7 +359,7 @@ fn advance_to_task(
 #[test]
 fn diff_cap_reached_team_majority_accepts_and_advances_to_delivery() {
     let (h, repo) = Harness::new().with_git();
-    let wf = h.open();
+    let wf = open_with_settle_chat(&h, h.config());
     distinct_accounts(&h);
     set_dial(&wf, 100);
     h.implementer.on(
@@ -1500,7 +1500,7 @@ fn accept_without_valid_diff_action_fails_closed_to_person() {
 #[test]
 fn diff_person_path_resets_budget_and_never_leaks_paths_or_issue_ids_in_events() {
     let (h, repo) = Harness::new().with_git();
-    let wf = h.open();
+    let wf = open_with_settle_chat(&h, h.config());
     distinct_accounts(&h);
     set_dial(&wf, 100);
     h.implementer.on(
@@ -1673,7 +1673,7 @@ fn diff_settle_prompt_bounds_large_diffs_and_disables_textconv() {
             &format!("sh -c 'touch {} && exit 1'", marker.display()),
         ],
     );
-    let wf = h.open();
+    let wf = open_with_settle_chat(&h, h.config());
     distinct_accounts(&h);
     set_dial(&wf, 100);
     // Write a `.gitattributes` referencing the configured textconv filter plus a >40 KiB file.
@@ -1707,11 +1707,12 @@ fn diff_settle_prompt_bounds_large_diffs_and_disables_textconv() {
     );
 }
 
-/// Non-landed completion remediation (`!landed` in `start_completion_remediation`) resets
-/// `settle_rounds` to 0 alongside `review_budget_from`, so the next diff-review cycle gets a
-/// fresh extra settle round rather than carrying over `settle_rounds = 1` from before remediation.
-#[test]
-fn non_landed_completion_remediation_resets_settle_rounds() {
+/// A nonempty change gets an item-by-item read during review. Keep its answer
+/// separate from the queued votes, independent of which turn runs first.
+fn open_with_settle_chat(
+    h: &Harness,
+    mut cfg: tamma_workflows::WorkflowsConfig,
+) -> tamma_workflows::Workflows {
     use std::sync::Arc;
     use tamma_workflows::ports::{ChatModel, PortError};
 
@@ -1741,19 +1742,27 @@ fn non_landed_completion_remediation_resets_settle_rounds() {
         }
     }
 
-    let (h, repo) = Harness::new().with_git();
-    let mut cfg = h.config();
-    cfg.ports.forge = Arc::new(common::LocalMergeForge);
     cfg.ports.chat = Arc::new(SettleAndClaimsDone(h.chat.clone()));
     let events = h.events.clone();
-    let wf = common::open_after_tutorial(
+    common::open_after_tutorial(
         cfg,
         Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
             events.lock().unwrap().push(e.clone());
             Ok(())
         }),
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// Non-landed completion remediation (`!landed` in `start_completion_remediation`) resets
+/// `settle_rounds` to 0 alongside `review_budget_from`, so the next diff-review cycle gets a
+/// fresh extra settle round rather than carrying over `settle_rounds = 1` from before remediation.
+#[test]
+fn non_landed_completion_remediation_resets_settle_rounds() {
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = h.config();
+    cfg.ports.forge = std::sync::Arc::new(common::LocalMergeForge);
+    let wf = open_with_settle_chat(&h, cfg);
     distinct_accounts(&h);
     set_dial(&wf, 100);
     h.implementer.on(

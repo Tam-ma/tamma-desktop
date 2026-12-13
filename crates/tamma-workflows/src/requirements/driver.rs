@@ -1050,6 +1050,7 @@ impl Workflows {
             None => None,
         };
         let inp = StageInputs {
+            issue_id: work.as_ref().map(|w| w.issue_id.clone()),
             request: data.request.clone(),
             clarified: data.clarified.clone(),
             seeds: data.seeds.clone(),

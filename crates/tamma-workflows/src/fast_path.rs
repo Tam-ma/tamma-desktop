@@ -20,12 +20,12 @@ use crate::lifecycle::{Settle, StageSpec};
 pub const STAGE_ID: &str = "brief";
 
 /// Maximum request/brief length (in Unicode scalar values) eligible for the automatic heuristic.
-pub const MAX_BRIEF_CHARS: usize = 4_000;
+pub const MAX_BRIEF_CHARS: usize = 12_000;
 
 /// Maximum tracked file count in the repository eligible for the automatic heuristic.
 pub const MAX_TRACKED_FILES: usize = 300;
 
-const BRIEF_PROMPT: &str = "Produce one combined `work-brief` JSON document with `findings`, `ambiguity`, `plan`, `testSpec`, and (whenever `plan.tasks[].files` touches frontend/UI files) a grounded `ux` design brief. Score `ambiguity` from 0.0 to 1.0 against the internal threshold 0.5 (never ask the person for a threshold); set `recommendation` to `clarify` or `escalate` if genuine ambiguities block implementation. Bind every `testSpec.cases[].taskId` to a task id in `plan.tasks`. Give each `plan.tasks[].title` a short name of at most 200 characters; put the detail in its `testIntent` (at most 2,000) or in `plan.summary`. When approved requirements have acceptance criteria, cover every criterion in `plan.acceptanceTests` and deliver every asked item, keeping asked exact strings byte for byte. Do not edit project files.";
+const BRIEF_PROMPT: &str = "Produce one combined `work-brief` JSON document with `findings`, `ambiguity`, `plan`, `testSpec`, and (whenever `plan.tasks[].files` touches frontend/UI files) a grounded `ux` design brief. Score `ambiguity` from 0.0 to 1.0 against the internal threshold 0.5 (never ask the person for a threshold); set `recommendation` to `clarify` or `escalate` if genuine ambiguities block implementation. Bind every `testSpec.cases[].taskId` to a task id in `plan.tasks`. Give each `plan.tasks[].title` a short name of at most 200 characters; put the detail in its `testIntent` (at most 2,000) or in `plan.summary`. When approved requirements have acceptance criteria, cover every criterion in `plan.acceptanceTests` and deliver every asked item, keeping asked exact strings byte for byte. Keep every field crisp and concise without repeating the requirements verbatim, keeping the whole brief compact (~5–8 KiB total): 3–5 one-line `findings` citing only key files, 3–5 crisp `plan.tasks` with concise 1-sentence `testIntent`, one short 1-sentence `testSpec` case per task (do not duplicate `plan.acceptanceTests` as long essays), and ultra-concise 1-phrase `ux` entries. Design `plan.acceptanceTests` and `testSpec` for fast, in-process unit/handler tests matching the project's existing test runner — test modules, HTTP handlers, Worker fetch/Durable Objects, and UI logic directly via in-process calls or lightweight stubs instead of spawning dev servers (`wrangler dev`, `vite`, etc.) or building headless-browser/CDP harnesses inside unit tests (Tamma runs automated headless browser checks in `visual_verify`). Do not edit project files.";
 
 /// Builds the single `brief` stage replacing `research`, `ambiguity`, `plan`, and `test_spec`.
 pub fn stage() -> StageDef {
@@ -149,7 +149,7 @@ fn is_small_by_heuristic(p: &StartParams, repo_path: Option<&Path>) -> bool {
 /// - `stages` must contain all four planning stages (`research`, `ambiguity`, `plan`, `test_spec`).
 /// - If `input.size` is explicitly set to `"small"`, the fast path activates.
 /// - Otherwise (including omitted `size` or any other value such as `"large"`), the fixed
-///   heuristic decides from the actual request and repository: brief <= 4,000 chars, <= 300
+///   heuristic decides from the actual request and repository: brief <= 12,000 chars, <= 300
 ///   tracked files, and no migration, security, or multi-service work.
 ///
 /// When activated, replaces `research`, `ambiguity`, `plan`, `test_spec` (and any inserted
@@ -192,6 +192,9 @@ mod tests {
             BRIEF_PROMPT.contains("`plan.tasks[].title` a short name of at most 200 characters")
         );
         assert!(BRIEF_PROMPT.contains("put the detail in its `testIntent`"));
+        assert!(BRIEF_PROMPT.contains("Keep every field crisp and concise"));
+        assert!(BRIEF_PROMPT.contains("fast, in-process unit/handler tests"));
+        assert!(BRIEF_PROMPT.contains("one short 1-sentence `testSpec` case per task"));
     }
 
     #[test]
