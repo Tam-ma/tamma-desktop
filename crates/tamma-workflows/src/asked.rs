@@ -1730,15 +1730,13 @@ pub fn unchecked_quotes(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Characters that show nothing: a string with one of them is not the string without it.
+/// Keep the Unicode property in sync with the regex crate's character data.
 fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}'
-            | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}' | '\u{FE00}'..='\u{FE0F}'
-    )
+    use std::sync::LazyLock;
+    static IGNORABLE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\p{Default_Ignorable_Code_Point}").expect("Unicode default ignorables")
+    });
+    !c.is_ascii() && IGNORABLE.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
 /// What a string shows, less its spaces and invisible characters, with curly quotes as
@@ -1981,23 +1979,28 @@ fn has_case_instruction(sentence: &str) -> bool {
     static STEM: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"case|casing|capital|upper|lower|insensitiv|ilike|fold",
-            // A dash between words ("non-breaking") doesn't start a flag.
-            r"|(?:/|\B-)[a-z]*i[a-z]*\b|\(\?[a-z-]*i[a-z-]*[):]|re\.i\b|_ci\b",
+            // A short option has a single dash. A regex needs a pattern
+            // between slashes, unless the instruction names the /i flag.
+            r"|(?:^|[^\w-])-[a-z]*i[a-z]*(?:$|[^\w-])",
+            r"|/(?:\\.|[^/\\])+/[dgimsuvxy]*i[dgimsuvxy]*(?:$|[^\w./-]|\.(?:\w+\(|\s|$))",
+            r"|/i\s+flag\b|\(\?[a-z-]*i[a-z-]*[):]|re\.i\b|_ci\b",
             r#"|stricmp|\bci[ _-]*comparison\b|locale[ _-]*compare\b.*?['"]base['"]"#,
-            // A word mixing Latin with Greek or Cyrillic may disguise a stem.
-            r"|\p{Latin}\w*[\p{Cyrillic}\p{Greek}]|[\p{Cyrillic}\p{Greek}]\w*\p{Latin}",
+            // Exclude micro and ohm in units. After normalization and
+            // lowercasing, both spellings of each sign read as μ or ω.
+            r"|\p{Latin}\w*[[\p{Cyrillic}\p{Greek}]--[μω]]",
+            r"|[[\p{Cyrillic}\p{Greek}]--[μω]]\w*\p{Latin}",
         ))
         .expect("case stems and flags")
     });
     static NOUN: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\b(?:test|edge|use)\s+case(?:$|[\s.,;:])|\bin\s+case\s+\b")
-            .expect("fixed nouns and in case followed by a word")
+        regex::Regex::new(r"\b(?:test|edge|use)\s+case(?:$|[\s.,;:])|\bin\s+case(\P{L})")
+            .expect("fixed nouns and in case followed by a non-letter")
     });
     static QUALIFIER: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"ignor|accept|blind|\buse\s+case[\s\p{Dash}]+(?:agnostic|less|sensitiv)")
             .expect("words that rule out an exempt noun")
     });
-    let rest = NOUN.replace(sentence, " ");
+    let rest = NOUN.replace(sentence, " $1");
     STEM.is_match(&rest) || (rest != sentence && QUALIFIER.is_match(sentence))
 }
 
@@ -2006,10 +2009,22 @@ fn has_case_instruction(sentence: &str) -> bool {
 /// copy gets the assertion marker. A folded copy is hidden from the stem scan
 /// but cannot satisfy an assertion.
 fn masked_case_text(line: &str, exact: &str, exacts: &[&str]) -> String {
+    use std::sync::LazyLock;
     use unicode_normalization::UnicodeNormalization;
+    static NONSPACING: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\p{Mn}").expect("Unicode nonspacing marks"));
     let normalize = |text: &str| {
+        if text.is_ascii() {
+            return text.to_ascii_lowercase();
+        }
+        // Decompose accented letters before removing nonspacing marks.
+        // Only the instruction scan uses this form, never the exact comparison.
         text.nfkc()
-            .filter(|&c| !invisible(c))
+            .nfd()
+            .filter(|&c| {
+                c.is_ascii() || !(invisible(c) || NONSPACING.is_match(c.encode_utf8(&mut [0; 4])))
+            })
+            .nfc()
             .flat_map(char::to_lowercase)
             .collect::<String>()
     };
@@ -4242,7 +4257,6 @@ mod tests {
             "Expect `=B2*C2`. Use case sensitive false.",
             "Expect `=B2*C2`. This use case is blind to differences.",
             "Expect `=B2*C2`. Differences in case.",
-            "Expect `=B2*C2` in /items/index. Follow the base path.",
             "Expect `=B2*C2`. Match with (?mi:abc).",
             "Expect `=B2*C2`. Use sed -i.",
             "Expect `=B2*C2`. Check the folder.",
@@ -4254,7 +4268,7 @@ mod tests {
     #[test]
     fn mixed_scripts_and_hidden_case_instructions_are_found() {
         let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
-        for term in ["cαse", "аbc", "abcΩ", "a_б", "ｉｇｎｏｒｅ　ｃａｓｅ"] {
+        for term in ["cαse", "аbc", "abcΔ", "a_б", "ｉｇｎｏｒｅ　ｃａｓｅ"] {
             let line = format!("Expect `=B2*C2`. {term}.");
             assert_eq!(exact_changes(&given, &line, true).len(), 1, "{line}");
         }
@@ -4825,5 +4839,112 @@ mod tests {
             .map(|(s, _)| s)
             .collect();
         assert_eq!(passive, ["npm test"]);
+    }
+
+    #[test]
+    fn ignorable_ranges_and_nonspacing_marks_do_not_hide_case_instructions() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for range in [
+            0x115f..=0x1160,
+            0x17b4..=0x17b5,
+            0x180b..=0x180d,
+            0x3164..=0x3164,
+            0xe0000..=0xe007f,
+            0xe0100..=0xe01ef,
+        ] {
+            for code in range {
+                let c = char::from_u32(code).expect("valid character in the test range");
+                assert!(invisible(c), "U+{code:04X}");
+                let line = format!("Expect `=B2*C2`. Ignore ca{c}se.");
+                assert_eq!(exact_changes(&given, &line, true).len(), 1, "U+{code:04X}");
+            }
+        }
+        assert!(!invisible('\u{301}'));
+        assert_eq!(
+            exact_changes(&given, "Expect `=B2*C2`. Ignore cáse.", true).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn units_and_paths_remain_distinct_from_disguised_words_and_flags() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for term in [
+            "µm",
+            "Ωm",
+            "kΩ",
+            "Ωm",
+            "abcΩ",
+            "/items/index",
+            "/src/sim.rs",
+            "--ignore",
+            "In case, keep it",
+            "In case: keep it",
+            "In case (as before), keep it",
+        ] {
+            let text = format!("Assert `=B2*C2` exactly. {term}.");
+            assert!(exact_changes(&given, &text, true).is_empty(), "{text}");
+        }
+        for term in [
+            "cαse",
+            "сase",
+            "Read/write /abc/i",
+            r"/a\/b/gi",
+            "/b2/i.test(output)",
+            "grep -in",
+            "the /i flag",
+        ] {
+            let text = format!("Assert `=B2*C2` exactly. {term}.");
+            assert_eq!(exact_changes(&given, &text, true).len(), 1, "{text}");
+        }
+    }
+
+    /// One-based row numbers from the scoped round-five review of #790.
+    #[test]
+    fn r5_probes() {
+        let given = vec![("=B2*C2".to_owned(), "AC-1".to_owned())];
+        for (row, text, must_flag) in [
+            // Default-ignorable code points and combining acute accent.
+            (2, "Expect `=B2*C2`. Ignore ca\u{180b}se.", true),
+            (3, "Expect `=B2*C2`. Ignore ca\u{3164}se.", true),
+            (4, "Expect `=B2*C2`. Ignore ca\u{e0041}se.", true),
+            (5, "Expect `=B2*C2`. Ignore ca\u{e0100}se.", true),
+            (6, "Expect `=B2*C2`. Ignore ca\u{17b4}se.", true),
+            (7, "Expect `=B2*C2`. Ignore ca\u{301}se.", true),
+            // Regex and short-option flags still count. Paths and long options do not.
+            (17, "Expect `=B2*C2`. Match with /b2\\*c2/I.", true),
+            (18, "Expect `=B2*C2`. Match with /b2\\*c2/iu.", true),
+            (23, "Expect `=B2*C2`. Use grep -ni.", true),
+            (24, "Expect `=B2*C2`. Use -i.", true),
+            (28, "Assert `=B2*C2` exactly. Read/write the file.", false),
+            (29, "Assert `=B2*C2` exactly in /src/main.rs.", false),
+            (30, "Assert `=B2*C2` exactly. Run with --timeout 5.", false),
+            // Metric units.
+            (
+                31,
+                "Assert `=B2*C2` exactly. Values are in \u{3bc}m.",
+                false,
+            ),
+            (
+                32,
+                "Assert `=B2*C2` exactly. The resistor is 10k\u{3a9}.",
+                false,
+            ),
+            // Punctuation after "in case" and the neighboring noun controls.
+            (
+                44,
+                "Assert `=B2*C2` exactly. The test case is 1.5 and 2.5.",
+                false,
+            ),
+            (
+                45,
+                "Assert `=B2*C2` exactly. In case, of course, nothing changes.",
+                false,
+            ),
+            (46, "Assert `=B2*C2` exactly. Per the use case doc.", false),
+        ] {
+            let flagged = !exact_changes(&given, text, true).is_empty();
+            assert_eq!(flagged, must_flag, "probe {row}: {text}");
+        }
     }
 }
