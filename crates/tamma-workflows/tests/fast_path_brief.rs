@@ -243,7 +243,8 @@ fn brief_keeps_an_exact_formula_alongside_case_insensitive_sorting() {
         {"criterion": "AC-1", "test": "ac1_moved_formula"}
     ]);
     brief["testSpec"]["cases"][0]["expected"] = json!(
-        "Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE. Descending reverses those groups and their values. Errors then blanks trail both, and ties retain input order, including case-only ties. Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte, outside raw cells match the original, the direct reference reads the new occupant, and the total keeps its range and sum."
+        // GRID-112, run 20261213T015802, PROVIDER_RUN.TURN.STREAMED event 676, T3.expected.
+        "Pin the first row exactly when every nonblank value there is text and a number occurs anywhere below in the selection. Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE. Descending reverses those groups and their values. Errors then blanks trail both, and ties retain input order, including case-only ties. Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte, outside raw cells match the original, the direct reference reads the new occupant, and the total keeps its range and sum."
     );
     h.agent.push_body(K::WorkBrief, brief.clone());
     let id = start_brief_with_requirements(
@@ -273,7 +274,7 @@ fn brief_keeps_an_exact_formula_alongside_case_insensitive_sorting() {
     assert_eq!(spec["envelope"]["body"], brief["testSpec"]);
 }
 
-/// Case 2: a changed exact string in `testSpec` is sent back with `ASKED.EXACT_CHANGED`
+/// Case 2: a changed exact string in `testSpec` is sent back with `ASKED.EXACT_STRING_CHANGED`
 /// prefixed under `/testSpec`.
 #[test]
 fn brief_rejects_changed_exact_string() {
@@ -319,7 +320,7 @@ fn brief_rejects_changed_exact_string() {
         repair_violations
             .iter()
             .any(|v| v.code == asked::EXACT_CHANGED && v.pointer.starts_with("/testSpec")),
-        "expected ASKED.EXACT_CHANGED under /testSpec, got {repair_violations:?}"
+        "expected ASKED.EXACT_STRING_CHANGED under /testSpec, got {repair_violations:?}"
     );
 }
 
