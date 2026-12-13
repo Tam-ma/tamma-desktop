@@ -2,7 +2,7 @@
 //! - burst append throughput of at least 1,000 events/s (catches a constant per-append cost of
 //!   about 100 ms per batch of 100);
 //! - append latency that does not grow with the store: the median of the last 50 batches
-//!   (15,000 to 20,000 events) within 4x + 25 ms of the median of appends to a small store
+//!   (15,000 to 20,000 events) within 3x + 5 ms of the median of appends to a small store
 //!   (under 2,000 events) timed in the same window, so a load burst slows both alike;
 //! - no stall storm: append p95 under 1.5 s and no single batch over 3 s.
 //!
@@ -73,13 +73,16 @@ const _: () = assert!(SMALL * BATCH < 2_000, "the small store must stay small");
 fn append_growth_ok(large: &[Duration], small: &[Duration]) -> (bool, Duration, Duration) {
     let small = percentile(small.to_vec(), 50);
     let large = percentile(large.to_vec(), 50);
-    (large < small * 4 + Duration::from_millis(25), small, large)
+    (large < small * 3 + Duration::from_millis(5), small, large)
 }
 
 /// Whether the burst had no stall storm: see the module comment for why shorter stalls pass.
 fn append_tail_ok(latencies: &[Duration]) -> (bool, Duration, Duration) {
     let p95 = p95(latencies.to_vec());
-    let max = latencies.iter().copied().max().unwrap_or_default();
+    let max = latencies
+        .iter()
+        .copied()
+        .fold(Duration::ZERO, Duration::max);
     (
         p95 < Duration::from_millis(1_500) && max < Duration::from_secs(3),
         p95,
