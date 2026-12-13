@@ -10,9 +10,8 @@ use std::sync::{Arc, Mutex};
 use common::{design_brief, git, pending_task, respond, Harness};
 use serde_json::{json, Value};
 use tamma_workflows::asked::{self, Source, SourceKind};
-use tamma_workflows::documents::{examples, DocumentTypeKey as K, ReferenceSets};
-use tamma_workflows::engine::StageDef;
-use tamma_workflows::lifecycle::{Settle, StageSpec};
+use tamma_workflows::documents::{examples, DocumentTypeKey as K};
+use tamma_workflows::fast_path::stage as brief_stage;
 use tamma_workflows::ports::{ChatReply, ImplementPhase, PortError, ToolCall};
 use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
 use tamma_workflows::{WorkflowEvent, Workflows};
@@ -60,24 +59,6 @@ impl RequirementsModel for ReqModel {
                 }),
             });
         Ok(reply.to_string())
-    }
-}
-
-fn brief_stage() -> StageDef {
-    StageDef::Lifecycle {
-        spec: Box::new(StageSpec {
-            stage_id: "brief".into(),
-            document_type: K::WorkBrief,
-            role: "planner".into(),
-            action: "plan-work".into(),
-            brief: "Produce the combined findings, clarity check, plan, test specification, and optional UX brief.".into(),
-            input_stages: vec![],
-            reviewers: 0,
-            subject: None,
-            refs: ReferenceSets::default(),
-            settle: Some(Settle::Team),
-        }),
-        review_of: None,
     }
 }
 
@@ -249,6 +230,47 @@ fn brief_rejects_acceptance_criterion_with_no_test() {
             .any(|v| v.code == "PLAN.ACCEPTANCE_TEST_MISSING" && v.pointer.starts_with("/plan")),
         "expected PLAN.ACCEPTANCE_TEST_MISSING under /plan, got {repair_violations:?}"
     );
+}
+
+/// GRID-112: the first draft already asserted the literal formula. Moving it out of
+/// the case that also described text sorting cost a second planner turn.
+#[test]
+fn brief_keeps_an_exact_formula_alongside_case_insensitive_sorting() {
+    let h = Harness::new();
+    let (wf, model) = open_with_requirements(&h);
+    let mut brief = examples::valid_example(K::WorkBrief);
+    brief["plan"]["acceptanceTests"] = json!([
+        {"criterion": "AC-1", "test": "ac1_moved_formula"}
+    ]);
+    brief["testSpec"]["cases"][0]["expected"] = json!(
+        "Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE. Descending reverses those groups and their values. Errors then blanks trail both, and ties retain input order, including case-only ties. Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte, outside raw cells match the original, the direct reference reads the new occupant, and the total keeps its range and sum."
+    );
+    h.agent.push_body(K::WorkBrief, brief.clone());
+    let id = start_brief_with_requirements(
+        &h,
+        &wf,
+        &model,
+        "Keep the formula `=B2*C2` working after sorting.",
+        json!([{
+            "id": "AC-1",
+            "form": "checklist",
+            "statement": "The moved formula reads exactly `=B2*C2`.",
+            "asks": ["ASK-1"]
+        }]),
+    );
+
+    let calls = work_brief_calls(&h);
+    let repairs = h.events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED");
+    assert_eq!(calls.len(), 1, "unexpected repair: {repairs:?}");
+    assert!(repairs.is_empty(), "{repairs:?}");
+    let prompt = calls[0].render_prompt();
+    assert!(prompt.contains("<tamma-exact-strings untrusted=\"true\">\n- ASK-1: \"=B2*C2\""));
+    assert!(prompt.contains("Copy exact strings from the `tamma-exact-strings` list"));
+    let status = common::status(&wf, &id);
+    let spec = wf
+        .document_get(json!({"document_id": status["accepted"]["test_spec"]}))
+        .unwrap();
+    assert_eq!(spec["envelope"]["body"], brief["testSpec"]);
 }
 
 /// Case 2: a changed exact string in `testSpec` is sent back with `ASKED.EXACT_CHANGED`

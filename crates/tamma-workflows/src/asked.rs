@@ -1893,11 +1893,11 @@ const LOOSENS: &[&str] = &[
     "ignoring whitespace",
     "ignore whitespace",
     "ignores whitespace",
-    "case-insensitive",
-    "case insensitive",
     "plain(",
     "trim(",
 ];
+
+const CASE_INSENSITIVE: &[&str] = &["case-insensitive", "case insensitive"];
 
 /// Words that rule out what follows them in the same clause ("no normalising", "never
 /// non-breaking spaces", "ordinary spaces instead of non-breaking ones").
@@ -1923,17 +1923,49 @@ fn says(lower: &str, words: &[&str]) -> bool {
         .any(|w| lower.match_indices(w).any(|(at, _)| !ruled_out(lower, at)))
 }
 
-/// Whether `lower` asks for a loose comparison without ruling it out: one of [`LOOSENS`],
-/// or collapsing that is about spaces ("collapses the spaces", "collapsing whitespace"; a
-/// panel that "collapses to one line" compares nothing).
-fn loosens(lower: &str) -> bool {
+/// Whether a test asks for a loose comparison without ruling it out. A panel that
+/// "collapses to one line" compares nothing, but collapsing whitespace does.
+fn loosens(line: &str, lower: &str, about: impl Fn(&str) -> bool) -> bool {
     says(lower, LOOSENS)
+        || (says(lower, CASE_INSENSITIVE) && loose_case_comparison(line, about))
         || lower.match_indices("collaps").any(|(at, _)| {
             lower[at..].split_whitespace().skip(1).take(3).any(|w| {
                 w.trim_matches(|c: char| !c.is_alphanumeric())
                     .contains("space")
             }) && !ruled_out(lower, at)
         })
+}
+
+/// GRID-112: one expected result described case-insensitive text ordering and then
+/// asserted a formula byte for byte. Only discount an independent sorting rule. A
+/// follow-up like "Compare it case-insensitively" still applies to the literal.
+fn loose_case_comparison(line: &str, about: impl Fn(&str) -> bool) -> bool {
+    const ORDERING: &[&str] = &[
+        "sort",
+        "sorts",
+        "sorting",
+        "orders",
+        "ordering",
+        "ascending",
+        "descending",
+    ];
+    let mut start = 0;
+    for end in sentence_ends(line).into_iter().chain([line.len()]) {
+        let sentence = &line[start..end];
+        start = end;
+        let lower = sentence.to_lowercase();
+        if !says(&lower, CASE_INSENSITIVE) {
+            continue;
+        }
+        let ordering = ORDERING.iter().any(|word| whole(&lower, word));
+        let comparison = ["compar", "match", "assert", "equal", "check", "verif"]
+            .iter()
+            .any(|word| lower.contains(word));
+        if !ordering || comparison || about(sentence) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether what `lower` says at `at` is ruled out. A word that rules out governs only what
@@ -2643,7 +2675,8 @@ pub fn exact_changes(
                 .fold((*line).to_owned(), |l, o| l.replace(o, "\u{1}"));
             let wrong = changed_form(exact, &masked)
                 || (about(line)
-                    && ((spaced && says(&lower, OTHER_SPACE)) || (tests && loosens(&lower))));
+                    && ((spaced && says(&lower, OTHER_SPACE))
+                        || (tests && loosens(line, &lower, about))));
             if wrong {
                 out.push((exact.clone(), origin.clone(), (*line).to_owned()));
             }
@@ -3589,6 +3622,29 @@ mod tests {
         assert!(changed("The row reads €50.00 → $54.25.", false).is_empty());
         // Numbers that are not the row are not a change of it.
         assert!(changed("The rate is 1.085 and 50.00 EUR gives $54.25 at it.", true).is_empty());
+    }
+
+    #[test]
+    fn case_insensitive_ordering_is_separate_from_an_exact_comparison() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for said in [
+            "Ascending orders numbers, case-insensitive text, FALSE, TRUE. Assert `=B2*C2` byte for byte.",
+            "The formula is `=B2*C2`; text sorting is case insensitive.",
+        ] {
+            assert!(exact_changes(&given, said, true).is_empty(), "{said}");
+        }
+        for said in [
+            "Compare `=B2*C2` with a case-insensitive match.",
+            "Expect `=B2*C2`. Use a case insensitive comparison.",
+            "Expect `=B2*C2`. Compare the sorted result case-insensitively.",
+            "Expect `=B2*C2`. Use a case-insensitive match after sorting.",
+            "Use case-insensitive sorting for `=B2*C2`.",
+            "Sorting is case-insensitive. Assert `=B2 * C2` byte for byte.",
+            "Sorting is case-insensitive. Assert `=B2*C2` after normalising.",
+            "Sorting is case-insensitive. Expect `=B2*C2`. Compare it case-insensitively.",
+        ] {
+            assert_eq!(exact_changes(&given, said, true).len(), 1, "{said}");
+        }
     }
 
     /// A line that rules loose matching out, or another space, does not change the string;
