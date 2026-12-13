@@ -1819,6 +1819,50 @@ fn sub_thread_wait_status(gate: &str, waiting_on: Option<&str>) -> &'static str 
     }
 }
 
+/// Updates the active stage sub-thread when a waiting workflow begins or stops waiting on the
+/// person outside a bookmark/coding-run transition (a requirements wait shown to the person, or
+/// an Orchestrator `chat.ask` holding a run's wait while awaiting the person's reply in chat).
+pub(crate) fn set_stage_waiting_on_person(
+    conn: &Connection,
+    workflow_id: Option<&str>,
+    waiting_on_person: bool,
+    resumed_waiting_on: &str,
+) -> Result<()> {
+    let Some(workflow_id) = workflow_id.filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    let Some(wf) = conn
+        .query_row(
+            &format!("{SELECT_WORKFLOW} WHERE workflow_id = ?1"),
+            [workflow_id],
+            row_to_workflow,
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if wf.status != "waiting" || wf.dry_run {
+        return Ok(());
+    }
+    let Some(stage) = wf.graph.get(wf.stage_index) else {
+        return Ok(());
+    };
+    let (status, waiting_on) = if waiting_on_person {
+        ("waiting", "person")
+    } else {
+        ("running", resumed_waiting_on)
+    };
+    sub_thread_waiting_on(
+        conn,
+        &wf,
+        stage,
+        "SUBTHREAD.STATUS.CHANGED",
+        status,
+        None,
+        Some(waiting_on),
+    )
+}
+
 /// A stopped run's card held for the Orchestrator reached the person ([`crate::orc::asks`]):
 /// the run and its stage now wait on them.
 pub(crate) fn escalation_released(
@@ -7355,17 +7399,14 @@ impl Workflows {
             .is_some_and(|p| p["revision"] == head && p["passed"] == true);
         if !checked {
             if let Some(mut result) = self.premerge_check_for(&wf, change)? {
-                let applied = crate::completion::apply_overrides_for(
-                    &wf,
-                    Some(result.revision.as_str()),
-                    None,
-                    &mut result.checks,
-                );
+                self.add_premerge_ask(&wf, change, &mut result, false)?;
                 let active_overrides = crate::done_gates::active_overrides_for(
                     &wf,
                     Some(result.revision.as_str()),
                     None,
                 );
+                let applied =
+                    crate::completion::apply_overrides(&active_overrides, &mut result.checks);
                 let passed = result.passed();
                 let now = self.now();
                 let mut premerge_output = json!({
@@ -7779,6 +7820,7 @@ impl Workflows {
         plan_stage: &str,
         test_spec_stage: &str,
     ) -> Result<Step> {
+        self.stop_previous_generation_ask(wf);
         // The test command stage: a run needs a confirmed test command before it implements.
         match self.test_command_gate(wf)? {
             crate::test_command::Stage::Ready => {}
@@ -9608,9 +9650,42 @@ impl Workflows {
         Ok(())
     }
 
-    /// A governed external effect with an idempotent ledger. A crash after dispatch leaves the
-    /// row `dispatched`; recovery reconciles with the forge by effect key before re-dispatching
-    /// under the same key (never a second logical effect).
+    /// The one automatic repair is available only before any effect and only
+    /// for a check the person hasn't already sent back.
+    fn can_fix_before_merge<'a>(
+        &self,
+        wf: &WorkflowRow,
+        mut failures: impl Iterator<Item = &'a str>,
+    ) -> Result<bool> {
+        let rounds = wf
+            .outputs
+            .get("fix_rounds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if rounds >= 1 {
+            return Ok(false);
+        }
+        // Any effect already started (even one that failed) may have pushed: the fix round is
+        // only for a change nothing has left this computer for.
+        let effects_started: i64 = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM effects WHERE effect_key LIKE ?1 ESCAPE '\\'",
+                [format!(
+                    "{}:%:g{}",
+                    wf.workflow_id
+                        .replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_"),
+                    wf.generation
+                )],
+                |r| r.get(0),
+            )?)
+        })?;
+        let sent_back =
+            self.read(|c| crate::done_gates::person_sent_back_checks(c, &wf.workflow_id))?;
+        Ok(effects_started == 0 && failures.any(|id| !sent_back.contains(id)))
+    }
+
     /// Tamma's own checks on the change before it is pushed or merged (#276 follow-up): the
     /// first push, pull request or merge step of a run runs them on the implementation head,
     /// so a run never merges unverified work. A failure starts one automatic fix round,
@@ -9690,39 +9765,64 @@ impl Workflows {
             self.cleanup_run_temp(&wf.workflow_id);
             return Ok(Some(Some("rejected".into())));
         }
-        let result = match moved {
-            None => self.premerge_check(wf)?,
-            Some(Ok(merged)) => self.premerge_check_for(wf, &merged)?.map(|mut r| {
-                r.revision = head.to_owned();
-                r
-            }),
-            Some(Err(reason)) => Some(crate::completion::Premerge {
+        let change = match &moved {
+            Some(Ok(merged)) => merged,
+            _ => implementation,
+        };
+        let mut result = if let Some(Err(reason)) = &moved {
+            crate::completion::Premerge {
                 revision: head.to_owned(),
                 checks: vec![crate::completion::Check::new(
                     crate::done_gates::DoneGate::BaseCurrent,
-                    Err(reason),
+                    Err(reason.clone()),
                 )],
                 local: json!({}),
                 wire: json!({}),
-            }),
-        };
-        let Some(mut result) = result else {
-            return Ok(None);
+            }
+        } else {
+            let Some(mut measured) = self.premerge_check_for(wf, change)? else {
+                return Ok(None);
+            };
+            measured.revision = head.to_owned();
+            measured
         };
         if let Some(base) = checked_base.as_deref() {
             result.local["base"] = json!(base);
         }
-        let applied = crate::completion::apply_overrides_for(
-            wf,
-            Some(result.revision.as_str()),
-            checked_base.as_deref(),
-            &mut result.checks,
-        );
-        let active_overrides = crate::done_gates::active_overrides_for(
-            wf,
-            Some(result.revision.as_str()),
-            checked_base.as_deref(),
-        );
+        let mut active_overrides =
+            crate::done_gates::active_overrides_for(wf, Some(head), checked_base.as_deref());
+        let exact = crate::done_gates::DoneGate::ExactStrings.id();
+        let accepted = crate::done_gates::override_for(&active_overrides, exact).is_some();
+        let only_exact = crate::completion::only_exact_strings_failed(&result.checks);
+        let candidate = if only_exact && !accepted {
+            crate::done_gates::carryable_exact_override(wf, &result.local)
+        } else {
+            None
+        };
+        // When exact strings alone already require a decision, let a matching
+        // review read continue (or start it now). Consume it only on acceptance.
+        if only_exact
+            && !accepted
+            && candidate.is_none()
+            && (!exact_strings_is_fixable(&result.local)
+                || !self.can_fix_before_merge(wf, std::iter::once(exact))?)
+        {
+            self.start_review_ask(wf, change);
+        } else if !matches!(moved, Some(Err(_))) {
+            self.add_premerge_ask(wf, change, &mut result, accepted)?;
+        }
+        // Reuse requires a positive read on the fixed change. An unreadable
+        // response cannot establish that nothing else failed.
+        let carry = candidate.filter(|_| {
+            result
+                .checks
+                .iter()
+                .any(|c| c.id == crate::done_gates::DoneGate::AskCompleted.id() && c.ok)
+        });
+        if let Some(entry) = &carry {
+            active_overrides.push(entry.clone());
+        }
+        let applied = crate::completion::apply_overrides(&active_overrides, &mut result.checks);
         let now = self.now();
         let stage_id = wf.graph[wf.stage_index].id().to_owned();
         if result.passed() {
@@ -9749,6 +9849,9 @@ impl Workflows {
                 premerge_output["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
                 event_payload["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
             }
+            if let Some(entry) = &carry {
+                premerge_output["carried_from_revision"] = json!(entry.revision);
+            }
             let recorded = self.tx(|tx| {
                 let changed = tx.execute(
                     "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)), updated_at = ?4
@@ -9764,6 +9867,18 @@ impl Workflows {
                 if changed != 1 {
                     return Ok(false);
                 }
+                if let Some(entry) = &carry {
+                    wf_event(tx, crate::completion::OVERRIDE_CARRIED_EVENT, wf, "running", json!({
+                        "stage": "before_merge",
+                        "stage_id": stage_id,
+                        "from_revision": entry.revision,
+                        "revision": head,
+                        "overridden_checks": entry.overridden_checks,
+                        "principal": entry.principal,
+                        "bookmark_id": entry.bookmark_id,
+                        "input_also_holds_sha256": entry.input_also_holds_sha256,
+                    }))?;
+                }
                 wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", wf, "running", event_payload)?;
                 Ok(true)
             })?;
@@ -9775,27 +9890,6 @@ impl Workflows {
             return Ok(Some(Some(status)));
         }
         let failed = result.failed();
-        let rounds = wf
-            .outputs
-            .get("fix_rounds")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        // Any effect already started (even one that failed) may have pushed: the fix round is
-        // only for a change nothing has left this computer for.
-        let effects_started: i64 = self.read(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM effects WHERE effect_key LIKE ?1 ESCAPE '\\'",
-                [format!(
-                    "{}:%:g{}",
-                    wf.workflow_id
-                        .replace('\\', "\\\\")
-                        .replace('%', "\\%")
-                        .replace('_', "\\_"),
-                    wf.generation
-                )],
-                |r| r.get(0),
-            )?)
-        })?;
         // A check that only a person can clear (a changed command waiting for their OK, or a
         // gate skipped behind one) is no work for an agent: it goes straight to the person.
         let needs_person = result.local["needs_confirmation"]
@@ -9827,13 +9921,9 @@ impl Workflows {
             }
         };
         let to_fix: Vec<&crate::completion::Check> = result.checks.iter().filter(fixable).collect();
-        // If a person already sent work back for every check in `to_fix`, do not start another
-        // automatic fix round after a generation bump; escalate directly. A newly failing check
-        // (not in the previously sent-back set) still gets its one automatic fix round.
-        let sent_back =
-            self.read(|c| crate::done_gates::person_sent_back_checks(c, &wf.workflow_id))?;
-        let has_new_failure = to_fix.iter().any(|c| !sent_back.contains(&c.id));
-        if rounds < 1 && effects_started == 0 && !to_fix.is_empty() && has_new_failure {
+        if !to_fix.is_empty()
+            && self.can_fix_before_merge(wf, to_fix.iter().map(|c| c.id.as_str()))?
+        {
             let fixing: Vec<String> = to_fix.iter().map(|c| c.id.clone()).collect();
             // One automatic fix round, limited to the failed checks: the implement stage gets
             // them as review comments, with the evidence excerpts (kept on this computer).
@@ -9858,8 +9948,7 @@ impl Workflows {
             outputs[&implement_id]["review_budget_from"] = json!(round + 1);
             outputs[&implement_id]["settle_rounds"] = json!(0);
             outputs[&implement_id]["pending_review"] = review;
-            outputs[&implement_id]["pending_review_id"] =
-                json!(format!("done-check-{}", rounds + 1));
+            outputs[&implement_id]["pending_review_id"] = json!("done-check-1");
             if let Some(state) = outputs[&implement_id].as_object_mut() {
                 state.remove("diff_settle");
                 state.remove("reviewed_checkout");
@@ -9882,7 +9971,7 @@ impl Workflows {
                 result.local["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
                 premerge_output["skipped_due_to_override"] = json!(applied.skipped_due_to_override);
             }
-            outputs.insert("fix_rounds".into(), json!(rounds + 1));
+            outputs.insert("fix_rounds".into(), json!(1));
             outputs.insert("done_evidence".into(), result.local.clone());
             outputs.insert("premerge_check".into(), premerge_output);
             let wake = self.tx(|tx| {
@@ -9901,7 +9990,7 @@ impl Workflows {
                 if changed != 1 {
                     return Ok(None);
                 }
-                wf_event(tx, "WORKFLOW.RUN.FIXING", wf, "running", json!({"stage_id": stage_id, "failed_checks": fixing, "round": rounds + 1, "verification": result.wire}))?;
+                wf_event(tx, "WORKFLOW.RUN.FIXING", wf, "running", json!({"stage_id": stage_id, "failed_checks": fixing, "round": 1, "verification": result.wire}))?;
                 sub_thread(tx, wf, &wf.graph[implement_index], "SUBTHREAD.STATUS.CHANGED", "running", None)?;
                 crate::orc::run_fixing(tx, wf, &fixing, &now)
             })?;
@@ -9965,6 +10054,8 @@ impl Workflows {
         Ok(Some(Some(status)))
     }
 
+    /// A governed external effect with an idempotent ledger. A crash after dispatch leaves the
+    /// row `dispatched`. Recovery reconciles with the forge under the same effect key.
     fn run_effect(&self, wf: &WorkflowRow, stage_id: &str, action_key: &str) -> Result<Step> {
         let implement = wf.graph.iter().find_map(|s| match s {
             StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),
@@ -10832,6 +10923,13 @@ mod tests {
             ]
         })));
         assert!(exact_strings_is_fixable(&json!({})));
+        // A proof without its literal is still only input_also_holds: a person decides.
+        assert!(!exact_strings_is_fixable(&json!({
+            "exact_proofs": [{"exact": "", "verdict": "input_also_holds"}]
+        })));
+        assert!(!exact_strings_is_fixable(&json!({
+            "exact_proofs": [{"verdict": "input_also_holds"}]
+        })));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! `tasks` and `ask_completed` are evaluated by Tamma over the landed evidence. Provider and
 //! Git effects always run outside SQLite transactions.
 
-use crate::done_gates::DoneGate;
+use crate::done_gates::{CompletionOverride, DoneGate};
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -56,6 +56,9 @@ pub const EVENT: &str = "WORKFLOW.COMPLETION.CHECKED";
 
 /// Canonical local DCB event recording a person's "Accept as is" override of failing checks.
 pub const OVERRIDE_EVENT: &str = crate::done_gates::OVERRIDE_EVENT;
+
+/// Reuse of a person's exact-string decision after the automatic fix round.
+pub const OVERRIDE_CARRIED_EVENT: &str = "WORKFLOW.COMPLETION.OVERRIDE_CARRIED";
 
 /// Stable error code returned when a non-person tries to confirm or override a not-done run.
 pub const OVERRIDE_PERSON_ONLY: &str = crate::done_gates::OVERRIDE_PERSON_ONLY;
@@ -745,17 +748,40 @@ pub(crate) struct OverrideApplication {
 /// downstream checks actually execute instead of silently auto-passing unrun checks.
 const SKIP_PREREQUISITE_CHECKS: &[&str] = &["landed"];
 
-/// Applies a person's active "Accept as is" overrides for `wf`'s current generation, head,
-/// optional `revision`, and optional moved `base` tip to failing checks, marking each overridden
-/// check `ok = true` with an explicit audit reason. Only clears unrun `SKIPPED` checks when a
-/// prerequisite check that caused the skip was overridden, and explicitly records those check ids.
-pub(crate) fn apply_overrides_for(
+pub(crate) fn only_exact_strings_failed(checks: &[Check]) -> bool {
+    checks
+        .iter()
+        .filter(|c| !c.ok)
+        .map(|c| c.id.as_str())
+        .eq([DoneGate::ExactStrings.id()])
+}
+
+/// A carried decision is scoped to the premerge result. Recheck the proofs on
+/// the landed change before counting that decision in the final verdict.
+fn completion_overrides(
     wf: &WorkflowRow,
     revision: Option<&str>,
-    base: Option<&str>,
+    checks: &[Check],
+    evidence: Option<&(Value, Value)>,
+) -> Vec<CompletionOverride> {
+    let mut active = crate::done_gates::active_overrides_for(wf, revision, None);
+    if only_exact_strings_failed(checks) {
+        if let Some(entry) =
+            evidence.and_then(|(local, _)| crate::done_gates::carried_on_head(wf, local))
+        {
+            active.push(entry);
+        }
+    }
+    active
+}
+
+/// Applies the active "Accept as is" decisions to failing checks, marking each overridden
+/// check `ok = true` with an explicit audit reason. Only clears unrun `SKIPPED` checks when a
+/// prerequisite check that caused the skip was overridden, and explicitly records those check ids.
+pub(crate) fn apply_overrides(
+    overrides: &[CompletionOverride],
     checks: &mut [Check],
 ) -> OverrideApplication {
-    let overrides = crate::done_gates::active_overrides_for(wf, revision, base);
     if overrides.is_empty() {
         return OverrideApplication::default();
     }
@@ -764,7 +790,7 @@ pub(crate) fn apply_overrides_for(
         if check.ok {
             continue;
         }
-        if let Some(ov) = crate::done_gates::override_for(&overrides, &check.id) {
+        if let Some(ov) = crate::done_gates::override_for(overrides, &check.id) {
             check.ok = true;
             check.open.clear();
             check.reason = Some(crate::done_gates::override_reason(ov, &check.id));
@@ -986,8 +1012,9 @@ pub(crate) fn commit_decision(
     let gate_evidence = assessment.evidence;
     let revision = assessment.revision;
     let mut checks = assessment.checks;
-    let active_overrides = crate::done_gates::active_overrides_for(wf, revision.as_deref(), None);
-    let applied = apply_overrides_for(wf, revision.as_deref(), None, &mut checks);
+    let active_overrides =
+        completion_overrides(wf, revision.as_deref(), &checks, gate_evidence.as_ref());
+    let applied = apply_overrides(&active_overrides, &mut checks);
     let ask_overridden =
         crate::done_gates::override_for(&active_overrides, DoneGate::AskCompleted.id()).is_some();
     let items = assessment.items;
@@ -1536,8 +1563,8 @@ impl AskInputs {
     }
 }
 
-/// A worker can only fill its own slot. A late reply cannot replace a newer read or
-/// write to the workflow. `OnceLock::get` never waits for the model.
+/// Review and exact-string escalation share one read. A worker can only fill
+/// its own slot. A late reply cannot replace a newer read or write to the workflow.
 pub(crate) struct ReviewAsk {
     inputs: AskInputs,
     result: std::sync::OnceLock<AskRead>,
@@ -1569,7 +1596,7 @@ impl ReviewAsk {
 }
 
 /// Tamma's own checks on a change before it is pushed and merged: the result of
-/// [`Workflows::premerge_check`].
+/// [`Workflows::premerge_check_for`].
 #[derive(Debug, Clone)]
 pub(crate) struct Premerge {
     /// The implementation head the checks ran on.
@@ -1623,20 +1650,6 @@ impl Premerge {
 }
 
 impl Workflows {
-    /// Runs the done checks on the implementation head before anything is pushed or merged:
-    /// the confirmed test and lint commands in a clean checkout of that commit, and the done
-    /// gates over its diff from the base (tests kept, test count, acceptance criteria, named
-    /// run commands). `None` when the run has no implementation head to check.
-    pub(crate) fn premerge_check(&self, wf: &WorkflowRow) -> Result<Option<Premerge>> {
-        let Some(implementation) = wf.graph.iter().find_map(|s| match s {
-            StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),
-            _ => None,
-        }) else {
-            return Ok(None);
-        };
-        self.premerge_check_for(wf, implementation)
-    }
-
     /// Before a pull request merges on GitHub: whether its base branch moved past the commit
     /// the change was checked on. GitHub merges onto the base as it is then, so a moved base
     /// means the merged result is not what was checked. `None` when the base did not move (or
@@ -1729,8 +1742,8 @@ impl Workflows {
         })
     }
 
-    /// [`Self::premerge_check`] on a given change (`head` and `base_oid`), such as the commit a
-    /// Tamma AI run delivers.
+    /// Measure the done gates in a clean checkout. The caller can now start an
+    /// exact-string escalation without blocking on the asked-items read.
     pub(crate) fn premerge_check_for(
         &self,
         wf: &WorkflowRow,
@@ -1819,21 +1832,7 @@ impl Workflows {
         });
         let mut checks = vec![Check::new(DoneGate::TestsOnHead, tests)];
         checks.extend(outcome.completion_checks());
-        // Tamma reads the change for each asked item, so a gap goes back to the implementer
-        // before the merge instead of after it. Always, even when a measured check failed: there
-        // is one automatic fix round, and it must get every finding at once. Re-read the inputs
-        // here: the person may have added something during review or while the commands ran.
-        let mut ask_read = None;
-        if let Some(inputs) = self.read(|c| AskInputs::load(c, wf, implementation))? {
-            if let Some(read) = self.check_asked_items(wf, &inputs)? {
-                checks.push(read.check);
-                ask_read = read.reuse;
-            }
-        }
         let mut local = outcome.evidence;
-        if let Some(read) = ask_read {
-            local["ask_read"] = read;
-        }
         local["revision"] = json!(head);
         local["stage"] = json!("before_merge");
         local["needs_confirmation"] = json!(evidence.needs_confirmation);
@@ -1847,6 +1846,50 @@ impl Workflows {
             local,
             wire: json!({"counts": outcome.counts, "evidence_sha256": digest}),
         }))
+    }
+
+    /// Collect open items alongside the measured checks so all fixable findings
+    /// reach the same repair. After an exact-string decision, also use a matching
+    /// read that is still in flight. Ordinary review never waits for a late reply.
+    pub(crate) fn add_premerge_ask(
+        &self,
+        wf: &WorkflowRow,
+        change: &Value,
+        result: &mut Premerge,
+        wait_for_read: bool,
+    ) -> Result<()> {
+        let load = || self.read(|c| AskInputs::load(c, wf, change));
+        let mut inputs = load()?;
+        if wait_for_read
+            && lock(&self.review_asks)
+                .get(&wf.workflow_id)
+                .is_some_and(|ask| {
+                    inputs.as_ref() == Some(&ask.inputs) && ask.result.get().is_none()
+                })
+        {
+            // Driver exit also signals errors and panics. Never hold the slot
+            // map or the database lock while waiting for a model turn.
+            let key = review_ask_key(&wf.workflow_id);
+            drop(
+                self.drive_done
+                    .wait_while(lock(&self.driving), |d| d.contains_key(&key))
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            inputs = load()?;
+        }
+        if let Some(inputs) = inputs {
+            if let Some(read) = self.check_asked_items(wf, &inputs)? {
+                result.checks.push(read.check);
+                // The check after merge may reuse this read when the merged code is the code
+                // read.
+                if let Some(reuse) = read.reuse {
+                    result.local["ask_read"] = reuse;
+                }
+            }
+        } else {
+            self.stop_review_ask(&wf.workflow_id);
+        }
+        Ok(())
     }
 
     fn ask_request(
@@ -1882,11 +1925,16 @@ impl Workflows {
         let Ok(Some(inputs)) = self.read(|c| AskInputs::load(c, wf, change)) else {
             return;
         };
-        if lock(&self.review_asks)
-            .get(&wf.workflow_id)
-            .is_some_and(|a| a.inputs == inputs)
-        {
-            return;
+        let previous = lock(&self.review_asks).get(&wf.workflow_id).cloned();
+        if let Some(ask) = previous {
+            if ask.inputs != inputs {
+                self.stop_review_ask(&wf.workflow_id);
+            } else if ask.result.get().is_some()
+                || lock(&self.driving).contains_key(&review_ask_key(&wf.workflow_id))
+            {
+                return;
+            }
+            // A finished, unreadable review reply can be retried during the wait.
         }
         let Some(ws) = self.cfg.ports.workspace.as_ref() else {
             return;
@@ -1934,6 +1982,17 @@ impl Workflows {
     pub(crate) fn cancel_asked_items(&self, workflow_id: &str) {
         self.stop_review_ask(workflow_id);
         self.stop_ask_turn(&premerge_ask_key(workflow_id));
+    }
+
+    /// A person sent the change back instead of accepting it. Stop the prior
+    /// generation's reader before the fixer starts editing the checkout.
+    pub(crate) fn stop_previous_generation_ask(&self, wf: &WorkflowRow) {
+        if lock(&self.review_asks)
+            .get(&wf.workflow_id)
+            .is_some_and(|ask| ask.inputs.generation != wf.generation)
+        {
+            self.stop_review_ask(&wf.workflow_id);
+        }
     }
 
     /// Signal the exact turn key. Cancellation is cooperative, so a live driver can
@@ -2002,10 +2061,8 @@ impl Workflows {
         let ask = lock(&self.review_asks).get(&wf.workflow_id).cloned()?;
         let inputs = AskInputs::load(c, wf, change).ok()??;
         let mut check = ask.ready(&inputs)?.check;
-        apply_overrides_for(
-            wf,
-            Some(&inputs.head),
-            None,
+        apply_overrides(
+            &crate::done_gates::active_overrides_for(wf, Some(&inputs.head), None),
             std::slice::from_mut(&mut check),
         );
         (!check.ok).then_some(check)
@@ -2433,7 +2490,7 @@ impl Workflows {
             return Ok(Some(Vec::new()));
         }
         // When a person already accepted exact_strings as is for this generation and revision,
-        // skip running fresh mutation sweeps; apply_overrides_for marks the check overridden.
+        // skip running fresh mutation sweeps; apply_overrides marks the check overridden.
         let active_overrides = crate::done_gates::active_overrides_for(wf, Some(v.revision), None);
         if crate::done_gates::override_for(&active_overrides, DoneGate::ExactStrings.id()).is_some()
         {
@@ -3720,9 +3777,13 @@ impl Workflows {
         // If all local checks passed (after applying active person overrides) and fast decisions
         // acting is enabled, let Jev evaluate strictly abstract inputs OUTSIDE the SQLite transaction.
         let mut preview_checks = checks.clone();
-        let _ = apply_overrides_for(wf, checked_revision.as_deref(), None, &mut preview_checks);
-        let active_for_rev =
-            crate::done_gates::active_overrides_for(wf, checked_revision.as_deref(), None);
+        let active_for_rev = completion_overrides(
+            wf,
+            checked_revision.as_deref(),
+            &checks,
+            gate_evidence.as_ref(),
+        );
+        apply_overrides(&active_for_rev, &mut preview_checks);
         let ask_overridden =
             crate::done_gates::override_for(&active_for_rev, DoneGate::AskCompleted.id()).is_some();
         let failed_checks = u16::try_from(
@@ -4249,7 +4310,10 @@ mod tests {
                 ),
                 Check::new(DoneGate::TestsKept, Err(crate::done_gates::SKIPPED.into())),
             ];
-            let applied = apply_overrides_for(&wf_cheap, None, None, &mut checks);
+            let applied = apply_overrides(
+                &crate::done_gates::active_overrides_for(&wf_cheap, None, None),
+                &mut checks,
+            );
             assert_eq!(applied.overridden, vec![id]);
             assert!(
                 applied.skipped_due_to_override.is_empty(),
@@ -4277,7 +4341,10 @@ mod tests {
                 Err(crate::done_gates::SKIPPED.into()),
             ),
         ];
-        let applied = apply_overrides_for(&wf_prereq, None, None, &mut checks);
+        let applied = apply_overrides(
+            &crate::done_gates::active_overrides_for(&wf_prereq, None, None),
+            &mut checks,
+        );
         assert_eq!(applied.overridden, vec!["landed"]);
         assert_eq!(
             applied.skipped_due_to_override,
