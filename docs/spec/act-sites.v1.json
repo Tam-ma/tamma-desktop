@@ -7105,17 +7105,17 @@
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/exact_proof.rs",
-      "function": "prove",
+      "function": "run",
       "kind": "fs_write",
-      "site": "std::fs::write(file()?, &mutated)"
+      "site": "std::fs::write(file()?, mutated)"
     },
     {
       "count": 1,
       "events": [],
       "file": "crates/tamma-workflows/src/exact_proof.rs",
-      "function": "prove",
+      "function": "run",
       "kind": "fs_write",
-      "site": "std::fs::write(file()?, &original).map_err(|_| {"
+      "site": "std::fs::write(file()?, original)"
     },
     {
       "count": 1,
