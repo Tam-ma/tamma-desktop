@@ -3198,24 +3198,40 @@ mod tests {
         assert!(drive_root().is_match("d%3A/x"));
     }
 
-    /// Long runs that once made the local-home search quadratic stay linear.
+    /// Long runs that once made the local-home search quadratic stay linear. Measured by how the
+    /// time grows (4× the input must take well under the 16× a quadratic search would), never
+    /// against a wall-clock limit, which a busy CI machine can miss.
     #[test]
     fn long_escape_runs_scrub_in_linear_time() {
         let units = [
             "\\", "%5c", "'", "/", "\\u00", "%c3", "%2525", "\\\\ ", "'\\''", "\\u0025", "` ",
             "&#39;", "\\303", "^&", "../", "(~~",
         ];
+        let text_of = |unit: &str, bytes: usize| {
+            [unit.repeat(bytes / unit.len()), "/home/al1".into()].concat()
+        };
+        // The fastest of a few runs: the least disturbed by other work on the machine.
+        let fastest = |text: &str| {
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    std::hint::black_box(scrub_with_homes(text, &["/home/al"]));
+                    started.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
         for unit in units {
-            let text = [unit.repeat(256 * 1024 / unit.len()), "/home/al1".into()].concat();
-            let started = std::time::Instant::now();
-            let out = scrub_with_homes(&text, &["/home/al"]);
-            let took = started.elapsed();
+            let small = fastest(&text_of(unit, 64 * 1024));
+            let large = fastest(&text_of(unit, 256 * 1024));
             assert!(
-                took < std::time::Duration::from_secs(1),
-                "{unit:?}: {took:?}"
+                large < small * 8 + std::time::Duration::from_millis(50),
+                "{unit:?}: 64 KiB took {small:?}, 256 KiB took {large:?}"
             );
             // `/home/al1` is not this computer's home (`/home/al`); after a quote it is another
             // user's, so it may go, but nothing before it changes.
+            let text = text_of(unit, 256 * 1024);
+            let out = scrub_with_homes(&text, &["/home/al"]);
             assert!(
                 out.starts_with(&text[..256 * 1024 - unit.len()]),
                 "{unit:?}"
