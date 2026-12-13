@@ -15,6 +15,7 @@
 //! - DCB replay that rebuilds the live projections exactly, within 60 s;
 //! - query p95 under 250 ms;
 //! - a TRUNCATE checkpoint that empties the WAL without losing data.
+//!
 //! The measured values are printed for release evidence.
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
