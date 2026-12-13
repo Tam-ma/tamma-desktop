@@ -9,6 +9,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/sve
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
 import type { RunCompletionItem, StoredEvent } from "../../ipc/types";
+import { lawhAccess } from "../../lawh/access.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { applyStoredEvents, plainDecisionSummary, plainDecisionTitle } from "../../stores/projection";
 import { initialDaemonState } from "../../stores/reducer";
@@ -19,6 +20,7 @@ import {
   plainNotDoneTitle,
   readNotDoneOpenWork,
 } from "../../workflows/not-done";
+import OrcRow from "../canvas/OrcRow.svelte";
 import RunCompletionCard from "../canvas/RunCompletionCard.svelte";
 import DecisionCard from "../lawh/DecisionCard.svelte";
 
@@ -271,7 +273,7 @@ describe("the completion card names the plan tasks still open", () => {
 });
 
 describe("Accept as is on not-done cards", () => {
-  it("shows Accept as is, requires confirmation with optional note, and submits accept with feedback", async () => {
+  function publishOverride() {
     applyStoredEvents(
       daemon.state,
       [
@@ -304,7 +306,51 @@ describe("Accept as is on not-done cards", () => {
       false,
       [],
     );
-    const decision = daemon.state.decisions.find((d) => d.id === "task-override-1")!;
+    return daemon.state.decisions.find((d) => d.id === "task-override-1")!;
+  }
+
+  function renderInlineOverride() {
+    lawhAccess.enabled = false;
+    const decision = publishOverride();
+    const item = daemon.state.threads["roombook"]!.find((row) => row.kind === "decision")!;
+    render(OrcRow, { item });
+    return decision;
+  }
+
+  it("sends the acknowledged inline override to task.respond on the first press and locks the card", async () => {
+    const decision = renderInlineOverride();
+    const request = vi.spyOn(daemon, "request").mockResolvedValue({
+      task: { task_id: decision.id, kind: "escalation", state: "resolved", revision: 2, response: { decision: "accept" } },
+      resumed: true,
+    });
+    const accept = screen.getByRole("button", { name: "Accept as is" });
+    expect(accept).toBeDisabled();
+    await fireEvent.click(screen.getByRole("checkbox", { name: /I understand/ }));
+    expect(accept).toBeEnabled();
+    expect(request).not.toHaveBeenCalled();
+    await fireEvent.click(accept);
+    expect(request).toHaveBeenCalledExactlyOnceWith("daemon_call", {
+      op: { op: "task_respond", task_id: decision.id, expected_revision: 1, response: "accept" },
+    });
+    expect(await screen.findByTestId("decision-locked-option")).toHaveTextContent("Accept as is");
+    expect(daemon.pendingDecisions).toHaveLength(0);
+  });
+
+  it("shows the conflict when another answer locked the card before the override arrived", async () => {
+    const decision = renderInlineOverride();
+    vi.spyOn(daemon, "request")
+      .mockRejectedValueOnce({ code: "DAEMON.CONFLICT", message: "Already answered" })
+      .mockResolvedValueOnce({
+        tasks: [{ task_id: decision.id, kind: "escalation", state: "resolved", revision: 2, response: { decision: "reject" } }],
+      });
+    await fireEvent.click(screen.getByRole("checkbox"));
+    await fireEvent.click(screen.getByRole("button", { name: "Accept as is" }));
+    expect(await screen.findByTestId("decision-locked-option")).toHaveTextContent("Stop run");
+    expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("decision.conflict"));
+  });
+
+  it("shows the warning before acknowledgement and keeps the override note separate from Check again", async () => {
+    const decision = publishOverride();
     expect(decision.notDoneAcceptAsIs).toBe(true);
     expect(decision.options.map((o) => o.label)).toEqual(["Check again", "Accept as is", "Stop run"]);
 
@@ -312,19 +358,71 @@ describe("Accept as is on not-done cards", () => {
       state: "committed",
       settled: true,
     });
-    render(DecisionCard, { props: { decision } });
-    // Always-escalate requires acknowledgement before clicking options.
+    const view = render(DecisionCard, { props: { decision } });
+    const accept = screen.getByRole("button", { name: "Accept as is" });
+    expect(accept).not.toHaveClass("btn-primary");
+    expect(screen.getByTestId("decision-not-done-override-warning")).toBeVisible();
+    const note = screen.getByRole("textbox", { name: /recorded with your override/ });
+    await fireEvent.input(note, { target: { value: "  All 80 tests already cover the behavior.  " } });
     await fireEvent.click(screen.getByRole("checkbox"));
-    // Clicking "Accept as is" opens the two-step confirmation with warning and optional note.
-    await fireEvent.click(screen.getByRole("button", { name: "Accept as is" }));
+    await view.rerender({ decision: { ...decision, summary: "The test's input also contains the formula." } });
+    expect(screen.getByRole("checkbox")).toBeChecked();
+    await fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(screen.getByTestId("decision-feedback")).toHaveValue("");
+    await fireEvent.input(screen.getByTestId("decision-feedback"), { target: { value: "Abandoned revision" } });
     expect(answerSpy).not.toHaveBeenCalled();
-    expect(screen.getByTestId("decision-not-done-override-warning")).toBeInTheDocument();
-    const note = screen.getByTestId("decision-feedback");
-    await fireEvent.input(note, { target: { value: "All 80 tests already cover the behavior." } });
-    await fireEvent.click(screen.getByTestId("decision-confirm-submit"));
-    expect(answerSpy).toHaveBeenCalledWith("task-override-1", "accept", {
+    await fireEvent.click(accept);
+    expect(answerSpy).toHaveBeenCalledExactlyOnceWith("task-override-1", "accept", {
       notes: "All 80 tests already cover the behavior.",
     });
+  });
+
+  it("shows a refused override at the actions and keeps the note for retry", async () => {
+    const decision = publishOverride();
+    const reason = "Only a person can accept a not-done run as is.";
+    const request = vi.spyOn(daemon, "request").mockRejectedValueOnce({ code: "DAEMON.RPC_ERROR", message: reason });
+    render(DecisionCard, { decision });
+    const note = screen.getByRole("textbox", { name: /recorded with your override/ });
+    await fireEvent.input(note, { target: { value: "Checked both sort directions." } });
+    await fireEvent.click(screen.getByRole("checkbox"));
+    const accept = screen.getByRole("button", { name: "Accept as is" });
+    await fireEvent.click(accept);
+    expect(request).toHaveBeenCalledExactlyOnceWith("daemon_call", {
+      op: { op: "task_respond", task_id: decision.id, expected_revision: 1, response: "accept", feedback: "Checked both sort directions." },
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(reason);
+    expect(alert.closest("footer")).toBe(accept.closest("footer"));
+    expect(note).toHaveValue("Checked both sort directions.");
+    expect(accept).toBeEnabled();
+    expect(daemon.pendingDecisions).toHaveLength(1);
+  });
+
+  it("blocks repeat submissions in flight and reports a reply that leaves the task pending", async () => {
+    const decision = publishOverride();
+    let finish!: (reply: unknown) => void;
+    const request = vi.spyOn(daemon, "request").mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    render(DecisionCard, { decision });
+    await fireEvent.click(screen.getByRole("checkbox"));
+    const accept = screen.getByRole("button", { name: "Accept as is" });
+    await fireEvent.click(accept);
+    expect(accept).toBeDisabled();
+    await fireEvent.click(accept);
+    expect(request).toHaveBeenCalledTimes(1);
+    finish({ task: { task_id: decision.id, kind: "escalation", state: "pending", revision: 1 } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not recorded");
+    expect(accept).toBeEnabled();
+  });
+
+  it("clears acknowledgement and the optional note for a new task revision", async () => {
+    const decision = publishOverride();
+    const view = render(DecisionCard, { decision });
+    await fireEvent.click(screen.getByRole("checkbox"));
+    await fireEvent.input(screen.getByRole("textbox"), { target: { value: "Only for this revision." } });
+    await view.rerender({ decision: { ...decision, taskRevision: 2 } });
+    expect(screen.getByRole("checkbox")).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Accept as is" })).toBeDisabled();
+    expect(screen.getByRole("textbox")).toHaveValue("");
   });
 
   it("projects WORKFLOW.COMPLETION.OVERRIDDEN and overridden_checks on WORKFLOW.COMPLETION.CHECKED", () => {
