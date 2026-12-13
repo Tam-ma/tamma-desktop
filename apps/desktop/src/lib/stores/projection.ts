@@ -733,13 +733,12 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   }
 }
 
-// chat.ask names the turn it answers, not its workflow. Join it to the wake-up or
-// workflow.start in that turn, never to an unrelated run in the same project.
-function questionWorkflow(thread: readonly OrcItem[], inReplyTo: string | null): string | null {
-  if (!inReplyTo) return null;
+// Only run.asks ties a chat question to a workflow. The same turn can start unrelated work.
+function questionWorkflow(thread: readonly OrcItem[], messageId: string | null): string | null {
+  if (!messageId) return null;
   for (let i = thread.length - 1; i >= 0; i--) {
     const row = thread[i];
-    if (row?.kind === "activity" && row.workflowTurn?.messageId === inReplyTo) return row.workflowTurn.workflowId;
+    if (row?.kind === "activity" && row.askWake?.messageId === messageId) return row.askWake.workflowId;
   }
   return null;
 }
@@ -1310,27 +1309,22 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const label = dryRun
         ? i18n.t("chat.start.dryRun")
         : labels[ev.type] ?? TOOL_ACTIVITY[String(p["tool"])] ?? "Tamma completed an action";
-      const workflowId = eventWorkflow(ev) ?? null;
-      const messageId = str(p, "messageId");
-      const workflowTurn = startRan && messageId && workflowId ? { messageId, workflowId } : null;
-      if (ev.type === "ORC.TOOL.COMPLETED" && workflowId) {
+      const workflowId = str(p, "workflowId");
+      const answer = p["tool"] === "workflow.answer";
+      if (ev.type === "ORC.TOOL.COMPLETED" && (answer || p["tool"] === "workflow.ask_person")) {
         const project = ensureProject(state, projectId);
-        const question = project.pendingQuestion;
-        if (workflowTurn && question?.inReplyTo === workflowTurn.messageId) {
-          // A mixed round can ask before the start result, even before a short run finishes.
-          const run = state.workflowRuns[workflowId];
-          if (run && !["running", "waiting", "escalated"].includes(run.status)) clearChatQuestion(state, project);
-          else question.workflowId = workflowId;
-        } else if (question?.workflowId === workflowId && (p["tool"] === "workflow.ask_person" || p["tool"] === "workflow.answer")) {
-          // The run's card took over, or the Orchestrator answered the question itself.
-          clearChatQuestion(state, project);
+        const held = project.pendingQuestion?.workflowId;
+        if (held) {
+          // Dev and requirements answers omit workflowId. Prefer the answering wake's
+          // run when known, otherwise the project's one open run question is answered.
+          const target = workflowId ?? questionWorkflow(state.threads[projectId] ?? [], str(p, "messageId"));
+          if (target === held || (answer && !target)) clearChatQuestion(state, project);
         }
       }
       // The start card is (re)posted below the latest message each time it changes.
       repostThread(state, projectId, {
         kind: "activity", id: proposalId ?? ev.event_id, at: at(ev), label, projectId,
         proposalId: pending ? proposalId : null, details, runId: workflowId,
-        ...(workflowTurn ? { workflowTurn } : {}),
       });
       // A start waiting on you is a decision: the Decisions pane lists it too.
       if (pending && proposalId) effects.push({ type: "attention", tab: "lawh" });
@@ -1389,7 +1383,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       }
       pushThread(state, projectId, {
         kind: "activity", id: ev.event_id, at: at(ev), label, projectId, proposalId: null, details, runId: null,
-        ...(received && messageId && workflowId ? { workflowTurn: { messageId, workflowId } } : {}),
+        ...(received && p["kind"] === "run.asks" && messageId && workflowId ? { askWake: { messageId, workflowId } } : {}),
       });
       return;
     }
@@ -1402,12 +1396,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "REQUIREMENTS.RUN.HALTED":
     case "REQUIREMENTS.RUN.CANCELLED":
     case "REQUIREMENTS.ROUTE.ASKED":
-    case "REQUIREMENTS.ROUTE.RESOLVED": {
-      // Events carry ids, stages and counts only: the run itself is read from tammad.
-      const projectId = str(p, "projectId") ?? tag(ev, "projectId");
-      if (projectId) effects.push({ type: "requirements.refresh", projectId });
-      return;
-    }
+    case "REQUIREMENTS.ROUTE.RESOLVED":
     case "DEVRUN.RUN.STARTED":
     case "DEVRUN.RUN.STEPPED":
     case "DEVRUN.RUN.WAITING":
@@ -1419,10 +1408,19 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "DEVRUN.RUN.STALLED":
     case "DEVRUN.RUN.RETRIED":
     case "DEVRUN.HANDOFF.STARTED": {
-      // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
+      // A failed wake releases its held wait as a card without a tool completion.
+      // workId identifies the parent workflow that asked, workflowId identifies the child.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
-      if (projectId) effects.push({ type: "devruns.refresh", projectId });
-      followCodingRun(state, ev.type, p);
+      const devrun = ev.type.startsWith("DEVRUN.");
+      if (projectId) {
+        effects.push({ type: devrun ? "devruns.refresh" : "requirements.refresh", projectId });
+        const workId = str(p, "workId");
+        if (workId && (p["askedBy"] === "orchestrator" || p["answeredBy"] === "orchestrator")) {
+          const project = state.projects.find((proj) => proj.id === projectId);
+          if (project?.pendingQuestion?.workflowId === workId) clearChatQuestion(state, project);
+        }
+      }
+      if (devrun) followCodingRun(state, ev.type, p);
       return;
     }
     case "ORC.MESSAGE.SUBMITTED":
@@ -1447,11 +1445,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // As in the CLI inbox, there is one open question per project. Only a
       // committed submission counts as a reply. Progress notes and the end of
       // the provider turn leave the question open.
-      const messageId = str(p, "messageId");
-      const project = state.projects.find((proj) => proj.id === projectId);
-      const replied = !orc && (text || messageId);
-      const withdrawn = orc && p["asks"] === false && messageId && project?.pendingQuestion?.messageId === messageId;
-      if (project?.pendingQuestion && (replied || withdrawn)) clearChatQuestion(state, project);
+      if (!orc) {
+        const project = state.projects.find((proj) => proj.id === projectId);
+        if (project?.pendingQuestion) clearChatQuestion(state, project);
+      }
       if (!text) return;
       // A provider notice from the Orchestrator reads in the person's language.
       const health = orc ? providerHealthText(p["providerHealth"]) : null;
@@ -1459,11 +1456,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (orc && p["asks"] === true) {
         const inReplyTo = str(p, "inReplyTo");
         ensureProject(state, projectId).pendingQuestion = {
-          id, messageId, inReplyTo, text, at: timestamp,
-          workflowId: eventWorkflow(ev) ?? questionWorkflow(state.threads[projectId] ?? [], inReplyTo),
+          id, inReplyTo, text, at: timestamp,
+          workflowId: questionWorkflow(state.threads[projectId] ?? [], inReplyTo),
         };
         syncProjectWorkflowStatus(state, projectId);
-        effects.push({ type: "attention", tab: "lawh" });
       }
       pushThread(state, projectId, {
         kind: "message",
@@ -2120,6 +2116,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, isEscalated ? "escalated" : "waiting");
       if (!run) return;
       run.status = isEscalated ? "escalated" : "waiting";
+      // An escalation held for the Orchestrator has been released as a decision card.
+      if (p["asked_by"] === "orchestrator") closeRunQuestion(state, run);
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       const reason = str(p, "reason");
       if (reason) run.reason = reason;
@@ -2724,6 +2722,7 @@ export function applyStoredEvents(
   const clarificationCards = new Set<string>();
   const hookCards = new Set<string>();
   const escalationCards = new Set<string>();
+  const chatQuestions = new Set<string>();
   const eventEffects: Effect[] = suppressTransients ? [] : effects;
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
@@ -2731,6 +2730,9 @@ export function applyStoredEvents(
     state.lastSeq = ev.seq;
     state.dcb.push(ev);
     projectStoredEvent(state, ev, eventEffects);
+    if (!suppressTransients && ev.type === "ORC.MESSAGE.APPENDED" && ev.payload?.["asks"] === true) {
+      chatQuestions.add(ev.event_id);
+    }
     if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object" && (ev.payload as Payload)["taskKind"] === "test_command") {
       const id = str(ev.payload as Payload, "decisionId");
       if (id) testCommandCards.add(id);
@@ -2766,6 +2768,10 @@ export function applyStoredEvents(
       ev.type === "PROVIDER.ACCOUNT.TOOLS_HIDDEN" ||
       (ev.type === "ORC.MESSAGE.APPENDED" && (ev.payload as Payload | undefined)?.["kind"] === "provider.health");
     if (!suppressTransients && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
+  }
+  // Open Lawh only for a new live question that still needs an answer after the batch.
+  if (chatQuestions.size && state.projects.some((p) => p.pendingQuestion && chatQuestions.has(p.pendingQuestion.id))) {
+    effects.push({ type: "attention", tab: "lawh" });
   }
   if (suppressTransients) {
     // Replayed history hydrates state and background fetches, never transient toast notifications.

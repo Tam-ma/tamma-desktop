@@ -93,29 +93,42 @@ describe("live projection", () => {
     expect(s.projects[0]?.status).toBe("idle");
   });
 
-  it("keeps a question through a mixed tool round, then clears it when that work is cancelled", () => {
+  it("raises attention only for live questions still open at the end of the batch", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const ask = () => ev("ORC.MESSAGE.APPENDED", { projectId: "shop", text: "Which column?", asks: true });
+    const reply = () => ev("ORC.MESSAGE.SUBMITTED", { projectId: "shop", text: "Name." });
+    applyStoredEvents(s, [ask()], false, fx, true);
+    expect(s.projects[0]?.pendingQuestion?.text).toBe("Which column?");
+    applyStoredEvents(s, [reply(), ask(), reply()], false, fx);
+    expect(fx.filter((e) => e.type === "attention")).toEqual([]);
+    applyStoredEvents(s, [ask()], false, fx);
+    expect(fx.filter((e) => e.type === "attention")).toEqual([{ type: "attention", tab: "lawh" }]);
+  });
+
+  it("keeps a standalone question asked after a start through cancellation and unrelated answers", () => {
     const s = live();
     applyStoredEvents(s, [
-      ev("ORC.MESSAGE.APPENDED", { projectId: "shop", inReplyTo: "user", text: "Confirm the checks?", asks: true }),
       ev("WORKFLOW.RUN.STARTED", { project_id: "shop", workflow_id: "work" }),
       ev("ORC.TOOL.COMPLETED", { projectId: "shop", messageId: "user", tool: "workflow.start", workflowId: "work" }),
-      ev("ORC.MESSAGE.APPENDED", { projectId: "shop", inReplyTo: "user", text: "The workflow has started." }),
+      ev("ORC.MESSAGE.APPENDED", { projectId: "shop", inReplyTo: "user", text: "Confirm the checks?", asks: true }),
+      ev("WORKFLOW.RUN.CANCELLED", { workflow_id: "work" }),
+      ev("ORC.TOOL.COMPLETED", { projectId: "shop", messageId: "wake", tool: "workflow.answer", workflowId: null }),
     ], false, []);
     expect(s.projects[0]?.status).toBe("waiting_decision");
-    applyStoredEvents(s, [ev("WORKFLOW.RUN.CANCELLED", { workflow_id: "work" })], false, []);
+    applyStoredEvents(s, [ev("ORC.MESSAGE.SUBMITTED", { projectId: "shop", text: "Yes" })], false, []);
     expect(s.projects[0]?.pendingQuestion).toBeUndefined();
     expect(s.projects[0]?.status).toBe("idle");
   });
 
-  it("closes a question when the start result identifies a workflow that already finished", () => {
+  it("only ties a question to a run for a run.asks wake-up", () => {
     const s = live();
     applyStoredEvents(s, [
-      ev("ORC.MESSAGE.APPENDED", { projectId: "shop", inReplyTo: "user", text: "Confirm the checks?", asks: true }),
-      ev("WORKFLOW.RUN.COMPLETED", { project_id: "shop", workflow_id: "fast" }),
-      ev("ORC.TOOL.COMPLETED", { projectId: "shop", messageId: "user", tool: "workflow.start", workflowId: "fast" }),
+      ev("ORC.TRIGGER.RECEIVED", { projectId: "shop", messageId: "wake", workflowId: "work", kind: "run.fixing" }),
+      ev("ORC.MESSAGE.APPENDED", { projectId: "shop", inReplyTo: "wake", text: "Confirm the checks?", asks: true }),
+      ev("WORKFLOW.RUN.COMPLETED", { project_id: "shop", workflow_id: "work" }),
     ], true, []);
-    expect(s.projects[0]?.pendingQuestion).toBeUndefined();
-    expect(s.projects[0]?.status).toBe("idle");
+    expect(s.projects[0]?.pendingQuestion?.text).toBe("Confirm the checks?");
   });
 
   it("drops the chat wait when the Orchestrator hands that workflow's question to a decision card", () => {
@@ -141,6 +154,7 @@ describe("live projection", () => {
     const s = live();
     applyStoredEvents(s, [
       ev("WORKFLOW.RUN.STARTED", { project_id: "shop", workflow_id: "work" }),
+      ev("ORC.TRIGGER.RECEIVED", { projectId: "shop", messageId: "wake", workflowId: "work", kind: "run.asks" }),
       ev("ORC.MESSAGE.APPENDED", { projectId: "shop", inReplyTo: "wake", text: "Continue?", asks: true }),
       ev("ORC.TRIGGER.INTERRUPTED", { projectId: "shop", messageId: "other" }),
     ], false, []);
@@ -150,14 +164,52 @@ describe("live projection", () => {
     expect(s.projects[0]?.status).toBe("running");
   });
 
-  it("only withdraws the current question when the message id matches", () => {
+  it.each(["DEVRUN", "REQUIREMENTS"])("drops only the matching chat wait when a failed wake releases a %s card", (kind) => {
     const s = live();
-    const message = (messageId: string, asks: boolean) => ev("ORC.MESSAGE.APPENDED", {
-      projectId: "shop", messageId, asks, text: asks ? "Proceed?" : "No reply needed.",
+    const projectId = "shop";
+    const release = (workId: string) => ev(kind + ".RUN.WAITING", {
+      projectId, workflowId: "child", workId, waitId: "wait", askedBy: "orchestrator",
     });
-    applyStoredEvents(s, [message("q1", true), message("q2", true), message("q1", false)], false, []);
-    expect(s.projects[0]?.pendingQuestion?.messageId).toBe("q2");
-    applyStoredEvents(s, [message("q2", false)], false, []);
+    applyStoredEvents(s, [
+      ev("ORC.TRIGGER.RECEIVED", { projectId, messageId: "wake", workflowId: "work", kind: "run.asks" }),
+      ev("ORC.MESSAGE.APPENDED", { projectId, inReplyTo: "wake", text: "Proceed?", asks: true }),
+      ev("ORC.MESSAGE.APPENDED", { projectId, inReplyTo: "wake", text: "Could not finish this reply.", failure: "unavailable" }),
+      release("other"),
+    ], false, []);
+    expect(s.projects[0]?.pendingQuestion?.workflowId).toBe("work");
+    applyStoredEvents(s, [release("work")], false, []);
+    expect(s.projects[0]?.pendingQuestion).toBeUndefined();
+  });
+
+  it("counts only the escalation card when a failed wake releases it", () => {
+    const s = live();
+    const projectId = "shop";
+    applyStoredEvents(s, [
+      ev("ORC.TRIGGER.RECEIVED", { projectId, messageId: "wake", workflowId: "work", kind: "run.asks" }),
+      ev("ORC.MESSAGE.APPENDED", { projectId, inReplyTo: "wake", text: "Retry?", asks: true }),
+      ev("LAWH.DECISION.PUBLISHED", { projectId, decisionId: "card", taskKind: "escalation", title: "Retry?", options: [] }),
+      ev("WORKFLOW.RUN.WAITING", { project_id: projectId, workflow_id: "work", gate: "escalation", waiting_on: "person", asked_by: "orchestrator" }),
+    ], true, []);
+    expect(s.projects[0]?.pendingQuestion).toBeUndefined();
+    expect(s.projects[0]).toMatchObject({ pendingDecisions: 1, status: "waiting_decision" });
+  });
+
+  it.each(["DEVRUN", "REQUIREMENTS"])("matches the %s answer to its work when two runs ask in the same project", (kind) => {
+    const s = live();
+    const projectId = "shop";
+    const wake = (workflowId: string) => ev("ORC.TRIGGER.RECEIVED", {
+      projectId, messageId: "wake-" + workflowId, workflowId, kind: "run.asks",
+    });
+    const answer = (workId: string) => ev(kind + ".RUN.ANSWERED", { projectId, workId, answeredBy: "orchestrator" });
+    applyStoredEvents(s, [
+      wake("work"),
+      ev("ORC.MESSAGE.APPENDED", { projectId, inReplyTo: "wake-work", text: "Proceed?", asks: true }),
+      wake("other"),
+      answer("other"),
+      ev("ORC.TOOL.COMPLETED", { projectId, messageId: "wake-other", tool: "workflow.answer", workflowId: null }),
+    ], false, []);
+    expect(s.projects[0]?.pendingQuestion?.workflowId).toBe("work");
+    applyStoredEvents(s, [answer("work")], false, []);
     expect(s.projects[0]?.pendingQuestion).toBeUndefined();
     expect(s.projects[0]?.status).toBe("idle");
   });
@@ -1065,5 +1117,44 @@ describe("an account appended to the saved roles", () => {
       fx,
     );
     expect(fx.filter((e) => e.type === "roles.appended")).toEqual([{ type: "roles.appended" }]);
+  });
+});
+
+describe("review of #789: chat questions in the live projection", () => {
+  it("does not raise attention for an answered question when history is replayed", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    applyStoredEvents(s, [
+      ev("ORC.MESSAGE.APPENDED", { projectId: "shop", author: "orc", text: "Which column?", messageId: "q", asks: true }),
+      ev("ORC.MESSAGE.SUBMITTED", { projectId: "shop", author: "user", text: "Name.", messageId: "a" }),
+    ], true, fx);
+    expect(s.projects[0]?.pendingQuestion).toBeUndefined();
+    // A launch that replays a chat with one old, answered question must not pop the Lawh pane open.
+    expect(fx.filter((e) => e.type === "attention")).toEqual([]);
+  });
+
+  it("keeps a question that was asked beside a start the daemon still lists as open when that run ends", () => {
+    // `tamma inbox` (open_questions in tamma-cli/src/chat.rs) keeps a chat.ask open until the person
+    // writes again. Same turn as a workflow.start is not a link between the question and the run.
+    const s = live();
+    applyStoredEvents(s, [
+      ev("ORC.MESSAGE.APPENDED", { projectId: "shop", inReplyTo: "user", messageId: "q", text: "Which colour theme next?", asks: true }),
+      ev("WORKFLOW.RUN.STARTED", { project_id: "shop", workflow_id: "work" }),
+      ev("ORC.TOOL.COMPLETED", { projectId: "shop", messageId: "user", tool: "workflow.start", workflowId: "work" }),
+    ], false, []);
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.CANCELLED", { workflow_id: "work" })], false, []);
+    expect(s.projects[0]?.pendingQuestion?.text).toBe("Which colour theme next?");
+  });
+
+  it("closes the question when the Orchestrator answers the run itself, with the event the daemon sends", () => {
+    // workflow.answer for a devrun or requirements wait returns `{answered, run_id, run}`: no
+    // `workflow_id`, so the ORC.TOOL.COMPLETED event carries no `workflowId` (orc.rs, asks.rs).
+    const s = live();
+    applyStoredEvents(s, [
+      ev("ORC.TRIGGER.RECEIVED", { projectId: "shop", messageId: "wake", workflowId: "work", kind: "run.asks" }),
+      ev("ORC.MESSAGE.APPENDED", { projectId: "shop", inReplyTo: "wake", messageId: "q", text: "Proceed?", asks: true }),
+      ev("ORC.TOOL.COMPLETED", { projectId: "shop", messageId: "wake2", tool: "workflow.answer", workflowId: null }),
+    ], false, []);
+    expect(s.projects[0]?.pendingQuestion).toBeUndefined();
   });
 });

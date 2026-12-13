@@ -166,10 +166,9 @@ export interface Project {
   currentTask: string;
   activeSubThreads: number;
   pendingDecisions: number;
-  /** The latest unanswered chat.ask. Its thread row id is distinct from the daemon message id. */
+  /** The latest unanswered chat.ask, keyed by its thread row id. */
   pendingQuestion?: {
     id: string;
-    messageId: string | null;
     inReplyTo: string | null;
     workflowId: string | null;
     text: string;
@@ -385,8 +384,8 @@ export interface ActivityItem {
   proposalId: string | null;
   details: string[];
   runId: string | null;
-  /** A workflow that woke the Orchestrator or started in this chat turn. */
-  workflowTurn?: { messageId: string; workflowId: string };
+  /** A run.asks wake-up for a question held by the Orchestrator. */
+  askWake?: { messageId: string; workflowId: string };
 }
 
 export type OrcItem =
