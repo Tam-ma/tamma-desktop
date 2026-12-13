@@ -232,20 +232,41 @@ fn brief_rejects_acceptance_criterion_with_no_test() {
     );
 }
 
-/// GRID-112: the first draft already asserted the literal formula. Moving it out of
-/// the case that also described text sorting cost a second planner turn.
+/// The prompt calls for separate fields so an ordering instruction cannot apply
+/// to the comparison of the literal.
 #[test]
-fn brief_keeps_an_exact_formula_alongside_case_insensitive_sorting() {
+fn brief_puts_sorting_in_behavior_and_accepts_the_exact_formula_in_one_call() {
+    check_gridcalc_brief(None);
+}
+
+#[test]
+fn brief_repairs_the_recorded_mixed_gridcalc_expectation_once() {
+    // GRID-112, run 20261213T015802, PROVIDER_RUN.TURN.STREAMED event 676, T3.expected.
+    check_gridcalc_brief(Some(
+        "Pin the first row exactly when every nonblank value there is text and a number occurs anywhere below in the selection. Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE. Descending reverses those groups and their values. Errors then blanks trail both, and ties retain input order, including case-only ties. Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte, outside raw cells match the original, the direct reference reads the new occupant, and the total keeps its range and sum."
+    ));
+}
+
+fn check_gridcalc_brief(mixed: Option<&str>) {
     let h = Harness::new();
     let (wf, model) = open_with_requirements(&h);
     let mut brief = examples::valid_example(K::WorkBrief);
     brief["plan"]["acceptanceTests"] = json!([
         {"criterion": "AC-1", "test": "ac1_moved_formula"}
     ]);
-    brief["testSpec"]["cases"][0]["expected"] = json!(
-        // GRID-112, run 20261213T015802, PROVIDER_RUN.TURN.STREAMED event 676, T3.expected.
-        "Pin the first row exactly when every nonblank value there is text and a number occurs anywhere below in the selection. Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE. Descending reverses those groups and their values. Errors then blanks trail both, and ties retain input order, including case-only ties. Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte, outside raw cells match the original, the direct reference reads the new occupant, and the total keeps its range and sum."
+    if let Some(expected) = mixed {
+        let mut recorded = brief.clone();
+        recorded["testSpec"]["cases"][0]["behavior"] = json!(
+            "Exercise both directions on tagged sparse rows with calculated keys, a non-leftmost active column, an external direct reference and a total below."
+        );
+        recorded["testSpec"]["cases"][0]["expected"] = json!(expected);
+        h.agent.push_body(K::WorkBrief, recorded);
+    }
+    brief["testSpec"]["cases"][0]["behavior"] = json!(
+        "Ascending orders numbers (9 before 10), case-insensitive text, FALSE, TRUE. Descending reverses those groups and their values. Errors then blanks trail both, and ties retain input order, including case-only ties."
     );
+    brief["testSpec"]["cases"][0]["expected"] =
+        json!("Assert the moved row-3 formula at row 2 equals `=B2*C2` byte for byte.");
     h.agent.push_body(K::WorkBrief, brief.clone());
     let id = start_brief_with_requirements(
         &h,
@@ -262,11 +283,18 @@ fn brief_keeps_an_exact_formula_alongside_case_insensitive_sorting() {
 
     let calls = work_brief_calls(&h);
     let repairs = h.events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED");
-    assert_eq!(calls.len(), 1, "unexpected repair: {repairs:?}");
-    assert!(repairs.is_empty(), "{repairs:?}");
+    assert_eq!(repairs.len(), usize::from(mixed.is_some()), "{repairs:?}");
+    assert_eq!(calls.len(), 1 + repairs.len());
+    if mixed.is_some() {
+        assert!(calls[1]
+            .violations
+            .iter()
+            .any(|v| v.code == asked::EXACT_CHANGED));
+    }
     let prompt = calls[0].render_prompt();
     assert!(prompt.contains("<tamma-exact-strings untrusted=\"true\">\n- ASK-1: \"=B2*C2\""));
     assert!(prompt.contains("Copy exact strings from the `tamma-exact-strings` list"));
+    assert!(prompt.contains("put the literal in `expected` and describe unrelated rules such as case-insensitive sorting in `behavior`"));
     let status = common::status(&wf, &id);
     let spec = wf
         .document_get(json!({"document_id": status["accepted"]["test_spec"]}))

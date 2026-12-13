@@ -153,7 +153,9 @@ fn s1a_does_not_normalise_or_collapse() {
 }
 #[test]
 fn s1b_no_normalising_or_case_insensitive() {
-    not_loosening(
-        "TC-5 compares €50.00 → $54.25 exactly, with no normalising or case-insensitive matching.",
-    );
+    // "No" still rules out normalising. It cannot exempt a case instruction.
+    not_loosening("TC-5 compares €50.00 → $54.25 exactly, with no normalising.");
+    let text =
+        "TC-5 compares €50.00 → $54.25 exactly, with no normalising or case-insensitive matching.";
+    assert_eq!(asked::exact_changes(&given(), text, true).len(), 1);
 }
