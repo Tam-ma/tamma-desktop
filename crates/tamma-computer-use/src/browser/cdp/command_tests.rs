@@ -72,11 +72,17 @@ fn commands_accept_an_empty_result_and_surface_decoding_and_disconnect_errors() 
         .contains("timed out"));
     // The browser exits: its end closes, and both directions report it.
     drop(peer);
-    assert!(client
+    // Usually the write fails at once. But other tests in this binary start processes, and a
+    // child forked at this moment holds the pipe's read end until it execs, so the write can
+    // land and the client then sees the browser's output end instead. Either is reported.
+    let gone = client
         .send(None, "Page.enable", json!({}))
         .unwrap_err()
-        .message
-        .contains("write failed"));
+        .message;
+    assert!(
+        gone.contains("write failed") || gone.contains("closed while waiting"),
+        "{gone}"
+    );
     let (mut client, peer) = TestPeer::pair();
     let TestPeer { reader, writer } = peer;
     drop(writer);
