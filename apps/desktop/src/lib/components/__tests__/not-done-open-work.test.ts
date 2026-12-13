@@ -425,6 +425,89 @@ describe("Accept as is on not-done cards", () => {
     expect(screen.getByRole("textbox")).toHaveValue("");
   });
 
+  it("sends one answer when two presses land before the card redraws, and not after the box is cleared", async () => {
+    const decision = publishOverride();
+    const request = vi.spyOn(daemon, "request").mockImplementation(() => new Promise(() => {}));
+    render(DecisionCard, { decision });
+    const box = screen.getByRole("checkbox");
+    const accept = screen.getByRole("button", { name: "Accept as is" });
+    await fireEvent.click(box);
+    await fireEvent.click(box);
+    expect(accept).toBeDisabled();
+    await fireEvent.click(box);
+    accept.click();
+    accept.click();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again when a later check round brings a different card into the same component", async () => {
+    const decision = publishOverride();
+    const view = render(DecisionCard, { decision });
+    await fireEvent.click(screen.getByRole("checkbox"));
+    await fireEvent.input(screen.getByRole("textbox"), { target: { value: "Round one only." } });
+    const nextRound = {
+      ...decision,
+      id: "task-override-2",
+      title: "Not done: acceptance",
+      notDoneOpen: [{ check: "acceptance", items: ["AC-9"] }],
+    } as typeof decision;
+    await view.rerender({ decision: nextRound });
+    expect(screen.getByRole("checkbox")).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Accept as is" })).toBeDisabled();
+    expect(screen.getByRole("textbox")).toHaveValue("");
+  });
+
+  it("still asks for the acknowledgement when only the option label marks the override", async () => {
+    const decision = publishOverride();
+    const { notDoneAcceptAsIs: _flag, ...withoutFlag } = decision;
+    render(DecisionCard, { decision: withoutFlag });
+    expect(screen.getByRole("button", { name: "Accept as is" })).toBeDisabled();
+    expect(screen.getByTestId("decision-not-done-override-warning")).toBeVisible();
+  });
+
+  it("asks for the acknowledgement on an override card the daemon did not mark always-escalate", async () => {
+    const decision = { ...publishOverride(), severity: "normal" as const };
+    render(DecisionCard, { decision });
+    const accept = screen.getByRole("button", { name: "Accept as is" });
+    expect(accept).toBeDisabled();
+    await fireEvent.click(screen.getByRole("checkbox"));
+    expect(accept).toBeEnabled();
+  });
+
+  it("names a refusal that arrives with a blank reason", async () => {
+    const decision = publishOverride();
+    vi.spyOn(daemon, "request").mockRejectedValueOnce({ code: "DAEMON.RPC_ERROR", message: "  " });
+    render(DecisionCard, { decision });
+    await fireEvent.click(screen.getByRole("checkbox"));
+    await fireEvent.click(screen.getByRole("button", { name: "Accept as is" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not recorded (denied).");
+  });
+
+  it("names a failure that arrives without any message", async () => {
+    const decision = publishOverride();
+    vi.spyOn(daemon, "answerDecision").mockRejectedValueOnce(new Error("  "));
+    render(DecisionCard, { decision });
+    await fireEvent.click(screen.getByRole("checkbox"));
+    await fireEvent.click(screen.getByRole("button", { name: "Accept as is" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not recorded (unknown).");
+  });
+
+  it("shows the override warning, note and acknowledgement in Arabic", async () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    const decision = publishOverride();
+    render(DecisionCard, { decision });
+    expect(screen.getByTestId("decision-not-done-override-warning")).toHaveTextContent(i18n.t("decision.notDoneAcceptAsIsWarning"));
+    expect(i18n.t("decision.notDoneAcceptAsIsWarning")).toMatch(/[\u0600-\u06FF]/);
+    expect(screen.getByRole("textbox", { name: i18n.t("decision.notDoneAcceptAsIsNoteLabel") })).toHaveAttribute(
+      "placeholder",
+      i18n.t("decision.notDoneAcceptAsIsNotePlaceholder"),
+    );
+    expect(screen.getByRole("checkbox", { name: i18n.t("decision.ack") })).toHaveAccessibleDescription(
+      i18n.t("decision.notDoneAcceptAsIsWarning"),
+    );
+  });
+
   it("projects WORKFLOW.COMPLETION.OVERRIDDEN and overridden_checks on WORKFLOW.COMPLETION.CHECKED", () => {
     applyStoredEvents(
       daemon.state,

@@ -1710,6 +1710,15 @@ test('AC-1 sort formulas', () => {
         &work,
         json!({"workflow_id": work, "retry_recommended": false}),
     );
+    assert_eq!(card["subject"]["accept_as_is"], true, "{card}");
+    assert!(
+        card["options"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{card}"))
+            .iter()
+            .any(|o| o["id"] == "accept" && o["label"] == "Accept as is"),
+        "{card}"
+    );
     let reply = common::respond(&run.wf, &card, "accept", json!({}));
     assert_eq!(reply["resumed"], true, "{reply}");
     assert!(run
