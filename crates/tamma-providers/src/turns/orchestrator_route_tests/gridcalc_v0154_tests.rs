@@ -23,8 +23,9 @@ mod more {
     include!("../../../../tamma-decide/tests/fixtures/gridcalc_v0154/asks_more.rs");
 }
 
-/// The recorded asks name fixed ports (3917, 3177, 3187): deciding one binds the port for a
-/// moment to see that nothing listens there, so two replays at once would see each other.
+/// The recorded asks name fixed ports (3177, 3187, 3197, 3199, 3917, 4791, 8765): deciding one
+/// binds the port for a moment to see that nothing listens there, so two replays at once would
+/// see each other. Every test here that decides one of those asks takes [`fixed_ports`].
 pub(super) static FIXED_PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Holds the fixed ports for one replay: the lock above for this test process, and a lock file
@@ -394,6 +395,7 @@ fn none_of_the_nineteen_asks_reaches_the_person() {
 /// the person.
 #[test]
 fn without_a_sandbox_the_floors_still_ask() {
+    let _ports = fixed_ports();
     let g = Gridcalc::new();
     let mut ran = Vec::new();
     for (n, _, edits, command) in recorded() {
@@ -545,6 +547,7 @@ use tamma_decide::decision::JudgeOutcome;
 /// reaches is not either; with or without a temp folder.
 #[test]
 fn a_read_only_step_never_answers_a_project_write_by_perl_or_a_request() {
+    let _ports = fixed_ports();
     use tamma_decide::decision::OrchestratorAnswer;
     let g = Gridcalc::new();
     let with_scratch = g.policy(false);

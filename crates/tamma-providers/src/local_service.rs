@@ -1156,12 +1156,14 @@ mod tests {
         assert!(!after_drop.ports.contains(&47821));
 
         // 16. Finding #4 regressions: run/project ownership NEVER leaks across shell segments
-        //     or wrapped commands! Port 44444 is held by a listener the snapshot does not see,
+        //     or wrapped commands! A port is held by a listener the snapshot does not see,
         //     so the live check finds it bound and the request is no "nothing there" read.
-        let _held_44444 = std::net::TcpListener::bind("127.0.0.1:44444");
+        //     The OS picks the port: a fixed one could be taken, or freed, by another process.
+        let held_unowned = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unowned = held_unowned.local_addr().unwrap().port();
         let wrapped_unowned = classify_shell_with_probe(
             &probe,
-            "curl -s http://127.0.0.1:3000/ && env curl -s http://127.0.0.1:44444/",
+            &format!("curl -s http://127.0.0.1:3000/ && env curl -s http://127.0.0.1:{unowned}/"),
             base_match_ctx(),
             &svc_ctx,
         );
@@ -1183,7 +1185,9 @@ mod tests {
 
         let wrapped_from_project = classify_shell_with_probe(
             &probe,
-            "curl -s http://127.0.0.1:5173/ && timeout 5 curl -s http://127.0.0.1:44444/",
+            &format!(
+                "curl -s http://127.0.0.1:5173/ && timeout 5 curl -s http://127.0.0.1:{unowned}/"
+            ),
             base_match_ctx(),
             &svc_ctx,
         );
@@ -1196,7 +1200,7 @@ mod tests {
         );
 
         // Even if a caller manually passes a blanket `local.service = "run"` fact alongside a
-        // `run_listeners` entry for port 3000, a second URL on port 44444 MUST NOT be lowered!
+        // `run_listeners` entry for port 3000, a second URL on another port MUST NOT be lowered!
         let blanket_ctx = base_match_ctx()
             .with_fact("local.service", "run")
             .with_run_listeners([RunListenerTarget::V4(Ipv4Addr::LOCALHOST, 3000)]);
@@ -1204,7 +1208,9 @@ mod tests {
             shipped_matrix(),
             &blanket_ctx,
             &ToolCall::Bash {
-                command: "curl -s http://127.0.0.1:3000/ && curl -s http://127.0.0.1:44444/".into(),
+                command: format!(
+                    "curl -s http://127.0.0.1:3000/ && curl -s http://127.0.0.1:{unowned}/"
+                ),
             },
             CommandMap::builtin_ref(),
             &ShippedLevels,
