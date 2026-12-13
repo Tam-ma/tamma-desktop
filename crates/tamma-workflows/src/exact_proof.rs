@@ -858,6 +858,51 @@ mod tests {
         );
     }
 
+    /// A runner that answers for fewer mutations than were asked is an error, never a proof.
+    #[test]
+    fn a_runner_that_drops_a_mutation_result_is_an_error() {
+        let (dir, diff) = checkout(CODE);
+        let test = test_cmd();
+        let checked = Checked {
+            diff: &diff,
+            test: &test,
+            dir: dir.path(),
+            baseline: PASSED,
+        };
+        let err = prove(&given(), &checked, &[], |mutations| {
+            assert!(mutations.len() > 1);
+            Ok(Vec::new())
+        })
+        .unwrap_err();
+        assert!(err.contains("account for every"), "{err}");
+    }
+
+    /// A file that moved under the offsets found earlier is refused, and left as it was.
+    #[test]
+    fn a_mutation_refuses_a_file_that_changed_since_its_place_was_found() {
+        let (dir, diff) = checkout(CODE);
+        let path = dir.path().join("src/row.js");
+        let test = test_cmd();
+        let checked = Checked {
+            diff: &diff,
+            test: &test,
+            dir: dir.path(),
+            baseline: PASSED,
+        };
+        let shifted = format!("// moved\n{CODE}");
+        let err = prove(&given(), &checked, &[], |mutations| {
+            // The row's places were measured on CODE; the file now holds `shifted`.
+            std::fs::write(&path, &shifted).unwrap();
+            mutations
+                .iter()
+                .map(|m| m.run(dir.path(), || panic!("ran on a moved file"), || Ok(())))
+                .collect()
+        })
+        .unwrap_err();
+        assert!(err.contains("changed before checking"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), shifted);
+    }
+
     /// A string with no point to change is never proven: nothing ran to show it.
     #[test]
     fn a_string_with_no_point_is_not_proven() {

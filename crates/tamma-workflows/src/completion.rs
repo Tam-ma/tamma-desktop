@@ -437,6 +437,32 @@ struct RunPlan {
     missing: bool,
 }
 
+/// One batch at a time across all workflows. This both caps the number of live
+/// replicas and keeps another batch out of a serial retry after a failed probe.
+static MUTATION_BATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const MAX_MUTATION_WORKERS: usize = 4;
+
+fn mutation_width() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_MUTATION_WORKERS)
+}
+
+/// Join a bounded batch before starting the next phase. An unstarted thread leaves
+/// its slot empty so its command can still run on the baseline.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> Option<R> + Sync,
+) -> Vec<Option<R>> {
+    let mut results: Vec<_> = items.iter().map(|_| None).collect();
+    std::thread::scope(|scope| {
+        for (item, slot) in items.iter().zip(&mut results) {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, || *slot = f(item));
+        }
+    });
+    results
+}
+
 /// Cleaned-up detached worktree used to re-run tests & lint against a landed commit without
 /// mutating or requiring a clean local working checkout.
 struct TempWorktree<'a> {
@@ -552,45 +578,75 @@ impl<'a> TempWorktree<'a> {
         ws: Option<&tamma_git::Workspace>,
         revision: &str,
         mutations: &[Mutation<'_>],
-        run: impl Fn(&Path) -> crate::ports::CommandOutcome + Sync,
+        run: impl Fn(&Path, Option<&Path>) -> crate::ports::CommandOutcome + Sync,
     ) -> std::result::Result<Vec<MutationRun>, String> {
-        let execute = |tree: &Self, mutation: &Mutation<'_>| {
-            mutation.run(
-                &tree.path,
-                || run(&tree.path),
-                || tree.check_clean(revision),
-            )
-        };
-        let width = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(4);
-        let parallel = ws
-            .filter(|_| width > 1 && mutations.len() > 1 && self.can_replicate())
+        let width = mutation_width();
+        let mut parallel = ws
+            .filter(|ws| {
+                width > 1
+                    && mutations.len() > 1
+                    && self.can_replicate()
+                    && self
+                        .deps
+                        .as_ref()
+                        .is_none_or(|p| ws.can_replicate_verification_deps(p))
+            })
             .and_then(|ws| {
-                tamma_git::repo_lock::RepoIdentity::discover(self.git, self.repo)
+                tamma_git::RepoIdentity::discover(self.git, self.repo)
                     .ok()
                     .map(|id| (ws, id))
             });
-        let Some((ws, identity)) = parallel else {
-            return mutations.iter().map(|m| execute(self, m)).collect();
-        };
-        self.check_clean(revision)?;
         let mut runs = Vec::with_capacity(mutations.len());
         for batch in mutations.chunks(width) {
-            let mut results = vec![None; batch.len()];
-            std::thread::scope(|scope| {
-                for (mutation, slot) in batch.iter().zip(&mut results) {
-                    let _ = std::thread::Builder::new().spawn_scoped(scope, || {
-                        if let Some(copy) = self.replica(ws, &identity, revision) {
-                            *slot = Some(execute(&copy, mutation));
-                        }
-                    });
-                }
+            let _guard = MUTATION_BATCH.lock().unwrap_or_else(|e| e.into_inner());
+            let copies = if let Some((ws, identity)) = parallel.as_ref().filter(|_| batch.len() > 1)
+            {
+                self.check_clean(revision)?;
+                in_parallel(batch, |_| self.replica(ws, identity, revision))
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+            } else {
+                None
+            };
+            // Separate worktrees do not isolate ports, HOME or tool caches.
+            // Run the unchanged suite concurrently at exactly this width first.
+            // Probe results never count as evidence or produce mutation events.
+            let ready = copies.filter(|copies| {
+                in_parallel(copies, |copy| {
+                    let tmp = tempfile::tempdir().ok()?;
+                    run(&copy.path, Some(tmp.path())).passed().then_some(())?;
+                    copy.check_clean(revision).ok()
+                })
+                .iter()
+                .all(Option::is_some)
             });
-            // Only setup failures leave an empty slot. Run those on the baseline
-            // once all readers are gone. Never repeat a command or hide a dirty tree.
+            let results = if let Some(copies) = ready {
+                let jobs: Vec<_> = copies.iter().zip(batch).collect();
+                in_parallel(&jobs, |(copy, mutation)| {
+                    let tmp = tempfile::tempdir().ok()?;
+                    Some(mutation.run(
+                        &copy.path,
+                        || run(&copy.path, Some(tmp.path())),
+                        || copy.check_clean(revision),
+                    ))
+                })
+            } else {
+                vec![None; batch.len()]
+            };
+            // Only unstarted mutations fall back. All replicas have been dropped,
+            // and a failed probe keeps the rest of this sweep serial as well.
             for (mutation, result) in batch.iter().zip(results) {
-                runs.push(result.unwrap_or_else(|| execute(self, mutation))?);
+                runs.push(match result {
+                    Some(result) => result?,
+                    None => {
+                        parallel = None;
+                        mutation.run(
+                            &self.path,
+                            || run(&self.path, None),
+                            || self.check_clean(revision),
+                        )?
+                    }
+                });
             }
         }
         Ok(runs)
@@ -2316,7 +2372,15 @@ impl Workflows {
                 self.cfg.ports.workspace.as_deref(),
                 v.revision,
                 mutations,
-                |cwd| self.cfg.ports.runner.run(cwd, test, mutation_timeout),
+                |cwd, temp| match temp {
+                    Some(dir) => {
+                        self.cfg
+                            .ports
+                            .runner
+                            .run_with_temp_dir(cwd, test, mutation_timeout, dir)
+                    }
+                    None => self.cfg.ports.runner.run(cwd, test, mutation_timeout),
+                },
             )
         })?;
         self.tx(|tx| {
@@ -4309,6 +4373,47 @@ mod tests {
             .text()
     }
 
+    // Exercise the replica path even on test hosts without filesystem clones.
+    fn verification_hooks() -> tamma_git::DepsHooks {
+        #[derive(Debug)]
+        struct FixtureClone;
+
+        impl tamma_git::ShareBackend for FixtureClone {
+            fn probe_cow(&self, _: &Path, _: &Path) -> tamma_git::CowSupport {
+                tamma_git::CowSupport::Reflink
+            }
+
+            fn cow_clone(
+                &self,
+                _: tamma_git::CowSupport,
+                src: &Path,
+                dst: &Path,
+            ) -> std::io::Result<()> {
+                tamma_git::deps::copy_tree_isolated(src, dst)
+            }
+
+            fn create_link(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+                panic!("verification must never link back to a checkout")
+            }
+        }
+
+        tamma_git::DepsHooks {
+            runtime_probe: Arc::new(MatchingRuntimeProbe),
+            share_backend: Arc::new(FixtureClone),
+            ..Default::default()
+        }
+    }
+
+    fn passing_suite() -> crate::ports::CommandOutcome {
+        crate::ports::CommandOutcome {
+            exit_code: Some(0),
+            timed_out: false,
+            output_tail: "test result: ok. 1 passed; 0 failed".into(),
+            full_output: None,
+            report: None,
+        }
+    }
+
     #[test]
     fn exact_mutations_overlap_in_private_checkouts_and_keep_proof_order() {
         use crate::exact_proof::{Point, Verdict};
@@ -4319,29 +4424,53 @@ mod tests {
         #[derive(Debug, Default)]
         struct Runner {
             calls: Mutex<Vec<PathBuf>>,
+            probes: Mutex<Vec<PathBuf>>,
+            temps: Mutex<Vec<PathBuf>>,
             started: Condvar,
         }
 
         impl CommandRunner for Runner {
+            fn run_with_temp_dir(
+                &self,
+                cwd: &Path,
+                argv: &[String],
+                timeout: Duration,
+                temp: &Path,
+            ) -> CommandOutcome {
+                assert!(temp.is_dir());
+                self.temps.lock().unwrap().push(temp.to_owned());
+                self.run(cwd, argv, timeout)
+            }
+
             fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome {
                 assert_eq!(argv, ["npm", "test"]);
                 assert_eq!(timeout, Duration::from_secs(60));
                 assert!(cwd.join("node_modules/tool/package.json").is_file());
-                // Even writes under ignored or provisioned dependencies are private.
-                std::fs::File::create_new(cwd.join("node_modules/attempt")).unwrap();
+                assert!(matches!(
+                    MUTATION_BATCH.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
                 let code = std::fs::read_to_string(cwd.join("labels.js")).unwrap();
+                if code == CODE {
+                    self.probes.lock().unwrap().push(cwd.to_owned());
+                    return passing_suite();
+                }
                 assert_eq!(code.matches('Z').count(), 1, "{code}");
                 let mut calls = self.calls.lock().unwrap();
                 calls.push(cwd.to_owned());
-                self.started.notify_all();
-                // Hold the first mutation open until another enters the runner. The
-                // timeout only keeps a regression to serial execution from hanging.
-                let (calls, _) = self
-                    .started
-                    .wait_timeout_while(calls, Duration::from_secs(30), |calls| calls.len() < 2)
-                    .unwrap();
-                assert!(calls.len() >= 2, "no other mutation entered the runner");
-                assert_ne!(calls[0], calls[1]);
+                if mutation_width() > 1 {
+                    // Even writes under ignored or provisioned dependencies are private.
+                    std::fs::File::create_new(cwd.join("node_modules/attempt")).unwrap();
+                    self.started.notify_all();
+                    // Hold the first mutation open until another enters the runner. The
+                    // timeout only keeps a regression to serial execution from hanging.
+                    let (calls, _) = self
+                        .started
+                        .wait_timeout_while(calls, Duration::from_secs(30), |calls| calls.len() < 2)
+                        .unwrap();
+                    assert!(calls.len() >= 2, "no other mutation entered the runner");
+                    assert_ne!(calls[0], calls[1]);
+                }
                 assert_eq!(
                     std::fs::read_to_string(cwd.join("labels.js")).unwrap(),
                     code
@@ -4364,9 +4493,6 @@ mod tests {
             }
         }
 
-        if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
-            return;
-        }
         let root = tempfile::tempdir().unwrap();
         let base = tamma_core::paths::canonicalize(root.path()).unwrap();
         let repo = base.join("repo");
@@ -4377,10 +4503,7 @@ mod tests {
             tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(base.join("worktrees")))
                 .unwrap(),
         );
-        ws.set_deps_hooks(tamma_git::DepsHooks {
-            runtime_probe: Arc::new(MatchingRuntimeProbe),
-            ..Default::default()
-        });
+        ws.set_deps_hooks(verification_hooks());
         let mut tmp = TempWorktree::create(ws.git(), &repo, &head).unwrap();
         tmp.share_deps(&ws);
         let runner = Arc::new(Runner::default());
@@ -4465,9 +4588,148 @@ mod tests {
         assert!(!tmp.path.join("node_modules/attempt").exists());
         assert!(!repo.join("node_modules/attempt").exists());
         let calls = runner.calls.lock().unwrap();
+        let probes = runner.probes.lock().unwrap();
+        let temps = runner.temps.lock().unwrap();
         assert_eq!(calls.len(), 6);
-        assert_eq!(calls.iter().collect::<HashSet<_>>().len(), 6);
-        assert!(calls.iter().all(|dir| !dir.exists()));
+        if mutation_width() > 1 {
+            assert_eq!(calls.iter().collect::<HashSet<_>>().len(), 6);
+            assert!(calls.iter().all(|dir| !dir.exists()));
+            assert_eq!(probes.len(), 6);
+            assert!(calls.iter().all(|dir| probes.contains(dir)));
+            assert_eq!(temps.iter().collect::<HashSet<_>>().len(), 12);
+            assert!(temps.iter().all(|dir| !dir.exists()));
+        } else {
+            assert!(calls.iter().all(|dir| *dir == tmp.path));
+            assert!(probes.is_empty());
+            assert!(temps.is_empty());
+        }
+    }
+
+    /// Sets up a baseline checkout with provisioned dependencies and runs the mutations of
+    /// "one" (3 points) through `run_mutations` with `runner`.
+    fn run_three_mutations(
+        runner: impl Fn(&Path) -> crate::ports::CommandOutcome + Sync,
+    ) -> (
+        std::result::Result<Vec<crate::exact_proof::Proof>, String>,
+        PathBuf,
+        tamma_git::Workspace,
+    ) {
+        use crate::exact_proof::{prove, Baseline, Checked};
+        const CODE: &str = "export const labels = ['one', 'two'];\n";
+        let root = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(root.path()).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(repo.join("labels.js"), CODE).unwrap();
+        let head = init_node_repo(&repo, None);
+        let ws =
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(base.join("worktrees")))
+                .unwrap();
+        ws.set_deps_hooks(verification_hooks());
+        let mut tmp = TempWorktree::create(ws.git(), &repo, &head).unwrap();
+        tmp.share_deps(&ws);
+        let diff = format!("diff --git a/labels.js b/labels.js\n--- /dev/null\n+++ b/labels.js\n@@ -0,0 +1 @@\n+{CODE}");
+        let checked = Checked {
+            diff: &diff,
+            test: &["npm".into(), "test".into()],
+            dir: &tmp.path,
+            baseline: Baseline {
+                passed: true,
+                counted: true,
+            },
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prove(&[("one".into(), "ASK-1".into())], &checked, &[], |jobs| {
+                tmp.run_mutations(Some(&ws), &head, jobs, |cwd, _| runner(cwd))
+            })
+        }));
+        let result = result.unwrap_or_else(|_| Err("panicked".into()));
+        let baseline = tmp.path.clone();
+        let worktrees = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["worktree", "list", "--porcelain"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        // Only the checkout and the one baseline are registered, even after a failure.
+        assert_eq!(
+            worktrees.matches("\nworktree ").count() + 1,
+            2,
+            "leaked worktree registrations:\n{worktrees}"
+        );
+        drop(tmp);
+        (result, baseline, ws)
+    }
+
+    #[test]
+    fn a_panicking_mutation_run_leaves_no_replica_worktree_behind() {
+        use std::sync::Mutex;
+        let mutations = Mutex::new(Vec::<PathBuf>::new());
+        let (result, baseline, _) = run_three_mutations(|cwd| {
+            if std::fs::read_to_string(cwd.join("labels.js"))
+                .unwrap()
+                .contains("'one'")
+            {
+                return passing_suite();
+            }
+            mutations.lock().unwrap().push(cwd.to_owned());
+            panic!("runner bug");
+        });
+        assert_eq!(result.unwrap_err(), "panicked");
+        let mutations = mutations.into_inner().unwrap();
+        assert_eq!(mutations.len(), mutation_width().min(3));
+        for dir in mutations {
+            assert_eq!(dir == baseline, mutation_width() == 1);
+            assert!(!dir.exists(), "{} was left behind", dir.display());
+        }
+    }
+
+    /// Mutation runs share the person's HOME and ports. A suite that does not depend on
+    /// the asked string but fails when another run of itself is active (a fixed port, a shared
+    /// temp file) must not be proven by that failure.
+    #[test]
+    fn contention_between_parallel_mutation_runs_is_not_evidence() {
+        use std::sync::{Condvar, Mutex};
+        let width = mutation_width().min(3);
+        let calls = Mutex::new(Vec::new());
+        let entered = Condvar::new();
+        let (result, baseline, _) = run_three_mutations(|cwd| {
+            let unchanged = std::fs::read_to_string(cwd.join("labels.js"))
+                .unwrap()
+                .contains("'one'");
+            let mut seen = calls.lock().unwrap();
+            seen.push((cwd.to_owned(), unchanged));
+            if width == 1 || seen.len() > width {
+                return passing_suite();
+            }
+            // Hold the first calls open until they actually overlap. The timeout
+            // guards against a deadlock if the replicas start running serially.
+            entered.notify_all();
+            let (seen, _) = entered
+                .wait_timeout_while(seen, Duration::from_secs(30), |v| v.len() < width)
+                .unwrap();
+            assert_eq!(seen.len(), width);
+            crate::ports::CommandOutcome {
+                exit_code: Some(1),
+                timed_out: false,
+                output_tail: format!("test {}/server ... FAILED\nEADDRINUSE\ntest result: FAILED. 0 passed; 1 failed", cwd.display()),
+                full_output: None,
+                report: None,
+            }
+        });
+        // Serially every run passes: the suite never looked at "one".
+        let proofs = result.unwrap();
+        assert_eq!(proofs[0].verdict, crate::exact_proof::Verdict::NotProven);
+        assert!(proofs[0].runs.iter().all(|r| !r.caught));
+        let calls = calls.into_inner().unwrap();
+        let (probes, mutations) = calls.split_at(if width == 1 { 0 } else { width });
+        assert!(probes
+            .iter()
+            .all(|(dir, unchanged)| *dir != baseline && *unchanged));
+        assert_eq!(mutations, vec![(baseline, false); 3]);
     }
 
     #[test]
@@ -4482,10 +4744,7 @@ mod tests {
         let ws =
             tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(base.join("worktrees")))
                 .unwrap();
-        ws.set_deps_hooks(tamma_git::DepsHooks {
-            runtime_probe: Arc::new(MatchingRuntimeProbe),
-            ..Default::default()
-        });
+        ws.set_deps_hooks(verification_hooks());
         let mut tmp = TempWorktree::create(ws.git(), &repo, &head).unwrap();
         tmp.share_deps(&ws);
         // A new Git checkout gives the manifest a fresh timestamp, while a copy
@@ -4505,8 +4764,12 @@ mod tests {
         let check = |dirty: bool| {
             let runner = ScriptedRunner::new();
             let result = prove(&[("tabby".into(), "ASK-1".into())], &checked, &[], |jobs| {
-                tmp.run_mutations(Some(&ws), &head, jobs, |cwd| {
-                    if dirty {
+                tmp.run_mutations(Some(&ws), &head, jobs, |cwd, _| {
+                    if dirty
+                        && !std::fs::read_to_string(cwd.join("package.json"))
+                            .unwrap()
+                            .contains("tabby")
+                    {
                         std::fs::write(cwd.join("stray.txt"), "dirty").unwrap();
                     }
                     runner.run(cwd, checked.test, Duration::from_secs(1))
@@ -4522,13 +4785,17 @@ mod tests {
         assert!(calls.iter().all(|(dir, _)| *dir == tmp.path));
         std::fs::remove_file(ignored).unwrap();
 
-        if std::thread::available_parallelism().map_or(1, usize::from) > 1 {
-            let (result, calls) = check(true);
-            assert!(result.unwrap_err().contains("checkout changed"));
-            assert!(!calls.is_empty());
+        let (result, calls) = check(true);
+        assert!(result.unwrap_err().contains("checkout changed"));
+        if mutation_width() > 1 {
+            assert_eq!(calls.len(), 2 * mutation_width().min(3));
             assert!(calls.iter().all(|(dir, _)| !dir.exists()));
-            tmp.check_clean(&head).unwrap();
+        } else {
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, tmp.path);
+            std::fs::remove_file(tmp.path.join("stray.txt")).unwrap();
         }
+        tmp.check_clean(&head).unwrap();
 
         // A missing dependency marker prevents provisioning a matching replica.
         std::fs::remove_file(tmp.path.join("node_modules/.package-lock.json")).unwrap();

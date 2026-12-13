@@ -1933,6 +1933,18 @@ impl CommandOutcome {
 /// Runs a declared argv in a worktree.
 pub trait CommandRunner: Send + Sync + Debug {
     fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome;
+
+    /// Give a child process private temporary storage. In-memory runners have no
+    /// child environment and can use their ordinary implementation.
+    fn run_with_temp_dir(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+        _temp_dir: &Path,
+    ) -> CommandOutcome {
+        self.run(cwd, argv, timeout)
+    }
 }
 
 /// `std::process` runner: argv only (no shell interpolation of untrusted text), cleared
@@ -2122,6 +2134,16 @@ impl CommandRunner for ProcessRunner {
     fn run(&self, cwd: &Path, argv: &[String], timeout: Duration) -> CommandOutcome {
         self.run_cancellable(cwd, argv, timeout, || false)
     }
+
+    fn run_with_temp_dir(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+        temp_dir: &Path,
+    ) -> CommandOutcome {
+        self.run_process(cwd, argv, timeout, || false, Some(temp_dir))
+    }
 }
 
 /// Where a check command's program is found: by name, in the folders of `path` that a
@@ -2226,6 +2248,17 @@ impl ProcessRunner {
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> CommandOutcome {
+        self.run_process(cwd, argv, timeout, cancelled, None)
+    }
+
+    fn run_process(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+        temp_dir: Option<&Path>,
+    ) -> CommandOutcome {
         let Some((program, args)) = argv.split_first() else {
             return CommandOutcome {
                 exit_code: None,
@@ -2282,6 +2315,11 @@ impl ProcessRunner {
         ] {
             if let Some(value) = tamma_core::tool_path::var_os(key) {
                 cmd.env(key, value);
+            }
+        }
+        if let Some(temp_dir) = temp_dir {
+            for key in ["TMPDIR", "TEMP", "TMP"] {
+                cmd.env(key, tamma_core::paths::simplified(temp_dir));
             }
         }
         cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
@@ -4291,6 +4329,29 @@ mod tests {
         assert!(contained(root, "../x").is_none());
         assert!(contained(root, "/etc/passwd").is_none());
         assert!(contained(root, "a/../../b").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_verification_child_uses_its_private_temp_directory() {
+        let runner = ProcessRunner::new(tamma_core::agent_pids::AgentPidRegistry::new());
+        let cwd = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let result = runner.run_with_temp_dir(
+            cwd.path(),
+            &[
+                "sh".into(),
+                "-c".into(),
+                r#"printf '%s\n' "$TMPDIR" "$TEMP" "$TMP""#.into(),
+            ],
+            Duration::from_secs(5),
+            temp.path(),
+        );
+        assert!(result.passed(), "{result:?}");
+        assert_eq!(
+            result.output_tail.lines().collect::<Vec<_>>(),
+            [temp.path().to_str().unwrap(); 3]
+        );
     }
 
     #[cfg(unix)]

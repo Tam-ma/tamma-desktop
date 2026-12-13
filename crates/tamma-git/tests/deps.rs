@@ -154,6 +154,108 @@ impl ShareBackend for FakeShareBackend {
 }
 
 #[test]
+fn verification_replicas_need_matching_inputs_and_a_real_clone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let ws = Workspace::open(WorkspaceConfig::new(base.join("worktrees"))).unwrap();
+    let backend = |share_backend| {
+        ws.set_deps_hooks(DepsHooks {
+            runtime_probe: FakeRuntimeProbe::matching(),
+            share_backend,
+            ..Default::default()
+        });
+    };
+    let repo = base.join("repo");
+    let baseline = base.join("baseline");
+    let replica = base.join("replica");
+    let manifest = r#"{"name":"app"}"#;
+    for dir in [&repo, &baseline, &replica] {
+        init_repo(dir);
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+        commit_all(dir, "init");
+    }
+    std::fs::create_dir(repo.join("node_modules")).unwrap();
+    let marker = "node_modules/.package-lock.json";
+    std::fs::write(repo.join(marker), r#"{"lockfileVersion":3,"packages":{}}"#).unwrap();
+    backend(FakeShareBackend::no_cow());
+    let plan = ws.share_deps_for_verification(&repo, &baseline).unwrap();
+    assert_eq!(plan.dep_entries, ["node_modules"]);
+    assert!(!ws.can_replicate_verification_deps(&plan));
+    for slow in [FakeShareBackend::no_cow(), FakeShareBackend::failing_cow()] {
+        backend(slow);
+        assert!(ws.replicate_verification_deps(&plan, &replica).is_none());
+        assert!(!replica.join("node_modules").exists());
+    }
+
+    backend(FakeShareBackend::cow(CowSupport::Reflink));
+    assert!(ws.can_replicate_verification_deps(&plan));
+    for dir in [&baseline, &replica] {
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        assert!(ws.replicate_verification_deps(&plan, &replica).is_none());
+        assert!(!replica.join("node_modules").exists());
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+    }
+    // A destination collision must not replace or remove the checkout's files.
+    std::fs::write(replica.join("node_modules"), "tracked").unwrap();
+    assert!(ws.replicate_verification_deps(&plan, &replica).is_none());
+    assert_eq!(
+        std::fs::read_to_string(replica.join("node_modules")).unwrap(),
+        "tracked"
+    );
+    std::fs::remove_file(replica.join("node_modules")).unwrap();
+
+    let scratch = "node_modules/.scratch";
+    std::fs::write(baseline.join(scratch), "from baseline").unwrap();
+    let copy = ws.replicate_verification_deps(&plan, &replica).unwrap();
+    assert_eq!(copy.dep_entries, plan.dep_entries);
+    assert_eq!(copy.project_root, replica);
+    assert_eq!(
+        std::fs::read_to_string(replica.join(scratch)).unwrap(),
+        "from baseline"
+    );
+    std::fs::write(replica.join(scratch), "private").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(baseline.join(scratch)).unwrap(),
+        "from baseline"
+    );
+    std::fs::remove_file(baseline.join(marker)).unwrap();
+    assert!(!ws.can_replicate_verification_deps(&plan));
+}
+
+#[test]
+fn verification_replicas_skip_tracked_yarn_berry_install_entries_up_front() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let ws = Workspace::open(WorkspaceConfig::new(base.join("worktrees"))).unwrap();
+    ws.set_deps_hooks(DepsHooks {
+        runtime_probe: FakeRuntimeProbe::matching(),
+        share_backend: FakeShareBackend::cow(CowSupport::ApfsClonefile),
+        ..Default::default()
+    });
+    let repo = base.join("repo");
+    let baseline = base.join("baseline");
+    for dir in [&repo, &baseline] {
+        init_repo(dir);
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"packageManager":"yarn@4.1.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("yarn.lock"), "__metadata:\n  version: 8\n").unwrap();
+        std::fs::write(dir.join(".pnp.cjs"), "tracked").unwrap();
+        commit_all(dir, "zero install");
+    }
+    std::fs::create_dir(repo.join(".yarn")).unwrap();
+    let state = std::fs::File::create(repo.join(".yarn/install-state.gz")).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(state, flate2::Compression::fast());
+    std::io::Write::write_all(&mut gz, b"fixture").unwrap();
+    gz.finish().unwrap();
+    let plan = ws.share_deps_for_verification(&repo, &baseline).unwrap();
+    assert_eq!(plan.dep_entries, [".yarn/install-state.gz"]);
+    assert!(!ws.can_replicate_verification_deps(&plan));
+}
+
+#[test]
 fn detects_every_supported_ecosystem_and_breaks_ties_with_package_manager() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = |name: &str| {

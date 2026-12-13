@@ -3759,6 +3759,28 @@ pub fn execute_share(
     backend: &dyn ShareBackend,
     sandbox_write_confined: bool,
 ) -> std::io::Result<DepsRecord> {
+    let fallback = if sandbox_write_confined {
+        ShareFallback::Link
+    } else {
+        ShareFallback::Copy
+    };
+    share_with_fallback(plan, worktree_path, backend, fallback)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShareFallback {
+    Link,
+    Copy,
+    /// Replicas require a cheap, private clone of every requested entry.
+    Refuse,
+}
+
+pub(crate) fn share_with_fallback(
+    plan: &SharePlan,
+    worktree_path: &Path,
+    backend: &dyn ShareBackend,
+    fallback: ShareFallback,
+) -> std::io::Result<DepsRecord> {
     let canonical_wt = tamma_core::paths::canonicalize(worktree_path)?;
     let canonical_project = tamma_core::paths::canonicalize(&plan.project_root)?;
     let mut created: Vec<String> = Vec::new();
@@ -3768,6 +3790,10 @@ pub fn execute_share(
         let dst = create_contained_path_no_follow(&canonical_wt, rel)?;
         // Never overwrite a file or folder already present in the worktree (e.g. git-tracked).
         if std::fs::symlink_metadata(&dst).is_ok() {
+            // Reject an incomplete replica before any clone is created.
+            if fallback == ShareFallback::Refuse {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
             continue;
         }
         // Validate source ancestors strictly inside `canonical_project` without following symlinks.
@@ -3871,12 +3897,15 @@ pub fn execute_share(
     for rel in created.drain(..) {
         remove_worktree_dep_entry(&canonical_wt, &rel)?;
     }
+    if fallback == ShareFallback::Refuse {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
 
     // 2. Fallback when CoW clone is unavailable:
     //    - Unsandboxed (`!sandbox_write_confined`): isolated private copy (`DepsMode::Cloned`) so
     //      child processes can NEVER write through symlinks into the original checkout.
     //    - Sandboxed (`sandbox_write_confined`): read-only links (`DepsMode::Linked`).
-    if !sandbox_write_confined {
+    if fallback == ShareFallback::Copy {
         for (rel, src, dst) in &to_provision {
             let copy_res = backend.private_copy(src, dst).and_then(|()| {
                 // Re-verify the copied tree holds no absolute or escaping symlinks pointing back

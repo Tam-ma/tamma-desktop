@@ -166,7 +166,25 @@ impl Workspace {
         })
     }
 
-    /// Copy the baseline's verified dependencies into another checkout of its commit.
+    /// Check before creating worktrees. A tracked install entry (e.g. Yarn Berry's
+    /// `.pnp.cjs`) was omitted from the baseline's private copies. Keep such installs
+    /// serial, as well as filesystems without cheap, isolated cloning.
+    pub fn can_replicate_verification_deps(&self, plan: &deps::SharePlan) -> bool {
+        let root = &plan.project_root;
+        if deps::complete_install_entries(root, plan.ecosystem).as_ref() != Some(&plan.dep_entries)
+        {
+            return false;
+        }
+        let hooks = self.deps_hooks_snapshot();
+        plan.dep_entries.iter().all(|rel| {
+            matches!(
+                hooks.share_backend.probe_cow(&root.join(rel), root),
+                deps::CowSupport::ApfsClonefile | deps::CowSupport::Reflink
+            )
+        })
+    }
+
+    /// Clone the baseline's verified dependencies into another checkout of its commit.
     /// A fresh checkout gives manifests new timestamps, so compare the verified input
     /// hashes instead of inferring install freshness from those timestamps again.
     pub fn replicate_verification_deps(
@@ -174,7 +192,7 @@ impl Workspace {
         plan: &deps::SharePlan,
         checkout_path: &Path,
     ) -> Option<deps::SharePlan> {
-        if deps::complete_install_entries(&plan.project_root, plan.ecosystem)? != plan.dep_entries {
+        if !self.can_replicate_verification_deps(plan) {
             return None;
         }
         for dir in [plan.project_root.as_path(), checkout_path] {
@@ -185,9 +203,14 @@ impl Workspace {
             }
         }
         let hooks = self.deps_hooks_snapshot();
-        let record =
-            deps::execute_share(plan, checkout_path, hooks.share_backend.as_ref(), false).ok()?;
-        (record.dep_entries == plan.dep_entries).then(|| deps::SharePlan {
+        deps::share_with_fallback(
+            plan,
+            checkout_path,
+            hooks.share_backend.as_ref(),
+            deps::ShareFallback::Refuse,
+        )
+        .ok()?;
+        Some(deps::SharePlan {
             project_root: checkout_path.to_owned(),
             ..plan.clone()
         })
