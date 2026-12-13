@@ -1364,6 +1364,9 @@ pub(crate) struct CompletionOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
     pub overridden_checks: Vec<String>,
+    /// Only set for an exact-strings decision eligible for the next automatic fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_also_holds_sha256: Option<String>,
     pub principal: String,
     pub bookmark_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1371,7 +1374,7 @@ pub(crate) struct CompletionOverride {
     pub at: String,
 }
 
-fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
+fn current_implementation(wf: &WorkflowRow) -> Option<&Value> {
     wf.graph
         .iter()
         .find_map(|s| match s {
@@ -1379,8 +1382,76 @@ fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
             _ => None,
         })
         .or_else(|| wf.outputs.get("implement"))
+}
+
+fn current_implementation_head(wf: &WorkflowRow) -> Option<&str> {
+    current_implementation(wf)
         .and_then(|o| o["head"].as_str())
         .filter(|h| !h.is_empty())
+}
+
+/// All and only the failing literals, independent of proof order. An incomplete
+/// proof or any other kind of failure must never match a person's decision.
+pub(crate) fn input_also_holds(local: &Value) -> Option<Vec<&str>> {
+    let mut literals = Vec::new();
+    for proof in local["exact_proofs"].as_array()? {
+        match proof["verdict"].as_str()? {
+            "proven" => continue,
+            "input_also_holds" => literals.push(proof["exact"].as_str().filter(|s| !s.is_empty())?),
+            _ => return None,
+        }
+    }
+    literals.sort_unstable();
+    (!literals.is_empty()).then_some(literals)
+}
+
+/// Keep the literals local. Bind the digest to the run and comparison base as
+/// well, so it cannot be used for a different change or a moved base.
+fn input_also_holds_digest(wf: &WorkflowRow, local: &Value) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let base = crate::completion::comparison_base(wf, current_implementation(wf)?)?;
+    let literals = input_also_holds(local)?;
+    let bytes = serde_json::to_vec(&(&wf.workflow_id, base, literals))
+        .expect("a tuple of strings always serializes");
+    Some(hex::encode(Sha256::digest(bytes)))
+}
+
+/// This is a candidate until the other checks, including asked items, pass.
+/// Keep it out of active_overrides_for: that lookup can skip proof collection.
+pub(crate) fn carryable_exact_override(
+    wf: &WorkflowRow,
+    local: &Value,
+) -> Option<CompletionOverride> {
+    if wf.outputs.get("fix_rounds")? != 1 || !local["base"].is_null() {
+        return None;
+    }
+    let head = current_implementation_head(wf)?;
+    let last = wf.outputs.get("completion_overrides")?.as_array()?.last()?;
+    let entry: CompletionOverride = serde_json::from_value(last.clone()).ok()?;
+    let original = entry.revision.as_deref().filter(|s| !s.is_empty())?;
+    if entry.generation != wf.generation
+        || !is_person_override_principal(&entry.principal)
+        || entry.stage.as_deref() != Some("before_merge")
+        || entry.overridden_checks != [DoneGate::ExactStrings.id()]
+        || entry.base.is_some()
+        || entry.implementation_head.as_deref() != Some(original)
+        || original == head
+        || entry.input_also_holds_sha256.as_ref()? != &input_also_holds_digest(wf, local)?
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+/// Only the fixed implementation that actually passed premerge with this
+/// decision can reuse it at completion. The landed proofs must still match.
+pub(crate) fn carried_on_head(wf: &WorkflowRow, local: &Value) -> Option<CompletionOverride> {
+    let premerge = wf.outputs.get("premerge_check")?;
+    let original = premerge["carried_from_revision"].as_str()?;
+    if premerge["passed"] != true || premerge["revision"] != current_implementation_head(wf)? {
+        return None;
+    }
+    carryable_exact_override(wf, local).filter(|entry| entry.revision.as_deref() == Some(original))
 }
 
 /// Active person-authorized overrides for `wf`'s current generation, implementation head,
@@ -1528,6 +1599,23 @@ pub(crate) fn record_override(
         .filter(|s| !s.is_empty())
         .map(|s| tamma_core::redact::sanitize(s, 512))
         .filter(|s| !s.is_empty());
+    // The implementation step discards done_evidence when the head changes.
+    // Save the scope of the decision now, while the question and proofs agree.
+    // The decision's stage, checks and base are checked where it is reused
+    // (`carryable_exact_override`); here only the evidence must be this card's.
+    let input_also_holds_sha256 = wf.outputs.get("done_evidence").and_then(|local| {
+        let head = implementation_head.as_deref()?;
+        if bookmark.generation != wf.generation
+            || bookmark.request["revision"] != head
+            || local["revision"] != head
+            || local["stage"] != "before_merge"
+            || !local["base"].is_null()
+            || wf.outputs.contains_key("fix_rounds")
+        {
+            return None;
+        }
+        input_also_holds_digest(wf, local)
+    });
     let entry = CompletionOverride {
         generation: wf.generation,
         revision: revision.clone(),
@@ -1535,6 +1623,7 @@ pub(crate) fn record_override(
         implementation_head,
         stage: stage.clone(),
         overridden_checks: overridden_checks.clone(),
+        input_also_holds_sha256,
         principal: principal.to_owned(),
         bookmark_id: bookmark.bookmark_id.clone(),
         note: note.clone(),
@@ -1564,6 +1653,9 @@ pub(crate) fn record_override(
     });
     if let Some(rev) = revision {
         payload["revision"] = json!(rev);
+    }
+    if let Some(digest) = &entry.input_also_holds_sha256 {
+        payload["input_also_holds_sha256"] = json!(digest);
     }
     if let Some(base) = base {
         payload["base"] = json!(base);
@@ -4277,5 +4369,127 @@ mod tests {
             ),
             1
         );
+    }
+
+    mod carry_probes {
+        use super::*;
+        use std::collections::BTreeMap;
+
+        const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const B: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+        fn local() -> Value {
+            json!({"exact_proofs": [{"exact": "=B4*C4", "verdict": "input_also_holds"}], "base": null})
+        }
+
+        fn wf(rounds: Option<u64>, overrides: Value) -> WorkflowRow {
+            let mut outputs = serde_json::Map::new();
+            outputs.insert("implement".into(), json!({"head": B, "base_oid": BASE}));
+            outputs.insert("completion_overrides".into(), overrides);
+            if let Some(r) = rounds {
+                outputs.insert("fix_rounds".into(), json!(r));
+            }
+            WorkflowRow {
+                workflow_id: "wf-carry".into(),
+                definition_id: "adl.issue-to-pr".into(),
+                definition_version: 1,
+                issue_id: "local-1".into(),
+                project_id: "proj".into(),
+                correlation_id: "c".into(),
+                status: "running".into(),
+                stage_index: 0,
+                generation: 2,
+                dry_run: false,
+                params: json!({}),
+                graph: vec![crate::engine::StageDef::Implement {
+                    stage_id: "implement".into(),
+                    plan_stage: "plan".into(),
+                    test_spec_stage: "test_spec".into(),
+                }],
+                accepted: BTreeMap::new(),
+                outputs,
+                escalation: None,
+                occurrence_id: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            }
+        }
+
+        fn entry(wf: &WorkflowRow, edit: impl FnOnce(&mut Value)) -> Value {
+            let mut v = json!({
+                "generation": 2,
+                "revision": A,
+                "implementation_head": A,
+                "stage": "before_merge",
+                "overridden_checks": ["exact_strings"],
+                "input_also_holds_sha256": input_also_holds_digest(wf, &local()).unwrap(),
+                "principal": "local-uid:501",
+                "bookmark_id": "bm-1",
+                "at": "2026-01-01"
+            });
+            edit(&mut v);
+            v
+        }
+
+        fn carries(rounds: Option<u64>, edit: impl FnOnce(&mut Value)) -> bool {
+            let base = wf(rounds, json!([]));
+            let e = entry(&base, edit);
+            carryable_exact_override(&wf(rounds, json!([e])), &local()).is_some()
+        }
+
+        #[test]
+        fn baseline_carries() {
+            assert!(carries(Some(1), |_| {}));
+        }
+
+        #[test]
+        fn only_after_exactly_one_fix_round() {
+            assert!(!carries(None, |_| {}));
+            assert!(!carries(Some(0), |_| {}));
+            assert!(!carries(Some(2), |_| {}));
+        }
+
+        #[test]
+        fn not_from_another_generation() {
+            assert!(!carries(Some(1), |v| v["generation"] = json!(1)));
+        }
+
+        #[test]
+        fn not_from_a_non_person() {
+            assert!(!carries(Some(1), |v| v["principal"] = json!("agent:judge")));
+        }
+
+        #[test]
+        fn only_a_decision_made_before_merge() {
+            assert!(!carries(Some(1), |v| v["stage"] = json!("after_merge")));
+            assert!(!carries(Some(1), |v| {
+                v.as_object_mut().unwrap().remove("stage");
+            }));
+        }
+
+        #[test]
+        fn not_when_the_decision_covered_other_checks() {
+            assert!(!carries(Some(1), |v| {
+                v["overridden_checks"] = json!(["exact_strings", "ask_completed"]);
+            }));
+        }
+
+        #[test]
+        fn not_on_the_same_head() {
+            assert!(!carries(Some(1), |v| {
+                v["revision"] = json!(B);
+                v["implementation_head"] = json!(B);
+            }));
+        }
+
+        #[test]
+        fn not_with_a_pinned_base_or_a_changed_literal() {
+            assert!(!carries(Some(1), |v| v["base"] = json!(BASE)));
+            let wf1 = wf(Some(1), json!([]));
+            let e = entry(&wf1, |_| {});
+            let other = json!({"exact_proofs": [{"exact": "=B2*C2", "verdict": "input_also_holds"}], "base": null});
+            assert!(carryable_exact_override(&wf(Some(1), json!([e])), &other).is_none());
+        }
     }
 }
