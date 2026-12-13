@@ -1736,26 +1736,26 @@ impl Workflows {
         });
         let mut checks = vec![Check::new(DoneGate::TestsOnHead, tests)];
         checks.extend(outcome.completion_checks());
-        // Only once everything measured in code passes: Tamma reads the change for each asked
-        // item, so a gap goes back to the implementer before the merge instead of after it.
-        if checks.iter().all(|c| c.ok) {
-            // The run's own checkout holds the change; the person's checkout does not yet.
-            let checkout = implementation["worktree_id"]
-                .as_str()
-                .and_then(|id| ws.active_path(id).ok());
-            if let Some(ask) = self.asked_before_merge(
-                wf,
-                checkout,
-                git,
-                repo,
-                parent,
-                head,
-                &sources,
-                &requirements,
-                ledger.as_ref(),
-            )? {
-                checks.push(ask);
-            }
+        // Tamma reads the change for each asked item, so a gap goes back to the implementer
+        // before the merge instead of after it. Always, even when a measured check failed: there
+        // is one automatic fix round, and it must get every finding at once. Checked only after
+        // the measured checks, the open item came after the round was spent.
+        // The run's own checkout holds the change; the person's checkout does not yet.
+        let checkout = implementation["worktree_id"]
+            .as_str()
+            .and_then(|id| ws.active_path(id).ok());
+        if let Some(ask) = self.asked_before_merge(
+            wf,
+            checkout,
+            git,
+            repo,
+            parent,
+            head,
+            &sources,
+            &requirements,
+            ledger.as_ref(),
+        )? {
+            checks.push(ask);
         }
         let mut local = outcome.evidence;
         local["revision"] = json!(head);
