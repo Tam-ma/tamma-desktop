@@ -279,8 +279,23 @@ pub trait CloudPlanner: Send + Sync {
 /// What a cancelled debug or coding run wakes: (the work run, the coding run of a hand-off).
 pub(crate) type WakeTargets = (Option<String>, Option<String>);
 
-/// The workflow runtime.
-pub struct Workflows {
+/// A checkout removal that must wait for the last reader to exit.
+pub(crate) type CheckoutCleanup = Box<dyn FnOnce(&Workflows) + Send>;
+
+/// The workflow runtime. A background driver holds the same runtime until its exit
+/// hooks have run, even when the foreground drive has already returned.
+#[derive(Clone, Debug)]
+pub struct Workflows(Arc<WorkflowState>);
+
+impl std::ops::Deref for Workflows {
+    type Target = WorkflowState;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[doc(hidden)]
+pub struct WorkflowState {
     conn: Mutex<Connection>,
     sink: EventSink,
     flush_lock: Mutex<()>,
@@ -297,6 +312,10 @@ pub struct Workflows {
     pub(crate) dev_briefs: Mutex<HashMap<String, String>>,
     /// What Tamma AI steps measured, for the runs' evidence folders: RAM only.
     pub(crate) live_evidence: crate::evidence::LiveEvidence,
+    /// One optional read per run, from diff review until the before-merge check.
+    pub(crate) review_asks: Mutex<HashMap<String, Arc<crate::completion::ReviewAsk>>>,
+    /// Failed or merged checkout removals, keyed by the reader's driver id under `driving`.
+    pub(crate) checkout_cleanups: Mutex<HashMap<String, Vec<CheckoutCleanup>>>,
     /// Issue-cycle coding children this process is driving, by `work id \n work stage` → a
     /// stop was asked. A child row that is not here after a restart is an orphan (its parent
     /// on Tamma AI was interrupted) and `devruns.resume` ends it.
@@ -369,9 +388,9 @@ pub struct Workflows {
     pub(crate) deferred_cleanups: Mutex<HashMap<String, Vec<(String, bool)>>>,
 }
 
-impl std::fmt::Debug for Workflows {
+impl std::fmt::Debug for WorkflowState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Workflows")
+        f.debug_struct("WorkflowState")
             .field("dir", &self.cfg.dir)
             .finish_non_exhaustive()
     }
@@ -386,7 +405,7 @@ impl Workflows {
         let conn = crate::db::open(&cfg.dir.join("workflows.sqlite"), &now)?;
         crate::orc::begin_boot(&conn)?;
         crate::policy::drop_custom_levels(&conn, &now)?;
-        let svc = Workflows {
+        let svc = Workflows(Arc::new(WorkflowState {
             conn: Mutex::new(conn),
             sink,
             flush_lock: Mutex::new(()),
@@ -396,6 +415,8 @@ impl Workflows {
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
             dev_briefs: Mutex::new(HashMap::new()),
             live_evidence: Mutex::new(Vec::new()),
+            review_asks: Mutex::new(HashMap::new()),
+            checkout_cleanups: Mutex::new(HashMap::new()),
             live_children: Mutex::new(HashMap::new()),
             caller_test_command_confirmed: std::sync::atomic::AtomicBool::new(false),
             project_config: Mutex::new(None),
@@ -431,7 +452,7 @@ impl Workflows {
             devrun_cancels_in_flight: Mutex::new(HashMap::new()),
             workflow_cancels_in_flight: Mutex::new(std::collections::HashSet::new()),
             deferred_cleanups: Mutex::new(HashMap::new()),
-        };
+        }));
         svc.reconcile_terminal_temp_dirs();
         Ok(svc)
     }
