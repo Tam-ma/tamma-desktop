@@ -763,6 +763,44 @@ fn the_brief_reuses_code_findings_gathered_while_requirements_are_open() {
 }
 
 #[test]
+fn saved_investigation_is_withheld_when_reopened_without_a_workspace() {
+    let (mut h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    let (wf, investigation) = Investigation::open(&h, &model);
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let run = started["requirements"]["run_id"].as_str().unwrap();
+    investigation.finish(&investigation.started());
+    drop(wf);
+
+    // The daemon can reopen the workflow database even if the workspace registry fails to open.
+    h.workspace = None;
+    let wf = open(&h, &model, None, 3);
+    let outputs = &status(&wf, work)["outputs"];
+    assert!(outputs["investigation"].is_object());
+    assert_eq!(
+        outputs["investigation_oid"],
+        git(&repo, &["rev-parse", "HEAD"]).trim()
+    );
+    set_dial(&wf, 100);
+    respond(&wf, run, "approve");
+
+    let calls = h.agent.calls();
+    let brief = calls
+        .iter()
+        .find(|c| c.document_type == tamma_workflows::documents::DocumentTypeKey::WorkBrief)
+        .expect("the brief ran");
+    assert_eq!(brief.cwd.as_ref(), Some(&repo));
+    assert!(!brief.render_prompt().contains("tamma-investigation"));
+    let inputs = h.events_of(tamma_workflows::inputs::EVENT);
+    let brief = inputs.iter().find(|e| e["stage_key"] == "brief").unwrap();
+    assert!(brief["counts"]["investigation"].is_null());
+    assert!(status(&wf, work)["accepted"]["brief"].is_string());
+}
+
+#[test]
 fn an_outbox_error_rolls_back_the_findings_without_blocking_the_brief() {
     let (h, repo) = Harness::new().with_git();
     let (wf, investigation) = Investigation::open(&h, &Model::new());
@@ -1006,6 +1044,7 @@ fn an_investigation_checks_git_settings_before_running_status_in_the_live_folder
         let ws = h.workspace.as_ref().unwrap();
         // The runner disables the repository's fsmonitor. Supply our own marker only to
         // the workspace's Git commands and prove that its status probe trips it.
+        // In clean_head, status is the only workspace Git command before head().
         let marker = repo.join(".git/status-called");
         let probe = ws.git().with_defaults([
             "-c",

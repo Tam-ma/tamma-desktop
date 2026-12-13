@@ -10351,6 +10351,55 @@ mod tests {
     }
 
     #[test]
+    fn saved_investigation_is_offered_only_during_the_brief() {
+        use crate::inputs::InputKind;
+        use tamma_git::{Workspace, WorkspaceConfig};
+
+        let (dir, mut runtime) = service();
+        let ws = Workspace::open(WorkspaceConfig::new(dir.path().join("worktrees"))).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            ws.git()
+                .cmd(&repo)
+                .args(args)
+                .checkpoint_identity()
+                .run()
+                .unwrap();
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "--no-verify",
+            "-qm",
+            "base",
+        ]);
+
+        let request = json!({
+            "definition_id": "adl.issue-to-pr", "input": {"size": "small"}, "wait": false
+        });
+        let started = runtime.workflow_start(request, "local:test").unwrap();
+        let id = started["workflow_id"].as_str().unwrap();
+        let mut row = runtime.read(|c| load_workflow(c, id)).unwrap();
+        let oid = workflow_checkout(&ws, &row, &repo, || false)
+            .unwrap()
+            .resolved_base_oid;
+        runtime.cfg.ports.workspace = Some(std::sync::Arc::new(ws));
+        let findings = json!({"summary": "Found the serializer."});
+        row.outputs.insert("investigation".into(), findings);
+        row.outputs.insert("investigation_oid".into(), json!(oid));
+
+        let offered = |wf: &WorkflowRow| runtime.available_inputs(wf).unwrap();
+        assert_eq!(row.graph[row.stage_index].id(), "brief");
+        assert!(offered(&row).contains(&InputKind::Investigation));
+        row.stage_index += 1;
+        assert_eq!(row.graph[row.stage_index].id(), "implement");
+        assert!(!offered(&row).contains(&InputKind::Investigation));
+    }
+
+    #[test]
     fn start_and_resume_context_reach_stage_and_devrun_inputs() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = crate::service::WorkflowsConfig::new(
