@@ -751,6 +751,12 @@ impl HubAgent {
                 .map(|tag| tag.split(":review:").next().unwrap_or(tag).to_owned())
         });
         spec.place.step_id = lifecycle_step(&req.op_id, &req.workflow_id);
+        // Keep usage on the work run even though its concurrent investigation needs a
+        // separate provider route.
+        spec.run_id = req
+            .workflow_id
+            .strip_prefix(crate::fast_path::investigation::KEY_PREFIX)
+            .map(str::to_owned);
         spec.cwd = req.cwd.clone();
         spec.approval_policy = req.approval_policy.clone();
         spec.exclude_accounts = req.exclude_accounts.clone();
@@ -840,6 +846,9 @@ impl Agent for HubAgent {
     }
     fn end_drive(&self, workflow: &str) {
         self.turns.end_drive(workflow);
+        if workflow.starts_with(crate::fast_path::investigation::KEY_PREFIX) {
+            let _ = self.hub.forget_route(workflow);
+        }
     }
     fn cancel(&self, workflow: &str) {
         self.turns.cancel_workflow(workflow);
@@ -2145,7 +2154,7 @@ pub fn resolve_program(program: &str, cwd: &Path, path: &str) -> Result<PathBuf,
         }
         if candidate
             .parent()
-            .is_some_and(tool_path::writable_by_others)
+            .is_some_and(|parent| tool_path::writable_by_others_for_file(parent, candidate))
         {
             return Err(format!(
                 "refused: `{program}` is in a folder anyone can write to"

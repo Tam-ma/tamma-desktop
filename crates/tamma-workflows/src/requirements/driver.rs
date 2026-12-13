@@ -390,6 +390,12 @@ pub(crate) fn release_held(
                "automated": false, "askedBy": crate::orc::asks::BY}),
     )?;
     thread_note(tx, &row, note, now)?;
+    crate::engine::set_stage_waiting_on_person(
+        tx,
+        row.work_workflow_id.as_deref(),
+        true,
+        "requirements",
+    )?;
     Ok(true)
 }
 
@@ -1479,6 +1485,14 @@ impl Workflows {
                         event(tx, "REQUIREMENTS.RUN.WAITING", &row, payload)?;
                         if !held {
                             thread_note(tx, &row, &note, &now)?;
+                            if !automated && !late {
+                                crate::engine::set_stage_waiting_on_person(
+                                    tx,
+                                    row.work_workflow_id.as_deref(),
+                                    true,
+                                    "requirements",
+                                )?;
+                            }
                         }
                     }
                     if unwritten {
@@ -1613,6 +1627,12 @@ impl Workflows {
         match after {
             WorkAfter::Nothing => {}
             WorkAfter::Release(work) => {
+                // Cancellation stops the investigation in workflow_cancel. Approval also
+                // releases the brief immediately, even when the reading is still in flight.
+                self.cfg
+                    .ports
+                    .agent
+                    .cancel(&crate::fast_path::investigation::turn_key(&work));
                 if self.has_kicker() {
                     self.kick(&work);
                 } else if let Err(e) = self.drive(&work) {
@@ -2008,6 +2028,12 @@ impl Workflows {
             row.answered_by = Some(by.into());
             row.answered_on_device_id.clone_from(&on_device);
             row.updated_at_ms = now_ms;
+            let was_awaiting_person = crate::orc::asks::awaiting_person(
+                tx,
+                crate::orc::asks::REQUIREMENTS,
+                run_id,
+                wait_id,
+            )?;
             crate::orc::asks::settled(tx, crate::orc::asks::REQUIREMENTS, run_id)?;
             store::save(tx, &row)?;
             store::save_data(tx, run_id, &data)?;
@@ -2018,6 +2044,14 @@ impl Workflows {
                 json!({"waitId": wait_id, "choice": choice, "answeredBy": by,
                        "answeredOnDeviceId": on_device, "answers": count}),
             )?;
+            if was_awaiting_person {
+                crate::engine::set_stage_waiting_on_person(
+                    tx,
+                    row.work_workflow_id.as_deref(),
+                    false,
+                    "requirements",
+                )?;
+            }
             let response = view(tx, &row)?;
             if let Some((scope, cid, digest)) = receipt_entry {
                 receipt_store(tx, scope, cid, &digest, &response)?;
