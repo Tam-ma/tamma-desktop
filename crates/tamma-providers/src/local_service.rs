@@ -660,7 +660,7 @@ mod tests {
     /// (`tamma_git::port_base`, 20000–39999). A port the OS hands out (`bind(…:0)`) and the
     /// test then lets go can be handed straight to another test's outgoing connection or
     /// listener, and the live check then finds it bound. Call it holding
-    /// [`crate::test_ports::fixed_ports`] until the port's last check: another test process
+    /// [`crate::test_support::fixed_ports`] until the port's last check: another test process
     /// can pick the same port, and its check binds it for a moment.
     fn unused_fixed_port() -> u16 {
         let start = 12_000 + (std::process::id() % 7_000) as u16;
@@ -677,7 +677,7 @@ mod tests {
     /// A port another process holds is never the one picked: the pick moves on to a free one.
     #[test]
     fn an_unused_fixed_port_skips_a_port_another_socket_holds() {
-        let _ports = crate::test_ports::fixed_ports();
+        let _ports = crate::test_support::fixed_ports();
         let first = unused_fixed_port();
         assert!((12_000..19_000).contains(&first));
         let held = std::net::TcpListener::bind(("127.0.0.1", first)).unwrap();
@@ -711,7 +711,7 @@ mod tests {
     #[test]
     fn end_to_end_fake_probe_maps_all_local_service_tiers_to_actions_and_closed_events() {
         // The live checks below bind ports another test process may be checking too.
-        let _ports = crate::test_ports::fixed_ports();
+        let _ports = crate::test_support::fixed_ports();
         let tamma = TammaEndpoints {
             ports: vec![19876],
             state_root: Some(PathBuf::from("/home/dev/.tamma")),

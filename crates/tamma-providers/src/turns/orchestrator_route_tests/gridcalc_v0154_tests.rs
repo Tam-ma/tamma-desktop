@@ -25,7 +25,7 @@ mod more {
 
 /// The recorded asks name fixed ports (3177, 3187, 3197, 3199, 3917, 4791, 8765), checked live
 /// when decided: every test here that decides one of those asks takes [`fixed_ports`].
-pub(super) use crate::test_ports::fixed_ports;
+pub(super) use crate::test_support::fixed_ports;
 
 /// The previous-folder asks name POSIX paths (`/etc`, `$TMPDIR`) and lean on the shell's `cd`;
 /// elsewhere the rules read them as they must, and these tests say nothing.
