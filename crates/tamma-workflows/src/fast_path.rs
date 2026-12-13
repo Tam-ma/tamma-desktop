@@ -16,8 +16,11 @@ use crate::documents::{DocumentTypeKey, ReferenceSets};
 use crate::engine::{StageDef, StartParams};
 use crate::lifecycle::{Settle, StageSpec};
 
+pub(crate) mod investigation;
+
 /// Stage id of the combined small-task planning stage.
 pub const STAGE_ID: &str = "brief";
+const PLANNER: &str = "planner";
 
 /// Maximum request/brief length (in Unicode scalar values) eligible for the automatic heuristic.
 pub const MAX_BRIEF_CHARS: usize = 12_000;
@@ -33,7 +36,7 @@ pub fn stage() -> StageDef {
         spec: Box::new(StageSpec {
             stage_id: STAGE_ID.into(),
             document_type: DocumentTypeKey::WorkBrief,
-            role: "planner".into(),
+            role: PLANNER.into(),
             action: "plan-work".into(),
             brief: BRIEF_PROMPT.into(),
             input_stages: Vec::new(),
@@ -66,7 +69,7 @@ pub(crate) fn explicit_small(p: &StartParams) -> bool {
 pub fn mentions_excluded_work(text: &str) -> bool {
     static MIGRATION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)\b(migrat(?:e|es|ed|ing|ion|ions)|schema\s+(?:change|migration|upgrade|alter)|alembic|flyway|liquibase|prisma\s+migrate|diesel\s+migration|sqlx\s+migrate|data\s+backfill)\b",
+            r"(?i)\b((?:database|db|sql|sqlite|postgres(?:ql)?|mysql|table|column|schema)\s+(?:migration|migrations|change|upgrade|alter)|migrat(?:e|es|ed|ing)\s+(?:the\s+|our\s+)?(?:postgres(?:ql)?|mysql|sqlite|sql|database|db|schema|tables?|production)|alembic|flyway|liquibase|prisma\s+migrate|diesel\s+migration|sqlx\s+migrate|data\s+backfill)\b",
         )
         .expect("migration regex compiles")
     });
@@ -202,6 +205,7 @@ mod tests {
         for excluded in [
             "Add database migration for invoices",
             "Run schema migration to add user_id",
+            "Migrate the Postgres database to v2",
             "Fix XSS vulnerability in comments",
             "Add JWT authentication to API",
             "Coordinate multi-service checkout flow",
@@ -217,6 +221,7 @@ mod tests {
             "Fix greeting formatting in src/greet.rs",
             "Add dark mode toggle to settings screen",
             "Format currency rows with arrow separator",
+            "Support format 3 files and fix npm run migrate for local JSON files",
         ] {
             assert!(!mentions_excluded_work(small), "should allow: {small}");
         }

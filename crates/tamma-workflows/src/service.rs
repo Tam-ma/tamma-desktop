@@ -279,6 +279,13 @@ pub trait CloudPlanner: Send + Sync {
 /// What a cancelled debug or coding run wakes: (the work run, the coding run of a hand-off).
 pub(crate) type WakeTargets = (Option<String>, Option<String>);
 
+/// The database and its ordered outbox share a lifetime, including for background writes.
+pub(crate) struct WorkflowStore {
+    conn: Mutex<Connection>,
+    sink: EventSink,
+    flush_lock: Mutex<()>,
+}
+
 /// A checkout removal that must wait for the last reader to exit.
 pub(crate) type CheckoutCleanup = Box<dyn FnOnce(&Workflows) + Send>;
 
@@ -296,9 +303,7 @@ impl std::ops::Deref for Workflows {
 
 #[doc(hidden)]
 pub struct WorkflowState {
-    conn: Mutex<Connection>,
-    sink: EventSink,
-    flush_lock: Mutex<()>,
+    store: Arc<WorkflowStore>,
     pub(crate) cfg: WorkflowsConfig,
     /// Workflows being driven → "another drive was requested meanwhile".
     pub(crate) driving: Mutex<HashMap<String, bool>>,
@@ -406,9 +411,11 @@ impl Workflows {
         crate::orc::begin_boot(&conn)?;
         crate::policy::drop_custom_levels(&conn, &now)?;
         let svc = Workflows(Arc::new(WorkflowState {
-            conn: Mutex::new(conn),
-            sink,
-            flush_lock: Mutex::new(()),
+            store: Arc::new(WorkflowStore {
+                conn: Mutex::new(conn),
+                sink,
+                flush_lock: Mutex::new(()),
+            }),
             cfg,
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
@@ -686,15 +693,7 @@ impl Workflows {
 
     /// Runs `f` in one `BEGIN IMMEDIATE` transaction, then drains the outbox.
     pub(crate) fn tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let out = {
-            let mut conn = lock(&self.conn);
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let out = f(&tx)?;
-            tx.commit()?;
-            out
-        };
-        self.flush();
-        Ok(out)
+        self.store.tx(f)
     }
 
     /// Number of active executions for the desktop quit decision.
@@ -824,18 +823,46 @@ impl Workflows {
         &self,
         f: impl FnOnce(&std::collections::HashSet<String>) -> T,
     ) -> T {
-        let conn = lock(&self.conn);
+        let conn = lock(&self.store.conn);
         f(&crate::evidence::finished_ids(&conn))
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = lock(&self.conn);
-        f(&conn)
+        self.store.read(f)
+    }
+
+    /// A background investigation can publish its result while the runtime is alive, without
+    /// holding the database open across a provider call or reopening it after shutdown.
+    pub(crate) fn weak_store(&self) -> std::sync::Weak<WorkflowStore> {
+        Arc::downgrade(&self.store)
     }
 
     /// Delivers committed outbox events to the sink in commit order. Returns how many were
     /// delivered; stops at the first sink failure (retried on the next flush).
     pub fn flush(&self) -> usize {
+        self.store.flush()
+    }
+}
+
+impl WorkflowStore {
+    pub(crate) fn tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let out = {
+            let mut conn = lock(&self.conn);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            out
+        };
+        self.flush();
+        Ok(out)
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = lock(&self.conn);
+        f(&conn)
+    }
+
+    fn flush(&self) -> usize {
         let _guard = lock(&self.flush_lock);
         let mut delivered = 0;
         loop {
@@ -862,7 +889,9 @@ impl Workflows {
             }
         }
     }
+}
 
+impl Workflows {
     /// Undelivered outbox depth (diagnostics).
     pub fn outbox_pending(&self) -> Result<usize> {
         self.read(|c| {
@@ -1164,7 +1193,7 @@ mod tests {
         insert_workflow(&wf, "wf-live", "waiting");
         let seen = wf.with_finished_runs(|runs| {
             // No run can start, resume or finish while the caller looks.
-            assert!(wf.conn.try_lock().is_err());
+            assert!(wf.store.conn.try_lock().is_err());
             runs.clone()
         });
         let want: std::collections::HashSet<String> =
@@ -1172,7 +1201,7 @@ mod tests {
         assert_eq!(seen, want);
         assert_eq!(wf.finished_run_ids(), want);
         // Released afterwards.
-        assert!(wf.conn.try_lock().is_ok());
+        assert!(wf.store.conn.try_lock().is_ok());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1451,7 +1480,7 @@ mod tests {
             // Hold `conn` while another thread enters `running_workflow_count()`, then claim
             // `driving` before releasing `conn` (while `last_error` is still set in SQLite).
             // Because `driving` is sampled inside `self.read()`, the live retry is seen as 1.
-            let conn_guard = lock(&wf.conn);
+            let conn_guard = lock(&wf.store.conn);
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let wf_reader = Arc::clone(&wf);
             let reader = std::thread::spawn(move || {

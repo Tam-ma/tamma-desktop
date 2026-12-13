@@ -52,6 +52,8 @@ struct HeldFrame {
 struct Mailbox {
     host: Option<UnboundedSender<Message>>,
     synced: bool,
+    /// How many host connections the relay has accepted for this mailbox.
+    host_connections: u64,
     /// device id -> DPoP key thumbprint, mirrored from the host's `allowlist.sync`.
     allowlist: HashMap<String, String>,
     devices: HashMap<String, UnboundedSender<Message>>,
@@ -100,6 +102,10 @@ impl TestRelay {
 
     fn host_online(&self, handle: &str) -> bool {
         self.with(|s| s.mailboxes.get(handle).is_some_and(|m| m.synced))
+    }
+
+    fn host_connections(&self, handle: &str) -> u64 {
+        self.with(|s| s.mailboxes.get(handle).map_or(0, |m| m.host_connections))
     }
 
     fn knows_device(&self, handle: &str, device: &str) -> bool {
@@ -208,6 +214,7 @@ impl TestRelay {
                     let mb = s.mailboxes.entry(handle.clone()).or_default();
                     mb.host = Some(tx.clone());
                     mb.synced = false;
+                    mb.host_connections += 1;
                 });
                 let hello =
                     json!({"t":"hello","v":1,"role":"host","hostOnline":true,"generation":1});
@@ -215,10 +222,14 @@ impl TestRelay {
                 while let Some(Ok(m)) = source.next().await {
                     self.on_host_message(&handle, &tx, m);
                 }
+                // A host that reconnected has replaced this connection: its closing must not
+                // take the new one offline.
                 self.with(|s| {
                     let mb = s.mailboxes.entry(handle).or_default();
-                    mb.host = None;
-                    mb.synced = false;
+                    if mb.host.as_ref().is_some_and(|h| h.same_channel(&tx)) {
+                        mb.host = None;
+                        mb.synced = false;
+                    }
                 });
             }
             Some(device) => {
@@ -687,10 +698,13 @@ async fn peer_messages_go_through_the_relay_live_held_and_rejected() {
     };
     assert!(relay.knows_device(&handle_b, &device));
 
-    // Switch off B's LAN so the direct route fails and the message must use the relay.
+    // Switch off B's LAN so the direct route fails and the message must use the relay. The
+    // change reconnects B to the relay: wait for the new connection, not the old one about to
+    // close, or the relay holds the message for a host it thinks is offline.
+    let connections = relay.host_connections(&handle_b);
     set_remote(&mut client_b, false, Some(&relay.origin)).await;
     eventually("B to come back online on the relay", || {
-        relay.host_online(&handle_b)
+        relay.host_connections(&handle_b) > connections && relay.host_online(&handle_b)
     })
     .await;
 

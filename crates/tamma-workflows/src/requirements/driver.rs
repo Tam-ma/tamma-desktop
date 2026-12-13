@@ -1627,6 +1627,12 @@ impl Workflows {
         match after {
             WorkAfter::Nothing => {}
             WorkAfter::Release(work) => {
+                // Cancellation stops the investigation in workflow_cancel. Approval also
+                // releases the brief immediately, even when the reading is still in flight.
+                self.cfg
+                    .ports
+                    .agent
+                    .cancel(&crate::fast_path::investigation::turn_key(&work));
                 if self.has_kicker() {
                     self.kick(&work);
                 } else if let Err(e) = self.drive(&work) {
