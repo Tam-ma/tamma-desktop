@@ -1800,9 +1800,11 @@ impl Workflows {
         });
         let mut checks = vec![Check::new(DoneGate::TestsOnHead, tests)];
         checks.extend(outcome.completion_checks());
-        // Keep the code checks first. Re-read the inputs here: the person may have added
-        // something during review or while the commands were running.
-        if checks.iter().all(|c| c.ok) {
+        // Tamma reads the change for each asked item, so a gap goes back to the implementer
+        // before the merge instead of after it. Always, even when a measured check failed: there
+        // is one automatic fix round, and it must get every finding at once. Re-read the inputs
+        // here: the person may have added something during review or while the commands ran.
+        {
             if let Some(inputs) = self.read(|c| AskInputs::load(c, wf, implementation))? {
                 let early = lock(&self.review_asks).remove(&wf.workflow_id);
                 let ask = match early.and_then(|read| read.ready(&inputs)) {
