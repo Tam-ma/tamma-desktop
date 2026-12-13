@@ -156,16 +156,14 @@ fn change_key(test: &[String], diff: &str) -> String {
     hex::encode(h.finalize())
 }
 
-/// Runs the mutations for each of `given` (string, origin) in the checkout of `checked`.
-/// `prior` holds an earlier check's proofs: one made for the same change and test command is
-/// reused, with no run. `run` runs the test command in the checkout; `restored` checks that
-/// the checkout is back as it was after each run.
+/// Prove the requested strings in order, reusing prior verdicts for the same change.
+/// Each batch contains independent mutations. Only a failed attempt at one occurrence
+/// can schedule the next occurrence of that string.
 pub(crate) fn prove(
     given: &[(String, String)],
     checked: &Checked<'_>,
     prior: &[Proof],
-    run: &mut dyn FnMut() -> CommandOutcome,
-    restored: &dyn Fn() -> Result<(), String>,
+    mut run: impl FnMut(&[Mutation<'_>]) -> Result<Vec<MutationRun>, String>,
 ) -> Result<Vec<Proof>, String> {
     let Checked {
         diff,
@@ -177,6 +175,7 @@ pub(crate) fn prove(
     let (code, tests): (Vec<_>, Vec<_>) = added.into_iter().partition(|a| !a.test);
     let change = change_key(test, diff);
     let mut out = Vec::new();
+    let mut pending = Vec::new();
     for (exact, origin) in given {
         let in_code = places(dir, &code, exact);
         let in_tests = in_code.is_empty();
@@ -231,50 +230,106 @@ pub(crate) fn prove(
             continue;
         }
         proof.verdict = Verdict::NotProven;
-        for (n, (path, offset)) in places.iter().take(MAX_OCCURRENCES).enumerate() {
-            // Checked again before each write: a test run may have replaced the file.
-            let file = || {
-                checkout_file(dir, path)
-                    .ok_or_else(|| format!("{path} is not a regular file of the checkout."))
-            };
-            let original = std::fs::read_to_string(file()?)
-                .map_err(|_| format!("Could not read {path} to check an asked string."))?;
-            let pts = points(exact);
-            // No point to change proves nothing.
-            let mut all_caught = !pts.is_empty();
-            for (point, at, c) in pts {
-                let mutated = mutate(&original, offset + at, c);
-                std::fs::write(file()?, &mutated)
-                    .map_err(|_| format!("Could not change {path} to check an asked string."))?;
-                let started = Instant::now();
-                let outcome = run();
-                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                std::fs::write(file()?, &original).map_err(|_| {
-                    format!("Could not restore {path} after checking an asked string.")
-                })?;
-                restored()?;
-                let caught = caught(&outcome, baseline);
-                all_caught &= caught;
-                proof.runs.push(MutationRun {
-                    path: path.clone(),
-                    occurrence: n + 1,
-                    point,
-                    failed: trusted::failing_tests(&outcome)
-                        .into_iter()
-                        .map(|name| test_name(dir, &name))
-                        .collect(),
-                    caught,
-                    duration_ms,
-                });
-            }
-            if all_caught {
-                proof.verdict = Verdict::Proven;
-                break;
-            }
+        let pts = points(exact);
+        if !pts.is_empty() {
+            pending.push((out.len(), places, pts));
         }
         out.push(proof);
     }
+
+    for n in 0..MAX_OCCURRENCES {
+        pending.retain(|(i, places, _)| out[*i].verdict != Verdict::Proven && n < places.len());
+        if pending.is_empty() {
+            break;
+        }
+        let mut mutations = Vec::new();
+        for (i, places, pts) in &pending {
+            let (path, offset) = &places[n];
+            for &(point, at, c) in pts {
+                mutations.push(Mutation {
+                    path,
+                    occurrence: n + 1,
+                    point,
+                    offset: *offset,
+                    exact: &given[*i].0,
+                    at,
+                    c,
+                    baseline,
+                });
+            }
+        }
+        // The runner returns one result per mutation in request order, regardless of
+        // finish order. Keep the same grouping for evidence and event emission.
+        let mut runs = run(&mutations)?.into_iter();
+        if runs.len() != mutations.len() {
+            return Err("Could not account for every exact string mutation.".into());
+        }
+        for (i, _, pts) in &pending {
+            let proof = &mut out[*i];
+            let start = proof.runs.len();
+            proof.runs.extend(runs.by_ref().take(pts.len()));
+            if proof.runs[start..].iter().all(|r| r.caught) {
+                proof.verdict = Verdict::Proven;
+            }
+        }
+    }
     Ok(out)
+}
+
+/// One independent change, with offsets measured on the unchanged checkout.
+pub(crate) struct Mutation<'a> {
+    path: &'a str,
+    occurrence: usize,
+    point: Point,
+    offset: usize,
+    exact: &'a str,
+    at: usize,
+    c: char,
+    baseline: Baseline,
+}
+
+impl Mutation<'_> {
+    pub(crate) fn run(
+        &self,
+        dir: &Path,
+        run: impl FnOnce() -> CommandOutcome,
+        restored: impl FnOnce() -> Result<(), String>,
+    ) -> Result<MutationRun, String> {
+        let path = self.path;
+        // Checked again before each write: a test run may have replaced the file.
+        let file = || {
+            checkout_file(dir, path)
+                .ok_or_else(|| format!("{path} is not a regular file of the checkout."))
+        };
+        let original = std::fs::read_to_string(file()?)
+            .map_err(|_| format!("Could not read {path} to check an asked string."))?;
+        if !original
+            .get(self.offset..)
+            .is_some_and(|s| s.starts_with(self.exact))
+        {
+            return Err(format!("{path} changed before checking an asked string."));
+        }
+        let mutated = mutate(&original, self.offset + self.at, self.c);
+        std::fs::write(file()?, mutated)
+            .map_err(|_| format!("Could not change {path} to check an asked string."))?;
+        let started = Instant::now();
+        let outcome = run();
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        std::fs::write(file()?, original)
+            .map_err(|_| format!("Could not restore {path} after checking an asked string."))?;
+        restored()?;
+        Ok(MutationRun {
+            path: path.to_owned(),
+            occurrence: self.occurrence,
+            point: self.point,
+            failed: trusted::failing_tests(&outcome)
+                .into_iter()
+                .map(|name| test_name(dir, &name))
+                .collect(),
+            caught: caught(&outcome, self.baseline),
+            duration_ms,
+        })
+    }
 }
 
 /// A failing test's name as recorded: relative to the checkout `dir` it ran in, with secrets
@@ -569,6 +624,22 @@ fn added_lines(diff: &str) -> Vec<Added> {
 }
 
 #[cfg(test)]
+fn prove_in_place(
+    given: &[(String, String)],
+    checked: &Checked<'_>,
+    prior: &[Proof],
+    run: &mut dyn FnMut() -> CommandOutcome,
+    restored: &dyn Fn() -> Result<(), String>,
+) -> Result<Vec<Proof>, String> {
+    prove(given, checked, prior, |mutations| {
+        mutations
+            .iter()
+            .map(|m| m.run(checked.dir, &mut *run, restored))
+            .collect()
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -603,7 +674,7 @@ mod tests {
             dir,
             baseline,
         };
-        prove(given, &checked, prior, run, &|| Ok(()))
+        prove_in_place(given, &checked, prior, run, &|| Ok(()))
     }
 
     fn outcome(pass: bool, failing: &str) -> CommandOutcome {
@@ -658,7 +729,7 @@ mod tests {
                 counted: true,
             },
         };
-        let mut proofs = prove(&given(), &checked, &[], &mut run, &restored).unwrap();
+        let mut proofs = prove_in_place(&given(), &checked, &[], &mut run, &restored).unwrap();
         // The checkout is left as it was.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), code);
         proofs.remove(0)
@@ -736,7 +807,7 @@ mod tests {
                 dir,
                 baseline: PASSED,
             };
-            let p = prove(&given(), &checked, &prior, &mut run, &|| Ok(())).unwrap();
+            let p = prove_in_place(&given(), &checked, &prior, &mut run, &|| Ok(())).unwrap();
             (p[0].reused, runs)
         };
         // The same change and command: reused, no run.

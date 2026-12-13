@@ -132,6 +132,18 @@ impl Workspace {
         project_root: &Path,
         checkout_path: &Path,
     ) -> Vec<String> {
+        self.share_deps_for_verification(project_root, checkout_path)
+            .map(|plan| plan.dep_entries)
+            .unwrap_or_default()
+    }
+
+    /// Like [`Self::share_deps_into_checkout`], retaining the verified inputs and
+    /// the checkout's private copy as the source for checks of the same commit.
+    pub fn share_deps_for_verification(
+        &self,
+        project_root: &Path,
+        checkout_path: &Path,
+    ) -> Option<deps::SharePlan> {
         let hooks = self.deps_hooks_snapshot();
         let canonical_project = deps::canonical_project_path(project_root);
         let MatchEvaluation::Matched(plan) = deps::evaluate_match(
@@ -141,14 +153,44 @@ impl Workspace {
             None,
             hooks.runtime_probe.as_ref(),
         ) else {
-            return Vec::new();
+            return None;
         };
         // Always pass `sandbox_write_confined = false` so verification commands run against
         // an isolated CoW clone or private copy and can never write through to `project_root`.
-        match deps::execute_share(&plan, checkout_path, hooks.share_backend.as_ref(), false) {
-            Ok(record) => record.dep_entries,
-            Err(_) => Vec::new(),
+        let record =
+            deps::execute_share(&plan, checkout_path, hooks.share_backend.as_ref(), false).ok()?;
+        Some(deps::SharePlan {
+            project_root: checkout_path.to_owned(),
+            dep_entries: record.dep_entries,
+            ..plan
+        })
+    }
+
+    /// Copy the baseline's verified dependencies into another checkout of its commit.
+    /// A fresh checkout gives manifests new timestamps, so compare the verified input
+    /// hashes instead of inferring install freshness from those timestamps again.
+    pub fn replicate_verification_deps(
+        &self,
+        plan: &deps::SharePlan,
+        checkout_path: &Path,
+    ) -> Option<deps::SharePlan> {
+        if deps::complete_install_entries(&plan.project_root, plan.ecosystem)? != plan.dep_entries {
+            return None;
         }
+        for dir in [plan.project_root.as_path(), checkout_path] {
+            if deps::compute_inputs_sha256(dir, plan.ecosystem, plan.lockfile_rel.as_deref())?
+                != plan.inputs_sha256
+            {
+                return None;
+            }
+        }
+        let hooks = self.deps_hooks_snapshot();
+        let record =
+            deps::execute_share(plan, checkout_path, hooks.share_backend.as_ref(), false).ok()?;
+        (record.dep_entries == plan.dep_entries).then(|| deps::SharePlan {
+            project_root: checkout_path.to_owned(),
+            ..plan.clone()
+        })
     }
 
     fn deps_hooks_snapshot(&self) -> DepsHooks {
