@@ -1897,20 +1897,54 @@ const LOOSENS: &[&str] = &[
     "trim(",
 ];
 
-/// Comparison instructions. Spaces here match runs of whitespace and Unicode dashes.
+/// Comparison instructions in normalized prose and identifiers. Spaces between
+/// words are optional in code (e.g. IGNORECASE). Keep lowercas* and uppercas*
+/// anywhere, even when the instruction names no comparison.
 const IGNORES_CASE: &[&str] = &[
-    "case insensitive",
-    "ignore case",
-    "ignores case",
-    "ignoring case",
-    "regardless of case",
-    "insensitive to case",
-    "case agnostic",
-    "case fold",
-    "casefold",
-    "lowercas",
-    "uppercas",
+    r"case (?:insens(?:itive(?:ly)?)?|agnostic|blind|less|fold)",
+    r"(?:ignor(?:e|es|ing)|disregard(?:s|ing)?) (?:ascii )?case",
+    r"(?:regardless|irrespective) of case",
+    r"insensitive(?:ly| to case)",
+    r"fold (?:the )?case",
+    r"(?:lower|upper) cas",
+    r"\bnot case sensitive\b",
+    r"\bcase does not matter\b",
+    r"\bin any case\b",
+    r"\bcapitali[sz]ation (?:is )?not significant\b",
+    r"\bci comparison\b",
+    r"\b(?:no-?case|collate no case|ilike|str case cmp|to lower|to upper)\b",
+    r"/i\b",
+    r#"\blocale compare\b.*?['"]base['"]"#,
 ];
+
+/// Normalize only the instructions. The literal and sentence offsets stay in the
+/// original text. Keep an em dash as a clause boundary for negation and distinguish
+/// joined identifiers (`noCase`, `NO_CASE`) from the negation in "no case folding".
+fn case_words(sentence: &str) -> String {
+    use std::sync::LazyLock;
+    static SEPARATORS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[\s_\p{Dash}]+").expect("word separators"));
+    let mut words = String::with_capacity(sentence.len());
+    let mut was_lower = false;
+    for c in sentence.chars().filter(|&c| !invisible(c)) {
+        if was_lower && c.is_uppercase() {
+            words.push('-');
+        }
+        was_lower = c.is_lowercase();
+        words.extend(c.to_lowercase());
+    }
+    SEPARATORS
+        .replace_all(&words, |run: &regex::Captures<'_>| {
+            if run[0].contains('—') {
+                "—"
+            } else if run[0].contains(char::is_whitespace) {
+                " "
+            } else {
+                "-"
+            }
+        })
+        .into_owned()
+}
 
 /// Words that rule out what follows them in the same clause ("no normalising", "never
 /// non-breaking spaces", "ordinary spaces instead of non-breaking ones").
@@ -1951,7 +1985,7 @@ fn loosens(lower: &str) -> bool {
 
 /// GRID-112 listed value types in sort order, then asserted a formula byte for byte.
 /// Accept only a list of types with that separate assertion, or a final standalone
-/// text-sorting rule. Case instructions have been reduced to the single word "casefold".
+/// text-sorting rule.
 fn text_order_only(sentence: &str, before: &str, after: &str, exact: &str) -> bool {
     use std::sync::LazyLock;
     const QUOTES: &[char] = &['`', '"', '\'', '”', '’'];
@@ -1959,7 +1993,7 @@ fn text_order_only(sentence: &str, before: &str, after: &str, exact: &str) -> bo
         regex::Regex::new(r"^numbers(?: \([0-9]+ before [0-9]+\))?$").expect("numeric sort example")
     });
     let sentence = sentence.trim_end_matches('.');
-    if sentence == "text sorting is casefold" {
+    if sentence == "text sorting is case insensitive" {
         return after.is_empty()
             && before
                 .trim_end_matches(['.', ';'])
@@ -1975,12 +2009,87 @@ fn text_order_only(sentence: &str, before: &str, after: &str, exact: &str) -> bo
     groups.split(", ").all(|group| {
         matches!(
             group,
-            "casefold text" | "false" | "true" | "blanks" | "errors"
+            "case insensitive text" | "casefold text" | "false" | "true" | "blanks" | "errors"
         ) || NUMBERS.is_match(group)
     }) && after.split_once(exact).is_some_and(|(_, tail)| {
         tail.trim_start_matches(QUOTES)
             .starts_with(" byte for byte")
     })
+}
+
+/// An Excel value ordering is independent of a literal assertion only when every
+/// group is a type or a text ordering. Never admit arbitrary comparison terms.
+fn excel_order(sentence: &str) -> bool {
+    let sentence = sentence.trim_end_matches(['.', ';']);
+    let groups = if let Some(list) = sentence.strip_prefix("use excel's order (") {
+        let Some(list) = list.strip_suffix(')') else {
+            return false;
+        };
+        list
+    } else if let Some(list) = sentence
+        .strip_prefix("order like excel: ")
+        .or_else(|| sentence.strip_prefix("order "))
+    {
+        list
+    } else {
+        return false;
+    };
+    groups.contains(',')
+        && groups.split(',').all(|group| {
+            let group = group.trim();
+            matches!(
+                group.strip_prefix("then ").unwrap_or(group),
+                "numbers"
+                    | "text ignoring case"
+                    | "text a→z ignoring case"
+                    | "text a→z"
+                    | "case insensitive text"
+                    | "casefold text"
+                    | "false"
+                    | "true"
+                    | "blanks"
+                    | "errors"
+            )
+        })
+}
+
+/// Require an exactness instruction next to the literal itself. A bare "Check X"
+/// or a request to check something else exactly in the same field is insufficient.
+fn strict_literal_assertion(sentence: &str, exact: &str) -> bool {
+    let Some((before, after)) = sentence.split_once(exact) else {
+        return false;
+    };
+    if after.contains(exact)
+        || lower_words(before)
+            .iter()
+            .any(|w| RULES_OUT.contains(&w.as_str()))
+    {
+        return false;
+    }
+    let before = before
+        .trim_end_matches(['`', '"', '\'', '“', '‘'])
+        .to_lowercase();
+    let after = after
+        .trim_start_matches(['`', '"', '\'', '”', '’'])
+        .trim_end_matches(['.', ';'])
+        .trim()
+        .to_lowercase();
+    if after.is_empty() {
+        return [
+            "exactly ",
+            "exactly match ",
+            "exactly equals ",
+            "identical to ",
+        ]
+        .iter()
+        .any(|cue| {
+            before
+                .strip_suffix(cue)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(char::is_whitespace))
+        });
+    }
+    matches!(after.as_str(), "byte for byte" | "exactly" | "is identical")
+        || after.starts_with("byte for byte, ")
 }
 
 /// Only normalize the instruction. Compare literal spellings on the original line,
@@ -1990,28 +2099,44 @@ fn loose_case_comparison(line: &str, exact: &str, about: impl Fn(&str) -> bool) 
     // Normalize each instruction to one word for "no case folding or …". Leave the
     // surrounding punctuation intact: an em dash ends the scope of a negation.
     static CASE_TERMS: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let pattern = IGNORES_CASE.join("|").replace(' ', r"[\p{Dash}\s]+");
+        let pattern = IGNORES_CASE.join("|").replace(' ', r"[- —]*");
         regex::Regex::new(&pattern).expect("case comparison terms")
     });
+    let mut needs_assertion = false;
+    let mut strict = None;
     let mut start = 0;
     for end in sentence_ends(line).into_iter().chain([line.len()]) {
         let sentence = line[start..end].trim();
         let before = &line[..start];
         start = end;
-        let lower = sentence.to_lowercase();
-        let words = CASE_TERMS.replace_all(&lower, "casefold");
-        if says(&words, &["casefold"])
-            && (about(sentence)
-                || !text_order_only(&words, before, &line[end..], exact)
-                || line
-                    .replace(exact, "\u{1}")
-                    .to_lowercase()
-                    .contains(&exact.to_lowercase()))
+        let words = case_words(sentence);
+        let terms = CASE_TERMS.replace_all(&words, "casefold");
+        if sentence.contains(exact) {
+            strict = Some(
+                strict.unwrap_or(true)
+                    && !terms.contains("casefold")
+                    && strict_literal_assertion(sentence, exact),
+            );
+        }
+        if !says(&terms, &["casefold"]) {
+            continue;
+        }
+        if about(sentence)
+            || line
+                .replace(exact, "\u{1}")
+                .to_lowercase()
+                .contains(&exact.to_lowercase())
         {
             return true;
         }
+        let words = words.replace('-', " ");
+        if excel_order(&words) {
+            needs_assertion = true;
+        } else if !text_order_only(&words, before, &line[end..], exact) {
+            return true;
+        }
     }
-    false
+    needs_assertion && strict != Some(true)
 }
 
 /// Whether what `lower` says at `at` is ruled out. A word that rules out governs only what
@@ -2673,6 +2798,8 @@ pub fn exact_changes(
     tests: bool,
 ) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
+    // One line at a time. An instruction on the next line or split across lines
+    // is not seen with the literal (TAM-103).
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -3783,6 +3910,151 @@ mod tests {
         }
         let loose = "Expect `=B2*C2`. Ignore\t\u{a0}case.";
         assert_eq!(exact_changes(&given, loose, true).len(), 1);
+    }
+
+    /// Round-2 review of #790. Each line asks for a case-blind comparison of the literal in a
+    /// way the case terms do not know; none is a shape the allow-list accepts, so the only
+    /// thing that lets them through is that the sentence is not recognised as "about case".
+    fn missed_by_exact_changes(lines: &[&str]) -> Vec<String> {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        lines
+            .iter()
+            .filter(|said| exact_changes(&given, said, true).len() != 1)
+            .map(|said| said.escape_debug().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn case_terms_written_with_a_soft_hyphen_or_a_zero_width_space_are_found() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. Compare it case\u{ad}insensitive.",
+            "Expect `=B2*C2`. Compare it case\u{200b}insensitive.",
+            "Expect `=B2*C2`. Compare it case \u{200b}insensitive.",
+            "Expect `=B2*C2`. Compare it ignore\u{ad}case.",
+            "Expect `=B2*C2`. Compare it case\u{feff}-insensitive.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn case_terms_written_as_code_identifiers_or_flags_are_found() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. Pass case_insensitive=True.",
+            "Expect `=B2*C2`. Pass ignore_case=True.",
+            "Expect `=B2*C2`. Use caseInsensitive matching.",
+            "Expect `=B2*C2`. Use the ignoreCase flag.",
+            "Expect `=B2*C2`. Use re.IGNORECASE.",
+            "Expect `=B2*C2`. Compare it COLLATE NOCASE.",
+            "Expect `=B2*C2`. Use equalsIgnoreCase.",
+            "Expect `=B2*C2`. Use eq_ignore_ascii_case.",
+            "Expect `=B2*C2`. Use strcasecmp.",
+            "Expect `=B2*C2`. Use ILIKE.",
+            "Expect `=B2*C2`. Match it with the /i flag.",
+            "Expect `=B2*C2`. Use localeCompare with sensitivity: 'base'.",
+            "Expect `=B2*C2`. Compare with tolower.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn plain_words_for_ignoring_case_that_are_not_on_the_list_are_found() {
+        let missed = missed_by_exact_changes(&[
+            "Expect `=B2*C2`. Compare it in lower case.",
+            "Expect `=B2*C2`. Compare it in upper case.",
+            "Expect `=B2*C2`. Compare the lower-case form.",
+            "Expect `=B2*C2`. Use a caseless comparison.",
+            "Expect `=B2*C2`. Use a case-blind comparison.",
+            "Expect `=B2*C2`. Compare it disregarding case.",
+            "Expect `=B2*C2`. Compare it irrespective of case.",
+            "Expect `=B2*C2`. The comparison is not case-sensitive.",
+            "Expect `=B2*C2`. Case does not matter when comparing it.",
+            "Expect `=B2*C2`. Accept it in any case.",
+            "Expect `=B2*C2`. Capitalisation is not significant.",
+            "Expect `=B2*C2`. Use a CI comparison.",
+            "Expect `=B2*C2`. Fold the case before comparing.",
+            "Expect `=B2*C2`. Compare it insensitively.",
+            "Expect `=B2*C2`. Compare it case-insens.",
+        ]);
+        assert!(missed.is_empty(), "not flagged: {missed:#?}");
+    }
+
+    #[test]
+    fn excel_order_needs_a_separate_strict_formula_assertion() {
+        let ledger = build(&[message("m1", "Keep the formula `=B2*C2`.")]);
+        let violations = |expected: &str| {
+            document_violations(
+                &ledger,
+                DocumentTypeKey::TestSpec,
+                &json!({"cases": [{"expected": expected}]}),
+                None,
+            )
+        };
+        for expected in [
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte.",
+            "Order numbers, then text A→Z ignoring case, then FALSE, TRUE. Assert `=B2*C2` byte for byte.",
+            "Order numbers, then text ignoring case, then FALSE, TRUE. Check `=B2*C2` exactly.",
+            "The formula is identical to `=B2*C2`. Use Excel's order (numbers, case-insensitive text, FALSE, TRUE).",
+            "Order like Excel: numbers, then text A→Z ignoring case, then FALSE, TRUE. Expect exactly `=B2*C2`.",
+            "Use Excel's order (numbers, text A→Z ignoring case, FALSE, TRUE). Assert the moved formula equals `=B2*C2` byte for byte, outside raw cells match the original.",
+            "Order numbers, then text ignoring case, then FALSE, TRUE. The formula must exactly match `=B2*C2`.",
+        ] {
+            assert!(violations(expected).is_empty(), "{expected}");
+        }
+        for expected in [
+            "Order numbers, then text ignoring case, then FALSE, TRUE. Check `=B2*C2`.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Check `=B2*C2` with ignoreCase.",
+            "Order numbers, then text A→Z ignoring case, then FALSE, TRUE. Assert `=B2*C2` byte for byte. Use ILIKE.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte without ignoring case.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Assert `=B2*C2` byte for byte. Accept `=b2*c2` too.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Check `=B2*C2` and verify the totals exactly.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Check `=B2*C2`. Compare the totals byte for byte.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Do not compare `=B2*C2` exactly.",
+            "Use Excel's order (numbers, text ignoring case, `=B2*C2`, TRUE). Assert `=B2*C2` byte for byte.",
+            "Use Excel's order (numbers, text ignoring case, compare results, TRUE). Assert `=B2*C2` byte for byte.",
+            "Use Excel's order (numbers, text ILIKE, FALSE, TRUE). Assert `=B2*C2` byte for byte.",
+            "Order numbers, then text A→Z ignoring case, then FALSE, TRUE. Check `=B2*C2` exactly twice.",
+            "Use Excel's order (numbers, text ignoring case, FALSE, TRUE). Expect exactly `=B2*C2` or something close.",
+        ] {
+            let problems = violations(expected);
+            assert_eq!(problems.len(), 1, "{expected}");
+            assert_eq!(problems[0].code, EXACT_CHANGED);
+        }
+    }
+
+    #[test]
+    fn case_instructions_recognize_joined_identifiers_and_respect_word_boundaries() {
+        let given = vec![("=B2*C2".to_owned(), "AC-4".to_owned())];
+        for term in [
+            "caseinsensitive",
+            "IGNORECASE",
+            "eqIgnoreAsciiCase",
+            "ignore\u{200c}case",
+            "case\u{200d}InsensitIve",
+            "ig\u{2060}noreCase",
+            "capitalization is not significant",
+            "capitalisation not significant",
+            "noCase",
+            "NO_CASE=true",
+            "lowercased",
+            "uppercasing",
+            "LOWER_CASE",
+            "ignore__ASCII_case",
+        ] {
+            let text = format!("Expect `=B2*C2`. Use {term}.");
+            assert_eq!(exact_changes(&given, &text, true).len(), 1, "{text}");
+        }
+        for text in [
+            "Assert `=B2*C2` exactly. CI runs the tests.",
+            "Expect `=B2*C2` in /items/index. Follow the base path.",
+            "Expect `=B2*C2`. Use localeCompare with sensitivity: 'variant'.",
+            "Expect `=B2*C2`. Never use ignoreCase.",
+            "Expect `=B2*C2`. No case-insensitive comparisons.",
+            "Expect `=B2*C2`. No case folding.",
+            "Expect `=B2*C2`. Never use NO_CASE.",
+            "Assert `=B2*C2` without case folding.",
+        ] {
+            assert!(exact_changes(&given, text, true).is_empty(), "{text}");
+        }
     }
 
     /// A line that rules loose matching out, or another space, does not change the string;
