@@ -607,7 +607,10 @@ const PREMERGE_ASK_PROMPT: &str = concat!(
     "says must keep working that the change breaks. ",
     "For each source, in order, return a nonempty, concise list of `{text,done}` items (one short ",
     "phrase per item, grouping related sub-points). Missing, partial, uncertain or deferred work is false. ",
-    "Return only JSON {\"sources\":[[{\"text\":\"...\",\"done\":true}]]}. Evidence:\n"
+    "For each plan task in `plan_tasks`, in order, return a boolean: done in the change. ",
+    "Set `landing_goal` to `local_merge`, `pr_open`, or `pr_merge` according to the user’s ",
+    "requested outcome (default `local_merge`). ",
+    "Return only JSON {\"landing_goal\":\"local_merge\",\"sources\":[[{\"text\":\"...\",\"done\":true}]],\"tasks\":[true]}. Evidence:\n"
 );
 
 fn build_code_completion_prompt(data: &str) -> String {
@@ -1736,6 +1739,7 @@ impl Workflows {
         });
         let mut checks = vec![Check::new(DoneGate::TestsOnHead, tests)];
         checks.extend(outcome.completion_checks());
+        let mut ask_read = None;
         // Only once everything measured in code passes: Tamma reads the change for each asked
         // item, so a gap goes back to the implementer before the merge instead of after it.
         if checks.iter().all(|c| c.ok) {
@@ -1754,10 +1758,14 @@ impl Workflows {
                 &requirements,
                 ledger.as_ref(),
             )? {
-                checks.push(ask);
+                checks.push(ask.0);
+                ask_read = ask.1;
             }
         }
         let mut local = outcome.evidence;
+        if let Some(read) = ask_read {
+            local["ask_read"] = read;
+        }
         local["revision"] = json!(head);
         local["stage"] = json!("before_merge");
         local["needs_confirmation"] = json!(evidence.needs_confirmation);
@@ -1790,7 +1798,7 @@ impl Workflows {
         sources: &[String],
         requirements: &Option<String>,
         ledger: Option<&crate::asked::Ledger>,
-    ) -> Result<Option<Check>> {
+    ) -> Result<Option<(Check, Option<Value>)>> {
         if is_read_only_definition(wf) || original_request(wf).is_none() || sources.is_empty() {
             return Ok(None);
         }
@@ -1819,8 +1827,8 @@ impl Workflows {
         let plan = self.read(|c| plan_tasks_of(c, wf))?;
         let data = json!({
             "sources": sources,
-            // Context for what the change set out to do; the plan tasks are judged after merge.
-            "plan_tasks": if plan.is_array() { plan } else { json!([]) },
+            // Judged here too, so the check after merge can reuse this read of the same code.
+            "plan_tasks": if plan.is_array() { plan.clone() } else { json!([]) },
             "approved_requirements": requirements.as_ref().filter(|_| ledger.is_some()),
             "change_diff": tamma_core::redact::truncate_to_budget(&diff, 96 * 1024),
             "base_commit": parent,
@@ -1847,10 +1855,13 @@ impl Workflows {
         #[derive(Deserialize)]
         struct Assessment {
             sources: Vec<Vec<Item>>,
+            landing_goal: Option<String>,
+            tasks: Option<Vec<bool>>,
         }
         let Ok(assessment) = read_reply::<Assessment>(reply) else {
             return Ok(None);
         };
+        let groups = assessment.sources.clone();
         let (mut items, verdict) = ask_verdict(assessment.sources, &asked);
         if verdict.is_err() && items.is_empty() {
             // The reply didn't fit the requests: no item was judged, so nothing is known open.
@@ -1865,9 +1876,64 @@ impl Workflows {
             .filter(|i| !i.done)
             .map(|i| i.text.clone())
             .collect();
-        Ok(Some(
+        let plan_count = plan.as_array().map_or(0, Vec::len);
+        // Kept only when every item and every plan task is done: the check after merge then
+        // reuses it if the merged code is this code (see [`Self::premerge_read_for`]).
+        let read = match (&verdict, assessment.landing_goal, assessment.tasks) {
+            (Ok(()), Some(goal), Some(tasks))
+                if tasks.len() == plan_count && tasks.iter().all(|t| *t) =>
+            {
+                Some(json!({
+                    "head": head,
+                    "asked": sources,
+                    "landing_goal": goal,
+                    "sources": groups,
+                    "tasks": tasks,
+                }))
+            }
+            _ => None,
+        };
+        Ok(Some((
             Check::new(DoneGate::AskCompleted, verdict).with_open(open),
-        ))
+            read,
+        )))
+    }
+
+    /// The read before merge ([`Self::asked_before_merge`]) when the merged commit holds the
+    /// same code it read (same tree) and the same asked items and plan: reading it again after
+    /// the merge would read the same thing. `None` otherwise, and the check reads again.
+    fn premerge_read_for(
+        &self,
+        wf: &WorkflowRow,
+        merged: &str,
+        sources: &[String],
+        plan_count: usize,
+    ) -> Option<Value> {
+        let evidence = wf.outputs.get("done_evidence")?;
+        if evidence["stage"] != "before_merge" {
+            return None;
+        }
+        let read = evidence.get("ask_read")?;
+        let head = read["head"].as_str()?;
+        if read["asked"] != json!(sources)
+            || read["tasks"].as_array().map(Vec::len) != Some(plan_count)
+            || merged.is_empty()
+        {
+            return None;
+        }
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let repo = Path::new(wf.params["repo_path"].as_str()?);
+        let tree = |rev: &str| {
+            ws.git()
+                .cmd(repo)
+                .args(["rev-parse", "--verify", &format!("{rev}^{{tree}}")])
+                .run()
+                .ok()
+                .map(|r| r.text())
+                .filter(|t| !t.is_empty())
+        };
+        let same = tree(head)?;
+        (tree(merged)? == same).then(|| read.clone())
     }
 
     /// Find the owner workflow verdict or the standalone Tamma AI run history entry.
@@ -3256,23 +3322,27 @@ impl Workflows {
                 });
                 let data = tamma_core::redact::redact(&data.to_string());
                 let prompt = build_code_completion_prompt(&data);
-                let reply = self.cfg.ports.chat.reply(&ChatRequest {
-                    message_id: wf.workflow_id.clone(),
-                    project_id: project_id_of(wf).to_owned(),
-                    cwd: wf.params["repo_path"].as_str().map(Into::into),
-                    // The run's dial (never dial 0), read-only, and no project commands: the check
-                    // runs in the person's own checkout, where no check is pinned.
-                    approval_policy: self.person_checkout_policy(wf)?,
-                    text: "Completion check".into(),
-                    prompt,
-                    allowed_tools: None,
-                    // Its own turn key: the project's chat key may be busy with an Orchestrator turn
-                    // (a wake-up about this very run), and one key holds one live turn.
-                    workflow_id: Some(format!("{}:completion", wf.workflow_id)),
-                    run_id: Some(wf.workflow_id.clone()),
-                    model: None,
-                    options: None,
-                    strict_pin: false,
+                let reused = self.premerge_read_for(wf, &base.revision, &sources, plan_tasks.len());
+                let policy = self.person_checkout_policy(wf)?;
+                let reply = reused.is_none().then(|| {
+                    self.cfg.ports.chat.reply(&ChatRequest {
+                        message_id: wf.workflow_id.clone(),
+                        project_id: project_id_of(wf).to_owned(),
+                        cwd: wf.params["repo_path"].as_str().map(Into::into),
+                        // The run's dial (never dial 0), read-only, and no project commands: the check
+                        // runs in the person's own checkout, where no check is pinned.
+                        approval_policy: policy,
+                        text: "Completion check".into(),
+                        prompt,
+                        allowed_tools: None,
+                        // Its own turn key: the project's chat key may be busy with an Orchestrator turn
+                        // (a wake-up about this very run), and one key holds one live turn.
+                        workflow_id: Some(format!("{}:completion", wf.workflow_id)),
+                        run_id: Some(wf.workflow_id.clone()),
+                        model: None,
+                        options: None,
+                        strict_pin: false,
+                    })
                 });
                 #[derive(Deserialize)]
                 struct Assessment {
@@ -3282,7 +3352,13 @@ impl Workflows {
                     // plan that passes, and with one each task is unverified.
                     tasks: Option<Vec<bool>>,
                 }
-                match read_reply::<Assessment>(reply) {
+                let read = match (reused, reply) {
+                    (Some(read), _) => serde_json::from_value::<Assessment>(read)
+                        .map_err(|_| "Tamma's read before merge could not be reused.".to_owned()),
+                    (None, Some(reply)) => read_reply::<Assessment>(reply),
+                    (None, None) => Err("Tamma's completion check did not run.".to_owned()),
+                };
+                match read {
                     Err(cause) => {
                         if !plan_tasks.is_empty() {
                             tasks = Err(not_verified(&cause, &plan_tasks));

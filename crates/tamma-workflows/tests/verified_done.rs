@@ -1493,3 +1493,81 @@ fn an_unreadable_reply_before_merge_does_not_hold_the_merge() {
     all_done(&s);
     assert!(h.events_of("WORKFLOW.RUN.FIXING").is_empty());
 }
+
+// --- The read after merge reuses the read before merge of the same code. -------------------
+
+/// [`ClaimsDone`], counting the turns of the check before merge and of the one after it.
+#[derive(Debug, Default)]
+struct CountsChecks {
+    premerge: std::sync::atomic::AtomicUsize,
+    completion: std::sync::atomic::AtomicUsize,
+    /// Answer the check before merge in the older shape: items only, no plan tasks or goal.
+    items_only_before_merge: bool,
+}
+
+impl ChatModel for CountsChecks {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        use std::sync::atomic::Ordering;
+        let key = req.workflow_id.as_deref().unwrap_or_default();
+        if key.ends_with(":premerge-ask") {
+            self.premerge.fetch_add(1, Ordering::SeqCst);
+            if self.items_only_before_merge {
+                let (_, raw) = req.prompt.split_once("Evidence:\n").unwrap();
+                let ev: Value = serde_json::from_str(raw).unwrap();
+                let groups: Vec<Value> = ev["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|_| json!([{"text": "Everything asked for", "done": true}]))
+                    .collect();
+                return Ok(ChatReply {
+                    models: Default::default(),
+                    text: json!({"sources": groups}).to_string(),
+                    tool_calls: vec![],
+                    provider_instance_id: Some("tamma-chat".into()),
+                    output_tokens: 8,
+                });
+            }
+        } else if key.ends_with(":completion") {
+            self.completion.fetch_add(1, Ordering::SeqCst);
+        }
+        ClaimsDone.reply(req)
+    }
+}
+
+#[test]
+fn the_check_after_merge_reuses_the_read_before_merge_when_the_merged_code_is_the_same() {
+    use std::sync::atomic::Ordering;
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CountsChecks::default());
+    let wf = open_with_chat(&h, chat.clone());
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+    let s = start(&h, &wf, &repo, Start::default());
+    all_done(&s);
+    assert_eq!(chat.premerge.load(Ordering::SeqCst), 1, "{s}");
+    assert_eq!(
+        chat.completion.load(Ordering::SeqCst),
+        0,
+        "the merged code was read before merge; no second read: {s}"
+    );
+    assert_eq!(check(&s, "ask_completed")["ok"], true, "{s}");
+}
+
+#[test]
+fn the_check_after_merge_reads_again_when_the_read_before_merge_left_out_plan_tasks() {
+    use std::sync::atomic::Ordering;
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CountsChecks {
+        items_only_before_merge: true,
+        ..Default::default()
+    });
+    let wf = open_with_chat(&h, chat.clone());
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+    let s = start(&h, &wf, &repo, Start::default());
+    all_done(&s);
+    assert_eq!(chat.completion.load(Ordering::SeqCst), 1, "{s}");
+}
