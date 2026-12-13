@@ -1629,7 +1629,8 @@ export const en = {
   "dock.error.fallback": "This step needs attention",
   "dock.error.contextTooSmall": "Stopped: the prompt is too long for every available model",
   "dock.error.weakerModelOnly": "Stopped: only a much weaker model is left",
-  "dock.outputGone": "This agent's output is no longer available. Tamma keeps it only for recent turns, and not after Tamma restarts.",
+  "dock.waitingBeforeStart": "Waiting for your reply before starting.",
+  "dock.outputGone": "No streamed output was recorded for this step.",
 
   "message.status.queued": "Queued",
   "message.status.delivered": "Delivered right away",
