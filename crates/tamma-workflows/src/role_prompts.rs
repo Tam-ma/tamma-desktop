@@ -88,9 +88,11 @@ pub fn issue_is_bug(params: &Value) -> bool {
 /// Shared by coding runs and the built-in implementer, even with a custom role prompt.
 pub(crate) const KEEP_EXISTING_BEHAVIOUR: &str = "\
 Before editing, check each asked item and acceptance criterion against the current code. \
-Where it already meets the request, leave that code alone. Pin that behaviour with the planned \
-guard test or, if none is listed, an assertion in a test for missing behaviour. \
-Do not rewrite the spec to describe a different outcome.";
+Where it already meets the request, leave that code alone. When writing tests, pin that \
+behaviour with the planned guard test or, if none is listed, an assertion in a test for missing \
+behaviour; when implementing or fixing, keep those tests passing without editing them. Do not \
+rewrite the spec to describe an outcome other than the one the request asks for; update it only \
+where the request changes behaviour.";
 
 /// Built-in prompt cell for `("developer", "implement-tdd")` (one-session TDD coding run).
 ///
@@ -1053,6 +1055,10 @@ mod tests {
             );
             assert!(prompt.contains("plan a test in `testIntent`"), "{key:?}");
             assert!(
+                prompt.contains("do not plan a separate passing test for it"),
+                "{key:?}"
+            );
+            assert!(
                 prompt.contains("the whole criterion already holds"),
                 "{key:?}"
             );
@@ -1066,9 +1072,11 @@ mod tests {
             for rule in [
                 "Before editing, check each asked item and acceptance criterion against the current code",
                 "leave that code alone",
-                "Pin that behaviour with the planned guard test",
+                "pin that behaviour with the planned guard test",
                 "an assertion in a test for missing behaviour",
-                "Do not rewrite the spec to describe a different outcome",
+                "keep those tests passing without editing them",
+                "an outcome other than the one the request asks for",
+                "update it only where the request changes behaviour",
             ] {
                 assert!(prompt.contains(rule), "missing {rule} in {prompt}");
             }
@@ -1096,6 +1104,7 @@ mod tests {
         );
         assert!(prompt.contains("committed state changes only after the write succeeds"));
         assert!(prompt.contains("Preserve existing behaviour for unsaved work"));
+        assert!(prompt.contains("edits the person made that are not yet written"));
         assert!(prompt.contains("The plan's guards must pass before and after the change"));
         assert!(!prompt.contains("every new test fails"));
         assert!(!prompt.contains("(state changes only after writes succeed)"));

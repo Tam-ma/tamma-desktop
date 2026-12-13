@@ -930,7 +930,8 @@ fn type_advice(key: DocumentTypeKey) -> &'static [&'static str] {
 pub(crate) const PLAN_CONSTRAINT_RULE: &str = "\
 Before planning changes, check each asked item and acceptance criterion against the current code. \
 Where it already meets the request, plan a test in `testIntent` to preserve that behaviour without \
-changing the code or spec. When the whole criterion already holds (including unchanged files or \
+changing the code or spec. Where only part of a criterion already holds, assert that part inside \
+the test that fails for the missing part; do not plan a separate passing test for it. When the whole criterion already holds (including unchanged files or \
 passing checks), mark its `acceptanceTests` entry `\"constraint\": true`, for example \
 {\"criterion\": \"AC-9\", \"test\": \"ac9_existing_tests_unchanged\", \"constraint\": true}. \
 This guard must pass before and after the change. An unmarked test must fail for missing behaviour \
