@@ -1610,6 +1610,13 @@ impl Workflows {
     }
 
     fn requirements_after(&self, after: WorkAfter) {
+        if let WorkAfter::Release(work) | WorkAfter::Cancel(work, _) = &after {
+            // Never wait for speculative reading once the gate has closed.
+            self.cfg
+                .ports
+                .agent
+                .cancel(&crate::fast_path::investigation::turn_key(work));
+        }
         match after {
             WorkAfter::Nothing => {}
             WorkAfter::Release(work) => {

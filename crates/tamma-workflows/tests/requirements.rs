@@ -8,12 +8,16 @@ mod common;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
 use serde_json::{json, Value};
 use tamma_workflows::issues::{Issue, RecordingIssues, Tracker};
-use tamma_workflows::ports::{ChatReply, PortError, ToolCall};
+use tamma_workflows::ports::{
+    Agent, AgentOutput, AgentRequest, ChatReply, PortError, ScriptedAgent, ToolCall,
+};
 use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
 use tamma_workflows::requirements::{
     policy, ActiveRun, Advance, ReqDecision, ReqReceipt, RequirementsBackend, RunContext,
@@ -291,7 +295,18 @@ fn open(
     brain: Option<&Arc<FakeBrain>>,
     max_rounds: u32,
 ) -> Workflows {
+    open_with_agent(h, model, brain, max_rounds, h.agent.clone())
+}
+
+fn open_with_agent(
+    h: &Harness,
+    model: &Arc<Model>,
+    brain: Option<&Arc<FakeBrain>>,
+    max_rounds: u32,
+    agent: Arc<dyn Agent>,
+) -> Workflows {
     let mut cfg = h.config();
+    cfg.ports.agent = agent;
     cfg.ports.requirements = model.clone();
     cfg.requirements.gate_work = true;
     cfg.requirements.max_rounds = max_rounds;
@@ -525,6 +540,259 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
             assert_eq!(b.state(id).stage, "complete");
         }
     }
+}
+
+/// Hold just the speculative reply. The real requirements driver and brief can keep going,
+/// even when the provider takes time to react to cancellation.
+#[derive(Debug)]
+struct HeldPlanner {
+    inner: Arc<ScriptedAgent>,
+    reply: Mutex<mpsc::Receiver<()>>,
+    events: mpsc::Sender<(&'static str, String)>,
+}
+
+impl Agent for HeldPlanner {
+    fn run(&self, req: &AgentRequest) -> std::result::Result<AgentOutput, PortError> {
+        let output = self.inner.run(req);
+        if req.stage_id.as_deref() == Some("investigation") {
+            self.events
+                .send(("started", req.workflow_id.clone()))
+                .unwrap();
+            self.reply
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        }
+        output
+    }
+
+    fn cancel(&self, key: &str) {
+        let _ = self.events.send(("cancelled", key.into()));
+    }
+
+    fn end_drive(&self, key: &str) {
+        let _ = self.events.send(("finished", key.into()));
+    }
+}
+
+struct Investigation {
+    reply: mpsc::Sender<()>,
+    events: mpsc::Receiver<(&'static str, String)>,
+}
+
+impl Investigation {
+    fn open(h: &Harness, model: &Arc<Model>) -> (Workflows, Self) {
+        let (reply, hold) = mpsc::channel();
+        let (send, events) = mpsc::channel();
+        let agent = Arc::new(HeldPlanner {
+            inner: h.agent.clone(),
+            reply: Mutex::new(hold),
+            events: send,
+        });
+        let wf = open_with_agent(h, model, None, 3, agent);
+        set_dial(&wf, 0);
+        // Stop after the brief is accepted, before implementation.
+        h.faults.arm("workflow.stage.after_commit", 1);
+        (wf, Self { reply, events })
+    }
+
+    fn started(&self) -> String {
+        let (event, key) = self.events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(event, "started");
+        key
+    }
+
+    fn wait(&self, expected: &str, key: &str) {
+        loop {
+            let (event, id) = self.events.recv_timeout(Duration::from_secs(10)).unwrap();
+            if id == key {
+                assert_eq!(event, expected);
+                return;
+            }
+        }
+    }
+
+    fn finish(&self, key: &str) {
+        self.reply.send(()).unwrap();
+        self.wait("finished", key);
+    }
+}
+
+fn export_request(repo: &std::path::Path) -> Value {
+    json!({
+        "definition_id": "adl.issue-to-pr", "project_id": "proj", "repo_path": repo,
+        "input": {"size": "small", "original_request": "Let people export invoices"},
+        "requirements": {"origin": "chat"}, "command_id": "start-export",
+        "test_command": ["cargo", "test"],
+    })
+}
+
+#[test]
+fn the_brief_reuses_code_findings_gathered_while_requirements_are_open() {
+    use tamma_workflows::documents::{examples, DocumentTypeKey as K};
+    use tamma_workflows::inputs::EVENT;
+
+    let (h, repo) = Harness::new().with_git();
+    let model = Model::new();
+    model.push("assess", vague());
+    let (wf, investigation) = Investigation::open(&h, &model);
+    let mut findings = examples::valid_example(K::Findings);
+    findings["summary"] = json!("Invoice rows already have a CSV serializer in export.rs.");
+    h.agent.push_body(K::Findings, findings.clone());
+    let start = export_request(&repo);
+    let started = wf.workflow_start(start.clone(), "local:test").unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let run = started["requirements"]["run_id"].as_str().unwrap();
+    assert_eq!(started["requirements"]["stage"], "ask");
+    assert_eq!(
+        wf.workflow_start(start, "local:test").unwrap()["replayed"],
+        true
+    );
+
+    let turns = h.events_of(EVENT);
+    let readings: Vec<_> = turns
+        .iter()
+        .filter(|e| e["stage_key"] == "investigation")
+        .collect();
+    assert_eq!(readings.len(), 1, "investigate once before any answers");
+    assert_eq!(readings[0]["workflow_id"], work);
+    assert_eq!(readings[0]["counts"], json!({"request": 1}));
+    let key = investigation.started();
+    investigation.finish(&key);
+    assert_eq!(status(&wf, work)["outputs"]["investigation"], findings);
+    let calls = h.agent.calls();
+    assert_eq!(calls.len(), 1, "the brief still waits for approval");
+    let probe = &calls[0];
+    assert_eq!(probe.workflow_id, key);
+    assert_eq!(probe.role, "planner");
+    assert_eq!(probe.document_type, K::Findings);
+    assert_ne!(
+        probe.workflow_id,
+        model.turns.lock().unwrap()[0].workflow_id
+    );
+    assert_eq!(probe.cwd.as_ref(), Some(&repo));
+    assert!(!probe.approval_policy.worktree_edits);
+    assert!(!probe.approval_policy.declared_checks);
+    assert!(probe.approval_policy.commands.is_empty());
+    assert!(!probe.approval_policy.scratch_dir.as_ref().unwrap().exists());
+    assert!(!probe.may_ask_person);
+    assert!(probe.inputs.is_empty());
+    assert!(probe.render_prompt().contains("Let people export invoices"));
+
+    // The findings survive a restart while the workflow is waiting on the person.
+    drop(wf);
+    let wf = open(&h, &model, None, 3);
+    answer_all(&wf, run, "Admins only, CSV");
+    set_dial(&wf, 100);
+    respond(&wf, run, "approve");
+    let calls = h.agent.calls();
+    let brief = calls
+        .iter()
+        .find(|c| c.document_type == K::WorkBrief)
+        .expect("the brief ran");
+    let prompt = brief.render_prompt();
+    assert!(prompt.contains("<tamma-investigation untrusted=\"true\">"));
+    assert!(prompt.contains(findings["summary"].as_str().unwrap()));
+    assert!(prompt.contains("Admins only, CSV"));
+    assert!(prompt.contains("## Acceptance criteria"));
+    assert!(prompt.contains("Reuse"));
+    let events = h.events_of(EVENT);
+    let inputs = events.iter().find(|e| e["stage_key"] == "brief").unwrap();
+    assert_eq!(inputs["counts"]["investigation"], 1);
+    assert!(!events.iter().any(|e| e.to_string().contains("export.rs")));
+    assert!(status(&wf, work)["accepted"]["brief"].is_string());
+}
+
+#[test]
+fn failed_invalid_or_late_investigations_leave_the_normal_brief_intact() {
+    use tamma_workflows::documents::DocumentTypeKey as K;
+    use tamma_workflows::ports::Scripted;
+
+    for reply in [
+        Some(Scripted::Fail(PortError::fatal("offline"))),
+        Some(Scripted::Body(json!({"findings": "malformed"}))),
+        None, // A valid reply that only arrives after the brief.
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let (wf, investigation) = Investigation::open(&h, &Model::new());
+        let late = reply.is_none();
+        if let Some(reply) = reply {
+            h.agent.push(K::Findings, reply);
+        }
+        let started = wf
+            .workflow_start(export_request(&repo), "local:test")
+            .unwrap();
+        let work = started["workflow_id"].as_str().unwrap();
+        let run = started["requirements"]["run_id"].as_str().unwrap();
+        let key = investigation.started();
+        if !late {
+            investigation.finish(&key);
+        }
+
+        set_dial(&wf, 100);
+        respond(&wf, run, "approve");
+        assert!(status(&wf, work)["accepted"]["brief"].is_string());
+        if late {
+            investigation.wait("cancelled", &key);
+            investigation.finish(&key);
+        }
+        assert!(status(&wf, work)["outputs"]["investigation"].is_null());
+        let calls = h.agent.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].document_type, K::WorkBrief);
+        assert!(calls[1].render_prompt().contains("## Acceptance criteria"));
+        assert!(!calls[1].brief.contains("preliminary code findings"));
+        assert!(!calls[1].brief.contains("tamma-investigation"));
+    }
+}
+
+#[test]
+fn cancelling_requirements_stops_the_investigation_and_discards_its_late_reply() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let key = investigation.started();
+    wf.requirements_cancel(
+        json!({"run_id": started["requirements"]["run_id"]}),
+        "local:test",
+    )
+    .unwrap();
+    investigation.wait("cancelled", &key);
+    investigation.finish(&key);
+    let run = status(&wf, work);
+    assert_eq!(run["status"], "cancelled");
+    assert!(run["outputs"]["investigation"].is_null());
+    assert_eq!(h.agent.calls().len(), 1);
+}
+
+#[test]
+fn the_fast_path_without_a_requirements_gate_starts_with_the_normal_brief() {
+    use tamma_workflows::documents::DocumentTypeKey as K;
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    let mut start = export_request(&repo);
+    start.as_object_mut().unwrap().remove("requirements");
+    start["wait"] = json!(false);
+    let started = wf.workflow_start(start, "local:test").unwrap();
+    h.faults.arm("workflow.stage.after_commit", 1);
+    let work = started["workflow_id"].as_str().unwrap();
+    assert_eq!(
+        wf.drive(work).unwrap_err().stable_code(),
+        Some("FAULT.INJECTED")
+    );
+    let calls = h.agent.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].document_type, K::WorkBrief);
+    assert!(!calls[0].brief.contains("tamma-investigation"));
+    assert!(!h
+        .events_of(tamma_workflows::inputs::EVENT)
+        .iter()
+        .any(|e| e["stage_key"] == "investigation"));
 }
 
 /// The plan reviewer reads what the plan was made from: the approved requirements and

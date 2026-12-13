@@ -2511,6 +2511,11 @@ impl Workflows {
         })?;
         if replay.is_none() {
             if let Some(run_id) = &requirements_run {
+                if fast_path_active && repo_path.is_some() {
+                    if let Err(e) = self.start_investigation(&workflow_id) {
+                        tracing::debug!(workflow_id, error = %e, "skipping optional code investigation");
+                    }
+                }
                 self.kick_requirements(run_id);
             } else if p.wait.unwrap_or(true) {
                 self.drive(&workflow_id)?;
@@ -5108,6 +5113,7 @@ impl Workflows {
                     } else if spec.stage_id == crate::fast_path::STAGE_ID
                         || spec.document_type == DocumentTypeKey::WorkBrief
                     {
+                        crate::fast_path::investigation::add_to_brief(wf, &mut ctx);
                         // The fast path's brief writes the design too: give it what the design
                         // stage gets (design rules, project evidence, and Juice design context),
                         // only when the project has an interface / design files.
@@ -6734,6 +6740,9 @@ impl Workflows {
         }
         if approved.is_some() {
             out.insert(InputKind::Requirements);
+        }
+        if wf.outputs.contains_key(crate::fast_path::investigation::ID) {
+            out.insert(InputKind::Investigation);
         }
         for stage in wf.accepted.keys() {
             if let Some(kind) = crate::inputs::of_stage(stage) {

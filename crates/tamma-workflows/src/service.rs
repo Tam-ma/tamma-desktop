@@ -281,7 +281,7 @@ pub(crate) type WakeTargets = (Option<String>, Option<String>);
 
 /// The workflow runtime.
 pub struct Workflows {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
     sink: EventSink,
     flush_lock: Mutex<()>,
     pub(crate) cfg: WorkflowsConfig,
@@ -387,7 +387,7 @@ impl Workflows {
         crate::orc::begin_boot(&conn)?;
         crate::policy::drop_custom_levels(&conn, &now)?;
         let svc = Workflows {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
             sink,
             flush_lock: Mutex::new(()),
             cfg,
@@ -810,6 +810,12 @@ impl Workflows {
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = lock(&self.conn);
         f(&conn)
+    }
+
+    /// A background investigation can publish its result while the runtime is alive, without
+    /// holding the database open across a provider call or reopening it after shutdown.
+    pub(crate) fn weak_connection(&self) -> std::sync::Weak<Mutex<Connection>> {
+        Arc::downgrade(&self.conn)
     }
 
     /// Delivers committed outbox events to the sink in commit order. Returns how many were
