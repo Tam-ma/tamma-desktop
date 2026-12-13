@@ -928,12 +928,13 @@ fn source_generation(wf: &WorkflowRow) -> i64 {
 
 #[allow(clippy::too_many_arguments)]
 fn revisit_implementation_tx(
+    service: &Workflows,
     tx: &rusqlite::Transaction<'_>,
     wf: &WorkflowRow,
     src: &str,
     index: usize,
     round: u64,
-    review: Value,
+    mut review: Value,
     document_id: &str,
     next_settle_rounds: Option<u32>,
     next_budget_from: Option<u64>,
@@ -947,6 +948,14 @@ fn revisit_implementation_tx(
         return Ok(false);
     }
     let mut outputs = cur.outputs.clone();
+    // The reviewer has already sent the change back. Include any known gap in this
+    // same repair, without letting the early read influence review or settlement.
+    if let Some(issues) = review["issues"].as_array_mut() {
+        if let Some(ask) = service.open_review_ask(tx, &cur, &outputs[src]) {
+            issues.push(fix_issue(&ask));
+            outputs.insert("fix_rounds".into(), json!(1));
+        }
+    }
     outputs[src]["review_round"] = json!(round + 1);
     if let Some(sr) = next_settle_rounds {
         outputs[src]["settle_rounds"] = json!(sr);
@@ -983,6 +992,16 @@ fn revisit_implementation_tx(
         return Ok(true);
     }
     Ok(false)
+}
+
+fn fix_issue(check: &crate::completion::Check) -> Value {
+    json!({
+        "id": format!("check-{}", check.id),
+        "severity": "blocking",
+        "category": "verification",
+        "description": check.reason.clone().unwrap_or_else(|| format!("The {} check failed.", check.id)),
+        "proposedAction": format!("Make the {} check pass on this change. Change only what that needs.", check.id),
+    })
 }
 
 /// Start one repair in response to a closed completion card. The new generation gives the
@@ -5118,6 +5137,11 @@ impl Workflows {
                             ctx.brief_extra.extend(self.design_context(&ctx.project_id));
                         }
                     }
+                    if let Some(src) = review_of {
+                        if !ctx.user_reviews && wf.definition_id == "adl.issue-to-pr" {
+                            self.start_review_ask(wf, &wf.outputs[src]);
+                        }
+                    }
                     let outcome = self.run_stage(&ctx, &spec)?;
                     match (review_of, outcome) {
                         (None, StageOutcome::Accepted { document_id })
@@ -5707,6 +5731,7 @@ impl Workflows {
             .ok_or_else(|| WorkflowError::internal("missing implementation stage"))?;
         let revisited = self.tx(|tx| {
             revisit_implementation_tx(
+                self,
                 tx,
                 wf,
                 src,
@@ -5887,6 +5912,7 @@ impl Workflows {
                     let updated =
                         if outcome.answer.choice == settle::Choice::Revise && !needs_person {
                             revisit_implementation_tx(
+                                self,
                                 tx,
                                 wf,
                                 src,
@@ -9721,18 +9747,7 @@ impl Workflows {
             let fixing: Vec<String> = to_fix.iter().map(|c| c.id.clone()).collect();
             // One automatic fix round, limited to the failed checks: the implement stage gets
             // them as review comments, with the evidence excerpts (kept on this computer).
-            let issues: Vec<Value> = to_fix
-                .iter()
-                .map(|c| {
-                    json!({
-                        "id": format!("check-{}", c.id),
-                        "severity": "blocking",
-                        "category": "verification",
-                        "description": c.reason.clone().unwrap_or_else(|| format!("The {} check failed.", c.id)),
-                        "proposedAction": format!("Make the {} check pass on this change. Change only what that needs.", c.id),
-                    })
-                })
-                .collect();
+            let issues: Vec<Value> = to_fix.into_iter().map(fix_issue).collect();
             let review = json!({
                 "verdict": "request_changes",
                 "summary": format!(

@@ -64,8 +64,12 @@ fn open(h: &Harness) -> Workflows {
 fn open_with_agent(h: &Harness, agent: Arc<dyn Agent>) -> Workflows {
     let mut cfg = h.config();
     cfg.ports.agent = agent;
-    cfg.ports.forge = Arc::new(LocalMergeForge);
     cfg.ports.chat = Arc::new(ClaimsDone);
+    open_with_config(h, cfg)
+}
+
+fn open_with_config(h: &Harness, mut cfg: tamma_workflows::WorkflowsConfig) -> Workflows {
+    cfg.ports.forge = Arc::new(LocalMergeForge);
     let events = h.events.clone();
     let wf = common::open_after_tutorial(
         cfg,
@@ -1327,6 +1331,7 @@ struct OpenItemBeforeMerge {
     misses: std::sync::atomic::AtomicUsize,
     unreadable: bool,
     premerge_turns: std::sync::atomic::AtomicUsize,
+    reading: Option<std::sync::mpsc::Sender<(String, String)>>,
 }
 
 impl OpenItemBeforeMerge {
@@ -1335,6 +1340,7 @@ impl OpenItemBeforeMerge {
             misses: misses.into(),
             unreadable,
             premerge_turns: 0.into(),
+            reading: None,
         }
     }
 }
@@ -1360,6 +1366,14 @@ impl ChatModel for OpenItemBeforeMerge {
         }
         let (_, raw) = req.prompt.split_once("Evidence:\n").unwrap();
         let ev: Value = serde_json::from_str(raw).unwrap();
+        if let Some(reading) = &self.reading {
+            reading
+                .send((
+                    ev["change_commit"].as_str().unwrap().to_owned(),
+                    req.workflow_id.clone().unwrap(),
+                ))
+                .unwrap();
+        }
         assert!(
             ev["change_diff"]
                 .as_str()
@@ -1392,28 +1406,132 @@ impl ChatModel for OpenItemBeforeMerge {
 
 fn open_with_chat(h: &Harness, chat: Arc<dyn ChatModel>) -> Workflows {
     let mut cfg = h.config();
-    cfg.ports.agent = h.agent.clone();
-    cfg.ports.forge = Arc::new(LocalMergeForge);
     cfg.ports.chat = chat;
-    let events = h.events.clone();
-    let wf = common::open_after_tutorial(
-        cfg,
-        Arc::new(move |e: &WorkflowEvent| {
-            events.lock().unwrap().push(e.clone());
-            Ok(())
-        }),
-    )
-    .unwrap();
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
+    open_with_config(h, cfg)
+}
+
+/// Each diff review must see the read of its own commit start before it returns.
+#[derive(Debug)]
+struct ReviewDuringRead {
+    agent: Arc<ScriptedAgent>,
+    reading: std::sync::Mutex<std::sync::mpsc::Receiver<(String, String)>>,
+}
+
+impl Agent for ReviewDuringRead {
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        if let Some(diff) = req.subject.as_ref().filter(|s| s.kind == "diff") {
+            let (commit, turn_key) = self
+                .reading
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("asked items should be read during diff review");
+            assert_eq!(commit, diff.revision);
+            assert_ne!(turn_key, req.workflow_id);
+        }
+        self.agent.run(req)
+    }
+}
+
+fn review_with_open_item(h: &Harness, misses: usize) -> (Workflows, Arc<OpenItemBeforeMerge>) {
+    use tamma_workflows::ports::{
+        ImplementReport, ImplementRequest, Implementer, ScriptedImplementer,
+    };
+
+    // Completion checks that the fixer replied to the reviewer's comment by id.
+    #[derive(Debug)]
+    struct Fixer(Arc<ScriptedImplementer>);
+    impl Implementer for Fixer {
+        fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError> {
+            let mut report = self.0.implement(req)?;
+            if req.phase == ImplementPhase::Fix {
+                report.summary.push_str("\noverflow - Used checked addition.\ncheck-ask_completed - Loaded legacy empty objects.");
+            }
+            Ok(report)
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let chat = Arc::new(OpenItemBeforeMerge {
+        reading: Some(tx),
+        ..OpenItemBeforeMerge::new(misses, false)
+    });
+    let mut cfg = h.config();
+    cfg.ports.agent = Arc::new(ReviewDuringRead {
+        agent: h.agent.clone(),
+        reading: std::sync::Mutex::new(rx),
+    });
+    cfg.ports.implementer = Arc::new(Fixer(h.implementer.clone()));
+    cfg.ports.chat = chat.clone();
+    (open_with_config(h, cfg), chat)
+}
+
+fn request_overflow_fix(h: &Harness) {
+    use tamma_workflows::{documents::DocumentTypeKey, ports::Scripted};
+    // The plan is approved. The first code review requests changes.
+    h.agent
+        .push(DocumentTypeKey::Review, Scripted::ReviewPatch(json!({})));
+    h.agent.push(
+        DocumentTypeKey::Review,
+        Scripted::Review {
+            verdict: "request_changes".into(),
+            issues: vec![json!({
+                "id": "overflow", "severity": "blocking", "category": "correctness",
+                "description": "Page count can overflow.", "proposedAction": "Use checked addition."
+            })],
+        },
+    );
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/lib.rs", "pub fn ok() { /* fixed */ }\n")],
+    );
+    h.runner.outcomes(&[false, true, true, true, true]);
+}
+
+#[test]
+fn a_review_finding_and_an_open_asked_item_go_to_the_same_fix_round() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, chat) = review_with_open_item(&h, 1);
+    request_overflow_fix(&h);
+    all_done(&start(&h, &wf, &repo, Start::default()));
+    let fixes = fix_turns(&h);
+    assert_eq!(fixes.len(), 1);
+    let issues = fixes[0].diagnosis.as_ref().unwrap()["issues"]
+        .as_array()
         .unwrap();
-    wf
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    assert_eq!(issues[0]["id"], "overflow");
+    assert_eq!(issues[1]["id"], "check-ask_completed");
+    assert!(issues[1]["description"]
+        .as_str()
+        .unwrap()
+        .contains("Load legacy empty objects"));
+    assert_eq!(
+        chat.premerge_turns
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert!(h.events_of("WORKFLOW.RUN.FIXING").is_empty());
+}
+
+#[test]
+fn an_item_still_open_after_a_combined_fix_does_not_get_a_second_round() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, _) = review_with_open_item(&h, usize::MAX);
+    request_overflow_fix(&h);
+    let s = start(&h, &wf, &repo, Start::default());
+    not_done(&h, &wf, &s, &["ask_completed"]);
+    assert_eq!(s["completion_check"]["stage"], "before_merge");
+    assert_eq!(fix_turns(&h).len(), 1);
+    assert!(s["outputs"]["push"].is_null());
 }
 
 #[test]
 fn an_asked_item_still_open_before_merge_goes_back_to_the_implementer_not_to_the_merge() {
     let (h, repo) = Harness::new().with_git();
-    let chat = Arc::new(OpenItemBeforeMerge::new(1, false));
-    let wf = open_with_chat(&h, chat.clone());
+    let (wf, chat) = review_with_open_item(&h, 1);
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.implementer.on(
@@ -1484,12 +1602,63 @@ fn an_asked_item_still_open_after_the_fix_round_blocks_the_merge_and_goes_to_the
 #[test]
 fn an_unreadable_reply_before_merge_does_not_hold_the_merge() {
     let (h, repo) = Harness::new().with_git();
-    let wf = open_with_chat(&h, Arc::new(OpenItemBeforeMerge::new(0, true)));
+    let chat = Arc::new(OpenItemBeforeMerge::new(0, true));
+    let wf = open_with_chat(&h, chat.clone());
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.runner.outcomes(&[false, true, true, true]);
     let s = start(&h, &wf, &repo, Start::default());
     // The check after merge still reads the asked items; this one only adds an early look.
     all_done(&s);
+    assert_eq!(
+        chat.premerge_turns
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "an unreadable early reply must fall back to the usual check"
+    );
     assert!(h.events_of("WORKFLOW.RUN.FIXING").is_empty());
+}
+
+#[test]
+fn a_slow_early_read_cannot_delay_the_normal_check_or_share_its_turn_key() {
+    #[derive(Debug)]
+    struct SlowRead {
+        keys: std::sync::Mutex<Vec<String>>,
+        fallback: std::sync::Condvar,
+    }
+
+    impl ChatModel for SlowRead {
+        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+            if req.prompt.starts_with("Check before merge.") {
+                let mut keys = self.keys.lock().unwrap();
+                keys.push(req.workflow_id.clone().unwrap());
+                if keys.len() == 1 {
+                    let (_keys, timeout) = self
+                        .fallback
+                        .wait_timeout_while(keys, std::time::Duration::from_secs(15), |k| {
+                            k.len() == 1
+                        })
+                        .unwrap();
+                    assert!(!timeout.timed_out(), "push waited for the early read");
+                } else {
+                    self.fallback.notify_all();
+                }
+            }
+            ClaimsDone.reply(req)
+        }
+    }
+
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(SlowRead {
+        keys: Default::default(),
+        fallback: Default::default(),
+    });
+    let wf = open_with_chat(&h, chat.clone());
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true]);
+    all_done(&start(&h, &wf, &repo, Start::default()));
+    let keys = chat.keys.lock().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
 }

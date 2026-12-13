@@ -555,6 +555,7 @@ impl Workflows {
     /// `<workflows_dir>/runs/<workflow_id>/tmp` folder and the scratch folder of any managed
     /// worktree owned by `workflow_id` (even when the worktree checkout itself is retained).
     pub(crate) fn cleanup_run_temp(&self, workflow_id: &str) {
+        crate::service::lock(&self.review_asks).remove(workflow_id);
         self.remove_run_temp_dir(workflow_id);
         self.remove_run_baseline_dir(workflow_id);
         if let Some(ws) = self.cfg.ports.workspace.as_ref() {

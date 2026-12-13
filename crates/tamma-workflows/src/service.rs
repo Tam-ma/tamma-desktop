@@ -297,6 +297,8 @@ pub struct Workflows {
     pub(crate) dev_briefs: Mutex<HashMap<String, String>>,
     /// What Tamma AI steps measured, for the runs' evidence folders: RAM only.
     pub(crate) live_evidence: crate::evidence::LiveEvidence,
+    /// One optional read per run, from diff review until the before-merge check.
+    pub(crate) review_asks: Mutex<HashMap<String, Arc<crate::completion::ReviewAsk>>>,
     /// Issue-cycle coding children this process is driving, by `work id \n work stage` → a
     /// stop was asked. A child row that is not here after a restart is an orphan (its parent
     /// on Tamma AI was interrupted) and `devruns.resume` ends it.
@@ -396,6 +398,7 @@ impl Workflows {
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
             dev_briefs: Mutex::new(HashMap::new()),
             live_evidence: Mutex::new(Vec::new()),
+            review_asks: Mutex::new(HashMap::new()),
             live_children: Mutex::new(HashMap::new()),
             caller_test_command_confirmed: std::sync::atomic::AtomicBool::new(false),
             project_config: Mutex::new(None),
