@@ -179,15 +179,25 @@ it("shows a done sub-agent's output while the daemon still holds its turn, then 
   expect(call.mock.calls).toHaveLength(made);
 });
 
-it.each(["done", "waiting"] as const)("says a %s sub-agent's output is no longer available once the daemon has dropped its turns", async (status) => {
+it("says no streamed output was recorded for a finished sub-agent that has no stored turn", async () => {
   const call = liveDaemon(() => [{ status: "running", turn_id: "sibling", sub_thread_id: "test", project_id: "repo", started_at_ms: 5 }], () => "not mine");
 
-  render(SubThreadView, { sub: planner(status) });
+  render(SubThreadView, { sub: planner("done") });
   await vi.advanceTimersByTimeAsync(0);
 
-  expect(screen.getByTestId("subthread-output-gone")).toHaveTextContent("no longer available");
+  expect(screen.getByTestId("subthread-output-gone")).toHaveTextContent("No streamed output was recorded for this step.");
   expect(screen.queryByText("not mine")).toBeNull();
   expect(call.mock.calls.some(([op]) => op.op === "provider_turn_events")).toBe(false);
+});
+
+it("shows a waiting notice instead of output-gone when a waiting sub-agent has not started its turn yet", async () => {
+  liveDaemon(() => [], () => "");
+
+  render(SubThreadView, { sub: planner("waiting") });
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(screen.getByTestId("subthread-waiting-start")).toHaveTextContent("Waiting for your reply before starting.");
+  expect(screen.queryByTestId("subthread-output-gone")).toBeNull();
 });
 
 it("does not call a running sub-agent's output gone before its first turn starts", async () => {
