@@ -1056,7 +1056,7 @@ describe("review of #789: chat questions in the live projection", () => {
 describe("review of #789 round 2: parity with open_questions in tamma-cli/src/chat.rs", () => {
   // `open_questions` closes a question only on a later ORC.MESSAGE.SUBMITTED for the project
   // (payload.projectId). `tamma inbox` lists the question until then.
-  const boundQuestion = () => {
+  const openQuestion = () => {
     const s = live();
     applyStoredEvents(s, [
       ev("ORC.TRIGGER.RECEIVED", { projectId: "shop", messageId: "wakeA", workflowId: "A", kind: "run.asks" }),
@@ -1067,7 +1067,7 @@ describe("review of #789 round 2: parity with open_questions in tamma-cli/src/ch
   };
 
   it("does not close run A's question when another wake answers a different run (workflow.answer carries no workflowId)", () => {
-    const s = boundQuestion();
+    const s = openQuestion();
     applyStoredEvents(s, [
       ev("ORC.TRIGGER.RECEIVED", { projectId: "shop", messageId: "wakeB", workflowId: "B", kind: "run.failed" }),
       ev("DEVRUN.RUN.ANSWERED", { projectId: "shop", runId: "d-b", workId: "B", waitId: "w", choice: "retry", answeredBy: "orchestrator" }),
@@ -1076,8 +1076,8 @@ describe("review of #789 round 2: parity with open_questions in tamma-cli/src/ch
     expect(s.projects[0]?.pendingQuestion?.text).toBe("Proceed?");
   });
 
-  it("closes the question from the daemon's DEVRUN.RUN.ANSWERED alone, with no tool event (the fallback is not needed)", () => {
-    const s = boundQuestion();
+  it("keeps the question when the daemon's DEVRUN.RUN.ANSWERED answers the run it was asked about (only a later ORC.MESSAGE.SUBMITTED closes it)", () => {
+    const s = openQuestion();
     applyStoredEvents(s, [
       ev("DEVRUN.RUN.ANSWERED", { projectId: "shop", runId: "d-a", workId: "A", waitId: "w", choice: "retry", answeredBy: "orchestrator" }),
     ], false, []);
@@ -1090,13 +1090,13 @@ describe("review of #789 round 2: parity with open_questions in tamma-cli/src/ch
     ["its wake is interrupted by a restart", () => ev("ORC.TRIGGER.INTERRUPTED", { projectId: "shop", messageId: "wakeA" })],
     ["a released held ask reaches the person as a card", () => ev("DEVRUN.RUN.WAITING", { projectId: "shop", runId: "d-a", workId: "A", waitId: "w", askedBy: "orchestrator" })],
   ])("keeps the question `tamma inbox` still lists when %s", (_name, event) => {
-    const s = boundQuestion();
+    const s = openQuestion();
     applyStoredEvents(s, [event()], false, []);
     expect(s.projects[0]?.pendingQuestion?.text).toBe("Proceed?");
   });
 
   it("ignores a submission that has no payload projectId, as open_questions does (no emitter sends only the tag)", () => {
-    const s = boundQuestion();
+    const s = openQuestion();
     const reply = ev("ORC.MESSAGE.SUBMITTED", { text: "Yes", messageId: "m" });
     reply.tags = [{ key: "projectId", value: "shop" }] as StoredEvent["tags"];
     applyStoredEvents(s, [reply], false, []);
@@ -1104,7 +1104,7 @@ describe("review of #789 round 2: parity with open_questions in tamma-cli/src/ch
   });
 
   it("closes the question on any submission for the project, text or not, as open_questions does", () => {
-    const s = boundQuestion();
+    const s = openQuestion();
     applyStoredEvents(s, [ev("ORC.MESSAGE.SUBMITTED", { projectId: "shop", messageId: "m" })], false, []);
     expect(s.projects[0]?.pendingQuestion).toBeUndefined();
   });

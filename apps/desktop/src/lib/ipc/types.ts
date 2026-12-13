@@ -373,21 +373,10 @@ export interface PeerMessageItem {
   at: number;
 }
 
-export interface ActivityItem {
-  kind: "activity";
-  id: string;
-  at: number;
-  label: string;
-  projectId: string;
-  proposalId: string | null;
-  details: string[];
-  runId: string | null;
-}
-
 export type OrcItem =
   | ReviewItem
   | RunCompletionItem
-  | ActivityItem
+  | { kind: "activity"; id: string; at: number; label: string; projectId: string; proposalId: string | null; details: string[]; runId: string | null }
   | MessageItem
   | DividerItem
   | InterventionItem
