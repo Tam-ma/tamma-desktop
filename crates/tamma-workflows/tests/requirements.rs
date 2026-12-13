@@ -4419,3 +4419,92 @@ fn cross_project_orchestrator_cannot_read_another_projects_requirements_draft_vi
         "same-project Orchestrator must read requirements.wait: {own_status}"
     );
 }
+
+#[test]
+fn chat_ask_and_direct_requirements_wait_flip_stage_subthread_to_waiting_on_person() {
+    // 1. Orchestrator-mediated chat.ask flips stage subthread to waiting/person, then back to running.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]}]}),
+    );
+    let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |_project: String, message: String| {
+        sink.lock().unwrap().push(message);
+    }));
+    let (work, _run) = start(&wf, "Let people export invoices");
+    // While held for the Orchestrator (before chat.ask), the stage is not yet waiting on the person.
+    assert!(
+        h.events_of("SUBTHREAD.STATUS.CHANGED")
+            .iter()
+            .all(|e| e["status"] != "waiting"),
+        "held ask must not mark stage waiting on person before chat.ask"
+    );
+    let wakes = ask_wakes(&h);
+    let (wake, body) = &wakes[0];
+    let question = body["ask"]["questions"][0].clone();
+
+    tamma_says(
+        &h,
+        "One question for you.",
+        vec![ask("Who should be able to export invoices?")],
+    );
+    wf.orc_wake("proj", wake).unwrap();
+    let changed = h.events_of("SUBTHREAD.STATUS.CHANGED");
+    let wait_ev = changed
+        .iter()
+        .find(|e| e["workflowId"] == work && e["status"] == "waiting")
+        .expect("chat.ask must emit SUBTHREAD.STATUS.CHANGED waiting");
+    assert_eq!(wait_ev["waitingOn"], "person", "{wait_ev}");
+
+    let sub_id = wait_ev["subThreadId"].clone();
+    tamma_says(
+        &h,
+        "Passing it on.",
+        vec![ToolCall {
+            tool: "workflow.answer".into(),
+            args: json!({"workflow_id": work, "choice": "answer",
+                "answers": [{"question_id": question["id"], "answer": "Admins only"}]}),
+        }],
+    );
+    tamma_says(&h, "Got it: admins only.", vec![]);
+    person_says(&wf, "Admins only");
+    let changed_after = h.events_of("SUBTHREAD.STATUS.CHANGED");
+    let resumed_ev = changed_after
+        .iter()
+        .find(|e| e["subThreadId"] == sub_id && e["status"] == "running")
+        .expect("answering chat.ask must flip stage subthread back to running");
+    assert_eq!(resumed_ev["waitingOn"], "requirements", "{resumed_ev}");
+
+    // 2. Without a waker (direct card to the person), the stage flips to waiting/person right away.
+    let h2 = Harness::new();
+    let model2 = Model::new();
+    let wf2 = open(&h2, &model2, None, 3);
+    set_dial(&wf2, 100);
+    model2.push("assess", vague());
+    model2.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Who can export invoices?", "options": ["Admins", "Everyone"]}]}),
+    );
+    let (work2, run2) = start(&wf2, "Let people export invoices");
+    let changed2 = h2.events_of("SUBTHREAD.STATUS.CHANGED");
+    let wait_ev2 = changed2
+        .iter()
+        .find(|e| e["workflowId"] == work2 && e["status"] == "waiting")
+        .expect("direct requirements question must emit SUBTHREAD.STATUS.CHANGED waiting");
+    assert_eq!(wait_ev2["waitingOn"], "person", "{wait_ev2}");
+
+    let sub_id2 = wait_ev2["subThreadId"].clone();
+    answer_all(&wf2, &run2, "Admins only");
+    let changed2_after = h2.events_of("SUBTHREAD.STATUS.CHANGED");
+    let resumed_ev2 = changed2_after
+        .iter()
+        .find(|e| e["subThreadId"] == sub_id2 && e["status"] == "running")
+        .expect("answering direct requirements wait must flip stage subthread back to running");
+    assert_eq!(resumed_ev2["waitingOn"], "requirements", "{resumed_ev2}");
+}
