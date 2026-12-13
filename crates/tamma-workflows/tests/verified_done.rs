@@ -70,6 +70,10 @@ fn open_with_agent(h: &Harness, agent: Arc<dyn Agent>) -> Workflows {
 
 fn open_with_config(h: &Harness, mut cfg: tamma_workflows::WorkflowsConfig) -> Workflows {
     cfg.ports.forge = Arc::new(LocalMergeForge);
+    open_with_ports(h, cfg)
+}
+
+fn open_with_ports(h: &Harness, cfg: tamma_workflows::WorkflowsConfig) -> Workflows {
     let events = h.events.clone();
     let wf = common::open_after_tutorial(
         cfg,
@@ -1332,6 +1336,7 @@ struct OpenItemBeforeMerge {
     unreadable: bool,
     premerge_turns: std::sync::atomic::AtomicUsize,
     reading: Option<std::sync::mpsc::Sender<(String, String)>>,
+    delay_first: Option<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
 impl OpenItemBeforeMerge {
@@ -1341,6 +1346,7 @@ impl OpenItemBeforeMerge {
             unreadable,
             premerge_turns: 0.into(),
             reading: None,
+            delay_first: None,
         }
     }
 }
@@ -1351,7 +1357,7 @@ impl ChatModel for OpenItemBeforeMerge {
         if !req.prompt.starts_with("Check before merge.") {
             return ClaimsDone.reply(req);
         }
-        self.premerge_turns.fetch_add(1, Ordering::SeqCst);
+        let turn = self.premerge_turns.fetch_add(1, Ordering::SeqCst);
         let reply = |text: String| {
             Ok(ChatReply {
                 models: Default::default(),
@@ -1366,13 +1372,31 @@ impl ChatModel for OpenItemBeforeMerge {
         }
         let (_, raw) = req.prompt.split_once("Evidence:\n").unwrap();
         let ev: Value = serde_json::from_str(raw).unwrap();
-        if let Some(reading) = &self.reading {
+        if let Some(reading) = self.reading.as_ref().filter(|_| {
+            req.workflow_id
+                .as_deref()
+                .is_some_and(|key| key.contains(":premerge-ask:"))
+        }) {
             reading
                 .send((
                     ev["change_commit"].as_str().unwrap().to_owned(),
                     req.workflow_id.clone().unwrap(),
                 ))
                 .unwrap();
+        }
+        if let Some((ready, signal)) = &self.delay_first {
+            if turn == 0 {
+                let _wait = signal
+                    .wait_timeout_while(
+                        ready.lock().unwrap(),
+                        std::time::Duration::from_secs(10),
+                        |fallback| !*fallback,
+                    )
+                    .unwrap();
+                return reply("The early read didn't finish.".into());
+            }
+            *ready.lock().unwrap() = true;
+            signal.notify_all();
         }
         assert!(
             ev["change_diff"]
@@ -1415,9 +1439,17 @@ fn open_with_chat(h: &Harness, chat: Arc<dyn ChatModel>) -> Workflows {
 struct ReviewDuringRead {
     agent: Arc<ScriptedAgent>,
     reading: std::sync::Mutex<std::sync::mpsc::Receiver<(String, String)>>,
+    finished: std::sync::mpsc::Sender<()>,
+    wait_for_result: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl Agent for ReviewDuringRead {
+    fn end_drive(&self, key: &str) {
+        if key.contains(":premerge-ask:") {
+            let _ = self.finished.send(());
+        }
+    }
+
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
         if let Some(diff) = req.subject.as_ref().filter(|s| s.kind == "diff") {
             let (commit, turn_key) = self
@@ -1428,12 +1460,27 @@ impl Agent for ReviewDuringRead {
                 .expect("asked items should be read during diff review");
             assert_eq!(commit, diff.revision);
             assert_ne!(turn_key, req.workflow_id);
+            // In the ready case the result must have been published, not just
+            // sent by the model. The late case holds the reply past the review.
+            if let Some(done) = &self.wait_for_result {
+                done.lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("early read should have finished");
+            }
         }
         self.agent.run(req)
     }
 }
 
 fn review_with_open_item(h: &Harness, misses: usize) -> (Workflows, Arc<OpenItemBeforeMerge>) {
+    review_with_chat(h, OpenItemBeforeMerge::new(misses, false))
+}
+
+fn review_with_chat(
+    h: &Harness,
+    chat: OpenItemBeforeMerge,
+) -> (Workflows, Arc<OpenItemBeforeMerge>) {
     use tamma_workflows::ports::{
         ImplementReport, ImplementRequest, Implementer, ScriptedImplementer,
     };
@@ -1454,12 +1501,15 @@ fn review_with_open_item(h: &Harness, misses: usize) -> (Workflows, Arc<OpenItem
     let (tx, rx) = std::sync::mpsc::channel();
     let chat = Arc::new(OpenItemBeforeMerge {
         reading: Some(tx),
-        ..OpenItemBeforeMerge::new(misses, false)
+        ..chat
     });
     let mut cfg = h.config();
+    let (finished, done) = std::sync::mpsc::channel();
     cfg.ports.agent = Arc::new(ReviewDuringRead {
         agent: h.agent.clone(),
         reading: std::sync::Mutex::new(rx),
+        finished,
+        wait_for_result: chat.delay_first.is_none().then(|| done.into()),
     });
     cfg.ports.implementer = Arc::new(Fixer(h.implementer.clone()));
     cfg.ports.chat = chat.clone();
@@ -1492,10 +1542,23 @@ fn request_overflow_fix(h: &Harness) {
 
 #[test]
 fn a_review_finding_and_an_open_asked_item_go_to_the_same_fix_round() {
+    check_combined_round(false);
+}
+
+#[test]
+fn a_late_read_still_combines_and_announces_the_one_fix_round() {
+    check_combined_round(true);
+}
+
+fn check_combined_round(delay_first: bool) {
     let (h, repo) = Harness::new().with_git();
-    let (wf, chat) = review_with_open_item(&h, 1);
+    let mut chat = OpenItemBeforeMerge::new(1, false);
+    chat.delay_first = delay_first.then(Default::default);
+    let (wf, chat) = review_with_chat(&h, chat);
+    let woken = recording_waker(&wf);
     request_overflow_fix(&h);
-    all_done(&start(&h, &wf, &repo, Start::default()));
+    let s = start(&h, &wf, &repo, Start::default());
+    all_done(&s);
     let fixes = fix_turns(&h);
     assert_eq!(fixes.len(), 1);
     let issues = fixes[0].diagnosis.as_ref().unwrap()["issues"]
@@ -1511,9 +1574,20 @@ fn a_review_finding_and_an_open_asked_item_go_to_the_same_fix_round() {
     assert_eq!(
         chat.premerge_turns
             .load(std::sync::atomic::Ordering::SeqCst),
-        2
+        if delay_first { 3 } else { 2 }
     );
-    assert!(h.events_of("WORKFLOW.RUN.FIXING").is_empty());
+    assert_eq!(s["outputs"]["fix_rounds"], 1);
+    let fixing = h.events_of("WORKFLOW.RUN.FIXING");
+    assert_eq!(fixing.len(), 1);
+    assert_eq!(fixing[0]["failed_checks"], json!(["ask_completed"]));
+    assert_eq!(fixing[0]["round"], 1);
+    let fixing_wakes = wakes(&h, "run.fixing");
+    assert_eq!(fixing_wakes.len(), 1);
+    assert!(woken
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, id)| *id == fixing_wakes[0]));
 }
 
 #[test]
@@ -1700,4 +1774,217 @@ fn a_slow_early_read_cannot_delay_the_normal_check_or_share_its_turn_key() {
     let keys = chat.keys.lock().unwrap();
     assert_eq!(keys.len(), 2);
     assert_ne!(keys[0], keys[1]);
+}
+
+/// The diff reviewer waits until cancelled or released by the test.
+#[derive(Debug)]
+struct ReviewHeldUntilCancel {
+    agent: Arc<ScriptedAgent>,
+    reviewing: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    cancelled: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    cancel_tx: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    stopped: std::sync::Mutex<Vec<String>>,
+}
+
+impl Agent for ReviewHeldUntilCancel {
+    fn cancel(&self, workflow: &str) {
+        self.stopped.lock().unwrap().push(workflow.to_owned());
+        let _ = self.cancel_tx.lock().unwrap().send(());
+    }
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        if req.subject.as_ref().is_some_and(|s| s.kind == "diff") {
+            self.reviewing.lock().unwrap().send(()).unwrap();
+            let _ = self
+                .cancelled
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(20));
+        }
+        self.agent.run(req)
+    }
+}
+
+/// Hold the early read, or fail it and hold the ordinary read instead.
+#[derive(Debug)]
+struct HeldRead {
+    fallback: bool,
+    started: std::sync::mpsc::Sender<(String, std::path::PathBuf)>,
+    finish: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    cwd_still_there_at_end: std::sync::Mutex<Option<bool>>,
+}
+
+impl ChatModel for HeldRead {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        if req.prompt.starts_with("Check before merge.") {
+            let early = req
+                .workflow_id
+                .as_deref()
+                .unwrap()
+                .contains(":premerge-ask:");
+            if early && self.fallback {
+                return Err(PortError::retryable("The early turn failed."));
+            }
+            if !early && !self.fallback {
+                return ClaimsDone.reply(req);
+            }
+            self.started
+                .send((req.workflow_id.clone().unwrap(), req.cwd.clone().unwrap()))
+                .unwrap();
+            let _ = self
+                .finish
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(20));
+            *self.cwd_still_there_at_end.lock().unwrap() =
+                Some(req.cwd.as_deref().is_some_and(Path::exists));
+        }
+        ClaimsDone.reply(req)
+    }
+}
+
+#[test]
+fn a_cancelled_run_does_not_remove_the_checkout_under_a_running_early_read() {
+    check_checkout_lifetime("cancelled", false);
+}
+
+#[test]
+fn cancellation_stops_the_fallback_read_during_a_review_sendback() {
+    check_checkout_lifetime("cancelled", true);
+}
+
+#[test]
+fn a_failed_run_cleans_up_after_the_early_read_exits() {
+    check_checkout_lifetime("failed", false);
+}
+
+#[test]
+fn a_merged_run_cleans_up_after_the_early_read_exits() {
+    check_checkout_lifetime("completed", false);
+}
+
+fn check_checkout_lifetime(expected: &str, fallback: bool) {
+    use tamma_workflows::ports::{EffectRequest, Forge, NoForge};
+    // Include the checkout id so a successful merge, like the real forge, removes it.
+    #[derive(Debug)]
+    struct MergeWithCheckout;
+    impl Forge for MergeWithCheckout {
+        fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
+            LocalMergeForge.skip(req)
+        }
+        fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
+            let mut receipt = LocalMergeForge.perform(req)?;
+            receipt["worktree_id"] = json!(req.worktree_id);
+            Ok(receipt)
+        }
+        fn reconcile(&self, _: &str) -> Option<Value> {
+            None
+        }
+    }
+
+    let (h, repo) = Harness::new().with_git();
+    let (reviewing_tx, reviewing_rx) = std::sync::mpsc::channel();
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let chat = Arc::new(HeldRead {
+        fallback,
+        started: started_tx,
+        finish: finish_rx.into(),
+        cwd_still_there_at_end: None.into(),
+    });
+    let mut cfg = h.config();
+    let agent = Arc::new(ReviewHeldUntilCancel {
+        agent: h.agent.clone(),
+        reviewing: reviewing_tx.into(),
+        cancelled: cancel_rx.into(),
+        cancel_tx: cancel_tx.clone().into(),
+        stopped: Default::default(),
+    });
+    cfg.ports.agent = agent.clone();
+    cfg.ports.forge = if expected == "failed" {
+        Arc::new(NoForge)
+    } else {
+        Arc::new(MergeWithCheckout)
+    };
+    cfg.ports.chat = chat.clone();
+    let wf = Arc::new(open_with_ports(&h, cfg));
+    if fallback {
+        request_overflow_fix(&h);
+    } else {
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+    }
+    let run = {
+        let wf = wf.clone();
+        let repo = repo.clone();
+        std::thread::spawn(move || {
+            wf.set_project_config(Arc::new(|_| {
+                Ok(json!({"test_command": ["cargo", "test"], "confirmed_commands": [["cargo", "test"]]}))
+            }));
+            wf.workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "ISSUE-DONE-1",
+                    "project_id": "shop",
+                    "repo_path": repo.to_string_lossy(),
+                    "brief": "Fix pageCount.",
+                    "input": {"original_request": "Fix pageCount."},
+                    "test_command": ["cargo", "test"],
+                }),
+                "local:test",
+            )
+        })
+    };
+    let t = std::time::Duration::from_secs(20);
+    reviewing_rx
+        .recv_timeout(t)
+        .expect("the diff review started");
+    if fallback {
+        cancel_tx.send(()).unwrap();
+    }
+    let (key, cwd) = started_rx
+        .recv_timeout(t)
+        .expect("the read started in the run's checkout");
+    assert!(cwd.exists());
+    let id: String = db(&h)
+        .query_row("SELECT workflow_id FROM workflows", [], |r| r.get(0))
+        .unwrap();
+    if expected == "cancelled" {
+        wf.workflow_cancel(json!({"workflow_id": id}), "local:test")
+            .unwrap();
+    } else {
+        cancel_tx.send(()).unwrap();
+    }
+    // Only the fallback runs on the foreground driver.
+    if fallback {
+        assert!(cwd.exists());
+        finish_tx.send(()).unwrap();
+    }
+    let result = run.join().unwrap().unwrap();
+    assert_eq!(result["status"], expected, "{result}");
+    assert!(
+        agent.stopped.lock().unwrap().contains(&key),
+        "the read must receive cancellation on its own key"
+    );
+    // The read's turn is still in flight: its checkout must still be there, or the turn
+    // must have been stopped first.
+    if !fallback {
+        assert!(
+            cwd.exists(),
+            "the {expected} run's checkout was removed under a model turn still reading it"
+        );
+        finish_tx.send(()).unwrap();
+    }
+    let deadline = std::time::Instant::now() + t;
+    while cwd.exists()
+        || (expected == "cancelled" && h.events_of("WORKFLOW.CLEANUP.RECORDED").is_empty())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "checkout cleanup did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(*chat.cwd_still_there_at_end.lock().unwrap(), Some(true));
 }

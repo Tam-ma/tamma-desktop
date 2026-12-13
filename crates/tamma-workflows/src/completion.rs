@@ -29,7 +29,7 @@ use crate::decision::{
 };
 use crate::docs::require_document;
 use crate::documents::DocumentTypeKey;
-use crate::engine::{StageDef, WorkflowRow};
+use crate::engine::{DriveClaim, StageDef, WorkflowRow};
 use crate::error::Result;
 use crate::events::ev;
 use crate::governance::{shipped_catalog, AutonomyPolicy};
@@ -1540,6 +1540,14 @@ pub(crate) struct ReviewAsk {
     result: std::sync::OnceLock<Check>,
 }
 
+pub(crate) fn premerge_ask_key(workflow_id: &str) -> String {
+    format!("{workflow_id}:premerge-ask")
+}
+
+pub(crate) fn review_ask_key(workflow_id: &str) -> String {
+    format!("{}:review", premerge_ask_key(workflow_id))
+}
+
 impl ReviewAsk {
     fn ready(&self, inputs: &AskInputs) -> Option<Check> {
         if self.inputs != *inputs {
@@ -1804,20 +1812,9 @@ impl Workflows {
         // before the merge instead of after it. Always, even when a measured check failed: there
         // is one automatic fix round, and it must get every finding at once. Re-read the inputs
         // here: the person may have added something during review or while the commands ran.
-        {
-            if let Some(inputs) = self.read(|c| AskInputs::load(c, wf, implementation))? {
-                let early = lock(&self.review_asks).remove(&wf.workflow_id);
-                let ask = match early.and_then(|read| read.ready(&inputs)) {
-                    Some(check) => Some(check),
-                    None => inputs.asked_before_merge(
-                        git,
-                        self.cfg.ports.chat.as_ref(),
-                        self.ask_request(wf, &inputs)?,
-                    ),
-                };
-                if let Some(check) = ask {
-                    checks.push(check);
-                }
+        if let Some(inputs) = self.read(|c| AskInputs::load(c, wf, implementation))? {
+            if let Some(check) = self.check_asked_items(wf, &inputs)? {
+                checks.push(check);
             }
         }
         let mut local = outcome.evidence;
@@ -1836,7 +1833,12 @@ impl Workflows {
         }))
     }
 
-    fn ask_request(&self, wf: &WorkflowRow, inputs: &AskInputs) -> Result<ChatRequest> {
+    fn ask_request(
+        &self,
+        wf: &WorkflowRow,
+        inputs: &AskInputs,
+        key: String,
+    ) -> Result<ChatRequest> {
         // Read-only in the run's checkout. Never point the model at the person's older files.
         let checkout = inputs
             .worktree_id
@@ -1850,7 +1852,7 @@ impl Workflows {
             text: "Check before merge".into(),
             prompt: String::new(),
             allowed_tools: None,
-            workflow_id: Some(format!("{}:premerge-ask", wf.workflow_id)),
+            workflow_id: Some(key),
             run_id: Some(wf.workflow_id.clone()),
             model: None,
             options: None,
@@ -1858,8 +1860,8 @@ impl Workflows {
         })
     }
 
-    /// Best effort only. The reviewer, a later review and the ordinary pre-merge read can
-    /// all outlive one another, so the early turn needs its own key.
+    /// One live reader per workflow. Register before spawning so cancellation can reach
+    /// the turn even before the provider starts, and cleanup waits for its driver to exit.
     pub(crate) fn start_review_ask(&self, wf: &WorkflowRow, change: &Value) {
         let Ok(Some(inputs)) = self.read(|c| AskInputs::load(c, wf, change)) else {
             return;
@@ -1873,30 +1875,103 @@ impl Workflows {
         let Some(ws) = self.cfg.ports.workspace.as_ref() else {
             return;
         };
-        let Ok(mut request) = self.ask_request(wf, &inputs) else {
+        let key = review_ask_key(&wf.workflow_id);
+        let Some(claim) = self.claim_ask(wf, &key) else {
             return;
         };
-        request.workflow_id = Some(format!(
-            "{}:premerge-ask:{}",
-            wf.workflow_id,
-            crate::service::new_id()
-        ));
+        let Ok(request) = self.ask_request(wf, &inputs, key) else {
+            return;
+        };
         let git = ws.git().clone();
         let chat = self.cfg.ports.chat.clone();
         let ask = Arc::new(ReviewAsk {
             inputs,
             result: Default::default(),
         });
-        let read = ask.clone();
+        lock(&self.review_asks).insert(wf.workflow_id.clone(), ask.clone());
         if std::thread::Builder::new()
             .spawn(move || {
-                if let Some(check) = read.inputs.asked_before_merge(&git, chat.as_ref(), request) {
-                    let _ = read.result.set(check);
+                let _claim = claim;
+                if let Some(check) = ask.inputs.asked_before_merge(&git, chat.as_ref(), request) {
+                    let _ = ask.result.set(check);
                 }
             })
-            .is_ok()
+            .is_err()
         {
-            lock(&self.review_asks).insert(wf.workflow_id.clone(), ask);
+            lock(&self.review_asks).remove(&wf.workflow_id);
+        }
+    }
+
+    /// A cancel before registration is visible in the row. After registration it
+    /// reaches the driver's cancellation token, including while Git builds the diff.
+    fn claim_ask(&self, wf: &WorkflowRow, key: &str) -> Option<DriveClaim> {
+        let claim = DriveClaim::take(self, key)?;
+        let cur = self
+            .read(|c| crate::engine::load_workflow(c, &wf.workflow_id))
+            .ok()?;
+        (cur.status == "running"
+            && cur.generation == wf.generation
+            && cur.stage_index == wf.stage_index)
+            .then_some(claim)
+    }
+
+    pub(crate) fn cancel_asked_items(&self, workflow_id: &str) {
+        self.stop_review_ask(workflow_id);
+        self.stop_ask_turn(&premerge_ask_key(workflow_id));
+    }
+
+    /// Signal the exact turn key. Cancellation is cooperative, so a live driver can
+    /// still own the checkout after this returns.
+    pub(crate) fn stop_review_ask(&self, workflow_id: &str) -> bool {
+        lock(&self.review_asks).remove(workflow_id);
+        self.stop_ask_turn(&review_ask_key(workflow_id))
+    }
+
+    fn stop_ask_turn(&self, key: &str) -> bool {
+        let running = lock(&self.driving).contains_key(key);
+        if running {
+            self.cfg.ports.agent.cancel(key);
+        }
+        running
+    }
+
+    fn check_asked_items(&self, wf: &WorkflowRow, inputs: &AskInputs) -> Result<Option<Check>> {
+        let early = lock(&self.review_asks).remove(&wf.workflow_id);
+        if let Some(check) = early.and_then(|read| read.ready(inputs)) {
+            return Ok(Some(check));
+        }
+        self.stop_ask_turn(&review_ask_key(&wf.workflow_id));
+        let Some(ws) = self.cfg.ports.workspace.as_ref() else {
+            return Ok(None);
+        };
+        let key = premerge_ask_key(&wf.workflow_id);
+        let Some(_claim) = self.claim_ask(wf, &key) else {
+            return Ok(None);
+        };
+        Ok(inputs.asked_before_merge(
+            ws.git(),
+            self.cfg.ports.chat.as_ref(),
+            self.ask_request(wf, inputs, key)?,
+        ))
+    }
+
+    /// Resolve the same check as push before committing a review send-back. A slow
+    /// or unusable early reply must not decide whether the repair includes a gap.
+    pub(crate) fn prepare_review_fix(&self, wf: &WorkflowRow, change: &Value) {
+        if !lock(&self.review_asks).contains_key(&wf.workflow_id) {
+            return;
+        }
+        let Ok(Some(inputs)) = self.read(|c| AskInputs::load(c, wf, change)) else {
+            return;
+        };
+        if let Ok(Some(check)) = self.check_asked_items(wf, &inputs) {
+            lock(&self.review_asks).insert(
+                wf.workflow_id.clone(),
+                Arc::new(ReviewAsk {
+                    inputs,
+                    result: std::sync::OnceLock::from(check),
+                }),
+            );
         }
     }
 
