@@ -16,8 +16,11 @@ use crate::documents::{DocumentTypeKey, ReferenceSets};
 use crate::engine::{StageDef, StartParams};
 use crate::lifecycle::{Settle, StageSpec};
 
+pub(crate) mod investigation;
+
 /// Stage id of the combined small-task planning stage.
 pub const STAGE_ID: &str = "brief";
+const PLANNER: &str = "planner";
 
 /// Maximum request/brief length (in Unicode scalar values) eligible for the automatic heuristic.
 pub const MAX_BRIEF_CHARS: usize = 12_000;
@@ -33,7 +36,7 @@ pub fn stage() -> StageDef {
         spec: Box::new(StageSpec {
             stage_id: STAGE_ID.into(),
             document_type: DocumentTypeKey::WorkBrief,
-            role: "planner".into(),
+            role: PLANNER.into(),
             action: "plan-work".into(),
             brief: BRIEF_PROMPT.into(),
             input_stages: Vec::new(),

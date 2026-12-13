@@ -2030,7 +2030,7 @@ fn stage_resumes(conn: &Connection, stage_key: &str) -> Result<u32> {
     )?)
 }
 
-fn wf_event(
+pub(crate) fn wf_event(
     conn: &Connection,
     ty: &'static str,
     wf: &WorkflowRow,
@@ -2600,6 +2600,11 @@ impl Workflows {
         })?;
         if replay.is_none() {
             if let Some(run_id) = &requirements_run {
+                if let Some(repo) = repo_path.filter(|_| fast_path_active) {
+                    if let Err(e) = self.start_investigation(&workflow_id, repo) {
+                        tracing::debug!(workflow_id, error = %e, "skipping optional code investigation");
+                    }
+                }
                 self.kick_requirements(run_id);
             } else if p.wait.unwrap_or(true) {
                 self.drive(&workflow_id)?;
@@ -3226,6 +3231,7 @@ impl Workflows {
         }
         let mut cancel_guard = CancelInFlightGuard { wf: self, id: None };
         let mut cloud_id = None;
+        let mut cancel_investigation = false;
         // The response and whether this call performed the cancel.
         let (result, performed) = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
@@ -3248,6 +3254,7 @@ impl Workflows {
             if let Some(StageDef::Cloud { playbook }) = wf.graph.get(wf.stage_index) {
                 cloud_id = wf.outputs.get(playbook).and_then(|o| o["run_id"].as_str()).map(str::to_owned);
             }
+            cancel_investigation = wf.params["fast_path"] == true && wf.params["requirements"].is_object();
             let cancelled = cancel_tasks(tx, &wf.workflow_id, &now)?;
             tx.execute(
                 "UPDATE workflows SET status = 'cancelled', generation = generation + 1, updated_at = ?2 WHERE workflow_id = ?1",
@@ -3281,6 +3288,12 @@ impl Workflows {
         }
         // Stop local runs working for this workflow FIRST (before any blocking cloud RPC or
         // filesystem cleanup) so no live turn sees its temp/worktree vanish mid-execution.
+        if cancel_investigation {
+            self.cfg
+                .ports
+                .agent
+                .cancel(&crate::fast_path::investigation::turn_key(&p.workflow_id));
+        }
         self.requirements_cancel_for_work(&p.workflow_id);
         self.devruns_cancel_for_work(&p.workflow_id);
         self.cfg.ports.agent.cancel(&p.workflow_id);
@@ -5210,6 +5223,7 @@ impl Workflows {
                     } else if spec.stage_id == crate::fast_path::STAGE_ID
                         || spec.document_type == DocumentTypeKey::WorkBrief
                     {
+                        crate::fast_path::investigation::add_to_brief(wf, &mut ctx);
                         // The fast path's brief writes the design too: give it what the design
                         // stage gets (design rules, project evidence, and Juice design context),
                         // only when the project has an interface / design files.
@@ -6513,8 +6527,9 @@ impl Workflows {
                 r.document_id.clone(),
             ));
         }
-        let available = self.available_inputs(wf)?;
         let cwd = self.stage_cwd(wf)?;
+        // The brief can only reuse an investigation once the checkout's base is known.
+        let available = self.available_inputs(wf)?;
         let approval_policy = self.approval_policy(wf)?;
         if let Some(note) = crate::evidence::note(&approval_policy) {
             extra.push(note);
@@ -6853,6 +6868,9 @@ impl Workflows {
         }
         if approved.is_some() {
             out.insert(InputKind::Requirements);
+        }
+        if self.investigation_matches_checkout(wf) {
+            out.insert(InputKind::Investigation);
         }
         for stage in wf.accepted.keys() {
             if let Some(kind) = crate::inputs::of_stage(stage) {
@@ -10522,6 +10540,62 @@ mod tests {
             {"issueId":"repair-2","response":reply,"review_id":"review-b","original_issue_id":"R9"},
         ]).as_array().unwrap().as_slice());
         assert_eq!(coding_revision_replies(&review, notes, None).len(), 1);
+    }
+
+    #[test]
+    fn saved_investigation_is_offered_only_during_the_brief() {
+        use crate::inputs::InputKind;
+        use tamma_git::{Workspace, WorkspaceConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::sync::Arc::new(
+            Workspace::open(WorkspaceConfig::new(dir.path().join("worktrees"))).unwrap(),
+        );
+        let mut cfg = crate::service::WorkflowsConfig::new(
+            dir.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        cfg.ports.workspace = Some(ws.clone());
+        let runtime = Workflows::open(cfg, std::sync::Arc::new(|_| Ok(()))).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            ws.git()
+                .cmd(&repo)
+                .args(args)
+                .checkpoint_identity()
+                .run()
+                .unwrap();
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "--no-verify",
+            "-qm",
+            "base",
+        ]);
+
+        let request = json!({
+            "definition_id": "adl.issue-to-pr", "input": {"size": "small"}, "wait": false
+        });
+        let started = runtime.workflow_start(request, "local:test").unwrap();
+        let id = started["workflow_id"].as_str().unwrap();
+        let mut row = runtime.read(|c| load_workflow(c, id)).unwrap();
+        let oid = workflow_checkout(&ws, &row, &repo, || false)
+            .unwrap()
+            .resolved_base_oid;
+        let findings = json!({"summary": "Found the serializer."});
+        row.outputs.insert("investigation".into(), findings);
+        row.outputs.insert("investigation_oid".into(), json!(oid));
+
+        let offered = |wf: &WorkflowRow| runtime.available_inputs(wf).unwrap();
+        assert_eq!(row.graph[row.stage_index].id(), "brief");
+        assert!(offered(&row).contains(&InputKind::Investigation));
+        row.stage_index += 1;
+        assert_eq!(row.graph[row.stage_index].id(), "implement");
+        assert!(!offered(&row).contains(&InputKind::Investigation));
     }
 
     #[test]
