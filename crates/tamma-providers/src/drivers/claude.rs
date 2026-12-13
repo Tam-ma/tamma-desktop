@@ -1381,7 +1381,9 @@ impl ClaudeDriver {
                         args.push(read_only.join(","));
                     }
                     // Only Tamma's per-session MCP config, never project/user MCP servers.
-                    args.push("--strict-mcp-config".into());
+                    if !req.own_mcp_only {
+                        args.push("--strict-mcp-config".into());
+                    }
                     // Keep host permission rules out of restricted turns while retaining CLI login.
                     let sources = if ctx.cwd.is_some()
                         && read_only.len() == tools.len()
@@ -1392,6 +1394,11 @@ impl ClaudeDriver {
                         "--setting-sources="
                     };
                     args.push(sources.into());
+                }
+                if req.own_mcp_only {
+                    // A stage turn: the person's MCP servers and claude.ai connectors are not
+                    // loaded (Claude Code waits for each to connect, up to 30 s, before the turn).
+                    args.push("--strict-mcp-config".into());
                 }
                 if req.allowed_tools.is_some() || shared_folder {
                     // A person's own `defaultMode` (e.g. `bypassPermissions`) must not skip

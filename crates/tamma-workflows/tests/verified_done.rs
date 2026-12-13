@@ -1316,3 +1316,180 @@ fn the_plan_maps_every_acceptance_criterion_to_a_test_named_with_its_id() {
         review.brief
     );
 }
+
+// --- The asked items are checked before merge, not only after it. -----------------------
+
+/// Tamma's chat model that, in the check before merge, says one asked item is still open for
+/// its first `misses` checks (or, with `unreadable`, answers with no JSON at all). Every
+/// other turn is [`ClaimsDone`].
+#[derive(Debug)]
+struct OpenItemBeforeMerge {
+    misses: std::sync::atomic::AtomicUsize,
+    unreadable: bool,
+    premerge_turns: std::sync::atomic::AtomicUsize,
+}
+
+impl OpenItemBeforeMerge {
+    fn new(misses: usize, unreadable: bool) -> Self {
+        Self {
+            misses: misses.into(),
+            unreadable,
+            premerge_turns: 0.into(),
+        }
+    }
+}
+
+impl ChatModel for OpenItemBeforeMerge {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        use std::sync::atomic::Ordering;
+        if !req.prompt.starts_with("Check before merge.") {
+            return ClaimsDone.reply(req);
+        }
+        self.premerge_turns.fetch_add(1, Ordering::SeqCst);
+        let reply = |text: String| {
+            Ok(ChatReply {
+                models: Default::default(),
+                text,
+                tool_calls: vec![],
+                provider_instance_id: Some("tamma-chat".into()),
+                output_tokens: 8,
+            })
+        };
+        if self.unreadable {
+            return reply("I could not decide.".into());
+        }
+        let (_, raw) = req.prompt.split_once("Evidence:\n").unwrap();
+        let ev: Value = serde_json::from_str(raw).unwrap();
+        assert!(
+            ev["change_diff"]
+                .as_str()
+                .is_some_and(|d| d.contains("src/lib.rs")),
+            "the check reads the change about to merge: {ev}"
+        );
+        let left = self.misses.load(Ordering::SeqCst);
+        let open = left > 0;
+        if open {
+            self.misses.store(left - 1, Ordering::SeqCst);
+        }
+        let groups: Vec<Value> = ev["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|_| {
+                if open {
+                    json!([
+                        {"text": "Fix pageCount", "done": true},
+                        {"text": "Load legacy empty objects", "done": false}
+                    ])
+                } else {
+                    json!([{"text": "Everything asked for", "done": true}])
+                }
+            })
+            .collect();
+        reply(json!({"sources": groups}).to_string())
+    }
+}
+
+fn open_with_chat(h: &Harness, chat: Arc<dyn ChatModel>) -> Workflows {
+    let mut cfg = h.config();
+    cfg.ports.agent = h.agent.clone();
+    cfg.ports.forge = Arc::new(LocalMergeForge);
+    cfg.ports.chat = chat;
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    wf
+}
+
+#[test]
+fn an_asked_item_still_open_before_merge_goes_back_to_the_implementer_not_to_the_merge() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(OpenItemBeforeMerge::new(1, false));
+    let wf = open_with_chat(&h, chat.clone());
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/lib.rs", "pub fn ok() { /* legacy */ }\n")],
+    );
+    // Red fails, green passes, the check before merge passes its commands (the asked items
+    // don't), the fix round's own run passes, the check before merge passes, then the check
+    // on the landed commit.
+    h.runner.outcomes(&[false, true, true, true, true, true]);
+    let s = start(&h, &wf, &repo, Start::default());
+    all_done(&s);
+    let fixing = h.events_of("WORKFLOW.RUN.FIXING");
+    assert_eq!(fixing.len(), 1, "one automatic round: {fixing:?}");
+    assert_eq!(fixing[0]["failed_checks"], json!(["ask_completed"]));
+    // The fix turn is told which asked item is open.
+    let fixes = fix_turns(&h);
+    assert_eq!(fixes.len(), 1);
+    let diagnosis = fixes[0].diagnosis.clone().unwrap();
+    let issue = &diagnosis["issues"][0];
+    assert_eq!(issue["id"], "check-ask_completed", "{diagnosis}");
+    assert!(
+        issue["description"]
+            .as_str()
+            .unwrap()
+            .contains("Load legacy empty objects"),
+        "{diagnosis}"
+    );
+    // The fix round's event records the open item; the fixed change then passed the check
+    // before merge, and the person was never asked.
+    let premerge = h.events_of("WORKFLOW.PREMERGE.CHECKED");
+    assert_eq!(premerge.len(), 1, "{premerge:?}");
+    assert_eq!(premerge[0]["passed"], true, "{premerge:?}");
+    assert!(wakes(&h, "run.not_done").is_empty());
+    assert!(h.events_of("WORKFLOW.RUN.NOT_DONE").is_empty());
+    assert_eq!(
+        chat.premerge_turns
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "checked once per head"
+    );
+}
+
+#[test]
+fn an_asked_item_still_open_after_the_fix_round_blocks_the_merge_and_goes_to_the_person() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_chat(&h, Arc::new(OpenItemBeforeMerge::new(usize::MAX, false)));
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    let main_before = git(&repo, &["rev-parse", "HEAD"]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+    let s = start(&h, &wf, &repo, Start::default());
+    not_done(&h, &wf, &s, &["ask_completed"]);
+    assert_eq!(s["completion_check"]["stage"], "before_merge", "{s}");
+    assert_eq!(
+        git(&repo, &["rev-parse", "HEAD"]),
+        main_before,
+        "nothing merged"
+    );
+    assert!(s["outputs"]["merge"].is_null(), "{s}");
+    assert_eq!(
+        fix_turns(&h).len(),
+        1,
+        "one automatic round, then the person"
+    );
+}
+
+#[test]
+fn an_unreadable_reply_before_merge_does_not_hold_the_merge() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_chat(&h, Arc::new(OpenItemBeforeMerge::new(0, true)));
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true]);
+    let s = start(&h, &wf, &repo, Start::default());
+    // The check after merge still reads the asked items; this one only adds an early look.
+    all_done(&s);
+    assert!(h.events_of("WORKFLOW.RUN.FIXING").is_empty());
+}
