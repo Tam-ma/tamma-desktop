@@ -630,19 +630,23 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     let sq_done = wf.run_side_quest(&sq_project, &sq_id).unwrap();
     assert_eq!(sq_done["status"], "completed", "{sq_done}");
 
-    // An accepted criterion asks for an exact string the change adds as a literal: the
-    // completion check changes it and runs the tests once per change (with the harness's own
-    // implementer, not the failing one above).
+    // The literal in the code is proven by mutations. The test also uses its
+    // expected label as input, so the person accepts that label before a fix.
     drop(wf);
     let wf = h.open();
     wf.confirm_caller_test_commands_for_tests();
     h.implementer.on(
         ImplementPhase::Green,
-        &[(
-            "src/status.rs",
-            "pub fn status() -> &'static str { \"ready: yes\" }\n",
-        )],
+        &[
+            ("src/status.rs", "pub fn status() -> &'static str { \"ready: yes\" }\n"),
+            ("test/status.test.js", "test('ac1_status', () => {\n  const out = status('label: 1');\n  assert.equal(out.label, 'label: 1');\n});\n"),
+        ],
     );
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/details.rs", "pub fn details() {}\n")],
+    );
+    // Fail all three mutations of the code literal on each head.
     h.runner.outcomes(&[false, true, true, false, false, false]);
     wf.governance_dial_set(json!({"value": 0}), "local:test")
         .unwrap();
@@ -655,11 +659,11 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
              status, phase, stage, waiting_for, max_rounds, started_at_ms, updated_at_ms)
          VALUES ('req-exact','adl.requirements','local','proj','thread','wire','chat','completed','done','approve','none',1,0,0);
          INSERT INTO requirements_data (run_id,request,document)
-         VALUES ('req-exact','Report readiness','## Acceptance criteria\n- AC-1: Shows readiness as ''ready: yes''.');",
+         VALUES ('req-exact','Report readiness','## Acceptance criteria\n- AC-1: Shows readiness as ''ready: yes'' and shows ''label: 1''.');",
     )
     .unwrap();
     db.execute(
-        "UPDATE workflows SET params=json_set(params,'$.requirements',json(?1)) WHERE workflow_id=?2",
+        "UPDATE workflows SET params=json_set(params,'$.requirements',json(?1),'$.captures_chat_inputs',json('true')) WHERE workflow_id=?2",
         rusqlite::params![
             json!({"state":"accepted","engine":"local","run_id":"req-exact"}).to_string(),
             exact_id
@@ -668,7 +672,35 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     .unwrap();
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
+    // The brief and approved requirements. Only the original head lacks details.
+    for done in [false, true, true] {
+        h.chat.push(ChatReply {
+            text: json!({"sources": [
+                [{"text": "Report details", "done": done}],
+                [{"text": "Show readiness", "done": true}]
+            ]})
+            .to_string(),
+            models: Default::default(),
+            tool_calls: Vec::new(),
+            provider_instance_id: None,
+            output_tokens: 8,
+        });
+    }
     respond(&wf, &pending_task(&wf, &exact_id), "accept", json!({}));
+    let question = pending_task(&wf, &exact_id);
+    assert_eq!(
+        question["subject"]["failed_checks"],
+        json!(["exact_strings"]),
+        "{question}"
+    );
+    h.runner.outcomes(&[true, true, true, false, false, false]);
+    let result = respond(&wf, &question, "accept", json!({}));
+    assert_eq!(
+        h.events_of(tamma_workflows::completion::OVERRIDE_CARRIED_EVENT)
+            .len(),
+        1,
+        "{result}"
+    );
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
