@@ -469,7 +469,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         K::Findings,
         "researcher",
         "research-context",
-        "Gather evidence-cited findings for the issue.",
+        "Gather concise, evidence-cited findings for the issue. Batch repository inspection into 1–2 parallel reads rather than one file per turn, and keep findings compact (3–5 crisp bullets citing key files and behaviors).",
         &[],
         0,
     );
@@ -488,7 +488,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             K::Plan,
             "planner",
             "plan-work",
-            "Plan the change as ordered, testable tasks.",
+            "Plan the change as ordered, testable tasks from the supplied research and requirements without redundant re-reads. Keep the JSON compact: a 1–2 sentence summary, concise task titles (<=200 chars), and crisp <=25-word testIntent per task targeting fast in-process tests.",
             &["research", "ambiguity"],
             1,
         ),
@@ -501,7 +501,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         K::TestSpec,
         "tester",
         "plan-work",
-        "Bind at least one test case to every planned task.",
+        "Bind at least one concise test case to every planned task directly from the supplied plan and requirements (avoid redundant file reads; omit optional given/when fields unless essential, keeping behavior and expected to <=20 words each and targeting fast in-process unit/handler tests).",
         &["plan"],
         0,
     );
