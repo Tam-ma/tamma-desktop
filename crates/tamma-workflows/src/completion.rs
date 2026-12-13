@@ -1570,6 +1570,25 @@ pub(crate) struct ReviewAsk {
     result: std::sync::OnceLock<AskRead>,
 }
 
+/// The completion check's reply: the goal the change reached, a verdict per asked item, and one
+/// per plan task. The read before merge records the same shape, so the check after merge can
+/// reuse it as it is.
+#[derive(Debug, Clone, Deserialize)]
+struct CompletionRead {
+    landing_goal: String,
+    sources: Vec<Vec<Item>>,
+    // Missing or null: no tasks reported. The plan then judges them: with no plan that
+    // passes, and with one each task is unverified.
+    tasks: Option<Vec<bool>>,
+}
+
+/// What a read judged the change against besides the asked items: the plan and the approved
+/// requirements. A read is reused only if these are unchanged.
+fn read_inputs_digest(plan: &Value, requirements: Option<&str>) -> String {
+    let inputs = json!({"plan_tasks": plan, "approved_requirements": requirements});
+    hex::encode(Sha256::digest(inputs.to_string().as_bytes()))
+}
+
 /// One read before merge: its check, and the record the check after merge may reuse when the
 /// merged code is the code read (kept only when every item and plan task is done).
 #[derive(Debug, Clone)]
@@ -1884,6 +1903,10 @@ impl Workflows {
                 // read.
                 if let Some(reuse) = read.reuse {
                     result.local["ask_read"] = reuse;
+                    // The digest covers the evidence as stored, the reusable record included.
+                    result.wire["evidence_sha256"] = json!(hex::encode(Sha256::digest(
+                        result.local.to_string().as_bytes()
+                    )));
                 }
             }
         } else {
@@ -2140,6 +2163,10 @@ impl AskInputs {
                 Some(json!({
                     "head": self.head,
                     "asked": self.sources,
+                    "inputs_sha256": read_inputs_digest(
+                        &self.plan,
+                        self.requirements.as_deref().filter(|_| self.ledger.is_some()),
+                    ),
                     "landing_goal": goal,
                     "sources": groups,
                     "tasks": tasks,
@@ -2156,15 +2183,18 @@ impl AskInputs {
 
 impl Workflows {
     /// The read before merge ([`AskInputs::asked_before_merge`]) when the merged commit holds
-    /// the same code it read (same tree) and the same asked items and plan: reading it again
-    /// after the merge would read the same thing. `None` otherwise, and the check reads again.
+    /// the same code it read (same tree) and the same asked items, plan and requirements:
+    /// reading it again after the merge would read the same thing. `None` otherwise, and the
+    /// check reads again.
     fn premerge_read_for(
         &self,
         wf: &WorkflowRow,
         merged: &str,
         sources: &[String],
-        plan_count: usize,
-    ) -> Option<Value> {
+        plan: &Value,
+        requirements: Option<&str>,
+    ) -> Option<CompletionRead> {
+        let plan_count = plan.as_array().map_or(0, Vec::len);
         let evidence = wf.outputs.get("done_evidence")?;
         if evidence["stage"] != "before_merge" {
             return None;
@@ -2173,6 +2203,7 @@ impl Workflows {
         let head = read["head"].as_str()?;
         if read["asked"] != json!(sources)
             || read["tasks"].as_array().map(Vec::len) != Some(plan_count)
+            || read["inputs_sha256"] != json!(read_inputs_digest(plan, requirements))
             || merged.is_empty()
         {
             return None;
@@ -2184,12 +2215,22 @@ impl Workflows {
                 .cmd(repo)
                 .args(["rev-parse", "--verify", &format!("{rev}^{{tree}}")])
                 .run()
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        error = %error,
+                        "the code a check before merge read could not be compared; reading again"
+                    )
+                })
                 .ok()
                 .map(|r| r.text())
                 .filter(|t| !t.is_empty())
         };
         let same = tree(head)?;
-        (tree(merged)? == same).then(|| read.clone())
+        if tree(merged)? != same {
+            return None;
+        }
+        // A record this version cannot read is not reused: the check reads again.
+        serde_json::from_value(read.clone()).ok()
     }
 }
 
@@ -3520,7 +3561,18 @@ impl Workflows {
                         .ok()
                     })
                     .map(|v| crate::visual_verify::format_review_brief(&v));
-                {
+                let reused = self.premerge_read_for(
+                    wf,
+                    &base.revision,
+                    &sources,
+                    &plan,
+                    requirements.as_deref().filter(|_| ledger.is_some()),
+                );
+                // A reused read is the verdict of the read before merge on this same code. It is
+                // judged on purpose without the evidence only the merge adds (reviews, screen
+                // check, test results, landing, pull request): no turn runs here, so no inputs
+                // are recorded for one.
+                if reused.is_none() {
                     use crate::inputs::InputKind;
                     let mut set =
                         crate::inputs::InputSet::new(&wf.definition_id, "completion", "chat");
@@ -3580,10 +3632,10 @@ impl Workflows {
                 });
                 let data = tamma_core::redact::redact(&data.to_string());
                 let prompt = build_code_completion_prompt(&data);
-                let reused = self.premerge_read_for(wf, &base.revision, &sources, plan_tasks.len());
                 let policy = self.person_checkout_policy(wf)?;
-                let reply = reused.is_none().then(|| {
-                    self.cfg.ports.chat.reply(&ChatRequest {
+                let read = match reused {
+                    Some(read) => Ok(read),
+                    None => read_reply::<CompletionRead>(self.cfg.ports.chat.reply(&ChatRequest {
                         message_id: wf.workflow_id.clone(),
                         project_id: project_id_of(wf).to_owned(),
                         cwd: wf.params["repo_path"].as_str().map(Into::into),
@@ -3600,21 +3652,7 @@ impl Workflows {
                         model: None,
                         options: None,
                         strict_pin: false,
-                    })
-                });
-                #[derive(Deserialize)]
-                struct Assessment {
-                    landing_goal: String,
-                    sources: Vec<Vec<Item>>,
-                    // Missing or null: no tasks reported. The plan then judges them: with no
-                    // plan that passes, and with one each task is unverified.
-                    tasks: Option<Vec<bool>>,
-                }
-                let read = match (reused, reply) {
-                    (Some(read), _) => serde_json::from_value::<Assessment>(read)
-                        .map_err(|_| "Tamma's read before merge could not be reused.".to_owned()),
-                    (None, Some(reply)) => read_reply::<Assessment>(reply),
-                    (None, None) => Err("Tamma's completion check did not run.".to_owned()),
+                    })),
                 };
                 match read {
                     Err(cause) => {
@@ -3824,6 +3862,172 @@ impl Workflows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A repository with a change (`head`), a commit holding the same code (`same`, as a merge
+    /// that brings nothing new would) and one holding other code (`other`), plus a Workflows
+    /// on that repository.
+    struct ReuseRepo {
+        _temp: tempfile::TempDir,
+        repo: PathBuf,
+        wf: Workflows,
+        head: String,
+        same: String,
+        other: String,
+    }
+
+    fn reuse_repo() -> ReuseRepo {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let workspace = Arc::new(
+            tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+                temp.path().join("worktrees"),
+            ))
+            .unwrap(),
+        );
+        let git = |args: &[&str]| {
+            workspace
+                .git()
+                .cmd(&repo)
+                .args(args.iter().copied())
+                .run()
+                .unwrap()
+                .text()
+        };
+        let commit = |message: &str| {
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        git(&["add", "lib.rs"]);
+        let head = commit("change");
+        let same = git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            &format!("{head}^{{tree}}"),
+            "-p",
+            &head,
+            "-m",
+            "merged",
+        ]);
+        std::fs::write(repo.join("lib.rs"), "pub fn other() {}\n").unwrap();
+        git(&["add", "lib.rs"]);
+        let other = commit("other");
+        let mut config = crate::WorkflowsConfig::new(
+            temp.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        config.ports.workspace = Some(workspace);
+        let wf = Workflows::open(config, crate::events::null_sink()).unwrap();
+        ReuseRepo {
+            _temp: temp,
+            repo,
+            wf,
+            head,
+            same,
+            other,
+        }
+    }
+
+    const ASKED: &str = "Sort the list";
+    const REQUIREMENTS: &str = "## Acceptance criteria\n- AC-1 sorts";
+
+    fn plan() -> Value {
+        json!([{"id": "P1", "title": "Sort"}])
+    }
+
+    /// A run whose check before merge read `head` and kept its record for reuse.
+    fn row_with_read(r: &ReuseRepo, stage: &str) -> WorkflowRow {
+        let evidence = json!({
+            "stage": stage,
+            "ask_read": {
+                "head": r.head,
+                "asked": [ASKED],
+                "inputs_sha256": read_inputs_digest(&plan(), Some(REQUIREMENTS)),
+                "landing_goal": "local_merge",
+                "sources": [[{"text": "Sorts the list", "done": true}]],
+                "tasks": [true],
+            },
+        });
+        WorkflowRow {
+            workflow_id: "wf-reuse".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "ISSUE-1".into(),
+            project_id: "proj".into(),
+            correlation_id: "corr".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({"repo_path": r.repo}),
+            graph: Vec::new(),
+            accepted: Default::default(),
+            outputs: [("done_evidence".to_owned(), evidence)]
+                .into_iter()
+                .collect(),
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-12-13T00:00:00.000Z".into(),
+            updated_at: "2026-12-13T00:00:00.000Z".into(),
+        }
+    }
+
+    #[test]
+    fn the_read_before_merge_is_reused_only_for_the_same_code_items_plan_and_requirements() {
+        let r = reuse_repo();
+        let row = row_with_read(&r, "before_merge");
+        let asked = vec![ASKED.to_owned()];
+        let reuse = |row: &WorkflowRow, merged: &str, asked: &[String], plan: &Value, req: &str| {
+            r.wf.premerge_read_for(row, merged, asked, plan, Some(req))
+        };
+        // The same code, items, plan and requirements: reused as recorded.
+        let read = reuse(&row, &r.same, &asked, &plan(), REQUIREMENTS).expect("reused");
+        assert_eq!(read.landing_goal, "local_merge");
+        assert_eq!(read.tasks, Some(vec![true]));
+        // The person asked for something more after the read.
+        let more = vec![ASKED.to_owned(), "Keep the totals".to_owned()];
+        assert!(reuse(&row, &r.same, &more, &plan(), REQUIREMENTS).is_none());
+        // The merge brought other code.
+        assert!(reuse(&row, &r.other, &asked, &plan(), REQUIREMENTS).is_none());
+        // The plan gained a task.
+        let longer = json!([{"id": "P1", "title": "Sort"}, {"id": "P2", "title": "Undo"}]);
+        assert!(reuse(&row, &r.same, &asked, &longer, REQUIREMENTS).is_none());
+        // A read that judged a different number of tasks than the plan holds.
+        let mut miscounted = row.clone();
+        miscounted.outputs.get_mut("done_evidence").unwrap()["ask_read"]["tasks"] =
+            json!([true, false]);
+        assert!(reuse(&miscounted, &r.same, &asked, &plan(), REQUIREMENTS).is_none());
+        // Same number of tasks, other task; and other approved requirements.
+        let renamed = json!([{"id": "P1", "title": "Filter"}]);
+        assert!(reuse(&row, &r.same, &asked, &renamed, REQUIREMENTS).is_none());
+        assert!(reuse(
+            &row,
+            &r.same,
+            &asked,
+            &plan(),
+            "## Acceptance criteria\n- AC-1 filters"
+        )
+        .is_none());
+        // Evidence that is not from the check before merge.
+        let after = row_with_read(&r, "after_merge");
+        assert!(reuse(&after, &r.same, &asked, &plan(), REQUIREMENTS).is_none());
+    }
 
     #[test]
     fn plan_tasks_and_requests_are_named_as_a_person_reads_them() {
