@@ -4,14 +4,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rusqlite::params;
+use rusqlite::{params, Connection};
+use serde_json::json;
 
 use crate::documents::{semantic::settle_rankings, validate_body, DocumentTypeKey, ReferenceSets};
-use crate::engine::{load_workflow, request_lines, WorkflowRow};
+use crate::engine::{load_workflow, request_lines, wf_event, WorkflowRow};
 use crate::inputs::{self, InputKind, InputSet, TurnOf};
 use crate::lifecycle::StageCtx;
 use crate::ports::{Agent, AgentRequest};
-use crate::service::lock;
 use crate::{Result, WorkflowError, Workflows};
 
 pub(crate) const ID: &str = "investigation";
@@ -90,8 +90,8 @@ impl Workflows {
             op_id: format!("{}:{ID}", worker.key),
             workflow_id: worker.key.clone(),
             sub_thread_id: format!("{work}:{ID}"),
-            project_id: wf.project_id,
-            issue_id: wf.issue_id,
+            project_id: wf.project_id.clone(),
+            issue_id: wf.issue_id.clone(),
             role: super::PLANNER.into(),
             action: "research-context".into(),
             document_type: DocumentTypeKey::Findings,
@@ -127,31 +127,44 @@ impl Workflows {
             )
         })?;
 
-        let conn = self.weak_connection();
+        let store = self.weak_store();
         std::thread::Builder::new()
             .name("tamma-investigation".into())
             .spawn(move || {
                 let Some(text) = worker.findings(&req) else {
                     return;
                 };
-                let Some(conn) = conn.upgrade() else {
+                let Some(store) = store.upgrade() else {
                     return;
                 };
-                // A single conditional write races safely with approval and cancellation. Never
-                // replace newer outputs or change the inputs after the brief is free to start.
-                let result = lock(&conn).execute(
-                    "UPDATE workflows SET outputs = json_set(outputs, '$.investigation', json(?3))
-                     WHERE workflow_id = ?1 AND generation = ?2 AND status = 'waiting'
-                       AND json_extract(params, '$.requirements.state') = 'gathering'",
-                    params![wf.workflow_id, wf.generation, text],
-                );
-                if let Err(e) = result {
+                if let Err(e) = store.tx(|tx| save_findings(tx, &wf, &req.op_id, &text)) {
                     tracing::debug!(error = %e, "could not save optional code findings");
                 }
             })
             .map_err(|e| WorkflowError::internal(e.to_string()))?;
         Ok(())
     }
+}
+
+/// Approval and cancellation race with this write. Emit only for findings the brief can use,
+/// in the same transaction as the update. The content stays in the workflow database.
+fn save_findings(tx: &Connection, wf: &WorkflowRow, turn_id: &str, text: &str) -> Result<()> {
+    let saved = tx.execute(
+        "UPDATE workflows SET outputs = json_set(outputs, '$.investigation', json(?3))
+         WHERE workflow_id = ?1 AND generation = ?2 AND status = 'waiting'
+           AND json_extract(params, '$.requirements.state') = 'gathering'",
+        params![wf.workflow_id, wf.generation, text],
+    )?;
+    if saved != 0 {
+        wf_event(
+            tx,
+            "WORKFLOW.INVESTIGATION.SAVED",
+            wf,
+            &wf.status,
+            json!({"turn_id": inputs::safe_id(turn_id), "output_bytes": text.len()}),
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn add_to_brief(wf: &WorkflowRow, ctx: &mut StageCtx) {

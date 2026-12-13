@@ -1941,7 +1941,7 @@ fn stage_resumes(conn: &Connection, stage_key: &str) -> Result<u32> {
     )?)
 }
 
-fn wf_event(
+pub(crate) fn wf_event(
     conn: &Connection,
     ty: &'static str,
     wf: &WorkflowRow,

@@ -659,7 +659,32 @@ fn the_brief_reuses_code_findings_gathered_while_requirements_are_open() {
     assert_eq!(readings[0]["workflow_id"], work);
     assert_eq!(readings[0]["counts"], json!({"request": 1}));
     let key = investigation.started();
+    assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
     investigation.finish(&key);
+    let saved = events(&h, "WORKFLOW.INVESTIGATION.SAVED");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(wf.outbox_pending().unwrap(), 0);
+    let event = &saved[0];
+    assert_eq!(event.payload["workflow_id"], work);
+    assert_eq!(event.payload["turn_id"], readings[0]["turn_id"]);
+    assert_eq!(event.payload["status"], "waiting");
+    assert_eq!(event.payload["output_bytes"], findings.to_string().len());
+    let wire = serde_json::to_string(event).unwrap();
+    assert!(!wire.contains("export.rs"));
+    assert!(!wire.contains("Let people export invoices"));
+    let store = tamma_store::Store::open_at(
+        &h.base.join("events.db"),
+        &h.base.join("blobs"),
+        tamma_store::StoreConfig::default(),
+    )
+    .unwrap();
+    let append = || {
+        store
+            .append(tamma_workflows::events::store_request(event).unwrap())
+            .unwrap()
+    };
+    assert!(!append().replayed);
+    assert!(append().replayed);
     assert_eq!(status(&wf, work)["outputs"]["investigation"], findings);
     let calls = h.agent.calls();
     assert_eq!(calls.len(), 1, "the brief still waits for approval");
@@ -705,6 +730,32 @@ fn the_brief_reuses_code_findings_gathered_while_requirements_are_open() {
 }
 
 #[test]
+fn an_outbox_error_rolls_back_the_findings_without_blocking_the_brief() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, investigation) = Investigation::open(&h, &Model::new());
+    let started = wf
+        .workflow_start(export_request(&repo), "local:test")
+        .unwrap();
+    let work = started["workflow_id"].as_str().unwrap();
+    let run = started["requirements"]["run_id"].as_str().unwrap();
+    let key = investigation.started();
+    rusqlite::Connection::open(h.config().dir.join("workflows.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_findings_event BEFORE INSERT ON outbox
+             WHEN NEW.event_type = 'WORKFLOW.INVESTIGATION.SAVED'
+             BEGIN SELECT RAISE(ABORT, 'outbox write failed'); END;",
+        )
+        .unwrap();
+    investigation.finish(&key);
+    assert!(status(&wf, work)["outputs"]["investigation"].is_null());
+    assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
+    set_dial(&wf, 100);
+    respond(&wf, run, "approve");
+    assert!(status(&wf, work)["accepted"]["brief"].is_string());
+}
+
+#[test]
 fn failed_invalid_or_late_investigations_leave_the_normal_brief_intact() {
     use tamma_workflows::documents::DocumentTypeKey as K;
     use tamma_workflows::ports::Scripted;
@@ -738,6 +789,7 @@ fn failed_invalid_or_late_investigations_leave_the_normal_brief_intact() {
             investigation.finish(&key);
         }
         assert!(status(&wf, work)["outputs"]["investigation"].is_null());
+        assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
         let calls = h.agent.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1].document_type, K::WorkBrief);
@@ -766,6 +818,7 @@ fn cancelling_requirements_stops_the_investigation_and_discards_its_late_reply()
     let run = status(&wf, work);
     assert_eq!(run["status"], "cancelled");
     assert!(run["outputs"]["investigation"].is_null());
+    assert!(h.events_of("WORKFLOW.INVESTIGATION.SAVED").is_empty());
     assert_eq!(h.agent.calls().len(), 1);
 }
 
